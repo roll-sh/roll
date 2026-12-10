@@ -9,7 +9,19 @@
 #
 #   & ([scriptblock]::Create((irm https://roll.sh/install.ps1))) -System
 #
-# That installs into %ProgramFiles%\roll and adds it to the machine's PATH. Settings (environment):
+# That installs into %ProgramFiles%\roll and adds it to the machine's PATH.
+#
+# "Connect your computer" in the dashboard gives it an install code (rli_…, good once for 15 minutes):
+#
+#   $env:ROLL_AGENT_CODE="rli_…"; irm https://roll.sh/install.ps1 | iex
+#
+# roll's agent runs on Linux and macOS, so on Windows it runs in WSL: the code goes to install.sh
+# there, in WSL's environment (WSLENV), never on a command line, and install.sh installs roll,
+# connects and keeps the agent running as a systemd user service. A per-user Scheduled Task at logon
+# keeps that WSL distribution running, so the agent comes back after a restart. With no WSL it says
+# how to get it, and installs nothing.
+#
+# Settings (environment):
 #   ROLL_VERSION        a release tag (`cli-v0.2.0`) or version (`0.2.0`); default: the newest cli-v* release
 #                       that isn't a prerelease or a draft (a prerelease installs only when named here)
 #   ROLL_INSTALL_DIR    where to put roll.exe (default: as above)
@@ -17,6 +29,9 @@
 #   ROLL_RELEASES       where releases are downloaded from (default: https://github.com/roll-sh/roll/releases)
 #   ROLL_RELEASES_API   where the list of releases is read from (default: GitHub's API for roll-sh/roll); with
 #                       ROLL_VERSION and a mirror in ROLL_RELEASES, it's read only when this is set
+#   ROLL_AGENT_CODE     an install code: connect this computer through WSL, as above
+#   ROLL_API_URL        with ROLL_AGENT_CODE: the roll to connect to
+#   ROLL_INSTALL_ORIGIN with ROLL_AGENT_CODE: where install.sh is served (default: https://roll.sh)
 #   ROLL_VERIFY         auto (default): also check the download's build provenance with
 #                       `gh attestation verify` when gh is installed and logged in; attestation:
 #                       refuse to install without that check; checksum: SHA256SUMS only
@@ -35,6 +50,43 @@ $Api = if ($env:ROLL_RELEASES_API) { $env:ROLL_RELEASES_API.TrimEnd('/') } else 
 
 function Say($msg) { [Console]::Error.WriteLine("roll: $msg") }
 function Die($msg) { Say $msg; exit 1 }
+
+if ($env:ROLL_AGENT_CODE) {
+    $code = $env:ROLL_AGENT_CODE.Trim()
+    if (-not $code.StartsWith('rli_')) { Die 'ROLL_AGENT_CODE isn''t an install code (rli_...)' }
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        Die 'roll''s agent runs on Linux and macOS; on Windows it runs in WSL. Install WSL (wsl --install, then restart) and run this command again'
+    }
+    & wsl.exe -e true *> $null
+    if ($LASTEXITCODE -ne 0) { Die 'WSL has no Linux distribution yet: run  wsl --install  (then restart) and run this command again' }
+    $origin = if ($env:ROLL_INSTALL_ORIGIN) { $env:ROLL_INSTALL_ORIGIN.TrimEnd('/') } else { 'https://roll.sh' }
+    $env:ROLL_AGENT_CODE = $code
+    $env:ROLL_INSTALL_SH = "$origin/install.sh"
+    $share = @('ROLL_AGENT_CODE/u', 'ROLL_INSTALL_SH/u')
+    if ($env:ROLL_API_URL) { $share += 'ROLL_API_URL/u' }
+    $env:WSLENV = (@($env:WSLENV) + $share | Where-Object { $_ }) -join ':'
+    Say 'roll''s agent runs in WSL on Windows: installing roll there and connecting it'
+    & wsl.exe -e sh -c '(curl -fsSL "$ROLL_INSTALL_SH" || wget -qO- "$ROLL_INSTALL_SH") | sh'
+    $ok = $LASTEXITCODE -eq 0
+    Remove-Item Env:ROLL_AGENT_CODE -ErrorAction SilentlyContinue
+    if (-not $ok) {
+        Die 'it didn''t finish in WSL (above). If the background service failed, turn systemd on in WSL (/etc/wsl.conf: [boot] then systemd=true; then wsl --shutdown) and run this command again with a fresh code'
+    }
+    # WSL stops a distribution nothing uses: a task at logon keeps this one (and its agent) running.
+    $distro = (& wsl.exe -e sh -c 'printf %s "$WSL_DISTRO_NAME"')
+    $task = 'roll agent (WSL)'
+    try {
+        $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless wsl.exe -d `"$distro`" -e sh -c `"exec sleep infinity`""
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $task
+        Say "the Scheduled Task '$task' keeps $distro running from logon (remove it: Unregister-ScheduledTask '$task')"
+    } catch {
+        Say "couldn't add a logon task ($_): the agent runs while WSL does; after a restart, open a WSL terminal to bring it back"
+    }
+    return
+}
 
 $verify = if ($env:ROLL_VERIFY) { $env:ROLL_VERIFY } else { 'auto' }
 if ($verify -notin @('auto', 'attestation', 'checksum')) { Die "ROLL_VERIFY is auto, attestation or checksum, not $verify" }

@@ -48,10 +48,14 @@
   role its `dashboard/*` rights, deploys skip the upload and say so. A page whose entry or
   stylesheet still doesn't arrive asks once more, then reloads once a minute, then says so
   (apps/dashboard/src/lib/boot-guard.ts).
-- **Agent sandboxes run on agent37** since 2026-11-30 18:50 UTC: a stack update of the
-  template then live plus `Agent37Template=roll-agent-sandbox` (agent37's template, revision 1,
-  from `deploy/agent/Dockerfile`'s runtime stage with an amd64 `roll`), its key in
-  `roll-cloud/agent37-api-key`. Every node logs `roll code: sandboxes on` with `backend: agent37`.
+- **Agent sandboxes move to roll's machines.** roll no longer has an agent37 backend: a node
+  still set to it starts with sandboxes off and says so. The stack update sets
+  `MachinesImage=<registry/repo>@sha256:<digest>` (`deploy/agent/Dockerfile`, pushed where
+  machines pulls it) after `roll-cloud/machines-api-key` holds the tenant key (`mk_…`);
+  `MachinesUrl` stays `https://machines.roll.sh`, and `Agent37Template` and
+  `roll-cloud/agent37-api-key` go with the template. Every node then logs `roll code: sandboxes
+  on` with `backend: machines`. A sandbox made on agent37 shows as failed and deletes without
+  calling agent37: its instance there is deleted on agent37 itself.
 - **The stack update is done** (2026-12-06, 11:07-11:12 UTC, UPDATE_COMPLETE, from main's
   template with `ImageTag` the running 3ef54d3fa and `SystemDbConnections=7`). Deploys were paused
   for it and back on at 11:14. It changed, with nothing stateful replaced or removed:
@@ -64,6 +68,24 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **A deploy and a stack update at once** (2026-12-10, 31692c858, issue #2309). The stack update
+  for #2302 (agent37 removed) ran while 31692c858 swapped: it took the agent37 secret out of the
+  task execution role and began rolling `rolld` onto its new revision (08:38 UTC). The swap's watch
+  saw a node stop and rolled back, and the rollback put the old revision, `roll-cloud:574`, back
+  over the stack's (08:42). That revision still names `roll-cloud/agent37-api-key`, which the role
+  could no longer read (`AccessDeniedException` on GetSecretValue), so none of its new tasks could
+  start, until ECS's circuit breaker went back to the three that already ran (08:51). Those keep
+  serving 9e699967a, but no node of their revision can be replaced. Deploys had been paused for
+  the update (`deploy.yml` disabled, b268b831d's waiting run cancelled at 08:36; the five before it
+  were superseded), but 31692c858's deploy was already past its preflight. Now a rollback undoes only what its deploy
+  put on the service (`$STATE.ours`), a deploy waits while the stack is `*_IN_PROGRESS`, and a
+  deploy builds its revision from the family's newest one that differs from the tasks' in more
+  than the image (the stack's), replacing the tasks instead of swapping (#2312). With #2312 on
+  main and deploys back on (09:57 UTC), three merges in a row deployed on their own: 2e53c74a7
+  (11:24), bed4cd24f (11:36) and 7ebd270d6 (12:55) swapped, and c372a240e between them (docs
+  only, the same build) found it live. No swap found a newer revision of
+  another shape, so the tasks run the stack's own revision, or the update was rolled back (its
+  revision no longer ACTIVE): which one is for `deploy.sh status` with AWS credentials to say.
 - **Swaps failed on a node still starting** (2026-12-10, bd29e8400 and 6b39ac01d, issue #2266):
   after b1d81992d's swap let scaling go (01:35 UTC), the service scaled out, and its new task was
   still PROVISIONING (no instance yet) when the next deploys began their swaps (01:44, 01:46).
@@ -220,9 +242,10 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
 - Parameters are listed at the top of the template: instance types, Spot mix, node counts, alarm
   thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot` and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
-  pull it; empty runs no sandboxes), or `Agent37Template` for sandboxes as agent37 instances
-  instead: the workspace template made from the same Dockerfile built for amd64, once
-  `roll-cloud/agent37-api-key` holds the API key (docs/code/agents.md, "Sandboxes"). The
+  pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
+  `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by
+  digest, once `roll-cloud/machines-api-key` holds a tenant API key (`MachinesUrl` is the service,
+  `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). The
   defaults are the testing size in docs/cloud/README.md, "Cost".
 - roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
   `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`
@@ -472,7 +495,8 @@ once.
 ### Stack updates
 
 The pipeline registers task definition revisions outside CloudFormation. When you update the
-stack, pass the tag that is running, or CloudFormation deploys the tag it last knew:
+stack, pause deploys first (`gh workflow disable deploy.yml`, and let a deploy already running
+finish; turn them back on after), and pass the tag that is running, or CloudFormation deploys the tag it last knew:
 
 ```sh
 aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
@@ -484,7 +508,10 @@ aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
 Parameters you don't name keep their values. A change to the task definition (environment,
 sizes) rolls the fleet one node at a time, like a deploy, but without a canary. The isolated-work
 templates take their `fetch` image from `ImageTag` too, so a stack update moves them to the
-running tag's `fetch-<tag>`; deploys don't touch them.
+running tag's `fetch-<tag>`; deploys don't touch them. A deploy waits while the stack is
+updating, its rollback never puts back a revision over one it didn't set (the stack's), and the
+next deploy builds from the stack's newest revision when the tasks still run an older one, so a
+stack update's change reaches the nodes even if a deploy got in its way.
 
 ## Scaling
 

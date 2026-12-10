@@ -9,6 +9,7 @@ import {
   Info,
   Link2,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
   X,
@@ -20,7 +21,6 @@ import {
   baseName,
   formatDate,
   storageApi,
-  uploadObject,
   type Bucket,
   type ObjectInfo,
   type ObjectSummary,
@@ -30,19 +30,9 @@ import { sessionDownload, storageHeaders } from "@/lib/storage-session";
 import { Drawer, iconBtn, LoadMore, Section, Spinner } from "../tasks/ui";
 import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
 import { Progress, Segmented } from "./shared";
+import { cancelUpload, clearUploads, enqueue as enqueueUploads, retryUpload, useUploads, type Upload as QueuedUpload } from "@/lib/upload-queue";
 
 const PAGE = 200;
-const UPLOAD_CONCURRENCY = 3;
-
-interface Upload {
-  id: number;
-  key: string;
-  file: File;
-  loaded: number;
-  total: number;
-  state: "queued" | "uploading" | "done" | "error";
-  error?: string;
-}
 
 /** A file and the path it was dropped under (folder drops keep their structure). */
 type Picked = { file: File; path: string };
@@ -84,7 +74,8 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [detail, setDetail] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [uploads, setUploads] = useState<Upload[]>([]);
+  // Kept outside this page (lib/upload-queue.ts): another tab of the bucket doesn't drop them.
+  const uploads = useUploads(bucket.name);
   const [deleting, setDeleting] = useState<{ keys?: string[]; prefix?: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [newFolder, setNewFolder] = useState<string | null>(null);
@@ -92,7 +83,6 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
   const [showVersions, setShowVersions] = useState(false);
   const [versionsTick, setVersionsTick] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
-  const nextId = useRef(0);
   const { copied, copy } = useCopy();
 
   const setPrefix = (p: string) => {
@@ -140,39 +130,8 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
     onChanged();
   }, [load, onChanged]);
 
-  // Upload queue: a few at a time, reload once the batch is done.
-  const enqueue = (picked: Picked[]) => {
-    if (picked.length === 0) return;
-    setUploads((u) => [
-      ...u.filter((x) => x.state !== "done"),
-      ...picked.map(({ file, path }) => ({
-        id: nextId.current++,
-        key: prefix + path,
-        file,
-        loaded: 0,
-        total: file.size,
-        state: "queued" as const,
-      })),
-    ]);
-  };
-
-  useEffect(() => {
-    const active = uploads.filter((u) => u.state === "uploading").length;
-    const queued = uploads.filter((u) => u.state === "queued");
-    if (active >= UPLOAD_CONCURRENCY || queued.length === 0) return;
-    for (const up of queued.slice(0, UPLOAD_CONCURRENCY - active)) {
-      setUploads((u) => u.map((x) => (x.id === up.id ? { ...x, state: "uploading" } : x)));
-      uploadObject(bucket.name, up.key, up.file, (loaded, total) =>
-        setUploads((u) => u.map((x) => (x.id === up.id ? { ...x, loaded, total } : x))),
-      ).then(
-        () => setUploads((u) => u.map((x) => (x.id === up.id ? { ...x, state: "done", loaded: x.total } : x))),
-        (e) =>
-          setUploads((u) =>
-            u.map((x) => (x.id === up.id ? { ...x, state: "error", error: e instanceof Error ? e.message : String(e) } : x)),
-          ),
-      );
-    }
-  }, [uploads, bucket.name]);
+  // Upload queue (lib/upload-queue.ts): a few at a time; the listing reloads once the batch is done.
+  const enqueue = (picked: Picked[]) => enqueueUploads(bucket.name, picked.map(({ file, path }) => ({ file, key: prefix + path })));
 
   const pending = uploads.some((u) => u.state === "queued" || u.state === "uploading");
   const wasPending = useRef(false);
@@ -527,7 +486,7 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
         )}
       </section>
 
-      {uploads.length > 0 && <Uploads uploads={uploads} onClear={() => setUploads((u) => u.filter((x) => x.state === "queued" || x.state === "uploading"))} />}
+      {uploads.length > 0 && <Uploads uploads={uploads} onClear={() => clearUploads(bucket.name)} />}
 
       {detail && (
         <ObjectDrawer
@@ -727,11 +686,13 @@ function ListSkeleton() {
   );
 }
 
-function Uploads({ uploads, onClear }: { uploads: Upload[]; onClear: () => void }) {
+function Uploads({ uploads, onClear }: { uploads: QueuedUpload[]; onClear: () => void }) {
   const done = uploads.filter((u) => u.state === "done").length;
   const failed = uploads.filter((u) => u.state === "error").length;
-  const total = uploads.reduce((s, u) => s + u.total, 0);
-  const loaded = uploads.reduce((s, u) => s + (u.state === "done" ? u.total : u.loaded), 0);
+  const cancelled = uploads.filter((u) => u.state === "cancelled").length;
+  const counted = uploads.filter((u) => u.state !== "cancelled");
+  const total = counted.reduce((s, u) => s + u.total, 0);
+  const loaded = counted.reduce((s, u) => s + (u.state === "done" ? u.total : u.loaded), 0);
   const running = uploads.some((u) => u.state === "queued" || u.state === "uploading");
   return (
     <section className={`${panel} rise`}>
@@ -741,6 +702,7 @@ function Uploads({ uploads, onClear }: { uploads: Upload[]; onClear: () => void 
           <span className="font-mono text-[12px] font-normal text-subtle">
             {done}/{uploads.length}
             {failed > 0 && <span className="text-danger"> · {failed} failed</span>}
+            {cancelled > 0 && <span> · {cancelled} cancelled</span>}
           </span>
         </p>
         <span className="ml-auto font-mono text-[11px] text-subtle">
@@ -757,9 +719,19 @@ function Uploads({ uploads, onClear }: { uploads: Upload[]; onClear: () => void 
           <li key={u.id} className="space-y-1.5 px-4 py-2">
             <div className="flex items-center gap-3 text-[12px]">
               <span title={u.key} className="min-w-0 flex-1 truncate font-mono">{u.key}</span>
-              <span className={`shrink-0 font-mono text-[11px] ${u.state === "error" ? "text-danger" : "text-subtle"}`}>
-                {u.state === "error" ? u.error : u.state === "done" ? formatBytes(u.total) : u.state === "queued" ? "queued" : `${Math.floor((u.loaded / Math.max(1, u.total)) * 100)}%`}
+              <span title={u.state === "error" ? u.error : undefined} className={`min-w-0 shrink truncate font-mono text-[11px] ${u.state === "error" ? "text-danger" : "text-subtle"}`}>
+                {u.state === "error" ? u.error : u.state === "done" ? formatBytes(u.total) : u.state === "queued" ? "queued" : u.state === "cancelled" ? "cancelled" : `${Math.floor((u.loaded / Math.max(1, u.total)) * 100)}%`}
               </span>
+              {(u.state === "queued" || u.state === "uploading") && (
+                <button type="button" onClick={() => cancelUpload(u.id)} className={iconBtn} aria-label={`Cancel ${u.key}`} title="Cancel">
+                  <X className="size-3.5" />
+                </button>
+              )}
+              {(u.state === "error" || u.state === "cancelled") && (
+                <button type="button" onClick={() => retryUpload(u.id)} className={iconBtn} aria-label={`Try ${u.key} again`} title="Try again">
+                  <RotateCcw className="size-3.5" />
+                </button>
+              )}
             </div>
             {u.state === "uploading" && <Progress value={u.loaded / Math.max(1, u.total)} />}
           </li>

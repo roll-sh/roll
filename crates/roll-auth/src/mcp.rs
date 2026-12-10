@@ -3,6 +3,9 @@
 //! `MCP-Protocol-Version` header) names this revision, and is served on its own, with no
 //! `initialize` and no session. This is what such a request must carry, and what every answer to
 //! one carries, so the two servers can't disagree about the revision.
+//!
+//! Also the argument errors both servers answer ([`wrong_type`], [`check_types`]): a value of the
+//! wrong type says so rather than "is required".
 
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
@@ -23,6 +26,73 @@ const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can
 /// change, so a minute.
 const LIST_TTL_MS: u64 = 60_000;
+
+/// The longest string an argument error quotes back.
+const ECHO_MAX: usize = 32;
+
+/// Whether `v` is of JSON Schema type `ty` (an integer is a number with no fraction, `1.0` too).
+/// A type roll doesn't check passes.
+fn is_type(ty: &str, v: &Value) -> bool {
+    match ty {
+        "string" => v.is_string(),
+        "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+fn a_type(ty: &str) -> String {
+    match ty {
+        "integer" | "object" | "array" => format!("an {ty}"),
+        _ => format!("a {ty}"),
+    }
+}
+
+/// The error for argument `name` given `v` where the schema wants `want` (one type, or a list of
+/// them: `["string", "null"]`), or `None` when it fits: "change must be a string (got a number:
+/// 1)". The value is quoted only when it's a number, a boolean, or a short string that doesn't
+/// look like a credential, and never for an argument named like a secret
+/// ([`crate::credentials::secret_name`]): "got a number".
+pub fn wrong_type(name: &str, want: &Value, v: &Value, product: &str) -> Option<String> {
+    let wants: Vec<&str> = match want {
+        Value::String(t) => vec![t.as_str()],
+        Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    if wants.is_empty() || wants.iter().any(|t| is_type(t, v)) {
+        return None;
+    }
+    let wanted: Vec<String> = wants.iter().filter(|t| **t != "null").map(|t| a_type(t)).collect();
+    let got = match v {
+        Value::String(_) => "a string",
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "a boolean",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+        Value::Null => "null",
+    };
+    let echo = match v {
+        _ if crate::credentials::secret_name(name, product) => None,
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        Value::String(s) if s.len() <= ECHO_MAX && !s.chars().any(char::is_control) && crate::credentials::kind_in(s).is_none() => Some(v.to_string()),
+        _ => None,
+    };
+    let echo = echo.map(|e| format!(": {e}")).unwrap_or_default();
+    Some(format!("{name} must be {} (got {got}{echo})", wanted.join(" or ")))
+}
+
+/// The first argument in `args` whose type its tool's `inputSchema` doesn't allow
+/// ([`wrong_type`]). Absent and null arguments are left to the tool (null is how a client leaves
+/// one out).
+pub fn check_types(schema: &Value, args: &Value, product: &str) -> Option<String> {
+    let props = schema["properties"].as_object()?;
+    let args = args.as_object()?;
+    args.iter().filter(|(_, v)| !v.is_null()).find_map(|(k, v)| wrong_type(k, props.get(k)?.get("type")?, v, product))
+}
 
 /// The version a modern request names in its `_meta`, if it's one.
 pub fn version(msg: &Value) -> Option<&str> {

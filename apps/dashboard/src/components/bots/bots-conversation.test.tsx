@@ -72,6 +72,6 @@ describe("a turn held on its budget", () => {
     // The line says why; opened, the turn offers raising it.
     const line = screen.getByRole("button", { name: /has used its \$50\.00 for December/ });
     if (line.getAttribute("aria-expanded") === "false") await userEvent.click(line);
-    expect(await screen.findByRole("link", { name: "Raise the budget" })).toHaveAttribute("href", "/app/bots/acme/rev?settings=advanced");
+    expect(await screen.findByRole("link", { name: "Raise the budget" })).toHaveAttribute("href", "/dashboard/bots/acme/rev?settings=advanced");
   });
 });

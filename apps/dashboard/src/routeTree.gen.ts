@@ -15,16 +15,16 @@ import { Route as FeedRouteImport } from './routes/feed'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
-import { Route as AppIndexRouteImport } from './routes/app/index'
-import { Route as AppAccountRouteImport } from './routes/app/account'
-import { Route as AppChatLinkRouteImport } from './routes/app/chat-link'
-import { Route as AppClientErrorsRouteImport } from './routes/app/client-errors'
-import { Route as AppDatabasesRouteImport } from './routes/app/databases'
-import { Route as AppDeployRouteImport } from './routes/app/deploy'
-import { Route as AppInvitesRouteImport } from './routes/app/invites'
-import { Route as AppPeopleRouteImport } from './routes/app/people'
-import { Route as AppStreamsRouteImport } from './routes/app/streams'
-import { Route as AppTasksRouteImport } from './routes/app/tasks'
+import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
+import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
+import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
+import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/client-errors'
+import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
+import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
+import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
+import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
+import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
+import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
@@ -40,72 +40,73 @@ import { Route as OwnerRepoQueueRouteImport } from './routes/$owner/$repo/queue'
 import { Route as OwnerRepoSearchRouteImport } from './routes/$owner/$repo/search'
 import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
 import { Route as OwnerAtChar123handleChar125IndexRouteImport } from './routes/$owner/@{$handle}/index'
-import { Route as AppAccessIndexRouteImport } from './routes/app/access/index'
-import { Route as AppAccessApprovalsRouteImport } from './routes/app/access/approvals'
-import { Route as AppAccessAuditRouteImport } from './routes/app/access/audit'
-import { Route as AppAccessNewRouteImport } from './routes/app/access/new'
-import { Route as AppAgentsIndexRouteImport } from './routes/app/agents/index'
-import { Route as AppAgentsConnectRouteImport } from './routes/app/agents/connect'
-import { Route as AppAgentsSharesRouteImport } from './routes/app/agents/shares'
-import { Route as AppAppsIndexRouteImport } from './routes/app/apps/index'
-import { Route as AppAppsIdRouteImport } from './routes/app/apps/$id'
-import { Route as AppAppsAlertsRouteImport } from './routes/app/apps/alerts'
-import { Route as AppAppsVisitRouteImport } from './routes/app/apps/visit'
-import { Route as AppBotsInboxRouteImport } from './routes/app/bots/inbox'
-import { Route as AppBotsNewRouteImport } from './routes/app/bots/new'
-import { Route as AppBotsSettingsRouteImport } from './routes/app/bots/settings'
-import { Route as AppCodeIndexRouteImport } from './routes/app/code/index'
-import { Route as AppNosqlIndexRouteImport } from './routes/app/nosql/index'
-import { Route as AppNosqlIdRouteImport } from './routes/app/nosql/$id'
-import { Route as AppOrgsNewRouteImport } from './routes/app/orgs/new'
-import { Route as AppPreviewsNoteRouteImport } from './routes/app/previews/note'
-import { Route as AppPreviewsVisitRouteImport } from './routes/app/previews/visit'
-import { Route as AppProjectsIdRouteImport } from './routes/app/projects/$id'
-import { Route as AppQueuesIndexRouteImport } from './routes/app/queues/index'
-import { Route as AppQueuesConnectionsRouteImport } from './routes/app/queues/connections'
-import { Route as AppQueuesExchangesRouteImport } from './routes/app/queues/exchanges'
-import { Route as AppQueuesMigrateRouteImport } from './routes/app/queues/migrate'
-import { Route as AppQueuesPoliciesRouteImport } from './routes/app/queues/policies'
-import { Route as AppQueuesUsageRouteImport } from './routes/app/queues/usage'
-import { Route as AppQueuesUsersRouteImport } from './routes/app/queues/users'
-import { Route as AppQueuesVhostsRouteImport } from './routes/app/queues/vhosts'
-import { Route as AppRedisIndexRouteImport } from './routes/app/redis/index'
-import { Route as AppRedisIdRouteImport } from './routes/app/redis/$id'
-import { Route as AppSearchIndexRouteImport } from './routes/app/search/index'
-import { Route as AppSearchIdRouteImport } from './routes/app/search/$id'
-import { Route as AppSettingsBillingRouteImport } from './routes/app/settings/billing'
-import { Route as AppStorageIndexRouteImport } from './routes/app/storage/index'
-import { Route as AppStorageBucketRouteImport } from './routes/app/storage/$bucket'
+import { Route as DashboardAccessIndexRouteImport } from './routes/dashboard/access/index'
+import { Route as DashboardAccessApprovalsRouteImport } from './routes/dashboard/access/approvals'
+import { Route as DashboardAccessAuditRouteImport } from './routes/dashboard/access/audit'
+import { Route as DashboardAccessNewRouteImport } from './routes/dashboard/access/new'
+import { Route as DashboardAgentsIndexRouteImport } from './routes/dashboard/agents/index'
+import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
+import { Route as DashboardAgentsSharesRouteImport } from './routes/dashboard/agents/shares'
+import { Route as DashboardAppsIndexRouteImport } from './routes/dashboard/apps/index'
+import { Route as DashboardAppsIdRouteImport } from './routes/dashboard/apps/$id'
+import { Route as DashboardAppsAlertsRouteImport } from './routes/dashboard/apps/alerts'
+import { Route as DashboardAppsVisitRouteImport } from './routes/dashboard/apps/visit'
+import { Route as DashboardBotsInboxRouteImport } from './routes/dashboard/bots/inbox'
+import { Route as DashboardBotsNewRouteImport } from './routes/dashboard/bots/new'
+import { Route as DashboardBotsSettingsRouteImport } from './routes/dashboard/bots/settings'
+import { Route as DashboardCodeIndexRouteImport } from './routes/dashboard/code/index'
+import { Route as DashboardNosqlIndexRouteImport } from './routes/dashboard/nosql/index'
+import { Route as DashboardNosqlIdRouteImport } from './routes/dashboard/nosql/$id'
+import { Route as DashboardOrgsNewRouteImport } from './routes/dashboard/orgs/new'
+import { Route as DashboardPreviewsNoteRouteImport } from './routes/dashboard/previews/note'
+import { Route as DashboardPreviewsVisitRouteImport } from './routes/dashboard/previews/visit'
+import { Route as DashboardProjectsIdRouteImport } from './routes/dashboard/projects/$id'
+import { Route as DashboardQueuesIndexRouteImport } from './routes/dashboard/queues/index'
+import { Route as DashboardQueuesConnectionsRouteImport } from './routes/dashboard/queues/connections'
+import { Route as DashboardQueuesExchangesRouteImport } from './routes/dashboard/queues/exchanges'
+import { Route as DashboardQueuesMigrateRouteImport } from './routes/dashboard/queues/migrate'
+import { Route as DashboardQueuesPoliciesRouteImport } from './routes/dashboard/queues/policies'
+import { Route as DashboardQueuesUsageRouteImport } from './routes/dashboard/queues/usage'
+import { Route as DashboardQueuesUsersRouteImport } from './routes/dashboard/queues/users'
+import { Route as DashboardQueuesVhostsRouteImport } from './routes/dashboard/queues/vhosts'
+import { Route as DashboardRedisIndexRouteImport } from './routes/dashboard/redis/index'
+import { Route as DashboardRedisIdRouteImport } from './routes/dashboard/redis/$id'
+import { Route as DashboardSearchIndexRouteImport } from './routes/dashboard/search/index'
+import { Route as DashboardSearchIdRouteImport } from './routes/dashboard/search/$id'
+import { Route as DashboardSettingsBillingRouteImport } from './routes/dashboard/settings/billing'
+import { Route as DashboardStorageIndexRouteImport } from './routes/dashboard/storage/index'
+import { Route as DashboardStorageBucketRouteImport } from './routes/dashboard/storage/$bucket'
 import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
 import { Route as OwnerRepoChangesIndexRouteImport } from './routes/$owner/$repo/changes/index'
 import { Route as OwnerRepoChangesNumberRouteImport } from './routes/$owner/$repo/changes/$number'
 import { Route as OwnerRepoChangesetIdRouteImport } from './routes/$owner/$repo/changeset/$id'
 import { Route as OwnerRepoCiIndexRouteImport } from './routes/$owner/$repo/ci/index'
 import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/$number'
+import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits/index'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
 import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/work/$number'
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
 import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$id/opengraph-image'
-import { Route as AppAccessTokensIdRouteImport } from './routes/app/access/tokens.$id'
-import { Route as AppOrgsOrgBillingRouteImport } from './routes/app/orgs/$org/billing'
-import { Route as AppProjectsIdLogsRouteImport } from './routes/app/projects/$id/logs'
-import { Route as AppProjectsIdMembersRouteImport } from './routes/app/projects/$id/members'
-import { Route as AppProjectsIdMetricsRouteImport } from './routes/app/projects/$id/metrics'
-import { Route as AppProjectsIdPreviewsRouteImport } from './routes/app/projects/$id/previews'
-import { Route as AppProjectsIdSecretsRouteImport } from './routes/app/projects/$id_/secrets'
-import { Route as AppQueuesQueuesIndexRouteImport } from './routes/app/queues/queues/index'
-import { Route as AppStorageChar91Char93AccountsRouteImport } from './routes/app/storage/[-]/accounts'
-import { Route as AppStorageChar91Char93ApiRouteImport } from './routes/app/storage/[-]/api'
-import { Route as AppStorageChar91Char93IamRouteImport } from './routes/app/storage/[-]/iam'
-import { Route as AppStorageChar91Char93SigninRouteImport } from './routes/app/storage/[-]/signin'
+import { Route as DashboardAccessTokensIdRouteImport } from './routes/dashboard/access/tokens.$id'
+import { Route as DashboardOrgsOrgBillingRouteImport } from './routes/dashboard/orgs/$org/billing'
+import { Route as DashboardProjectsIdLogsRouteImport } from './routes/dashboard/projects/$id/logs'
+import { Route as DashboardProjectsIdMembersRouteImport } from './routes/dashboard/projects/$id/members'
+import { Route as DashboardProjectsIdMetricsRouteImport } from './routes/dashboard/projects/$id/metrics'
+import { Route as DashboardProjectsIdPreviewsRouteImport } from './routes/dashboard/projects/$id/previews'
+import { Route as DashboardProjectsIdSecretsRouteImport } from './routes/dashboard/projects/$id_/secrets'
+import { Route as DashboardQueuesQueuesIndexRouteImport } from './routes/dashboard/queues/queues/index'
+import { Route as DashboardStorageChar91Char93AccountsRouteImport } from './routes/dashboard/storage/[-]/accounts'
+import { Route as DashboardStorageChar91Char93ApiRouteImport } from './routes/dashboard/storage/[-]/api'
+import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/dashboard/storage/[-]/iam'
+import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
-import { Route as AppBotsOwnerHandleIndexRouteImport } from './routes/app/bots/$owner/$handle/index'
-import { Route as AppQueuesQueuesVhostNameRouteImport } from './routes/app/queues/queues/$vhost/$name'
-import { Route as AppBotsOwnerHandleGoalsWorkRouteImport } from './routes/app/bots/$owner/$handle/goals/$work'
-import { Route as AppBotsOwnerHandleSessionsIdRouteImport } from './routes/app/bots/$owner/$handle/sessions/$id'
+import { Route as DashboardBotsOwnerHandleIndexRouteImport } from './routes/dashboard/bots/$owner/$handle/index'
+import { Route as DashboardQueuesQueuesVhostNameRouteImport } from './routes/dashboard/queues/queues/$vhost/$name'
+import { Route as DashboardBotsOwnerHandleGoalsWorkRouteImport } from './routes/dashboard/bots/$owner/$handle/goals/$work'
+import { Route as DashboardBotsOwnerHandleSessionsIdRouteImport } from './routes/dashboard/bots/$owner/$handle/sessions/$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -137,54 +138,54 @@ const OwnerRepoRouteRoute = OwnerRepoRouteRouteImport.update({
   path: '/$owner/$repo',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppIndexRoute = AppIndexRouteImport.update({
-  id: '/app/',
-  path: '/app/',
+const DashboardIndexRoute = DashboardIndexRouteImport.update({
+  id: '/dashboard/',
+  path: '/dashboard/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAccountRoute = AppAccountRouteImport.update({
-  id: '/app/account',
-  path: '/app/account',
+const DashboardAccountRoute = DashboardAccountRouteImport.update({
+  id: '/dashboard/account',
+  path: '/dashboard/account',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppChatLinkRoute = AppChatLinkRouteImport.update({
-  id: '/app/chat-link',
-  path: '/app/chat-link',
+const DashboardChatLinkRoute = DashboardChatLinkRouteImport.update({
+  id: '/dashboard/chat-link',
+  path: '/dashboard/chat-link',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppClientErrorsRoute = AppClientErrorsRouteImport.update({
-  id: '/app/client-errors',
-  path: '/app/client-errors',
+const DashboardClientErrorsRoute = DashboardClientErrorsRouteImport.update({
+  id: '/dashboard/client-errors',
+  path: '/dashboard/client-errors',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppDatabasesRoute = AppDatabasesRouteImport.update({
-  id: '/app/databases',
-  path: '/app/databases',
+const DashboardDatabasesRoute = DashboardDatabasesRouteImport.update({
+  id: '/dashboard/databases',
+  path: '/dashboard/databases',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppDeployRoute = AppDeployRouteImport.update({
-  id: '/app/deploy',
-  path: '/app/deploy',
+const DashboardDeployRoute = DashboardDeployRouteImport.update({
+  id: '/dashboard/deploy',
+  path: '/dashboard/deploy',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppInvitesRoute = AppInvitesRouteImport.update({
-  id: '/app/invites',
-  path: '/app/invites',
+const DashboardInvitesRoute = DashboardInvitesRouteImport.update({
+  id: '/dashboard/invites',
+  path: '/dashboard/invites',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppPeopleRoute = AppPeopleRouteImport.update({
-  id: '/app/people',
-  path: '/app/people',
+const DashboardPeopleRoute = DashboardPeopleRouteImport.update({
+  id: '/dashboard/people',
+  path: '/dashboard/people',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppStreamsRoute = AppStreamsRouteImport.update({
-  id: '/app/streams',
-  path: '/app/streams',
+const DashboardStreamsRoute = DashboardStreamsRouteImport.update({
+  id: '/dashboard/streams',
+  path: '/dashboard/streams',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppTasksRoute = AppTasksRouteImport.update({
-  id: '/app/tasks',
-  path: '/app/tasks',
+const DashboardTasksRoute = DashboardTasksRouteImport.update({
+  id: '/dashboard/tasks',
+  path: '/dashboard/tasks',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
@@ -263,184 +264,188 @@ const OwnerAtChar123handleChar125IndexRoute =
     path: '/$owner/@{$handle}/',
     getParentRoute: () => rootRouteImport,
   } as any)
-const AppAccessIndexRoute = AppAccessIndexRouteImport.update({
-  id: '/app/access/',
-  path: '/app/access/',
+const DashboardAccessIndexRoute = DashboardAccessIndexRouteImport.update({
+  id: '/dashboard/access/',
+  path: '/dashboard/access/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAccessApprovalsRoute = AppAccessApprovalsRouteImport.update({
-  id: '/app/access/approvals',
-  path: '/app/access/approvals',
+const DashboardAccessApprovalsRoute =
+  DashboardAccessApprovalsRouteImport.update({
+    id: '/dashboard/access/approvals',
+    path: '/dashboard/access/approvals',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardAccessAuditRoute = DashboardAccessAuditRouteImport.update({
+  id: '/dashboard/access/audit',
+  path: '/dashboard/access/audit',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAccessAuditRoute = AppAccessAuditRouteImport.update({
-  id: '/app/access/audit',
-  path: '/app/access/audit',
+const DashboardAccessNewRoute = DashboardAccessNewRouteImport.update({
+  id: '/dashboard/access/new',
+  path: '/dashboard/access/new',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAccessNewRoute = AppAccessNewRouteImport.update({
-  id: '/app/access/new',
-  path: '/app/access/new',
+const DashboardAgentsIndexRoute = DashboardAgentsIndexRouteImport.update({
+  id: '/dashboard/agents/',
+  path: '/dashboard/agents/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAgentsIndexRoute = AppAgentsIndexRouteImport.update({
-  id: '/app/agents/',
-  path: '/app/agents/',
+const DashboardAgentsConnectRoute = DashboardAgentsConnectRouteImport.update({
+  id: '/dashboard/agents/connect',
+  path: '/dashboard/agents/connect',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAgentsConnectRoute = AppAgentsConnectRouteImport.update({
-  id: '/app/agents/connect',
-  path: '/app/agents/connect',
+const DashboardAgentsSharesRoute = DashboardAgentsSharesRouteImport.update({
+  id: '/dashboard/agents/shares',
+  path: '/dashboard/agents/shares',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAgentsSharesRoute = AppAgentsSharesRouteImport.update({
-  id: '/app/agents/shares',
-  path: '/app/agents/shares',
+const DashboardAppsIndexRoute = DashboardAppsIndexRouteImport.update({
+  id: '/dashboard/apps/',
+  path: '/dashboard/apps/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAppsIndexRoute = AppAppsIndexRouteImport.update({
-  id: '/app/apps/',
-  path: '/app/apps/',
+const DashboardAppsIdRoute = DashboardAppsIdRouteImport.update({
+  id: '/dashboard/apps/$id',
+  path: '/dashboard/apps/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAppsIdRoute = AppAppsIdRouteImport.update({
-  id: '/app/apps/$id',
-  path: '/app/apps/$id',
+const DashboardAppsAlertsRoute = DashboardAppsAlertsRouteImport.update({
+  id: '/dashboard/apps/alerts',
+  path: '/dashboard/apps/alerts',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAppsAlertsRoute = AppAppsAlertsRouteImport.update({
-  id: '/app/apps/alerts',
-  path: '/app/apps/alerts',
+const DashboardAppsVisitRoute = DashboardAppsVisitRouteImport.update({
+  id: '/dashboard/apps/visit',
+  path: '/dashboard/apps/visit',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAppsVisitRoute = AppAppsVisitRouteImport.update({
-  id: '/app/apps/visit',
-  path: '/app/apps/visit',
+const DashboardBotsInboxRoute = DashboardBotsInboxRouteImport.update({
+  id: '/dashboard/bots/inbox',
+  path: '/dashboard/bots/inbox',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppBotsInboxRoute = AppBotsInboxRouteImport.update({
-  id: '/app/bots/inbox',
-  path: '/app/bots/inbox',
+const DashboardBotsNewRoute = DashboardBotsNewRouteImport.update({
+  id: '/dashboard/bots/new',
+  path: '/dashboard/bots/new',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppBotsNewRoute = AppBotsNewRouteImport.update({
-  id: '/app/bots/new',
-  path: '/app/bots/new',
+const DashboardBotsSettingsRoute = DashboardBotsSettingsRouteImport.update({
+  id: '/dashboard/bots/settings',
+  path: '/dashboard/bots/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppBotsSettingsRoute = AppBotsSettingsRouteImport.update({
-  id: '/app/bots/settings',
-  path: '/app/bots/settings',
+const DashboardCodeIndexRoute = DashboardCodeIndexRouteImport.update({
+  id: '/dashboard/code/',
+  path: '/dashboard/code/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppCodeIndexRoute = AppCodeIndexRouteImport.update({
-  id: '/app/code/',
-  path: '/app/code/',
+const DashboardNosqlIndexRoute = DashboardNosqlIndexRouteImport.update({
+  id: '/dashboard/nosql/',
+  path: '/dashboard/nosql/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppNosqlIndexRoute = AppNosqlIndexRouteImport.update({
-  id: '/app/nosql/',
-  path: '/app/nosql/',
+const DashboardNosqlIdRoute = DashboardNosqlIdRouteImport.update({
+  id: '/dashboard/nosql/$id',
+  path: '/dashboard/nosql/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppNosqlIdRoute = AppNosqlIdRouteImport.update({
-  id: '/app/nosql/$id',
-  path: '/app/nosql/$id',
+const DashboardOrgsNewRoute = DashboardOrgsNewRouteImport.update({
+  id: '/dashboard/orgs/new',
+  path: '/dashboard/orgs/new',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppOrgsNewRoute = AppOrgsNewRouteImport.update({
-  id: '/app/orgs/new',
-  path: '/app/orgs/new',
+const DashboardPreviewsNoteRoute = DashboardPreviewsNoteRouteImport.update({
+  id: '/dashboard/previews/note',
+  path: '/dashboard/previews/note',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppPreviewsNoteRoute = AppPreviewsNoteRouteImport.update({
-  id: '/app/previews/note',
-  path: '/app/previews/note',
+const DashboardPreviewsVisitRoute = DashboardPreviewsVisitRouteImport.update({
+  id: '/dashboard/previews/visit',
+  path: '/dashboard/previews/visit',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppPreviewsVisitRoute = AppPreviewsVisitRouteImport.update({
-  id: '/app/previews/visit',
-  path: '/app/previews/visit',
+const DashboardProjectsIdRoute = DashboardProjectsIdRouteImport.update({
+  id: '/dashboard/projects/$id',
+  path: '/dashboard/projects/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppProjectsIdRoute = AppProjectsIdRouteImport.update({
-  id: '/app/projects/$id',
-  path: '/app/projects/$id',
+const DashboardQueuesIndexRoute = DashboardQueuesIndexRouteImport.update({
+  id: '/dashboard/queues/',
+  path: '/dashboard/queues/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesIndexRoute = AppQueuesIndexRouteImport.update({
-  id: '/app/queues/',
-  path: '/app/queues/',
+const DashboardQueuesConnectionsRoute =
+  DashboardQueuesConnectionsRouteImport.update({
+    id: '/dashboard/queues/connections',
+    path: '/dashboard/queues/connections',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardQueuesExchangesRoute =
+  DashboardQueuesExchangesRouteImport.update({
+    id: '/dashboard/queues/exchanges',
+    path: '/dashboard/queues/exchanges',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardQueuesMigrateRoute = DashboardQueuesMigrateRouteImport.update({
+  id: '/dashboard/queues/migrate',
+  path: '/dashboard/queues/migrate',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesConnectionsRoute = AppQueuesConnectionsRouteImport.update({
-  id: '/app/queues/connections',
-  path: '/app/queues/connections',
+const DashboardQueuesPoliciesRoute = DashboardQueuesPoliciesRouteImport.update({
+  id: '/dashboard/queues/policies',
+  path: '/dashboard/queues/policies',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesExchangesRoute = AppQueuesExchangesRouteImport.update({
-  id: '/app/queues/exchanges',
-  path: '/app/queues/exchanges',
+const DashboardQueuesUsageRoute = DashboardQueuesUsageRouteImport.update({
+  id: '/dashboard/queues/usage',
+  path: '/dashboard/queues/usage',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesMigrateRoute = AppQueuesMigrateRouteImport.update({
-  id: '/app/queues/migrate',
-  path: '/app/queues/migrate',
+const DashboardQueuesUsersRoute = DashboardQueuesUsersRouteImport.update({
+  id: '/dashboard/queues/users',
+  path: '/dashboard/queues/users',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesPoliciesRoute = AppQueuesPoliciesRouteImport.update({
-  id: '/app/queues/policies',
-  path: '/app/queues/policies',
+const DashboardQueuesVhostsRoute = DashboardQueuesVhostsRouteImport.update({
+  id: '/dashboard/queues/vhosts',
+  path: '/dashboard/queues/vhosts',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesUsageRoute = AppQueuesUsageRouteImport.update({
-  id: '/app/queues/usage',
-  path: '/app/queues/usage',
+const DashboardRedisIndexRoute = DashboardRedisIndexRouteImport.update({
+  id: '/dashboard/redis/',
+  path: '/dashboard/redis/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesUsersRoute = AppQueuesUsersRouteImport.update({
-  id: '/app/queues/users',
-  path: '/app/queues/users',
+const DashboardRedisIdRoute = DashboardRedisIdRouteImport.update({
+  id: '/dashboard/redis/$id',
+  path: '/dashboard/redis/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppQueuesVhostsRoute = AppQueuesVhostsRouteImport.update({
-  id: '/app/queues/vhosts',
-  path: '/app/queues/vhosts',
+const DashboardSearchIndexRoute = DashboardSearchIndexRouteImport.update({
+  id: '/dashboard/search/',
+  path: '/dashboard/search/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppRedisIndexRoute = AppRedisIndexRouteImport.update({
-  id: '/app/redis/',
-  path: '/app/redis/',
+const DashboardSearchIdRoute = DashboardSearchIdRouteImport.update({
+  id: '/dashboard/search/$id',
+  path: '/dashboard/search/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppRedisIdRoute = AppRedisIdRouteImport.update({
-  id: '/app/redis/$id',
-  path: '/app/redis/$id',
+const DashboardSettingsBillingRoute =
+  DashboardSettingsBillingRouteImport.update({
+    id: '/dashboard/settings/billing',
+    path: '/dashboard/settings/billing',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardStorageIndexRoute = DashboardStorageIndexRouteImport.update({
+  id: '/dashboard/storage/',
+  path: '/dashboard/storage/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppSearchIndexRoute = AppSearchIndexRouteImport.update({
-  id: '/app/search/',
-  path: '/app/search/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppSearchIdRoute = AppSearchIdRouteImport.update({
-  id: '/app/search/$id',
-  path: '/app/search/$id',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppSettingsBillingRoute = AppSettingsBillingRouteImport.update({
-  id: '/app/settings/billing',
-  path: '/app/settings/billing',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppStorageIndexRoute = AppStorageIndexRouteImport.update({
-  id: '/app/storage/',
-  path: '/app/storage/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppStorageBucketRoute = AppStorageBucketRouteImport.update({
-  id: '/app/storage/$bucket',
-  path: '/app/storage/$bucket',
+const DashboardStorageBucketRoute = DashboardStorageBucketRouteImport.update({
+  id: '/dashboard/storage/$bucket',
+  path: '/dashboard/storage/$bucket',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PackagesOwnerSplatRoute = PackagesOwnerSplatRouteImport.update({
@@ -473,6 +478,11 @@ const OwnerRepoCiNumberRoute = OwnerRepoCiNumberRouteImport.update({
   path: '/ci/$number',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoCommitsIndexRoute = OwnerRepoCommitsIndexRouteImport.update({
+  id: '/commits/',
+  path: '/commits/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoCommitsRevRoute = OwnerRepoCommitsRevRouteImport.update({
   id: '/commits/$rev',
   path: '/commits/$rev',
@@ -503,68 +513,73 @@ const AgentsSIdOpengraphImageRoute = AgentsSIdOpengraphImageRouteImport.update({
   path: '/agents/s/$id/opengraph-image',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppAccessTokensIdRoute = AppAccessTokensIdRouteImport.update({
-  id: '/app/access/tokens/$id',
-  path: '/app/access/tokens/$id',
+const DashboardAccessTokensIdRoute = DashboardAccessTokensIdRouteImport.update({
+  id: '/dashboard/access/tokens/$id',
+  path: '/dashboard/access/tokens/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppOrgsOrgBillingRoute = AppOrgsOrgBillingRouteImport.update({
-  id: '/app/orgs/$org/billing',
-  path: '/app/orgs/$org/billing',
+const DashboardOrgsOrgBillingRoute = DashboardOrgsOrgBillingRouteImport.update({
+  id: '/dashboard/orgs/$org/billing',
+  path: '/dashboard/orgs/$org/billing',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AppProjectsIdLogsRoute = AppProjectsIdLogsRouteImport.update({
+const DashboardProjectsIdLogsRoute = DashboardProjectsIdLogsRouteImport.update({
   id: '/logs',
   path: '/logs',
-  getParentRoute: () => AppProjectsIdRoute,
+  getParentRoute: () => DashboardProjectsIdRoute,
 } as any)
-const AppProjectsIdMembersRoute = AppProjectsIdMembersRouteImport.update({
-  id: '/members',
-  path: '/members',
-  getParentRoute: () => AppProjectsIdRoute,
-} as any)
-const AppProjectsIdMetricsRoute = AppProjectsIdMetricsRouteImport.update({
-  id: '/metrics',
-  path: '/metrics',
-  getParentRoute: () => AppProjectsIdRoute,
-} as any)
-const AppProjectsIdPreviewsRoute = AppProjectsIdPreviewsRouteImport.update({
-  id: '/previews',
-  path: '/previews',
-  getParentRoute: () => AppProjectsIdRoute,
-} as any)
-const AppProjectsIdSecretsRoute = AppProjectsIdSecretsRouteImport.update({
-  id: '/app/projects/$id_/secrets',
-  path: '/app/projects/$id/secrets',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppQueuesQueuesIndexRoute = AppQueuesQueuesIndexRouteImport.update({
-  id: '/app/queues/queues/',
-  path: '/app/queues/queues/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppStorageChar91Char93AccountsRoute =
-  AppStorageChar91Char93AccountsRouteImport.update({
-    id: '/app/storage/-/accounts',
-    path: '/app/storage/-/accounts',
+const DashboardProjectsIdMembersRoute =
+  DashboardProjectsIdMembersRouteImport.update({
+    id: '/members',
+    path: '/members',
+    getParentRoute: () => DashboardProjectsIdRoute,
+  } as any)
+const DashboardProjectsIdMetricsRoute =
+  DashboardProjectsIdMetricsRouteImport.update({
+    id: '/metrics',
+    path: '/metrics',
+    getParentRoute: () => DashboardProjectsIdRoute,
+  } as any)
+const DashboardProjectsIdPreviewsRoute =
+  DashboardProjectsIdPreviewsRouteImport.update({
+    id: '/previews',
+    path: '/previews',
+    getParentRoute: () => DashboardProjectsIdRoute,
+  } as any)
+const DashboardProjectsIdSecretsRoute =
+  DashboardProjectsIdSecretsRouteImport.update({
+    id: '/dashboard/projects/$id_/secrets',
+    path: '/dashboard/projects/$id/secrets',
     getParentRoute: () => rootRouteImport,
   } as any)
-const AppStorageChar91Char93ApiRoute =
-  AppStorageChar91Char93ApiRouteImport.update({
-    id: '/app/storage/-/api',
-    path: '/app/storage/-/api',
+const DashboardQueuesQueuesIndexRoute =
+  DashboardQueuesQueuesIndexRouteImport.update({
+    id: '/dashboard/queues/queues/',
+    path: '/dashboard/queues/queues/',
     getParentRoute: () => rootRouteImport,
   } as any)
-const AppStorageChar91Char93IamRoute =
-  AppStorageChar91Char93IamRouteImport.update({
-    id: '/app/storage/-/iam',
-    path: '/app/storage/-/iam',
+const DashboardStorageChar91Char93AccountsRoute =
+  DashboardStorageChar91Char93AccountsRouteImport.update({
+    id: '/dashboard/storage/-/accounts',
+    path: '/dashboard/storage/-/accounts',
     getParentRoute: () => rootRouteImport,
   } as any)
-const AppStorageChar91Char93SigninRoute =
-  AppStorageChar91Char93SigninRouteImport.update({
-    id: '/app/storage/-/signin',
-    path: '/app/storage/-/signin',
+const DashboardStorageChar91Char93ApiRoute =
+  DashboardStorageChar91Char93ApiRouteImport.update({
+    id: '/dashboard/storage/-/api',
+    path: '/dashboard/storage/-/api',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardStorageChar91Char93IamRoute =
+  DashboardStorageChar91Char93IamRouteImport.update({
+    id: '/dashboard/storage/-/iam',
+    path: '/dashboard/storage/-/iam',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardStorageChar91Char93SigninRoute =
+  DashboardStorageChar91Char93SigninRouteImport.update({
+    id: '/dashboard/storage/-/signin',
+    path: '/dashboard/storage/-/signin',
     getParentRoute: () => rootRouteImport,
   } as any)
 const OwnerRepoBlobRevSplatRoute = OwnerRepoBlobRevSplatRouteImport.update({
@@ -577,27 +592,28 @@ const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   path: '/tree/$rev/$',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
-const AppBotsOwnerHandleIndexRoute = AppBotsOwnerHandleIndexRouteImport.update({
-  id: '/app/bots/$owner/$handle/',
-  path: '/app/bots/$owner/$handle/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppQueuesQueuesVhostNameRoute =
-  AppQueuesQueuesVhostNameRouteImport.update({
-    id: '/app/queues/queues/$vhost/$name',
-    path: '/app/queues/queues/$vhost/$name',
+const DashboardBotsOwnerHandleIndexRoute =
+  DashboardBotsOwnerHandleIndexRouteImport.update({
+    id: '/dashboard/bots/$owner/$handle/',
+    path: '/dashboard/bots/$owner/$handle/',
     getParentRoute: () => rootRouteImport,
   } as any)
-const AppBotsOwnerHandleGoalsWorkRoute =
-  AppBotsOwnerHandleGoalsWorkRouteImport.update({
-    id: '/app/bots/$owner/$handle/goals/$work',
-    path: '/app/bots/$owner/$handle/goals/$work',
+const DashboardQueuesQueuesVhostNameRoute =
+  DashboardQueuesQueuesVhostNameRouteImport.update({
+    id: '/dashboard/queues/queues/$vhost/$name',
+    path: '/dashboard/queues/queues/$vhost/$name',
     getParentRoute: () => rootRouteImport,
   } as any)
-const AppBotsOwnerHandleSessionsIdRoute =
-  AppBotsOwnerHandleSessionsIdRouteImport.update({
-    id: '/app/bots/$owner/$handle/sessions/$id',
-    path: '/app/bots/$owner/$handle/sessions/$id',
+const DashboardBotsOwnerHandleGoalsWorkRoute =
+  DashboardBotsOwnerHandleGoalsWorkRouteImport.update({
+    id: '/dashboard/bots/$owner/$handle/goals/$work',
+    path: '/dashboard/bots/$owner/$handle/goals/$work',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardBotsOwnerHandleSessionsIdRoute =
+  DashboardBotsOwnerHandleSessionsIdRouteImport.update({
+    id: '/dashboard/bots/$owner/$handle/sessions/$id',
+    path: '/dashboard/bots/$owner/$handle/sessions/$id',
     getParentRoute: () => rootRouteImport,
   } as any)
 
@@ -607,15 +623,15 @@ export interface FileRoutesByFullPath {
   '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
-  '/app/account': typeof AppAccountRoute
-  '/app/chat-link': typeof AppChatLinkRoute
-  '/app/client-errors': typeof AppClientErrorsRoute
-  '/app/databases': typeof AppDatabasesRoute
-  '/app/deploy': typeof AppDeployRoute
-  '/app/invites': typeof AppInvitesRoute
-  '/app/people': typeof AppPeopleRoute
-  '/app/streams': typeof AppStreamsRoute
-  '/app/tasks': typeof AppTasksRoute
+  '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
+  '/dashboard/client-errors': typeof DashboardClientErrorsRoute
+  '/dashboard/databases': typeof DashboardDatabasesRoute
+  '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
+  '/dashboard/streams': typeof DashboardStreamsRoute
+  '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -623,7 +639,7 @@ export interface FileRoutesByFullPath {
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
-  '/app/': typeof AppIndexRoute
+  '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
@@ -631,45 +647,45 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
-  '/app/access/approvals': typeof AppAccessApprovalsRoute
-  '/app/access/audit': typeof AppAccessAuditRoute
-  '/app/access/new': typeof AppAccessNewRoute
-  '/app/agents/connect': typeof AppAgentsConnectRoute
-  '/app/agents/shares': typeof AppAgentsSharesRoute
-  '/app/apps/$id': typeof AppAppsIdRoute
-  '/app/apps/alerts': typeof AppAppsAlertsRoute
-  '/app/apps/visit': typeof AppAppsVisitRoute
-  '/app/bots/inbox': typeof AppBotsInboxRoute
-  '/app/bots/new': typeof AppBotsNewRoute
-  '/app/bots/settings': typeof AppBotsSettingsRoute
-  '/app/nosql/$id': typeof AppNosqlIdRoute
-  '/app/orgs/new': typeof AppOrgsNewRoute
-  '/app/previews/note': typeof AppPreviewsNoteRoute
-  '/app/previews/visit': typeof AppPreviewsVisitRoute
-  '/app/projects/$id': typeof AppProjectsIdRouteWithChildren
-  '/app/queues/connections': typeof AppQueuesConnectionsRoute
-  '/app/queues/exchanges': typeof AppQueuesExchangesRoute
-  '/app/queues/migrate': typeof AppQueuesMigrateRoute
-  '/app/queues/policies': typeof AppQueuesPoliciesRoute
-  '/app/queues/usage': typeof AppQueuesUsageRoute
-  '/app/queues/users': typeof AppQueuesUsersRoute
-  '/app/queues/vhosts': typeof AppQueuesVhostsRoute
-  '/app/redis/$id': typeof AppRedisIdRoute
-  '/app/search/$id': typeof AppSearchIdRoute
-  '/app/settings/billing': typeof AppSettingsBillingRoute
-  '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
+  '/dashboard/access/audit': typeof DashboardAccessAuditRoute
+  '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
+  '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
+  '/dashboard/apps/$id': typeof DashboardAppsIdRoute
+  '/dashboard/apps/alerts': typeof DashboardAppsAlertsRoute
+  '/dashboard/apps/visit': typeof DashboardAppsVisitRoute
+  '/dashboard/bots/inbox': typeof DashboardBotsInboxRoute
+  '/dashboard/bots/new': typeof DashboardBotsNewRoute
+  '/dashboard/bots/settings': typeof DashboardBotsSettingsRoute
+  '/dashboard/nosql/$id': typeof DashboardNosqlIdRoute
+  '/dashboard/orgs/new': typeof DashboardOrgsNewRoute
+  '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
+  '/dashboard/previews/visit': typeof DashboardPreviewsVisitRoute
+  '/dashboard/projects/$id': typeof DashboardProjectsIdRouteWithChildren
+  '/dashboard/queues/connections': typeof DashboardQueuesConnectionsRoute
+  '/dashboard/queues/exchanges': typeof DashboardQueuesExchangesRoute
+  '/dashboard/queues/migrate': typeof DashboardQueuesMigrateRoute
+  '/dashboard/queues/policies': typeof DashboardQueuesPoliciesRoute
+  '/dashboard/queues/usage': typeof DashboardQueuesUsageRoute
+  '/dashboard/queues/users': typeof DashboardQueuesUsersRoute
+  '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
+  '/dashboard/redis/$id': typeof DashboardRedisIdRoute
+  '/dashboard/search/$id': typeof DashboardSearchIdRoute
+  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
+  '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
-  '/app/access/': typeof AppAccessIndexRoute
-  '/app/agents/': typeof AppAgentsIndexRoute
-  '/app/apps/': typeof AppAppsIndexRoute
-  '/app/code/': typeof AppCodeIndexRoute
-  '/app/nosql/': typeof AppNosqlIndexRoute
-  '/app/queues/': typeof AppQueuesIndexRoute
-  '/app/redis/': typeof AppRedisIndexRoute
-  '/app/search/': typeof AppSearchIndexRoute
-  '/app/storage/': typeof AppStorageIndexRoute
+  '/dashboard/access/': typeof DashboardAccessIndexRoute
+  '/dashboard/agents/': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps/': typeof DashboardAppsIndexRoute
+  '/dashboard/code/': typeof DashboardCodeIndexRoute
+  '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
+  '/dashboard/queues/': typeof DashboardQueuesIndexRoute
+  '/dashboard/redis/': typeof DashboardRedisIndexRoute
+  '/dashboard/search/': typeof DashboardSearchIndexRoute
+  '/dashboard/storage/': typeof DashboardStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRoute
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
@@ -677,43 +693,44 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
-  '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
-  '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
-  '/app/projects/$id/logs': typeof AppProjectsIdLogsRoute
-  '/app/projects/$id/members': typeof AppProjectsIdMembersRoute
-  '/app/projects/$id/metrics': typeof AppProjectsIdMetricsRoute
-  '/app/projects/$id/previews': typeof AppProjectsIdPreviewsRoute
-  '/app/projects/$id/secrets': typeof AppProjectsIdSecretsRoute
-  '/app/storage/-/accounts': typeof AppStorageChar91Char93AccountsRoute
-  '/app/storage/-/api': typeof AppStorageChar91Char93ApiRoute
-  '/app/storage/-/iam': typeof AppStorageChar91Char93IamRoute
-  '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
+  '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
+  '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
+  '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
+  '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
+  '/dashboard/projects/$id/previews': typeof DashboardProjectsIdPreviewsRoute
+  '/dashboard/projects/$id/secrets': typeof DashboardProjectsIdSecretsRoute
+  '/dashboard/storage/-/accounts': typeof DashboardStorageChar91Char93AccountsRoute
+  '/dashboard/storage/-/api': typeof DashboardStorageChar91Char93ApiRoute
+  '/dashboard/storage/-/iam': typeof DashboardStorageChar91Char93IamRoute
+  '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
-  '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
+  '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
-  '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
-  '/app/bots/$owner/$handle/': typeof AppBotsOwnerHandleIndexRoute
-  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
-  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
+  '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
+  '/dashboard/bots/$owner/$handle/': typeof DashboardBotsOwnerHandleIndexRoute
+  '/dashboard/bots/$owner/$handle/goals/$work': typeof DashboardBotsOwnerHandleGoalsWorkRoute
+  '/dashboard/bots/$owner/$handle/sessions/$id': typeof DashboardBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
   '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
-  '/app/account': typeof AppAccountRoute
-  '/app/chat-link': typeof AppChatLinkRoute
-  '/app/client-errors': typeof AppClientErrorsRoute
-  '/app/databases': typeof AppDatabasesRoute
-  '/app/deploy': typeof AppDeployRoute
-  '/app/invites': typeof AppInvitesRoute
-  '/app/people': typeof AppPeopleRoute
-  '/app/streams': typeof AppStreamsRoute
-  '/app/tasks': typeof AppTasksRoute
+  '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
+  '/dashboard/client-errors': typeof DashboardClientErrorsRoute
+  '/dashboard/databases': typeof DashboardDatabasesRoute
+  '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
+  '/dashboard/streams': typeof DashboardStreamsRoute
+  '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -721,7 +738,7 @@ export interface FileRoutesByTo {
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner': typeof OwnerIndexRoute
-  '/app': typeof AppIndexRoute
+  '/dashboard': typeof DashboardIndexRoute
   '/products': typeof ProductsIndexRoute
   '/v2': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
@@ -729,45 +746,45 @@ export interface FileRoutesByTo {
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
-  '/app/access/approvals': typeof AppAccessApprovalsRoute
-  '/app/access/audit': typeof AppAccessAuditRoute
-  '/app/access/new': typeof AppAccessNewRoute
-  '/app/agents/connect': typeof AppAgentsConnectRoute
-  '/app/agents/shares': typeof AppAgentsSharesRoute
-  '/app/apps/$id': typeof AppAppsIdRoute
-  '/app/apps/alerts': typeof AppAppsAlertsRoute
-  '/app/apps/visit': typeof AppAppsVisitRoute
-  '/app/bots/inbox': typeof AppBotsInboxRoute
-  '/app/bots/new': typeof AppBotsNewRoute
-  '/app/bots/settings': typeof AppBotsSettingsRoute
-  '/app/nosql/$id': typeof AppNosqlIdRoute
-  '/app/orgs/new': typeof AppOrgsNewRoute
-  '/app/previews/note': typeof AppPreviewsNoteRoute
-  '/app/previews/visit': typeof AppPreviewsVisitRoute
-  '/app/projects/$id': typeof AppProjectsIdRouteWithChildren
-  '/app/queues/connections': typeof AppQueuesConnectionsRoute
-  '/app/queues/exchanges': typeof AppQueuesExchangesRoute
-  '/app/queues/migrate': typeof AppQueuesMigrateRoute
-  '/app/queues/policies': typeof AppQueuesPoliciesRoute
-  '/app/queues/usage': typeof AppQueuesUsageRoute
-  '/app/queues/users': typeof AppQueuesUsersRoute
-  '/app/queues/vhosts': typeof AppQueuesVhostsRoute
-  '/app/redis/$id': typeof AppRedisIdRoute
-  '/app/search/$id': typeof AppSearchIdRoute
-  '/app/settings/billing': typeof AppSettingsBillingRoute
-  '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
+  '/dashboard/access/audit': typeof DashboardAccessAuditRoute
+  '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
+  '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
+  '/dashboard/apps/$id': typeof DashboardAppsIdRoute
+  '/dashboard/apps/alerts': typeof DashboardAppsAlertsRoute
+  '/dashboard/apps/visit': typeof DashboardAppsVisitRoute
+  '/dashboard/bots/inbox': typeof DashboardBotsInboxRoute
+  '/dashboard/bots/new': typeof DashboardBotsNewRoute
+  '/dashboard/bots/settings': typeof DashboardBotsSettingsRoute
+  '/dashboard/nosql/$id': typeof DashboardNosqlIdRoute
+  '/dashboard/orgs/new': typeof DashboardOrgsNewRoute
+  '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
+  '/dashboard/previews/visit': typeof DashboardPreviewsVisitRoute
+  '/dashboard/projects/$id': typeof DashboardProjectsIdRouteWithChildren
+  '/dashboard/queues/connections': typeof DashboardQueuesConnectionsRoute
+  '/dashboard/queues/exchanges': typeof DashboardQueuesExchangesRoute
+  '/dashboard/queues/migrate': typeof DashboardQueuesMigrateRoute
+  '/dashboard/queues/policies': typeof DashboardQueuesPoliciesRoute
+  '/dashboard/queues/usage': typeof DashboardQueuesUsageRoute
+  '/dashboard/queues/users': typeof DashboardQueuesUsersRoute
+  '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
+  '/dashboard/redis/$id': typeof DashboardRedisIdRoute
+  '/dashboard/search/$id': typeof DashboardSearchIdRoute
+  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
+  '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}': typeof OwnerAtChar123handleChar125IndexRoute
-  '/app/access': typeof AppAccessIndexRoute
-  '/app/agents': typeof AppAgentsIndexRoute
-  '/app/apps': typeof AppAppsIndexRoute
-  '/app/code': typeof AppCodeIndexRoute
-  '/app/nosql': typeof AppNosqlIndexRoute
-  '/app/queues': typeof AppQueuesIndexRoute
-  '/app/redis': typeof AppRedisIndexRoute
-  '/app/search': typeof AppSearchIndexRoute
-  '/app/storage': typeof AppStorageIndexRoute
+  '/dashboard/access': typeof DashboardAccessIndexRoute
+  '/dashboard/agents': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps': typeof DashboardAppsIndexRoute
+  '/dashboard/code': typeof DashboardCodeIndexRoute
+  '/dashboard/nosql': typeof DashboardNosqlIndexRoute
+  '/dashboard/queues': typeof DashboardQueuesIndexRoute
+  '/dashboard/redis': typeof DashboardRedisIndexRoute
+  '/dashboard/search': typeof DashboardSearchIndexRoute
+  '/dashboard/storage': typeof DashboardStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRoute
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
@@ -775,28 +792,29 @@ export interface FileRoutesByTo {
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
-  '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
-  '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
-  '/app/projects/$id/logs': typeof AppProjectsIdLogsRoute
-  '/app/projects/$id/members': typeof AppProjectsIdMembersRoute
-  '/app/projects/$id/metrics': typeof AppProjectsIdMetricsRoute
-  '/app/projects/$id/previews': typeof AppProjectsIdPreviewsRoute
-  '/app/projects/$id/secrets': typeof AppProjectsIdSecretsRoute
-  '/app/storage/-/accounts': typeof AppStorageChar91Char93AccountsRoute
-  '/app/storage/-/api': typeof AppStorageChar91Char93ApiRoute
-  '/app/storage/-/iam': typeof AppStorageChar91Char93IamRoute
-  '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
+  '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
+  '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
+  '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
+  '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
+  '/dashboard/projects/$id/previews': typeof DashboardProjectsIdPreviewsRoute
+  '/dashboard/projects/$id/secrets': typeof DashboardProjectsIdSecretsRoute
+  '/dashboard/storage/-/accounts': typeof DashboardStorageChar91Char93AccountsRoute
+  '/dashboard/storage/-/api': typeof DashboardStorageChar91Char93ApiRoute
+  '/dashboard/storage/-/iam': typeof DashboardStorageChar91Char93IamRoute
+  '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/commits': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
-  '/app/queues/queues': typeof AppQueuesQueuesIndexRoute
+  '/dashboard/queues/queues': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
-  '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
-  '/app/bots/$owner/$handle': typeof AppBotsOwnerHandleIndexRoute
-  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
-  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
+  '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
+  '/dashboard/bots/$owner/$handle': typeof DashboardBotsOwnerHandleIndexRoute
+  '/dashboard/bots/$owner/$handle/goals/$work': typeof DashboardBotsOwnerHandleGoalsWorkRoute
+  '/dashboard/bots/$owner/$handle/sessions/$id': typeof DashboardBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -805,15 +823,15 @@ export interface FileRoutesById {
   '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
-  '/app/account': typeof AppAccountRoute
-  '/app/chat-link': typeof AppChatLinkRoute
-  '/app/client-errors': typeof AppClientErrorsRoute
-  '/app/databases': typeof AppDatabasesRoute
-  '/app/deploy': typeof AppDeployRoute
-  '/app/invites': typeof AppInvitesRoute
-  '/app/people': typeof AppPeopleRoute
-  '/app/streams': typeof AppStreamsRoute
-  '/app/tasks': typeof AppTasksRoute
+  '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
+  '/dashboard/client-errors': typeof DashboardClientErrorsRoute
+  '/dashboard/databases': typeof DashboardDatabasesRoute
+  '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
+  '/dashboard/streams': typeof DashboardStreamsRoute
+  '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -821,7 +839,7 @@ export interface FileRoutesById {
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
-  '/app/': typeof AppIndexRoute
+  '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
@@ -829,45 +847,45 @@ export interface FileRoutesById {
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
-  '/app/access/approvals': typeof AppAccessApprovalsRoute
-  '/app/access/audit': typeof AppAccessAuditRoute
-  '/app/access/new': typeof AppAccessNewRoute
-  '/app/agents/connect': typeof AppAgentsConnectRoute
-  '/app/agents/shares': typeof AppAgentsSharesRoute
-  '/app/apps/$id': typeof AppAppsIdRoute
-  '/app/apps/alerts': typeof AppAppsAlertsRoute
-  '/app/apps/visit': typeof AppAppsVisitRoute
-  '/app/bots/inbox': typeof AppBotsInboxRoute
-  '/app/bots/new': typeof AppBotsNewRoute
-  '/app/bots/settings': typeof AppBotsSettingsRoute
-  '/app/nosql/$id': typeof AppNosqlIdRoute
-  '/app/orgs/new': typeof AppOrgsNewRoute
-  '/app/previews/note': typeof AppPreviewsNoteRoute
-  '/app/previews/visit': typeof AppPreviewsVisitRoute
-  '/app/projects/$id': typeof AppProjectsIdRouteWithChildren
-  '/app/queues/connections': typeof AppQueuesConnectionsRoute
-  '/app/queues/exchanges': typeof AppQueuesExchangesRoute
-  '/app/queues/migrate': typeof AppQueuesMigrateRoute
-  '/app/queues/policies': typeof AppQueuesPoliciesRoute
-  '/app/queues/usage': typeof AppQueuesUsageRoute
-  '/app/queues/users': typeof AppQueuesUsersRoute
-  '/app/queues/vhosts': typeof AppQueuesVhostsRoute
-  '/app/redis/$id': typeof AppRedisIdRoute
-  '/app/search/$id': typeof AppSearchIdRoute
-  '/app/settings/billing': typeof AppSettingsBillingRoute
-  '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
+  '/dashboard/access/audit': typeof DashboardAccessAuditRoute
+  '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
+  '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
+  '/dashboard/apps/$id': typeof DashboardAppsIdRoute
+  '/dashboard/apps/alerts': typeof DashboardAppsAlertsRoute
+  '/dashboard/apps/visit': typeof DashboardAppsVisitRoute
+  '/dashboard/bots/inbox': typeof DashboardBotsInboxRoute
+  '/dashboard/bots/new': typeof DashboardBotsNewRoute
+  '/dashboard/bots/settings': typeof DashboardBotsSettingsRoute
+  '/dashboard/nosql/$id': typeof DashboardNosqlIdRoute
+  '/dashboard/orgs/new': typeof DashboardOrgsNewRoute
+  '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
+  '/dashboard/previews/visit': typeof DashboardPreviewsVisitRoute
+  '/dashboard/projects/$id': typeof DashboardProjectsIdRouteWithChildren
+  '/dashboard/queues/connections': typeof DashboardQueuesConnectionsRoute
+  '/dashboard/queues/exchanges': typeof DashboardQueuesExchangesRoute
+  '/dashboard/queues/migrate': typeof DashboardQueuesMigrateRoute
+  '/dashboard/queues/policies': typeof DashboardQueuesPoliciesRoute
+  '/dashboard/queues/usage': typeof DashboardQueuesUsageRoute
+  '/dashboard/queues/users': typeof DashboardQueuesUsersRoute
+  '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
+  '/dashboard/redis/$id': typeof DashboardRedisIdRoute
+  '/dashboard/search/$id': typeof DashboardSearchIdRoute
+  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
+  '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
-  '/app/access/': typeof AppAccessIndexRoute
-  '/app/agents/': typeof AppAgentsIndexRoute
-  '/app/apps/': typeof AppAppsIndexRoute
-  '/app/code/': typeof AppCodeIndexRoute
-  '/app/nosql/': typeof AppNosqlIndexRoute
-  '/app/queues/': typeof AppQueuesIndexRoute
-  '/app/redis/': typeof AppRedisIndexRoute
-  '/app/search/': typeof AppSearchIndexRoute
-  '/app/storage/': typeof AppStorageIndexRoute
+  '/dashboard/access/': typeof DashboardAccessIndexRoute
+  '/dashboard/agents/': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps/': typeof DashboardAppsIndexRoute
+  '/dashboard/code/': typeof DashboardCodeIndexRoute
+  '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
+  '/dashboard/queues/': typeof DashboardQueuesIndexRoute
+  '/dashboard/redis/': typeof DashboardRedisIndexRoute
+  '/dashboard/search/': typeof DashboardSearchIndexRoute
+  '/dashboard/storage/': typeof DashboardStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRoute
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
@@ -875,28 +893,29 @@ export interface FileRoutesById {
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
-  '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
-  '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
-  '/app/projects/$id/logs': typeof AppProjectsIdLogsRoute
-  '/app/projects/$id/members': typeof AppProjectsIdMembersRoute
-  '/app/projects/$id/metrics': typeof AppProjectsIdMetricsRoute
-  '/app/projects/$id/previews': typeof AppProjectsIdPreviewsRoute
-  '/app/projects/$id_/secrets': typeof AppProjectsIdSecretsRoute
-  '/app/storage/-/accounts': typeof AppStorageChar91Char93AccountsRoute
-  '/app/storage/-/api': typeof AppStorageChar91Char93ApiRoute
-  '/app/storage/-/iam': typeof AppStorageChar91Char93IamRoute
-  '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
+  '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
+  '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
+  '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
+  '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
+  '/dashboard/projects/$id/previews': typeof DashboardProjectsIdPreviewsRoute
+  '/dashboard/projects/$id_/secrets': typeof DashboardProjectsIdSecretsRoute
+  '/dashboard/storage/-/accounts': typeof DashboardStorageChar91Char93AccountsRoute
+  '/dashboard/storage/-/api': typeof DashboardStorageChar91Char93ApiRoute
+  '/dashboard/storage/-/iam': typeof DashboardStorageChar91Char93IamRoute
+  '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
-  '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
+  '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
-  '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
-  '/app/bots/$owner/$handle/': typeof AppBotsOwnerHandleIndexRoute
-  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
-  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
+  '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
+  '/dashboard/bots/$owner/$handle/': typeof DashboardBotsOwnerHandleIndexRoute
+  '/dashboard/bots/$owner/$handle/goals/$work': typeof DashboardBotsOwnerHandleGoalsWorkRoute
+  '/dashboard/bots/$owner/$handle/sessions/$id': typeof DashboardBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -906,15 +925,15 @@ export interface FileRouteTypes {
     | '/feed'
     | '/signin'
     | '/$owner/$repo'
-    | '/app/account'
-    | '/app/chat-link'
-    | '/app/client-errors'
-    | '/app/databases'
-    | '/app/deploy'
-    | '/app/invites'
-    | '/app/people'
-    | '/app/streams'
-    | '/app/tasks'
+    | '/dashboard/account'
+    | '/dashboard/chat-link'
+    | '/dashboard/client-errors'
+    | '/dashboard/databases'
+    | '/dashboard/deploy'
+    | '/dashboard/invites'
+    | '/dashboard/people'
+    | '/dashboard/streams'
+    | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -922,7 +941,7 @@ export interface FileRouteTypes {
     | '/share/$id'
     | '/v2/$'
     | '/$owner/'
-    | '/app/'
+    | '/dashboard/'
     | '/products/'
     | '/v2/'
     | '/$owner/$repo/git-receive-pack'
@@ -930,45 +949,45 @@ export interface FileRouteTypes {
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
-    | '/app/access/approvals'
-    | '/app/access/audit'
-    | '/app/access/new'
-    | '/app/agents/connect'
-    | '/app/agents/shares'
-    | '/app/apps/$id'
-    | '/app/apps/alerts'
-    | '/app/apps/visit'
-    | '/app/bots/inbox'
-    | '/app/bots/new'
-    | '/app/bots/settings'
-    | '/app/nosql/$id'
-    | '/app/orgs/new'
-    | '/app/previews/note'
-    | '/app/previews/visit'
-    | '/app/projects/$id'
-    | '/app/queues/connections'
-    | '/app/queues/exchanges'
-    | '/app/queues/migrate'
-    | '/app/queues/policies'
-    | '/app/queues/usage'
-    | '/app/queues/users'
-    | '/app/queues/vhosts'
-    | '/app/redis/$id'
-    | '/app/search/$id'
-    | '/app/settings/billing'
-    | '/app/storage/$bucket'
+    | '/dashboard/access/approvals'
+    | '/dashboard/access/audit'
+    | '/dashboard/access/new'
+    | '/dashboard/agents/connect'
+    | '/dashboard/agents/shares'
+    | '/dashboard/apps/$id'
+    | '/dashboard/apps/alerts'
+    | '/dashboard/apps/visit'
+    | '/dashboard/bots/inbox'
+    | '/dashboard/bots/new'
+    | '/dashboard/bots/settings'
+    | '/dashboard/nosql/$id'
+    | '/dashboard/orgs/new'
+    | '/dashboard/previews/note'
+    | '/dashboard/previews/visit'
+    | '/dashboard/projects/$id'
+    | '/dashboard/queues/connections'
+    | '/dashboard/queues/exchanges'
+    | '/dashboard/queues/migrate'
+    | '/dashboard/queues/policies'
+    | '/dashboard/queues/usage'
+    | '/dashboard/queues/users'
+    | '/dashboard/queues/vhosts'
+    | '/dashboard/redis/$id'
+    | '/dashboard/search/$id'
+    | '/dashboard/settings/billing'
+    | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
     | '/$owner/@{$handle}/'
-    | '/app/access/'
-    | '/app/agents/'
-    | '/app/apps/'
-    | '/app/code/'
-    | '/app/nosql/'
-    | '/app/queues/'
-    | '/app/redis/'
-    | '/app/search/'
-    | '/app/storage/'
+    | '/dashboard/access/'
+    | '/dashboard/agents/'
+    | '/dashboard/apps/'
+    | '/dashboard/code/'
+    | '/dashboard/nosql/'
+    | '/dashboard/queues/'
+    | '/dashboard/redis/'
+    | '/dashboard/search/'
+    | '/dashboard/storage/'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
     | '/$owner/$repo/ci/$number'
@@ -976,43 +995,44 @@ export interface FileRouteTypes {
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
-    | '/app/access/tokens/$id'
-    | '/app/orgs/$org/billing'
-    | '/app/projects/$id/logs'
-    | '/app/projects/$id/members'
-    | '/app/projects/$id/metrics'
-    | '/app/projects/$id/previews'
-    | '/app/projects/$id/secrets'
-    | '/app/storage/-/accounts'
-    | '/app/storage/-/api'
-    | '/app/storage/-/iam'
-    | '/app/storage/-/signin'
+    | '/dashboard/access/tokens/$id'
+    | '/dashboard/orgs/$org/billing'
+    | '/dashboard/projects/$id/logs'
+    | '/dashboard/projects/$id/members'
+    | '/dashboard/projects/$id/metrics'
+    | '/dashboard/projects/$id/previews'
+    | '/dashboard/projects/$id/secrets'
+    | '/dashboard/storage/-/accounts'
+    | '/dashboard/storage/-/api'
+    | '/dashboard/storage/-/iam'
+    | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
+    | '/$owner/$repo/commits/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
-    | '/app/queues/queues/'
+    | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
-    | '/app/queues/queues/$vhost/$name'
-    | '/app/bots/$owner/$handle/'
-    | '/app/bots/$owner/$handle/goals/$work'
-    | '/app/bots/$owner/$handle/sessions/$id'
+    | '/dashboard/queues/queues/$vhost/$name'
+    | '/dashboard/bots/$owner/$handle/'
+    | '/dashboard/bots/$owner/$handle/goals/$work'
+    | '/dashboard/bots/$owner/$handle/sessions/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/brand'
     | '/feed'
     | '/signin'
-    | '/app/account'
-    | '/app/chat-link'
-    | '/app/client-errors'
-    | '/app/databases'
-    | '/app/deploy'
-    | '/app/invites'
-    | '/app/people'
-    | '/app/streams'
-    | '/app/tasks'
+    | '/dashboard/account'
+    | '/dashboard/chat-link'
+    | '/dashboard/client-errors'
+    | '/dashboard/databases'
+    | '/dashboard/deploy'
+    | '/dashboard/invites'
+    | '/dashboard/people'
+    | '/dashboard/streams'
+    | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -1020,7 +1040,7 @@ export interface FileRouteTypes {
     | '/share/$id'
     | '/v2/$'
     | '/$owner'
-    | '/app'
+    | '/dashboard'
     | '/products'
     | '/v2'
     | '/$owner/$repo/git-receive-pack'
@@ -1028,45 +1048,45 @@ export interface FileRouteTypes {
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
-    | '/app/access/approvals'
-    | '/app/access/audit'
-    | '/app/access/new'
-    | '/app/agents/connect'
-    | '/app/agents/shares'
-    | '/app/apps/$id'
-    | '/app/apps/alerts'
-    | '/app/apps/visit'
-    | '/app/bots/inbox'
-    | '/app/bots/new'
-    | '/app/bots/settings'
-    | '/app/nosql/$id'
-    | '/app/orgs/new'
-    | '/app/previews/note'
-    | '/app/previews/visit'
-    | '/app/projects/$id'
-    | '/app/queues/connections'
-    | '/app/queues/exchanges'
-    | '/app/queues/migrate'
-    | '/app/queues/policies'
-    | '/app/queues/usage'
-    | '/app/queues/users'
-    | '/app/queues/vhosts'
-    | '/app/redis/$id'
-    | '/app/search/$id'
-    | '/app/settings/billing'
-    | '/app/storage/$bucket'
+    | '/dashboard/access/approvals'
+    | '/dashboard/access/audit'
+    | '/dashboard/access/new'
+    | '/dashboard/agents/connect'
+    | '/dashboard/agents/shares'
+    | '/dashboard/apps/$id'
+    | '/dashboard/apps/alerts'
+    | '/dashboard/apps/visit'
+    | '/dashboard/bots/inbox'
+    | '/dashboard/bots/new'
+    | '/dashboard/bots/settings'
+    | '/dashboard/nosql/$id'
+    | '/dashboard/orgs/new'
+    | '/dashboard/previews/note'
+    | '/dashboard/previews/visit'
+    | '/dashboard/projects/$id'
+    | '/dashboard/queues/connections'
+    | '/dashboard/queues/exchanges'
+    | '/dashboard/queues/migrate'
+    | '/dashboard/queues/policies'
+    | '/dashboard/queues/usage'
+    | '/dashboard/queues/users'
+    | '/dashboard/queues/vhosts'
+    | '/dashboard/redis/$id'
+    | '/dashboard/search/$id'
+    | '/dashboard/settings/billing'
+    | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo'
     | '/$owner/@{$handle}'
-    | '/app/access'
-    | '/app/agents'
-    | '/app/apps'
-    | '/app/code'
-    | '/app/nosql'
-    | '/app/queues'
-    | '/app/redis'
-    | '/app/search'
-    | '/app/storage'
+    | '/dashboard/access'
+    | '/dashboard/agents'
+    | '/dashboard/apps'
+    | '/dashboard/code'
+    | '/dashboard/nosql'
+    | '/dashboard/queues'
+    | '/dashboard/redis'
+    | '/dashboard/search'
+    | '/dashboard/storage'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
     | '/$owner/$repo/ci/$number'
@@ -1074,28 +1094,29 @@ export interface FileRouteTypes {
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
-    | '/app/access/tokens/$id'
-    | '/app/orgs/$org/billing'
-    | '/app/projects/$id/logs'
-    | '/app/projects/$id/members'
-    | '/app/projects/$id/metrics'
-    | '/app/projects/$id/previews'
-    | '/app/projects/$id/secrets'
-    | '/app/storage/-/accounts'
-    | '/app/storage/-/api'
-    | '/app/storage/-/iam'
-    | '/app/storage/-/signin'
+    | '/dashboard/access/tokens/$id'
+    | '/dashboard/orgs/$org/billing'
+    | '/dashboard/projects/$id/logs'
+    | '/dashboard/projects/$id/members'
+    | '/dashboard/projects/$id/metrics'
+    | '/dashboard/projects/$id/previews'
+    | '/dashboard/projects/$id/secrets'
+    | '/dashboard/storage/-/accounts'
+    | '/dashboard/storage/-/api'
+    | '/dashboard/storage/-/iam'
+    | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes'
     | '/$owner/$repo/ci'
+    | '/$owner/$repo/commits'
     | '/$owner/$repo/work'
     | '/agents/s/$id'
-    | '/app/queues/queues'
+    | '/dashboard/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
-    | '/app/queues/queues/$vhost/$name'
-    | '/app/bots/$owner/$handle'
-    | '/app/bots/$owner/$handle/goals/$work'
-    | '/app/bots/$owner/$handle/sessions/$id'
+    | '/dashboard/queues/queues/$vhost/$name'
+    | '/dashboard/bots/$owner/$handle'
+    | '/dashboard/bots/$owner/$handle/goals/$work'
+    | '/dashboard/bots/$owner/$handle/sessions/$id'
   id:
     | '__root__'
     | '/'
@@ -1103,15 +1124,15 @@ export interface FileRouteTypes {
     | '/feed'
     | '/signin'
     | '/$owner/$repo'
-    | '/app/account'
-    | '/app/chat-link'
-    | '/app/client-errors'
-    | '/app/databases'
-    | '/app/deploy'
-    | '/app/invites'
-    | '/app/people'
-    | '/app/streams'
-    | '/app/tasks'
+    | '/dashboard/account'
+    | '/dashboard/chat-link'
+    | '/dashboard/client-errors'
+    | '/dashboard/databases'
+    | '/dashboard/deploy'
+    | '/dashboard/invites'
+    | '/dashboard/people'
+    | '/dashboard/streams'
+    | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -1119,7 +1140,7 @@ export interface FileRouteTypes {
     | '/share/$id'
     | '/v2/$'
     | '/$owner/'
-    | '/app/'
+    | '/dashboard/'
     | '/products/'
     | '/v2/'
     | '/$owner/$repo/git-receive-pack'
@@ -1127,45 +1148,45 @@ export interface FileRouteTypes {
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
-    | '/app/access/approvals'
-    | '/app/access/audit'
-    | '/app/access/new'
-    | '/app/agents/connect'
-    | '/app/agents/shares'
-    | '/app/apps/$id'
-    | '/app/apps/alerts'
-    | '/app/apps/visit'
-    | '/app/bots/inbox'
-    | '/app/bots/new'
-    | '/app/bots/settings'
-    | '/app/nosql/$id'
-    | '/app/orgs/new'
-    | '/app/previews/note'
-    | '/app/previews/visit'
-    | '/app/projects/$id'
-    | '/app/queues/connections'
-    | '/app/queues/exchanges'
-    | '/app/queues/migrate'
-    | '/app/queues/policies'
-    | '/app/queues/usage'
-    | '/app/queues/users'
-    | '/app/queues/vhosts'
-    | '/app/redis/$id'
-    | '/app/search/$id'
-    | '/app/settings/billing'
-    | '/app/storage/$bucket'
+    | '/dashboard/access/approvals'
+    | '/dashboard/access/audit'
+    | '/dashboard/access/new'
+    | '/dashboard/agents/connect'
+    | '/dashboard/agents/shares'
+    | '/dashboard/apps/$id'
+    | '/dashboard/apps/alerts'
+    | '/dashboard/apps/visit'
+    | '/dashboard/bots/inbox'
+    | '/dashboard/bots/new'
+    | '/dashboard/bots/settings'
+    | '/dashboard/nosql/$id'
+    | '/dashboard/orgs/new'
+    | '/dashboard/previews/note'
+    | '/dashboard/previews/visit'
+    | '/dashboard/projects/$id'
+    | '/dashboard/queues/connections'
+    | '/dashboard/queues/exchanges'
+    | '/dashboard/queues/migrate'
+    | '/dashboard/queues/policies'
+    | '/dashboard/queues/usage'
+    | '/dashboard/queues/users'
+    | '/dashboard/queues/vhosts'
+    | '/dashboard/redis/$id'
+    | '/dashboard/search/$id'
+    | '/dashboard/settings/billing'
+    | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
     | '/$owner/@{$handle}/'
-    | '/app/access/'
-    | '/app/agents/'
-    | '/app/apps/'
-    | '/app/code/'
-    | '/app/nosql/'
-    | '/app/queues/'
-    | '/app/redis/'
-    | '/app/search/'
-    | '/app/storage/'
+    | '/dashboard/access/'
+    | '/dashboard/agents/'
+    | '/dashboard/apps/'
+    | '/dashboard/code/'
+    | '/dashboard/nosql/'
+    | '/dashboard/queues/'
+    | '/dashboard/redis/'
+    | '/dashboard/search/'
+    | '/dashboard/storage/'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
     | '/$owner/$repo/ci/$number'
@@ -1173,28 +1194,29 @@ export interface FileRouteTypes {
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
-    | '/app/access/tokens/$id'
-    | '/app/orgs/$org/billing'
-    | '/app/projects/$id/logs'
-    | '/app/projects/$id/members'
-    | '/app/projects/$id/metrics'
-    | '/app/projects/$id/previews'
-    | '/app/projects/$id_/secrets'
-    | '/app/storage/-/accounts'
-    | '/app/storage/-/api'
-    | '/app/storage/-/iam'
-    | '/app/storage/-/signin'
+    | '/dashboard/access/tokens/$id'
+    | '/dashboard/orgs/$org/billing'
+    | '/dashboard/projects/$id/logs'
+    | '/dashboard/projects/$id/members'
+    | '/dashboard/projects/$id/metrics'
+    | '/dashboard/projects/$id/previews'
+    | '/dashboard/projects/$id_/secrets'
+    | '/dashboard/storage/-/accounts'
+    | '/dashboard/storage/-/api'
+    | '/dashboard/storage/-/iam'
+    | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
+    | '/$owner/$repo/commits/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
-    | '/app/queues/queues/'
+    | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
-    | '/app/queues/queues/$vhost/$name'
-    | '/app/bots/$owner/$handle/'
-    | '/app/bots/$owner/$handle/goals/$work'
-    | '/app/bots/$owner/$handle/sessions/$id'
+    | '/dashboard/queues/queues/$vhost/$name'
+    | '/dashboard/bots/$owner/$handle/'
+    | '/dashboard/bots/$owner/$handle/goals/$work'
+    | '/dashboard/bots/$owner/$handle/sessions/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -1203,15 +1225,15 @@ export interface RootRouteChildren {
   FeedRoute: typeof FeedRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
-  AppAccountRoute: typeof AppAccountRoute
-  AppChatLinkRoute: typeof AppChatLinkRoute
-  AppClientErrorsRoute: typeof AppClientErrorsRoute
-  AppDatabasesRoute: typeof AppDatabasesRoute
-  AppDeployRoute: typeof AppDeployRoute
-  AppInvitesRoute: typeof AppInvitesRoute
-  AppPeopleRoute: typeof AppPeopleRoute
-  AppStreamsRoute: typeof AppStreamsRoute
-  AppTasksRoute: typeof AppTasksRoute
+  DashboardAccountRoute: typeof DashboardAccountRoute
+  DashboardChatLinkRoute: typeof DashboardChatLinkRoute
+  DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
+  DashboardDatabasesRoute: typeof DashboardDatabasesRoute
+  DashboardDeployRoute: typeof DashboardDeployRoute
+  DashboardInvitesRoute: typeof DashboardInvitesRoute
+  DashboardPeopleRoute: typeof DashboardPeopleRoute
+  DashboardStreamsRoute: typeof DashboardStreamsRoute
+  DashboardTasksRoute: typeof DashboardTasksRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
   ProductsProductRoute: typeof ProductsProductRoute
@@ -1219,61 +1241,61 @@ export interface RootRouteChildren {
   ShareIdRoute: typeof ShareIdRoute
   V2SplatRoute: typeof V2SplatRoute
   OwnerIndexRoute: typeof OwnerIndexRoute
-  AppIndexRoute: typeof AppIndexRoute
+  DashboardIndexRoute: typeof DashboardIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
   V2IndexRoute: typeof V2IndexRoute
-  AppAccessApprovalsRoute: typeof AppAccessApprovalsRoute
-  AppAccessAuditRoute: typeof AppAccessAuditRoute
-  AppAccessNewRoute: typeof AppAccessNewRoute
-  AppAgentsConnectRoute: typeof AppAgentsConnectRoute
-  AppAgentsSharesRoute: typeof AppAgentsSharesRoute
-  AppAppsIdRoute: typeof AppAppsIdRoute
-  AppAppsAlertsRoute: typeof AppAppsAlertsRoute
-  AppAppsVisitRoute: typeof AppAppsVisitRoute
-  AppBotsInboxRoute: typeof AppBotsInboxRoute
-  AppBotsNewRoute: typeof AppBotsNewRoute
-  AppBotsSettingsRoute: typeof AppBotsSettingsRoute
-  AppNosqlIdRoute: typeof AppNosqlIdRoute
-  AppOrgsNewRoute: typeof AppOrgsNewRoute
-  AppPreviewsNoteRoute: typeof AppPreviewsNoteRoute
-  AppPreviewsVisitRoute: typeof AppPreviewsVisitRoute
-  AppProjectsIdRoute: typeof AppProjectsIdRouteWithChildren
-  AppQueuesConnectionsRoute: typeof AppQueuesConnectionsRoute
-  AppQueuesExchangesRoute: typeof AppQueuesExchangesRoute
-  AppQueuesMigrateRoute: typeof AppQueuesMigrateRoute
-  AppQueuesPoliciesRoute: typeof AppQueuesPoliciesRoute
-  AppQueuesUsageRoute: typeof AppQueuesUsageRoute
-  AppQueuesUsersRoute: typeof AppQueuesUsersRoute
-  AppQueuesVhostsRoute: typeof AppQueuesVhostsRoute
-  AppRedisIdRoute: typeof AppRedisIdRoute
-  AppSearchIdRoute: typeof AppSearchIdRoute
-  AppSettingsBillingRoute: typeof AppSettingsBillingRoute
-  AppStorageBucketRoute: typeof AppStorageBucketRoute
+  DashboardAccessApprovalsRoute: typeof DashboardAccessApprovalsRoute
+  DashboardAccessAuditRoute: typeof DashboardAccessAuditRoute
+  DashboardAccessNewRoute: typeof DashboardAccessNewRoute
+  DashboardAgentsConnectRoute: typeof DashboardAgentsConnectRoute
+  DashboardAgentsSharesRoute: typeof DashboardAgentsSharesRoute
+  DashboardAppsIdRoute: typeof DashboardAppsIdRoute
+  DashboardAppsAlertsRoute: typeof DashboardAppsAlertsRoute
+  DashboardAppsVisitRoute: typeof DashboardAppsVisitRoute
+  DashboardBotsInboxRoute: typeof DashboardBotsInboxRoute
+  DashboardBotsNewRoute: typeof DashboardBotsNewRoute
+  DashboardBotsSettingsRoute: typeof DashboardBotsSettingsRoute
+  DashboardNosqlIdRoute: typeof DashboardNosqlIdRoute
+  DashboardOrgsNewRoute: typeof DashboardOrgsNewRoute
+  DashboardPreviewsNoteRoute: typeof DashboardPreviewsNoteRoute
+  DashboardPreviewsVisitRoute: typeof DashboardPreviewsVisitRoute
+  DashboardProjectsIdRoute: typeof DashboardProjectsIdRouteWithChildren
+  DashboardQueuesConnectionsRoute: typeof DashboardQueuesConnectionsRoute
+  DashboardQueuesExchangesRoute: typeof DashboardQueuesExchangesRoute
+  DashboardQueuesMigrateRoute: typeof DashboardQueuesMigrateRoute
+  DashboardQueuesPoliciesRoute: typeof DashboardQueuesPoliciesRoute
+  DashboardQueuesUsageRoute: typeof DashboardQueuesUsageRoute
+  DashboardQueuesUsersRoute: typeof DashboardQueuesUsersRoute
+  DashboardQueuesVhostsRoute: typeof DashboardQueuesVhostsRoute
+  DashboardRedisIdRoute: typeof DashboardRedisIdRoute
+  DashboardSearchIdRoute: typeof DashboardSearchIdRoute
+  DashboardSettingsBillingRoute: typeof DashboardSettingsBillingRoute
+  DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
-  AppAccessIndexRoute: typeof AppAccessIndexRoute
-  AppAgentsIndexRoute: typeof AppAgentsIndexRoute
-  AppAppsIndexRoute: typeof AppAppsIndexRoute
-  AppCodeIndexRoute: typeof AppCodeIndexRoute
-  AppNosqlIndexRoute: typeof AppNosqlIndexRoute
-  AppQueuesIndexRoute: typeof AppQueuesIndexRoute
-  AppRedisIndexRoute: typeof AppRedisIndexRoute
-  AppSearchIndexRoute: typeof AppSearchIndexRoute
-  AppStorageIndexRoute: typeof AppStorageIndexRoute
+  DashboardAccessIndexRoute: typeof DashboardAccessIndexRoute
+  DashboardAgentsIndexRoute: typeof DashboardAgentsIndexRoute
+  DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
+  DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
+  DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
+  DashboardQueuesIndexRoute: typeof DashboardQueuesIndexRoute
+  DashboardRedisIndexRoute: typeof DashboardRedisIndexRoute
+  DashboardSearchIndexRoute: typeof DashboardSearchIndexRoute
+  DashboardStorageIndexRoute: typeof DashboardStorageIndexRoute
   AgentsSIdOpengraphImageRoute: typeof AgentsSIdOpengraphImageRoute
-  AppAccessTokensIdRoute: typeof AppAccessTokensIdRoute
-  AppOrgsOrgBillingRoute: typeof AppOrgsOrgBillingRoute
-  AppProjectsIdSecretsRoute: typeof AppProjectsIdSecretsRoute
-  AppStorageChar91Char93AccountsRoute: typeof AppStorageChar91Char93AccountsRoute
-  AppStorageChar91Char93ApiRoute: typeof AppStorageChar91Char93ApiRoute
-  AppStorageChar91Char93IamRoute: typeof AppStorageChar91Char93IamRoute
-  AppStorageChar91Char93SigninRoute: typeof AppStorageChar91Char93SigninRoute
+  DashboardAccessTokensIdRoute: typeof DashboardAccessTokensIdRoute
+  DashboardOrgsOrgBillingRoute: typeof DashboardOrgsOrgBillingRoute
+  DashboardProjectsIdSecretsRoute: typeof DashboardProjectsIdSecretsRoute
+  DashboardStorageChar91Char93AccountsRoute: typeof DashboardStorageChar91Char93AccountsRoute
+  DashboardStorageChar91Char93ApiRoute: typeof DashboardStorageChar91Char93ApiRoute
+  DashboardStorageChar91Char93IamRoute: typeof DashboardStorageChar91Char93IamRoute
+  DashboardStorageChar91Char93SigninRoute: typeof DashboardStorageChar91Char93SigninRoute
   AgentsSIdIndexRoute: typeof AgentsSIdIndexRoute
-  AppQueuesQueuesIndexRoute: typeof AppQueuesQueuesIndexRoute
-  AppQueuesQueuesVhostNameRoute: typeof AppQueuesQueuesVhostNameRoute
-  AppBotsOwnerHandleIndexRoute: typeof AppBotsOwnerHandleIndexRoute
-  AppBotsOwnerHandleGoalsWorkRoute: typeof AppBotsOwnerHandleGoalsWorkRoute
-  AppBotsOwnerHandleSessionsIdRoute: typeof AppBotsOwnerHandleSessionsIdRoute
+  DashboardQueuesQueuesIndexRoute: typeof DashboardQueuesQueuesIndexRoute
+  DashboardQueuesQueuesVhostNameRoute: typeof DashboardQueuesQueuesVhostNameRoute
+  DashboardBotsOwnerHandleIndexRoute: typeof DashboardBotsOwnerHandleIndexRoute
+  DashboardBotsOwnerHandleGoalsWorkRoute: typeof DashboardBotsOwnerHandleGoalsWorkRoute
+  DashboardBotsOwnerHandleSessionsIdRoute: typeof DashboardBotsOwnerHandleSessionsIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1320,74 +1342,74 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/': {
-      id: '/app/'
-      path: '/app'
-      fullPath: '/app/'
-      preLoaderRoute: typeof AppIndexRouteImport
+    '/dashboard/': {
+      id: '/dashboard/'
+      path: '/dashboard'
+      fullPath: '/dashboard/'
+      preLoaderRoute: typeof DashboardIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/account': {
-      id: '/app/account'
-      path: '/app/account'
-      fullPath: '/app/account'
-      preLoaderRoute: typeof AppAccountRouteImport
+    '/dashboard/account': {
+      id: '/dashboard/account'
+      path: '/dashboard/account'
+      fullPath: '/dashboard/account'
+      preLoaderRoute: typeof DashboardAccountRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/chat-link': {
-      id: '/app/chat-link'
-      path: '/app/chat-link'
-      fullPath: '/app/chat-link'
-      preLoaderRoute: typeof AppChatLinkRouteImport
+    '/dashboard/chat-link': {
+      id: '/dashboard/chat-link'
+      path: '/dashboard/chat-link'
+      fullPath: '/dashboard/chat-link'
+      preLoaderRoute: typeof DashboardChatLinkRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/client-errors': {
-      id: '/app/client-errors'
-      path: '/app/client-errors'
-      fullPath: '/app/client-errors'
-      preLoaderRoute: typeof AppClientErrorsRouteImport
+    '/dashboard/client-errors': {
+      id: '/dashboard/client-errors'
+      path: '/dashboard/client-errors'
+      fullPath: '/dashboard/client-errors'
+      preLoaderRoute: typeof DashboardClientErrorsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/databases': {
-      id: '/app/databases'
-      path: '/app/databases'
-      fullPath: '/app/databases'
-      preLoaderRoute: typeof AppDatabasesRouteImport
+    '/dashboard/databases': {
+      id: '/dashboard/databases'
+      path: '/dashboard/databases'
+      fullPath: '/dashboard/databases'
+      preLoaderRoute: typeof DashboardDatabasesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/deploy': {
-      id: '/app/deploy'
-      path: '/app/deploy'
-      fullPath: '/app/deploy'
-      preLoaderRoute: typeof AppDeployRouteImport
+    '/dashboard/deploy': {
+      id: '/dashboard/deploy'
+      path: '/dashboard/deploy'
+      fullPath: '/dashboard/deploy'
+      preLoaderRoute: typeof DashboardDeployRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/invites': {
-      id: '/app/invites'
-      path: '/app/invites'
-      fullPath: '/app/invites'
-      preLoaderRoute: typeof AppInvitesRouteImport
+    '/dashboard/invites': {
+      id: '/dashboard/invites'
+      path: '/dashboard/invites'
+      fullPath: '/dashboard/invites'
+      preLoaderRoute: typeof DashboardInvitesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/people': {
-      id: '/app/people'
-      path: '/app/people'
-      fullPath: '/app/people'
-      preLoaderRoute: typeof AppPeopleRouteImport
+    '/dashboard/people': {
+      id: '/dashboard/people'
+      path: '/dashboard/people'
+      fullPath: '/dashboard/people'
+      preLoaderRoute: typeof DashboardPeopleRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/streams': {
-      id: '/app/streams'
-      path: '/app/streams'
-      fullPath: '/app/streams'
-      preLoaderRoute: typeof AppStreamsRouteImport
+    '/dashboard/streams': {
+      id: '/dashboard/streams'
+      path: '/dashboard/streams'
+      fullPath: '/dashboard/streams'
+      preLoaderRoute: typeof DashboardStreamsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/tasks': {
-      id: '/app/tasks'
-      path: '/app/tasks'
-      fullPath: '/app/tasks'
-      preLoaderRoute: typeof AppTasksRouteImport
+    '/dashboard/tasks': {
+      id: '/dashboard/tasks'
+      path: '/dashboard/tasks'
+      fullPath: '/dashboard/tasks'
+      preLoaderRoute: typeof DashboardTasksRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/authorize': {
@@ -1495,256 +1517,256 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerAtChar123handleChar125IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/access/': {
-      id: '/app/access/'
-      path: '/app/access'
-      fullPath: '/app/access/'
-      preLoaderRoute: typeof AppAccessIndexRouteImport
+    '/dashboard/access/': {
+      id: '/dashboard/access/'
+      path: '/dashboard/access'
+      fullPath: '/dashboard/access/'
+      preLoaderRoute: typeof DashboardAccessIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/access/approvals': {
-      id: '/app/access/approvals'
-      path: '/app/access/approvals'
-      fullPath: '/app/access/approvals'
-      preLoaderRoute: typeof AppAccessApprovalsRouteImport
+    '/dashboard/access/approvals': {
+      id: '/dashboard/access/approvals'
+      path: '/dashboard/access/approvals'
+      fullPath: '/dashboard/access/approvals'
+      preLoaderRoute: typeof DashboardAccessApprovalsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/access/audit': {
-      id: '/app/access/audit'
-      path: '/app/access/audit'
-      fullPath: '/app/access/audit'
-      preLoaderRoute: typeof AppAccessAuditRouteImport
+    '/dashboard/access/audit': {
+      id: '/dashboard/access/audit'
+      path: '/dashboard/access/audit'
+      fullPath: '/dashboard/access/audit'
+      preLoaderRoute: typeof DashboardAccessAuditRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/access/new': {
-      id: '/app/access/new'
-      path: '/app/access/new'
-      fullPath: '/app/access/new'
-      preLoaderRoute: typeof AppAccessNewRouteImport
+    '/dashboard/access/new': {
+      id: '/dashboard/access/new'
+      path: '/dashboard/access/new'
+      fullPath: '/dashboard/access/new'
+      preLoaderRoute: typeof DashboardAccessNewRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/agents/': {
-      id: '/app/agents/'
-      path: '/app/agents'
-      fullPath: '/app/agents/'
-      preLoaderRoute: typeof AppAgentsIndexRouteImport
+    '/dashboard/agents/': {
+      id: '/dashboard/agents/'
+      path: '/dashboard/agents'
+      fullPath: '/dashboard/agents/'
+      preLoaderRoute: typeof DashboardAgentsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/agents/connect': {
-      id: '/app/agents/connect'
-      path: '/app/agents/connect'
-      fullPath: '/app/agents/connect'
-      preLoaderRoute: typeof AppAgentsConnectRouteImport
+    '/dashboard/agents/connect': {
+      id: '/dashboard/agents/connect'
+      path: '/dashboard/agents/connect'
+      fullPath: '/dashboard/agents/connect'
+      preLoaderRoute: typeof DashboardAgentsConnectRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/agents/shares': {
-      id: '/app/agents/shares'
-      path: '/app/agents/shares'
-      fullPath: '/app/agents/shares'
-      preLoaderRoute: typeof AppAgentsSharesRouteImport
+    '/dashboard/agents/shares': {
+      id: '/dashboard/agents/shares'
+      path: '/dashboard/agents/shares'
+      fullPath: '/dashboard/agents/shares'
+      preLoaderRoute: typeof DashboardAgentsSharesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/apps/': {
-      id: '/app/apps/'
-      path: '/app/apps'
-      fullPath: '/app/apps/'
-      preLoaderRoute: typeof AppAppsIndexRouteImport
+    '/dashboard/apps/': {
+      id: '/dashboard/apps/'
+      path: '/dashboard/apps'
+      fullPath: '/dashboard/apps/'
+      preLoaderRoute: typeof DashboardAppsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/apps/$id': {
-      id: '/app/apps/$id'
-      path: '/app/apps/$id'
-      fullPath: '/app/apps/$id'
-      preLoaderRoute: typeof AppAppsIdRouteImport
+    '/dashboard/apps/$id': {
+      id: '/dashboard/apps/$id'
+      path: '/dashboard/apps/$id'
+      fullPath: '/dashboard/apps/$id'
+      preLoaderRoute: typeof DashboardAppsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/apps/alerts': {
-      id: '/app/apps/alerts'
-      path: '/app/apps/alerts'
-      fullPath: '/app/apps/alerts'
-      preLoaderRoute: typeof AppAppsAlertsRouteImport
+    '/dashboard/apps/alerts': {
+      id: '/dashboard/apps/alerts'
+      path: '/dashboard/apps/alerts'
+      fullPath: '/dashboard/apps/alerts'
+      preLoaderRoute: typeof DashboardAppsAlertsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/apps/visit': {
-      id: '/app/apps/visit'
-      path: '/app/apps/visit'
-      fullPath: '/app/apps/visit'
-      preLoaderRoute: typeof AppAppsVisitRouteImport
+    '/dashboard/apps/visit': {
+      id: '/dashboard/apps/visit'
+      path: '/dashboard/apps/visit'
+      fullPath: '/dashboard/apps/visit'
+      preLoaderRoute: typeof DashboardAppsVisitRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/bots/inbox': {
-      id: '/app/bots/inbox'
-      path: '/app/bots/inbox'
-      fullPath: '/app/bots/inbox'
-      preLoaderRoute: typeof AppBotsInboxRouteImport
+    '/dashboard/bots/inbox': {
+      id: '/dashboard/bots/inbox'
+      path: '/dashboard/bots/inbox'
+      fullPath: '/dashboard/bots/inbox'
+      preLoaderRoute: typeof DashboardBotsInboxRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/bots/new': {
-      id: '/app/bots/new'
-      path: '/app/bots/new'
-      fullPath: '/app/bots/new'
-      preLoaderRoute: typeof AppBotsNewRouteImport
+    '/dashboard/bots/new': {
+      id: '/dashboard/bots/new'
+      path: '/dashboard/bots/new'
+      fullPath: '/dashboard/bots/new'
+      preLoaderRoute: typeof DashboardBotsNewRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/bots/settings': {
-      id: '/app/bots/settings'
-      path: '/app/bots/settings'
-      fullPath: '/app/bots/settings'
-      preLoaderRoute: typeof AppBotsSettingsRouteImport
+    '/dashboard/bots/settings': {
+      id: '/dashboard/bots/settings'
+      path: '/dashboard/bots/settings'
+      fullPath: '/dashboard/bots/settings'
+      preLoaderRoute: typeof DashboardBotsSettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/code/': {
-      id: '/app/code/'
-      path: '/app/code'
-      fullPath: '/app/code/'
-      preLoaderRoute: typeof AppCodeIndexRouteImport
+    '/dashboard/code/': {
+      id: '/dashboard/code/'
+      path: '/dashboard/code'
+      fullPath: '/dashboard/code/'
+      preLoaderRoute: typeof DashboardCodeIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/nosql/': {
-      id: '/app/nosql/'
-      path: '/app/nosql'
-      fullPath: '/app/nosql/'
-      preLoaderRoute: typeof AppNosqlIndexRouteImport
+    '/dashboard/nosql/': {
+      id: '/dashboard/nosql/'
+      path: '/dashboard/nosql'
+      fullPath: '/dashboard/nosql/'
+      preLoaderRoute: typeof DashboardNosqlIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/nosql/$id': {
-      id: '/app/nosql/$id'
-      path: '/app/nosql/$id'
-      fullPath: '/app/nosql/$id'
-      preLoaderRoute: typeof AppNosqlIdRouteImport
+    '/dashboard/nosql/$id': {
+      id: '/dashboard/nosql/$id'
+      path: '/dashboard/nosql/$id'
+      fullPath: '/dashboard/nosql/$id'
+      preLoaderRoute: typeof DashboardNosqlIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/orgs/new': {
-      id: '/app/orgs/new'
-      path: '/app/orgs/new'
-      fullPath: '/app/orgs/new'
-      preLoaderRoute: typeof AppOrgsNewRouteImport
+    '/dashboard/orgs/new': {
+      id: '/dashboard/orgs/new'
+      path: '/dashboard/orgs/new'
+      fullPath: '/dashboard/orgs/new'
+      preLoaderRoute: typeof DashboardOrgsNewRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/previews/note': {
-      id: '/app/previews/note'
-      path: '/app/previews/note'
-      fullPath: '/app/previews/note'
-      preLoaderRoute: typeof AppPreviewsNoteRouteImport
+    '/dashboard/previews/note': {
+      id: '/dashboard/previews/note'
+      path: '/dashboard/previews/note'
+      fullPath: '/dashboard/previews/note'
+      preLoaderRoute: typeof DashboardPreviewsNoteRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/previews/visit': {
-      id: '/app/previews/visit'
-      path: '/app/previews/visit'
-      fullPath: '/app/previews/visit'
-      preLoaderRoute: typeof AppPreviewsVisitRouteImport
+    '/dashboard/previews/visit': {
+      id: '/dashboard/previews/visit'
+      path: '/dashboard/previews/visit'
+      fullPath: '/dashboard/previews/visit'
+      preLoaderRoute: typeof DashboardPreviewsVisitRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/projects/$id': {
-      id: '/app/projects/$id'
-      path: '/app/projects/$id'
-      fullPath: '/app/projects/$id'
-      preLoaderRoute: typeof AppProjectsIdRouteImport
+    '/dashboard/projects/$id': {
+      id: '/dashboard/projects/$id'
+      path: '/dashboard/projects/$id'
+      fullPath: '/dashboard/projects/$id'
+      preLoaderRoute: typeof DashboardProjectsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/': {
-      id: '/app/queues/'
-      path: '/app/queues'
-      fullPath: '/app/queues/'
-      preLoaderRoute: typeof AppQueuesIndexRouteImport
+    '/dashboard/queues/': {
+      id: '/dashboard/queues/'
+      path: '/dashboard/queues'
+      fullPath: '/dashboard/queues/'
+      preLoaderRoute: typeof DashboardQueuesIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/connections': {
-      id: '/app/queues/connections'
-      path: '/app/queues/connections'
-      fullPath: '/app/queues/connections'
-      preLoaderRoute: typeof AppQueuesConnectionsRouteImport
+    '/dashboard/queues/connections': {
+      id: '/dashboard/queues/connections'
+      path: '/dashboard/queues/connections'
+      fullPath: '/dashboard/queues/connections'
+      preLoaderRoute: typeof DashboardQueuesConnectionsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/exchanges': {
-      id: '/app/queues/exchanges'
-      path: '/app/queues/exchanges'
-      fullPath: '/app/queues/exchanges'
-      preLoaderRoute: typeof AppQueuesExchangesRouteImport
+    '/dashboard/queues/exchanges': {
+      id: '/dashboard/queues/exchanges'
+      path: '/dashboard/queues/exchanges'
+      fullPath: '/dashboard/queues/exchanges'
+      preLoaderRoute: typeof DashboardQueuesExchangesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/migrate': {
-      id: '/app/queues/migrate'
-      path: '/app/queues/migrate'
-      fullPath: '/app/queues/migrate'
-      preLoaderRoute: typeof AppQueuesMigrateRouteImport
+    '/dashboard/queues/migrate': {
+      id: '/dashboard/queues/migrate'
+      path: '/dashboard/queues/migrate'
+      fullPath: '/dashboard/queues/migrate'
+      preLoaderRoute: typeof DashboardQueuesMigrateRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/policies': {
-      id: '/app/queues/policies'
-      path: '/app/queues/policies'
-      fullPath: '/app/queues/policies'
-      preLoaderRoute: typeof AppQueuesPoliciesRouteImport
+    '/dashboard/queues/policies': {
+      id: '/dashboard/queues/policies'
+      path: '/dashboard/queues/policies'
+      fullPath: '/dashboard/queues/policies'
+      preLoaderRoute: typeof DashboardQueuesPoliciesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/usage': {
-      id: '/app/queues/usage'
-      path: '/app/queues/usage'
-      fullPath: '/app/queues/usage'
-      preLoaderRoute: typeof AppQueuesUsageRouteImport
+    '/dashboard/queues/usage': {
+      id: '/dashboard/queues/usage'
+      path: '/dashboard/queues/usage'
+      fullPath: '/dashboard/queues/usage'
+      preLoaderRoute: typeof DashboardQueuesUsageRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/users': {
-      id: '/app/queues/users'
-      path: '/app/queues/users'
-      fullPath: '/app/queues/users'
-      preLoaderRoute: typeof AppQueuesUsersRouteImport
+    '/dashboard/queues/users': {
+      id: '/dashboard/queues/users'
+      path: '/dashboard/queues/users'
+      fullPath: '/dashboard/queues/users'
+      preLoaderRoute: typeof DashboardQueuesUsersRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/vhosts': {
-      id: '/app/queues/vhosts'
-      path: '/app/queues/vhosts'
-      fullPath: '/app/queues/vhosts'
-      preLoaderRoute: typeof AppQueuesVhostsRouteImport
+    '/dashboard/queues/vhosts': {
+      id: '/dashboard/queues/vhosts'
+      path: '/dashboard/queues/vhosts'
+      fullPath: '/dashboard/queues/vhosts'
+      preLoaderRoute: typeof DashboardQueuesVhostsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/redis/': {
-      id: '/app/redis/'
-      path: '/app/redis'
-      fullPath: '/app/redis/'
-      preLoaderRoute: typeof AppRedisIndexRouteImport
+    '/dashboard/redis/': {
+      id: '/dashboard/redis/'
+      path: '/dashboard/redis'
+      fullPath: '/dashboard/redis/'
+      preLoaderRoute: typeof DashboardRedisIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/redis/$id': {
-      id: '/app/redis/$id'
-      path: '/app/redis/$id'
-      fullPath: '/app/redis/$id'
-      preLoaderRoute: typeof AppRedisIdRouteImport
+    '/dashboard/redis/$id': {
+      id: '/dashboard/redis/$id'
+      path: '/dashboard/redis/$id'
+      fullPath: '/dashboard/redis/$id'
+      preLoaderRoute: typeof DashboardRedisIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/search/': {
-      id: '/app/search/'
-      path: '/app/search'
-      fullPath: '/app/search/'
-      preLoaderRoute: typeof AppSearchIndexRouteImport
+    '/dashboard/search/': {
+      id: '/dashboard/search/'
+      path: '/dashboard/search'
+      fullPath: '/dashboard/search/'
+      preLoaderRoute: typeof DashboardSearchIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/search/$id': {
-      id: '/app/search/$id'
-      path: '/app/search/$id'
-      fullPath: '/app/search/$id'
-      preLoaderRoute: typeof AppSearchIdRouteImport
+    '/dashboard/search/$id': {
+      id: '/dashboard/search/$id'
+      path: '/dashboard/search/$id'
+      fullPath: '/dashboard/search/$id'
+      preLoaderRoute: typeof DashboardSearchIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/settings/billing': {
-      id: '/app/settings/billing'
-      path: '/app/settings/billing'
-      fullPath: '/app/settings/billing'
-      preLoaderRoute: typeof AppSettingsBillingRouteImport
+    '/dashboard/settings/billing': {
+      id: '/dashboard/settings/billing'
+      path: '/dashboard/settings/billing'
+      fullPath: '/dashboard/settings/billing'
+      preLoaderRoute: typeof DashboardSettingsBillingRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/storage/': {
-      id: '/app/storage/'
-      path: '/app/storage'
-      fullPath: '/app/storage/'
-      preLoaderRoute: typeof AppStorageIndexRouteImport
+    '/dashboard/storage/': {
+      id: '/dashboard/storage/'
+      path: '/dashboard/storage'
+      fullPath: '/dashboard/storage/'
+      preLoaderRoute: typeof DashboardStorageIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/storage/$bucket': {
-      id: '/app/storage/$bucket'
-      path: '/app/storage/$bucket'
-      fullPath: '/app/storage/$bucket'
-      preLoaderRoute: typeof AppStorageBucketRouteImport
+    '/dashboard/storage/$bucket': {
+      id: '/dashboard/storage/$bucket'
+      path: '/dashboard/storage/$bucket'
+      fullPath: '/dashboard/storage/$bucket'
+      preLoaderRoute: typeof DashboardStorageBucketRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/packages/$owner/$': {
@@ -1789,6 +1811,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoCiNumberRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/commits/': {
+      id: '/$owner/$repo/commits/'
+      path: '/commits'
+      fullPath: '/$owner/$repo/commits/'
+      preLoaderRoute: typeof OwnerRepoCommitsIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/commits/$rev': {
       id: '/$owner/$repo/commits/$rev'
       path: '/commits/$rev'
@@ -1831,88 +1860,88 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AgentsSIdOpengraphImageRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/access/tokens/$id': {
-      id: '/app/access/tokens/$id'
-      path: '/app/access/tokens/$id'
-      fullPath: '/app/access/tokens/$id'
-      preLoaderRoute: typeof AppAccessTokensIdRouteImport
+    '/dashboard/access/tokens/$id': {
+      id: '/dashboard/access/tokens/$id'
+      path: '/dashboard/access/tokens/$id'
+      fullPath: '/dashboard/access/tokens/$id'
+      preLoaderRoute: typeof DashboardAccessTokensIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/orgs/$org/billing': {
-      id: '/app/orgs/$org/billing'
-      path: '/app/orgs/$org/billing'
-      fullPath: '/app/orgs/$org/billing'
-      preLoaderRoute: typeof AppOrgsOrgBillingRouteImport
+    '/dashboard/orgs/$org/billing': {
+      id: '/dashboard/orgs/$org/billing'
+      path: '/dashboard/orgs/$org/billing'
+      fullPath: '/dashboard/orgs/$org/billing'
+      preLoaderRoute: typeof DashboardOrgsOrgBillingRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/projects/$id/logs': {
-      id: '/app/projects/$id/logs'
+    '/dashboard/projects/$id/logs': {
+      id: '/dashboard/projects/$id/logs'
       path: '/logs'
-      fullPath: '/app/projects/$id/logs'
-      preLoaderRoute: typeof AppProjectsIdLogsRouteImport
-      parentRoute: typeof AppProjectsIdRoute
+      fullPath: '/dashboard/projects/$id/logs'
+      preLoaderRoute: typeof DashboardProjectsIdLogsRouteImport
+      parentRoute: typeof DashboardProjectsIdRoute
     }
-    '/app/projects/$id/members': {
-      id: '/app/projects/$id/members'
+    '/dashboard/projects/$id/members': {
+      id: '/dashboard/projects/$id/members'
       path: '/members'
-      fullPath: '/app/projects/$id/members'
-      preLoaderRoute: typeof AppProjectsIdMembersRouteImport
-      parentRoute: typeof AppProjectsIdRoute
+      fullPath: '/dashboard/projects/$id/members'
+      preLoaderRoute: typeof DashboardProjectsIdMembersRouteImport
+      parentRoute: typeof DashboardProjectsIdRoute
     }
-    '/app/projects/$id/metrics': {
-      id: '/app/projects/$id/metrics'
+    '/dashboard/projects/$id/metrics': {
+      id: '/dashboard/projects/$id/metrics'
       path: '/metrics'
-      fullPath: '/app/projects/$id/metrics'
-      preLoaderRoute: typeof AppProjectsIdMetricsRouteImport
-      parentRoute: typeof AppProjectsIdRoute
+      fullPath: '/dashboard/projects/$id/metrics'
+      preLoaderRoute: typeof DashboardProjectsIdMetricsRouteImport
+      parentRoute: typeof DashboardProjectsIdRoute
     }
-    '/app/projects/$id/previews': {
-      id: '/app/projects/$id/previews'
+    '/dashboard/projects/$id/previews': {
+      id: '/dashboard/projects/$id/previews'
       path: '/previews'
-      fullPath: '/app/projects/$id/previews'
-      preLoaderRoute: typeof AppProjectsIdPreviewsRouteImport
-      parentRoute: typeof AppProjectsIdRoute
+      fullPath: '/dashboard/projects/$id/previews'
+      preLoaderRoute: typeof DashboardProjectsIdPreviewsRouteImport
+      parentRoute: typeof DashboardProjectsIdRoute
     }
-    '/app/projects/$id_/secrets': {
-      id: '/app/projects/$id_/secrets'
-      path: '/app/projects/$id/secrets'
-      fullPath: '/app/projects/$id/secrets'
-      preLoaderRoute: typeof AppProjectsIdSecretsRouteImport
+    '/dashboard/projects/$id_/secrets': {
+      id: '/dashboard/projects/$id_/secrets'
+      path: '/dashboard/projects/$id/secrets'
+      fullPath: '/dashboard/projects/$id/secrets'
+      preLoaderRoute: typeof DashboardProjectsIdSecretsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/queues/': {
-      id: '/app/queues/queues/'
-      path: '/app/queues/queues'
-      fullPath: '/app/queues/queues/'
-      preLoaderRoute: typeof AppQueuesQueuesIndexRouteImport
+    '/dashboard/queues/queues/': {
+      id: '/dashboard/queues/queues/'
+      path: '/dashboard/queues/queues'
+      fullPath: '/dashboard/queues/queues/'
+      preLoaderRoute: typeof DashboardQueuesQueuesIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/storage/-/accounts': {
-      id: '/app/storage/-/accounts'
-      path: '/app/storage/-/accounts'
-      fullPath: '/app/storage/-/accounts'
-      preLoaderRoute: typeof AppStorageChar91Char93AccountsRouteImport
+    '/dashboard/storage/-/accounts': {
+      id: '/dashboard/storage/-/accounts'
+      path: '/dashboard/storage/-/accounts'
+      fullPath: '/dashboard/storage/-/accounts'
+      preLoaderRoute: typeof DashboardStorageChar91Char93AccountsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/storage/-/api': {
-      id: '/app/storage/-/api'
-      path: '/app/storage/-/api'
-      fullPath: '/app/storage/-/api'
-      preLoaderRoute: typeof AppStorageChar91Char93ApiRouteImport
+    '/dashboard/storage/-/api': {
+      id: '/dashboard/storage/-/api'
+      path: '/dashboard/storage/-/api'
+      fullPath: '/dashboard/storage/-/api'
+      preLoaderRoute: typeof DashboardStorageChar91Char93ApiRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/storage/-/iam': {
-      id: '/app/storage/-/iam'
-      path: '/app/storage/-/iam'
-      fullPath: '/app/storage/-/iam'
-      preLoaderRoute: typeof AppStorageChar91Char93IamRouteImport
+    '/dashboard/storage/-/iam': {
+      id: '/dashboard/storage/-/iam'
+      path: '/dashboard/storage/-/iam'
+      fullPath: '/dashboard/storage/-/iam'
+      preLoaderRoute: typeof DashboardStorageChar91Char93IamRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/storage/-/signin': {
-      id: '/app/storage/-/signin'
-      path: '/app/storage/-/signin'
-      fullPath: '/app/storage/-/signin'
-      preLoaderRoute: typeof AppStorageChar91Char93SigninRouteImport
+    '/dashboard/storage/-/signin': {
+      id: '/dashboard/storage/-/signin'
+      path: '/dashboard/storage/-/signin'
+      fullPath: '/dashboard/storage/-/signin'
+      preLoaderRoute: typeof DashboardStorageChar91Char93SigninRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/$owner/$repo/blob/$rev/$': {
@@ -1929,32 +1958,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoTreeRevSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
-    '/app/bots/$owner/$handle/': {
-      id: '/app/bots/$owner/$handle/'
-      path: '/app/bots/$owner/$handle'
-      fullPath: '/app/bots/$owner/$handle/'
-      preLoaderRoute: typeof AppBotsOwnerHandleIndexRouteImport
+    '/dashboard/bots/$owner/$handle/': {
+      id: '/dashboard/bots/$owner/$handle/'
+      path: '/dashboard/bots/$owner/$handle'
+      fullPath: '/dashboard/bots/$owner/$handle/'
+      preLoaderRoute: typeof DashboardBotsOwnerHandleIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/queues/queues/$vhost/$name': {
-      id: '/app/queues/queues/$vhost/$name'
-      path: '/app/queues/queues/$vhost/$name'
-      fullPath: '/app/queues/queues/$vhost/$name'
-      preLoaderRoute: typeof AppQueuesQueuesVhostNameRouteImport
+    '/dashboard/queues/queues/$vhost/$name': {
+      id: '/dashboard/queues/queues/$vhost/$name'
+      path: '/dashboard/queues/queues/$vhost/$name'
+      fullPath: '/dashboard/queues/queues/$vhost/$name'
+      preLoaderRoute: typeof DashboardQueuesQueuesVhostNameRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/bots/$owner/$handle/goals/$work': {
-      id: '/app/bots/$owner/$handle/goals/$work'
-      path: '/app/bots/$owner/$handle/goals/$work'
-      fullPath: '/app/bots/$owner/$handle/goals/$work'
-      preLoaderRoute: typeof AppBotsOwnerHandleGoalsWorkRouteImport
+    '/dashboard/bots/$owner/$handle/goals/$work': {
+      id: '/dashboard/bots/$owner/$handle/goals/$work'
+      path: '/dashboard/bots/$owner/$handle/goals/$work'
+      fullPath: '/dashboard/bots/$owner/$handle/goals/$work'
+      preLoaderRoute: typeof DashboardBotsOwnerHandleGoalsWorkRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/app/bots/$owner/$handle/sessions/$id': {
-      id: '/app/bots/$owner/$handle/sessions/$id'
-      path: '/app/bots/$owner/$handle/sessions/$id'
-      fullPath: '/app/bots/$owner/$handle/sessions/$id'
-      preLoaderRoute: typeof AppBotsOwnerHandleSessionsIdRouteImport
+    '/dashboard/bots/$owner/$handle/sessions/$id': {
+      id: '/dashboard/bots/$owner/$handle/sessions/$id'
+      path: '/dashboard/bots/$owner/$handle/sessions/$id'
+      fullPath: '/dashboard/bots/$owner/$handle/sessions/$id'
+      preLoaderRoute: typeof DashboardBotsOwnerHandleSessionsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -1975,6 +2004,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRoute
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
+  OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
@@ -1995,6 +2025,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRoute,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
+  OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
@@ -2004,23 +2035,22 @@ const OwnerRepoRouteRouteWithChildren = OwnerRepoRouteRoute._addFileChildren(
   OwnerRepoRouteRouteChildren,
 )
 
-interface AppProjectsIdRouteChildren {
-  AppProjectsIdLogsRoute: typeof AppProjectsIdLogsRoute
-  AppProjectsIdMembersRoute: typeof AppProjectsIdMembersRoute
-  AppProjectsIdMetricsRoute: typeof AppProjectsIdMetricsRoute
-  AppProjectsIdPreviewsRoute: typeof AppProjectsIdPreviewsRoute
+interface DashboardProjectsIdRouteChildren {
+  DashboardProjectsIdLogsRoute: typeof DashboardProjectsIdLogsRoute
+  DashboardProjectsIdMembersRoute: typeof DashboardProjectsIdMembersRoute
+  DashboardProjectsIdMetricsRoute: typeof DashboardProjectsIdMetricsRoute
+  DashboardProjectsIdPreviewsRoute: typeof DashboardProjectsIdPreviewsRoute
 }
 
-const AppProjectsIdRouteChildren: AppProjectsIdRouteChildren = {
-  AppProjectsIdLogsRoute: AppProjectsIdLogsRoute,
-  AppProjectsIdMembersRoute: AppProjectsIdMembersRoute,
-  AppProjectsIdMetricsRoute: AppProjectsIdMetricsRoute,
-  AppProjectsIdPreviewsRoute: AppProjectsIdPreviewsRoute,
+const DashboardProjectsIdRouteChildren: DashboardProjectsIdRouteChildren = {
+  DashboardProjectsIdLogsRoute: DashboardProjectsIdLogsRoute,
+  DashboardProjectsIdMembersRoute: DashboardProjectsIdMembersRoute,
+  DashboardProjectsIdMetricsRoute: DashboardProjectsIdMetricsRoute,
+  DashboardProjectsIdPreviewsRoute: DashboardProjectsIdPreviewsRoute,
 }
 
-const AppProjectsIdRouteWithChildren = AppProjectsIdRoute._addFileChildren(
-  AppProjectsIdRouteChildren,
-)
+const DashboardProjectsIdRouteWithChildren =
+  DashboardProjectsIdRoute._addFileChildren(DashboardProjectsIdRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
@@ -2028,15 +2058,15 @@ const rootRouteChildren: RootRouteChildren = {
   FeedRoute: FeedRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
-  AppAccountRoute: AppAccountRoute,
-  AppChatLinkRoute: AppChatLinkRoute,
-  AppClientErrorsRoute: AppClientErrorsRoute,
-  AppDatabasesRoute: AppDatabasesRoute,
-  AppDeployRoute: AppDeployRoute,
-  AppInvitesRoute: AppInvitesRoute,
-  AppPeopleRoute: AppPeopleRoute,
-  AppStreamsRoute: AppStreamsRoute,
-  AppTasksRoute: AppTasksRoute,
+  DashboardAccountRoute: DashboardAccountRoute,
+  DashboardChatLinkRoute: DashboardChatLinkRoute,
+  DashboardClientErrorsRoute: DashboardClientErrorsRoute,
+  DashboardDatabasesRoute: DashboardDatabasesRoute,
+  DashboardDeployRoute: DashboardDeployRoute,
+  DashboardInvitesRoute: DashboardInvitesRoute,
+  DashboardPeopleRoute: DashboardPeopleRoute,
+  DashboardStreamsRoute: DashboardStreamsRoute,
+  DashboardTasksRoute: DashboardTasksRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
   ProductsProductRoute: ProductsProductRoute,
@@ -2044,61 +2074,65 @@ const rootRouteChildren: RootRouteChildren = {
   ShareIdRoute: ShareIdRoute,
   V2SplatRoute: V2SplatRoute,
   OwnerIndexRoute: OwnerIndexRoute,
-  AppIndexRoute: AppIndexRoute,
+  DashboardIndexRoute: DashboardIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
   V2IndexRoute: V2IndexRoute,
-  AppAccessApprovalsRoute: AppAccessApprovalsRoute,
-  AppAccessAuditRoute: AppAccessAuditRoute,
-  AppAccessNewRoute: AppAccessNewRoute,
-  AppAgentsConnectRoute: AppAgentsConnectRoute,
-  AppAgentsSharesRoute: AppAgentsSharesRoute,
-  AppAppsIdRoute: AppAppsIdRoute,
-  AppAppsAlertsRoute: AppAppsAlertsRoute,
-  AppAppsVisitRoute: AppAppsVisitRoute,
-  AppBotsInboxRoute: AppBotsInboxRoute,
-  AppBotsNewRoute: AppBotsNewRoute,
-  AppBotsSettingsRoute: AppBotsSettingsRoute,
-  AppNosqlIdRoute: AppNosqlIdRoute,
-  AppOrgsNewRoute: AppOrgsNewRoute,
-  AppPreviewsNoteRoute: AppPreviewsNoteRoute,
-  AppPreviewsVisitRoute: AppPreviewsVisitRoute,
-  AppProjectsIdRoute: AppProjectsIdRouteWithChildren,
-  AppQueuesConnectionsRoute: AppQueuesConnectionsRoute,
-  AppQueuesExchangesRoute: AppQueuesExchangesRoute,
-  AppQueuesMigrateRoute: AppQueuesMigrateRoute,
-  AppQueuesPoliciesRoute: AppQueuesPoliciesRoute,
-  AppQueuesUsageRoute: AppQueuesUsageRoute,
-  AppQueuesUsersRoute: AppQueuesUsersRoute,
-  AppQueuesVhostsRoute: AppQueuesVhostsRoute,
-  AppRedisIdRoute: AppRedisIdRoute,
-  AppSearchIdRoute: AppSearchIdRoute,
-  AppSettingsBillingRoute: AppSettingsBillingRoute,
-  AppStorageBucketRoute: AppStorageBucketRoute,
+  DashboardAccessApprovalsRoute: DashboardAccessApprovalsRoute,
+  DashboardAccessAuditRoute: DashboardAccessAuditRoute,
+  DashboardAccessNewRoute: DashboardAccessNewRoute,
+  DashboardAgentsConnectRoute: DashboardAgentsConnectRoute,
+  DashboardAgentsSharesRoute: DashboardAgentsSharesRoute,
+  DashboardAppsIdRoute: DashboardAppsIdRoute,
+  DashboardAppsAlertsRoute: DashboardAppsAlertsRoute,
+  DashboardAppsVisitRoute: DashboardAppsVisitRoute,
+  DashboardBotsInboxRoute: DashboardBotsInboxRoute,
+  DashboardBotsNewRoute: DashboardBotsNewRoute,
+  DashboardBotsSettingsRoute: DashboardBotsSettingsRoute,
+  DashboardNosqlIdRoute: DashboardNosqlIdRoute,
+  DashboardOrgsNewRoute: DashboardOrgsNewRoute,
+  DashboardPreviewsNoteRoute: DashboardPreviewsNoteRoute,
+  DashboardPreviewsVisitRoute: DashboardPreviewsVisitRoute,
+  DashboardProjectsIdRoute: DashboardProjectsIdRouteWithChildren,
+  DashboardQueuesConnectionsRoute: DashboardQueuesConnectionsRoute,
+  DashboardQueuesExchangesRoute: DashboardQueuesExchangesRoute,
+  DashboardQueuesMigrateRoute: DashboardQueuesMigrateRoute,
+  DashboardQueuesPoliciesRoute: DashboardQueuesPoliciesRoute,
+  DashboardQueuesUsageRoute: DashboardQueuesUsageRoute,
+  DashboardQueuesUsersRoute: DashboardQueuesUsersRoute,
+  DashboardQueuesVhostsRoute: DashboardQueuesVhostsRoute,
+  DashboardRedisIdRoute: DashboardRedisIdRoute,
+  DashboardSearchIdRoute: DashboardSearchIdRoute,
+  DashboardSettingsBillingRoute: DashboardSettingsBillingRoute,
+  DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,
-  AppAccessIndexRoute: AppAccessIndexRoute,
-  AppAgentsIndexRoute: AppAgentsIndexRoute,
-  AppAppsIndexRoute: AppAppsIndexRoute,
-  AppCodeIndexRoute: AppCodeIndexRoute,
-  AppNosqlIndexRoute: AppNosqlIndexRoute,
-  AppQueuesIndexRoute: AppQueuesIndexRoute,
-  AppRedisIndexRoute: AppRedisIndexRoute,
-  AppSearchIndexRoute: AppSearchIndexRoute,
-  AppStorageIndexRoute: AppStorageIndexRoute,
+  DashboardAccessIndexRoute: DashboardAccessIndexRoute,
+  DashboardAgentsIndexRoute: DashboardAgentsIndexRoute,
+  DashboardAppsIndexRoute: DashboardAppsIndexRoute,
+  DashboardCodeIndexRoute: DashboardCodeIndexRoute,
+  DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,
+  DashboardQueuesIndexRoute: DashboardQueuesIndexRoute,
+  DashboardRedisIndexRoute: DashboardRedisIndexRoute,
+  DashboardSearchIndexRoute: DashboardSearchIndexRoute,
+  DashboardStorageIndexRoute: DashboardStorageIndexRoute,
   AgentsSIdOpengraphImageRoute: AgentsSIdOpengraphImageRoute,
-  AppAccessTokensIdRoute: AppAccessTokensIdRoute,
-  AppOrgsOrgBillingRoute: AppOrgsOrgBillingRoute,
-  AppProjectsIdSecretsRoute: AppProjectsIdSecretsRoute,
-  AppStorageChar91Char93AccountsRoute: AppStorageChar91Char93AccountsRoute,
-  AppStorageChar91Char93ApiRoute: AppStorageChar91Char93ApiRoute,
-  AppStorageChar91Char93IamRoute: AppStorageChar91Char93IamRoute,
-  AppStorageChar91Char93SigninRoute: AppStorageChar91Char93SigninRoute,
+  DashboardAccessTokensIdRoute: DashboardAccessTokensIdRoute,
+  DashboardOrgsOrgBillingRoute: DashboardOrgsOrgBillingRoute,
+  DashboardProjectsIdSecretsRoute: DashboardProjectsIdSecretsRoute,
+  DashboardStorageChar91Char93AccountsRoute:
+    DashboardStorageChar91Char93AccountsRoute,
+  DashboardStorageChar91Char93ApiRoute: DashboardStorageChar91Char93ApiRoute,
+  DashboardStorageChar91Char93IamRoute: DashboardStorageChar91Char93IamRoute,
+  DashboardStorageChar91Char93SigninRoute:
+    DashboardStorageChar91Char93SigninRoute,
   AgentsSIdIndexRoute: AgentsSIdIndexRoute,
-  AppQueuesQueuesIndexRoute: AppQueuesQueuesIndexRoute,
-  AppQueuesQueuesVhostNameRoute: AppQueuesQueuesVhostNameRoute,
-  AppBotsOwnerHandleIndexRoute: AppBotsOwnerHandleIndexRoute,
-  AppBotsOwnerHandleGoalsWorkRoute: AppBotsOwnerHandleGoalsWorkRoute,
-  AppBotsOwnerHandleSessionsIdRoute: AppBotsOwnerHandleSessionsIdRoute,
+  DashboardQueuesQueuesIndexRoute: DashboardQueuesQueuesIndexRoute,
+  DashboardQueuesQueuesVhostNameRoute: DashboardQueuesQueuesVhostNameRoute,
+  DashboardBotsOwnerHandleIndexRoute: DashboardBotsOwnerHandleIndexRoute,
+  DashboardBotsOwnerHandleGoalsWorkRoute:
+    DashboardBotsOwnerHandleGoalsWorkRoute,
+  DashboardBotsOwnerHandleSessionsIdRoute:
+    DashboardBotsOwnerHandleSessionsIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -69,7 +69,7 @@ export function WhoCan() {
               <li key={l.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-5 py-2 text-[12px]">
                 <span className={l.outcome === "allow" ? "w-10 text-fg" : "w-10 text-muted"}>{l.outcome}</span>
                 {l.id.startsWith("tok_") ? (
-                  <Link href={`/app/access/tokens/${encodeURIComponent(l.id)}`} className="text-[13px] font-medium hover:underline">
+                  <Link href={`/dashboard/access/tokens/${encodeURIComponent(l.id)}`} className="text-[13px] font-medium hover:underline">
                     {l.name}
                   </Link>
                 ) : (

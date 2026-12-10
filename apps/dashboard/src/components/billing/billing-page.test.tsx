@@ -63,6 +63,8 @@ const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): Billin
   on_free_limits: false,
   big_vms: false,
   custom: false,
+  internal: null,
+  internal_mark: null,
   ...over,
 });
 const org = (role: OrgRole): Org => ({
@@ -134,7 +136,7 @@ describe("an org's billing page", () => {
   it("says where the plan stands when Checkout comes back", async () => {
     orgs.get.mockResolvedValue(org("admin"));
     billing.summary.mockResolvedValueOnce(summary("free")).mockResolvedValue(summary("team"));
-    window.history.replaceState(null, "", "/app/orgs/rollhq/billing?checkout=done");
+    window.history.replaceState(null, "", "/dashboard/orgs/rollhq/billing?checkout=done");
 
     show();
     expect(await screen.findByText(/^Payment taken\. The plan changes here as soon as Stripe tells roll/)).toBeInTheDocument();
@@ -165,6 +167,21 @@ describe("an org's billing page", () => {
     expect(screen.queryByRole("button", { name: /^Choose / })).toBeNull();
     // A member reads the summary only: statements are the admins' (the API's 403).
     expect(billing.statement).not.toHaveBeenCalled();
+  });
+
+  // roll's own (plan `internal`): free, its usage shown with $0 due; nothing to buy, pay or cap.
+  it("shows roll's own account as free, with no upgrade, payment or cap", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(
+      summary("free", { plan: "internal", plan_name: "Internal", included_usd: "0.000000000", cap_usd: null, capped: false, subscribed: false, internal: "roll" }),
+    );
+    show();
+    expect(await screen.findByText("Internal · free")).toBeInTheDocument();
+    expect(screen.getByText("used at list price, none of it charged")).toBeInTheDocument();
+    expect(screen.getByText("$42.12")).toBeInTheDocument();
+    for (const name of [/^Choose /, /Upgrade|Change plan/, /Payment and invoices/, /Change the cap/]) expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Upgrade|Change plan/ })).toBeNull();
+    expect(screen.queryByText("Spend cap")).toBeNull();
   });
 
   it("opens a past month to the API's lines and totals, to the cent", async () => {

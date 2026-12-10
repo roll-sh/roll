@@ -1584,8 +1584,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/billing", "workspace", R, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/billing/statements/{period}", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/billing/cap", "workspace", ADMIN, one(&["org"], "org")),
-    row("POST", "/v1/orgs/{org}/billing/checkout", "workspace", ADMIN, one(&["org"], "org")).session_only("choosing an org's plan", "/app/orgs/{org}/billing"),
-    row("POST", "/v1/orgs/{org}/billing/portal", "workspace", ADMIN, one(&["org"], "org")).session_only("opening an org's billing portal", "/app/orgs/{org}/billing"),
+    row("POST", "/v1/orgs/{org}/billing/checkout", "workspace", ADMIN, one(&["org"], "org")).session_only("choosing an org's plan", "/dashboard/orgs/{org}/billing"),
+    row("POST", "/v1/orgs/{org}/billing/portal", "workspace", ADMIN, one(&["org"], "org")).session_only("opening an org's billing portal", "/dashboard/orgs/{org}/billing"),
     // ── Postgres ──
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
@@ -2211,11 +2211,11 @@ static ROWS: &[Row] = &[
     // an elevated admin could drop the approvals, write, and put them back) and their own signed-in
     // session, never a token (theirs, `roll login`'s, an agent's). Applying or rolling back
     // without approval (`bypass`) is decided in roll secrets, by its body.
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing who must approve an environment's changes", "/app/projects/{project}/secrets?env={env}"),
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing who must approve an environment's changes", "/dashboard/projects/{project}/secrets?env={env}"),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/app/projects/{project}/secrets?env={env}"),
-    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/app/projects/{project}/secrets?env={env}"),
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/app/projects/{project}/secrets?env={env}&tab=requests"),
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
+    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
@@ -2589,6 +2589,13 @@ static ROWS: &[Row] = &[
     // grant that names some previews answers theirs and no others. The handler narrows by the same
     // decision before it pages them; this filters what it answers too.
     row("GET", "/v1/previews/projects/{project}/sessions", "previews", R, Tgt::List { items: Some("sessions"), id_field: "preview", kind: None }),
+    // A project's saved filters of its sessions (docs/previews.md, "Saved filters"): only a
+    // filter's own fields, read with the project's previews (one naming a preview the caller
+    // doesn't read isn't listed); made and deleted by whoever manages its previews' rules, as the
+    // rules are.
+    row("GET", "/v1/previews/projects/{project}/session-filters", "previews", R, one(&["project"], "project")),
+    row("POST", "/v1/previews/projects/{project}/session-filters", "previews", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/previews/projects/{project}/session-filters/{filter}", "previews", ADMIN, one(&["project"], "project")),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),
@@ -2811,6 +2818,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does.
     row("POST", "/v1/code/agents/{owner}/machines", "agents", ADMIN, one(&["owner"], "owner")),
+    // An install code is a login approved in advance: one exchange makes a machine and its token.
+    row("POST", "/v1/code/agents/{owner}/install-codes", "agents", ADMIN, one(&["owner"], "owner")),
     // A share is an anonymous link to a copy of the thread (prompts, code, tool output): how its
     // content leaves the owner, as previews' and secrets' shares are.
     row("POST", "/v1/code/agents/{owner}/threads/{thread}/shares", "agents", REVEAL, one(&["owner"], "owner")),
@@ -3036,7 +3045,10 @@ mod tests {
     fn flow_routes_are_the_project_admins() {
         let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
+        assert_eq!(action("GET", "/v1/previews/projects/{project}/session-filters", "/v1/previews/projects/prj_a/session-filters"), Some(Action::Read), "saved filters too");
         for (m, route, path) in [
+            ("POST", "/v1/previews/projects/{project}/session-filters", "/v1/previews/projects/prj_a/session-filters"),
+            ("DELETE", "/v1/previews/projects/{project}/session-filters/{filter}", "/v1/previews/projects/prj_a/session-filters/pvsf_1"),
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
             ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),

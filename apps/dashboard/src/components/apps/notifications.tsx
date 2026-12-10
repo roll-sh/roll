@@ -2,6 +2,7 @@ import { BellRing, Check, Plus, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { refreshNeedsYou } from "@/lib/home-waiting";
 import { btn, CopyButton, input, LoadError, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, message, since, SureButton, type Runner } from "./shared";
 
@@ -155,7 +156,12 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
     }
   };
 
-  const mine = <YourNotifications project={project} reload={targets} runner={runner} />;
+  const mine = (
+    <>
+      <YourNotifications project={project} reload={targets} runner={runner} />
+      <NotifyBrowser />
+    </>
+  );
   if (own)
     return (
       <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">yours</span>}>
@@ -570,7 +576,7 @@ function OpenAlerts({ project, runner }: { project: string; runner: Runner }) {
       <p className="mb-2 text-[12px] font-medium text-muted">Open alerts</p>
       <ul className="space-y-1.5">
         {alerts.map((a) => (
-          <AlertRow key={a.id} alert={a} busy={runner.busy !== null} onAck={() => void runner.run("ack", () => appsApi.ackAlert(project, a.id)).then((r) => r && load())} />
+          <AlertRow key={a.id} alert={a} busy={runner.busy !== null} onAck={() => void runner.run("ack", () => appsApi.ackAlert(project, a.id)).then((r) => r && (load(), void refreshNeedsYou()))} />
         ))}
       </ul>
     </div>
@@ -649,6 +655,23 @@ function HistoryRow({ alert: a }: { alert: OpenAlert }) {
         {!a.acked && " · no one acknowledged it"}
       </p>
     </li>
+  );
+}
+
+/** Ask the browser for notifications, so a new alert reaches you while roll is open in the background (lib/home-waiting.ts). */
+function NotifyBrowser() {
+  const [perm, setPerm] = useState<NotificationPermission | "unsupported">("unsupported");
+  useEffect(() => setPerm(typeof Notification === "undefined" ? "unsupported" : Notification.permission), []);
+  if (perm !== "default") return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-5 py-3 text-[12.5px] text-muted">
+      <p className="flex min-w-0 items-start gap-2">
+        <BellRing className="mt-0.5 size-3.5 shrink-0" />A notification in this browser too when an alert opens, while roll is open in the background.
+      </p>
+      <button type="button" onClick={() => void Notification.requestPermission().then(setPerm)} className={btn}>
+        Notify me
+      </button>
+    </div>
   );
 }
 

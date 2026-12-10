@@ -23,7 +23,9 @@ import { useMarkState, useMarkStateValue } from "../mark-state";
 import { SignIn, TokenButton } from "../code/sign-in";
 import { btn } from "../ui";
 import { CenterNote, Trouble } from "./center-note";
-import { AddMachineDialog } from "./add-machine";
+import { AddMachineDialog, type Way as AddWay } from "./add-machine";
+import { AccessNode, AccessProvider, AddMenu, useAccess } from "./access";
+import { withAccess } from "@/lib/agents-access";
 import { AgentsCanvas, type CanvasHandle } from "./agents-canvas";
 import { AutomationsSheet } from "./automations/sheet";
 import { Notices, useUnseenNotices } from "./automations/notices";
@@ -98,7 +100,7 @@ export function usePhone(): boolean {
 }
 
 /**
- * `/app/agents`: the agents surface filling the window. The desktop app's Agents window
+ * `/dashboard/agents`: the agents surface filling the window. The desktop app's Agents window
  * shows this page; in a browser the header's popup is the usual way in.
  */
 export function AgentsPage({
@@ -243,7 +245,7 @@ export function AgentsSurface({
   const sandboxes = useSandboxes(services, client.owner, data);
   const admin = signedInAsAdmin && !demo;
   const { view } = useAgentsSurface();
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState<false | AddWay | "any">(false);
   const [showArchived, setShowArchived] = useState(false);
   const [sidebar, setSidebar] = useSidebarOpen(phone);
   const canvas = useRef<CanvasHandle>(null);
@@ -404,7 +406,7 @@ export function AgentsSurface({
   );
   // Stable, for the memoised sidebar.
   const showAll = useCallback(() => focusProject(null), [focusProject]);
-  const openAddMachine = useCallback(() => setAdding(true), []);
+  const openAddMachine = useCallback(() => setAdding("any"), []);
   // Settings' search points here ("sandbox", "add machine").
   useEffect(() => {
     window.addEventListener(ADD_MACHINE_EVENT, openAddMachine);
@@ -580,7 +582,7 @@ export function AgentsSurface({
   const setDirection = useCallback((d: Direction) => setDisplay(withDirection(display, phone, d)), [setDisplay, display, phone]);
   const host: PaletteHost = useMemo(
     () => ({
-      addMachine: () => setAdding(true),
+      addMachine: () => setAdding("any"),
       showArchived,
       toggleArchived: () => setShowArchived((s) => !s),
       archived,
@@ -699,7 +701,7 @@ export function AgentsSurface({
                     {unseen > 0 && <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-accent" aria-hidden />}
                   </span>
                 </IconButton>
-                <IconButton label="Add a machine" onClick={() => setAdding(true)}>
+                <IconButton label="Add a machine" onClick={() => setAdding("any")}>
                   <Server className="size-4" strokeWidth={1.75} />
                 </IconButton>
                 <IconButton label="Agents settings (⌘,)" onClick={() => setAgentsView({ kind: "settings", target: "owner" })}>
@@ -711,7 +713,7 @@ export function AgentsSurface({
                 trigger={<MoreHorizontal className="size-4" strokeWidth={1.75} />}
                 items={[
                   phone && { label: shown.kind === "automations" ? "Close automations" : newNotices ? `Automations · ${newNotices}` : "Automations", icon: <Zap />, onSelect: openAutomations },
-                  phone && { label: "Add a machine", icon: <Server />, onSelect: () => setAdding(true) },
+                  phone && { label: "Add a machine", icon: <Server />, onSelect: () => setAdding("any") },
                   phone && { label: "Agents settings", icon: <Settings />, onSelect: () => setAgentsView({ kind: "settings", target: "owner" }) },
                   archived > 0 && { label: `${showArchived ? "Hide" : "Show"} archived (${archived})`, icon: <Archive />, onSelect: () => setShowArchived((s) => !s) },
                   // In the agents' own settings (it was a page outside the agents, the general dashboard's).
@@ -754,6 +756,7 @@ export function AgentsSurface({
                       keepClear={dock}
                       bulk={bulk}
                       onAddMachine={snap.loaded !== false && data.machines.size === 0 && snap.conn !== "connecting" ? openAddMachine : undefined}
+                      onAdd={setAdding}
                     />
               </div>
               {snap.loaded === false && (
@@ -804,7 +807,7 @@ export function AgentsSurface({
         <Notices />
         <SelectionHost data={data} />
         <ProjectDialogs />
-        {addMachine.value && <AddMachineDialog key={addMachine.key} open={addMachine.open} onExited={addMachine.onExited} onClose={() => setAdding(false)} onCreated={onSandbox} />}
+        {addMachine.value && <AddMachineDialog key={addMachine.key} open={addMachine.open} onExited={addMachine.onExited} onClose={() => setAdding(false)} onCreated={onSandbox} initial={addMachine.value === "any" ? undefined : addMachine.value} />}
         {launcher.value && (
           <Launcher
             key={launcher.key}
@@ -888,7 +891,7 @@ function HeaderMark() {
 function WindowHome() {
   const { state } = useMarkState();
   return (
-    <Link href="/app" className="flex items-center" aria-label="roll" title="Open roll" data-nodrag>
+    <Link href="/dashboard" className="flex items-center" aria-label="roll" title="Open roll" data-nodrag>
       <HorizonMark state={state} size={22} label="roll" />
     </Link>
   );
@@ -953,6 +956,9 @@ function cardDeps(i: CardInputs, n: GraphNode): readonly unknown[] {
     case "request":
     case "pin":
       return [data, i.view, i.toggle, i.resize];
+    case "access":
+      // It reads the canvas's model access (`AccessProvider`), not the store.
+      return [];
   }
 }
 
@@ -1034,6 +1040,8 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
       if (!t) return null;
       return p.kind === "conversation" ? <PinnedConversation {...props} thread={t} machine={machine} /> : <PinnedDiff {...props} thread={t} machine={machine} />;
     }
+    case "access":
+      return <AccessNode cardKey={n.key} />;
   }
 });
 
@@ -1055,6 +1063,7 @@ function CanvasViewBody({
   keepClear,
   bulk,
   onAddMachine,
+  onAdd,
 }: {
   canvasRef: React.RefObject<CanvasHandle | null>;
   data: AgentsClient["data"];
@@ -1076,6 +1085,8 @@ function CanvasViewBody({
   bulk: Bulk;
   /** No machines yet: the canvas shows its one way to add the first. */
   onAddMachine?: () => void;
+  /** The toolbar's "+ Add": a machine, opening on the way picked. */
+  onAdd?: (way: AddWay) => void;
 }) {
   const { client, owner, readOnly } = useAgents();
   const view = views.current;
@@ -1219,7 +1230,13 @@ function CanvasViewBody({
   const shaped = useRef<Graph | null>(null);
   // Forks and subagents show on their thread's card, not as cards of their own.
   const absorbed = useMemo(() => absorbChildren(collapsed.graph), [collapsed.graph]);
-  const graph = useMemo(() => (shaped.current = sameGraph(shaped.current, absorbed.graph)), [absorbed.graph]);
+  // Where machines reach models: cards in a column of their own, lines from the machines that use
+  // them (`components/agents/access.tsx`). Not inside one project's space.
+  const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
+  const access = useAccess(machines, (k) => canvasRef.current?.reveal(k));
+  const withCards = useMemo(() => (focused || !canvasShown ? absorbed.graph : withAccess(absorbed.graph, access.cards)), [absorbed.graph, access.cards, focused, canvasShown]);
+  const graph = useMemo(() => (shaped.current = sameGraph(shaped.current, withCards)), [withCards]);
+  const links = useMemo(() => access.links.filter((l) => graph.nodes.has(l.from) && graph.nodes.has(l.to)), [access.links, graph]);
   const inside = useMemo(() => insideRows(data, absorbed.inside), [data, absorbed.inside]);
   useLayoutEffect(() => {
     latestInside.current = inside;
@@ -1351,6 +1368,7 @@ function CanvasViewBody({
         )}
         {onAddMachine && !readOnly && <AddFirstMachine onAdd={onAddMachine} />}
         {canvasShown && (
+        <AccessProvider value={access.ctx}>
         <CanvasProjectsProvider value={projects}>
           <CanvasFoldsProvider value={foldsCtx}>
           <AgentsCanvas
@@ -1373,10 +1391,16 @@ function CanvasViewBody({
             onLaunch={onLaunch}
             keepClear={keepClear}
             host={absorbed.host}
+            links={links}
+            onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}
+            onDisconnect={access.ctx.editable ? access.onDisconnect : undefined}
+            tools={onAdd && !readOnly && <AddMenu onMachine={onAdd} onGateway={access.addGateway} hasGateway={access.cards.some((c) => c.kind === "gateway")} />}
             overlay={empty && <EmptyView name={view.id === ALL ? null : view.name} waitingOnly={filter.status?.length === 1 && filter.status[0] === "waiting"} onAll={() => (view.id === ALL ? views.setFilter({}) : views.select(ALL))} />}
           />
           </CanvasFoldsProvider>
         </CanvasProjectsProvider>
+        {access.layer}
+        </AccessProvider>
         )}
       </div>
     </div>
@@ -1455,6 +1479,8 @@ function defaultSize(n: GraphNode): Size {
       return { w: 296, h: THREAD_H };
     case "group":
       return { w: 296, h: 40 };
+    case "access":
+      return { w: 272, h: 112 };
   }
 }
 
@@ -1511,11 +1537,12 @@ function PhoneWaiting({ client }: { client: AgentsClient }) {
 
 /**
  * No machines yet: the canvas as it is, with one tile where the first machine's card will be. It
- * opens "Add a machine" (your computer, or a sandbox roll hosts). No page of its own, no demo.
+ * opens "Add a machine" (your computer, or a sandbox roll hosts). Under it, quietly, the way to a
+ * first agent: a machine, a project on it, an agent in the project. No page of its own, no demo.
  */
 function AddFirstMachine({ onAdd }: { onAdd: () => void }) {
   return (
-    <div className="fade-in pointer-events-none absolute inset-0 z-[1] grid place-items-center px-6">
+    <div className="fade-in pointer-events-none absolute inset-0 z-[1] flex flex-col items-center justify-center gap-3 px-6">
       <button
         onClick={onAdd}
         className="group pointer-events-auto flex w-[296px] max-w-full items-center gap-3 rounded-xl border border-dashed border-line-3 bg-panel/60 p-3 text-left transition-colors duration-150 hover:border-accent/50 hover:bg-panel focus-visible:border-accent/60 focus-visible:outline-none"
@@ -1525,9 +1552,18 @@ function AddFirstMachine({ onAdd }: { onAdd: () => void }) {
         </span>
         <span className="min-w-0 leading-tight">
           <span className="block text-[13.5px] font-[590] tracking-[-0.015em]">Add a machine</span>
-          <span className="mt-0.5 block text-[12px] text-subtle">Your computer, or a sandbox</span>
+          <span className="mt-0.5 block text-[12px] text-subtle">A sandbox roll runs, or your computer</span>
         </span>
       </button>
+      <ol className="flex items-center gap-2 text-[11.5px] text-subtle" aria-label="Your first agent">
+        {["A machine", "A project on it", "An agent"].map((step, i) => (
+          <li key={step} className="flex items-center gap-2">
+            {i > 0 && <span aria-hidden className="h-px w-4 bg-line-2" />}
+            <span className={`grid size-4 place-items-center rounded-full border font-mono text-[9.5px] ${i === 0 ? "border-accent/60 text-accent" : "border-line-2"}`}>{i + 1}</span>
+            {step}
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }

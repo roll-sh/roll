@@ -39,6 +39,10 @@
 //! [seal]                                 # the key roll seals endpoint keys to (docs/code/agents.md, "Endpoints")
 //! p256 = true                            # a P-256 key (roll-seal-v2-p256), which a FIPS build of rolld needs; X25519 otherwise
 //!
+//! [pool]                                 # host an org's pool (docs/code/bots.md §6.3); roll's sandbox
+//! proxy = "/opt/cpa/cli-proxy-api"       # image names its own in $ROLL_AGENT_POOL's file instead
+//! sha256 = "…"                           # the binary's, checked before every start
+//!
 //! [registry]                             # the ACP registry (docs/code/agents.md, "The ACP registry")
 //! url = "https://…/registry.json"        # another copy of it; the official one when unset
 //! ```
@@ -224,9 +228,31 @@ pub fn user_home() -> Option<PathBuf> {
 }
 
 impl Config {
-    /// The config in the default data directory.
+    /// The config in the default data directory, with the image's `[pool]` when it names none
+    /// ([`Config::with_image_pool`], `$ROLL_AGENT_POOL`).
     pub fn load() -> anyhow::Result<Config> {
-        Config::load_from(default_home()?)
+        let config = Config::load_from(default_home()?)?;
+        Ok(match std::env::var_os("ROLL_AGENT_POOL").filter(|p| !p.is_empty()) {
+            Some(path) => config.with_image_pool(Path::new(&path)),
+            None => config,
+        })
+    }
+
+    /// `[pool]` from `path` (a TOML file of its own) when `config.toml` has none: roll's sandbox
+    /// image carries a pinned CLIProxyAPI and names it there (`/etc/roll/pool.toml`, which
+    /// `deploy/agent/Dockerfile` writes), since the
+    /// data directory is on the sandbox's disk, where the image can't write. `config.toml`'s own
+    /// `[pool]` wins. A file that can't be read or parsed leaves the machine without a pool, said
+    /// in the log: the daemon still starts.
+    pub fn with_image_pool(mut self, path: &Path) -> Config {
+        if self.pool.is_some() {
+            return self;
+        }
+        match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|text| Config::parse(&text)) {
+            Ok(image) => self.pool = image.pool,
+            Err(e) => tracing::warn!("{}: no pool from it: {e:#}", path.display()),
+        }
+        self
     }
 
     /// The config in `home` (an absent `config.toml` is the defaults).
@@ -404,5 +430,20 @@ mod tests {
         // Auto-pull looks every minute unless told otherwise; 0 turns it off.
         assert_eq!(Config::parse("").unwrap().pull_every(), Some(std::time::Duration::from_secs(60)));
         assert_eq!(Config::parse("[projects]\npull_every = 0").unwrap().pull_every(), None);
+    }
+
+    /// The sandbox image's `[pool]` file applies only when `config.toml` names no proxy itself.
+    #[test]
+    fn the_images_pool_applies_when_config_toml_has_none() {
+        let dir = std::env::temp_dir().join(format!("roll-image-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pool.toml");
+        std::fs::write(&file, format!("[pool]\nproxy = '/usr/local/lib/cliproxyapi/cli-proxy-api'\nsha256 = '{}'\nversion = 'v8.1.4'\n", "a".repeat(64))).unwrap();
+        let pool = Config::parse("").unwrap().with_image_pool(&file).pool.unwrap();
+        assert_eq!((pool.proxy.to_str(), pool.version.as_str(), pool.port, pool.url.as_deref()), (Some("/usr/local/lib/cliproxyapi/cli-proxy-api"), "v8.1.4", 8317, None));
+        let own = Config::parse("[pool]\nproxy = '/opt/cpa'\n").unwrap().with_image_pool(&file).pool.unwrap();
+        assert_eq!(own.proxy, PathBuf::from("/opt/cpa"), "config.toml's own wins");
+        assert!(Config::parse("").unwrap().with_image_pool(&dir.join("absent.toml")).pool.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

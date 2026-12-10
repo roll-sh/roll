@@ -456,7 +456,7 @@ async fn a_connections_url_picks_its_tools() {
         let hidden = rpc(at(""), "tools/call", json!({ "name": "roll_run_destructive", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
         let named = rpc(at(""), "tools/call", json!({ "name": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
         assert_eq!((&hidden["content"][0]["text"], &hidden["structuredContent"]["needs"]["action"]), (&named["content"][0]["text"], &json!("delete")), "{hidden}");
-        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/app/access/tokens/"), "{hidden}");
+        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/dashboard/access/tokens/"), "{hidden}");
         // The operator's run of a write: roll_run_read refuses it, and a read-only connection lists no roll_run.
         let (_, _, op) = d.http(OPERATOR, Method::POST, &at(""), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } } }))).await;
         assert!(op["result"]["content"][0]["text"].as_str().unwrap().ends_with("run it with roll_run_destructive"), "{op}");
@@ -1202,10 +1202,10 @@ async fn a_resource_is_found_by_name_or_link() {
     // A fronted set's list counts too (roll code's repos).
     let repo = d.tool(OPERATOR, "roll_find", json!({ "query": "acme/api" })).await;
     assert_eq!(repo["structuredContent"]["matches"][0]["read"], json!({ "tool": "code_list_changes", "arguments": { "repo": "acme/api" } }), "{repo}");
-    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/app/projects/{project}?tab=canvas") })).await;
+    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/dashboard/projects/{project}?tab=canvas") })).await;
     assert_eq!((link["isError"].as_bool(), link["structuredContent"]["name"].as_str()), (Some(false), Some("billing")), "{link}");
-    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/app/access" })).await;
-    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/app/apps/<id>"), "{unknown}");
+    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/dashboard/access" })).await;
+    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/dashboard/apps/<id>"), "{unknown}");
     // A token's lookups go through the gate as its own calls: what the policy has agents ask
     // about is skipped, never put to a person, and the rest is found.
     let token = d.token(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;
@@ -1845,4 +1845,67 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert_eq!(asked["structuredContent"]["status"], "approval_pending", "{asked}");
     let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
     assert!(why.contains("postgres_query, data from the user's systems") && why.contains("sends data out"), "{asked}");
+}
+
+/// In search mode the tool a run ran isn't listed, and a client sends no call of an unlisted tool:
+/// an approval's retry, and a refusal's way to ask for access, name tools the connection lists.
+/// Approved, the retry through the run tool runs the call once, audited as the tool it ran.
+#[tokio::test]
+async fn an_approval_in_search_mode_retries_through_its_run_tool() {
+    let d = Daemon::new();
+    let asker = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }])).await;
+    let run = |args: Value| {
+        let (d, asker) = (&d, asker.clone());
+        async move {
+            let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_destructive", "arguments": args } });
+            let (s, _, out) = d.http(&asker, Method::POST, "/v1/mcp?tools=search", Some(call)).await;
+            assert_eq!(s, StatusCode::OK, "{out}");
+            out["result"].clone()
+        }
+    };
+    let pending = run(json!({ "tool": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
+    let id = pending["structuredContent"]["approval"].as_str().unwrap_or_else(|| panic!("{pending}")).to_string();
+    let retry = pending["structuredContent"]["retry"].clone();
+    assert_eq!(retry, json!({ "tool": "roll_run_destructive", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa", "approval": id } } }), "{pending}");
+    let said = pending["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(said.contains("call roll_run_destructive again") && !said.contains("call postgres_delete_project"), "{said}");
+    // Called by name, the retry names the tool itself.
+    let by_name = d.tool(&asker, "postgres_delete_project", json!({ "project": "pb" })).await;
+    assert_eq!(by_name["structuredContent"]["retry"]["tool"], "postgres_delete_project", "{by_name}");
+    // Approved, the retry runs; sent again, its approval is used up.
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    assert_eq!(retry["tool"], "roll_run_destructive");
+    let done = run(retry["arguments"].clone()).await;
+    assert_eq!(done["isError"], false, "{done}");
+    let again = run(retry["arguments"].clone()).await;
+    assert_eq!((again["isError"].as_bool(), again["structuredContent"]["code"].as_str()), (Some(true), Some("approval_used")), "{again}");
+    let log = d.audit_until(|l| l.as_array().is_some_and(|a| a.iter().filter(|e| e["tool"] == "postgres_delete_project").count() >= 4)).await;
+    let rows = log.as_array().unwrap();
+    assert!(rows.iter().all(|e| !e["tool"].as_str().unwrap_or_default().starts_with("roll_run")), "{log}");
+    let ran: Vec<&Value> = rows.iter().filter(|e| e["tool"] == "postgres_delete_project" && e["approval"] == id.as_str() && e["status"].as_u64().is_some_and(|s| s < 300)).collect();
+    assert_eq!(ran.len(), 1, "{log}");
+    // A refusal's way to ask for access names a tool search mode lists.
+    let refused = run(json!({ "tool": "postgres_list_projects" })).await;
+    let said = refused["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(said.contains("call access_request_access with"), "{said}");
+}
+
+/// Argument errors say what was wrong: a value of the wrong type says so (quoted only when it's
+/// short and not named like a secret), a missing one is required, and a tool's 404 for an id
+/// points at `roll_find`. All are tool errors the model reads.
+#[tokio::test]
+async fn tool_argument_errors() {
+    let d = Daemon::with_products(vec!["postgres".into(), "workspace".into()]);
+    let text = |r: &Value| r["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    let typed = d.tool(OPERATOR, "workspace_create_project", json!({ "name": 1 })).await;
+    assert_eq!((typed["isError"].as_bool(), typed["structuredContent"]["code"].as_str()), (Some(true), Some("invalid_arguments")), "{typed}");
+    assert!(text(&typed).contains("name must be a string (got a number: 1)"), "{typed}");
+    let missing = d.tool(OPERATOR, "workspace_create_project", json!({})).await;
+    assert!(text(&missing).contains("name is required"), "{missing}");
+    let secret = d.tool(OPERATOR, "access_simulate", json!({ "token": 9_876_543_210u64, "rules": [] })).await;
+    assert!(text(&secret).contains("token must be a string (got a number)") && !text(&secret).contains("9876543210"), "{secret}");
+
+    let gone = d.tool(OPERATOR, "workspace_get_project", json!({ "id": "prj_nope" })).await;
+    assert_eq!((gone["isError"].as_bool(), gone["structuredContent"]["http_status"].as_u64()), (Some(true), Some(404)), "{gone}");
+    assert!(text(&gone).contains("Find it by name with roll_find (query: \"prj_nope\")"), "{gone}");
 }

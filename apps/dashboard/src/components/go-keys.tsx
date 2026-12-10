@@ -11,14 +11,14 @@ import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
  * it's caught before the page's own handlers.
  */
 const PLACES: { key: string; label: string; href: (project: string | null) => string | null }[] = [
-  { key: "h", label: "Home", href: () => "/app" },
-  { key: "c", label: "Repositories", href: () => "/app/code" },
-  { key: "a", label: "MCP and access", href: () => "/app/access" },
-  { key: "p", label: "The project's canvas", href: (p) => p && `/app/projects/${p}` },
-  { key: "s", label: "The project's secrets", href: (p) => p && `/app/projects/${p}/secrets` },
-  { key: "v", label: "The project's previews", href: (p) => p && `/app/projects/${p}/previews` },
-  { key: "l", label: "The project's logs", href: (p) => p && `/app/projects/${p}/logs` },
-  { key: "m", label: "The project's metrics", href: (p) => p && `/app/projects/${p}/metrics` },
+  { key: "h", label: "Home", href: () => "/dashboard" },
+  { key: "c", label: "Repositories", href: () => "/dashboard/code" },
+  { key: "a", label: "MCP and access", href: () => "/dashboard/access" },
+  { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
+  { key: "s", label: "The project's secrets", href: (p) => p && `/dashboard/projects/${p}/secrets` },
+  { key: "v", label: "The project's previews", href: (p) => p && `/dashboard/projects/${p}/previews` },
+  { key: "l", label: "The project's logs", href: (p) => p && `/dashboard/projects/${p}/logs` },
+  { key: "m", label: "The project's metrics", href: (p) => p && `/dashboard/projects/${p}/metrics` },
 ];
 
 /** How long after `G` the letter counts. */
@@ -27,8 +27,8 @@ const WINDOW_MS = 1200;
 const typing = (t: EventTarget | null) =>
   t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || !!t.closest("[contenteditable=''],[contenteditable='true'],.xterm"));
 
-/** The project the page belongs to, if any (`/app/projects/<id>/…`). */
-const projectOf = (path: string) => /^\/app\/projects\/([^/]+)/.exec(path)?.[1] ?? null;
+/** The project the page belongs to, if any (`/dashboard/projects/<id>/…`). */
+const projectOf = (path: string) => /^\/dashboard\/projects\/([^/]+)/.exec(path)?.[1] ?? null;
 
 export function GoKeys() {
   const navigate = useNavigate();

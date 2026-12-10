@@ -19,10 +19,11 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting, Offline as SharedOffline, pressable } from "./ui";
+import { Connecting, Offline as SharedOffline, pressable, StaleNote, AdminsOnly, adminsOnly } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 import { copyPlain } from "@/lib/clipboard";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
 const TAIL_ROWS = 40;
@@ -75,6 +76,12 @@ function useThroughput(s: StreamInfo | null) {
   return r;
 }
 
+/** A stream an address linked to (`?stream=`) that isn't in the list: deleted, or a wrong link.
+ *  The page shows another one then, and says so. */
+export function missingStream(list: Pick<StreamInfo, "id">[] | null, linked: string | undefined, selected: string | null): string | null {
+  return list !== null && !!linked && selected === linked && !list.some((s) => s.id === linked) ? linked : null;
+}
+
 /** The selected stream, else the first one with topics (the auto-created default is often empty). */
 function pickStream(list: StreamInfo[] | null, id: string | null) {
   return list?.find((s) => s.id === id) ?? list?.find((s) => s.topics > 0) ?? list?.[0] ?? null;
@@ -83,7 +90,7 @@ function pickStream(list: StreamInfo[] | null, id: string | null) {
 export function Streams() {
   const { play, setState } = useMarkActions();
   const [info, setInfo] = useState<KafkaInfo | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
   const [list, setList] = useState<StreamInfo[] | null>(null);
   // The stream in the address (`?stream=`), as the databases page keeps its project.
   const navigate = useNavigate();
@@ -91,7 +98,7 @@ export function Streams() {
   const [streamId, setStreamIdState] = useState<string | null>(linked ?? null);
   const setStreamId = (id: string | null) => {
     setStreamIdState(id);
-    void navigate({ href: id ? `/app/streams?stream=${encodeURIComponent(id)}` : "/app/streams", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/dashboard/streams?stream=${encodeURIComponent(id)}` : "/dashboard/streams", replace: true, resetScroll: false });
   };
   const [detail, setDetail] = useState<StreamDetail | null>(null);
   const [topicName, setTopicName] = useState<string | null>(null);
@@ -102,6 +109,9 @@ export function Streams() {
   const [secret, setSecret] = useState<Connect | null>(null);
 
   const stream = pickStream(list, streamId);
+  // A link to a stream that isn't here (deleted, or the link is wrong) shows another one: said so,
+  // never silently.
+  const missing = missingStream(list, linked, streamId);
   useTitle(stream && streamId ? `${stream.name} · Streams` : null);
   const sid = stream?.id;
   const throughput = useThroughput(stream);
@@ -115,24 +125,12 @@ export function Streams() {
       setOffline(false);
       const pick = pickStream(ls, streamId);
       setDetail(pick ? await streams.get(pick.id) : null);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, [streamId]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   useEffect(() => {
     if (!sid) return;
@@ -167,7 +165,7 @@ export function Streams() {
     <AppShell
       crumb="Streams"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline} className={primary}>
           <Plus className="size-3.5" /> New stream
         </button>
       }
@@ -208,14 +206,20 @@ export function Streams() {
 
       {secret && <SecretOnce connect={secret} onDone={() => setSecret(null)} />}
 
+      {offline && list !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && list === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="streams" /> : <Offline />
       ) : list === null ? (
         <Connecting shape="list" />
       ) : list.length === 0 || !stream ? (
         <Empty onCreate={() => setCreating(true)} />
       ) : (
         <>
+          {missing && (
+            <p role="status" className="mt-6 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
+              No stream <span className="font-mono text-fg">{missing}</span> here: it may have been deleted, or the link is wrong. Showing <span className="text-fg">{stream.name}</span>.
+            </p>
+          )}
           {list.length > 1 && (
             <div className="mt-6 flex flex-wrap gap-1.5">
               {list.map((s) => (
@@ -256,7 +260,7 @@ export function Streams() {
             <button
               className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger"
               onClick={async () => {
-                if ((await confirmAction(`Delete ${stream.name} with all of its topics and data? This can't be undone.`))) {
+                if (await confirmAction(`Delete ${stream.name} with all of its topics and data? This can't be undone.`, { word: stream.name })) {
                   run("delete-stream", async () => {
                     await streams.remove(stream.id);
                     setStreamId(null);

@@ -2783,7 +2783,7 @@ async fn people_connect_github_and_import_their_own_repos() {
     for bad in ["//evil.example/x", "https://evil.example", "/\\evil", "dashboard"] {
         assert_eq!(authorize(bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
     }
-    let (s, cookie, body) = authorize("/app/projects/new?step=2").await;
+    let (s, cookie, body) = authorize("/dashboard/projects/new?step=2").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     let cookie = cookie.unwrap();
     assert!(cookie.starts_with("roll_github_oauth=") && cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Secure"), "{cookie}");
@@ -2806,16 +2806,16 @@ async fn people_connect_github_and_import_their_own_repos() {
         }
     };
     // Another browser (no cookie, or someone else's) can't finish it, and the state is spent.
-    assert_eq!(callback(state.clone(), "good", Some("roll_github_oauth=someone-elses".into())).await, "https://roll.sh/app/projects/new?step=2&github=error&reason=state");
-    assert_eq!(callback(state, "good", Some(browser.clone())).await, "https://roll.sh/app?github=error&reason=state", "single-use");
+    assert_eq!(callback(state.clone(), "good", Some("roll_github_oauth=someone-elses".into())).await, "https://roll.sh/dashboard/projects/new?step=2&github=error&reason=state");
+    assert_eq!(callback(state, "good", Some(browser.clone())).await, "https://roll.sh/dashboard?github=error&reason=state", "single-use");
     // GitHub refusing the code; then the real thing.
-    let (_, cookie, body) = authorize("/app/projects/new").await;
+    let (_, cookie, body) = authorize("/dashboard/projects/new").await;
     let state = |b: &Value| url::Url::parse(b["url"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
     let browser = cookie.unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(callback(state(&body), "stale", Some(browser)).await, "https://roll.sh/app/projects/new?github=error&reason=github");
-    let (_, cookie, body) = authorize("/app/projects/new").await;
+    assert_eq!(callback(state(&body), "stale", Some(browser)).await, "https://roll.sh/dashboard/projects/new?github=error&reason=github");
+    let (_, cookie, body) = authorize("/dashboard/projects/new").await;
     let browser = cookie.unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/app/projects/new?github=connected");
+    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/dashboard/projects/new?github=connected");
     let me = a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1;
     assert_eq!((&me["connected"], &me["login"], &me["id"], &me["avatar_url"]), (&json!(true), &json!("ada-gh"), &json!(42), &json!("https://avatars.example/42")), "{me}");
     assert!(me["expires_at"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 86_400, "the refresh token's expiry: {me}");
@@ -2866,9 +2866,9 @@ async fn people_connect_github_and_import_their_own_repos() {
 
     // Disconnecting forgets the tokens here and revokes them at GitHub.
     g.mock.refuse_refresh.store(false, Ordering::SeqCst);
-    let (_, cookie, body) = authorize("/app").await;
+    let (_, cookie, body) = authorize("/dashboard").await;
     let browser = cookie.unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/app?github=connected");
+    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/dashboard?github=connected");
     let live = g.mock.user_tokens.lock().iter().next().cloned().unwrap();
     assert_eq!(a.req("DELETE", "/v1/code/github/me?owner=ada", None, ada).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1, json!({ "connected": false, "enabled": true }));
@@ -2878,7 +2878,7 @@ async fn people_connect_github_and_import_their_own_repos() {
 /// The one-button flow: a person who has the App installed nowhere authorizes and is sent straight
 /// on to GitHub's install page, then comes back through the setup URL to where they left (the
 /// trip's state, or this browser's cookie when GitHub's page drops it, as an installation's own
-/// settings page does); an install that didn't start in roll lands on /app/code; and with "Request
+/// settings page does); an install that didn't start in roll lands on /dashboard/code; and with "Request
 /// user authorization during installation" a token is kept only from a callback with roll's state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn people_install_the_app_and_land_back_where_they_left() {
@@ -2895,7 +2895,7 @@ async fn people_install_the_app_and_land_back_where_they_left() {
     let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "ada", "kind": "user" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let ada = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "laptop" })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string();
-    let picker = "/app/projects/p1?add=repo";
+    let picker = "/dashboard/projects/p1?add=repo";
 
     // A trip to GitHub (`authorize` or `install`): its URL's state, and this browser's cookie.
     let start = |route: &'static str| {
@@ -2942,7 +2942,7 @@ async fn people_install_the_app_and_land_back_where_they_left() {
     g.mock.no_installs.store(false, Ordering::SeqCst);
     let setup = |state: &str, action: &str| format!("/v1/code/github/setup?installation_id={INSTALLATION}&setup_action={action}&state={state}");
     assert_eq!(back(setup(&install_state, "install"), Some(browser.clone())).await, format!("https://roll.sh{picker}&github=installed"));
-    assert_eq!(back(setup(&install_state, "install"), Some(browser.clone())).await, "https://roll.sh/app/code?github=installed", "single-use");
+    assert_eq!(back(setup(&install_state, "install"), Some(browser.clone())).await, "https://roll.sh/dashboard/code?github=installed", "single-use");
     // Installed somewhere: authorizing comes straight back.
     let (_, state, browser) = start("authorize").await;
     assert_eq!(back(format!("/v1/code/github/callback?code=good&state={state}"), Some(browser)).await, format!("https://roll.sh{picker}&github=connected"));
@@ -2955,7 +2955,7 @@ async fn people_install_the_app_and_land_back_where_they_left() {
     let (_, _, browser) = start("install").await;
     let update = format!("/v1/code/github/setup?installation_id={INSTALLATION}&setup_action=update");
     assert_eq!(back(update.clone(), Some(browser)).await, format!("https://roll.sh{picker}&github=installed"));
-    assert_eq!(back(update, None).await, "https://roll.sh/app/code?github=installed", "an install that didn't start in roll");
+    assert_eq!(back(update, None).await, "https://roll.sh/dashboard/code?github=installed", "an install that didn't start in roll");
 
     // OAuth during installation: a code without roll's state is never kept, even for this browser…
     assert_eq!(a.req("DELETE", "/v1/code/github/me?owner=ada", None, Some(ada.as_str())).await.0, StatusCode::NO_CONTENT);

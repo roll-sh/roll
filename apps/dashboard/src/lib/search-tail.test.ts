@@ -52,7 +52,7 @@ it("polls fast while documents arrive, slower when quiet or failing, stops after
 
 it("links an app's service to Discover on its drain's stream, filtered to it, live", () => {
   const href = appLogsHref({ cluster: "srch_1", stream: "logs-roll.apps-d1", service: "svc_a", environment: "production", deployment: "dep_9" });
-  expect(href.startsWith("/app/search/srch_1#discover?")).toBe(true);
+  expect(href.startsWith("/dashboard/search/srch_1#discover?")).toBe(true);
   const hash = href.slice(href.indexOf("#"));
   expect(hashLive(hash)).toBe(true);
   expect(hashToState(hash, initialState("elasticsearch"), ["kql", "esql"])).toMatchObject({

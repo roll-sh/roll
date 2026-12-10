@@ -5,7 +5,7 @@
  * dashboard instead.
  */
 export function safeReturn(r: string | null | undefined): string {
-  const home = "/app";
+  const home = "/dashboard";
   if (!r?.startsWith("/")) return home;
   const base = "http://roll.invalid";
   let u: URL;

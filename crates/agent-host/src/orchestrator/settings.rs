@@ -216,6 +216,7 @@ impl Host {
                 registry: Some(self.registry.installed().iter().map(crate::registry::Installed::wire).collect()),
             })),
             seal_key: Some(self.seal_key()),
+            pool: self.config.pool.as_ref().map(|p| p.version.clone()),
         }
     }
 }

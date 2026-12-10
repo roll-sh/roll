@@ -208,7 +208,7 @@ export function MarketingHeader() {
             <Link href="/signin" data-nav-item className={`${ACTION_QUIET} max-lg:hidden`}>
               Sign in
             </Link>
-            <Link href="/app" data-nav-item className={ACTION_GO}>
+            <Link href="/dashboard" data-nav-item className={ACTION_GO}>
               Get started
             </Link>
             <button

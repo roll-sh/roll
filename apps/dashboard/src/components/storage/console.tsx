@@ -30,10 +30,10 @@ import { useMarkActions } from "../mark-state";
 import { btn, EmptyPanel, ErrorNote, input, panel, primary } from "../ui";
 import { Field } from "./shared";
 
-export const SIGNIN_HREF = "/app/storage/-/signin";
-export const IAM_HREF = "/app/storage/-/iam";
-export const ACCOUNTS_HREF = "/app/storage/-/accounts";
-export const API_HREF = "/app/storage/-/api";
+export const SIGNIN_HREF = "/dashboard/storage/-/signin";
+export const IAM_HREF = "/dashboard/storage/-/iam";
+export const ACCOUNTS_HREF = "/dashboard/storage/-/accounts";
+export const API_HREF = "/dashboard/storage/-/api";
 
 /** The console session (IAM user signed in), or `null` in operator mode. */
 export function useConsoleSession() {
@@ -250,7 +250,7 @@ export function StorageSignIn() {
       });
       acknowledgeEnded();
       play([["success", 1200]]);
-      navigate({ href: "/app/storage" });
+      navigate({ href: "/dashboard/storage" });
     } catch (e) {
       const next = signinStepFor(errorCode(e));
       if (next && next !== step) {
@@ -271,7 +271,7 @@ export function StorageSignIn() {
     <AppShell
       crumb={
         <>
-          <Link href="/app/storage" className="text-muted hover:text-fg">
+          <Link href="/dashboard/storage" className="text-muted hover:text-fg">
             Storage
           </Link>{" "}
           <span className="text-subtle">/</span> sign in
@@ -286,7 +286,7 @@ export function StorageSignIn() {
           <div className={`${panel} rise mt-6 space-y-3 p-5`}>
             <p className="text-[13px] text-muted">You&apos;re signed in.</p>
             <StorageIdentity switcher={false} />
-            <Link href="/app/storage" className={btn}>
+            <Link href="/dashboard/storage" className={btn}>
               <ArrowLeft className="size-3.5" /> Storage
             </Link>
           </div>
@@ -402,7 +402,7 @@ export function StorageSignIn() {
         )}
         <p className="mt-4 text-[12px] text-subtle">
           Running rolld yourself?{" "}
-          <Link href="/app/storage" className="text-accent hover:underline">
+          <Link href="/dashboard/storage" className="text-accent hover:underline">
             Continue as the operator
           </Link>{" "}
           — no sign-in needed.

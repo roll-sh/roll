@@ -507,12 +507,14 @@ export interface PoolAccount {
   created_at: number;
 }
 /**
- * An org's pool: a proxy on one of its machines whose `config.toml` has `[pool]` (a sandbox can't
- * host one yet: 400 `pool_sandbox`).
+ * An org's pool: a proxy on one of its machines whose `config.toml` has `[pool]`, or on one of
+ * its sandboxes whose daemon carries the image's pinned proxy (otherwise 400 `pool_sandbox`). A
+ * sandbox's pool is reached only by bots at home on it: sandboxes share no network yet.
  */
 export interface Pool {
   state: "creating" | "ready" | "unreachable" | "removing";
-  host: { kind: "machine"; id: string; label: string };
+  /** `id`: the host's machine (a sandbox's too). */
+  host: { kind: "machine" | "sandbox"; id: string; label: string };
   proxy_version: string;
   /** Only the org's bots: members' own agents on the pool aren't built (400 `pool_for`). */
   pool_for: "bots";
@@ -535,7 +537,8 @@ export interface Pool {
   updated_at: number;
 }
 export interface PoolCreate {
-  host: { kind: "machine"; id: string };
+  /** A sandbox by its own id (`sbx_…`) or its machine's. */
+  host: { kind: "machine" | "sandbox"; id: string };
 }
 export interface PoolPatch {
   join_policy?: Pool["join_policy"];
@@ -874,7 +877,7 @@ export interface ScheduledAskInput {
   enabled?: boolean;
 }
 
-/** A bot as `/app/bots` and its page read it. */
+/** A bot as `/dashboard/bots` and its page read it. */
 export type BotRow = Bot;
 
 // ── paths ──

@@ -21,7 +21,7 @@ export function WaitingApprovals() {
         const n = new Notification(`${a.grant_name} needs your approval`, { body: `${a.action} ${productName(a.product)} ${a.resource ?? ""}`.trim(), tag: a.id });
         n.onclick = () => {
           window.focus();
-          window.location.assign(`/app/access/approvals?id=${encodeURIComponent(a.id)}`);
+          window.location.assign(`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`);
         };
       }
     }
@@ -73,7 +73,7 @@ export function WaitingApprovals() {
             <Waiting key={a.id} a={a} onDecided={() => setDecided((d) => new Set(d).add(a.id))} />
           ))}
         </ul>
-        <Link href="/app/access/approvals" onClick={() => setOpen(false)} className="block border-t border-line px-3 py-2 text-[12px] text-accent hover:underline">
+        <Link href="/dashboard/access/approvals" onClick={() => setOpen(false)} className="block border-t border-line px-3 py-2 text-[12px] text-accent hover:underline">
           {waiting.length > 6 ? `All ${waiting.length} waiting` : "Open approvals"}: details, and approve for a while
         </Link>
       </div>
@@ -150,7 +150,7 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
       {a.asked_because && <p className="truncate text-[11px] text-subtle">{askedBecause(a.asked_because.kind)}</p>}
       <div className="flex items-center gap-1.5">
         {review ? (
-          <Link href={`/app/access/approvals?id=${encodeURIComponent(a.id)}`} className="inline-flex items-center min-h-6 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
+          <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="inline-flex items-center min-h-6 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
             Review
           </Link>
         ) : (

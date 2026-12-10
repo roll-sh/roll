@@ -92,7 +92,7 @@ export function HomeCrumb({ ws, projects, billing, personal }: { ws: WorkspaceSt
 
           <i aria-hidden className={`${DIVIDER} max-xl:hidden`} />
           <Link
-            href={billing.status === "ready" ? billing.href : "/app#usage"}
+            href={billing.status === "ready" ? billing.href : "/dashboard#usage"}
             title={`${month.label}: day ${month.elapsed} of ${month.days} · on track for ≈ ${heading} by ${month.end}`}
             className={`${STAT} gap-2 rounded-md transition-colors duration-150 hover:text-fg max-xl:hidden`}
           >

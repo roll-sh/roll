@@ -749,7 +749,7 @@ fn every_tool() -> Vec<Value> {
             "create_change",
             "Create a change",
             "Open a change (like a pull request) from file edits on a base revision.",
-            json!({ "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "base": s("Revision the edits are based on"), "message": s("Commit message (default: the title)"), "files": files_schema(), "work_item": s("Work item this change does: wi_…, owner/repo#N or its number"), "draft": boolean("Open as a draft") }),
+            json!({ "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "base": s("Revision the edits are based on"), "message": s("Commit message (default: the title)"), "files": files_schema(), "work_item": json!({ "type": ["string", "integer"], "description": "Work item this change does: wi_…, owner/repo#N or its number" }), "draft": boolean("Open as a draft") }),
             &["repo", "title", "base", "files"],
             false,
         ),
@@ -788,8 +788,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "list_changes",
             "List changes",
-            "A repository's changes, newest first.",
-            json!({ "repo": repo, "state": json!({ "type": "string", "enum": ["open", "queued", "landed", "conflict", "closed"] }) }),
+            "A repository's changes, newest first, 200 at most: page on with `before` (the last one's number).",
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case") }),
             &["repo"],
             true,
         ),
@@ -1424,12 +1424,12 @@ fn every_tool() -> Vec<Value> {
             &["owner", "spec", "event"],
             false,
         ),
-        tool("list_agent_sandboxes", "List sandboxes", "The owner's sandboxes (machines roll runs for agents): each one's status, size, machine and price an hour, the sizes there are with theirs, and how many an owner may have. A price is what the provider charges roll (cost_usd) plus roll's markup (markup_percent), running and stopped.", json!({ "owner": owner.clone() }), &["owner"], true),
-        tool("stop_agent_sandbox", "Stop a sandbox", "Stop a sandbox: it stops being billed for running (only for what its provider charges to keep its disk, if anything), and a command to it starts it again.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
+        tool("list_agent_sandboxes", "List sandboxes", "The owner's sandboxes (machines roll runs for agents): each one's status, size, machine and price an hour (running and stopped), the sizes there are with theirs, and how many an owner may have.", json!({ "owner": owner.clone() }), &["owner"], true),
+        tool("stop_agent_sandbox", "Stop a sandbox", "Stop a sandbox: it stops being billed for running (only for keeping its disk, if anything), and a command to it starts it again.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool(
             "get_agent_sandbox_usage",
             "Read sandbox usage",
-            "Each sandbox's running and stopped hours in a month (default this UTC month), what its provider charged roll (cost_usd), roll's markup and the price, with totals.",
+            "Each sandbox's running and stopped hours in a month (default this UTC month) and what it was charged, with totals.",
             json!({ "owner": owner.clone(), "month": s("YYYY-MM") }),
             &["owner"],
             true,
@@ -1448,7 +1448,7 @@ fn every_tool() -> Vec<Value> {
             "A repo's CI runs and decisions, newest first, 50 a page (next_before pages on): filter by change, check, status (queued, running, success, failure, skipped, cancelled) or stage (change, queue, main, probe).",
             json!({
                 "repo": repo.clone(),
-                "change": s("Only this change's: its number or chg_…"),
+                "change": json!({ "type": ["string", "integer"], "description": "Only this change's: its number or chg_…" }),
                 "check": s("Only this check's"),
                 "status": s("queued, running, success, failure, skipped or cancelled"),
                 "stage": s("change, queue, main (the default branch after a landing) or probe"),
@@ -1796,8 +1796,15 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 /// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate.
 pub async fn call(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let c = Call { api, headers, extensions };
-    let outcome = match run(&c, name, args).await {
-        Ok(o) | Err(o) => o,
+    // A value of the wrong type says so, rather than "is required" (roll_auth::mcp, as roll's own
+    // /v1/mcp does).
+    let product = if name.contains("agent") { "agents" } else { "code" };
+    let mistyped = tools().iter().find(|t| t["name"] == name).and_then(|t| roll_auth::mcp::check_types(&t["inputSchema"], args, product));
+    let outcome = match mistyped {
+        Some(e) => Outcome { ok: false, data: json!({ "error": e, "code": "invalid_arguments" }), text: Some(e) },
+        None => match run(&c, name, args).await {
+            Ok(o) | Err(o) => o,
+        },
     };
     // At most what a client takes in one answer (roll_auth::lockdown::cut, as roll's /v1/mcp does:
     // Claude Code moves a longer one to a file); the structured content stays whole.
@@ -1930,7 +1937,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_changes" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/changes{}", query(&[("state", opt(args, "state"))]))).await)
+            pass(c.get(&format!("{base}/changes{}", query(&[("state", opt(args, "state")), ("before", opt(args, "before")), ("q", opt(args, "q"))]))).await)
         }
         "claim_work" => {
             let base = c.repo(args)?;

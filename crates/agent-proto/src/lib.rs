@@ -1247,6 +1247,10 @@ pub struct MachineInfo {
     /// endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_key: Option<String>,
+    /// The CLIProxyAPI release this daemon can host an org's pool with (its `[pool] version`,
+    /// docs/code/bots.md §6.3). Unset: it has no `[pool]` and refuses `pool.setup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// A machine's settings as its daemon reports them (docs/code/agents.md, "Machine settings"):
@@ -2968,7 +2972,10 @@ pub struct Machine {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxInfo {
-    pub backend: String,
+    /// It runs in the roll server's own Docker, so it reaches that server's network (a gateway on
+    /// it). Never which backend: that isn't its owner's to see.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
     pub size: String,
     /// What its size runs as (`shared` for a sandbox from before tiers).
     #[serde(default)]
@@ -2984,25 +2991,19 @@ pub struct SandboxInfo {
     pub stopped_reason: Option<StopReason>,
 }
 
-/// What an hour of a sandbox costs (docs/code/agents.md, "Metering"): what its provider charges
-/// roll, plus roll's markup.
+/// What an hour of a sandbox is charged (docs/code/agents.md, "Metering"): the price only, never
+/// what it's made of.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPrice {
-    /// roll's markup on the provider's cost, in percent.
-    pub markup_percent: u32,
     /// An hour running.
     pub running: HourlyPrice,
-    /// An hour stopped or asleep: what the provider charges for keeping its disk (zero where it
-    /// keeps nothing).
+    /// An hour stopped or asleep: keeping its disk (zero where nothing is kept).
     pub stopped: HourlyPrice,
 }
 
 /// One hour, in US dollars to the micro-dollar.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HourlyPrice {
-    /// What the provider charges roll.
-    pub cost_usd: f64,
-    /// What it's charged: the cost plus the markup.
     pub price_usd: f64,
 }
 

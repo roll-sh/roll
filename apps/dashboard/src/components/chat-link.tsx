@@ -61,7 +61,7 @@ export function ChatLink({ code: linked }: { code?: string }) {
         {!signedIn && session.status !== "loading" && (
           <EmptyPanel>
             <p className="text-[13px] text-muted">
-              Sign in, then open the link from chat again. <Link href={`/signin?return_to=${encodeURIComponent("/app/chat-link")}`} className="text-accent">Sign in</Link>
+              Sign in, then open the link from chat again. <Link href={`/signin?return_to=${encodeURIComponent("/dashboard/chat-link")}`} className="text-accent">Sign in</Link>
             </p>
           </EmptyPanel>
         )}
@@ -94,7 +94,7 @@ export function ChatLink({ code: linked }: { code?: string }) {
               >
                 {busy ? <span className="shimmer">Linking…</span> : "Yes, link it"}
               </button>
-              <Link href="/app" className={btn}>
+              <Link href="/dashboard" className={btn}>
                 Not me
               </Link>
             </div>

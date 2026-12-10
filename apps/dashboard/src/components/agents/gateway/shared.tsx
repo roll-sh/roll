@@ -7,6 +7,7 @@
 import { Boxes, Cloud, Hexagon, Route, Server, ServerCog, Sparkles, Waypoints, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { GATEWAY_LIMITS, type EndpointInfo, type GatewayInfo, type GatewayPlan, type GatewayRun, type Machine, type UpstreamKind } from "@/lib/agents-api";
+import { accessChanged } from "@/lib/agents-access";
 import { memberEndpointName } from "@/lib/agents-gateway";
 import { cn } from "../ui";
 import { useAgents, useAgentsSnapshot } from "../use-agents";
@@ -105,6 +106,8 @@ export function useGatewayPlan(): GatewayState {
     try {
       setPlan(await api.get(owner));
       setError(null);
+      // The canvas's gateway card and its lines read it too.
+      accessChanged();
     } catch (e) {
       setError(message(e));
       setPlan((p) => (p === undefined ? null : p));

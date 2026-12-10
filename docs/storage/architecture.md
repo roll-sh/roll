@@ -49,7 +49,7 @@ Design goal, in order:
 
 `rolld` runs all of it in one process (the S3 API on `--s3`, default `127.0.0.1:59000`; the
 developer API on `--storage-api`, default `127.0.0.1:59001`), the CLI has `roll storage` (alias
-`s3`), and the dashboard has `/app/storage`.
+`s3`), and the dashboard has `/dashboard/storage`.
 
 ## Object storage layout
 

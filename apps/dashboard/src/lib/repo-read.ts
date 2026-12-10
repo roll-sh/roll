@@ -142,8 +142,18 @@ export async function readChangeset(code: CodeApi, repo: string, id: string) {
   return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
 }
 
-export async function readChanges(code: CodeApi, repo: string) {
-  return { changes: (await orNull(code.changes(repo))) ?? [], now: nowSeconds() };
+/** The pull request list's tabs: which states each asks the server for. */
+export type ChangeTab = "open" | "landed" | "closed" | "all";
+const TAB_STATES: Record<ChangeTab, string | undefined> = { open: "open,queued,conflict", landed: "landed", closed: "closed", all: undefined };
+/** What one ask returns at most (roll code's list): a tab that reaches it says it shows the newest. */
+export const CHANGES_PAGE = 200;
+
+/** A tab's pull requests, a page at a time, asked of the server by state (the newest 200 of every
+ *  state, filtered here, left an older open one out of Open) and by title (`q`). `capped`: there
+ *  may be more, the next page is `before` the last one's number. */
+export async function readChanges(code: CodeApi, repo: string, tab: ChangeTab = "open", page: { before?: number; q?: string } = {}) {
+  const changes = (await orNull(code.changes(repo, TAB_STATES[tab], page))) ?? [];
+  return { changes, capped: changes.length >= CHANGES_PAGE, now: nowSeconds() };
 }
 
 export async function readChange(code: CodeApi, repo: string, number: string) {

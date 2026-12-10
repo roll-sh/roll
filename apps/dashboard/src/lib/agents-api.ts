@@ -702,6 +702,8 @@ export interface MachineInfo {
   settings: MachineConfig | null;
   /** The daemon's X25519 public key (base64url): endpoint keys are sealed to it (`agents-seal.ts`). */
   seal_key?: string;
+  /** The CLIProxyAPI release it can host an org's pool with (docs/code/bots.md §6.3); unset: it can't. */
+  pool?: string;
 }
 
 // ── endpoints (docs/code/agents.md, "Endpoints"; agent-proto `endpoint.rs`) ──
@@ -1323,22 +1325,19 @@ export const sandboxTierD = withDefault(literal("shared", "vm"), (): SandboxTier
 
 /** One hour of a sandbox, in US dollars (to the micro-dollar). */
 export interface HourlyPrice {
-  /** What its provider charges roll. */
-  cost_usd: number;
-  /** What it's charged: the cost plus roll's markup. */
   price_usd: number;
 }
 
-/** What an hour of a sandbox costs: what its provider charges roll, plus roll's markup. */
+/** What an hour of a sandbox is charged: one price, never what it's made of. */
 export interface SandboxPrice {
-  markup_percent: number;
   running: HourlyPrice;
-  /** Stopped or asleep: the provider's charge for keeping its disk (zero where it keeps nothing). */
+  /** Stopped or asleep: keeping its disk (zero where nothing is kept). */
   stopped: HourlyPrice;
 }
 
 export interface SandboxInfo {
-  backend: string;
+  /** It runs in the roll server's own Docker, so it reaches that server's network (a gateway there). */
+  local?: boolean;
   size: string;
   tier: SandboxTier;
   status: SandboxStatus;
@@ -1385,6 +1384,11 @@ export function machineState(m: Machine): MachineState {
 
 /** A command sent to the machine gets to it: now, or once its sandbox has woken. */
 export const reachable = (m: Machine | undefined): boolean => !!m && machineState(m) !== "offline";
+
+/** An operating system as people write it (`macos` → macOS); one roll doesn't know stays as sent. */
+export function osName(os: string): string {
+  return ({ macos: "macOS", linux: "Linux", windows: "Windows", freebsd: "FreeBSD" } as Record<string, string>)[os] ?? os;
+}
 
 /** On its way up: the canvas pulses it. */
 export const coming = (s: MachineState): boolean => s === "waking" || s === "booting" || s === "connecting";
@@ -1791,6 +1795,17 @@ export interface PendingLogin {
   /** `macos`, `linux`, … (Rust's `std::env::consts::OS`). */
   os: string | null;
   created_at: Millis;
+  expires_at: Millis;
+}
+
+/**
+ * "Connect your computer" (`POST …/install-codes`): a one-use code for the command it shows, good
+ * until `expires_at`, which the machine exchanges once for its token; `machine` is the machine it
+ * becomes, so the dialog can watch for it.
+ */
+export interface InstallCode {
+  code: string;
+  machine: MachineId;
   expires_at: Millis;
 }
 
@@ -2477,9 +2492,10 @@ const machineInfoD = obj<MachineInfo>({
   providers: array(providerInfoD),
   settings: opt(machineConfigD),
   seal_key: optional(str),
+  pool: optional(str),
 });
-const hourlyPriceD = obj<HourlyPrice>({ cost_usd: num, price_usd: num });
-export const sandboxPriceD = obj<SandboxPrice>({ markup_percent: int, running: hourlyPriceD, stopped: hourlyPriceD });
+const hourlyPriceD = obj<HourlyPrice>({ price_usd: num });
+export const sandboxPriceD = obj<SandboxPrice>({ running: hourlyPriceD, stopped: hourlyPriceD });
 export const machineD = obj<Machine>({
   id: str,
   name: str,
@@ -2487,7 +2503,7 @@ export const machineD = obj<Machine>({
   info: opt(machineInfoD),
   sandbox: opt(
     obj<SandboxInfo>({
-      backend: str,
+      local: optional(bool),
       size: str,
       tier: sandboxTierD,
       status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
@@ -2775,6 +2791,8 @@ export const pendingLoginD = obj<PendingLogin>({
 
 export const machineLoginD = obj<MachineLogin>({ machine: machineD, owner: str });
 
+export const installCodeD = obj<InstallCode>({ code: str, machine: str, expires_at: int });
+
 export const shareD = obj<Share>({
   id: str,
   owner: str,
@@ -2965,6 +2983,8 @@ export function createAgentsApi(
       const r = (await call("POST", `${ag(owner)}/machines`, name ? { name } : {})) as { machine: unknown; token: string };
       return { machine: decode(machineD, r.machine), token: str(r.token, "token", { strict: false }) } satisfies MintedMachine;
     },
+    /** A one-use install code for "Connect your computer" (the owner's; 403 for agent tokens). */
+    installCode: async (owner: string) => decode(installCodeD, await call("POST", `${ag(owner)}/install-codes`)),
     renameMachine: async (owner: string, machine: MachineId, name: string) =>
       decode(machineD, await call("PATCH", `${ag(owner)}/machines/${enc(machine)}`, { name })),
     /** A machine's colour and kind (`null` clears one: it goes back to the one made from its id and OS). */

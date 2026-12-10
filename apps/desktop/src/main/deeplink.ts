@@ -45,14 +45,14 @@ function decodeSegment(s: string): string | null {
 export function deepLinkPath(link: DeepLink): string {
   switch (link.kind) {
     case "agents":
-      return "/app/agents";
+      return "/dashboard/agents";
     case "thread":
       // The canvas focuses (and opens) a node from `?focus=t:<thread>`.
-      return `/app/agents?focus=${encodeURIComponent(`t:${link.thread}`)}`;
+      return `/dashboard/agents?focus=${encodeURIComponent(`t:${link.thread}`)}`;
     case "new":
-      return "/app/agents?new";
+      return "/dashboard/agents?new";
     case "connect":
-      return `/app/agents/connect?code=${encodeURIComponent(link.code)}`;
+      return `/dashboard/agents/connect?code=${encodeURIComponent(link.code)}`;
   }
 }
 
