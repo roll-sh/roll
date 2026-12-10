@@ -884,23 +884,46 @@ started. It's a store of its own now (`lib/upload-queue.ts`): three at a time wh
 open, cancel and retry per file, and a leave warning while any is going. Driven on the e2e rolld:
 eight 8 MB files, Usage 150 ms in, all eight uploaded.
 
+## The data pages say when they're stale (#2308)
+
+Postgres, Redis, NoSQL and Streams each polled every 2.5 s with a loop of their own, in a hidden
+tab too, and a failed refresh only greyed New. One loop now (`lib/use-poll-loop.ts`) waits while
+the tab is hidden and refreshes when it's back: 5 polls in 6 s visible, none in 8 s hidden, one on
+return. A refresh the product refuses while the page shows older data says so ("Couldn't
+refresh: showing what roll said at 09:41 · Try again"). The review said these pages were silent
+when rolld is away, but the shell's line already says that on every page, so the note stays out of
+its way.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The data products' lists say when they're stale.** Postgres, Redis, NoSQL and Streams keep
-   showing their last numbers forever after a failed refresh (a greyed New is the only sign) and
-   poll every 2.5 s in a hidden tab. Use one poll hook, `queues/hooks.ts`'s, and a quiet "as of"
-   line.
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **A member isn't told a live database was deleted.** A signed-in person who isn't an admin gets
+   403 `operator_only` from Postgres, Redis, NoSQL, Streams, storage and queues
+   (`roll-auth`, `MEMBER_PRODUCTS`). The workspace reads that as an empty list, so a shared
+   project's cards say "Deleted outside this project" and Home counts them failing. Their pages say
+   "Can't reach roll". Read a refusal as "Admins only", as services already are, keep the last view
+   on any other error (the store re-reads every minute now), and offer in Add only what the person
+   may make.
+2. **Pull requests past the newest 200.** The list is the newest 200 of every state, filtered in
+   the browser, so an older open one is missing from Open while the badge counts it. Ask per state,
+   page, and search, as GitHub does.
+3. **Unsaved edits ask before they go.** A service's tab or environment switch remounts Variables
+   and drops what was pasted, and settings' Save bars have no guard either. Ask through
+   `confirmAction` on tab, environment and route changes, and on `beforeunload`.
+4. **A stream, a vhost and a queue with messages ask for their name to delete,** as every other
+   product's delete does.
+5. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
+   until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
+6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
