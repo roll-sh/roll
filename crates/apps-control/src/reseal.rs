@@ -216,7 +216,7 @@ fn page(c: &code_sql::Conn<'_>, column: &Column, after: Option<&[String]>) -> Re
     let sql = format!("SELECT {} FROM {} WHERE {} ORDER BY {keys} LIMIT {PAGE}", cols.join(", "), column.table, wh.join(" AND "));
     let n = cols.len();
     let args: Vec<&dyn code_sql::ToValue> = after.map(|a| a.iter().map(|v| v as &dyn code_sql::ToValue).collect()).unwrap_or_default();
-    Ok(c.query(&sql, &args[..], |r| (0..n).map(|i| r.get::<String>(i)).collect::<std::result::Result<Vec<_>, _>>())?)
+    Ok(c.query(&sql, &args[..], |r| (0..n).map(|i| r.get::<_, String>(i)).collect::<std::result::Result<Vec<_>, _>>())?)
 }
 
 fn put(c: &code_sql::Conn<'_>, cur: &Cursor) -> code_sql::Result<()> {

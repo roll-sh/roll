@@ -93,7 +93,10 @@ impl Apps {
         // (Boxed: a delete's future inside its callers' would be past the compiler's depth.)
         let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
         match gone.await {
-            Ok(()) | Err(Error::NotFound(_)) => {}
+            Ok(()) => {}
+            // Gone already: that delete removed its volume, or an environment made again of its
+            // name will (`ensure_environment_as`).
+            Err(Error::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         }
         // Not done until its volume is gone: one that stays holds what was seeded (the
