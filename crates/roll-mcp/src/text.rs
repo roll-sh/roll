@@ -1,14 +1,35 @@
 //! A JSON answer as the text block a model reads (docs/mcp.md, "Tool answers"): compact JSON, or,
 //! for a list of objects, a tab-separated table that names each column once instead of on every
-//! row. `structuredContent` always keeps the exact JSON; the text is whichever is shorter.
+//! row. `structuredContent` keeps the exact JSON; the text is whichever is shorter. SQL answers
+//! (docs/mcp.md, "SQL answers") are the exception: both are cut to a row budget.
 
 use roll_auth::lockdown::{MAX_TEXT, cut, invisible, visible};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Rows a table needs before it's worth a header.
 const MIN_ROWS: usize = 2;
 /// Columns a table may have; past that a row reads better as JSON.
 const MAX_COLUMNS: usize = 40;
+/// Rows an SQL answer shows, in its text and its structured answer.
+pub const SQL_ROWS: usize = 200;
+/// Characters an SQL answer's text shows of a cell (the structured answer has all of it).
+pub const SQL_CELL: usize = 200;
+/// The tools whose answers are SQL results: what [`answer`] cuts to [`SQL_ROWS`].
+pub const SQL_TOOLS: &[&str] = &["postgres_query", "postgres_execute", "nosql_cql"];
+
+/// Tool `tool`'s answer `v` as its text and its `structuredContent`. `takes` is what the tool can
+/// narrow its answer with ([`fit`]).
+pub fn answer(tool: &str, v: Value, takes: Option<&[&str]>) -> (String, Value) {
+    let sql = match tool {
+        "postgres_query" | "postgres_execute" => postgres(&v),
+        "nosql_cql" => cql(&v),
+        _ => None,
+    };
+    if let Some(sql) = sql {
+        return sql.answer(v);
+    }
+    (fit(render(&v), takes), if v.is_object() { v } else { json!({ "items": v }) })
+}
 
 /// The text for answer `v`.
 pub fn render(v: &Value) -> String {
@@ -39,6 +60,183 @@ pub fn fit(text: String, takes: Option<&[&str]>) -> String {
             format!("{}\n… (cut at {} KiB of {} bytes, after a whole row: {less}; the structured content has all of it)", &shown[..end], MAX_TEXT >> 10, shown.len())
         }
         None => cut(text, true),
+    }
+}
+
+/// Which database answered an SQL tool, for what its cells mean.
+#[derive(Clone, Copy, PartialEq)]
+enum Db {
+    /// Postgres's `/query`: `{results: [{columns, rows, affected}]}`, cells as text or null.
+    Postgres,
+    /// NoSQL's `/cql`: one page of rows, `{kind: "rows", columns: [{name, type}], rows, values,
+    /// page_state}` (`rows` as cqlsh shows them, `values` as JSON).
+    Cql,
+}
+
+/// An SQL answer: where each statement's result is in it, and which of its fields aren't one.
+struct Sql {
+    db: Db,
+    /// JSON pointers to each statement's result (CQL's one is the answer itself).
+    at: Vec<String>,
+    skip: &'static [&'static str],
+}
+
+fn grid(v: &Value) -> bool {
+    v.as_array().is_some_and(|rows| rows.iter().all(Value::is_array))
+}
+
+fn postgres(v: &Value) -> Option<Sql> {
+    let results = v["results"].as_array()?;
+    let shaped = results.iter().all(|r| r["columns"].as_array().is_some_and(|c| c.iter().all(Value::is_string)) && grid(&r["rows"]));
+    shaped.then(|| Sql { db: Db::Postgres, at: (0..results.len()).map(|i| format!("/results/{i}")).collect(), skip: &["results"] })
+}
+
+fn cql(v: &Value) -> Option<Sql> {
+    let shaped = v["kind"] == "rows" && v["columns"].as_array().is_some_and(|c| c.iter().all(|c| c["name"].is_string())) && grid(&v["rows"]);
+    shaped.then(|| Sql { db: Db::Cql, at: vec![String::new()], skip: &["kind", "columns", "rows", "values", "truncated"] })
+}
+
+/// `n` of a thing, as a count reads (`1 row`, `3 rows`).
+fn count(n: usize, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+/// A result's rows before the budget cut them (a cut answer says how many there were).
+fn rows_total(r: &Value) -> usize {
+    r["truncated"]["rows_total"].as_u64().map_or_else(|| r["rows"].as_array().map_or(0, Vec::len), |n| n as usize)
+}
+
+/// A string cut to [`SQL_CELL`] characters, ending in `…` when it was.
+fn clip(s: &str) -> String {
+    match s.char_indices().nth(SQL_CELL) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+impl Sql {
+    /// The text (each statement's line, the last one's rows as a table, a note past the budget)
+    /// and the structured answer with the same rows: cells as the database returned them.
+    fn answer(self, mut v: Value) -> (String, Value) {
+        let n = self.at.len();
+        let mut body = match n {
+            0 => "no statements ran".to_string(),
+            1 => String::new(),
+            _ => format!("{n} statements:\n"),
+        };
+        // Room for the answer's other fields (`took_ms`, CQL's `page_state`) and the note.
+        let reserve = self.fields(&v, false).len() + 512;
+        // The rows each statement's structured result keeps.
+        let mut keep = Vec::with_capacity(n);
+        let mut cut_page = false;
+        for (i, at) in self.at.iter().enumerate() {
+            let r = v.pointer(at).unwrap_or(&Value::Null);
+            let total = rows_total(r);
+            if n > 1 {
+                body.push_str(&format!("{}: ", i + 1));
+            }
+            if r["columns"].as_array().is_some_and(Vec::is_empty) {
+                body.push_str(&format!("{} affected\n", count(r["affected"].as_u64().unwrap_or(0) as usize, "row")));
+                keep.push(SQL_ROWS);
+            } else if i + 1 < n {
+                body.push_str(&format!("{}, not shown (only the last statement's rows are)\n", count(total, "row")));
+                keep.push(SQL_ROWS);
+            } else {
+                let (table, shown) = self.table(r, MAX_TEXT.saturating_sub(body.len() + reserve));
+                if shown == total {
+                    body.push_str(&format!("{}, tab-separated:\n{table}", count(total, "row")));
+                } else {
+                    body.push_str(&format!("{}, the first {shown} tab-separated:\n{table}\n", count(total, "row")));
+                    body.push_str(&match self.db {
+                        Db::Postgres => format!("{shown} of {total} rows: add LIMIT or WHERE to narrow it."),
+                        Db::Cql => {
+                            // The next page starts after the rows the page had, not the ones shown.
+                            cut_page = !r["page_state"].is_null();
+                            let left_out = if cut_page { " (its page_state is left out: it would skip the rows not shown)" } else { "" };
+                            format!("{shown} of {total} rows on this page: add LIMIT or WHERE to narrow it, or ask for a page_size of {} or less{left_out}.", shown.max(1))
+                        }
+                    });
+                }
+                keep.push(shown);
+            }
+        }
+        for (at, keep) in self.at.iter().zip(keep) {
+            let Some(r) = v.pointer_mut(at) else { continue };
+            let total = rows_total(r);
+            if r["rows"].as_array().is_some_and(|rows| rows.len() > keep) {
+                for k in ["rows", "values"] {
+                    if let Some(a) = r[k].as_array_mut() {
+                        a.truncate(keep);
+                    }
+                }
+                r["truncated"] = json!({ "rows_total": total });
+            }
+            if cut_page && let Some(o) = r.as_object_mut() {
+                o.remove("page_state");
+            }
+        }
+        let text = format!("{}{}", self.fields(&v, true), body.trim_end());
+        (if text.len() > MAX_TEXT { cut(text, true) } else { text }, v)
+    }
+
+    /// The answer's fields that aren't a statement's, as `key: value` lines (empty ones left out
+    /// once the rows are cut).
+    fn fields(&self, v: &Value, quiet: bool) -> String {
+        let mut out = String::new();
+        for (k, x) in v.as_object().into_iter().flatten().filter(|(k, _)| !self.skip.contains(&k.as_str())) {
+            if quiet && (x.is_null() || x.as_array().is_some_and(Vec::is_empty)) {
+                continue;
+            }
+            out.push_str(&format!("{}: {}\n", cell_str(k), serde_json::to_string(x).unwrap_or_default()));
+        }
+        visible(&out)
+    }
+
+    /// A result's columns and up to [`SQL_ROWS`] of its rows, within `budget` bytes, ending after
+    /// a whole row; and how many rows that is.
+    fn table(&self, r: &Value, budget: usize) -> (String, usize) {
+        let columns: Vec<(&str, bool)> = r["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| match self.db {
+                Db::Postgres => (c.as_str().unwrap_or_default(), false),
+                Db::Cql => (c["name"].as_str().unwrap_or_default(), c["type"] == "blob"),
+            })
+            .collect();
+        let mut out = visible(&columns.iter().map(|(c, _)| cell_str(c)).collect::<Vec<_>>().join("\t"));
+        let mut shown = 0;
+        for row in r["rows"].as_array().into_iter().flatten().take(SQL_ROWS) {
+            let line = visible(&columns.iter().enumerate().map(|(i, (_, blob))| self.cell(&row[i], *blob)).collect::<Vec<_>>().join("\t"));
+            if out.len() + 1 + line.len() > budget {
+                break;
+            }
+            out.push('\n');
+            out.push_str(&line);
+            shown += 1;
+        }
+        (out, shown)
+    }
+
+    /// A cell as the text shows it: `NULL` for null, binary as its length (`<16 bytes>`: a
+    /// Postgres `\x…` value, a CQL blob), anything else cut to [`SQL_CELL`] characters and quoted
+    /// as [`cell_str`] quotes (and when it reads as one of those markers).
+    fn cell(&self, v: &Value, blob: bool) -> String {
+        let s = match v {
+            Value::Null => return "NULL".to_string(),
+            Value::String(s) => s,
+            v => return cell_str(&clip(&serde_json::to_string(v).unwrap_or_default())),
+        };
+        let hex = match self.db {
+            Db::Postgres => s.strip_prefix("\\x"),
+            Db::Cql => s.strip_prefix("0x").filter(|_| blob),
+        };
+        if let Some(hex) = hex.filter(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return format!("<{}>", count(hex.len() / 2, "byte"));
+        }
+        let s = clip(s);
+        let marker = s == "NULL" || (s.starts_with('<') && (s.ends_with(" bytes>") || s.ends_with(" byte>")));
+        if marker { quoted(&s) } else { cell_str(&s) }
     }
 }
 
@@ -140,13 +338,13 @@ fn cell(row: &Map<String, Value>, column: &str) -> String {
 
 fn cell_str(s: &str) -> String {
     let odd = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || invisible(c);
-    if s.is_empty() || s.starts_with('"') || s.chars().any(odd) {
-        // JSON escapes C0 controls; the separators and NEL it leaves as they are, so they're done
-        // here (what a person can't see, `visible` escapes later inside the quotes).
-        serde_json::to_string(s).unwrap_or_default().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029").replace('\u{85}', "\\u0085")
-    } else {
-        s.to_string()
-    }
+    if s.is_empty() || s.starts_with('"') || s.chars().any(odd) { quoted(s) } else { s.to_string() }
+}
+
+/// `s` as a JSON string. JSON escapes C0 controls; the separators and NEL it leaves as they are, so
+/// they're done here (what a person can't see, `visible` escapes later inside the quotes).
+fn quoted(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029").replace('\u{85}', "\\u0085")
 }
 
 #[cfg(test)]
@@ -187,5 +385,52 @@ mod tests {
         for v in [json!([{ "id": "a" }]), json!({ "a": [{ "x": 1 }, { "x": 2 }], "b": [{ "y": 1 }, { "y": 2 }] }), json!({ "id": "x" }), json!([1, 2, 3])] {
             assert_eq!(render(&v), serde_json::to_string(&v).unwrap(), "{v}");
         }
+    }
+    /// An SQL answer (docs/mcp.md, "SQL answers"): a table of up to 200 rows, a note naming what
+    /// narrows it, the structured answer cut the same; a line per statement; NULL, long and binary
+    /// cells as decided, while the structured cells stay as the database returned them.
+    #[test]
+    fn sql_answers_stay_within_a_row_budget() {
+        // 3,000 rows of a SELECT through postgres_query.
+        let rows: Vec<Value> = (0..3000).map(|i| json!([format!("{i}"), format!("user {i}"), null])).collect();
+        let pg = json!({ "results": [{ "columns": ["id", "name", "deleted_at"], "rows": rows, "affected": 3000 }], "took_ms": 4 });
+        let (text, s) = answer("postgres_query", pg.clone(), Some(&[]));
+        assert!(text.len() < 16 << 10, "{} bytes", text.len());
+        assert!(text.starts_with("took_ms: 4\n3000 rows, the first 200 tab-separated:\nid\tname\tdeleted_at\n0\tuser 0\tNULL\n"), "{}", &text[..200]);
+        assert!(text.ends_with("199\tuser 199\tNULL\n200 of 3000 rows: add LIMIT or WHERE to narrow it."), "{}", &text[text.len() - 200..]);
+        assert!(!text.contains("limit,") && !text.contains("page cursor"), "no argument the tool doesn't take");
+        let r = &s["results"][0];
+        assert_eq!((r["rows"].as_array().unwrap().len(), &r["truncated"], &r["rows"][199]), (200, &json!({ "rows_total": 3000 }), &json!(["199", "user 199", null])));
+        assert_eq!(answer("postgres_query", s.clone(), Some(&[])).0, text, "the cut answer reads the same again");
+        // A short one is whole, and has no truncation flag.
+        let (text, s) = answer("postgres_execute", json!({ "results": [{ "columns": ["n"], "rows": [["1"], ["2"]], "affected": 2 }], "took_ms": 1 }), Some(&[]));
+        assert_eq!((text.as_str(), s["results"][0].get("truncated")), ("took_ms: 1\n2 rows, tab-separated:\nn\n1\n2", None));
+        // A migration: a line per statement, the last one's rows as a table.
+        let (text, _) = answer(
+            "postgres_execute",
+            json!({ "results": [
+                { "columns": [], "rows": [], "affected": 0 },
+                { "columns": [], "rows": [], "affected": 12 },
+                { "columns": ["a"], "rows": [["x"]], "affected": 1 },
+                { "columns": ["id", "body", "photo", "note"], "rows": [["1", "é".repeat(500), "\\x00ff", "NULL"], ["2", "a\tb", "\\x", null]], "affected": 2 },
+            ], "took_ms": 3 }),
+            Some(&[]),
+        );
+        let cut = format!("{}…", "é".repeat(SQL_CELL));
+        assert_eq!(text, format!("took_ms: 3\n4 statements:\n1: 0 rows affected\n2: 12 rows affected\n3: 1 row, not shown (only the last statement's rows are)\n4: 2 rows, tab-separated:\nid\tbody\tphoto\tnote\n1\t{cut}\t<2 bytes>\t\"NULL\"\n2\t\"a\\tb\"\t<0 bytes>\tNULL"));
+        // A CQL page past the budget: rows and values cut alike, and the page_state that would skip
+        // the rows not shown left out; a blob as its length.
+        let rows: Vec<Value> = (0..500).map(|i| json!([format!("{i}"), "0xcafe"])).collect();
+        let values: Vec<Value> = (0..500).map(|i| json!([i, "0xcafe"])).collect();
+        let cql = json!({ "kind": "rows", "columns": [{ "name": "id", "type": "int" }, { "name": "b", "type": "blob" }], "rows": rows, "values": values, "page_state": "AAA=", "warnings": [], "tracing_id": null, "elapsed_ms": 1.5 });
+        let (text, s) = answer("nosql_cql", cql, Some(&[]));
+        assert!(text.starts_with("elapsed_ms: 1.5\n500 rows, the first 200 tab-separated:\nid\tb\n0\t<2 bytes>\n"), "{text}");
+        assert!(text.ends_with("200 of 500 rows on this page: add LIMIT or WHERE to narrow it, or ask for a page_size of 200 or less (its page_state is left out: it would skip the rows not shown)."), "{}", &text[text.len() - 300..]);
+        assert_eq!((s["rows"].as_array().unwrap().len(), s["values"].as_array().unwrap().len(), &s["truncated"], s.get("page_state")), (200, 200, &json!({ "rows_total": 500 }), None));
+        // Every SQL tool is one of roll's tools; any other answer is as before.
+        for t in SQL_TOOLS {
+            assert!(crate::tools::all().iter().any(|x| x.name == *t), "{t}");
+        }
+        assert_eq!(answer("postgres_explain", pg.clone(), Some(&[])).1, pg);
     }
 }
