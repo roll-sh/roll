@@ -795,13 +795,21 @@ the queues' pages, which are ⌘K places now. Left out with why: pages only a li
 Acknowledge, a preview's note and visit, Deploy to roll, storage's IAM sign-in) and the bots'
 pages (`botJumps`).
 
+## Every tab names what's open (#2283)
+
+Thirty-two pages' titles after their data loads. A project's secrets said "Secrets" without the
+project ("Secrets · shop" now, as its other tabs), Home said "Dashboard" beside its Home heading
+("Home"), and a repo's `/commits` was a 404 (it goes to the default branch's history now, as
+GitHub's does). Every app and repo route sets a title in its `head`, so no rule is needed. iPhone
+safe areas need nothing either: without `viewport-fit=cover` iOS keeps the page inside them.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Every tab names what's open.** #2183 did the resource pages; since then pages were added
-   (people, chat identities, storage IAM, billing, invites, an org's pages, the ⌘K-reachable
-   queues pages). Check every page's `<title>` after its data loads.
+1. **Reduced motion, everywhere.** AGENTS.md: every animation honours it. With reduced motion
+   on, list each page's running animations (`document.getAnimations()`) and canvas loops, every
+   page and popup.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
