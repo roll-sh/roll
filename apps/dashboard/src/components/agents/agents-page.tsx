@@ -1511,11 +1511,12 @@ function PhoneWaiting({ client }: { client: AgentsClient }) {
 
 /**
  * No machines yet: the canvas as it is, with one tile where the first machine's card will be. It
- * opens "Add a machine" (your computer, or a sandbox roll hosts). No page of its own, no demo.
+ * opens "Add a machine" (your computer, or a sandbox roll hosts). Under it, quietly, the way to a
+ * first agent: a machine, a project on it, an agent in the project. No page of its own, no demo.
  */
 function AddFirstMachine({ onAdd }: { onAdd: () => void }) {
   return (
-    <div className="fade-in pointer-events-none absolute inset-0 z-[1] grid place-items-center px-6">
+    <div className="fade-in pointer-events-none absolute inset-0 z-[1] flex flex-col items-center justify-center gap-3 px-6">
       <button
         onClick={onAdd}
         className="group pointer-events-auto flex w-[296px] max-w-full items-center gap-3 rounded-xl border border-dashed border-line-3 bg-panel/60 p-3 text-left transition-colors duration-150 hover:border-accent/50 hover:bg-panel focus-visible:border-accent/60 focus-visible:outline-none"
@@ -1525,9 +1526,18 @@ function AddFirstMachine({ onAdd }: { onAdd: () => void }) {
         </span>
         <span className="min-w-0 leading-tight">
           <span className="block text-[13.5px] font-[590] tracking-[-0.015em]">Add a machine</span>
-          <span className="mt-0.5 block text-[12px] text-subtle">Your computer, or a sandbox</span>
+          <span className="mt-0.5 block text-[12px] text-subtle">A sandbox roll runs, or your computer</span>
         </span>
       </button>
+      <ol className="flex items-center gap-2 text-[11.5px] text-subtle" aria-label="Your first agent">
+        {["A machine", "A project on it", "An agent"].map((step, i) => (
+          <li key={step} className="flex items-center gap-2">
+            {i > 0 && <span aria-hidden className="h-px w-4 bg-line-2" />}
+            <span className={`grid size-4 place-items-center rounded-full border font-mono text-[9.5px] ${i === 0 ? "border-accent/60 text-accent" : "border-line-2"}`}>{i + 1}</span>
+            {step}
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }

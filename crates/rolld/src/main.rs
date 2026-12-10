@@ -1564,7 +1564,7 @@ async fn start_code(
             review.secret_key = args.deployment_key().cloned();
             review
         },
-        // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_AGENT37_API_KEY, … (docs/code/agents.md).
+        // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_MACHINES_API_KEY, … (docs/code/agents.md).
         sandboxes: code_control::agents::sandbox::SandboxConfig::from_env()?,
         max_streams_per_caller: args.code_max_streams_per_caller,
         max_streams: args.code_max_streams,

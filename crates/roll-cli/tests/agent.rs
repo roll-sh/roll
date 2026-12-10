@@ -460,7 +460,7 @@ async fn sigterm_parks_a_waiting_run_and_the_answer_resumes_it_after_a_restart()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // SIGTERM (`docker stop`, agent37's stop): a clean exit, the run still waiting on roll.
+    // SIGTERM (`docker stop`, a machine's stop): a clean exit, the run still waiting on roll.
     // SAFETY: signalling the child this test started.
     unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
     let status = tokio::task::spawn_blocking(move || wait_for(&mut daemon, Duration::from_secs(10))).await.unwrap().expect("stopped on SIGTERM");

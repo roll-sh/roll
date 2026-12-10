@@ -1301,32 +1301,28 @@ fn machine() -> Machine {
         name: "ada-mbp".into(),
         online: true,
         info: Some(info()),
-        sandbox: Some(SandboxInfo { backend: "agent37".into(), size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
+        sandbox: Some(SandboxInfo { local: false, size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
         appearance: MachineAppearance { color: Some(IdentityColor::Violet), kind: Some(MachineKind::Cloud) },
         created_at: T,
         last_seen: Some(T),
     }
 }
 
-/// agent37's standard size: its cost and roll's 20%.
+/// A standard size's hour, running and asleep.
 fn hourly() -> SandboxPrice {
-    SandboxPrice {
-        markup_percent: 20,
-        running: HourlyPrice { cost_usd: 0.007014, price_usd: 0.008416 },
-        stopped: HourlyPrice { cost_usd: 0.000986, price_usd: 0.001184 },
-    }
+    SandboxPrice { running: HourlyPrice { price_usd: 0.008416 }, stopped: HourlyPrice { price_usd: 0.001184 } }
 }
 
-/// A sandbox asleep (stopped while idle), one on its way up again, and a VM on roll's machines
-/// (no markup: the list price is the price).
+/// A sandbox asleep (stopped while idle), one on its way up again (in the server's own Docker),
+/// and a VM on roll's machines.
 fn asleep() -> Vec<Machine> {
-    let sandbox = |status, stopped_reason| Some(SandboxInfo { backend: "agent37".into(), size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason });
-    let vm = SandboxPrice { markup_percent: 0, running: HourlyPrice { cost_usd: 0.016438, price_usd: 0.016438 }, stopped: HourlyPrice { cost_usd: 0.000438, price_usd: 0.000438 } };
+    let sandbox = |status, stopped_reason| Some(SandboxInfo { local: false, size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason });
+    let vm = SandboxPrice { running: HourlyPrice { price_usd: 0.016438 }, stopped: HourlyPrice { price_usd: 0.000438 } };
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), ..machine() },
-        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None), ..machine() },
-        Machine { sandbox: Some(SandboxInfo { backend: "machines".into(), size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
+        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), ..machine() },
+        Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
     ]
 }
 

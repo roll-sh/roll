@@ -19,6 +19,7 @@ import {
   type MachineConfig,
   type MachineSettings,
   machineState,
+  osName,
   type ProviderBase,
   type ProviderInfo,
   providerSettings,
@@ -46,7 +47,6 @@ import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
 import { copyPlain } from "@/lib/clipboard";
 
-const OS_NAMES: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows" };
 
 /** Where each provider keeps its own state, the variable people set most (T3's `homePath`). */
 const HOME_VAR: Record<string, string> = { codex: "CODEX_HOME", claude: "CLAUDE_CONFIG_DIR" };
@@ -272,7 +272,7 @@ export function MachineSettingsPanel({ machine, onClose, elsewhere }: { machine:
         <SettingsSection title="Sandbox" ids={[S.sandbox.id]}>
           <SettingRow s={S.sandbox}>
             <div className="mt-2.5">
-              <SandboxPanel machine={machine} />
+              <SandboxPanel machine={machine} controls />
             </div>
           </SettingRow>
         </SettingsSection>
@@ -380,7 +380,7 @@ function SystemRow({ machine, config }: { machine: Machine; config: MachineConfi
   const state = machineState(machine);
   return (
     <SettingRow
-      s={{ ...S.system, description: info ? `${OS_NAMES[info.os] ?? info.os} · ${info.arch} · roll ${info.version}` : "Never connected" }}
+      s={{ ...S.system, description: info ? `${osName(info.os)} · ${info.arch} · roll ${info.version}` : "Never connected" }}
       control={
         <span className="flex items-center gap-1.5 text-[12px] text-muted">
           <span className={cn("size-1.5 rounded-full", machine.online ? "bg-ok" : "bg-subtle")} aria-hidden />

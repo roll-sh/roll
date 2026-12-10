@@ -1459,23 +1459,22 @@ rows stay in their sections, a provider's card opens on a match inside it, and `
 ## Sandboxes
 
 A sandbox is a machine roll hosts: a container running `roll agent up` with a machine token, so it
-appears on the canvas like any other machine (`Machine.sandbox`: backend, size, status, price). It's
-the product for people who don't want to connect their own machine. Hosted, it runs on roll's own
-machine fleet (the `machines` backend): a `standard` 2 vCPU / 4 GB is $5.00 a 730-hour month running
-($0.0068 an hour), a `vm` of the same shape $12.00, at roll billing's list price with no markup,
-billed to the account of the namespace it's for (an org's, or the person's own) and held to that
-account's plan ("Billing on roll's machines" below).
-On a provider's hardware it costs what the provider charges roll, plus roll's 20% ("Metering"
-below): a `standard` on agent37 is $0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
-sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged from the
-first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
+appears on the canvas like any other machine (`Machine.sandbox`: size, status, price). It's the
+product for people who don't want to connect their own machine. Hosted, it runs on roll's own
+machine fleet (the `machines` backend) at roll billing's list price, billed to the account of the
+namespace it's for (an org's, or the person's own) and held to that account's plan ("Billing on
+roll's machines" below). A person sees one price for a size, a running hour, and what it costs
+asleep; never where it runs or what it costs roll, and an error from the backend reaches them as
+roll's own words, its detail in the server's log ("Errors" below). It runs only while its agents
+work: it sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged
+from the first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
 `code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
 - **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep,
   delete; all idempotent; `sleep` is a stop unless the backend has something that wakes faster):
   - **machines** (the hosted product, `sandbox/machines.rs`): machines on roll's own fleet through
     the machines service's API (`ROLL_MACHINES_URL`, default `https://machines.roll.sh`), the default
-    whenever `ROLL_MACHINES_API_KEY` (a tenant key, `mk_…`) is set, ahead of agent37. A machine boots
+    whenever `ROLL_MACHINES_API_KEY` (a tenant key, `mk_…`) is set. A machine boots
     `ROLL_MACHINES_IMAGE`, the image built from `deploy/agent/Dockerfile` and pinned by digest (a tag
     is refused), with its disk on `/home/roll`, public egress (the service always blocks private,
     metadata and other machines' addresses), `metadata.roll_sandbox` = roll's id, the size
@@ -1508,14 +1507,6 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
       (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
       So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
       docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
-  - **agent37** (the hosted product before roll's machines): agent37 instances (gVisor) on their Sandbox API, created from a
-    workspace template made from our image (`ROLL_AGENT37_TEMPLATE`), `auto_sleep` off, the env in
-    the instance's write-only `env`, `metadata.roll_sandbox` = roll's id. The key
-    (`ROLL_AGENT37_API_KEY`) is sent only to agent37 and never logged or returned. Every call has
-    timeouts, follows no redirects and reads a bounded body. Tests use a mock agent37. Finding
-    roll's instances reads `GET /v1/instances` once: it has no pagination or filters and returns
-    every instance of the workspace, and a workspace holds at most 200 (agent37's instance
-    limits), so one read (capped at 16 MiB) is complete.
   - **docker** (self-hosted and development): the `docker` CLI; no new privileges, every capability
     dropped, memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
@@ -1531,7 +1522,7 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     - Disk: Docker's local volume driver can't cap the home volume, so `disk_gb` isn't enforced
       there. `ROLL_SANDBOX_DOCKER_DISK_LIMIT=1` caps each container's writable layer
       (`--storage-opt size=<disk_gb>G`) on storage drivers that support it (overlay2 on xfs with
-      `pquota`, btrfs, zfs). agent37 enforces the size's disk itself.
+      `pquota`, btrfs, zfs). machines enforce the size's disk themselves.
   - **fargate** (roll cloud's fleet, `ROLL_SANDBOX_BACKEND=fargate` with `ROLL_CODE_RUNNER=fargate`;
     `code-preview/src/sandbox.rs`): a running sandbox is one Fargate task of the stack's sandbox
     template named `roll-sbx-<id>`, with a task role that has no permissions, in the isolated
@@ -1558,8 +1549,7 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   backend and nowhere else. Values copied from roll secrets (`secrets`) aren't sealed: the
   reconciler reads them as their copier may at the create and again at each start, and hands them
   to the backend the same way (`SandboxBackend::start_with`: docker a new container on the home
-  volume, fargate its kept env, agent37 an edit of the instance's env before its start, machines an
-  `env_change` on its start), so a
+  volume, fargate its kept env, machines an `env_change` on its start), so a
   rotated value reaches the sandbox and a revoked one leaves it (docs/code/http-api.md,
   "Sandboxes").
 - **The reconciler** (one per owner, on the node holding `agents:<owner id>`; kicked by the
@@ -1579,59 +1569,42 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   one of a sandbox that has its instance. One tagged with a sandbox this server doesn't know is
   logged and left alone: another deployment may share the account (roll never removes sandbox
   rows, so its own are always known).
-- **Metering**: a sandbox costs what its provider charges roll for it, plus roll's markup
-  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20; none on the machines backend, where it's a config error). The rule is
-  `code-control/src/pricing.rs`, for any compute roll passes on (roll CI's runner time next):
-  integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
-  an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
+- **Metering**: each backend says what an hour of a size costs (`SandboxBackend::hourly_cost`),
+  running and stopped, and that, with the operator's markup on backends that aren't roll's
+  (`ROLL_SANDBOX_MARKUP_PERCENT`; a config error on machines), is its price
+  (`code-control/src/pricing.rs`, for any compute roll passes on: integer nano-dollars, rounded
+  once). The API, the canvas and MCP show only the price (`SandboxPrice`: `running`, `stopped`):
   - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
-    per 730-hour month: `shared` $0.44 a vCPU, $0.85 a GB of memory, `vm` $1.24 and $2.20, and
-    $0.09 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
-    in the machines backend: `machines::list_price` asks roll billing's `Prices::hour` (a size's
-    month added up, then made an hour once, to the nano-dollar): a `standard` is $5.00 a month
-    ($0.006849 an hour; 730 of them come to $4.99999995), a `vm` $12.00 ($0.016438), the disk of
-    either $0.72 ($0.000986). What's charged is roll billing's, from machines' own usage feed (per
-    millisecond, to the account); these figures are what the canvas shows. The list price holds
-    roll's margin, so there's no markup: `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
+    asked through `machines::list_price` (a size's month added up, then made an hour once); no
+    price is kept in the backend. Asleep or stopped it's the disk alone. What's charged is roll
+    billing's, from machines' own usage feed (per millisecond, to the account); the backend's
+    figures are what the canvas shows. `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
     size's cost with this backend is a config error.
-  - **agent37**: their published rates for `default` instances, $0.80 a vCPU, $0.70 a GB of memory
-    and $0.09 a GB of disk per 730-hour month, metered by the minute (agent37.com/pricing and their
-    billing docs, read 2026-12-04). Stopped or asleep they charge for the disk alone. Their API
-    reports what was billed a day at a time (`GET /v1/usage`) and no instance's rate, so the rates
-    are built in (`ResourceRates::AGENT37`).
-  - **fargate**: AWS's on-demand Linux/ARM64 rates for the size the task runs at
-    (`fargate_size` rounds a size up to one Fargate has), plus ephemeral storage past the 20 GiB
-    every task gets; built in for us-east-1 and eu-west-1 from AWS's price list (published
-    2026-11-25: $0.03238 a vCPU-hour, $0.00356 a GB-hour, storage $0.000111 / $0.000122 a
-    GB-hour). Elsewhere `ROLL_SANDBOX_RATES` is needed, or rolld won't start sandboxes. Stopped
-    is no task, so nothing.
-  - **docker** (self-hosted): there's no provider. The operator says what a running hour of a
-    size costs them (the fourth field of `ROLL_SANDBOX_SIZES`, cents, decimals allowed), or each
-    resource (`ROLL_SANDBOX_RATES`); with neither it's free.
+  - **fargate**: AWS's on-demand Linux/ARM64 rates for the size the task runs at (`fargate_size`
+    rounds a size up to one Fargate has), plus ephemeral storage past what every task gets; built
+    in for us-east-1 and eu-west-1 from AWS's price list. Elsewhere `ROLL_SANDBOX_RATES` is
+    needed, or rolld won't start sandboxes. Stopped is no task, so nothing.
+  - **docker** (self-hosted): the operator says what a running hour of a size costs them (the
+    fourth field of `ROLL_SANDBOX_SIZES`, cents, decimals allowed), or each resource
+    (`ROLL_SANDBOX_RATES`); with neither it's free.
 
-  `ROLL_SANDBOX_RATES` (`vcpu=0.0011,memory_gb=0.00096,disk_gb=0.00012,disk_gb_stopped=0.00012`,
-  dollars an hour) replaces a backend's built-in rates, and a size's stated cost wins over both for
-  its running hour. The default sizes cost, an hour:
-
-  | Size | machines running (a month) | machines asleep | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
-  |---|---|---|---|---|---|---|
-  | `standard` (2 vCPU, 4 GB, 8 GB) | **$0.006849** ($5.00) | $0.000438 | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
-  | `large` (4, 8, 16) | **$0.013699** ($10.00) | $0.000877 | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
-  | `xlarge` (4, 16, 32) | **$0.023890** ($17.44) | $0.001753 | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
-  | `vm` (2, 4, 8; machines only) | **$0.016438** ($12.00) | $0.000438 | | | | |
-  | `vm-large` (4, 8, 16; machines only) | **$0.032877** ($24.00) | $0.000877 | | | | |
+  `ROLL_SANDBOX_RATES` (`vcpu=…,memory_gb=…,disk_gb=…,disk_gb_stopped=…`, dollars an hour)
+  replaces a backend's built-in rates, and a size's stated cost wins over both for its running
+  hour.
 
   Each look charges the time since the look before (split at UTC month boundaries) at the rates
   that look took, as what it found the sandbox doing: running, or stopped (asleep too) at the
   stopped rate. A look then takes the rates of now (`agent_sandboxes`' `*_cost_nanos`,
   `markup_percent`), so a change of rate, markup or backend counts from that look and the hours
   before keep theirs; a request that moves it on (a start, a stop, a delete) charges the time up to
-  it first. `agent_sandbox_usage` keeps each month's running and stopped time, what the provider
-  charged roll (`cost_nanos`) and what it's charged (`price_nanos`). `GET …/sandboxes/usage` shows
-  them, and every price the API, the canvas and MCP show comes with the provider's cost and the
-  markup. On the other backends there's no payment processor. A month from before prices followed
-  the provider keeps what it was charged at roll's own price list, its cost unknown
-  (`cost_usd: null`).
+  it first. `agent_sandbox_usage` keeps each month's running and stopped time and what it's
+  charged (`price_nanos`, beside the backend's cost for the operator); `GET …/sandboxes/usage`
+  shows the time and the price. On the backends other than machines there's no payment processor.
+- **Errors** a person sees are roll's: `reconcile.rs` turns what the backend said into one of a
+  few sentences (try again soon, refused, failed; a plan limit names the limit) and logs the
+  backend's own words with the sandbox's id. A sandbox made on a backend this server no longer
+  runs (the agent37 backend's, before roll's machines) fails with roll's words and deletes without
+  calling any backend; the server logs its backend and id, for the operator to delete it there.
 - **Billing on roll's machines** (`sandbox/billing.rs`; docs/billing.md): a machine is in a
   billing account, and roll billing charges it from machines' usage feed and holds it to the
   account's plan through machines' quotas.
@@ -1681,9 +1654,7 @@ on the server meanwhile.
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
   `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
   machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an
-  owner's stop is a stop; elsewhere both stop it. agent37's own
-  auto-sleep isn't used (it counts only inbound HTTP, so it would put a working daemon to sleep);
-  roll drives stop and start itself. A reconciler that just started on a node (a restart, or the
+  owner's stop is a stop; elsewhere both stop it. roll drives stop and start itself. A reconciler that just started on a node (a restart, or the
   owner's lease moving) never puts a sandbox to sleep sooner than one window after it started:
   what the previous one saw since the last durable write is lost.
 - **Waking**: a command to a sandbox machine that's asleep, stopped by its owner or on its way down
@@ -1704,7 +1675,7 @@ on the server meanwhile.
   reconciler sees the command. A wake takes the sandbox's lock, so a stop in progress finishes first.
 - **Nothing is lost while it sleeps**. The mirror keeps every record, so the machine's threads,
   transcripts, requests and terminals still show, with their statuses. `docker stop`'s SIGTERM and
-  agent37's stop let `roll agent up` stop cleanly (`Host::shutdown`, 5 s): a run waiting on its user
+  a machine's stop let `roll agent up` stop cleanly (`Host::shutdown`, 5 s): a run waiting on its user
   is parked as it is (still `waiting`, its requests pending and answerable, its queue kept), any
   other run is interrupted, every provider session is closed (providers write their conversations
   out), and terminals end (`exited`). Then the link sends the records it wrote and closes once the
@@ -1823,20 +1794,35 @@ The surface has three views:
   **A project's actions** (`projectActions` in `project-actions.tsx`) are one list wherever the
   project shows: its card's ⋯, its row under a machine's folded projects, its group's header in
   the sidebar, and ⌘K "Project: roll" (which starts with "Show on the canvas"). In order: New agent
-  here, New sandbox for this project, Focus on this project only, Pin to the canvas (on the canvas),
-  Pull (a notice says what it did), Open in roll code, Settings, Settled and archived (N), and on
-  the card Remove from roll. **New sandbox for this project** (a project with a roll code repo)
-  is a dialog: a size and a name, then its steps as they happen (rent, start, clone
-  `owner/repo`, each with its time), waiting up to 3 minutes for the sandbox's hello before
-  cloning with `project.add` and `clone`; then "Start an agent" there or "Open settings". A
-  failure stops on its step and says why; closing the dialog stops waiting, and the sandbox stays.
-  T3's "Add to another machine" (`AddProjectToMachineDialog.tsx`) is the clone half.
+  here, Run on another machine or a sandbox…, Focus on this project only, Pin to the canvas (on
+  the canvas), Pull (a notice says what it did), Open in roll code, Settings, Settled and archived
+  (N), and on the card Remove from roll. **Run on…** (a project with a roll code repo;
+  `PlaceRepo` in `project-actions.tsx`) is a dialog that lists the owner's machines first: one
+  that has the repo already starts an agent there, a connected one or a sandbox (asleep or
+  stopped too: cloning wakes it, "Sleep and wake") clones it there, and "Rent a new sandbox" is a
+  size and a name. Then its steps as they happen (rent, start, clone `owner/repo`, each with its
+  time), waiting up to 3 minutes for a new sandbox's hello before cloning with `project.add` and
+  `clone`; then "Start an agent" there. A failure stops on its step and says why (a clone onto a
+  machine that exists offers Try again or Pick another); closing the dialog stops waiting, and a
+  rented sandbox stays. A workspace project (`components/workspace/agents.tsx`) whose repo no
+  agents project holds yet opens the same dialog from its New agent. T3's "Add to another
+  machine" (`AddProjectToMachineDialog.tsx`) is the clone half.
+
+  **A machine's actions** (`machineActions` in `machine-actions.tsx`) are one list wherever the
+  machine shows: its card's ⋯ ("More for this machine"), its name on a project's group in the
+  sidebar, and (as buttons) a sandbox's settings. In order, where they apply: New agent here, Add
+  a project, Wake it now (asleep) or Start (stopped by its owner), Stop, Rename… (a small dialog),
+  Settings, then Delete sandbox ("Delete it and its disk?") or, for a connected computer, Remove
+  from roll ("Remove ada-mbp?"); each of the last two asks once more in the menu, and what fails
+  says so in a toast. A viewer gets Settings alone.
 
   **Adding a project** (`AddProjectDialog` in `project-new.tsx`) is one dialog wherever it starts:
   a machine card's + (and its "Add a project" when it has none), the foot of its folded
   projects, ⌘K "Add project…", the launcher's project picker and its "No project yet", the
-  prompt bar's chip. Nothing grows inside a card. It picks the machine when several are online,
-  then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
+  prompt bar's chip. Nothing grows inside a card. It picks the machine when there are several it
+  can reach: connected ones, and sandboxes asleep or stopped (adding a project wakes one; the
+  dialog says so). One that's offline is never swapped for another: the dialog says it's offline
+  and how to bring it back, or offers another machine. Then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
   them; the home folder itself isn't a project), a clone of one of the owner's roll code repos
   (searchable; one already on the machine goes to its project), or a new roll code repo (its
   name checked as it's typed). A clone or a create shows its steps with their time (the daemon
@@ -2176,11 +2162,13 @@ The surface has three views:
 - **Getting started.** An owner with no machines sees the canvas as it always is, with one tile on
   it where the first machine's card will be ("Add a machine: your computer, or a sandbox"; no page
   of its own, no demo link). It opens "Add a machine", the same dialog as the header's button, with
-  the two ways in side by side: connect your computer (install,
-  `roll agent login`, `roll agent up`) or rent a sandbox (sizes and prices from
-  `GET …/sandboxes`, optional provider keys). A new sandbox is on the canvas at once and pulses
-  while it boots. A sandbox's card shows its size, status, price and this month's usage, with
-  start, stop and delete, and puts signing a provider in first (in the card, its terminal shown
+  renting a sandbox first (ready in about a minute; sizes and prices from `GET …/sandboxes`; its
+  name and provider keys folded under "Name and API keys") and connecting your computer beside it
+  (install, `roll agent login`, `roll agent up`). Under the tile, the three steps to a first agent:
+  a machine, a project on it, an agent. A new sandbox is on the canvas at once and pulses
+  while it boots. A sandbox's card shows its size, status and price (and this month's usage,
+  once it has run a while), its ⋯ has its actions ("A machine's actions"), and its settings have
+  them as buttons (Wake it now or Start, Stop, Delete sandbox, which asks first). The card puts signing a provider in first (in the card, its terminal shown
   only when asked for). The daemon probes its providers again whenever a terminal exits while one is
   logged out, so a finished login moves the card on by itself ("Check again" is there for a login
   done elsewhere). A machine with no projects offers adding one: one searchable list of the

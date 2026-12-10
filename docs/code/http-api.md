@@ -1922,15 +1922,17 @@ shows is a `machine` event. Times are milliseconds.
 
 ```
 GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size & {hourly: SandboxPrice}]
-       /* the first is the default; hourly: what an hour of it is charged now */, markup_percent /* roll's */,
-       max /* per owner */, backend: "machines" | "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
+       /* the first is the default; hourly: what an hour of it is charged now */,
+       max /* per owner */, enabled /* false: sandboxes are off (creating one is a 503) */,
+       local /* they run in this server's own Docker, so they reach its network (a gateway, docs/code/gateway.md) */}
+       Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
        project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
-       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, AGENT37_*, OPENCLAW_*, HOME, USER, PATH,
+       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, HOME, USER, PATH,
        SHELL and IS_SANDBOX are reserved. secrets adds a roll secrets environment's values under env (docs/secrets.md):
        the project must have one of the owner's repos on its canvas, the environment can't be protected, the
        caller must be able to reveal it in roll secrets (a session, a roll token's rules or the operator; never
@@ -1943,26 +1945,24 @@ POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: 
 POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "running" (asleep ones too: a wake now);
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
-       rate: what the provider charges for its disk, if anything; a command to it starts it again)
+       rate, for keeping its disk, if anything; a command to it starts it again)
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
        sandbox the same way. 404 for an unknown or deleted sandbox.
 GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC month)
-       → {owner, month, markup_percent, sandboxes: [{sandbox, name, size, ...Charges}], totals: Charges}
+       → {owner, month, sandboxes: [{sandbox, name, size, ...Charges}], totals: Charges}
        Charges = {running_ms, running_hours, stopped_ms, stopped_hours /* asleep too */,
-                  cost_usd /* what the provider charged roll; null: part of the month was charged at roll's
-                  old price list, before prices followed the provider */, markup_usd /* price_usd - cost_usd */,
                   price_usd /* what it's charged */}
        Time as the reconciler saw it (it looks every 30 s), deleted sandboxes included, each look's time at the
        rate of that look (docs/code/agents.md, "Metering"). Amounts are summed exactly and rounded to the
        micro-dollar (0.000001). 400 for a malformed month.
 
-Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size, hourly?: SandboxPrice /* as of the last look */,
+Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
-           error?: string /* the backend's last complaint */,
+           error?: string /* what went wrong last, in roll's words (the host's own go to the server's log) */,
            created_at, updated_at, last_active_at? /* its machine last did something; it sleeps a window after */,
            secrets_by? /* who copied secrets into its env: roll secrets' maker (usr_…, token:…, operator; an admin's session is the person) */,
            secrets_dropped? /* why the copied secrets were taken out: secrets_by may no longer reveal them */,
@@ -1975,13 +1975,12 @@ PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no soo
              limit?: "awake" | "machines" | "vm_memory_gb" | "creates_per_minute" | "creates_per_day" | "tiers"
                      | "max_shared" | "max_vm" | "max_disk_gb" | "spend_cap",
              account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
-SandboxInfo = {backend, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
+SandboxInfo = {local? /* true: in this server's own Docker, as SandboxList.local */, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */}   (Machine.sandbox)
 Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
         runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
-SandboxPrice = {markup_percent /* roll's, on the provider's cost (0 on the machines backend: roll billing's list price is the price) */,
-                running: {cost_usd /* what the provider charges roll an hour */, price_usd /* cost + markup */},
-                stopped: {cost_usd, price_usd} /* stopped or asleep: the provider's charge for its disk, or 0 */}
+SandboxPrice = {running: {price_usd /* an hour running */},
+                stopped: {price_usd} /* an hour stopped or asleep: keeping its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
 
@@ -2004,8 +2003,8 @@ resolve for `secrets_by` (a reference to a protected environment) is left unset 
 `secrets_unset`. While its source environment is deleted but recoverable, its create and starts
 wait (`error` says why); once purged, the copied values are taken out. Every backend changes what it
 starts with in place of what it made: docker a new container on the same home volume (or the same
-one when nothing changed), fargate what it keeps for its next task, agent37 the instance's env
-(`PATCH`, a `null` for each variable taken out) before it starts it, its disk kept. A sandbox made
+one when nothing changed), fargate what it keeps for its next task, machines a change of the machine's env sent with its
+start (`set` and `unset`), its disk kept. A sandbox made
 before the source was kept doesn't say which variables they are: it keeps what it was made with
 while its copier can still act, isn't started once they can't (its `error` says so), and gets
 fresh reads once it's deleted and made again.

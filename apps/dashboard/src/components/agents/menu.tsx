@@ -22,12 +22,15 @@ export function Menu({
   items,
   align = "end",
   className = "",
+  triggerClassName,
 }: {
   trigger: ReactNode;
   label: string;
   items: (MenuItem | null | false)[];
   align?: "start" | "end";
   className?: string;
+  /** In place of the icon button's own look (a name that opens the menu). */
+  triggerClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [armed, setArmed] = useState<string | null>(null);
@@ -45,7 +48,7 @@ export function Menu({
         <MenuTrigger
           aria-label={label}
           title={label}
-          className={`grid size-7 place-items-center rounded-md text-subtle transition-colors duration-150 hover:bg-fg/[0.07] hover:text-fg ${open ? "bg-fg/[0.07] text-fg" : ""}`}
+          className={`${triggerClassName ?? "grid size-7 place-items-center rounded-md text-subtle hover:bg-fg/[0.07]"} transition-colors duration-150 hover:text-fg ${open ? "bg-fg/[0.07] text-fg" : ""}`}
         >
           {trigger}
         </MenuTrigger>

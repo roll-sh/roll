@@ -51,7 +51,7 @@ describe("settings, checked as the daemon checks them", () => {
 
 describe("reaching the gateway", () => {
   const plan = { host: "mch_h", urls: [{ label: "Tailscale", url: "http://h.ts.net:8790" }] };
-  const m = (id: string, sandbox?: string) => ({ id, name: id, online: true, info: null, sandbox: sandbox ? { backend: sandbox, size: "s", tier: "shared" as const, status: "running" as const } : null, appearance: {}, created_at: 0, last_seen: 0 });
+  const m = (id: string, sandbox?: "hosted" | "local") => ({ id, name: id, online: true, info: null, sandbox: sandbox ? { local: sandbox === "local", size: "s", tier: "shared" as const, status: "running" as const } : null, appearance: {}, created_at: 0, last_seen: 0 });
 
   it("offers loopback on the host itself, and the owner's addresses", () => {
     expect(urlChoices(plan, 8790, "mch_h").map((u) => u.label)).toEqual(["This computer", "Tailscale"]);
@@ -62,8 +62,8 @@ describe("reaching the gateway", () => {
   it("says when a machine can't reach it", () => {
     expect(reachProblem(m("mch_h"), { host: "mch_h" })).toBeNull();
     expect(reachProblem(m("mch_x"), { host: "mch_h" })).toMatch(/Add an address/);
-    expect(reachProblem(m("mch_x", "agent37"), plan)).toMatch(/hosted sandbox/);
-    expect(reachProblem(m("mch_x", "docker"), plan)).toBeNull();
+    expect(reachProblem(m("mch_x", "hosted"), plan)).toMatch(/hosted sandbox/);
+    expect(reachProblem(m("mch_x", "local"), plan)).toBeNull();
   });
 
   it("joins without the providers another endpoint serves, unless they're moved", () => {

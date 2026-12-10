@@ -405,8 +405,8 @@ export function urlFor(address: string, port: number): string {
  * to the owner's computers (docs/code/gateway.md, "Hosted sandboxes"); anything else needs an
  * address in the plan.
  */
-/** A sandbox roll hosts elsewhere (not Docker on the owner's computer): no route to the gateway. */
-export const hostedSandbox = (machine: Pick<Machine, "sandbox">): boolean => !!machine.sandbox && machine.sandbox.backend !== "docker";
+/** A sandbox roll hosts elsewhere (not `local`: not in the roll server's own Docker): no route to the gateway. */
+export const hostedSandbox = (machine: Pick<Machine, "sandbox">): boolean => !!machine.sandbox && !machine.sandbox.local;
 
 /**
  * The providers of `machine` that another of its endpoints serves now. A provider uses one endpoint,
