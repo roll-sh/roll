@@ -94,7 +94,11 @@ describe("endpoints in the demo", () => {
     const set = { type: "endpoint.set" as const, endpoint: { id: "gw", name: "Gateway", kind: "openai" as const, base_url: "https://gw.example/v1", providers: ["codex"] }, key };
     expect(await client.send("mch_demo_box", set)).toEqual({ type: "ok" });
     await new Promise((r) => setTimeout(r, 20));
-    expect(info().settings?.endpoints?.map((e) => [e.id, e.key])).toEqual([["gw", "sealed"]]);
+    expect(info().settings?.endpoints?.map((e) => [e.id, e.key])).toEqual([
+      // Seeded: Claude Code on build-box through the CLIProxyAPI.
+      ["cliproxy", "sealed"],
+      ["gw", "sealed"],
+    ]);
     expect(JSON.stringify(info())).not.toContain("sk-demo");
     expect(info().providers.find((p) => p.id === "codex")?.models.some((m) => m.via === "Gateway")).toBe(true);
     expect(await client.send("mch_demo_box", { type: "endpoint.check", endpoint: "gw" })).toMatchObject({ type: "endpoint_checked", ok: true });
@@ -102,7 +106,7 @@ describe("endpoints in the demo", () => {
     expect(refused).toMatchObject({ type: "error", code: "invalid" });
     expect(await client.send("mch_demo_box", { type: "endpoint.remove", endpoint: "gw" })).toEqual({ type: "ok" });
     await new Promise((r) => setTimeout(r, 20));
-    expect(info().settings?.endpoints).toEqual([]);
+    expect(info().settings?.endpoints?.map((e) => e.id)).toEqual(["cliproxy"]);
     release();
   });
 });

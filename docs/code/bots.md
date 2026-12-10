@@ -1150,6 +1150,11 @@ the org (**new** for sandbox backends). It sleeps after 30 minutes without a poo
 wakes on the next one. A sign-in whose token expired during sleep is refreshed by the proxy on
 wake (Appendix B, `renewal_state`).
 
+As built (§8.6, "The pool"): roll's sandbox image carries a pinned CLIProxyAPI release, and a
+sandbox hosts the pool once its daemon says it can run it. The org's private network for
+sandboxes isn't built (roll's machines give sandboxes none), so a sandbox's pool is reached only
+by bots at home on that sandbox; other homes wait for the relay-forwarded port (slice 9b).
+
 Members' own agents on the pool (`pool_for = bots_and_members`) need a way from a member's
 machine to the pool. That's a relay-forwarded port, slice 9 (§13). Until then the option is
 shown as "coming soon", and on a named machine it works when members can reach it.
@@ -1946,8 +1951,28 @@ Where the build differs from this design, both here and in `http-api.md`:
 - The pool (slice 9):
   - The proxy is the binary `[pool] proxy` names in the host's `config.toml` (with an optional
     `sha256` pin, `version`, `port`, `listen` and the `url` the org's other machines reach it
-    at): roll never downloads, builds or installs it. A machine without `[pool]` refuses
-    `pool.setup`; a sandbox host is refused (400 `pool_sandbox`) until an image carries the proxy.
+    at): roll never downloads, builds or installs it at runtime. A machine without `[pool]`
+    refuses `pool.setup`.
+  - roll's sandbox image (`deploy/agent/Dockerfile`) carries a pinned CLIProxyAPI release (the
+    project's own linux build without plugins, MIT, its license in the image): the archive and
+    the binary are checked against their SHA-256s when the image is built, and the binary again
+    before every start (`/etc/roll/pool.toml`'s `sha256`). The daemon reads that file through
+    `ROLL_AGENT_POOL` when `config.toml` has no `[pool]` (the data directory is on the sandbox's
+    disk, where the image can't write), and says what it can run in `hello`
+    (`MachineInfo.pool`, the release). A sandbox host (`{kind: "sandbox", id}`, its `sbx_…` or
+    its machine's id) is taken only when its daemon said so: one that never connected, or runs
+    an image without the proxy, is 400 `pool_sandbox`. The daemon's own refusal without `[pool]`
+    stays.
+  - A sandbox host has no `url` and listens on loopback only: roll's sandboxes share no network
+    (on roll's machines a sandbox's egress is the public internet, and other machines' and
+    private addresses are blocked; the docker backend turns inter-container traffic off), and
+    the proxy is never put on a public address. Only bots at home on the host reach it; a pool
+    turn on any other home is held `pool_unreachable`, saying so. Other homes need the
+    relay-forwarded port (slice 9b).
+  - A sandbox host doesn't sleep while a pool turn of its org runs on any home (it is busy
+    then, as with a running thread); it sleeps an idle window after (`ROLL_SANDBOX_IDLE_STOP`,
+    not §6.3's 30 minutes), and the next pool turn's `pool.status` wakes it. Reading the pool
+    wakes an asleep host only to set the pool up again, not to show a ready one.
   - It runs as the daemon's own user, not a separate `pool` user (the daemon has no root); its
     directory is 0700 and its config 0600, under the daemon's home.
   - The daemon's commands are `pool.setup`, `pool.settings`, `pool.status`, `pool.signin.start`,

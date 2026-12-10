@@ -854,7 +854,11 @@ export class DemoOwner implements AgentsTransport {
   /** The demo owner's agents settings, the same. */
   private settings = memorySettings();
   /** The demo owner's endpoint profiles (never a key), the same. */
-  private endpoints = memoryEndpoints([{ ...DEMO_CLIPROXY, providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: Date.now() - 86_400_000 }]);
+  private endpoints = memoryEndpoints([
+    { ...DEMO_CLIPROXY, providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: Date.now() - 86_400_000 },
+    // No machine uses it yet: the canvas offers it (a key asked for on connecting).
+    { id: "openrouter", name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1", providers: ["codex"], updated_at: Date.now() - 172_800_000 },
+  ]);
   /** The demo owner's Slack, Discord and GitHub, the same. */
   private integrations = demoIntegrations();
   /** The demo owner's Linear workspace (connected). */
@@ -1306,6 +1310,8 @@ export class DemoOwner implements AgentsTransport {
       lookup: owner.lookup,
       endpoints: owner.endpoints,
       gateway: owner.gateway.api(),
+      // The org's pool, for its bots, on ai-server (the canvas shows it read only).
+      pool: { get: async () => (owner.empty ? null : { state: "ready", host: { kind: "machine", id: SRV, label: "ai-server" }, pool_for: "bots", accounts: [{ provider: "claude" }, { provider: "claude" }, { provider: "codex" }] }) },
     };
   }
 
@@ -1401,6 +1407,8 @@ export class DemoOwner implements AgentsTransport {
       account: null,
       plan_limit: null,
     });
+    // Claude Code on build-box isn't signed in: it goes through the CLIProxyAPI too.
+    this.layEndpoints(BOX, [{ ...DEMO_CLIPROXY, providers: ["claude"], key: "sealed", models: demoModels("cliproxy"), checked_at: t0 }], false);
     this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK }]);
     for (const mid of [SRV, MBP, DOCK]) {
       const ep = this.gateway.endpointFor(mid);

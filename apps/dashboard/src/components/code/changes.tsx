@@ -62,9 +62,9 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
   // left an older open one out of "active".
   useEffect(() => {
     let alive = true;
-    const states: (ChangeState | undefined)[] = filter === "all" ? [undefined] : filter === "active" ? ["open", "queued", "conflict"] : [filter];
-    Promise.all(states.map((s) => codeApi.changes(repo.full_name, s))).then(
-      (lists) => alive && (setChanges(lists.flat()), setError(null)),
+    const state = filter === "all" ? undefined : filter === "active" ? "open,queued,conflict" : filter;
+    codeApi.changes(repo.full_name, state).then(
+      (list) => alive && (setChanges(list), setError(null)),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {

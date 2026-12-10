@@ -1247,6 +1247,10 @@ pub struct MachineInfo {
     /// endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_key: Option<String>,
+    /// The CLIProxyAPI release this daemon can host an org's pool with (its `[pool] version`,
+    /// docs/code/bots.md §6.3). Unset: it has no `[pool]` and refuses `pool.setup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// A machine's settings as its daemon reports them (docs/code/agents.md, "Machine settings"):

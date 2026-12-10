@@ -5,7 +5,7 @@
  * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
  */
 
-import { ApiError, isNotFound, type ChangeState, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
+import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
 
 /** The current time in Unix seconds. */
@@ -144,15 +144,16 @@ export async function readChangeset(code: CodeApi, repo: string, id: string) {
 
 /** The pull request list's tabs: which states each asks the server for. */
 export type ChangeTab = "open" | "landed" | "closed" | "all";
-const TAB_STATES: Record<ChangeTab, (ChangeState | undefined)[]> = { open: ["open", "queued", "conflict"], landed: ["landed"], closed: ["closed"], all: [undefined] };
+const TAB_STATES: Record<ChangeTab, string | undefined> = { open: "open,queued,conflict", landed: "landed", closed: "closed", all: undefined };
 /** What one ask returns at most (roll code's list): a tab that reaches it says it shows the newest. */
 export const CHANGES_PAGE = 200;
 
-/** A tab's pull requests, asked of the server by state: the newest 200 of every state, filtered
- *  here, left an older open one out of Open while the repo's count had it. */
-export async function readChanges(code: CodeApi, repo: string, tab: ChangeTab = "open") {
-  const lists = await Promise.all(TAB_STATES[tab].map(async (state) => (await orNull(code.changes(repo, state))) ?? []));
-  return { changes: lists.flat(), capped: lists.some((l) => l.length >= CHANGES_PAGE), now: nowSeconds() };
+/** A tab's pull requests, a page at a time, asked of the server by state (the newest 200 of every
+ *  state, filtered here, left an older open one out of Open) and by title (`q`). `capped`: there
+ *  may be more, the next page is `before` the last one's number. */
+export async function readChanges(code: CodeApi, repo: string, tab: ChangeTab = "open", page: { before?: number; q?: string } = {}) {
+  const changes = (await orNull(code.changes(repo, TAB_STATES[tab], page))) ?? [];
+  return { changes, capped: changes.length >= CHANGES_PAGE, now: nowSeconds() };
 }
 
 export async function readChange(code: CodeApi, repo: string, number: string) {

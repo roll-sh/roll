@@ -128,6 +128,37 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   scaled by the canvas's `--zoom` so it stays a finger's size (about 36px). It takes no room in the card, so names never
   truncate.
 
+## Model access (`access.tsx`)
+
+- **Column:** access cards stand in a column of their own, `ACCESS_GAP` (168px) right of everything
+  laid out (`placeAccess`), never among threads or projects. Each one sits as near as the column
+  lets it to the middle of the machines connected to it.
+- **Card:** the plain card frame (no tint), a 24px tile with the kind's icon, the kind as a mono
+  uppercase label in `text-subtle`, the name, then mono address meta, "Runs on <machine>", and who
+  uses it. While a port is being dragged, every card that can be connected gets a firmer border
+  (`[data-connecting]`).
+- **Ports:** an 11px dot on a machine card's right edge, at `max(50%, 52px)`, below where its
+  project edges leave. It is filled with the accent while the machine goes through anything,
+  hollow otherwise. An access card has the same dot on its left edge, in line with its header.
+- **Lines:** a Bézier curve from port to port, drawn by the engine under the cards and following
+  them as they ease. A line that's on is the accent at 38% and 1.5px, and 85% at 2px under the
+  pointer. A pending line is dashed at 60%, one disconnecting is dashed at 20%, and one that failed
+  is dashed `danger`. A host's line is dotted ink at 50%. These are curves, not the layout's
+  orthogonal edges: they join two columns, they aren't part of the tree.
+- **Labels:** in the gap before the column, a mono 11px pill on `bg-canvas` with a hairline,
+  pushed apart where two meet and hidden when the canvas is zoomed out (`data-brief`). Pending ones
+  shimmer.
+- **Dragging a port:** a dashed accent curve follows the pointer, with a glass hint behind it
+  ("Drop on a model access card", then "Connect to <name>" once over one, the line firm).
+- **Disconnect:** a glass pill on the hovered line, kept on the same point of the line if the
+  layout moves. Its second step asks "Disconnect <machine> from <card>?" with Disconnect in
+  `danger`.
+- **Connect popover:** `PopoverPopup` (glass), 300px, anchored to the access card, with the title,
+  provider checkboxes (the disabled ones with their reason), the key field when one is needed, and
+  Connect as the primary button.
+- **+ Add:** the first control in the canvas toolbar. A menu with two groups, Machines and Model
+  access, each row a 22px tile, a name and a line on what it takes.
+
 ## The canvas at scale
 
 The rules are in agents.md, "Canvas" › "At scale". How it looks:
@@ -398,7 +429,7 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 | phone sheets | the conversation, settings and automations slide over the canvas from the right edge, the sidebar from the left; back out the same way |
 | a page in the automations sheet, a view in the ⌘K palette | `SlidePages` (slide-pages.tsx): deeper comes 16px in from the right, back from the left, fading in over 200ms on `--ease-out-soft`, while the page left behind slides the other way and fades over 150ms, out of the flow and inert; a quick back-and-forth turns the same page around; a tab on the same level doesn't move. The palette's height eases between views (`useHeightGlide`, 200ms) |
 | popovers and menus | scale 0.98 → 1 plus fade, 150ms, `--ease-out-soft` `(0.23,1,0.32,1)`, from the trigger; out over 120ms, inert. Hand-built ones (a field's suggestions, the composer's commands, the switcher, the filter editor) the same way through `Pop`; the filter editor stays put across tabs |
-| palette and dialogs | scale 0.98 plus fade, 200ms on the drawer curve, growing from the press or control that opened it, with the scrim fading in over 200ms; out the same way over 170ms (`POP_OUT`), inert, however it closes. The launcher (new agent) is one too, in the surface; asked for elsewhere while open, it glides there |
+| palette and dialogs | scale 0.98 plus fade, 200ms on the drawer curve, growing from the press or control that opened it, with the scrim fading in over 200ms; out the same way over 170ms (`POP_OUT`), inert, however it closes. The launcher (new agent) is one too, in the surface; asked for elsewhere while open, it glides there. Add a machine springs instead (`entrance="spring"`): from scale 0.9, 12px lower and blurred 8px, on an out-expo curve over 420ms (opacity 200ms), its header, tabs and panel rising after it 50ms apart (`.stagger-in`); out over 170ms on ease-in |
 | what a dialog shows changing (add a project's form → Project added, a sandbox's form → its steps, the gateway wizard's steps, the add-machine sandbox's loading → form → setting up) | the sheet stays; its height eases to fit (`useContentGlide`, 200ms on the emphasized ease-out, from wherever it is, the scroller's bar hidden meanwhile) whenever its header, body or footer changes size; the content slides as `SlidePages` (a step on from the right, Back from the left, a change of state in place), and a title or lead that changes crossfades inside one `Title` (the dialog keeps its name). A part that only appears (a step's result, an error) fades in (`.fade-in`). A leaving page keeps its last render, so a form that held a secret empties it in a commit of its own (`flushSync`) before it gives way |
 | toasts and notices | in from the right edge (automation notices, 300ms ease-out quint) or rising 6px (the undo notice, a drop on the canvas that couldn't launch), out the way they came over 170ms, inert and no longer announced; the toasts left glide into place |
 | disclosures (`Collapse`) | the height eases open and shut (200ms); shutting folds what it showed, then unmounts it; it clips from the first frame. A plan's "saved to workspace" line folds open and, 2.4s later, away (it vanished) |

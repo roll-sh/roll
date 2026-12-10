@@ -32,6 +32,7 @@ import { onThreadContextMenu, openThreadMenuAt, ThreadMenuButton } from "./threa
 import { useLongPress } from "./thread-list";
 import type { MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
+import { connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
 
 /**
  * The frame every canvas card shares: flat panel, hairline border, the whole card a drag handle.
@@ -119,7 +120,7 @@ function TintedHeader({ children }: { children: ReactNode }) {
  * needed (`useToolsArmed`). An invisible strip (`::before`) spans the gap down to the card: it's
  * part of the card, so the pointer on its way up to the toolbar never leaves the card's hover.
  */
-function HoverActions({ children, className = "", ...data }: { children: ReactNode; className?: string; "data-card-tools"?: boolean }) {
+export function HoverActions({ children, className = "", ...data }: { children: ReactNode; className?: string; "data-card-tools"?: boolean }) {
   const { armed, ref } = useToolsArmed();
   return (
     <div
@@ -135,7 +136,7 @@ function HoverActions({ children, className = "", ...data }: { children: ReactNo
 }
 
 /** A card's button; `launch` also makes it a handle to drag onto the canvas (`p:…`, `m:…`, `t:…`). */
-function Tool({ label, onClick, disabled, launch, children }: { label: string; onClick: () => void; disabled?: boolean; launch?: string; children: ReactNode }) {
+export function Tool({ label, onClick, disabled, launch, children }: { label: string; onClick: () => void; disabled?: boolean; launch?: string; children: ReactNode }) {
   return (
     <Tip label={label}>
     <button
@@ -180,7 +181,10 @@ export function MachineNode({ machine }: { machine: Machine }) {
   const { focus, startNew } = useAgents();
   // Adding a project is one dialog everywhere (project-new.tsx), never a form growing the card.
   const add = () => openProjectDialog({ kind: "add", machine: machine.id });
-  const actions = useMachineActions(machine);
+  const access = useCanvasAccess();
+  const machineMenu = useMachineActions(machine);
+  const connectTo = connectEntries(access, machine);
+  const actions = connectTo ? [connectTo, ...machineMenu] : machineMenu;
   const info = machine.info;
   const sandbox = machine.sandbox;
   const projects = [...client.data.projects.values()].filter((r) => r.machine === machine.id).length;
@@ -205,6 +209,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
     });
   return (
     <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineColor(machine)} label={`Machine ${machine.name}`}>
+      <MachinePort machine={machine} />
       <TintedHeader>
         <MachineIcon machine={machine} tile className="size-6" />
         <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
@@ -305,6 +310,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
             </ul>
           )
         )}
+        <ViaChips machine={machine} />
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         <MoreProjects machine={machine} onAdd={add} />
         {reachable(machine) && projects === 0 && (

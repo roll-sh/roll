@@ -1,4 +1,4 @@
-import { ArrowDownFromLine, ArrowRightFromLine, CircleDot, ListRestart, Maximize, Minus, Plus } from "lucide-react";
+import { ArrowDownFromLine, ArrowRightFromLine, CircleDot, ListRestart, Maximize, Minus, Plus, Unplug } from "lucide-react";
 import {
   forwardRef,
   memo,
@@ -15,9 +15,14 @@ import {
 import { useReducedMotion } from "@roll/brand";
 import type { Graph, GraphNode } from "@/lib/agents-graph";
 import {
+  ACCESS_GAP,
   arrange,
+  bezierAt,
   bounds,
   COMPACT_SPACING,
+  linkCurve,
+  nearCurve,
+  placeAccess,
   dropIndex,
   fitPlan,
   fitTo,
@@ -49,7 +54,17 @@ import {
   type View,
   type Wraps,
 } from "@/lib/agents-layout";
-import { CanvasEngine, type SceneEdge, type SceneMeta } from "./canvas-engine";
+import { CanvasEngine, type SceneEdge, type SceneLink, type SceneMeta } from "./canvas-engine";
+
+/**
+ * A connection drawn on the canvas (`lib/agents-access.ts`): from a machine's card to an access
+ * card, with what it carries (`label`, in the gap before the access column) and, when it can be
+ * undone here, the question its Disconnect asks (`cut`).
+ */
+export interface CanvasLink extends SceneLink {
+  label?: string;
+  cut?: string;
+}
 import { AnimatePresence, motion, useMotionValue, type Transition } from "motion/react";
 import { CARD_OUT, POPOVER_IN } from "@/lib/agents-motion";
 import { usePresenceTracks } from "./presence";
@@ -118,8 +133,16 @@ export const AgentsCanvas = memo(forwardRef<
     keepClear?: React.RefObject<HTMLElement | null>;
     /** Keys shown inside another card (a fork or subagent on its thread's card, `absorbChildren`): that card is what's revealed, focused and marked. */
     host?: ReadonlyMap<string, string>;
+    /** Machines' connections to the access cards (`kind: "access"`, laid out in a column of their own). */
+    links?: readonly CanvasLink[];
+    /** A machine's port (`data-connect="m:…"`) dragged onto an access card. */
+    onConnect?: (machine: string, card: string) => void;
+    /** Disconnect, from the button on a hovered line (a link with `cut`). */
+    onDisconnect?: (link: string) => void;
+    /** More of the canvas's own controls, first in its toolbar (+ Add). */
+    tools?: ReactNode;
   }
->(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, host }, ref) {
+>(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, host, links = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
   // A card shown inside another stands for that one.
   const selected = selectedKey && (host?.get(selectedKey) ?? selectedKey);
   const reduced = useReducedMotion();
@@ -259,19 +282,26 @@ export const AgentsCanvas = memo(forwardRef<
     const shape: CanvasShape = { direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing };
     // Planning lays the canvas out many ways (~100 ms at 1000 threads): only again when something it
     // reads changed (the tree, a card's size, what matters, the room), not for every streamed record.
+    // The access cards are a column of their own, right of the rest (`placeAccess`): the tree is
+    // laid out (and planned for the room it leaves) without them.
+    const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
+    const tree = access.length ? { roots: arranged.roots.filter((k) => !access.includes(k)), nodes: arranged.nodes } : arranged;
+    const room = screen.w - (access.length ? ACCESS_ROOM : 0);
     let wraps = NO_WRAPS;
     if (wrap) {
-      const parts = [direction, density ?? "", screen.w, screen.h, overview, arranged.roots.join(",")];
-      for (const [k, n] of arranged.nodes) {
+      const parts = [direction, density ?? "", room, screen.h, overview, tree.roots.join(",")];
+      for (const [k, n] of tree.nodes) {
         const s = size(k);
         parts.push(`${k} ${s.w}x${s.h}${important(k) ? "!" : ""}>${n.children.join(",")}`);
       }
       const sig = parts.join("|");
-      wraps = planned.current?.sig === sig ? planned.current.wraps : planWraps(arranged, size, shape, { ...roomFor(screen.w, screen.h), overview }, important);
+      wraps = planned.current?.sig === sig ? planned.current.wraps : planWraps(tree, size, shape, { ...roomFor(room, screen.h), overview }, important);
       planned.current = { sig, wraps };
     }
-    return { ...layoutCanvas(arranged, size, shape, wraps), size, wraps, shape };
-  }, [graph, sizeOf, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering]);
+    const laid = layoutCanvas(tree, size, shape, wraps);
+    placeAccess(laid.positions, size, access, (card) => links.filter((l) => l.to === card).map((l) => l.from));
+    return { ...laid, size, wraps, shape };
+  }, [graph, sizeOf, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering, links]);
   const { positions } = shown;
   const shownSize = shown.size;
   const across = useCallback((parent: string) => shown.across.get(parent) ?? false, [shown]);
@@ -292,7 +322,68 @@ export const AgentsCanvas = memo(forwardRef<
       if (points) edges.push({ ...x, dashed: false, points });
     }
     e.setScene(positions, meta, edges, sz);
-  }, [positions, graph, shownSize, shown]);
+    e.setLinks(links.filter((l) => positions.has(l.from) && positions.has(l.to)));
+  }, [positions, graph, shownSize, shown, links]);
+
+  // Each line's label in the gap before the access column (clear of every card), pushed apart
+  // where two would meet; and where the pointer is on a line (Disconnect).
+  const labels = useMemo(() => {
+    const out: { key: string; text: string; state: CanvasLink["state"]; x: number; y: number }[] = [];
+    for (const l of links) {
+      const a = positions.get(l.from);
+      const b = positions.get(l.to);
+      if (!a || !b || !l.label) continue;
+      const c = linkCurve(a, shownSize(l.from), b, shownSize(l.to));
+      const x = c[3].x - ACCESS_GAP / 2;
+      // The point of the curve at that x (it only runs left to right).
+      let lo = 0;
+      let hi = 1;
+      for (let i = 0; i < 20; i++) {
+        const mid = (lo + hi) / 2;
+        if (bezierAt(c, mid).x < x) lo = mid;
+        else hi = mid;
+      }
+      out.push({ key: l.key, text: l.label, state: l.state, x, y: bezierAt(c, lo).y });
+    }
+    out.sort((p, q) => p.y - q.y);
+    for (let i = 1; i < out.length; i++) if (Math.abs(out[i].x - out[i - 1].x) < 1 && out[i].y - out[i - 1].y < LABEL_ROW) out[i].y = out[i - 1].y + LABEL_ROW;
+    return out;
+  }, [links, positions, shownSize]);
+  const [hover, setHover] = useState<{ key: string; t: number; k: number; asking: boolean } | null>(null);
+  const hoverRef = useRef(hover);
+  hoverRef.current = hover;
+  useEffect(() => engine.current?.setHoverLink(hover?.key ?? null), [hover?.key]);
+  // Where the Disconnect sits: the same point along its line wherever the layout moves it.
+  const hoverAt = useMemo(() => {
+    const l = hover && links.find((x) => x.key === hover.key);
+    const a = l && positions.get(l.from);
+    const b = l && positions.get(l.to);
+    return l && a && b ? bezierAt(linkCurve(a, shownSize(l.from), b, shownSize(l.to)), hover.t) : null;
+  }, [hover, links, positions, shownSize]);
+  // A line that's gone (disconnected, the view changed) takes its button with it.
+  useEffect(() => {
+    if (hover && !links.some((l) => l.key === hover.key && l.cut)) setHover(null);
+  }, [links, hover]);
+  /** The line under the pointer that can be disconnected here (client coordinates), if any. */
+  const lineAt = useCallback(
+    (cx: number, cy: number): { key: string; t: number } | null => {
+      const e = engine.current;
+      const c = container.current;
+      if (!e || !c || !onDisconnect) return null;
+      const r = c.getBoundingClientRect();
+      const p = toWorld(e.view, cx - r.left, cy - r.top);
+      let best: { key: string; t: number; d: number } | null = null;
+      for (const l of links) {
+        const a = positions.get(l.from);
+        const b = positions.get(l.to);
+        if (!l.cut || !a || !b) continue;
+        const n = nearCurve(linkCurve(a, shownSize(l.from), b, shownSize(l.to)), p);
+        if (n.d * e.view.k <= LINE_REACH && (!best || n.d < best.d)) best = { key: l.key, t: n.t, d: n.d };
+      }
+      return best && { key: best.key, t: best.t };
+    },
+    [links, positions, shownSize, onDisconnect],
+  );
 
   // How much of the canvas's bottom `keepClear` covers now, with the band that fades the canvas out
   // above it (`data-chrome-band`), at most half of it.
@@ -619,22 +710,36 @@ export const AgentsCanvas = memo(forwardRef<
   // Dragging a launch handle out of a card: where it started, and the ghost line drawn meanwhile.
   const launch = useRef<{ source: string; id: number; start: Point; from: Point; moved: boolean } | null>(null);
   const [ghost, setGhost] = useState<{ source: string; from: Point; to: Point; over: boolean } | null>(null);
+  // Dragging a machine's port (`data-connect`) toward an access card: the line follows the pointer.
+  const wire = useRef<{ machine: string; id: number; start: Point; from: Point; moved: boolean } | null>(null);
+  const [wireGhost, setWireGhost] = useState<{ from: Point; to: Point; over: string | null; name: string | null } | null>(null);
   useEffect(() => {
-    if (!ghost) return;
+    if (!ghost && !wireGhost) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
       launch.current = null;
+      wire.current = null;
       setGhost(null);
+      setWireGhost(null);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [ghost]);
+  }, [ghost, wireGhost]);
   const onPointerDown = (ev: React.PointerEvent) => {
     const e = engine.current;
     if (!e || ev.button !== 0) return;
     const t = ev.target as HTMLElement;
+    // A machine's port: a drag from it draws a line to the access card it's let go on.
+    const port = onConnect ? t.closest<HTMLElement>("[data-connect]") : null;
+    if (port?.dataset.connect) {
+      const r = container.current!.getBoundingClientRect();
+      const h = port.getBoundingClientRect();
+      wire.current = { machine: port.dataset.connect, id: ev.pointerId, start: { x: ev.clientX, y: ev.clientY }, from: { x: h.left + h.width / 2 - r.left, y: h.top + h.height / 2 - r.top }, moved: false };
+      ev.preventDefault();
+      return;
+    }
     // A launch handle: a drag from it draws a line to where a new agent (or a fork) would start.
     const handle = onLaunch ? t.closest<HTMLElement>("[data-launch]") : null;
     if (handle?.dataset.launch) {
@@ -655,6 +760,27 @@ export const AgentsCanvas = memo(forwardRef<
     drag.current = { key, id: ev.pointerId, start: toWorld(e.view, ev.clientX - r.left, ev.clientY - r.top), from, moved: false, el: card!, parent, list, rects, across: across(parent) };
   };
   const onPointerMove = (ev: React.PointerEvent) => {
+    const w = wire.current;
+    if (w && w.id === ev.pointerId) {
+      if (!w.moved && Math.hypot(ev.clientX - w.start.x, ev.clientY - w.start.y) < 4) return;
+      if (!w.moved) container.current!.setPointerCapture?.(ev.pointerId);
+      w.moved = true;
+      const r = container.current!.getBoundingClientRect();
+      const card = accessAt(ev.clientX, ev.clientY);
+      setWireGhost({ from: w.from, to: { x: ev.clientX - r.left, y: ev.clientY - r.top }, over: card?.dataset.key ?? null, name: card?.querySelector("[data-title]")?.textContent ?? null });
+      return;
+    }
+    // A line under the pointer shows its Disconnect (nothing while dragging, or over a card).
+    if (!drag.current && !launch.current && onDisconnect && ev.pointerType !== "touch") {
+      const t = ev.target as HTMLElement;
+      if (!t.closest?.("[data-link-tools]")) {
+        const hit = t.closest?.("[data-card], [data-zoom-bar], [data-minimap]") ? null : lineAt(ev.clientX, ev.clientY);
+        const cur = hoverRef.current;
+        if (!hit) {
+          if (cur && !cur.asking) setHover(null);
+        } else if (cur?.key !== hit.key) setHover({ ...hit, k: engine.current?.view.k ?? 1, asking: false });
+      }
+    }
     const l = launch.current;
     if (l && l.id === ev.pointerId) {
       if (!l.moved && Math.hypot(ev.clientX - l.start.x, ev.clientY - l.start.y) < 6) return;
@@ -684,6 +810,16 @@ export const AgentsCanvas = memo(forwardRef<
     setPreview((cur) => (cur && cur.parent === d.parent && cur.list.join() === list.join() ? cur : { parent: d.parent, list }));
   };
   const onPointerUp = (ev: React.PointerEvent) => {
+    const w = wire.current;
+    if (w && w.id === ev.pointerId) {
+      wire.current = null;
+      setWireGhost(null);
+      if (!w.moved) return;
+      swallowClick();
+      const card = ev.type === "pointercancel" ? null : accessAt(ev.clientX, ev.clientY);
+      if (card?.dataset.key) onConnect?.(w.machine, card.dataset.key);
+      return;
+    }
     const l = launch.current;
     if (l && l.id === ev.pointerId) {
       launch.current = null;
@@ -977,8 +1113,11 @@ export const AgentsCanvas = memo(forwardRef<
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onPointerLeave={() => hoverRef.current && !hoverRef.current.asking && setHover(null)}
+      onWheel={() => hoverRef.current && setHover(null)}
       aria-label="Agents canvas"
       role="application"
+      data-connecting={wireGhost ? "" : undefined}
       data-direction={direction}
       data-density={density ?? "comfortable"}
       data-phone={screen.w < 640 || undefined}
@@ -996,6 +1135,33 @@ export const AgentsCanvas = memo(forwardRef<
         {/* A card that leaves the graph fades and shrinks where it was before it unmounts (it was gone in a frame).
             The engine places cards, not motion's layout: with `presenceAffectsLayout` (the default) every
             render gave every card a new presence context, so each streamed record rendered all of them. */}
+        {/* What each connection carries, in the gap before the access column: gone far out with the cards' details. */}
+        {labels.map((l) => (
+          <span
+            key={l.key}
+            aria-hidden
+            data-link-label
+            className={`pointer-events-none absolute top-0 left-0 rounded-md border bg-canvas px-1.5 font-mono text-[11px] leading-[18px] whitespace-nowrap [[data-brief]_&]:hidden ${l.state === "failed" ? "border-danger/40 text-danger" : l.state === "on" ? "border-line-2 text-muted" : "border-accent/30 text-accent"} ${l.state === "pending" || l.state === "leaving" ? "shimmer" : ""}`}
+            style={{ transform: `translate(${l.x}px, ${l.y}px) translate(-50%, -50%)` }}
+          >
+            {l.text}
+          </span>
+        ))}
+        {hover && hoverAt && (
+          <LinkTools
+            key={hover.key}
+            at={hoverAt}
+            k={hover.k}
+            asking={hover.asking ? (links.find((l) => l.key === hover.key)?.cut ?? null) : null}
+            onAsk={() => setHover((h) => h && { ...h, asking: true })}
+            onKeep={() => setHover(null)}
+            onDisconnect={() => {
+              const key = hover.key;
+              setHover(null);
+              onDisconnect?.(key);
+            }}
+          />
+        )}
         <AnimatePresence initial={false} presenceAffectsLayout={false}>
           {staged.map((n) => (
             <CardSlot key={n.key} nodeKey={n.key} kind={n.kind} engine={engine} still={still.current.has(n.key)} massExit={massExit} selected={n.key === selected || !!highlighted?.includes(n.key)}>
@@ -1010,9 +1176,16 @@ export const AgentsCanvas = memo(forwardRef<
       <div data-chrome-band data-fade={BAND_FADE} aria-hidden className="absolute inset-x-0 bottom-0 h-(--covered) bg-[linear-gradient(to_bottom,transparent,var(--canvas)_24px)]" />
       {overlay}
       {ghost && <LaunchGhost {...ghost} />}
+      {wireGhost && <WireGhost {...wireGhost} />}
       <Minimap ref={minimap} positions={positions} sizeOf={shownSize} nodes={graph.nodes} engine={engine} framed={following} />
       {/* At the top while a phone's waiting request sits at the bottom (`data-waiting` above), so both can be reached. */}
       <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-line-2 p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+        {tools && (
+          <>
+            {tools}
+            <span aria-hidden className="mx-0.5 h-4 w-px bg-line-2" />
+          </>
+        )}
         <ToolButton label="Zoom out (−)" onClick={() => engine.current?.zoomBy(0.8)}>
           <Minus className="size-3.5" />
         </ToolButton>
@@ -1134,6 +1307,69 @@ function LaunchGhost({ source, from, to, over }: { source: string; from: Point; 
     </>
   );
 }
+
+/** The access card under a point (client coordinates), if any. */
+function accessAt(x: number, y: number): HTMLElement | null {
+  return document.elementFromPoint?.(x, y)?.closest<HTMLElement>('[data-card][data-kind="access"]') ?? null;
+}
+
+/**
+ * The line from a machine's port to the pointer while it's dragged: a dashed accent curve leaving
+ * the port level, and what letting go does. Over an access card it's firm and names it.
+ */
+function WireGhost({ from, to, over, name }: { from: Point; to: Point; over: string | null; name: string | null }) {
+  const d = Math.max(32, Math.abs(to.x - from.x) / 2);
+  return (
+    <>
+      <svg aria-hidden className="fade-in pointer-events-none absolute inset-0 z-20 h-full w-full">
+        <path d={`M ${from.x} ${from.y} C ${from.x + d} ${from.y}, ${to.x - d} ${to.y}, ${to.x} ${to.y}`} fill="none" stroke="var(--accent)" strokeOpacity={over ? 0.9 : 0.6} strokeWidth={1.5} strokeDasharray={over ? undefined : "4 4"} strokeLinecap="round" />
+        <circle cx={to.x} cy={to.y} r={4} fill="var(--accent)" fillOpacity={over ? 0.9 : 0.5} />
+      </svg>
+      <div role="status" className={`pointer-events-none absolute z-20 rounded-md border border-line-2 px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-fg" : "text-subtle"}`} style={{ left: to.x - 14, top: to.y + 12, transform: "translateX(-100%)" }}>
+        {over ? `Connect to ${name ?? "this"}` : "Drop on a model access card"}
+      </div>
+    </>
+  );
+}
+
+/**
+ * A hovered line's Disconnect, where the pointer met it (world px, kept a screen size), asking
+ * once more before it goes (the machine's endpoint and its key go with it).
+ */
+function LinkTools({ at, k, asking, onAsk, onKeep, onDisconnect }: { at: Point; k: number; asking: string | null; onAsk: () => void; onKeep: () => void; onDisconnect: () => void }) {
+  return (
+    <div
+      data-link-tools
+      data-nodrag
+      className="fade-in absolute top-0 left-0 z-30 flex origin-top-left items-center gap-1 rounded-lg border border-line-2 p-0.5 text-[12px] whitespace-nowrap text-fg shadow-pop inset-shadow-highlight glass"
+      style={{ transform: `translate(${at.x}px, ${at.y}px) scale(${1 / k}) translate(-50%, calc(-100% - 10px))` }}
+    >
+      {asking ? (
+        <>
+          <span className="px-1.5 text-muted">{asking}</span>
+          <button type="button" autoFocus onClick={onDisconnect} className="h-6 rounded-md bg-danger/10 px-2 font-medium text-danger transition-colors hover:bg-danger/20">
+            Disconnect
+          </button>
+          <button type="button" onClick={onKeep} className="h-6 rounded-md px-2 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+            Keep
+          </button>
+        </>
+      ) : (
+        <button type="button" onClick={onAsk} className="flex h-6 items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-fg/[0.06]">
+          <Unplug className="size-3.5 stroke-[1.75] text-muted" /> Disconnect
+        </button>
+      )}
+    </div>
+  );
+}
+
+const NO_LINKS: readonly CanvasLink[] = [];
+/** The room the access column takes from the screen a layout is planned for (px, at about the zoom Fit lands on). */
+const ACCESS_ROOM = Math.round((272 + ACCESS_GAP) * 0.75);
+/** Two labels in the gap are at least this far apart (world px). */
+const LABEL_ROW = 22;
+/** How near a line the pointer has to be to pick it (screen px). */
+const LINE_REACH = 8;
 /** Below this a card's details hide (`[data-brief]`), its titles stay. */
 const BRIEF = 0.55;
 /** Below this a card's text is a bar (`[data-greek]`). */

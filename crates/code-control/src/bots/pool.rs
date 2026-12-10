@@ -1,5 +1,7 @@
 //! An org's pool (docs/code/bots.md §6.3, §8.2): its members' subscriptions in one CLIProxyAPI
-//! on a machine the org names, run by that machine's daemon through the `pool.*` commands.
+//! on a machine or sandbox the org names, run by its daemon through the `pool.*` commands. A
+//! sandbox hosts one only when its daemon says it can (`MachineInfo::pool`: the image's pinned
+//! release), and stays awake while a pool turn runs (`hosts_live_pool`).
 //!
 //! - **Nothing here holds a sign-in or a key.** A member's pasted sign-in address arrives sealed
 //!   in the browser to the host's `seal_key` and goes to the host as it came; a bot home's client
@@ -14,6 +16,7 @@
 
 use super::api::{admin_owner, member_owner};
 use super::{audit, parse_json};
+use crate::agents::sandbox::store as sandboxes;
 use crate::agents::store::{self as machines, MachineRow};
 use crate::api::Body;
 use crate::db::now;
@@ -383,6 +386,18 @@ fn live_turns(code: &Code, owner_id: &str, except: Option<&str>) -> Result<i64> 
     Ok(rows.iter().filter(|(id, c)| Some(id.as_str()) != except && parse_json(c.as_deref().unwrap_or("{}"), Value::Null)["mode"] == "pool").count() as i64)
 }
 
+/// Whether `machine` hosts a pool with a turn on it now: a sandbox host doesn't go to sleep under
+/// a pool turn running on another home (only commands and its own threads keep it up otherwise).
+pub(crate) fn hosts_live_pool(code: &Code, machine: &str) -> Result<bool> {
+    let pools: Vec<(String, String)> = code.db.sql().query("SELECT owner_id, host FROM bot_pools WHERE state != 'removing'", params![], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (owner_id, host) in pools {
+        if parse_json(&host, json!({}))["id"] == machine && live_turns(code, &owner_id, None)? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
     let admin = Code::manages(caller, &p.owner_id);
     let me = person(code, caller);
@@ -396,7 +411,11 @@ fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
     let seal_key = host.as_ref().and_then(|h| h.info.as_ref()).and_then(|i| i.seal_key.clone()).unwrap_or_default();
     Ok(json!({
         "state": p.state,
-        "host": { "kind": "machine", "id": p.host["id"], "label": host.as_ref().map_or_else(|| "a removed machine".to_string(), |h| h.name.clone()) },
+        "host": {
+            "kind": if p.host["kind"] == "sandbox" { "sandbox" } else { "machine" },
+            "id": p.host["id"],
+            "label": host.as_ref().map_or_else(|| "a removed machine".to_string(), |h| h.name.clone()),
+        },
         "proxy_version": p.proxy_version,
         "pool_for": p.pool_for,
         "join_policy": p.join_policy,
@@ -418,11 +437,13 @@ fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
 
 // ── the pool ──
 
-/// `GET …/bots/pool`: the pool, its health read from the host when it's there.
+/// `GET …/bots/pool`: the pool, its health read from the host when it's there. An asleep sandbox
+/// host is woken only to set the pool up again, never just to be looked at: a ready pool shows
+/// what it last said until a pool turn wakes it.
 async fn show(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = org_of(&code, &caller, &owner, false)?;
     let p = pool_or_404(&code, &o)?;
-    if p.state != "removing" && host_of(&code, &p).is_ok_and(|h| h.sandbox.is_some() || code.agents.online(&h.id)) {
+    if p.state != "removing" && host_of(&code, &p).is_ok_and(|h| code.agents.online(&h.id) || (h.sandbox.is_some() && p.state != "ready")) {
         let by = caller.identity().unwrap_or_default();
         if refresh(&code, &p, &by).await.is_ok() {
             let _ = drop_leavers(&code, &p).await;
@@ -437,26 +458,40 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     if o.kind != OwnerKind::Org {
         return Err(Error::Coded(400, "not_an_org", "A pool is an org's: a person's bots run on their own plan.".into()));
     }
+    let id = b["host"]["id"].as_str().unwrap_or_default();
     let host = match b["host"]["kind"].as_str() {
-        Some("machine") => {
-            let id = b["host"]["id"].as_str().unwrap_or_default();
-            match machines::machine(code.db.sql(), id)? {
+        Some("machine") => match machines::machine(code.db.sql(), id)? {
+            Some(m) if m.owner_id == o.id && !m.revoked => m,
+            _ => return Err(Error::Coded(400, "not_your_machine", format!("{id} isn't one of {}'s machines.", o.name))),
+        },
+        // A sandbox by its own id (`sbx_…`) or its machine's.
+        Some("sandbox") => {
+            let sandbox = if id.starts_with("sbx_") { sandboxes::sandbox(code.db.sql(), id)? } else { sandboxes::by_machine(code.db.sql(), id)? };
+            let machine = match sandbox.filter(|s| s.owner_id == o.id && s.deleted_at.is_none()) {
+                Some(s) => machines::machine(code.db.sql(), &s.machine_id)?,
+                None => None,
+            };
+            match machine {
                 Some(m) if m.owner_id == o.id && !m.revoked => m,
-                _ => return Err(Error::Coded(400, "not_your_machine", format!("{id} isn't one of {}'s machines.", o.name))),
+                _ => return Err(Error::Coded(400, "not_your_sandbox", format!("{id} isn't one of {}'s sandboxes.", o.name))),
             }
         }
-        Some("sandbox") => {
-            return Err(Error::Coded(
-                400,
-                "pool_sandbox",
-                "A pool sandbox needs an image with the proxy in it, which this server doesn't have yet: pick one of the org's machines with [pool] in its config.toml.".into(),
-            ));
-        }
-        _ => return Err(Error::Invalid("host is {kind: \"machine\", id} or {kind: \"sandbox\"}".into())),
+        _ => return Err(Error::Invalid("host is {kind: \"machine\" | \"sandbox\", id}".into())),
     };
+    // A sandbox hosts it only when its daemon said it can run the proxy (the image's pinned
+    // release, `[pool]`), not because roll expects the image to have it.
+    if host.sandbox.is_some() {
+        match host.info.as_ref().map(|i| i.pool.as_deref()) {
+            None => return Err(Error::Coded(400, "pool_sandbox", format!("{} hasn't connected yet: make the pool on it once it's up.", host.name))),
+            Some(None) => {
+                return Err(Error::Coded(400, "pool_sandbox", format!("{} runs an image without the pool's proxy: delete it and rent a new sandbox for the pool.", host.name)));
+            }
+            Some(Some(_)) => {}
+        }
+    }
     let by = code.bot_actor(&caller);
     let at = now();
-    let host_json = json!({ "kind": "machine", "id": host.id });
+    let host_json = json!({ "kind": if host.sandbox.is_some() { "sandbox" } else { "machine" }, "id": host.id });
     let made = code.db.sql().write(|c| -> code_sql::Result<bool> {
         if c.query_row("SELECT COUNT(*) FROM bot_pools WHERE owner_id = ?", [o.id.as_str()], |r| r.get::<_, i64>(0))? > 0 {
             return Ok(false);
@@ -955,6 +990,11 @@ pub(crate) async fn dispatch(code: &Code, pool_owner: &str, turn: &str, home: &M
     } else {
         match status.url.clone() {
             Some(u) => u,
+            // A sandbox host never has one: sandboxes share no network, and the proxy is never
+            // put on a public address (a relay-forwarded port is §13's slice 9b).
+            None if host.sandbox.is_some() => {
+                return hold("pool_unreachable", format!("The org's pool runs on the sandbox {}, and only bots at home there reach it yet.", host.name), Duration::from_secs(600));
+            }
             None => return hold("pool_unreachable", format!("The org's pool is reachable only on {} itself: its [pool] url isn't set.", host.name), Duration::from_secs(600)),
         }
     };

@@ -138,7 +138,6 @@ describe("a sandbox machine on the canvas", () => {
 });
 
 describe("the new-sandbox dialog's endpoint", () => {
-  const KEY = "sk-sandbox-never-shown-71";
   const PROFILE: EndpointProfile = { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://proxy.local:8317", providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: T0 };
   const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { local: true, size: "standard", tier: "shared", status: "creating" } });
   const up = machine({
@@ -158,37 +157,27 @@ describe("the new-sandbox dialog's endpoint", () => {
   }
   const sets = (h: ReturnType<typeof agentsHarness>) => h.command.mock.calls.filter((c) => c[2].type === "endpoint.set");
 
-  it("picks the sandbox default, then applies it with the sealed key once the machine's seal key arrives", async () => {
+  it("sets the owner's default for new sandboxes on one once its daemon says hello, with no key asked for", async () => {
     const { h, onCreated, create } = rent();
-    const rentBox = screen.getByRole("region", { name: "Rent a sandbox" });
-    expect(await within(rentBox).findByRole("combobox", { name: "Endpoint" })).toHaveTextContent("CLIProxyAPI");
-    const key = within(rentBox).getByLabelText("Endpoint key");
-    expect(key).toHaveAttribute("type", "password");
-    expect(key).toHaveAttribute("autocomplete", "off");
-    await userEvent.type(key, KEY);
+    const rentBox = screen.getByRole("tabpanel", { name: "Rent a sandbox" });
+    // Nothing to pick or type: endpoints are connected on the canvas.
+    expect(within(rentBox).queryByRole("combobox")).toBeNull();
+    expect(within(rentBox).queryByRole("textbox")).toBeNull();
     await userEvent.click(within(rentBox).getByRole("button", { name: "Rent sandbox" }));
     await waitFor(() => expect(create).toHaveBeenCalled());
-    // The sandbox env never carries the endpoint's key.
-    expect(JSON.stringify(create.mock.calls)).not.toContain(KEY);
 
     // Waiting for its daemon: progress, nothing sent, the dialog stays.
     expect(await screen.findByText("Setting up CLIProxyAPI…")).toBeInTheDocument();
     expect(screen.getByText("Wait for scratch to connect")).toHaveClass("shimmer");
     expect(sets(h)).toEqual([]);
     expect(onCreated).not.toHaveBeenCalled();
-    expect(document.body.innerHTML).not.toContain(KEY);
 
-    // Its hello brings the seal key: applied with the key sealed to it, then the dialog is done.
+    // Its hello brings the seal key: the default is set on it, then the dialog is done.
     h.client.enqueue({ type: "machine", cursor: 5, machine: up });
     await waitFor(() => expect(sets(h)).toHaveLength(1));
     const [[to, , command]] = sets(h);
     expect(to).toBe("mch_new");
-    expect(command).toEqual({
-      type: "endpoint.set",
-      endpoint: { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://proxy.local:8317", providers: ["claude", "codex"] },
-      key: { type: "set", sealed: expect.objectContaining({ v: 1 }) },
-    });
-    expect(JSON.stringify(h.command.mock.calls)).not.toContain(KEY);
+    expect(command).toMatchObject({ type: "endpoint.set", endpoint: { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://proxy.local:8317", providers: ["claude", "codex"] } });
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(up));
   });
 

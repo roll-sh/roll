@@ -401,7 +401,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state= → Change[]
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds it, any case (at most 200 bytes); limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -1355,8 +1355,11 @@ Answered anywhere (here, the agents canvas, the session screen, a chat card), it
 
 An org can pool its members' provider subscriptions for its bots (docs/code/bots.md §6.3). The
 pool is a proxy (CLIProxyAPI) on one of the org's machines, whose `config.toml` names it (`[pool]
-proxy = …`); roll sets it up and manages it only through the daemon's fixed `pool.*` commands.
-Sign-ins live only inside that proxy on that machine: never in roll's database, the relay or a
+proxy = …`), or on one of its sandboxes, whose image carries a pinned release (the sandbox's
+daemon says so in `hello`: `MachineInfo.pool`); roll sets it up and manages it only through the
+daemon's fixed `pool.*` commands. A sandbox's pool listens on loopback only (sandboxes share no
+network), so only bots at home on that sandbox reach it; a pool turn on another home is held
+`pool_unreachable`. Sign-ins live only inside that proxy on that host: never in roll's database, the relay or a
 reply. A member adds their own account: the dashboard (or `roll code bot pool add`) opens the
 provider's sign-in, and the address the provider sends them to is sealed in their browser to the
 host's `seal_key` (`roll-pool-signin:<signin id>` as the context) and passed on unopened. Nothing
@@ -1379,7 +1382,7 @@ PoolAccount = {id /* pac_… */, member: string | null /* null: the org's own */
                health: {state: PoolAccountState, windows: {id, used_percent, resets_at: number | null}[],
                         recovery_stage: string | null, checked_at: number | null},
                requests_today: null, created_at}
-Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine", id, label}, proxy_version,
+Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine" | "sandbox", id /* its machine */, label}, proxy_version,
                pool_for: "bots", join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
                when_limited: "hold" | "fallback", fallback_endpoint: string | null, max_live: number | null, monthly_usd: number | null,
                live, live_limit, seal_key /* the host's: seal a sign-in's address to it */, error: string | null,
@@ -1388,9 +1391,12 @@ PoolSignin  = {id /* psi_… */, provider, url /* the provider's sign-in page */
                account: PoolAccount | null /* once ok */, expires_at /* 5 minutes after it started */}
 
 GET    /v1/code/agents/{owner}/bots/pool → Pool                              member (403 a bot); 404 `no_pool`. Reads the host's status when it's online
-POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine", id}} → 201 Pool
-       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`; `{kind: "sandbox"}`: 400 `pool_sandbox`,
-       not built); 409 `pool_exists`. Set up on the host now when it's online, else at the next read or pool turn.
+                                                                              (an asleep sandbox host is woken only while the pool isn't ready)
+POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine" | "sandbox", id}} → 201 Pool
+       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`) or sandboxes, by `sbx_…` or its
+       machine's id (400 `not_your_sandbox`); a sandbox only once its daemon said it can run the proxy (400 `pool_sandbox`:
+       it hasn't connected yet, or its image has none); 409 `pool_exists`. Set up on the host now when it's online (a
+       sandbox is woken), else at the next read or pool turn.
 PATCH  /v1/code/agents/{owner}/bots/pool Partial<{join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
        admin; 400 `pool_for` (`bots_and_members`: not built), 400 `no_endpoint` (not one of the org's endpoints, or
        `fallback` without one). A new strategy goes to the host first. Held turns look again.
