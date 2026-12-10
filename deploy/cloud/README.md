@@ -81,7 +81,7 @@
   put on the service (`$STATE.ours`), a deploy waits while the stack is `*_IN_PROGRESS`, and a
   deploy builds its revision from the family's newest one that differs from the tasks' in more
   than the image (the stack's), replacing the tasks instead of swapping, so the next deploy moves
-  the fleet onto the stack's revision (#PR_NUMBER).
+  the fleet onto the stack's revision (#2312).
 - **Swaps failed on a node still starting** (2026-12-10, bd29e8400 and 6b39ac01d, issue #2266):
   after b1d81992d's swap let scaling go (01:35 UTC), the service scaled out, and its new task was
   still PROVISIONING (no instance yet) when the next deploys began their swaps (01:44, 01:46).
