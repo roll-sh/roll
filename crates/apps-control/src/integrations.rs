@@ -168,6 +168,9 @@ pub enum Ci {
     /// None reported: nothing to wait for.
     None,
     Pending,
+    /// Not decided yet, and why (roll CI: a landing with no run of its own whose checked head
+    /// failed; a later head that passes decides it). Waited on as `Pending` is.
+    Held(String),
     Passed,
     /// Which failed.
     Failed(String),

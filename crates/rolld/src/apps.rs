@@ -485,6 +485,8 @@ impl Sources for CodeSources {
             (Landed::Failed(which), _) => Ci::Failed(which),
             (_, f @ Ci::Failed(_)) => f,
             (Landed::Pending, _) | (_, Ci::Pending) => Ci::Pending,
+            (Landed::Held(why), _) => Ci::Held(why),
+            (_, h @ Ci::Held(_)) => h,
             (Landed::Passed, _) => Ci::Passed,
             (Landed::None, theirs) => theirs,
         })

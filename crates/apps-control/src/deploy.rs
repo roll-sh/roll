@@ -3631,16 +3631,20 @@ impl Apps {
                     log.line(format!("push {sha} not deployed: its checks didn't finish within an hour"));
                     true
                 }
-                Ok(crate::integrations::Ci::Pending) | Err(_) => false,
+                Ok(crate::integrations::Ci::Held(why)) if now - since > 3_600_000 => {
+                    log.line(format!("push {sha} not deployed: {why}, and no later head passed within an hour"));
+                    true
+                }
+                Ok(crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_)) | Err(_) => false,
                 Ok(crate::integrations::Ci::Failed(which)) => {
                     log.line(format!("push {sha} not deployed: its check {which} failed"));
                     true
                 }
-                Ok(_) if self.refuse_paused(&w.service, &w.env).await.is_err() => {
+                Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed) if self.refuse_paused(&w.service, &w.env).await.is_err() => {
                     log.line(format!("push {sha} not deployed: its checks passed while the environment is paused"));
                     true
                 }
-                Ok(_) => {
+                Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed) => {
                     let hold = self.hold_for(&w.service, &w.env).await;
                     if let Held::Skip(_, why) = &hold {
                         log.line(format!("push {sha} not deployed: its checks passed, and {why}"));
@@ -3780,7 +3784,7 @@ impl Apps {
                     let Source::Repo { repo, .. } = &svc.source else { continue };
                     let sources = self.deps.sources.clone().ok_or_else(|| Error::Internal("roll code isn't on this node".into()))?;
                     match sources.ci(repo, &l.revision.sha).await {
-                        Ok(crate::integrations::Ci::Pending) => {
+                        Ok(crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_)) => {
                             let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone(), pusher: None };
                             self.db(move |s| s.wait_for_ci(&w)).await?;
                             self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} waits for its checks", &l.revision.sha[..l.revision.sha.len().min(12)]));
@@ -3790,7 +3794,7 @@ impl Apps {
                             self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} not deployed: its check {which} failed", &l.revision.sha[..l.revision.sha.len().min(12)]));
                             continue;
                         }
-                        Ok(_) => {}
+                        Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed) => {}
                         Err(err) => {
                             failed.get_or_insert(Error::Internal(format!("reading {}'s checks: {err}", l.revision.sha)));
                             continue;
