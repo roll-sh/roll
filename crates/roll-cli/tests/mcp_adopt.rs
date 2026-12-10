@@ -70,8 +70,13 @@ async fn serve() -> (String, String, Keys, tempfile::TempDir) {
 
 /// `roll <args>` as the operator, at home in `home`, with no terminal.
 fn roll(api: &str, home: &Path, args: &[&str]) -> Output {
+    roll_on(api, home, "", args)
+}
+
+/// `roll` with `path` as its PATH (a fake client's CLI).
+fn roll_on(api: &str, home: &Path, path: &str, args: &[&str]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_roll"));
-    c.env_clear().env("PATH", "").env("HOME", home).env("ROLL_API_URL", api).env("ROLL_ADMIN_TOKEN", OPERATOR);
+    c.env_clear().env("PATH", path).env("HOME", home).env("ROLL_API_URL", api).env("ROLL_ADMIN_TOKEN", OPERATOR);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.output().unwrap()
 }
@@ -185,7 +190,7 @@ fn policy_exports_allow_roll_alone() {
     let export = |client: &str| -> Value { serde_json::from_slice(&roll(api, home.path(), &["mcp", "policy", "export", "--for", client]).stdout).unwrap() };
 
     // Claude Code's managed settings: the managed allowlist alone; a plain-http roll isn't provided.
-    assert_eq!(export("claude-code"), json!({ "allowManagedMcpServersOnly": true, "allowedMcpServers": only_roll }));
+    assert_eq!(export("claude-code"), json!({ "allowManagedMcpServersOnly": true, "allowedMcpServers": only_roll, "permissions": { "ask": ["mcp__roll__roll_run_destructive"] } }));
     // Copilot's copilot/managed-settings.json.
     assert_eq!(export("copilot"), json!({ "allowedMcpServers": only_roll }));
     // VS Code's policy.json: the array setting as a JSON string.
@@ -205,7 +210,8 @@ fn policy_exports_allow_roll_alone() {
 
 /// Every connect path writes roll's server in search mode (docs/mcp.md, "Toolsets"): `config`,
 /// `install` and `plugin` unless `--all-tools`, and `policy export`'s managed server, which its
-/// allowlist still matches.
+/// allowlist still matches. Wherever roll writes Claude Code's settings, its destructive run tool
+/// asks first (Claude Code's rules go by tool name), next to a person's own rules.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_connect_path_writes_search_mode() {
     // A server whose MCP endpoint offers no skills: all `plugin` reads.
@@ -226,6 +232,23 @@ async fn every_connect_path_writes_search_mode() {
     let cursor: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap()).unwrap();
     assert_eq!(cursor["mcpServers"]["roll"]["url"], json!(search));
 
+    // Claude Code: `claude mcp add` (a fake that has no server yet), and the ask rule in its settings.
+    let ask = "mcp__roll__roll_run_destructive";
+    assert!(out(&roll(&api, h, &["mcp", "config", "claude-code"])).contains(ask));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = h.join("bin");
+        write(&bin.join("claude"), "#!/bin/sh\n[ \"$2\" = get ] && exit 1\nexit 0\n");
+        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        write(&h.join(".claude/settings.json"), r#"{"permissions": {"allow": ["mcp__roll"]}, "model": "opus"}"#);
+        for _ in 0..2 {
+            out(&roll_on(&api, h, bin.to_str().unwrap(), &["mcp", "install", "--client", "claude-code"]));
+        }
+        let settings: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+        assert_eq!(settings, json!({ "permissions": { "allow": ["mcp__roll"], "ask": [ask] }, "model": "opus" }));
+    }
+
     let plugin = |dir: &str, extra: &[&str]| -> Value {
         let dir = h.join(dir);
         out(&roll(&api, h, &[&["mcp", "plugin", "--out", dir.to_str().unwrap()], extra].concat()));
@@ -240,4 +263,5 @@ async fn every_connect_path_writes_search_mode() {
     let managed: Value = serde_json::from_slice(&roll(https, h, &["mcp", "policy", "export", "--for", "claude-code"]).stdout).unwrap();
     assert_eq!(managed["managedMcpServers"]["roll"]["url"], json!(format!("{https}/v1/mcp?tools=search")));
     assert_eq!(managed["allowedMcpServers"], json!([{ "serverUrl": format!("{https}/v1/mcp*") }]));
+    assert_eq!(managed["permissions"]["ask"], json!([ask]));
 }
