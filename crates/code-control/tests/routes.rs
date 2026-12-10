@@ -690,6 +690,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("POST", "/v1/code/repos".into()),
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
+        ("GET", "/v1/code/review-requests".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("PUT", "/v1/code/owners/acme/follow".into()),
         ("DELETE", "/v1/code/owners/acme/follow".into()),

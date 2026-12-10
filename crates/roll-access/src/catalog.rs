@@ -2698,6 +2698,8 @@ static ROWS: &[Row] = &[
     // Changes and work items across the caller's repos (the `search` tool): each result is its
     // repo's, so a token narrowed to some repos keeps only theirs.
     row("GET", "/v1/code/search", "code", R, Tgt::List { items: Some("results"), id_field: "repo", kind: None }),
+    // What waits on the caller's review: each row by its repo, as the grant reads it.
+    row("GET", "/v1/code/review-requests", "code", R, list("repo")),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
