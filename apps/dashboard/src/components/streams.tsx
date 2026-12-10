@@ -75,6 +75,12 @@ function useThroughput(s: StreamInfo | null) {
   return r;
 }
 
+/** A stream an address linked to (`?stream=`) that isn't in the list: deleted, or a wrong link.
+ *  The page shows another one then, and says so. */
+export function missingStream(list: Pick<StreamInfo, "id">[] | null, linked: string | undefined, selected: string | null): string | null {
+  return list !== null && !!linked && selected === linked && !list.some((s) => s.id === linked) ? linked : null;
+}
+
 /** The selected stream, else the first one with topics (the auto-created default is often empty). */
 function pickStream(list: StreamInfo[] | null, id: string | null) {
   return list?.find((s) => s.id === id) ?? list?.find((s) => s.topics > 0) ?? list?.[0] ?? null;
@@ -102,6 +108,9 @@ export function Streams() {
   const [secret, setSecret] = useState<Connect | null>(null);
 
   const stream = pickStream(list, streamId);
+  // A link to a stream that isn't here (deleted, or the link is wrong) shows another one: said so,
+  // never silently.
+  const missing = missingStream(list, linked, streamId);
   useTitle(stream && streamId ? `${stream.name} · Streams` : null);
   const sid = stream?.id;
   const throughput = useThroughput(stream);
@@ -216,6 +225,11 @@ export function Streams() {
         <Empty onCreate={() => setCreating(true)} />
       ) : (
         <>
+          {missing && (
+            <p role="status" className="mt-6 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
+              No stream <span className="font-mono text-fg">{missing}</span> here: it may have been deleted, or the link is wrong. Showing <span className="text-fg">{stream.name}</span>.
+            </p>
+          )}
           {list.length > 1 && (
             <div className="mt-6 flex flex-wrap gap-1.5">
               {list.map((s) => (
