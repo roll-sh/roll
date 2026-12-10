@@ -3831,8 +3831,8 @@ service's: "Notes on every preview", below).
     (`api`) replays on that one, in a flows' run of its own on fresh copies (`api@flows`), shut in
     as the first's is ("What the run on the copy reaches": its own network, no other service's
     address): runs of each service's flows side by side ("Hundreds of flows, side by side"). Its
-    flows run signed out: `github.login` signs in on the first service's page, and the activity says
-    so. Until 2026-12-09 only the first service's recordings made flows, because the run on copies
+    flows sign in with that service's own sign-in ("Signed in on every service" below), or run
+    signed out where the project gives it none. Until 2026-12-09 only the first service's recordings made flows, because the run on copies
     was the first service's; nothing in it was, and `<service>@flows` resolves any service's. Each checkpoint is a page of
     its own, `flow:<name>.<n>`, taken on one replay of the flow: the run loads the flow's page,
     replays its steps to its first checkpoint and takes the picture and its checks as it does a
@@ -3972,7 +3972,8 @@ service's: "Notes on every preview", below).
     in `roll/visual`, the comment and the landing's blocker; "checkout flow in WebKit failed at
     step 3" in the sheet), while its Chromium result passes. A timing failure is tried once more
     in the engine it failed in, as Chromium's is. The flow's last run keeps each engine's outcome
-    (`last_run.engines[]`: `{engine, failed?, retried?}`); its `recent` history is Chromium's.
+    (`last_run.engines[]`: `{engine, failed?, retried?}`), and each engine its own history
+    (`engine_recent`, "A flow that flakes on main, set aside per engine").
     - **How.** `browsers.js` in the other browsers' image (Playwright's Firefox and WebKit, the
       one `github.browsers` builds), in the service's network and locked down as that run is,
       signed in first as Chromium's run is. It replays as `shot.js` does: each element waited for
@@ -3995,6 +3996,17 @@ service's: "Notes on every preview", below).
       Chromium's results standing, said in the activity ("its flows on web couldn't be replayed
       in Firefox: …"); that engine's checkpoints from an earlier push are dropped rather than
       compared as this one's. Its containers' time until it broke is charged as Chromium's is.
+      The change says so too (Percy's "browser not captured"): `visual_review.engines_missed[]`
+      (`{engine, why}`, why `copies`: copies of the data couldn't be made for its run; `broke`: its
+      run broke; `out_of_time`: the flows' 10 minutes ran out first; `nothing_back`: it brought
+      back none of its checkpoints; `own_data`: the flows ran on the preview's own data), kept for
+      the head the screenshot run took (`flows_missed`), in the sheet and the change's preview
+      panel ("Flows not replayed in WebKit at this push: the flows' 10 minutes ran out first.
+      Nothing waits on it.") and the pull request comment ("**Flows not replayed at this push** in
+      WebKit: …. Nothing waits on it: Chromium's results stand."). It holds nothing: before
+      2026-12-10 another engine's run the flows' time stopped failed its checkpoints, holding the
+      change for a run roll didn't finish; now it's said, as one that broke is. Until 2026-12-10
+      only the activity said any of it.
     - Turning an engine on replays main's flows there at once, at the head main serves, so the
       changes' next pushes have main's to be compared with. Main keeps how each engine went at its
       head and flows (`flows_engines`): one that came back with its checkpoints (or can't run
@@ -4037,9 +4049,10 @@ service's: "Notes on every preview", below).
     Chromium only, as before. The whole flows' stage of a screenshot run has 10 minutes
     (`flows::FLOWS_STAGE`, about twice what a project at its limits takes in every engine): a
     run it leaves under 30 s to doesn't start, and one still going is stopped then (its browser's
-    budget is what's left); either fails its flows at their checkpoints, `its run got no time: the
-    preview's flows have 10 min a screenshot run`, and holds as any checkpoint not taken does,
-    said in the activity. A timing failure's second try is in the same run's tag, on fresh copies
+    budget is what's left); in Chromium either fails its flows at their checkpoints, `its run got
+    no time: the preview's flows have 10 min a screenshot run`, and holds as any checkpoint not
+    taken does, said in the activity; in another engine it's that engine not run at this push,
+    said on the change and held by nothing ("Best effort"). A timing failure's second try is in the same run's tag, on fresh copies
     again, within the same 10 minutes.
   - **The flows a change touches.** A change's push replays a flows' run (one share of a
     service's flows, in one engine) only when something it starts from changed since it last
@@ -4114,7 +4127,8 @@ service's: "Notes on every preview", below).
     that checkpoint says only `step`, and the flow is `stopped`.
     - **Each flow's result** on a change's preview is in its visual review
       (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?, retried?:
-      {step, why}, steady_on_main?}`): `passed`, `failed`, `broken_on_main`, `stopped` or `flaky` (below); and on
+      {step, why}, steady_on_main?, sign_in?, quarantined?}`): `passed`, `failed`, `broken_on_main`,
+      `needs_sign_in` ("Signed in on every service"), `stopped` or `flaky` (below); and on
       the flow's last run (`last_run.failed`).
       Main's result for the same steps is the checkpoint's `against.flow_main` (`null`: it
       passed there), read from main's run at the change's merge base, else from main's latest
@@ -4198,7 +4212,7 @@ service's: "Notes on every preview", below).
         its last 20 on every other preview (`recent_changes`): a change's code is its own, so its
         flakes say nothing of main's and main's say nothing of it. An edit of its steps starts
         both again: how often the old steps were flaky says nothing of the new ones (a run of the
-        old steps that ends after the edit still counts toward the new). The flows list says
+        old steps that ends after the edit records nothing). The flows list says
         "flaky in 3 of its last 20 runs on main" and "… on changes": a flow that's often flaky
         wants a wait, or an assertion where it's slow. (Until 2026-12-07 one list held every
         preview's runs, whatever the steps.)
@@ -4212,12 +4226,76 @@ service's: "Notes on every preview", below).
         than not, and that holds. Said, a person can look; held, every chance flake on a steady
         flow would wait for someone to accept it, which is what the retry is there to spare.
 
+  - **Signed in on every service** (Meticulous's and Cypress's per-app sessions;
+    `github.logins`). `github.login` signs the first service's pages in; an admin or API service
+    recorded signed in would replay signed out, fail at its first step on main too, and read as
+    `broken_on_main`: holding nothing and saying nothing. So a project gives each other service a
+    sign-in for its flows, by the service's name (`{"admin": {"page": "/login", "steps": […]}}`,
+    10 services at most), the same shape as `github.login`: a page of that service's and its
+    steps, a `type` step's text `$NAME` (a variable of the preview's own environment, resolved at
+    the run, never kept) or a value of its own, which is sealed whole with the deployment key
+    (bound to the project and `github.logins.<service>`), answered `***` by `GET …/settings` to
+    every reader (a write that sends `***` back keeps it), and masked wherever the preview's words
+    are kept, as `github.login`'s. Every flows' run on that service (`<service>@flows…`, each
+    engine's and each share's) signs in with it first, on its own copies; the first service's runs
+    take `github.login` where `github.logins` names it not. A fork's preview is never given one,
+    even at an approved head (its code would get what's typed): its flows run signed out, said in
+    the activity. The activity says how each service's flows signed in ("its flows on admin signed
+    in through /login first", or "ran signed out: the project gives admin no sign-in for its flows
+    (github.logins.admin)" once the project signs in anywhere). The sign-in is part of what a run
+    starts from ("The flows a change touches"), so giving or changing one replays that service's
+    flows.
+    - **Saying it needs one.** The browser says when a flow's replay failed on a page that asked
+      to sign in: a password field shown (a box, in roll's world), or the preview's origin
+      answering 401 or 403 to the flow's document or a fetch since its replay began (`signin` on
+      the checkpoint's report; `shot.js` and `browsers.js` alike). roll keeps it only from a run
+      that wasn't signed in. A change's flow that fails at the same step the same way as main's,
+      and stopped at a sign-in, is `needs_sign_in` (`visual_review.flows[].sign_in`: the service),
+      not `broken_on_main`: it holds nothing either, and the sheet, the change's preview panel and
+      the comment say what's missing ("users flow stops at a sign-in on main too (step 1: …):
+      admin has no sign-in for its flows, so they run signed out; give it one in the previews
+      settings"). The flow's last run says so too (`last_run.needs_sign_in`). A change's own
+      failure at a sign-in, where main's passes, is the change's: `failed`, held as any is.
+    - **On the dashboard**, beside the flows in the previews settings ("Flows' sign-ins": a JSON
+      object of each service's `{page, steps}`, as a page state's, shown as roll answers it).
+    `a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_one`
+    (`tests/engine.rs`), `a_flow_that_fails_at_a_sign_in_says_so` (`tests/shot.rs`: Chromium's and
+    Firefox's runs), `preview-settings.test.tsx`.
+  - **A flow that flakes on main, set aside per engine** (Cypress Cloud's flaky-test management,
+    Buildkite's quarantine). A flow that needs its second try on main often enough fails both
+    tries now and then, and then holds changes it has nothing to do with; one flaky only in WebKit
+    is no reason to set Chromium's aside.
+    - **History per engine and per version.** Each engine's runs are kept apart: `recent` and
+      `recent_changes` are Chromium's, and `engine_recent[]` (`{engine, recent, recent_changes}`)
+      each other engine's, the same 20 runs each (`RECENT_RUNS`), oldest first, on main's previews
+      apart from the others'. They're of one version of the flow's steps (`last_run.version`): an
+      edit starts every engine's again, and a run of the old steps that ends after the edit
+      records nothing (until 2026-12-10 it counted toward the new steps).
+    - **Quarantine.** A flow is in quarantine in an engine while main's runs there since its last
+      clean streak, within those 20, hold 3 or more that passed only on their second try
+      (`QUARANTINE_FLAKES`: one run in seven needing a retry, about what fails both tries often
+      enough to hold someone). A clean streak is 5 runs on main in a row that passed on their
+      first try (`QUARANTINE_CLEAN`, the `STEADY_RUNS` that make a change's flake worth saying):
+      it comes out after one, and a flake after it starts the count again, so one chance flake
+      never puts it straight back. Both read main's runs only: a change's flakes are its own code's.
+    - **What it does.** It still runs, in every engine, and reports: its checkpoints are taken,
+      compared with main's and shown, its result says how it went
+      (`visual_review.flows[].quarantined`: `{flaky, runs}`). But it never holds the change in
+      that engine: none of its checkpoints there are under review, whatever their pictures or
+      failures, so `roll/visual` and roll code's landing don't wait on it. The sheet, the change's
+      preview panel and the comment say it's in quarantine and why ("in quarantine in Firefox:
+      flaky in 3 of main's last 8 runs, so it holds nothing until main runs it cleanly 5 times in a
+      row"). Its other engines are as they were.
+    `a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak`,
+    `a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edit` (`tests/engine.rs`),
+    `preview-flows.test.tsx`.
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
     a note's recording that a team visitor's page sent (never a share link's guest's). Never from
     a fork's preview, whose page is a stranger's code, and so are its selectors. Any of the
     preview's services' (the flow replays on that service). A flow never runs on a fork's preview
     until a writer approved the head it serves (`trusted`, or the approved head running, as sessions
-    are kept), and runs signed in when `github.login` signs the run in (the first service's flows).
+    are kept), and runs signed in where its service has a sign-in (`github.logins`, the first
+    service's `github.login`), never on a fork's preview.
   - **Kept per project** (`flows`): each flow's name (as a state's, `a-z 0-9 -`), page, steps,
     the steps its recording gave (what an edit is checked against), where it came from (the
     preview, and the session or note), who made it and when, who last changed it, and a version
@@ -4619,7 +4697,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's. Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}], engine_recent?: [{engine, recent?, recent_changes?}], version?, needs_sign_in?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's, and `engine_recent` each other engine's history, all of the flow's `version` ("A flow that flakes on main, set aside per engine"). `last_run.needs_sign_in`: it failed at a page that asked to sign in, on a run that wasn't signed in ("Signed in on every service"). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
@@ -4675,7 +4753,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there): the head whose result and checkpoints it keeps */ }[] } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "needs_sign_in" /* fails at a sign-in the same way on main, on a service its flows run signed out on: holds nothing */ | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there): the head whose result and checkpoints it keeps */; sign_in?: string /* needs_sign_in: the service with no sign-in for its flows (github.logins) */; quarantined?: { flaky: number; runs: number } /* in quarantine in its engine (3 or more of main's runs since its last 5 clean ones needed a second try): it runs and reports, never held */ }[]; engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data" }[] /* the other engines the flows didn't replay in at this head, and why: said, never held */ } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;
@@ -4720,7 +4798,7 @@ type Settings = {
   max_usd_month: number;              // 0: no cap; once the month's cost reaches it, new previews wait
   secrets: { base: string; allow_production: boolean };      // "development", false
   env: Record<string, string>;        // overrides every service gets
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit" | "webkit-phone")[] /* the flows replayed in these too (webkit-phone: WebKit at a phone's size), each in flows' runs of their own on fresh copies, beside Chromium's: `flow:<name>.<n>@<engine>` pages */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit" | "webkit-phone")[] /* the flows replayed in these too (webkit-phone: WebKit at a phone's size), each in flows' runs of their own on fresh copies, beside Chromium's: `flow:<name>.<n>@<engine>` pages */; logins?: { [service: string]: {page, steps} } /* each service's sign-in for its flows (10 at most), as login: a type step's text may be "$NAME", any other typed text is sealed at rest and answered as "***", which a write may send back to keep it; replaced whole by a patch; never on a fork's preview */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
@@ -6102,6 +6180,11 @@ Since then: hundreds of flows. A project's flows hold 200 checkpoints, shared ou
 that go side by side, each engine's beside Chromium's, within a 10-minute stage; a change's push
 replays only the runs whose inputs changed (a service of another repo keeps its result); and flows
 replay in WebKit at a phone's size, where a step on what only a desktop shows fails, saying so.
+Then flows signed in on every service (`github.logins`, sealed and masked as `github.login`; a
+flow that stops at a sign-in as main's does needs one, and says so, instead of reading as broken
+on main), a flow that flakes on main set aside per engine (each engine's history its own, of one
+version of its steps; quarantined after 3 flaky runs since its last 5 clean ones, reporting and
+holding nothing), and the change saying which engine didn't replay its flows at a push and why.
 
 1. **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
    the code a change touched): a change's push replays every flow on a service it rebuilt
@@ -6110,27 +6193,20 @@ replay in WebKit at a phone's size, where a step on what only a desktop shows fa
    repo's paths through the build's source maps) kept per flow and per head; a flow whose covered
    paths a push didn't touch would then keep its result too. Until then a project's 200
    checkpoints run side by side, about 90 s a push.
-2. **Sign-in for flows on other services** (Meticulous, Cypress): `github.login` signs in only on
-   the first service. A flow recorded on a signed-in admin or API service fails on main too, so
-   it shows as `broken_on_main`, holds nothing, and says nothing.
-3. **A flow that flakes on main set aside, per engine** (Cypress Cloud's and Buildkite's flaky-test
-   management): `recent` counts only Chromium's runs.
-4. **Saying on the change when an engine didn't run this push** (Percy's "browser not captured"):
-   in the sheet and the pull request comment, not only the activity.
-5. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
+2. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
    tests).
-6. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
+3. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
    PostHog keep those too): a picture past 1 MiB is kept only shrunk to the size it was shown at,
    which needs a sandbox that decodes it outside rolld (roll keeps pictures and fonts from the
    preview's own hosts since 2026-12-10), and another site's font past 96 KiB plays in a fallback
    font.
-7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+4. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-8. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
+5. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
    words and the requests' paths, not what the console said.
-9. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
+6. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
    and a filter lives only in its address.
-10. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+7. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 
