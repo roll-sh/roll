@@ -3848,6 +3848,42 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## The Sort below a GroupAggregate: its tuple as PostgreSQL lists it (2026-12-10, agent 361)
+
+HANDOFF "The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and
+where it leaves work_mem" has the change. Plain dist builds (`tools/dist.sh`): **b48** = origin `c89ab1e66b`,
+**n49** = `be953e8e19` (the list kept on the grouping's node: dropped), **n50** = `eaee426f4d` (the list kept
+with the plan node's estimate; cand/a361-25's code). M user instructions of the server a statement
+(`pinstr.sh`), one figure a server start.
+
+| | b48 | n49 | n50 |
+|---|---|---|---|
+| grouping of 1M rows by `k % 7`, sum(f), sorted in memory | 3,430.2, 3,430.3, 3,430.4, 3,430.1 | 3,386.3, 3,386.4 | 3,388.3, 3,389.1 (-1.2%) |
+| the same at work_mem 4MB (on tape) | 5,207.8 (four starts) | 4,238.0, 4,238.0 | 4,235.0, 4,235.1 (-18.7%) |
+| grouping of 1M rows by a plain column, sum(f) | 3,015.4, 3,005.8, 3,005.8, 3,015.3 | 3,006.8, 3,016.4 | 3,007.2, 3,007.5 |
+| correlated: count(DISTINCT v) GROUP BY t, 20,000 runs (362's corr_group) | 924.0, 929.1, 929.4, 924.0 | 924.5, 931.0 | 919.6, 929.1 |
+| correlated: string_agg(t, ',' ORDER BY t) GROUP BY v (362's corr_ordagg) | 1,000.1, 1,007.9, 1,008.2, 999.6 | 1,034.0, 1,040.5 (+3.3%) | 1,001.8, 1,009.4 |
+| the same GROUP BY v % 3 | 1,131.4, 1,134.6, 1,134.8, 1,131.4 | 1,200.3, 1,206.8 (+6.1%) | 1,139.9, 1,147.2 (+0.7 to +1.1%) |
+
+n49 built the list in a cell on the AggNode. In the two last rows the grouping sits below the sub-select's top
+aggregate and the list was built at each of the 20,000 runs (about 1,650 and 3,400 instructions): that node
+keeps nothing from one run to the next. n50 asks for no list where every sort key is a column and otherwise
+keeps it with the plan node's estimate for the statement; what the computed-key row still pays, 400 to 650
+instructions a run, is the estimate's lookup and `ExtSort::layout` at each sort.
+
+### Level checks, b48 / n50
+
+TPC-H SF1, the 22 (lane C; b48 four passes, n50 two; hashes equal in every pass; the 582 plan lines of EXPLAIN
+with costs all the same): 65.162 -> 65.155 G (-0.01%); the largest moves q02 -0.53%, q13 -0.50%, q11 -0.26%,
+q18 +0.15% (their pass-to-pass spread; b48 / n49 before: 65.149 -> 65.137, q13 -0.76%).
+
+Point select, pipelined (instructions a statement, five readings a start): prepared b48 25,873 to 25,884 and
+25,960 to 25,977 and 25,875 to 25,881 (three starts), n50 25,905 to 25,913 and 25,870 to 25,879 and 25,871 to
+25,879; planned each time b48 43,215 to 43,218, n50 43,212 to 43,216. Agent 362's join (M): no workers b48
+8,255.4, 8,298.2, 8,250.2 (three starts), n50 8,298.1, 8,298.3, 8,250.1, n49 8,298.3: two levels a binary,
+the same two in each; two workers, work_mem 4MB b48 6,972.3 to 6,974.8, n50 6,981.4 to 6,983.5; 1MB b48 7,136.1
+to 7,139.2, n50 7,134.5 to 7,139.7.
+
 ## A FROM subquery's Subquery Scan (order, Filter, quals' order, charge): level checks (2026-12-09, agent 361)
 
 HANDOFF "A FROM subquery's Subquery Scan: its grouping's order under the query's ORDER BY, its Filter and the

@@ -27016,6 +27016,118 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and where it leaves work_mem (agent 361)
+
+The Left item "a Sort's `Memory:` under a GroupAggregate with a computed key" of the sections below (1935 kB
+for 1641, `Disk: 624kB` for 632), as its own candidate: cand/a361-25.
+
+**What it was.** The Sort PostgreSQL plans below a GroupAggregate sorts make_group_input_target's list: the
+grouping keys as they are computed, then the columns the aggregates read (their arguments, ORDER BY, FILTER).
+A column only a computed key reads is no column of it, and a list of one column is sorted as a datum
+(tuplesort_begin_datum: no tuple kept beside the SortTuple array). roll's pre-sort counted the input columns it
+holds and then the computed keys appended to them. On 30,000 rows (the array is 32,768 x 24 bytes = 768 kB):
+
+| the grouping | PostgreSQL 18.6's tuple | 18.6 | roll before |
+|---|---|---|---|
+| `k % 7`, count(*) | (k % 7): a datum | 769 kB | 1472 kB |
+| `lower(t)`, count(*) | (lower(t)): a datum | 769 kB | 1705 kB |
+| `k % 7`, sum(f) | (k % 7, f), 32 bytes | 1706 kB | 1940 kB |
+| `k % 7`, sum(f), max(t) | (k % 7, f, t), 40 bytes | 1940 kB | 2174 kB |
+| `k % 7`, `k + 1`, sum(f) | 32 bytes | 1706 kB | 1940 kB |
+| `k`, `k % 7`, sum(f) | 32 bytes | 1706 kB | 1940 kB |
+| `k % 7`, sum(f) at work_mem 64kB | on tape | Disk 800 kB | 912 kB |
+| `k % 7`, sum(f), max(t) at 64kB | on tape | Disk 984 kB | 1136 kB |
+
+Not only the figure: the count decides where the sort leaves work_mem, and from there the order equal keys
+come out in, which a group's rows show (string_agg, a float sum's last digits). At work_mem 220kB PostgreSQL
+quicksorts 3,800 rows of `(k % 7, f)` (214kB) and goes to tape at 4,400; roll went to tape before 3,800, and
+`SELECT k % 7, sum(f) FROM t WHERE id <= 3800 GROUP BY 1` returned 361791.6666666668, 360715 for
+PostgreSQL's 361791.6666666666, 360714.9999999998: a result difference, not only EXPLAIN's.
+
+**What changed.** The mechanism was there: `ExtSort::layout(target)` (extsort.rs: what a window's input sort
+uses through `window::sort_tuple`) counts the tuple over a target list in its order, leaves out a column no
+entry names, and makes a list of one column a datum. The grouping's two pre-sorts never called it.
+
+- `exec/agg.rs` (agent 362's, its OK): `AggNode::sort_tuple` builds the list for a sort with a computed key:
+  the grouping keys as computed, the columns the aggregates read (walked as `sort_held` walks them), then a
+  presorted aggregate's computed sort key (prepare_sort_from_pathkeys adds that one as junk at the end); over
+  the input's row and over a row of the held columns. Where every sort key is a column it returns none before
+  anything else: PostgreSQL's tuple is then the held columns in the order `sort_held` lists them, which is
+  what the sort counts already. Both pre-sorts (`run`'s and the streamed grouping's) pass it on
+  (`sort_all_as`). +80 -2.
+- `exec/pghash.rs`: the list is kept with the plan node's estimate for the statement
+  (`AggEstimate::sort_tuples`, one for each pre-sort: their keys aren't the same and a node can sort through
+  either; agent 362's condition).
+- `exec/nodes.rs` (agent 360's, its OK): `sort_all_as`, `sort_all` with the list; `sort_counted` takes it and
+  lays its ExtSort out at the first row, in the form its rows are held in. Every other caller passes none.
+  +26 -4.
+
+**Dropped on the way: the list kept on the node.** The first two forms kept the list in a cell on the AggNode
+(as its `read_cols` and `lt_of` are kept). The pair showed it built at every run where the grouping sits
+inside a correlated sub-select below the sub-select's top aggregate: agent 362's `corr_ordagg` statement
+(`string_agg(t, ',' ORDER BY t)` grouped by a column, run for 20,000 outer rows) +3.3%, about 1,650
+instructions a run, and its computed-key twin +6.1% (BENCH). The cost is the build's (clones and remaps of the
+entries; twice as much with a computed key), so that node is made anew for each outer row and a cell on it is
+always empty; whether the node-kept caches of that file are empty there too is with agent 362. Kept with the
+estimate, which is keyed by the plan node and lives for the statement, the list is built once; and a sort on
+columns alone asks for nothing.
+
+The rows held, the comparison and the output are as they were.
+
+**Measured.** BENCH "The Sort below a GroupAggregate: its tuple as PostgreSQL lists it"; plain dist builds b48
+= origin c89ab1e66b, n50 = eaee426f4d (the change on it), M user instructions a statement, one figure a
+server start:
+
+- A pre-sorted grouping of 1,000,000 rows by `k % 7` with sum(f): 3,430.1 -> 3,388.3, 3,389.1 (-1.2%); at
+  work_mem 4MB 5,207.8 -> 4,235.0 (-18.7%: tuples of 32 bytes for 40 on tape); by a plain column 3,015.3,
+  3,005.8 -> 3,007.2, 3,007.5 (level: no list).
+- Agent 362's correlated groupings (a sub-select's grouping run for 20,000 outer rows): count(DISTINCT v)
+  grouped by a column 924.0 to 929.4 (four starts) -> 919.6, 929.1; `string_agg(t, ',' ORDER BY t)` grouped
+  by a column 999.6 to 1,008.2 -> 1,001.8, 1,009.4: level, the bar agent 362 set. The same grouped by `v % 3`:
+  1,131.4 to 1,134.8 -> 1,139.9, 1,147.2, +0.7 to +1.1%, 400 to 650 instructions a run: the estimate's lookup
+  and `ExtSort::layout` at each of the 20,000 sorts (its `order` made and freed, one comparison of the
+  computed key), which agent 362 accepted as named. Keeping the resolved order with the estimate would take
+  that out too (an extsort.rs change, not made).
+- The 22 at SF1 (lane C): 65.162 -> 65.155 G (-0.01%), hashes equal in every pass, the 582 plan lines
+  (EXPLAIN with costs) all the same. Point select, pipelined: prepared 25,873 to 25,884 on one start of b48
+  and 25,960 to 25,977 on another, n50 25,870 to 25,879 and 25,905 to 25,913; planned each time 43,215 to
+  43,218 -> 43,212 to 43,216. Agent 362's join without workers: 8,255.4, 8,298.2 and 8,250.2 on three starts
+  of b48, 8,298.1, 8,298.3 and 8,250.1 on n50's (the same levels in both binaries); with two workers
+  6,972.3 to 6,974.8 -> 6,981.4 to 6,983.5 and 7,136.1 to 7,139.2 -> 7,134.5 to 7,139.7.
+
+**Tests.** `tests/sql/a361_group_sort_tuple.sql`, recorded from PostgreSQL 18.6: nineteen EXPLAIN ANALYZE
+plans (a datum sort of a computed key, of a computed text key, of a plain column; a computed key beside
+columns only the aggregates read, agent 360's condition; the key's own column read by an aggregate too; two
+computed keys; a column and a computed key; an aggregate with a FILTER, one with an ORDER BY; under an ORDER
+BY; on tape at 64kB; the three at 220kB on both sides of the point the sort leaves memory), and the groups'
+rows where their order shows the sort's method (a float sum and a string_agg at 3,800 and 4,400 rows, run
+plainly). Seven mutants, each failing it: no list at all (`sort_tuple` None), the list not laid out
+(`sort_counted`), the keys left out of it, the aggregates' columns left out, no list at `run`'s pre-sort
+(this one survived two forms of the golden: under EXPLAIN ANALYZE, and with a string_agg whose state sends
+the grouping to the other pre-sort; the float sums at 220kB are there for it), no list at the streamed
+pre-sort, and the list not remapped to the held rows.
+
+**Gates.** Quick-check was not run: left to the train on the coordinator's word (the disk stayed under the 70
+GB a build starts at: 38 GB when the pair was done). Run, on eaee426f4d (the commit on origin c89ab1e66b): the
+whole golden suite (3 passed, 0 failed; agent 362's sorted goldens a362_group_collation, a362_agg_batches,
+a362_bounded_sort and a362_sort_scan among them); `crash-binary` on n50: ok (seed 81214332, 7 rounds of kills,
+72 s); the dist pair above. The mutants: all seven failed the golden on the form with the list on the node
+(the same list, the same two call sites, the same `sort_counted`); on the final form the one run before the
+disk ran out failed it too (the list not laid out), the other six not run. Rebased onto origin 7f4085a617
+(two storage-format-5 scan changes landed meanwhile; no conflict, the same patch) as 5d814112a2: nothing run again
+there.
+
+**Left.**
+
+- The keys' order in the list follows the sort's keys (GROUP BY order as bound); PostgreSQL's follows the
+  select list. They differ, in padding only, when keys of different alignment are selected in another order
+  than grouped.
+- A Sort above a WindowAgg (`Memory: 1940kB` for 1706; `Disk: 912kB` for 800): PostgreSQL's WindowAgg and the
+  Sort above it keep the windows' partition and order columns the select list lacks, as junk (`Output: id,
+  (row_number() OVER w1), k`); roll's projection over the window drops them. The same root as the VERBOSE
+  target lists of window queries (the sections below): a target-list change, next but one.
+- Two windows over one input: the lower Sort reads 1641 kB for PostgreSQL's 1706 (`~/.cache/a361/e2.sql`).
+
 ## A FROM subquery's Subquery Scan: its grouping's order under the query's ORDER BY, its Filter and the quals' order, and what the scan is charged (agent 361)
 
 Two plan differences agent 362 found (a result in another order, a missing Filter line) and two found beside
@@ -27613,9 +27725,11 @@ golden suite (773 files) on the same code. Commit 1's golden at commit 1. The pl
   loops=4` for PostgreSQL's 155.25 (the 4 lines of the 60 probe statements). PostgreSQL's nested loop stops
   inside the fourth outer row's inner scan; roll's inner scan has read that row's matches whole. An
   executor counter (`exec/nodes.rs`'s join), not the planner: routed to agents 352 / 360 by the coordinator.
-- A Sort's `Memory:` under a GroupAggregate with a computed key (`Sort Method: quicksort  Memory: 1935kB`,
-  roll 1641kB, in the statement of the next item; and the earlier `Disk: 624kB` for 632): the key's place in
-  the sort tuple. A Sort above a WindowAgg, 1296 kB for 1368.
+- (The first of these done: "The Sort below a GroupAggregate sorts the grouping's input target list", above;
+  the Sort above a WindowAgg is still open, in that section's Left.) A Sort's `Memory:` under a
+  GroupAggregate with a computed key (`Sort Method: quicksort  Memory: 1935kB`, roll 1641kB, in the statement
+  of the next item; and the earlier `Disk: 624kB` for 632): the key's place in the sort tuple. A Sort above a
+  WindowAgg, 1296 kB for 1368.
 - Widths and VERBOSE target lists of window subqueries; planning time for chains.
 - `class_keys` is applied by the ORDER BY's sorts. A merge join's or a grouping's own Sort names its key by
   its own rule (the merge clause's side; the group clause's expression) and is unchanged.
