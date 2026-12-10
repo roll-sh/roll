@@ -118,7 +118,7 @@
         "tags": [
           "health"
         ],
-        "x-roll-action": "read (any grant: no value in it)"
+        "x-roll-action": "operator only (whether the previous key can go is the operator's question)"
       }
     },
     "/v1/apps/hooks/{id}/{env}/{token}": {
