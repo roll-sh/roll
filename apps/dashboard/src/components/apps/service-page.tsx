@@ -23,7 +23,7 @@ import {
 } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
-import { refreshNeedsYou } from "@/lib/needs-you";
+import { refreshNeedsYou } from "@/lib/home-waiting";
 import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, input, LoadError, Offline, primary } from "../ui";
 import { Deployments } from "./deployments";

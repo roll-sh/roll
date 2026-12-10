@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { OpenAlert } from "./apps-api";
-import { pills, waitingOf } from "./needs-you";
+import { pills, waitingOf } from "./home-waiting";
 import type { Preview } from "./previews-api";
 import type { WorkspaceProject } from "./workspace-api";
 

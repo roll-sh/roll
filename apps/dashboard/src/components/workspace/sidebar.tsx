@@ -7,7 +7,7 @@ import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
-import { NOTHING, useNeedsYou, type Waiting } from "@/lib/needs-you";
+import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";

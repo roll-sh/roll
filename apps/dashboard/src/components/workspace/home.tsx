@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
-import { NOTHING, pills, useNeedsYou } from "@/lib/needs-you";
+import { NOTHING, pills, useNeedsYou } from "@/lib/home-waiting";
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";

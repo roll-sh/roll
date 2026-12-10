@@ -2,7 +2,7 @@ import { BellRing, Check, Plus, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
-import { refreshNeedsYou } from "@/lib/needs-you";
+import { refreshNeedsYou } from "@/lib/home-waiting";
 import { btn, CopyButton, input, LoadError, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, message, since, SureButton, type Runner } from "./shared";
 

@@ -7,7 +7,7 @@ import { Connecting } from "@/components/loading";
 import { appsApi, type OpenAlert } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { pageHead } from "@/lib/head";
-import { refreshNeedsYou } from "@/lib/needs-you";
+import { refreshNeedsYou } from "@/lib/home-waiting";
 
 /**
  * An alert message's "Acknowledge" link (`?project=&alert=`): signed in to roll (the link holds no
