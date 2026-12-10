@@ -959,6 +959,9 @@ impl DockerDriver {
             LOOP EXECUTE 'DROP USER MAPPING ' || r.t; END LOOP; \
             PERFORM lo_unlink(oid) FROM pg_largeobject_metadata; \
             FOREACH s IN ARRAY restore LOOP EXECUTE s; END LOOP; END $$";
+        // The one `trust` line roll writes, and only because nothing else can reach this server:
+        // its HBA file is the throwaway /tmp's, never written into PGDATA (a later start would read
+        // it), and the container below must keep `--network none` with listen_addresses empty.
         const SCRIPT: &str = r#"set -eu
 printf 'local all roll trust\n' > /tmp/hba
 pg_ctl -D "$PGDATA" -l /tmp/log -o "-c listen_addresses= -c unix_socket_directories=/tmp -c hba_file=/tmp/hba -c archive_mode=off -c max_wal_senders=0 -c wal_level=minimal" -w start || { cat /tmp/log; exit 1; }
