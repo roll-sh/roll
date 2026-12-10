@@ -56,7 +56,7 @@ import type {
 import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { DemoAutomations } from "./automations-demo";
-import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type RepoChoice } from "./agents-services";
+import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
 import { checkEndpoint, demoModels, incompatible, setEndpoint, withEndpoints } from "./agents-endpoints";
 import { DemoGateway } from "./agents-gateway-demo";
@@ -287,6 +287,12 @@ const DEMO_REPOS: RepoChoice[] = [
   { owner: "acme", name: "web", full_name: "acme/web", description: "The marketing site", visibility: "private", updated_at: 1_761_900_000 },
   { owner: "acme", name: "infra", full_name: "acme/infra", description: null, visibility: "private", updated_at: 1_761_800_000 },
   { owner: "acme", name: "docs", full_name: "acme/docs", description: "Guides and the API reference", visibility: "public", updated_at: 1_761_700_000 },
+];
+
+/** The demo owner's roll projects: the app's two repos in one, infra in another; docs in none. */
+const DEMO_PROJECTS: ProjectChoice[] = [
+  { id: "prj_demo_app", name: "Acme app", icon: { kind: "emoji", emoji: "🚀" }, repos: ["acme/web", "acme/roll"] },
+  { id: "prj_demo_infra", name: "Infrastructure", icon: null, repos: ["acme/infra"] },
 ];
 
 /** The demo owner's Linear workspace: roll installed as its agent, deliveries coming in. */
@@ -1255,6 +1261,9 @@ export class DemoOwner implements AgentsTransport {
       },
       async repos() {
         return DEMO_REPOS;
+      },
+      async projects() {
+        return DEMO_PROJECTS;
       },
       async createProject(_o, machine, req) {
         await owner.sleep(600);

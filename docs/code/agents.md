@@ -1903,7 +1903,11 @@ The surface has three views:
   and how to bring it back, or offers another machine. Then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
   them; the home folder itself isn't a project), a clone of one of the owner's roll code repos
   (searchable; one already on the machine goes to its project), or a new roll code repo (its
-  name checked as it's typed). A clone or a create shows its steps with their time (the daemon
+  name checked as it's typed). The person's roll projects (the workspace's, `services.projects`:
+  those holding the owner's repos) come first, each with a link to its page: one with a single
+  repo clones it, one with several opens to them, and their repos aren't listed again under
+  "Other repos on roll". A project card whose repo is in exactly one roll project says "In
+  <project>", linking to its page (`roll-projects.ts`). A clone or a create shows its steps with their time (the daemon
   answers `project.add` when the clone is done; there is no finer progress on the wire). It ends
   on the project: Start an agent there, Open settings, or Add another. Pull merged changes is
   offered on the way, on for a clone and off for a folder.

@@ -16,11 +16,13 @@
  * on its default branch, off for a folder that is someone's working checkout.
  */
 
-import { BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
+import { ArrowUpRight, BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
 import { setAgentsView } from "@/lib/agents-surface";
-import type { RepoChoice } from "@/lib/agents-services";
+import type { ProjectChoice, RepoChoice } from "@/lib/agents-services";
+import { Link } from "@/components/link";
+import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
 import { ApiError, type GithubRepoChoice, type GithubRepoList } from "@/lib/code-api";
 import type { RepoPick } from "@/lib/project-repos";
 import { GitHubMark } from "../code/shared";
@@ -81,7 +83,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
       onExited={onExited}
       onClose={onClose}
       title={project ? "Project added" : "Add a project"}
-      lead={project ? undefined : m ? `Agents work in a project: one of your repos (on roll, GitHub or another host) cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
+      lead={project ? undefined : m ? `Agents work in a project: one of your roll projects or repos cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
     >
       {/* The form gives way to where it ended (and back, for another), sliding; the dialog eases to fit. */}
       <SlidePages page={project && m ? "added" : m ? "form" : "none"} direction={project ? 1 : -1}>
@@ -521,6 +523,9 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
   const [query, setQuery] = useState("");
   const [repos, setRepos] = useState<RepoChoice[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // The person's roll projects holding the owner's repos: listed first, each with its page.
+  const [projects, setProjects] = useState<ProjectChoice[]>([]);
+  const [opened, setOpened] = useState<string | null>(null);
   const [github, recheck] = useGithub(owner, query);
   const [connecting, setConnecting] = useState(false);
   // Connecting a repository from another host, in the list's place.
@@ -538,13 +543,28 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
       ?.repos(owner)
       .then((r) => live && setRepos(r))
       .catch((e: Error) => live && setLoadError(e.message));
+    // A project list that can't be read leaves the repos as they are.
+    services
+      ?.projects?.(owner)
+      .then((p) => live && setProjects(p))
+      .catch(() => {});
     return () => {
       live = false;
     };
   }, [services, owner]);
 
   const words = query.trim().toLowerCase();
-  const mine = (repos ?? []).filter((r) => r.name.toLowerCase().includes(words));
+  const inProject = new Set(projects.flatMap((p) => p.repos.map((r) => r.toLowerCase())));
+  const byName = new Map((repos ?? []).map((r) => [r.full_name.toLowerCase(), r]));
+  // A repo a project names: the owner's listing of it, else what its name says.
+  const repoOf = (full: string): RepoChoice => {
+    const known = byName.get(full.toLowerCase());
+    if (known) return known;
+    const [o, name] = full.split("/");
+    return { owner: o, name, full_name: full, description: null, visibility: "private", updated_at: 0 };
+  };
+  const shownProjects = projects.filter((p) => p.name.toLowerCase().includes(words) || p.repos.some((r) => r.toLowerCase().includes(words)));
+  const mine = (repos ?? []).filter((r) => r.name.toLowerCase().includes(words) && !inProject.has(r.full_name.toLowerCase()));
   const names = new Set((repos ?? []).map((r) => r.full_name.toLowerCase()));
   // A GitHub repo already imported as one of the owner's shows once: as that roll repo.
   const fromGithub =
@@ -609,8 +629,14 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
       window.location.assign(url);
     }).finally(() => setConnecting(false));
   };
+  // A project with one repo clones it; one with several opens to them.
+  const pickProject = (p: ProjectChoice) => {
+    if (p.repos.length === 1) return pickRepo(repoOf(p.repos[0]));
+    setOpened((o) => (o === p.id ? null : p.id));
+  };
   // Enter takes the first thing listed.
   const first = (): (() => void) | null => {
+    if (shownProjects[0]) return () => pickProject(shownProjects[0]);
     if (mine[0]) return () => pickRepo(mine[0]);
     const g = fromGithub.find((r) => r.can_import);
     if (g) return () => pickGithub(g);
@@ -655,7 +681,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={github.at === "connected" ? "Search your roll and GitHub repos, or name a new one" : "Search your repos, or name a new one"}
+            placeholder={github.at === "connected" ? "Search your projects, roll and GitHub repos, or name a new one" : projects.length ? "Search your projects and repos, or name a new one" : "Search your repos, or name a new one"}
             aria-label="Find a repo"
             spellCheck={false}
             className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
@@ -663,8 +689,65 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
         </label>
       </form>
       <ul className="h-64 overflow-auto rounded-lg border border-line bg-bg p-1 text-[12.5px]" data-scroll aria-label="Repos">
+        {shownProjects.length > 0 && (
+          <>
+            <li role="presentation" className={heading}>
+              Projects
+            </li>
+            {shownProjects.map((p) => {
+              const one = p.repos.length === 1;
+              const there = one ? here(...(p.repos[0].split("/") as [string, string])) : undefined;
+              const open = opened === p.id;
+              return (
+                <li key={p.id}>
+                  <div className="group/project flex items-center">
+                    <button type="button" onClick={() => pickProject(p)} aria-expanded={one ? undefined : open} className={row}>
+                      <RollProjectIcon project={p} className="size-5" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">{p.name}</span>
+                        <span className="block truncate font-mono text-[11px] text-subtle">{p.repos.map((r) => r.split("/")[1]).join(" · ")}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-subtle">
+                        {one ? (there ? `On ${machine.name}` : "Clone") : `${p.repos.length} repos`}
+                        {!one && <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />}
+                      </span>
+                    </button>
+                    <Link
+                      href={`/dashboard/projects/${p.id}`}
+                      title={`Open ${p.name}'s page`}
+                      aria-label={`Open ${p.name}'s page`}
+                      className="ml-0.5 grid size-7 shrink-0 place-items-center rounded-md text-subtle opacity-60 transition-[opacity,background-color,color] group-hover/project:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:opacity-100"
+                    >
+                      <ArrowUpRight className="size-3.5" />
+                    </Link>
+                  </div>
+                  {open && (
+                    <ul className="fade-in mb-1 ml-[1.15rem] border-l border-line pl-1.5">
+                      {p.repos.map((full) => {
+                        const r = repoOf(full);
+                        const at = here(r.owner, r.name);
+                        return (
+                          <li key={full}>
+                            <button type="button" onClick={() => pickRepo(r)} className={row}>
+                              {r.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <BookMarked className="size-3.5 shrink-0 text-subtle" />}
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate">{r.name}</span>
+                                {r.description && <span className="block truncate text-[11px] text-subtle">{r.description}</span>}
+                              </span>
+                              <span className="shrink-0 text-[11px] text-subtle">{at ? `On ${machine.name}` : "Clone"}</span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </>
+        )}
         <li role="presentation" className={heading}>
-          {owner} on roll
+          {projects.length ? "Other repos on roll" : `${owner} on roll`}
         </li>
         {loadError ? (
           <li className="px-2 py-1 text-danger">{loadError}</li>
@@ -673,7 +756,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
             <span className="shimmer">Loading repos…</span>
           </li>
         ) : mine.length === 0 ? (
-          <li className="px-2 py-1.5 text-subtle">{repos.length === 0 ? "No repos yet." : `No repo matches “${query}”.`}</li>
+          <li className="px-2 py-1.5 text-subtle">{repos.length === 0 ? "No repos yet." : words ? `No repo matches “${query}”.` : "Every repo is in a project above."}</li>
         ) : (
           mine.map((r) => {
             const there = here(r.owner, r.name);
