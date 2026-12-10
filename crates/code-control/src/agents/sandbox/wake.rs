@@ -94,6 +94,18 @@ impl Code {
         self.agents.command(&m.id, id, by, command, grant, self.agents.command_timeout()).await
     }
 
+    /// Wake an asleep sandbox for a stream to the pool it hosts (`tunnel.rs`), waiting for its link
+    /// as a command would.
+    pub(crate) async fn wake_for_stream(&self, m: &MachineRow) -> Result<(), String> {
+        if m.sandbox.is_some()
+            && self.sandboxes.backend.is_some()
+            && let Some(Reply::Error(e)) = self.wake(m).await
+        {
+            return Err(e.message);
+        }
+        Ok(())
+    }
+
     /// Make sure a sandbox machine is up for a command: at once when it runs and is connected;
     /// else set it running and wait for its daemon's link. `Some` is the reply to give instead.
     async fn wake(&self, m: &MachineRow) -> Option<Reply> {

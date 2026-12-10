@@ -694,6 +694,27 @@
     "seal_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   },
   {
+    "type": "pool.client",
+    "client": "machine:mch_box",
+    "seal_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "endpoint": "roll-pool"
+  },
+  {
+    "type": "forward.listen",
+    "forward": "roll-pool",
+    "target": "pool",
+    "endpoint": "roll-pool"
+  },
+  {
+    "type": "forward.listen",
+    "forward": "roll-pool",
+    "target": "pool"
+  },
+  {
+    "type": "forward.close",
+    "forward": "roll-pool"
+  },
+  {
     "type": "pool.client.revoke",
     "client": "mch_home"
   },

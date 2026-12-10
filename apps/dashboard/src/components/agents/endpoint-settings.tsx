@@ -9,13 +9,14 @@
 
 import { Check, KeyRound, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { reachable, type EndpointCheck, type EndpointInfo, type EndpointKind, type EndpointProfile, type EndpointSpec, type KeyState, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
+import { POOL_ENDPOINT, reachable, type EndpointCheck, type EndpointInfo, type EndpointKind, type EndpointProfile, type EndpointSpec, type KeyState, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
 import { accessChanged } from "@/lib/agents-access";
 import type { AgentsClient } from "@/lib/agents-client";
 import { checkEndpoint, endpointId, endpointOf, incompatible, KIND_LABEL, KIND_URL, keyChange, keyLabel } from "@/lib/agents-endpoints";
 import { useEscapeLayer } from "./escape-layers";
 import { GatewayEndpointItem } from "./gateway/machine";
 import { MachineIcon } from "./identity";
+import { PoolNotice } from "./pool-notice";
 import { field, Note, SettingRow, type Setting } from "./settings-ui";
 import { ago } from "./shared";
 import { cn, Segmented, Select, Switch } from "./ui";
@@ -565,6 +566,9 @@ export function MachineEndpoints({ machine, editing, onEdit }: { machine: Machin
         // roll's gateway sets this one when the machine joins: read-only here, managed in Gateway settings.
         e.kind === "gateway" ? (
           <GatewayEndpointItem key={e.id} machine={machine} endpoint={e} providerName={name} />
+        ) : e.id === POOL_ENDPOINT ? (
+          // The relay's too, when an admin put the machine on the org's pool.
+          <PoolEndpointItem key={e.id} endpoint={e} providerName={name} />
         ) : editing?.id === e.id && !locked ? (
           editor(e)
         ) : (
@@ -572,6 +576,25 @@ export function MachineEndpoints({ machine, editing, onEdit }: { machine: Machin
         ),
       )}
     </>
+  );
+}
+
+/** The machine's `roll-pool` endpoint: read only here, connected and disconnected on the canvas. */
+function PoolEndpointItem({ endpoint: e, providerName }: { endpoint: EndpointInfo; providerName: (p: ProviderId) => string }) {
+  const users = (e.providers ?? []).map(providerName);
+  return (
+    <div className="px-3.5 py-3 text-[13px]" role="group" aria-label={`Endpoint ${e.name}`}>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <h4 className="truncate font-medium tracking-[-0.01em]">{e.name}</h4>
+        <Note title="Set by roll when an admin connected this machine to the org's pool: disconnect it on the agents canvas">managed</Note>
+      </div>
+      <p className="truncate font-mono text-[11.5px] text-muted" title={e.base_url}>
+        {e.base_url}
+      </p>
+      <p className="mt-0.5 text-[12px] text-subtle">{[users.length ? users.join(", ") : "No provider uses it", "a port roll's relay carries to the pool"].join(" · ")}</p>
+      {e.error && <p className="mt-1.5 text-[12px] text-danger">{e.error}</p>}
+      <PoolNotice className="mt-2.5" host={null} who="this" sandbox={false} />
+    </div>
   );
 }
 

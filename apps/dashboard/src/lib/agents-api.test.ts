@@ -163,6 +163,8 @@ describe("agent-proto fixtures", () => {
       "pool.client.revoke": true,
       "pool.cooldown.reset": true,
       "pool.remove": true,
+      "forward.listen": true,
+      "forward.close": true,
       "registry.list": true,
       "registry.install": true,
       "registry.remove": true,

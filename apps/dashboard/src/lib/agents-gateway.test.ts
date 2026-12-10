@@ -182,7 +182,7 @@ describe("the gateway in the demo", () => {
     const plan = await services.gateway!.get("demo");
     expect(plan?.host).toBe("mch_demo_srv");
     expect(plan?.members?.map((m) => m.machine)).toEqual(["mch_demo_srv", "mch_demo_ada", "mch_demo_dock"]);
-    await vi.waitFor(() => expect(client.data.machines.size).toBe(4));
+    await vi.waitFor(() => expect(client.data.machines.size).toBe(5));
     const machine = (id: string) => client.data.machines.get(id)!.value;
     const host = machine("mch_demo_srv");
     expect(host.info?.settings?.gateway?.run.state).toBe("running");

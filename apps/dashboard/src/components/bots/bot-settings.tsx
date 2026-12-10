@@ -864,6 +864,12 @@ function auditWords(a: AuditEntry): string {
       return "changed a pool account";
     case "pool.settings":
       return `changed ${fieldNames(d.fields, POOL_SETTING)} in the pool`;
+    case "pool.machine.join":
+      return "connected a machine to the pool";
+    case "pool.machine.leave":
+      return "disconnected a machine from the pool";
+    case "pool.machine.failed":
+      return "tried to connect a machine to the pool, and it didn't join";
     default:
       return a.action.replace(/[._]/g, " ");
   }

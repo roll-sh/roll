@@ -81,6 +81,7 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         | Command::PoolClientRevoke { .. }
         | Command::PoolCooldownReset {}
         | Command::PoolRemove {} => Err("the pool's commands come from roll's relay only".into()),
+        Command::ForwardListen { .. } | Command::ForwardClose { .. } => Err("forwarded ports come from roll's relay only".into()),
         Command::ProjectAdd { .. } => owner_only("add projects"),
         Command::ProjectRemove { .. } => owner_only("remove projects"),
         Command::ProjectUpdate { .. } => owner_only("change a project's settings"),

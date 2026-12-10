@@ -568,7 +568,11 @@ fn commands() -> Vec<Command> {
         Command::PoolSigninCancel { state: "st-1".into() },
         Command::PoolAccountSet { account: "claude-ana.json".into(), settings: PoolAccountSettings { enabled: true, priority: 10, weight: 2, cap_percent: 50 } },
         Command::PoolAccountRemove { account: "claude-ana.json".into() },
-        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
+        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), endpoint: None },
+        Command::PoolClient { client: "machine:mch_box".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), endpoint: Some("roll-pool".into()) },
+        Command::ForwardListen { forward: "roll-pool".into(), target: TunnelTarget::Pool, endpoint: Some("roll-pool".into()) },
+        Command::ForwardListen { forward: "roll-pool".into(), target: TunnelTarget::Pool, endpoint: None },
+        Command::ForwardClose { forward: "roll-pool".into() },
         Command::PoolClientRevoke { client: "mch_home".into() },
         Command::PoolCooldownReset {},
         Command::PoolRemove {},
@@ -648,6 +652,8 @@ fn covered_command(c: &Command) {
         | Command::PoolClientRevoke { .. }
         | Command::PoolCooldownReset {}
         | Command::PoolRemove {}
+        | Command::ForwardListen { .. }
+        | Command::ForwardClose { .. }
         | Command::RegistryInstall { .. }
         | Command::RegistryRemove { .. }
         | Command::RegistryList {}
@@ -834,6 +840,7 @@ fn replies() -> Vec<Reply> {
             error: None,
         }),
         Reply::Registry(RegistryList { agents: vec![], fetched_at: 0, error: Some("couldn't fetch the ACP registry: timed out".into()) }),
+        Reply::Forward(ForwardInfo { forward: "roll-pool".into(), target: TunnelTarget::Pool, port: 41873, endpoint: Some("roll-pool".into()) }),
         Reply::Error(ReplyError { code: ErrorCode::MachineOffline, message: "the machine isn't connected".into() }),
     ]
 }
@@ -862,6 +869,7 @@ fn covered_reply(r: &Reply) {
         | Reply::PoolSignin(_)
         | Reply::PoolSigninStatus(_)
         | Reply::PoolClient(_)
+        | Reply::Forward(_)
         | Reply::Registry(_)
         | Reply::Error(_) => {}
     }
@@ -1485,8 +1493,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 71, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 24, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 73, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 25, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()
