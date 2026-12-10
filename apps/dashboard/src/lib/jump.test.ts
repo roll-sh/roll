@@ -55,7 +55,7 @@ it("⌘K finds a page by other words it's known by", () => {
   expect(hrefs("tokens")).toEqual(["/app/access"]);
   expect(hrefs("billing")).toEqual(["/app/settings/billing"]);
   expect(hrefs("passkeys")).toEqual(["/app/account"]);
-  expect(hrefs("invite")).toEqual(["/app/invites", "/app/projects/prj_1/members"]);
+  expect(hrefs("invite")).toEqual(["/app/invites", "/app/people", "/app/projects/prj_1/members"]);
   expect(hrefs("shop flows")).toEqual(["/app/projects/prj_1/previews"]);
   expect(hrefs("alerts")).toEqual(["/app/projects/prj_1?settings=services"]);
   expect(hrefs("organisation")).toEqual(["/app/orgs/new"]);

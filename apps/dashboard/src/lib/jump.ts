@@ -69,7 +69,9 @@ const PROJECT_PAGES: { label: string; path: string; also?: string }[] = [
   { label: "Notifications", path: "?settings=services", also: "alerts webhooks spend limits drains" },
 ];
 
-const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }[] = [
+/** The dashboard's own pages ⌘K opens; `conventions.test.ts` checks every app route is one, or
+ *  says why not. A page with `kind` is listed only where that product runs. */
+export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }[] = [
   { label: "Home", href: "/app" },
   { label: "Repositories", href: "/app/code", kind: "repo" },
   { label: "MCP and access", href: "/app/access", also: "tokens keys oauth connections" },
@@ -81,6 +83,10 @@ const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }
   { label: "Billing", href: "/app/settings/billing", also: "plan spend cap invoices payment subscription" },
   { label: "Invites", href: "/app/invites", also: "invitations join" },
   { label: "New organisation", href: "/app/orgs/new", also: "org team create" },
+  { label: "People", href: "/app/people", also: "users accounts invite admins" },
+  { label: "Chat identities", href: "/app/chat-link", also: "slack discord chat" },
+  { label: "Connect a machine", href: "/app/agents/connect", also: "computer agent up" },
+  { label: "Shared threads", href: "/app/agents/shares", also: "agents shares" },
   { label: "Services", href: "/app/apps", kind: "service" },
   { label: "Databases", href: "/app/databases", kind: "postgres" },
   { label: "Redis", href: "/app/redis", kind: "redis" },
@@ -88,7 +94,18 @@ const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }
   { label: "Search", href: "/app/search", kind: "search" },
   { label: "Streams", href: "/app/streams", kind: "stream" },
   { label: "Storage", href: "/app/storage", kind: "bucket" },
+  { label: "Storage IAM", href: "/app/storage/-/iam", kind: "bucket", also: "users policies roles" },
+  { label: "Storage accounts", href: "/app/storage/-/accounts", kind: "bucket" },
+  { label: "Storage API", href: "/app/storage/-/api", kind: "bucket", also: "keys endpoint s3" },
   { label: "Queues", href: "/app/queues", kind: "queue" },
+  { label: "Queue list", href: "/app/queues/queues", kind: "queue" },
+  { label: "Queues exchanges", href: "/app/queues/exchanges", kind: "queue" },
+  { label: "Queues connections", href: "/app/queues/connections", kind: "queue" },
+  { label: "Queues vhosts", href: "/app/queues/vhosts", kind: "queue" },
+  { label: "Queues users", href: "/app/queues/users", kind: "queue" },
+  { label: "Queues policies", href: "/app/queues/policies", kind: "queue" },
+  { label: "Queues usage", href: "/app/queues/usage", kind: "queue" },
+  { label: "Migrate to roll queues", href: "/app/queues/migrate", kind: "queue", also: "rabbitmq import" },
   { label: "Tasks", href: "/app/tasks", kind: "tasks" },
 ];
 
