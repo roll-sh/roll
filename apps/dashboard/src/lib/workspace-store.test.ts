@@ -4,15 +4,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 function fakeRolld() {
   const placed: { kind: string; ref: string; x: number; y: number }[] = [];
   const redis: { id: string; name: string }[] = [];
+  // A read of the projects can be held, to overlap a write.
+  let gate: Promise<void> | null = null;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetch = vi.fn(async (input: string, init?: RequestInit) => {
     const { pathname: path } = new URL(input);
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (path === "/v1/info") return json({ version: "t", node: "n", products: ["redis", "storage"] });
-    if (path === "/v1/workspace/projects") return json([{ id: "prj_a", name: "shop", created_at: 1, resources: [] }]);
+    if (path === "/v1/workspace/projects") {
+      const now = placed.map((r) => ({ ...r, added_at: 1 }));
+      await gate;
+      return json([{ id: "prj_a", name: "shop", created_at: 1, resources: now }]);
+    }
     const put = path.match(/^\/v1\/workspace\/projects\/prj_a\/resources\/(\w+)\/(.+)$/);
     if (put && method === "PUT") {
+      const at = placed.findIndex((r) => r.kind === put[1] && r.ref === decodeURIComponent(put[2]));
+      if (at >= 0) placed.splice(at, 1);
       placed.push({ kind: put[1], ref: decodeURIComponent(put[2]), ...body });
       return json({ kind: put[1], ref: decodeURIComponent(put[2]), ...body, added_at: 2 });
     }
@@ -27,7 +35,15 @@ function fakeRolld() {
     if (path.endsWith("/usage")) return json({ cost: { total_usd: 0 } });
     return json({ error: "not here" }, 404);
   });
-  return { fetch, placed };
+  const hold = () => {
+    let release = () => {};
+    gate = new Promise((r) => (release = r));
+    return () => {
+      gate = null;
+      release();
+    };
+  };
+  return { fetch, placed, redis, hold };
 }
 
 const redisDb = (d: { id: string; name: string }) => ({
@@ -72,5 +88,27 @@ describe("a project's Deploy", () => {
     expect(s.projects[0].resources.map((r) => r.ref)).toEqual(["rdb_1"]);
     expect(s.inventory.get("redis:rdb_1")?.name).toBe("shop-cache");
     expect(s.staged.prj_a).toEqual([expect.objectContaining({ id: files.id, phase: "failed", error: "a bucket named shop-files exists" })]);
+  });
+});
+
+describe("keeping up", () => {
+  it("shows what was made elsewhere, and never puts a card back while its move is being written", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    const { keepUp, loadWorkspace, workspace, workspaceState } = await import("./workspace-store");
+    await loadWorkspace();
+    // The CLI makes a database and places it: the next read shows it.
+    rolld.redis.push({ id: "rdb_9", name: "sessions" });
+    rolld.placed.push({ kind: "redis", ref: "rdb_9", x: 10, y: 10 });
+    await keepUp();
+    expect(workspaceState().projects[0].resources.map((r) => [r.ref, r.x])).toEqual([["rdb_9", 10]]);
+    expect(workspaceState().inventory.get("redis:rdb_9")?.name).toBe("sessions");
+    // A read that started before the card moved answers with where it was: it's dropped.
+    const release = rolld.hold();
+    const read = keepUp();
+    await workspace.place("prj_a", "redis", "rdb_9", 300, 10);
+    release();
+    await read;
+    expect(workspaceState().projects[0].resources.map((r) => r.x)).toEqual([300]);
   });
 });
