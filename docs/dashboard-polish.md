@@ -738,12 +738,22 @@ changes 245, commits 170. Every owner and repository page carried Base UI's sele
 `OwnerRepositories` is `owner/repositories-tab.tsx` now, loaded when the tab opens: an owner 249
 KiB, a repository 260. `scripts/weight.mjs` checks a repository's page too (`repo`, 630 KiB).
 
+## A project's page, 410 KiB: near its floor
+
+Listed on 12-10 (`/tmp/polish-tour/weight-list.mjs`). The agents store, the bots team, bot
+avatars and the agents client come with the app shell (the header's agents control and the
+sidebar's Bots section, on every page), and `agents/identity` draws project icons, which the
+sidebar shows everywhere too. The page's own chunks are the page (25 KiB) and the product clients
+its canvas lists resources with (`apps-api`, `previews-api`, `secrets-api`, 5-7 KiB each).
+Nothing to move.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A project's page, 410 KiB.** The dashboard's working surface, not looked into: list what
-   its first load fetches and move what only a panel or a sheet needs to load with it.
+1. **Tablet widths.** Every drive was 390 or 1440 px. At 768 and 1024 px (where `md` and `lg`
+   switch: the sidebar shows, panels go side by side) check every page whole for cut, overlapping
+   and small controls (`/tmp/polish-tour/data-all.mjs` with the viewport changed).
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
