@@ -1162,7 +1162,7 @@ mod tests {
         let now = p.store.now_ms().unwrap();
         // A summary as roll makes it from a page's recording and Ada's requests (`(sent ms ago, status)`).
         let rec = |events: serde_json::Value, requests: &[(i64, u16)]| {
-            let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, false).unwrap();
+            let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, &[], false).unwrap();
             let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None }).collect();
             crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &lines, 0))
         };
@@ -1613,6 +1613,122 @@ mod tests {
         assert!(!store.claim_recording(&id, &waiting, "team", "rev_1").unwrap(), "gone with the preview");
     }
 
+    /// A PNG that's whole as roll checks one (its signature, then `pad` bytes, then its end).
+    fn png(pad: usize) -> Vec<u8> {
+        [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![7; pad], b"\0\0\0\0IEND\xae\x42\x60\x82"].concat()
+    }
+
+    /// A WebP that's whole as roll checks one (its RIFF size its length).
+    fn webp() -> Vec<u8> {
+        [b"RIFF".as_slice(), &24u32.to_le_bytes(), b"WEBPVP8L", &[0; 16]].concat()
+    }
+
+    /// A WOFF2 that's whole as roll checks one (its length in its header).
+    fn woff2(len: usize) -> Vec<u8> {
+        [b"wOF2\0\x01\0\0".as_slice(), &(len as u32).to_be_bytes(), &vec![0; len - 12]].concat()
+    }
+
+    /// A replay's pictures and fonts from a private preview are kept with it when it's kept, once
+    /// a preview however many recordings show them, and served from roll's copy to whoever reads
+    /// the note after the service stops answering: a picture past the 256 KiB a picture was read
+    /// live at too, never one past its cap, and none past the recording's own 2 MiB (another
+    /// recording of the page, near 2 MiB itself, keeps its font and not its picture). Each goes
+    /// in the write that drops the last recording showing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replays_pictures_and_fonts_are_kept_once_a_preview_until_none_shows_them() {
+        let Pair { _dir, store, engine, app, id, rt, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        let host = "web-pr1-shop.preview.test";
+        let own = format!("http://{host}");
+        let hero = png(300 << 10);
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        let down = Arc::new(AtomicBool::new(false));
+        let (is_down, served) = (down.clone(), hero.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                let (is_down, hero) = (is_down.clone(), served.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                    let (status, kind, body) = match path.as_str() {
+                        _ if is_down.load(Ordering::SeqCst) => ("404 Not Found", "text/plain", b"gone".to_vec()),
+                        "/hero.png" => ("200 OK", "image/png", hero),
+                        "/a.woff2" => ("200 OK", "application/octet-stream", woff2(64 << 10)),
+                        "/huge.png" => ("200 OK", "image/png", png(crate::recording::assets::PICTURE_MAX)),
+                        _ => ("404 Not Found", "text/plain", b"no".to_vec()),
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, kind) = (r.status().as_u16(), r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
+                (status, kind, axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap().to_vec())
+            }
+        };
+        let as_who = |mut req: Request<axum::body::Body>, who: &str| {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req
+        };
+        // The page, with its font, a picture past the old 256 KiB and one past the cap; the
+        // second recording of it carries 1.8 MiB of text besides.
+        let face = format!("@font-face{{font-family:Own;src:url(\"{own}/a.woff2\") format(\"woff2\")}}body{{font-family:Own}}");
+        let recording = |text: usize| {
+            serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+                { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                    { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": face },
+                    { "i": 5, "p": 1, "n": "body" }, { "i": 6, "p": 5, "n": "img", "a": { "src": "/hero.png" } }, { "i": 7, "p": 5, "n": "img", "a": { "src": "/huge.png" } },
+                    { "i": 8, "p": 5, "n": "p" }, { "i": 9, "p": 8, "x": "a".repeat(text) },
+                ] },
+            ] })
+            .to_string()
+        };
+        let cookie = format!("roll_access_{id}={}; roll_own_{id}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(&id).unwrap().unwrap().token);
+        let mut tokens = Vec::new();
+        for text in [10, 1_800_000] {
+            let (status, _, body) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, &cookie).body(axum::body::Body::from(recording(text))).unwrap()).await;
+            assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+            tokens.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string());
+        }
+        let (first, second) = (tokens[0].clone(), tokens[1].clone());
+        // Kept in the background: the first's font and picture, the second's font.
+        for _ in 0..100 {
+            if store.replay_asset(&id, &first, "p0").unwrap().is_some() && store.replay_asset(&id, &second, "f0").unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(store.replay_assets_kept(&id).unwrap().0, 2, "the font once, the picture once");
+        assert!(store.replay_asset(&id, &second, "p0").unwrap().is_none(), "past the second's own 2 MiB");
+        assert!(store.replay_asset(&id, &first, "p1").unwrap().is_none(), "past a picture's cap");
+        assert!(store.claim_recording(&id, &first, "team", "rev_1").unwrap());
+        // The service gone quiet, its note's replay shows them still, to its readers only.
+        down.store(true, Ordering::SeqCst);
+        let asset = |what: &str, who: &str| send(as_who(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/{what}")).body(axum::body::Body::empty()).unwrap(), who));
+        assert_eq!(asset("pictures/0", "ada").await, (200, "image/png".to_string(), hero));
+        assert_eq!(asset("fonts/0", "ada").await, (200, "font/woff2".to_string(), woff2(64 << 10)));
+        assert_eq!(asset("pictures/1", "ada").await.0, 404);
+        assert_eq!(asset("fonts/0", "bob").await.0, 404);
+        // The first's note resolved, its picture goes; the font stays for the second.
+        engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
+        assert_eq!(store.replay_assets_kept(&id).unwrap().0, 1);
+        assert!(store.replay_asset(&id, &second, "f0").unwrap().is_some());
+        // The second pushed out of the visit's waiting ones by newer, the font goes too.
+        for _ in 0..crate::recording::WAITING {
+            let (status, _, _) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, &cookie).body(axum::body::Body::from(serde_json::json!({ "v": 1, "path": "/", "at": 1, "events": [{ "k": "snap", "t": 0, "w": 1, "h": 1, "x": 0, "y": 0, "nodes": [] }] }).to_string())).unwrap()).await;
+            assert_eq!(status, 201);
+        }
+        assert_eq!(store.replay_assets_kept(&id).unwrap(), (0, 0));
+    }
+
     /// A private preview's session replay shows its page's own pictures (its host answers the
     /// player's frame nothing): roll lists the ones it shows when it keeps it, and serves each to
     /// whoever reads the note, read through roll's own way in. Only those: never one a masked
@@ -1639,9 +1755,9 @@ mod tests {
                     let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
                     seen.lock().push(path.clone());
                     let (kind, body) = match path.as_str() {
-                        "/hero.png" => ("image/png", b"\x89PNG hero".to_vec()),
-                        "/photo-640.webp" => ("image/webp; charset=binary", b"RIFF photo 640".to_vec()),
-                        "/big.png" => ("image/png", vec![b'x'; crate::ports::FETCH_MAX + 1]),
+                        "/hero.png" => ("image/png", png(8)),
+                        "/photo-640.webp" => ("image/webp; charset=binary", webp()),
+                        "/big.png" => ("image/png", png(crate::recording::assets::PICTURE_MAX)),
                         _ => ("text/html", b"<script>steal()</script>".to_vec()),
                     };
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
@@ -1692,8 +1808,8 @@ mod tests {
         assert_eq!(listed, [format!("{own}/hero.png"), format!("{own}/photo-640.webp"), format!("{own}/page"), format!("{own}/big.png")], "{got}");
         let picture = |n: &str, who: &str| send(as_who(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/pictures/{n}")).body(axum::body::Body::empty()).unwrap(), who));
         // Whoever reads the note gets each picture, as an image, from the private preview.
-        assert_eq!(picture("0", "ada").await, (200, "image/png".to_string(), b"\x89PNG hero".to_vec()));
-        assert_eq!(picture("1", "ada").await, (200, "image/webp".to_string(), b"RIFF photo 640".to_vec()));
+        assert_eq!(picture("0", "ada").await, (200, "image/png".to_string(), png(8)));
+        assert_eq!(picture("1", "ada").await, (200, "image/webp".to_string(), webp()));
         // Never a page (a document, a script) nor what's past the cap, nor one it doesn't list.
         assert_eq!(picture("2", "ada").await.0, 404);
         assert_eq!(picture("3", "ada").await.0, 404);

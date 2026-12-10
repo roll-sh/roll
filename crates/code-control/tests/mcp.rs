@@ -979,7 +979,8 @@ async fn tool_argument_errors() {
             v
         };
         assert!(c.tool_err(tool, args.clone()).await.contains("repo is required"), "{tool}");
-        assert!(c.tool_err(tool, with(json!(5))).await.contains("repo is required"), "{tool}: not a string");
+        let e = c.tool_err(tool, with(json!(5))).await;
+        assert!(e.contains("repo must be a string (got a number: 5)"), "{tool}: not a string: {e}");
         assert!(c.tool_err(tool, with(json!("  "))).await.contains("repo is required"), "{tool}: blank");
         for bad in ["acme", "a/b/c", "/api", "acme/"] {
             let e = c.tool_err(tool, with(json!(bad))).await;
@@ -1012,6 +1013,11 @@ async fn tool_argument_errors() {
             v
         };
         assert!(c.tool_err(tool, args.clone()).await.contains(missing), "{tool}");
+        // Given, but as a number: it says so, not that it's missing.
+        let mut numbered = args.clone();
+        numbered["change"] = json!(1);
+        let e = c.tool_err(tool, numbered).await;
+        assert!(e.contains("change must be a string (got a number: 1)"), "{tool}: {e}");
         assert!(c.tool_err(tool, with("acme/api#x")).await.contains("expected owner/repo#number"), "{tool}");
         assert!(c.tool_err(tool, with("acme#1")).await.contains("expected \"owner/repo\""), "{tool}");
         for unknown in ["acme/api#999", "chg_nope", "acme/nope#1"] {
@@ -1041,30 +1047,37 @@ async fn tool_argument_errors() {
         let e = c.tool_err(tool, args).await;
         assert!(e.contains(want), "{tool}: {e}");
     }
+    // A value of a type its schema doesn't allow: said before anything is sent.
+    for (tool, args, want) in [
+        ("create_change", json!({ "repo": r, "title": "t", "base": "main", "files": "x.txt" }), "files must be an object (got a string: \"x.txt\")"),
+        ("revise_change", json!({ "change": id, "base": "main", "files": [] }), "files must be an object (got an array)"),
+        ("search_code", json!({ "repo": r, "query": "a", "limit": "lots" }), "limit must be an integer (got a string: \"lots\")"),
+        ("log", json!({ "repo": r, "limit": "lots" }), "limit must be an integer"),
+        ("claim_work", json!({ "repo": r, "agent": "bot", "labels": "bug" }), "labels must be an array"),
+        ("create_work", json!({ "repo": r, "title": "t", "labels": "bug" }), "labels must be an array"),
+        ("comment", json!({ "change": id, "path": "b.txt", "line": "one", "body": "x" }), "line must be an integer"),
+        ("review", json!({ "change": id, "verdict": "comment", "comments": "x" }), "comments must be an array"),
+    ] {
+        let res = c.call(tool, args.clone()).await;
+        assert_eq!((res["isError"].as_bool(), res["structuredContent"]["code"].as_str()), (Some(true), Some("invalid_arguments")), "{tool} {args}: {res}");
+        assert!(res["content"][0]["text"].as_str().unwrap().contains(want), "{tool} {args}: {res}");
+    }
     // Missing or ill-typed arguments the route refuses: its 400 (or 422) and message.
     for (tool, args) in [
-        ("create_change", json!({ "repo": r, "title": "t", "base": "main", "files": "x.txt" })),
         ("create_change", json!({ "repo": r, "title": "t", "base": "main", "files": { "x": { "content": 5 } } })),
         ("create_change", json!({ "repo": r, "title": "t", "base": "main", "files": { "x": { "content": "x", "mode": "777" } } })),
-        ("revise_change", json!({ "change": id, "base": "main", "files": [] })),
         ("land", json!({ "change": id, "bypass": "yes" })),
         ("search_code", json!({ "repo": r, "query": "(", "regex": true })),
-        ("search_code", json!({ "repo": r, "query": "a", "limit": "lots" })),
-        ("log", json!({ "repo": r, "limit": "lots" })),
         ("list_changes", json!({ "repo": r, "state": "sideways" })),
         ("list_work", json!({ "repo": r, "state": "sideways" })),
         ("claim_work", json!({ "repo": r })),
-        ("claim_work", json!({ "repo": r, "agent": "bot", "labels": "bug" })),
         ("create_work", json!({ "repo": r })),
         ("create_work", json!({ "repo": r, "title": "t", "priority": 9 })),
-        ("create_work", json!({ "repo": r, "title": "t", "labels": "bug" })),
         ("comment", json!({ "change": id, "path": "b.txt", "line": 1 })),
-        ("comment", json!({ "change": id, "path": "b.txt", "line": "one", "body": "x" })),
         ("comment", json!({ "change": id, "line": 1, "body": "x" })),
         ("comment", json!({ "change": id, "path": "b.txt", "line": 1, "side": "middle", "body": "x" })),
         ("review", json!({ "change": id })),
         ("review", json!({ "change": id, "verdict": "maybe" })),
-        ("review", json!({ "change": id, "verdict": "comment", "comments": "x" })),
         ("request_ai_review", json!({ "change": id, "mode": "huge" })),
     ] {
         let res = c.call(tool, args.clone()).await;

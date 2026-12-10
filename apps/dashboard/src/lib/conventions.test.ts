@@ -213,6 +213,31 @@ it("a label holds one control; several are a group, not a label around labels", 
   expect(found, "Make it a group: `<Field group …>` (a div with role=group named by its heading), or a `<fieldset>` with a `<legend>`, so each control keeps its own label's name.").toEqual([]);
 });
 
+// ⌘K is how people jump (Linear's): billing, invites and a new org weren't in it until #2279.
+// Every app route without a parameter is one of its pages, or says here why not.
+const NOT_IN_PALETTE: Record<string, string> = {
+  "/app/apps/alerts": "an alert message's Acknowledge link: it needs ?project=&alert=",
+  "/app/apps/visit": "a gated environment's sign-in, opened from its URL",
+  "/app/previews/note": "a note's popup, opened from a preview",
+  "/app/previews/visit": "a team member's visit to a preview, opened from its link",
+  "/app/deploy": "a Deploy to roll button's landing: it needs the repository it deploys",
+  "/app/storage/-/signin": "an IAM user's sign-in form, from Storage",
+  "/app/bots/inbox": "the bots' own places (`botJumps`)",
+  "/app/bots/new": "the bots' own action (`botJumps`)",
+  "/app/bots/settings": "the bots' own places (`botJumps`)",
+};
+it("every app page is in ⌘K, or says why not", async () => {
+  const { PAGES } = await import("./jump");
+  const hrefs = new Set(PAGES.map((p) => p.href));
+  const routes = fileURLToPath(new URL("../routes/app", import.meta.url));
+  const paths = [...sources(routes)]
+    .map((f) => relative(routes, f))
+    .filter((f) => f.endsWith(".tsx") && !f.includes("$"))
+    .map((f) => ("/app/" + f.replace(/\.tsx$/, "").replace(/(^|\/)index$/, "").replace(/\[(.)\]/g, "$1")).replace(/\/$/, ""));
+  const missing = paths.filter((p) => !hrefs.has(p) && !NOT_IN_PALETTE[p]);
+  expect(missing, "Add it to `PAGES` in lib/jump.ts (with `also` words people would type for it), or to NOT_IN_PALETTE here with why.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);

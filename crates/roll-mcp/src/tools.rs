@@ -43,6 +43,21 @@ pub enum Ty {
     Choice(&'static [&'static str]),
 }
 
+impl Ty {
+    /// Its JSON Schema `type` (empty for [`Ty::Any`]).
+    pub fn json_type(self) -> &'static str {
+        match self {
+            Ty::Str | Ty::Choice(_) => "string",
+            Ty::Int => "integer",
+            Ty::Bool => "boolean",
+            Ty::Obj => "object",
+            Ty::Arr => "array",
+            Ty::Num => "number",
+            Ty::Any => "",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct P {
     pub name: &'static str,
@@ -261,15 +276,7 @@ impl Tool {
         let mut props = Map::new();
         let mut required = Vec::new();
         for p in self.params {
-            let ty = match p.ty {
-                Ty::Str | Ty::Choice(_) => "string",
-                Ty::Int => "integer",
-                Ty::Bool => "boolean",
-                Ty::Obj => "object",
-                Ty::Arr => "array",
-                Ty::Num => "number",
-                Ty::Any => "",
-            };
+            let ty = p.ty.json_type();
             let mut schema = if ty.is_empty() { json!({ "description": p.desc }) } else { json!({ "type": ty, "description": p.desc }) };
             if let Ty::Choice(values) = p.ty {
                 schema["enum"] = json!(values);
@@ -352,6 +359,17 @@ impl Tool {
                 && !v.as_str().is_some_and(|s| values.contains(&s))
             {
                 return Err(format!("{}: {} is one of {} (not {v})", self.name, p.name, values.join(", ")));
+            }
+            // A value of the wrong type says so ("must be a string (got a number: 1)"). A body's
+            // value goes as given, so it's checked; in a path, a query or a header any scalar is
+            // text (`1` for an id works), and a JSON document may come as the JSON itself.
+            let as_text_ok = match p.at {
+                At::Body | At::BodyOrNull => false,
+                At::RawJson => true,
+                _ => !(v.is_object() || v.is_array()),
+            };
+            if !as_text_ok && let Some(e) = roll_auth::mcp::wrong_type(p.name, &json!(p.ty.json_type()), v, self.product) {
+                return Err(e);
             }
             match p.at {
                 At::Path => {
@@ -3199,7 +3217,7 @@ mod tests {
         // tool would otherwise send agents after a name that answers "unknown tool".
         // roll code's are another crate's: the ones roll-mcp names are in prompts::FRONTED (rolld's
         // tests hold each to one roll code fronts).
-        let names: Vec<String> = all().iter().map(|t| t.name.to_string()).chain([crate::search::FIND, crate::search::RUN_READ, crate::search::RUN].map(String::from)).chain(crate::prompts::FRONTED.iter().map(|n| n.to_string())).collect();
+        let names: Vec<String> = all().iter().map(|t| t.name.to_string()).chain(std::iter::once(crate::search::FIND).chain(crate::search::RUNS).map(String::from)).chain(crate::prompts::FRONTED.iter().map(|n| n.to_string())).collect();
         let products = ["access", "workspace", "postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "secrets", "apps", "previews", "roll", "code", "agents"];
         // Words that look like a tool and aren't one: audit event names (Elasticsearch's, and the
         // one roll's control-plane entries go under).

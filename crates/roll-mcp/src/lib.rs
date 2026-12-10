@@ -295,7 +295,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         }
     }
     // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
-    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
+    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| n == search::FIND || search::is_run(n))).collect();
     meta.push(find::definition());
     let search = json!({
         "tools": meta.len(),
@@ -773,7 +773,7 @@ impl Wants {
         match m["method"].as_str() {
             Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => Wants::All,
             Some("tools/call") => match m["params"]["name"].as_str() {
-                Some(n) if [search::FIND, search::RUN, search::RUN_READ].contains(&n) => Wants::All,
+                Some(n) if n == search::FIND || search::is_run(n) => Wants::All,
                 n => named(n),
             },
             Some("prompts/get") => named(m["params"]["name"].as_str()),
@@ -1212,7 +1212,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 // Search mode's run tools are the tool they name from here on: every check below,
                 // the gate and the audit log see that tool.
                 let mut unwrapped = None;
-                if ctx.search && args.is_object() && (name == search::RUN || name == search::RUN_READ) {
+                if ctx.search && args.is_object() && search::is_run(&name) {
                     // A tool of roll's own the rules hide goes on to the gate, as a call by name does.
                     match search::unwrap(&ctx.usable_tools(), |n| tools::by_name(n).map(tools::Tool::definition_ref), &name, &args) {
                         Ok((n, a)) => (name, args) = (n, a),
@@ -1417,7 +1417,7 @@ fn envelope_call(msg: &Value) -> (String, Value) {
     let p = &msg["params"];
     let name = p["name"].as_str().unwrap_or_default();
     let (name, args) = match p["arguments"]["tool"].as_str() {
-        Some(t) if name == search::RUN || name == search::RUN_READ => (t, &p["arguments"]["arguments"]),
+        Some(t) if search::is_run(name) => (t, &p["arguments"]["arguments"]),
         _ => (name, &p["arguments"]),
     };
     (name.to_string(), roll_access::redact::value(args, tool_product(name)))
@@ -1834,7 +1834,7 @@ Read the resource roll://access/me for what this connection may do, in words, an
         } else {
             String::new()
         },
-        if ctx.search { format!(" This connection lists tools by search: call {} with what you want to do to get the matching tools and their input schemas, then run one with {} (a read-only tool) or {} (any other), passing {{\"tool\": its name, \"arguments\": {{…}}}}. Wherever this says to call a tool, run it that way. The tools this token used lately are listed too: call those directly.", search::FIND, search::RUN_READ, search::RUN) } else { String::new() }
+        if ctx.search { format!(" This connection lists tools by search: call {} with what you want to do to get the matching tools and their input schemas, then run one with the run tool its run_with names: {} (a read-only tool), {} (one that changes things) or {} (one that deletes, deploys, reveals or administers), passing {{\"tool\": its name, \"arguments\": {{…}}}}. Wherever this says to call a tool, run it that way. The tools this token used lately are listed too: call those directly.", search::FIND, search::RUN_READ, search::RUN, search::RUN_DESTRUCTIVE) } else { String::new() }
     )))
 }
 
@@ -2041,6 +2041,18 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         && let Some(content) = result["content"].as_array_mut()
     {
         content.push(link);
+    }
+    // A missing id: roll_find finds it by name (not for a lookup of its own, nor an upstream's tool,
+    // whose 404 is about the upstream).
+    if !quiet && !matches!(from, AnswerFrom::Upstream(_)) && result["isError"] == true && result["structuredContent"]["http_status"] == 404 && ctx.pick.keeps(find::NAME)
+        && let Some(line) = find_hint(tools::all().iter().find(|t| t.name == name), tool_product(name), &args)
+    {
+        if let Some(text) = result["content"][0]["text"].as_str() {
+            result["content"][0]["text"] = json!(format!("{text}\n{line}"));
+        }
+        if let Some(e) = result["structuredContent"]["error"].as_str() {
+            result["structuredContent"]["error"] = json!(format!("{e}\n{line}"));
+        }
     }
     if !quiet {
         result = finish_result(ctx, name, result).await;
@@ -2406,6 +2418,21 @@ fn unknown_tool(ctx: &Ctx, name: &str) -> Value {
     let listed = ctx.usable_tools();
     let near = tools::nearest(name, listed.iter().filter_map(|t| t["name"].as_str())).map(|n| format!(": did you mean {n:?}?")).unwrap_or_default();
     tool_error(format!("unknown tool {name:?}{near}"), json!({ "code": "unknown_tool" }))
+}
+
+/// The line a 404 gets when its tool took an id (a path parameter, or an argument named `*_id`):
+/// `roll_find` with that id as the query, unless it's named like a secret. `None` when it took none.
+fn find_hint(roll: Option<&tools::Tool>, product: &str, args: &Value) -> Option<String> {
+    let path = roll.into_iter().flat_map(|t| t.params.iter()).filter(|p| p.at == tools::At::Path && !matches!(p.ty, tools::Ty::Choice(_))).map(|p| p.name);
+    let given = args.as_object().into_iter().flat_map(|o| o.keys()).map(String::as_str).filter(|k| k.ends_with("_id"));
+    let id = path.chain(given).find_map(|k| match &args[k] {
+        Value::String(s) if !s.trim().is_empty() => Some((k, s.trim().to_string())),
+        Value::Number(n) => Some((k, n.to_string())),
+        _ => None,
+    });
+    let (k, v) = id?;
+    let query = if roll_auth::credentials::secret_name(k, product) || v.len() > 200 { String::new() } else { format!(" (query: {})", json!(v)) };
+    Some(visible(&format!("Find it by name with roll_find{query}: it takes a name, part of an id or a pasted dashboard link.")))
 }
 
 fn tool_error(text: String, data: Value) -> Value {

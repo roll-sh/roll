@@ -47,15 +47,23 @@ impl Sealer {
     }
 
     pub fn seal(&self, owner_id: &str, plaintext: &str) -> String {
-        let out = self.ciphers.sealing().seal(owner_id.as_bytes(), plaintext.as_bytes());
-        format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
+        self.seal_bytes(owner_id, plaintext.as_bytes())
     }
 
     pub fn open(&self, owner_id: &str, sealed: &str) -> Result<String, SecretError> {
+        String::from_utf8(self.open_bytes(owner_id, sealed)?).map_err(|_| SecretError::Open)
+    }
+
+    /// Bytes sealed as text is: `v1:` + base64(nonce ‖ ciphertext).
+    pub fn seal_bytes(&self, owner_id: &str, plain: &[u8]) -> String {
+        let out = self.ciphers.sealing().seal(owner_id.as_bytes(), plain);
+        format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
+    }
+
+    pub fn open_bytes(&self, owner_id: &str, sealed: &str) -> Result<Vec<u8>, SecretError> {
         let raw = sealed.strip_prefix("v1:").ok_or(SecretError::Open)?;
         let raw = base64::engine::general_purpose::STANDARD.decode(raw).map_err(|_| SecretError::Open)?;
-        let pt = self.ciphers.open(|c| c.open(owner_id.as_bytes(), &raw)).ok_or(SecretError::Open)?;
-        String::from_utf8(pt.to_vec()).map_err(|_| SecretError::Open)
+        self.ciphers.open(|c| c.open(owner_id.as_bytes(), &raw).map(|p| p.to_vec())).ok_or(SecretError::Open)
     }
 }
 

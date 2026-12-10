@@ -5,6 +5,7 @@
  */
 
 import { withSession } from "./code-token";
+import { shellWord } from "./shell-word";
 import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
 import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
@@ -1820,7 +1821,6 @@ export function redirectRegistered(uris: string[], uri: string): boolean {
 }
 
 /** A word as a shell reads it: a URL with a query (`?`, `&`) quoted, so `&` doesn't end the command. */
-export const shellWord = (s: string) => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
 export function mcpConfig(client: McpClient, url: string, token?: string): { lang: "sh" | "json" | "toml" | "text"; text: string } {
   const header = token ? `Bearer ${token}` : undefined;

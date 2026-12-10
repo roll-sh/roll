@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { approvalsApi } from "@/lib/access-approvals";
 import { getToken, operatorHeaders, subscribeToken } from "@/lib/code-token";
+import { ApiError } from "@/lib/roll-api";
 
 /**
  * Poll `fn` every `ms` while the page is visible, again when the signed-in token changes or `key`
@@ -10,6 +11,8 @@ import { getToken, operatorHeaders, subscribeToken } from "@/lib/code-token";
 export function usePoll<T>(fn: () => Promise<T>, ms: number, key = "") {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The read answered 404: what it reads isn't there (revoked and removed, or a wrong link).
+  const [missing, setMissing] = useState(false);
   const fnRef = useRef(fn);
   fnRef.current = fn;
   const latest = useRef(0);
@@ -20,9 +23,11 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number, key = "") {
       if (call !== latest.current) return;
       setData(d);
       setError(null);
+      setMissing(false);
     } catch (e) {
       if (call !== latest.current) return;
       setError(e instanceof Error ? e.message : String(e));
+      setMissing(e instanceof ApiError && e.status === 404);
     }
   }, []);
   useEffect(() => {
@@ -40,7 +45,7 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number, key = "") {
       off();
     };
   }, [ms, refresh, key]);
-  return { data, error, refresh };
+  return { data, error, missing, refresh };
 }
 
 /** The approvals waiting right now (the tab's and the header's badge), polled while the operator's. */

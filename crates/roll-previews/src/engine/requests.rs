@@ -26,13 +26,14 @@ pub const FIXED_NOTES_SWEPT_EVERY: std::time::Duration = std::time::Duration::fr
 const OWN_SCREEN_FORK: &str = "a fork's preview takes no picture of your own screen: its page's code would be taking it";
 
 /// `text` with each of `words` (a preview's own names) as `*`.
+/// A URL's origin as a browser serializes it (`https://host[:port]`, no default port).
+fn url_origin(url: &str) -> Option<String> {
+    url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.origin().ascii_serialization())
+}
+
 pub fn without_words(text: &str, words: &[String]) -> String {
     words.iter().fold(text.to_string(), |t, w| t.replace(w.as_str(), "*"))
 }
-
-/// The pictures a replay's player is served ([`Engine::note_picture`]): the images it makes
-/// `data:` URLs of, and nothing a browser would run or read as a document.
-pub const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 
 /// A note's session replay as it's read ([`Engine::note_recording`]).
 pub struct NoteRecording {
@@ -1046,7 +1047,7 @@ impl Engine {
     /// where nothing can be kept sealed. A share link's guest's within their link's notes an
     /// hour, as a picture is. `visitor`: whose visit sent it ([`Engine::take_upload`]). A fork's
     /// preview's too: what's kept is read as untrusted data wherever it's read.
-    pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
+    pub async fn keep_recording(self: &Arc<Self>, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         let row = self.store.row(id)?;
         if !self.store.keeps_recordings() {
             return Ok(None);
@@ -1063,16 +1064,22 @@ impl Engine {
         self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
         let origin = self.service_origin(id, service)?;
+        let hosts = self.preview_origins(id)?;
         let canvas = self.store.settings(&row.project_id)?.replay_canvas;
         // Its page's error lines and paths masked as a kept session's are (none kept without masks).
         let masks = self.masks(id).await.ok();
         let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
-        tokio::task::spawn_blocking(move || {
-            let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
-            store.keep_recording(&id, &owner, &visitor, &service, &crate::recording::for_note(&json, masks.as_deref()))
+        let kept = tokio::task::spawn_blocking(move || {
+            let json = crate::recording::clean(&bytes, Some(&origin), &hosts, canvas).map_err(Error::BadRequest)?;
+            let json = crate::recording::for_note(&json, masks.as_deref());
+            store.keep_recording(&id, &owner, &visitor, &service, &json).map(|t| t.map(|t| (t, json, id, service)))
         })
         .await
-        .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?
+        .map_err(|e| Error::Internal(format!("reading a recording: {e}")))??;
+        Ok(kept.map(|(token, json, id, service)| {
+            self.keep_assets(&id, &token, &service, json);
+            token
+        }))
     }
 
     /// `POST …/notes/{note}/recording`: its reviewer's session replay (their token, from the
@@ -1100,6 +1107,12 @@ impl Engine {
     /// A note's kept recording (its JSON, its page's service, whose it is): only while the note
     /// is one of the preview's and nobody resolved it (one whose note is gone is dropped here).
     pub(super) async fn kept_recording(&self, id: &str, note: &str) -> Result<(String, String, String)> {
+        let k = self.kept_note(id, note).await?;
+        Ok((k.json, k.service, k.owner))
+    }
+
+    /// [`Engine::kept_recording`], with the token its replay assets are kept under.
+    async fn kept_note(&self, id: &str, note: &str) -> Result<crate::store::KeptNoteRecording> {
         let r = self.store.row(id)?;
         let none = || Error::NotFound("that note has no session replay".into());
         let notes = self.notes_on(&r).await?;
@@ -1118,34 +1131,139 @@ impl Engine {
         Ok(services.iter().find(|s| s.name == service).or_else(|| services.first()).and_then(|s| crate::runtime::origin_of(&s.url)).unwrap_or_default())
     }
 
-    /// `GET …/notes/{note}/recording/pictures/{n}`: the `n`th picture a note's session replay
-    /// lists (`pictures`, roll's list, made when it was kept), read through roll's own way in
-    /// (as `…/fetch` reads a page: past a private preview's gate, which the player's frame has no
-    /// session of), for whoever reads the note. Only the recording's own pictures, only from its
-    /// page's own origin as it is now, only a GET, and only an image of a type the player shows
-    /// (no larger than [`crate::ports::FETCH_MAX`], answered whole and with a 200): anything
-    /// else is a 404. Its bytes and their type.
-    pub async fn note_picture(self: &Arc<Self>, id: &str, note: &str, n: usize) -> Result<(String, Vec<u8>)> {
-        let (json, service, _) = self.kept_recording(id, note).await?;
-        self.replay_picture(id, &service, json, n).await
+    /// The origins of the preview's services, made whole as a browser makes them: where a
+    /// replay's fonts are kept from (its pictures only from its page's own).
+    pub(super) fn preview_origins(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self.store.services(id)?.iter().filter_map(|s| url_origin(&s.url)).collect())
     }
 
-    /// The `n`th picture a kept recording (`json`, of `service`'s pages) lists, read through
-    /// roll's own way in ([`Engine::note_picture`]'s rules): a note's or a kept session's.
-    pub(super) async fn replay_picture(&self, id: &str, service: &str, json: String, n: usize) -> Result<(String, Vec<u8>)> {
-        let none = || Error::NotFound("that replay shows no such picture".into());
-        let listed = tokio::task::spawn_blocking(move || serde_json::from_str::<crate::recording::Pictures>(&json).map(|p| p.pictures).unwrap_or_default()).await.map_err(|e| Error::Internal(format!("opening a recording: {e}")))?;
-        let url = listed.into_iter().nth(n).ok_or_else(none)?;
-        let origin = self.service_origin(id, service)?;
-        let path = url.strip_prefix(origin.as_str()).filter(|p| !origin.is_empty() && crate::recording::picture_path_ok(p)).ok_or_else(none)?;
-        let svc = self.store.services(id)?.into_iter().find(|s| s.name == service).ok_or_else(none)?;
-        let access = self.store.access(id)?.filter(|a| a.required()).map(|a| a.token);
-        let f = self.apps.fetch(id, &svc.name, &svc.url, access.as_deref(), path, false).await.ok().flatten().ok_or_else(none)?;
-        let kind = f.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_default();
-        if f.status != 200 || f.truncated || f.body.is_empty() || !PICTURE_TYPES.contains(&kind.as_str()) {
-            return Err(none());
+    /// `GET …/notes/{note}/recording/pictures/{n}` and `…/fonts/{n}`: the `n`th picture or font a
+    /// note's session replay lists (`pictures`, `fonts`: roll's lists, made when it was kept), for
+    /// whoever reads the note. As roll kept it with the recording ([`Engine::keep_assets`]), or,
+    /// when it kept none there (a recording kept before, one past its budgets, one its service
+    /// didn't answer then), read now through roll's own way in by [`Engine::read_asset`]'s
+    /// rules. Anything else is a 404. Its type and bytes.
+    pub async fn note_asset(self: &Arc<Self>, id: &str, note: &str, kind: crate::recording::assets::Kind, n: usize) -> Result<(String, Vec<u8>)> {
+        let k = self.kept_note(id, note).await?;
+        self.replay_asset(id, &k.token, &k.service, k.json, kind, n).await
+    }
+
+    /// The `n`th picture or font kept recording `rec` (`json`, of `service`'s pages) lists, by
+    /// [`Engine::note_asset`]'s rules: a note's or a kept session's.
+    pub(super) async fn replay_asset(&self, id: &str, rec: &str, service: &str, json: String, kind: crate::recording::assets::Kind, n: usize) -> Result<(String, Vec<u8>)> {
+        use crate::recording::assets::served_as;
+        let none = || Error::NotFound("that replay shows no such picture or font".into());
+        let (store, id2, rec2, slot) = (self.store.clone(), id.to_string(), rec.to_string(), kind.slot(n));
+        let (kept, listed) = tokio::task::spawn_blocking(move || {
+            let listed = serde_json::from_str::<crate::recording::Assets>(&json).ok();
+            store.replay_asset(&id2, &rec2, &slot).map(|kept| (kept, listed))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("opening a recording: {e}")))??;
+        let url = listed.as_ref().and_then(|l| l.nth(kind, n)).ok_or_else(none)?;
+        // Checked again as it's served: its bytes, and an SVG against the masks as they are now.
+        if let Some((declared, bytes)) = kept
+            && let Some(t) = served_as(kind, &declared, &bytes)
+            && (t != "image/svg+xml" || self.unmasked(id, &bytes).await)
+        {
+            return Ok((t.to_string(), bytes));
         }
-        Ok((kind, f.body))
+        let (t, bytes) = self.read_asset(id, service, kind, url).await.ok_or_else(none)?;
+        Ok((t.to_string(), bytes))
+    }
+
+    /// One of a replay's pictures or fonts (`url`, as its recording lists it), read through
+    /// roll's own way in (as `…/fetch` reads a page: past a private preview's gate, which the
+    /// player's frame has no session of): a picture only from its page's own service (`service`),
+    /// a font from whichever of the preview's services its URL is on. Only a GET, only a 200
+    /// answered whole (all of what its `Content-Length` says) within its kind's cap, only one
+    /// whose bytes are a picture or a font ([`crate::recording::assets::served_as`]), and an SVG
+    /// only when it holds none of the preview's masked values (none at all when they can't be
+    /// read): its text is the page's. Its type and bytes.
+    pub(super) async fn read_asset(&self, id: &str, service: &str, kind: crate::recording::assets::Kind, url: &str) -> Option<(&'static str, Vec<u8>)> {
+        use crate::recording::assets::{Kind, served_as};
+        let u = url::Url::parse(url).ok()?;
+        let path = &u[url::Position::BeforePath..];
+        if !crate::recording::picture_path_ok(path) {
+            return None;
+        }
+        let origin = u.origin().ascii_serialization();
+        let services = self.store.services(id).ok()?;
+        let svc = match kind {
+            Kind::Picture => services.iter().find(|s| s.name == service).filter(|_| self.service_origin(id, service).ok().and_then(|o| url_origin(&o)).as_deref() == Some(origin.as_str())),
+            Kind::Font => services.iter().find(|s| url_origin(&s.url).as_deref() == Some(origin.as_str())),
+        }?;
+        let access = self.store.access(id).ok()?.filter(|a| a.required()).map(|a| a.token);
+        let f = self.apps.fetch(id, &svc.name, &svc.url, access.as_deref(), path, false, kind.max()).await.ok().flatten()?;
+        let header = |name: &str| f.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let whole = !f.truncated && header("content-length").is_none_or(|n| n.trim().parse::<usize>().ok() == Some(f.body.len()));
+        if f.status != 200 || !whole {
+            return None;
+        }
+        let t = served_as(kind, header("content-type").unwrap_or(""), &f.body)?;
+        if t == "image/svg+xml" && !self.unmasked(id, &f.body).await {
+            return None;
+        }
+        Some((t, f.body))
+    }
+
+    /// Whether `text`'s bytes hold none of the preview's masked values: false when they do, or
+    /// the masks can't be read.
+    async fn unmasked(&self, id: &str, bytes: &[u8]) -> bool {
+        let (Ok(masks), Ok(text)) = (self.masks(id).await, std::str::from_utf8(bytes)) else { return false };
+        code_control::ci::mask(text, &masks) == text
+    }
+
+    /// The pictures and fonts a kept recording `rec` (`json`, of `service`'s pages) lists, read as
+    /// [`Engine::read_asset`] reads them, kept with it (in the background: the page that sent it
+    /// isn't kept waiting), each once a preview by its digest ([`crate::store::Store::keep_replay_asset`]).
+    /// Its fonts first, then its pictures, each in the order it lists them, while the recording's
+    /// own [`crate::recording::MAX`] lasts (its JSON's bytes and each picture or font it shows,
+    /// once) and its fonts' [`crate::recording::assets::FONT_BYTES`]. One not kept (not read,
+    /// not whole, past a budget, or past its project's: a session's) is read live when the
+    /// player asks for it. Stops when the recording goes.
+    pub(super) fn keep_assets(self: &Arc<Self>, id: &str, rec: &str, service: &str, json: String) {
+        let (me, id, rec, service) = (self.clone(), id.to_string(), rec.to_string(), service.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = me.kept_assets(&id, &rec, &service, &json).await {
+                tracing::debug!(preview = %id, error = %e, "roll previews: a replay's pictures and fonts weren't kept");
+            }
+        });
+    }
+
+    pub(super) async fn kept_assets(&self, id: &str, rec: &str, service: &str, json: &str) -> Result<usize> {
+        use crate::recording::assets::{FONT_BYTES, Kind};
+        use futures::StreamExt as _;
+        use roll_crypto::sha2::Digest as _;
+        let Ok(listed) = serde_json::from_str::<crate::recording::Assets>(json) else { return Ok(0) };
+        let wanted: Vec<(Kind, usize, String)> = listed.fonts.into_iter().enumerate().map(|(n, u)| (Kind::Font, n, u)).chain(listed.pictures.into_iter().enumerate().map(|(n, u)| (Kind::Picture, n, u))).collect();
+        let mut reads = std::pin::pin!(futures::stream::iter(wanted).map(|(kind, n, url)| async move { (kind, n, self.read_asset(id, service, kind, &url).await) }).buffered(4));
+        let (mut left, mut fonts_left, mut kept) = (crate::recording::MAX.saturating_sub(json.len()), FONT_BYTES, 0);
+        let mut seen = std::collections::HashSet::new();
+        while let Some((kind, n, got)) = reads.next().await {
+            let Some((t, bytes)) = got else { continue };
+            let digest = roll_crypto::sha2::Sha256::digest(&bytes);
+            let new = !seen.contains(&digest);
+            if new && (bytes.len() > left || (kind == Kind::Font && bytes.len() > fonts_left)) {
+                continue;
+            }
+            let (store, id, rec, slot, t) = (self.store.clone(), id.to_string(), rec.to_string(), kind.slot(n), t.to_string());
+            let (got, bytes) = tokio::task::spawn_blocking(move || (store.keep_replay_asset(&id, &rec, &slot, &t, &bytes), bytes)).await.map_err(|e| Error::Internal(format!("keeping a replay's picture: {e}")))?;
+            match got? {
+                crate::store::AssetKept::Gone => break,
+                crate::store::AssetKept::Over => {}
+                crate::store::AssetKept::New | crate::store::AssetKept::Shared => {
+                    kept += 1;
+                    if seen.insert(digest) {
+                        left -= bytes.len();
+                        if kind == Kind::Font {
+                            fonts_left -= bytes.len();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(kept)
     }
 
     /// `POST /__roll/draft`: a note as a team reviewer's page sent it (`bytes`), bounded

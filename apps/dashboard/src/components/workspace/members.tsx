@@ -5,6 +5,7 @@ import { ROLES, workspaceApi, type Invite, type Member, type Role, type RoleRule
 import { secretsApi } from "@/lib/secrets-api";
 import { controlsFor, describeEnvironments, developerReach, grantable, manages, parseEnvironments, type ReachedEnvironment } from "@/lib/workspace-members";
 import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
+import { FIND_FROM, found } from "@/lib/find";
 import { ProjectElevation } from "./elevation";
 import { ProjectGroups } from "./groups";
 
@@ -26,6 +27,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
   const self = session.status === "signed_in" && !session.user.admin ? session.user.id : undefined;
   const me: Role | undefined = project.role;
   const [members, setMembers] = useState<Member[] | null>(null);
+  const [find, setFind] = useState("");
   const [invites, setInvites] = useState<Invite[]>([]);
   const [rules, setRules] = useState<RoleRules | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -118,6 +120,9 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
         </div>
       )}
 
+      {members && members.length > FIND_FROM && (
+        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder={`Find one of ${members.length} members`} aria-label="Find a member" spellCheck={false} className={`${input} w-full max-w-sm`} />
+      )}
       <section className={`${panel} overflow-hidden`}>
         <div className="hidden grid-cols-[minmax(0,1.6fr)_7rem_minmax(0,1fr)_7rem_auto] gap-3 border-b border-line px-4 py-2 text-[11px] font-medium text-subtle md:grid">
           <span>Person</span>
@@ -130,9 +135,11 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <div className="px-4 py-6 text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading members…" /></div>
         ) : members.length === 0 ? (
           <div className="px-4 py-6 text-[13px] text-muted">No members yet. {manages(me) ? "Invite someone to share this project." : ""}</div>
+        ) : !members.some((m) => found(find, m.handle, m.email)) ? (
+          <div className="px-4 py-6 text-[13px] text-muted">No member has &ldquo;{find.trim()}&rdquo; in their handle or address.</div>
         ) : (
           <ul className="divide-y divide-line">
-            {members.map((m) => (
+            {members.filter((m) => found(find, m.handle, m.email)).map((m) => (
               <MemberRow
                 key={m.user}
                 m={m}
@@ -220,7 +227,7 @@ function MemberRow({
               aria-label={`${m.handle}'s role`}
               value={m.role}
               onChange={(e) => onRole(e.target.value as Role, e.target.value === "developer" ? parseEnvironments(envs) : null)}
-              className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none"
+              className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none focus-visible:border-line-2"
             >
               {ROLES.filter((r) => options.includes(r)).map((r) => (
                 <option key={r} value={r}>

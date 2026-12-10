@@ -29,8 +29,8 @@ it("⌘K finds a project's own pages and the shell's actions, and a project's na
   expect(hrefs("shop logs")).toEqual(["/app/projects/prj_1/logs"]);
   expect(hrefs("previews")).toEqual(["/app/projects/prj_1/previews"]);
   expect(hrefs("settings")).toEqual(["action:agent-settings", "/app/projects/prj_1?settings=general"]);
-  expect(hrefs("new")).toEqual(["action:new-project", "/app/access/new"]);
-  expect(hrefs("token")).toEqual(["/app/access/new"]);
+  expect(hrefs("new")).toEqual(["action:new-project", "/app/access/new", "/app/orgs/new"]);
+  expect(hrefs("token")).toEqual(["/app/access/new", "/app/access"]);
   expect(hrefs("sign out")).toEqual(["action:sign-out"]);
 });
 
@@ -44,4 +44,19 @@ it("⌘K finds a project's environments by the names last seen, after the projec
   expect(hrefs("shop").slice(0, 3)).toEqual(["/app/projects/prj_1", "/app/projects/prj_1/secrets", "/app/redis/db_1"]);
   // None seen yet: nothing listed (⌘K fetches nothing to search).
   expect(findJumps(jumpTargets([project], new Map(), new Set()), "production")).toEqual([]);
+});
+
+/** A page is found by the words a person would type for it, not only its name: "tokens", "billing",
+ *  "passkeys", a project's "flows" and "alerts". A page's name still ranks first. */
+it("⌘K finds a page by other words it's known by", () => {
+  const targets = jumpTargets([project], new Map([["redis:db_1", cache]]), new Set(["redis"]));
+  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
+
+  expect(hrefs("tokens")).toEqual(["/app/access"]);
+  expect(hrefs("billing")).toEqual(["/app/settings/billing"]);
+  expect(hrefs("passkeys")).toEqual(["/app/account"]);
+  expect(hrefs("invite")).toEqual(["/app/invites", "/app/people", "/app/projects/prj_1/members"]);
+  expect(hrefs("shop flows")).toEqual(["/app/projects/prj_1/previews"]);
+  expect(hrefs("alerts")).toEqual(["/app/projects/prj_1?settings=services"]);
+  expect(hrefs("organisation")).toEqual(["/app/orgs/new"]);
 });

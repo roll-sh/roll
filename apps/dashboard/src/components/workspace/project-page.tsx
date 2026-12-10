@@ -178,9 +178,10 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const repos = useMemo(() => new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref)), [project.resources]);
   // Open while the project has a repository its agents can work in; the toggle decides after that.
   const [agentsOpen, setAgentsOpen] = useState(repos.size > 0);
-  // On a phone the panel covers the page instead of sitting beside it: closed until asked for.
+  // Closed until asked for below 1024 px: on a phone it covers the page, and on a tablet beside the
+  // sidebar it left the page about 230 px (a previews row and the members' table were cut).
   useEffect(() => {
-    if (!window.matchMedia("(min-width: 768px)").matches) setAgentsOpen(false);
+    if (!window.matchMedia("(min-width: 1024px)").matches) setAgentsOpen(false);
   }, []);
   const [overlay, setOverlay] = useState(false);
   const canvas = tab === "canvas";

@@ -1157,9 +1157,9 @@ impl roll_previews::ports::Apps for Services {
 
     /// A `roll.toml` service's page, read through the runtime (roll apps' services answer at their
     /// own URL, on `pv-…`).
-    async fn fetch(&self, preview: &str, service: &str, url: &str, access: Option<&str>, path: &str, head: bool) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+    async fn fetch(&self, preview: &str, service: &str, url: &str, access: Option<&str>, path: &str, head: bool, most: usize) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
         if self.apps.find(preview, service).await?.is_none() {
-            return self.runtime.fetch(preview, service, url, access, path, head).await;
+            return self.runtime.fetch(preview, service, url, access, path, head, most).await;
         }
         // roll apps serves it: through this node's own apps listener (its proxy, forwarding to
         // whichever node the instance runs on), by its host, as a visitor who came in by the
@@ -1182,7 +1182,7 @@ impl roll_previews::ports::Apps for Services {
         let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
         let (mut body, mut truncated) = (Vec::new(), false);
         while let Some(chunk) = resp.chunk().await? {
-            let room = roll_previews::ports::FETCH_MAX - body.len();
+            let room = most - body.len();
             if chunk.len() > room {
                 body.extend_from_slice(&chunk[..room]);
                 truncated = true;

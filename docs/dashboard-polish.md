@@ -709,13 +709,115 @@ passwords. It hides any scheme's now (`lib/mask-uri.test.ts` fails on main's).
 - Left: "There's no owner on this roll yet" under Home's prompt names no step (the agents
   thread's `use-connection.ts`).
 
+## The keyboard again (#2257)
+
+The Tab sweep (focus visible) and focus return over 27 pages, dark and light, on the e2e rolld.
+A member's, a group's and a deployment's role selects (`outline-none`, nothing else) and a page's
+current tab (its focus colour was the one it already had) show focus now. Every popup gives focus
+back on Escape. "New agent" opens the Agents popup with its sheet, so it takes two Escapes (the
+agents thread's call). The harnesses skip a page that moves by itself, see `::after` rings and
+close layered popups. #2257 also fixed a race in #2226's billing test (an effect clears
+`?checkout=done` after the render the test found; a slow CI shard read in between).
+
+## First loads again (#2261)
+
+Compressed JS a first visit fetches (production build, warm-ups off, 8 s, two runs alike;
+`~/.cache/roll-polish/weight.mjs`): Home 366 KiB (424 on 12-05), a project 410, its secrets 509
+(531), a service 413 (467), a search cluster 428 (462), Redis 355. A change's page was the
+heaviest at 567: its preview block imported five small parts from the whole preview sheet (and its
+session replay), `lib/ci` took one line from the access client, and a bot reviewer's live head
+always loaded. They're `workspace/preview-parts.tsx`, `lib/shell-word.ts` and an on-demand
+`LiveBotAvatar`: 475 KiB. `scripts/weight.mjs` checks the change page too (`change`, 1,120 KiB).
+
+## The public pages' first loads (#2263)
+
+Same method as #2261. An org and a person's profile were 302 KiB, a repository 314, a file 260,
+changes 245, commits 170. Every owner and repository page carried Base UI's select (about
+26 KiB) for the Repositories tab's filters: a repository's page imported one chip (`Topic`) from
+`owner/owner-repos.tsx`, and the owner and profile pages imported the filtered list up front.
+`OwnerRepositories` is `owner/repositories-tab.tsx` now, loaded when the tab opens: an owner 249
+KiB, a repository 260. `scripts/weight.mjs` checks a repository's page too (`repo`, 630 KiB).
+
+## A project's page, 410 KiB: near its floor
+
+Listed on 12-10 (`/tmp/polish-tour/weight-list.mjs`). The agents store, the bots team, bot
+avatars and the agents client come with the app shell (the header's agents control and the
+sidebar's Bots section, on every page), and `agents/identity` draws project icons, which the
+sidebar shows everywhere too. The page's own chunks are the page (25 KiB) and the product clients
+its canvas lists resources with (`apps-api`, `previews-api`, `secrets-api`, 5-7 KiB each).
+Nothing to move.
+
+## Tablet widths (#2267)
+
+Eighteen pages, whole, at 768 and 1024 px. A project's Agents column starts open when it has a
+repo, and closed only below 768: beside the sidebar at 768 it left the page about 230 px (a
+previews row ran off, the members' table lost a column). It starts closed below 1024 now.
+An owner's pinned names, latest landings and "Search and filter", a repo's latest-change link and
+"Delete database" / "Delete stream" were small at desktop widths (fixed only for phones, or never);
+they're 24 px at every width. The canvas at 768 is a board scaled to fit: its sizes are its zoom's.
+
+## Links to things that are gone (#2271)
+
+Fourteen links to things that don't exist. Redis, NoSQL, search, a bucket, a project and a
+service name what's missing and link back; unknown routes and the public pages are a 404 with a
+way home. A link to a stream that isn't there silently showed another stream: it says so now
+(`missingStream`, tested). A missing token showed the API's "no token tok_…": the access pages'
+`usePoll` notes a 404 (`missing`), and the page says what may have happened. Left: change #999
+gets the general public 404, as GitHub's missing pull request does.
+
+## A hundred flows (#2275)
+
+Previews raised a project's flows from 20 to 100. The Flows list puts failing flows first (in any
+browser), then flaky ones, counts the failing in its header, and past eight has a search by name,
+page or service (`shownFlows`, tested).
+
+## Lists that grow (#2277)
+
+Previews, sessions and a bucket's objects had a search, and notes have their All open and
+Unanswered tabs. A project's members had nothing, and a repo's issues only state tabs: past eight,
+both have a search now (handle or address; title, number or label, on the list and the writers'
+board). `lib/find.ts` (`found`, `FIND_FROM`) is shared with the flows'.
+
+## ⌘K reaches everything (#2279)
+
+Typed in ⌘K: billing, invite, flows, tokens, organisation, notifications, alerts, passkey,
+sessions and spend limit found nothing (only the ask suggestions). `lib/jump.ts` has Billing,
+Invites, New organisation and a project's Notifications (`?settings=services`) now, and an `also`
+field of other words a page is found by ("tokens" for MCP and access, "passkeys" for Account,
+"flows" for a project's Previews), matched but not shown; a page's own name still ranks first.
+
+## ⌘K kept in step (#2281)
+
+`conventions.test.ts` fails on an app route without a parameter that is neither one of `lib/jump.ts`'s
+`PAGES` (exported now) nor in its `NOT_IN_PALETTE` with a reason. On main's pages it listed 16:
+People, Chat identities, Connect a machine, Shared threads, Storage's IAM, accounts and API, and
+the queues' pages, which are ⌘K places now. Left out with why: pages only a link opens (an alert's
+Acknowledge, a preview's note and visit, Deploy to roll, storage's IAM sign-in) and the bots'
+pages (`botJumps`).
+
+## Every tab names what's open (#2283)
+
+Thirty-two pages' titles after their data loads. A project's secrets said "Secrets" without the
+project ("Secrets · shop" now, as its other tabs), Home said "Dashboard" beside its Home heading
+("Home"), and a repo's `/commits` was a 404 (it goes to the default branch's history now, as
+GitHub's does). Every app and repo route sets a title in its `head`, so no rule is needed. iPhone
+safe areas need nothing either: without `viewport-fit=cover` iOS keeps the page inside them.
+
+## Reduced motion, everywhere: honoured
+
+Fifteen pages and five popups with reduced motion on (`/tmp/polish-tour/motion.mjs`,
+`motion-pop.mjs`): no `requestAnimationFrame` loop anywhere (the canvases draw a still frame), and
+the only running animations are `scroll-fade-x` (a scroll-driven fade, no duration) and the New
+project sheet's 150 ms colour fades on its fields (colour, not movement). Nothing to change.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The keyboard again.** The Tab sweep and focus return (`review-1206/focus-real.mjs`,
-   `focus-return.mjs`) last ran on 12-06; many controls changed since (#2197–#2254). Every page,
-   every popup, on the e2e rolld.
+1. **Home says what needs you.** Linear's Inbox gathers what waits on a person; here it's spread
+   out: open alerts in a project's settings, access approvals in the header, unanswered preview
+   notes, bots waiting. Home gets one line each (a count and where to go), only when there is one,
+   from calls it can afford.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

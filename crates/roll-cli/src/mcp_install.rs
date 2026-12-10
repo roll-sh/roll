@@ -3,7 +3,8 @@
 //! token, so nothing secret is written. A file is merged, never replaced: an entry named `roll`
 //! that's there already is left alone (and said so), and anything else in the file stays.
 //! Claude Code is told through its own `claude mcp add`; Cursor, VS Code (1.146's
-//! `~/.copilot/mcp-config.json`) and Codex (`~/.codex/config.toml`) by their files.
+//! `~/.copilot/mcp-config.json`) and Codex (`~/.codex/config.toml`) by their files. In search mode
+//! Claude Code also gets [`CLAUDE_ASK`] in its settings' `permissions.ask`.
 
 use crate::access::Client;
 use serde_json::{Value, json};
@@ -61,13 +62,15 @@ pub fn install(here: &Here<'_>, client: Client, url: &str, dry: bool) -> anyhow:
             if !(here.on_path)("claude") {
                 return Ok(Outcome::Skipped("Claude Code: no claude on PATH".into()));
             }
+            // Search mode's destructive runs ask first, whoever added the server.
+            let asks = if url.contains("tools=search") { claude_asks(&here.home, dry) } else { String::new() };
             if (here.claude)(&["mcp", "get", "roll"]) {
-                return Ok(Outcome::Already("Claude Code has a server named roll (claude mcp remove roll to replace it)".into()));
+                return Ok(Outcome::Already(format!("Claude Code has a server named roll (claude mcp remove roll to replace it){asks}")));
             }
             if !dry && !(here.claude)(&["mcp", "add", "--transport", "http", "--scope", "user", "roll", url]) {
                 anyhow::bail!("claude mcp add failed");
             }
-            Ok(Outcome::Added(format!("Claude Code (claude mcp add --scope user roll {url}; it asks you to sign in)")))
+            Ok(Outcome::Added(format!("Claude Code (claude mcp add --scope user roll {url}; it asks you to sign in){asks}")))
         }
         Client::Cursor | Client::Vscode => json_file(&file(&here.home, client), url, client, &[], dry),
         Client::Codex => codex(&file(&here.home, client), url, &[], dry),
@@ -88,6 +91,47 @@ pub fn file(home: &Path, client: Client) -> PathBuf {
         Client::ClaudeDesktop if cfg!(windows) => std::env::var_os("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from).join("Claude/claude_desktop_config.json"),
         Client::ClaudeDesktop | Client::Json => home.join(".config/Claude/claude_desktop_config.json"),
     }
+}
+
+/// Claude Code's permission rule that asks a person before every run of search mode's
+/// `roll_run_destructive` (docs/mcp.md, "Search mode"). Its permissions go by tool name, not
+/// `destructiveHint`, and an `ask` rule wins over an `allow` one, so "always allow" for roll's other
+/// run tools never covers a delete or a deploy.
+pub const CLAUDE_ASK: &str = "mcp__roll__roll_run_destructive";
+
+/// Claude Code's user settings, where its permission rules are.
+pub fn claude_settings(home: &Path) -> PathBuf {
+    home.join(".claude/settings.json")
+}
+
+/// [`CLAUDE_ASK`] merged into Claude Code's settings (`dry`: only said), what's printed about it.
+/// Every other key and rule stays; a file roll can't read as settings is left as it is.
+fn claude_asks(home: &Path, dry: bool) -> String {
+    let path = claude_settings(home);
+    let by_hand = |why: String| format!("; {why}: add \"{CLAUDE_ASK}\" to its permissions.ask yourself, so Claude Code asks before roll deletes or deploys");
+    let mut doc: Value = match std::fs::read_to_string(&path) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => return by_hand(format!("{} isn't JSON ({e})", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return by_hand(format!("{}: {e}", path.display())),
+    };
+    let Some(ask) = doc.as_object_mut().and_then(|d| d.entry("permissions").or_insert_with(|| json!({})).as_object_mut()).and_then(|p| p.entry("ask").or_insert_with(|| json!([])).as_array_mut()) else {
+        return by_hand(format!("{}'s permissions.ask isn't a list", path.display()));
+    };
+    if ask.iter().any(|r| r == CLAUDE_ASK) {
+        return String::new();
+    }
+    ask.push(json!(CLAUDE_ASK));
+    if !dry {
+        let text = serde_json::to_string_pretty(&doc).map_err(anyhow::Error::from).map(|t| format!("{t}\n"));
+        if let Err(e) = text.and_then(|t| write(&path, &t)) {
+            return by_hand(format!("{}: {e}", path.display()));
+        }
+    }
+    format!("; it asks you before roll_run_destructive ({CLAUDE_ASK} in {}'s permissions.ask)", path.display())
 }
 
 /// A client's own name, for what's printed.
@@ -333,6 +377,8 @@ mod tests {
         std::fs::write(home.join(".cursor/mcp.json"), r#"{"mcpServers": {"other": {"url": "https://x.example/mcp"}}, "keep": 1}"#).unwrap();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(home.join(".codex/config.toml"), "model = \"o5\"\n").unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(claude_settings(&home), r#"{"permissions": {"allow": ["mcp__roll__roll_run"], "ask": ["Bash(rm:*)"]}, "theme": "dark"}"#).unwrap();
         let ran = std::cell::RefCell::new(Vec::new());
         let claude = |args: &[&str]| {
             ran.borrow_mut().push(args.join(" "));
@@ -354,6 +400,10 @@ mod tests {
         let codex: toml::Table = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap().parse().unwrap();
         assert_eq!((codex["model"].as_str(), codex["mcp_servers"]["roll"]["url"].as_str()), (Some("o5"), Some(url)));
         assert!(ran.borrow().iter().any(|r| r == &format!("mcp add --transport http --scope user roll {url}")), "{:?}", ran.borrow());
+        // Claude Code asks before a destructive run, its person's own rules kept; once, however often.
+        install(&here, Client::ClaudeCode, url, false).unwrap();
+        let settings: Value = serde_json::from_str(&std::fs::read_to_string(claude_settings(&home)).unwrap()).unwrap();
+        assert_eq!(settings, json!({ "permissions": { "allow": ["mcp__roll__roll_run"], "ask": ["Bash(rm:*)", CLAUDE_ASK] }, "theme": "dark" }));
 
         // Again: everything's there; the files are as they were.
         let before = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();

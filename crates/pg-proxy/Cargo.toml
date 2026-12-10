@@ -7,9 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+postgres-protocol.workspace = true

@@ -535,12 +535,28 @@ pub fn extension_sql(name: &str) -> String {
 }
 
 /// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
-/// other branches) own here too. The role gets the password's [`scram_verifier`], never the
-/// password itself.
-pub fn role_sql(role: &str, password: &str, others: &[String]) -> String {
+/// other branches) own here too. The role gets the password's [`app_verifier`] (`secret`: the
+/// deployment's), never the password itself.
+pub fn role_sql(role: &str, password: &str, others: &[String], secret: &str) -> String {
     let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
     let others = format!("ARRAY[{}]::text[]", others.iter().map(|o| quote(o)).collect::<Vec<_>>().join(", "));
-    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(&scram_verifier(password))).replace("{others}", &others)
+    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(&app_verifier(role, password, secret))).replace("{others}", &others)
+}
+
+/// A branch's own role's verifier: the same for the same role and password every time it's made
+/// again (a restore, a reset, each deploy's `ensure_app_role`), so the keys the pooled URL holds
+/// for it stay good (docs/postgres/pooled-url.md, decision 2). Its salt is keyed by `secret`, the
+/// deployment's, so it's still one of its own for every role and deployment. A password roll
+/// didn't make (anything but printable ASCII) gets a random salt, as [`scram_verifier`].
+pub fn app_verifier(role: &str, password: &str, secret: &str) -> String {
+    use roll_crypto::hmac::Mac;
+    let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
+    m.update(b"roll app role salt\0");
+    m.update(role.as_bytes());
+    m.update(b"\0");
+    m.update(password.as_bytes());
+    let salt: [u8; 16] = m.finalize().into_bytes()[..16].try_into().unwrap();
+    pg_proxy::scram::verifier(password, &salt).unwrap_or_else(|| scram_verifier(password))
 }
 
 /// A SCRAM-SHA-256 verifier for `password` (RFC 5802/7677:
@@ -556,7 +572,10 @@ mod tests {
     #[test]
     fn a_roles_password_goes_to_postgres_as_a_verifier() {
         let password = crate::ids::new_password();
-        let sql = super::role_sql("br_1", &password, &[]);
+        let sql = super::role_sql("br_1", &password, &[], "deployment-secret");
+        // Made again with the same password, the role keeps its verifier: the pooled URL's keys hold.
+        assert_eq!(super::role_sql("br_1", &password, &[], "deployment-secret"), sql);
+        assert_ne!(super::app_verifier("br_2", &password, "deployment-secret"), super::app_verifier("br_1", &password, "deployment-secret"));
         assert!(!sql.contains(&password));
         let verifier = sql.split("pw text := '").nth(1).and_then(|v| v.split('\'').next()).unwrap();
         let (head, keys) = verifier.split_once('$').and_then(|(m, rest)| Some((m, rest.split_once('$')?))).unwrap();
