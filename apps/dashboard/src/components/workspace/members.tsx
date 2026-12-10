@@ -220,7 +220,7 @@ function MemberRow({
               aria-label={`${m.handle}'s role`}
               value={m.role}
               onChange={(e) => onRole(e.target.value as Role, e.target.value === "developer" ? parseEnvironments(envs) : null)}
-              className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none"
+              className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none focus-visible:border-line-2"
             >
               {ROLES.filter((r) => options.includes(r)).map((r) => (
                 <option key={r} value={r}>
