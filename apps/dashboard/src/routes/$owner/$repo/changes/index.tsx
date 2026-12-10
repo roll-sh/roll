@@ -6,6 +6,7 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { sortChanges, type Change } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { reviewHeadline } from "@/lib/review";
+import { CHANGES_PAGE } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
 
 const FILTERS = [
@@ -17,9 +18,11 @@ const FILTERS = [
 
 /** Changes (≈ pull requests): what agents and people have proposed, and what landed. */
 export const Route = createFileRoute("/$owner/$repo/changes/")({
-  loader: async ({ context: { repo } }) => {
+  // Each tab asks the server for its own states (an older open one was missing past the newest 200).
+  loaderDeps: ({ search }) => ({ tab: (FILTERS.find((f) => f.key === (search as { state?: string }).state) ?? FILTERS[0]).key }),
+  loader: async ({ context: { repo }, deps: { tab } }) => {
     const data = await import("@/lib/repo-data");
-    return data.changes(repo);
+    return data.changes(repo, tab);
   },
   head: ({ match }) => repoHead(match, "Pull requests"),
   component: Changes,
@@ -27,24 +30,25 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
 });
 
 function Changes() {
-  const { full_name: repo, default_branch: main } = Route.useRouteContext().repo;
-  const { state } = Route.useSearch();
-  const { changes, now } = Route.useLoaderData();
-  const filter = FILTERS.find((f) => f.key === state) ?? FILTERS[0];
+  const { full_name: repo, default_branch: main, stats } = Route.useRouteContext().repo;
+  const { tab } = Route.useLoaderDeps();
+  const { changes, capped, now } = Route.useLoaderData();
+  const filter = FILTERS.find((f) => f.key === tab) ?? FILTERS[0];
   const shown = sortChanges(changes.filter(filter.match));
   return (
     <div className="space-y-4">
       <nav className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Filter pull requests">
         {FILTERS.map((f) => {
-          const n = changes.filter(f.match).length;
           const on = f.key === filter.key;
+          // Open's count is the repo's own; another tab's is what it shows, once it's open.
+          const n = f.key === "open" ? stats.open_changes : on ? `${shown.length}${capped ? "+" : ""}` : null;
           return (
             <Link
               key={f.key}
               href={f.key === "open" ? "?" : `?state=${f.key}`}
               className={`rounded-lg px-2.5 py-1 transition ${on ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
             >
-              {f.label} <span className="font-mono text-[11px] text-subtle tabular-nums">{n}</span>
+              {f.label} {n !== null && <span className="font-mono text-[11px] text-subtle tabular-nums">{n}</span>}
             </Link>
           );
         })}
@@ -52,6 +56,11 @@ function Changes() {
           Push any branch but <span className="font-mono">{main}</span> to open a pull request: <span className="font-mono">roll push</span> or <span className="font-mono">git push</span>.
         </p>
       </nav>
+      {capped && (
+        <p className="text-[12px] text-subtle">
+          The newest {CHANGES_PAGE} {filter.key === "all" ? "" : `${filter.label.toLowerCase()} `}pull requests. Open one by its number: <span className="font-mono">/changes/&lt;number&gt;</span>.
+        </p>
+      )}
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">
           {filter.key === "open" ? "Nothing in flight — every pull request has landed or closed." : `No ${filter.label.toLowerCase()} pull requests.`}

@@ -1475,6 +1475,8 @@ fn machines_config_from_the_environment() {
 struct Spaces {
     owners: Mutex<BTreeMap<String, String>>,
     projects: Mutex<BTreeMap<String, String>>,
+    /// Accounts the directory calls roll's own (asked when roll billing is off).
+    roll_own: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl code_control::agents::sandbox::Namespaces for Spaces {
@@ -1483,6 +1485,9 @@ impl code_control::agents::sandbox::Namespaces for Spaces {
     }
     fn project(&self, project: &str) -> Result<Option<String>, String> {
         Ok(self.projects.lock().get(project).cloned())
+    }
+    fn roll_own(&self, account: &str) -> Result<bool, String> {
+        Ok(self.roll_own.lock().contains(account))
     }
 }
 
@@ -1616,6 +1621,25 @@ async fn rolls_own_account_is_held_to_no_sandbox_limit() {
     let acme = b.w.a.code.owner_or_404("acme").unwrap().id;
     b.spaces.owners.lock().insert(acme, "org_acme".into());
     let (status, v) = b.w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "three" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+/// Without roll billing (no Stripe) roll's own account still has no sandbox limit: the directory
+/// says who it is (an admin's own, roll's org), asked on every read; a customer's keeps the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_account_has_no_sandbox_limit_without_billing() {
+    let (w, _, _) = machines_world(|c| c.max_per_owner = 1).await;
+    let spaces = Arc::new(Spaces::default());
+    spaces.owners.lock().insert(w.a.code.owner_or_404("acme").unwrap().id, "usr_admin".into());
+    spaces.roll_own.lock().insert("usr_admin".into());
+    w.a.code.set_sandbox_billing(spaces.clone(), None);
+    w.create(json!({ "name": "one" })).await;
+    w.create(json!({ "name": "two" })).await;
+    let (_, v) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!((v["max"].as_u64(), v["unlimited"].as_bool()), (Some(code_control::agents::store::MAX_MACHINES as u64), Some(true)), "{v}");
+    // No longer an admin: the server's limit holds at once.
+    spaces.roll_own.lock().clear();
+    let (status, v) = w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "three" }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 }
 

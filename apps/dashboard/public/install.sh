@@ -10,11 +10,21 @@
 #
 #   curl -fsSL https://roll.sh/install.sh | sh -s -- --with-rolld
 #
+# Given an install code from "Connect your computer" in the dashboard (`rli_…`, good once for 15
+# minutes), it also connects this computer to roll and keeps the agent running in the background:
+# it exchanges the code for this machine's token (`roll agent login`, kept in
+# ~/.config/roll/agent.json, 0600) and installs the agent as a service of this user, started at
+# login and after a crash (`roll agent service install`: launchd on macOS, systemd on Linux; no sudo):
+#
+#   curl -fsSL https://roll.sh/install.sh | sh -s -- rli_… --api https://your-roll
+#
 # Settings (environment):
 #   ROLL_VERSION        a release tag (`cli-v0.2.0`) or version (`0.2.0`); default: the newest cli-v* release
 #                       that isn't a prerelease or a draft (a prerelease installs only when named here)
 #   ROLL_INSTALL_DIR    where to put `roll` (and `rolld`) (default: ~/.local/bin)
 #   ROLL_INSTALL_ROLLD  1: install `rolld` too, as `--with-rolld` does
+#   ROLL_AGENT_CODE     an install code, as the `rli_…` argument
+#   ROLL_API_URL        the roll to connect to, as `--api`
 #   ROLL_RELEASES       where releases are downloaded from (default: https://github.com/roll-sh/roll/releases)
 #   ROLL_RELEASES_API   where the list of releases is read from (default: GitHub's API for roll-sh/roll); with
 #                       ROLL_VERSION and a mirror in ROLL_RELEASES, it's read only when this is set
@@ -47,12 +57,22 @@ case "$verify" in
   auto | attestation | checksum) ;;
   *) die "ROLL_VERIFY is auto, attestation or checksum, not $verify" ;;
 esac
-for a in "$@"; do
-  case "$a" in
+code=${ROLL_AGENT_CODE:-}
+api=${ROLL_API_URL:-}
+while [ $# -gt 0 ]; do
+  case "$1" in
     --with-rolld) rolld=1 ;;
-    *) die "unknown option $a (the one option is --with-rolld)" ;;
+    --api) [ $# -ge 2 ] || die "--api needs the roll's URL"; api=$2; shift ;;
+    --api=*) api=${1#--api=} ;;
+    rli_*) code=$1 ;;
+    *) die "unknown option $1 (the options are --with-rolld, --api <url>, and an install code rli_… from the dashboard)" ;;
   esac
+  shift
 done
+case "$code" in
+  "" | rli_*) ;;
+  *) die "ROLL_AGENT_CODE isn't an install code (rli_…)" ;;
+esac
 
 fetch() { # url → file
   if command -v curl >/dev/null 2>&1; then
@@ -183,8 +203,22 @@ case ":$PATH:" in
   *":$DIR:"*) ;;
   *) say "$DIR isn't on your PATH: add  export PATH=\"$DIR:\$PATH\"  to your shell's profile" ;;
 esac
-if [ "$rolld" = 0 ]; then
-  say "next: roll agent login, then roll agent up"
+if [ -n "$code" ]; then
+  # The code goes to roll in its environment, never on a command line.
+  set -- "$DIR/roll"
+  [ -z "$api" ] || set -- "$@" --api "$api"
+  say "connecting this computer to roll"
+  ROLL_AGENT_CODE=$code "$@" agent login \
+    || die "couldn't connect this computer: an install code works once, for 15 minutes; copy a fresh command under Connect your computer in the dashboard"
+  if "$@" agent service install; then
+    say "done: installed roll, connected this computer, and the agent runs in the background (at login, and again if it stops)"
+    say "stop it: roll agent service uninstall    remove this computer from roll: roll agent logout"
+  else
+    say "connected, but the background service couldn't be installed (above): run  roll agent up  in a terminal to keep this computer connected"
+    exit 1
+  fi
+elif [ "$rolld" = 0 ]; then
+  say "next: roll agent login, then roll agent service install (or roll agent up in a terminal)"
 else
   say "next: start rolld as https://github.com/$REPO/blob/main/docs/secrets/getting-started.md (step 0) shows"
 fi

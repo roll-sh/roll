@@ -412,6 +412,104 @@ async fn a_machine_token_logs_in_without_a_code() {
     assert!(!e.login.exists());
 }
 
+/// "Connect your computer": the dashboard's install code, given as install.sh gives it
+/// (`ROLL_AGENT_CODE`), becomes this machine's login once; `service install` writes a user unit that
+/// runs this binary's `agent up` with no credential in it (launchd or systemd are fakes on `PATH`
+/// that only log what they're asked), again the same; `logout` takes the service with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_code_logs_in_once_and_the_service_runs_up_without_a_secret() {
+    let e = env().await;
+    let mint = || async { e.req("POST", "/v1/code/agents/acme/install-codes", None).await };
+    let (s, made) = mint().await;
+    assert_eq!(s, 201, "{made}");
+    let (code, machine) = (made["code"].as_str().unwrap().to_string(), made["machine"].as_str().unwrap().to_string());
+
+    // A home of its own, and the service managers as fakes.
+    let home = e.dir.path().join("home-svc");
+    let bin = e.dir.path().join("fakebin");
+    let calls = e.dir.path().join("calls.log");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["launchctl", "systemctl", "loginctl"] {
+        let script = format!("#!/bin/sh\necho \"{tool} $*\" >> {:?}\n", calls.to_str().unwrap());
+        std::fs::write(bin.join(tool), script).unwrap();
+        std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let run = |args: &[&str], code: Option<&str>| {
+        let mut c = e.cmd(args);
+        c.env("HOME", &home).env("PATH", &path).env_remove("XDG_CONFIG_HOME").env_remove("ROLL_AGENT_CODE");
+        if let Some(code) = code {
+            c.env("ROLL_AGENT_CODE", code);
+        }
+        async move { tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap() }
+    };
+
+    let out = run(&["agent", "login"], Some(&code)).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("to acme as"), "{}", String::from_utf8_lossy(&out.stdout));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&e.login).unwrap()).unwrap();
+    assert_eq!((saved["machine"].as_str(), saved["owner"].as_str()), (Some(machine.as_str()), Some("acme")));
+    let token = saved["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("rlm_"));
+    assert_eq!(std::fs::metadata(&e.login).unwrap().permissions().mode() & 0o777, 0o600);
+    // Once.
+    let out = run(&["agent", "login"], Some(&code)).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already used or has expired"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&e.login).unwrap()).unwrap(), saved, "nothing new written");
+
+    let unit = if cfg!(target_os = "macos") { home.join("Library/LaunchAgents/sh.roll.agent.plist") } else { home.join(".config/systemd/user/roll-agent.service") };
+    let out = run(&["agent", "service", "install"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&unit).unwrap();
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_roll")).unwrap();
+    for want in [exe.to_str().unwrap(), "ROLL_AGENT_SERVICE", e.login.to_str().unwrap(), bin.to_str().unwrap()] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    for never in [token.as_str(), code.as_str(), "ROLL_AGENT_TOKEN", "ROLL_AGENT_CODE"] {
+        assert!(!text.contains(never), "{never} in {text}");
+    }
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("<string>agent</string>\n        <string>up</string>"), "{text}");
+        assert!(text.contains("<key>RunAtLoad</key>\n    <true/>") && text.contains("<key>SuccessfulExit</key>\n        <false/>"), "{text}");
+        assert!(text.contains(home.join("Library/Logs/roll/agent.log").to_str().unwrap()), "{text}");
+    } else {
+        assert!(text.contains(&format!("ExecStart=\"{}\" agent up", exe.display())), "{text}");
+        assert!(text.contains("Restart=on-failure") && text.contains("WantedBy=default.target"), "{text}");
+    }
+    let said = std::fs::read_to_string(&calls).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(said.contains(&format!("launchctl bootstrap gui/{} {}", unsafe { libc::getuid() }, unit.display())), "{said}");
+    } else {
+        for want in ["systemctl --user daemon-reload", "systemctl --user enable roll-agent.service", "systemctl --user restart roll-agent.service", "loginctl enable-linger"] {
+            assert!(said.contains(want), "{want} in {said}");
+        }
+    }
+    // Again: the same unit, restarted.
+    let out = run(&["agent", "service", "install"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&unit).unwrap(), text);
+    let out = run(&["--json", "agent", "service", "status"], None).await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["installed"], true, "{v}");
+
+    // A second code on this computer replaces its login: the old machine leaves roll.
+    let (_, made) = mint().await;
+    let out = run(&["agent", "login"], Some(made["code"].as_str().unwrap())).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ids: Vec<Value> = e.machines().await.iter().map(|m| m["id"].clone()).collect();
+    assert_eq!(ids, vec![made["machine"].clone()]);
+
+    // Logout: the machine, the login and the service go.
+    let out = run(&["agent", "logout"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!unit.exists() && !e.login.exists());
+    assert!(e.machines().await.is_empty());
+    let said = std::fs::read_to_string(&calls).unwrap();
+    assert!(said.contains(if cfg!(target_os = "macos") { "launchctl bootout" } else { "systemctl --user disable --now roll-agent.service" }), "{said}");
+}
+
 /// What a sandbox going to sleep does to `roll agent up`: SIGTERM while a run waits on an approval
 /// stops it cleanly with the run still waiting on roll (records sent before it exits), and after the
 /// next start the approval is still answerable: the answer resumes the conversation, the agent's ask

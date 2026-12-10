@@ -58,16 +58,19 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("active");
 
+  // Each filter asks the server for its own states: the newest 200 of every state, filtered here,
+  // left an older open one out of "active".
   useEffect(() => {
     let alive = true;
-    codeApi.changes(repo.full_name).then(
-      (c) => alive && (setChanges(c), setError(null)),
+    const states: (ChangeState | undefined)[] = filter === "all" ? [undefined] : filter === "active" ? ["open", "queued", "conflict"] : [filter];
+    Promise.all(states.map((s) => codeApi.changes(repo.full_name, s))).then(
+      (lists) => alive && (setChanges(lists.flat()), setError(null)),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [repo.full_name, tick]);
+  }, [repo.full_name, tick, filter]);
 
   const shown = sortChanges(
     (changes ?? []).filter((c) =>

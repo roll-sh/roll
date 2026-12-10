@@ -894,36 +894,55 @@ refresh: showing what roll said at 09:41 · Try again"). The review said these p
 when rolld is away, but the shell's line already says that on every page, so the note stays out of
 its way.
 
+## A member isn't told a live database was deleted (#2313)
+
+A signed-in person who isn't roll's admin gets 403 `operator_only` from the data products, and
+the workspace read it as an empty list. A shared project's cards said "Deleted outside this
+project", Home counted them failing, and the products' pages said "Can't reach roll". Every list's
+403 now reads "Admins only" on its cards, and that kind isn't offered to make. Any other failure
+keeps what was read before (the store re-reads every minute since #2296, so one 500 had flipped
+cards to deleted). Each page says "Only roll's admins use Postgres for now". Driven with a
+member's refusals played in the browser: 6 cards "Admins only", none deleted, and the quick bar
+offered Service and Secret only.
+
+## Deletes that can't be undone ask for the name (#2318)
+
+`confirmAction` takes a `word` the person types before its button works. A stream's, a vhost's,
+a queue's with messages and a Postgres branch's delete use it, as every other product's delete
+already asked.
+
+## Unsaved edits ask before they go (#2320)
+
+A service's staged variables (edits, new rows, a paste) outlive a tab or environment switch
+(`lib/drafts.ts`, memory only). While they or any Save bar's changes are unsaved, closing the tab
+asks first.
+
+## Pull requests by tab from the server (#2323)
+
+The repo's Pull requests page and the dashboard's Changes tab asked for the newest 200 of every
+state and filtered here, so past 200 an older open one wasn't in Open while the badge counted it.
+Each tab asks for its own states now (Open: open, queued and in conflict). Open's count is the
+repo's own, and a tab that fills a page says it shows the newest 200.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A member isn't told a live database was deleted.** A signed-in person who isn't an admin gets
-   403 `operator_only` from Postgres, Redis, NoSQL, Streams, storage and queues
-   (`roll-auth`, `MEMBER_PRODUCTS`). The workspace reads that as an empty list, so a shared
-   project's cards say "Deleted outside this project" and Home counts them failing. Their pages say
-   "Can't reach roll". Read a refusal as "Admins only", as services already are, keep the last view
-   on any other error (the store re-reads every minute now), and offer in Add only what the person
-   may make.
-2. **Pull requests past the newest 200.** The list is the newest 200 of every state, filtered in
-   the browser, so an older open one is missing from Open while the badge counts it. Ask per state,
-   page, and search, as GitHub does.
-3. **Unsaved edits ask before they go.** A service's tab or environment switch remounts Variables
-   and drops what was pasted, and settings' Save bars have no guard either. Ask through
-   `confirmAction` on tab, environment and route changes, and on `beforeunload`.
-4. **A stream, a vhost and a queue with messages ask for their name to delete,** as every other
-   product's delete does.
-5. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
+1. **Pull requests page and search, in roll code.** #2323 asks per state, but a tab still shows
+   at most its newest 200, with no older page and no title search. Add `before=<number>` and
+   `q` to `GET …/changes` (docs/code/http-api.md, and code MCP's `list_changes` arguments), then
+   Older and a search box. It needs a Rust build: waiting for 70 GB free (67 at 12:20).
+2. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
    until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
-6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

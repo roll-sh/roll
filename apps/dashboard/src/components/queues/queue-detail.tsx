@@ -97,7 +97,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
   };
 
   const remove = async () => {
-    if (!q || !(await confirmAction(`Delete queue ${q.name}${q.messages ? ` and its ${q.messages.toLocaleString("en-US")} messages` : ""}?`))) return;
+    if (!q || !(await confirmAction(`Delete queue ${q.name}${q.messages ? ` and its ${q.messages.toLocaleString("en-US")} messages` : ""}?`, q.messages ? { word: q.name } : {}))) return;
     const out = await run("delete", () => qapi.deleteQueue(vhost, name));
     if (out !== undefined) navigate({ href: `/dashboard/queues/queues?vhost=${encodeURIComponent(vhost)}` });
   };

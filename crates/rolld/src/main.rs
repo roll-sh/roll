@@ -880,7 +880,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
-        c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone() }), billing.clone());
+        c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone(), orgs: billing_orgs.clone() }), billing.clone());
         let code = c.code.clone();
         workspace.on_event(Box::new(move |e| {
             if e.action == "project.transfer" {
