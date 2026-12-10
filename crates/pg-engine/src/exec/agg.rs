@@ -3090,11 +3090,6 @@ pub struct AggNode {
     /// thousands of times (TPC-H q20: 8,332; made anew each run, +3.5% of the query).
     read_cols: std::cell::OnceCell<Option<Box<[u32]>>>,
     narrow_in: std::cell::OnceCell<Option<std::rc::Rc<NarrowIn>>>,
-    /// The tuple of the Sort PostgreSQL's plan has below this grouping, where it isn't the
-    /// columns the pre-sort holds as they are (`sort_tuple`: a computed key). One for each
-    /// of the two pre-sorts (`run`'s, the streamed grouping's): their keys aren't the same,
-    /// and which one a node sorts through can change between its runs.
-    sort_target: [std::cell::OnceCell<Option<SortTuple>>; 2],
     /// By column of the input: the "less than" a sort on it orders by (`coll_lt`), found
     /// once and kept for the next runs (`lt_of`). Found at every run, a correlated SubPlan's
     /// grouping with an ordered aggregate took 1,200 instructions a run more (+2.5%).
@@ -3127,7 +3122,6 @@ impl AggNode {
             whole_tried: std::cell::Cell::new(false),
             read_cols: std::cell::OnceCell::new(),
             narrow_in: std::cell::OnceCell::new(),
-            sort_target: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
             col_lts: Default::default(),
             narrow: None,
         }
@@ -3782,10 +3776,10 @@ impl AggNode {
                     }
                     ok.then_some(cols)
                 })();
-                let target = self.sort_tuple(0, keys, held.as_deref());
+                let target = self.sort_tuple(0, keys, held.as_deref(), ctx);
                 let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
-                input = super::nodes::sort_all_as(input, keys, types, held, target, counted, ctx)?;
+                input = super::nodes::sort_all_as(input, keys, types, held, target.as_deref(), counted, ctx)?;
             } else if let Some(keys) = presort {
                 let mut rows = Vec::new();
                 while let Some(r) = input.next(ctx)? {
@@ -4890,8 +4884,8 @@ impl AggNode {
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
         let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
         let held = self.sort_held();
-        let target = self.sort_tuple(1, &keys, held.as_deref());
-        let input = super::nodes::sort_all_as(input, &keys, types, held, target, counted, ctx)?;
+        let target = self.sort_tuple(1, &keys, held.as_deref(), ctx);
+        let input = super::nodes::sort_all_as(input, &keys, types, held, target.as_deref(), counted, ctx)?;
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)
         let open = if n == 0 { Some((Vec::new(), self.stream_states(&[], &presorted, ctx)?)) } else { None };
@@ -4965,21 +4959,47 @@ impl AggNode {
     }
 
     /// The tuple of the Sort PostgreSQL's plan has below this grouping, make_group_input_target's
-    /// list: the sort's keys as they are computed (the grouping keys; a presorted aggregate's
-    /// after them), then the columns the aggregates read. A column only a computed key reads
-    /// is none of it, and a tuple of one column is sorted as a datum (`ExtSort::layout`: what
-    /// the tuplesort counts of a tuple, and so where it leaves work_mem). `held`: the columns
-    /// the sort holds (`sort_held`). Kept on the node, for the pre-sort at `site`, in both
-    /// forms the sort may hold its rows in (`run` runs once a row of an enclosing query:
-    /// nothing is built again); None where the list is the held columns as they are, which
-    /// is what the sort counts without it.
-    fn sort_tuple(&self, site: usize, keys: &[SortKey], held: Option<&[usize]>) -> Option<&SortTuple> {
+    /// list: the grouping keys as they are computed, then the columns the aggregates read
+    /// (and a presorted aggregate's computed sort key after those). A column only a computed
+    /// key reads is none of it, and a tuple of one column is sorted as a datum
+    /// (`ExtSort::layout`: what the tuplesort counts of a tuple, and so where it leaves
+    /// work_mem). `held`: the columns the sort holds (`sort_held`).
+    ///
+    /// Made once a statement for the pre-sort at `site` (0: `run`'s, 1: the streamed
+    /// grouping's; their keys aren't the same, and a node can sort through either) and kept
+    /// with the plan node's estimate, in both forms the sort may hold its rows in: a grouping
+    /// in a correlated sub-select runs once a row of the enclosing query, its node made anew
+    /// each time, and builds nothing again. None where every key is a column: the list is
+    /// then the held columns, which is what the sort counts without it.
+    fn sort_tuple(
+        &self,
+        site: usize,
+        keys: &[SortKey],
+        held: Option<&[usize]>,
+        ctx: &ExecCtx,
+    ) -> Option<std::rc::Rc<SortTuple>> {
         use crate::sql::expr::Expr as E;
-        self.sort_target[site]
+        fn bare(mut e: &E) -> &E {
+            while let E::Collate(x, ..) | E::Relabel(x, _) = e {
+                e = x;
+            }
+            e
+        }
+        // (Asked first, and of the keys alone: the usual grouping needs no list, and no
+        // estimate looked up for one.)
+        if keys.iter().all(|k| matches!(bare(&k.expr), E::Col(..))) {
+            return None;
+        }
+        let est = super::pghash::agg_estimate(self.plan.as_ref()?, ctx);
+        est.sort_tuples[site]
             .get_or_init(|| {
                 let held = held?;
+                // (The grouping keys lead the sort's; a presorted aggregate's follow them. A
+                // computed one of those is a junk entry after the columns, as
+                // prepare_sort_from_pathkeys adds it.)
+                let ngroups = self.groups.len().min(keys.len());
                 let mut t: Vec<E> = Vec::new();
-                for k in keys {
+                for k in &keys[..ngroups] {
                     if !t.iter().any(|x| x.same_as(&k.expr)) {
                         t.push(k.expr.clone());
                     }
@@ -4988,21 +5008,25 @@ impl AggNode {
                     for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
                         e.walk(&mut |x| {
                             if let E::Col(i, _) = x
-                                && !t.iter().any(|y| matches!(y, E::Col(j, _) if j == i))
+                                && !t.iter().any(|y| matches!(bare(y), E::Col(j, _) if j == i))
                             {
                                 t.push(x.clone());
                             }
                         });
                     }
                 }
-                let as_held = t.len() == held.len() && t.iter().zip(held).all(|(e, c)| matches!(e, E::Col(j, _) if j == c));
+                for k in &keys[ngroups..] {
+                    if !t.iter().any(|x| bare(x).same_as(bare(&k.expr))) {
+                        t.push(k.expr.clone());
+                    }
+                }
                 // (And over the held rows, the form the sort usually has them in: each column
                 // by its place among `held`, as the sort remaps its keys.)
                 let place = |c: usize| held.iter().position(|h| *h == c).unwrap_or(usize::MAX);
                 let over_held = t.iter().map(|e| e.clone().remap_cols(&place)).collect();
-                (!as_held).then_some((t, over_held))
+                Some(std::rc::Rc::new((t, over_held)))
             })
-            .as_ref()
+            .clone()
     }
 
     /// The columns a Sort below this grouping holds, as make_group_input_target lists them:
