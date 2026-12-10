@@ -120,7 +120,7 @@ impl Apps {
             }
         }
         let (sid, e) = (service.to_string(), env.to_string());
-        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e).ok()))).await?;
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment_if(&sid, &e)?))).await?;
         let row = match row {
             Some(r) => r,
             // Deploying into an environment makes it; never a `pv-` one, which is roll previews' own
@@ -3656,11 +3656,21 @@ impl Apps {
                     log.line(format!("push {sha} not deployed: its check {which} failed"));
                     true
                 }
-                Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed) if self.refuse_paused(&w.service, &w.env).await.is_err() => {
+                Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed | crate::integrations::Ci::PassedAt(_)) if self.refuse_paused(&w.service, &w.env).await.is_err() => {
                     log.line(format!("push {sha} not deployed: its checks passed while the environment is paused"));
                     true
                 }
-                Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed) => {
+                Ok(ci @ (crate::integrations::Ci::None | crate::integrations::Ci::Passed | crate::integrations::Ci::PassedAt(_))) => {
+                    // Checked only as part of a later head that contains it: that head goes out,
+                    // the tree that ran the checks (nothing this service watches changed since, or
+                    // the wait would have moved to that push).
+                    let revision = match ci {
+                        crate::integrations::Ci::PassedAt(head) => {
+                            log.line(format!("push {sha} had no checks of its own: {} contains it and passed, so that commit deploys", &head[..head.len().min(12)]));
+                            head
+                        }
+                        _ => w.sha.clone(),
+                    };
                     let hold = self.hold_for(&w.service, &w.env).await;
                     if let Held::Skip(_, why) = &hold {
                         log.line(format!("push {sha} not deployed: its checks passed, and {why}"));
@@ -3669,7 +3679,7 @@ impl Apps {
                         continue;
                     }
                     log.line(format!("push {sha}'s checks passed: {}", if matches!(hold, Held::Ready) { "built and held for a person to put live" } else { "deploying" }));
-                    let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
+                    let body = hold.body(serde_json::json!({ "revision": revision, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
                     match self.deploy_as(&w.service, &w.env, body, by, None, Some(&key), !git).await {
@@ -3800,7 +3810,8 @@ impl Apps {
                     let Source::Repo { repo, .. } = &svc.source else { continue };
                     let sources = self.deps.sources.clone().ok_or_else(|| Error::Internal("roll code isn't on this node".into()))?;
                     match sources.ci(repo, &l.revision.sha).await {
-                        Ok(crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_)) => {
+                        // (Checked only as part of a later head: the wait's pass deploys that head.)
+                        Ok(crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_) | crate::integrations::Ci::PassedAt(_)) => {
                             let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone(), pusher: None };
                             self.db(move |s| s.wait_for_ci(&w)).await?;
                             self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} waits for its checks", &l.revision.sha[..l.revision.sha.len().min(12)]));

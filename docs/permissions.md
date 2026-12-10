@@ -3066,8 +3066,10 @@ token's, and no MCP tool: wiping someone's credentials is a person's call). In o
 it revokes every live token, `roll login`, OAuth connection and machine client the person owns, and
 what was exchanged from them (each one's secrets gone, `why` on each), and closes every pending
 approval of theirs (each card saying an admin cut its person off), and records when
-(`person_cut_offs`, kept a day: `Store::cut_offs_since`), so products' other nodes end what the
-person opened before it whichever node took the call, one without that product included. Workload tokens aren't touched:
+(`person_cut_offs`, kept a day; a second cut-off moves it on). Other products' nodes read it
+(`Store::cut_offs_since`, roll apps' pass every 30 seconds, from its oldest open shell or command or
+its start, whichever is later) and end what the person opened before it, whichever node took the
+call, one without that product included. Workload tokens aren't touched:
 they end on their own within minutes. Then, outside the write, the hooks rolld registers
 (`Access::on_person_revoked`) end the rest: their sessions on every device (roll accounts' sign out
 everywhere; `sessions: false` keeps them), their own sign-ins to the MCP gateway's upstreams

@@ -172,6 +172,9 @@ pub enum Ci {
     /// failed; a later head that passes decides it). Waited on as `Pending` is.
     Held(String),
     Passed,
+    /// Passed as part of this later commit, which contains it (roll CI checked only that head):
+    /// it's that commit that deploys, the tree that ran the checks, never the push's own.
+    PassedAt(String),
     /// Which failed.
     Failed(String),
 }

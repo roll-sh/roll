@@ -1038,7 +1038,16 @@ CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_pro
 /// before it was given the deployment key keeps opening with it after those ([`Sealer::also_opening`]),
 /// never sealing: a value is sealed with the deployment key when it's next written.
 #[derive(Clone)]
-pub struct Sealer(roll_keyring::Ring<SealerKey>, Option<SealerKey>);
+pub struct Sealer(roll_keyring::Ring<SealerKey>, Option<SealerKey>, Keys);
+
+/// Which other keys open besides the current one (what the reseal may move onto it).
+#[derive(Clone, Copy, Default)]
+struct Keys {
+    /// A rotation's previous key.
+    previous: bool,
+    /// A fleet's next key (`ROLL_SECRET_KEY_NEXT`): this node isn't the rotation's yet.
+    next: bool,
+}
 
 #[derive(Clone)]
 struct SealerKey(Aes256Gcm, [u8; 32]);
@@ -1052,18 +1061,18 @@ impl std::fmt::Debug for Sealer {
 impl Sealer {
     /// One secret alone (a node's own key file).
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
-        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?), None))
+        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?), None, Keys::default()))
     }
 
     /// The deployment key: its current key seals, every one opens.
     pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> anyhow::Result<Sealer> {
-        Ok(Sealer(keys.ring(Sealer::key)?, None))
+        Ok(Sealer(keys.ring(Sealer::key)?, None, Keys { previous: keys.previous().is_some(), next: keys.next().is_some() }))
     }
 
     /// `former` (the node's own key file, from before it had the deployment key) opens too, after
     /// every deployment key; nothing is sealed or signed with it.
     pub fn also_opening(self, former: &str) -> anyhow::Result<Sealer> {
-        Ok(Sealer(self.0, Some(Sealer::key(former)?)))
+        Ok(Sealer(self.0, Some(Sealer::key(former)?), self.2))
     }
 
     fn key(secret: &str) -> anyhow::Result<SealerKey> {
@@ -1096,19 +1105,31 @@ impl Sealer {
 
     /// The current key's id: what it is, never the key (a hash under its own label).
     pub fn key_id(&self) -> String {
-        let id = Sha256::digest([b"roll-apps-key-id:".as_slice(), &self.0.sealing().1].concat());
+        Sealer::id_of(self.0.sealing())
+    }
+
+    fn id_of(k: &SealerKey) -> String {
+        let id = Sha256::digest([b"roll-apps-key-id:".as_slice(), &k.1].concat());
         id[..6].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Whether anything but the current key opens (a rotation's previous or next key, or the
-    /// node's former key file): what [`Store::reseal_page`] moves onto the current one.
-    pub fn rotating(&self) -> bool {
-        let mut n = 0;
-        self.0.any(|_| {
-            n += 1;
+    /// The ids of every key that opens here, the current one first.
+    fn opening_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.0.any(|k| {
+            ids.push(Sealer::id_of(k));
             false
         });
-        n > 1 || self.1.is_some()
+        ids.extend(self.1.as_ref().map(Sealer::id_of));
+        ids
+    }
+
+    /// Whether an older key opens here (a rotation's previous key, or the node's former key file)
+    /// and this node seals with the rotation's new key: what [`Store::reseal_page`] moves onto
+    /// the current one. A node with a next key set hasn't moved yet: it reseals nothing, so it
+    /// never seals a value back under the key that's about to be the previous one.
+    pub fn rotating(&self) -> bool {
+        (self.2.previous || self.1.is_some()) && !self.2.next
     }
 
     /// Whether `sealed` opens with the current key alone.
@@ -2990,6 +3011,16 @@ impl Store {
 
     pub fn all_environments(&self) -> Result<Vec<EnvRow>> {
         Ok(self.db.query(&format!("SELECT {ENV_COLS} FROM environments ORDER BY created_at"), (), env_row)?)
+    }
+
+    /// `env` of `service`, or `None` when the store says there's none. Any other error is one:
+    /// never read as "not there" (a dropped connection would make a live environment look new).
+    pub fn environment_if(&self, service: &str, env: &str) -> Result<Option<EnvRow>> {
+        match self.environment(service, env) {
+            Ok(r) => Ok(Some(r)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn environment(&self, service: &str, env: &str) -> Result<EnvRow> {

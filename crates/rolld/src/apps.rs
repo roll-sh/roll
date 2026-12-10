@@ -488,6 +488,7 @@ impl Sources for CodeSources {
             (Landed::Held(why), _) => Ci::Held(why),
             (_, h @ Ci::Held(_)) => h,
             (Landed::Passed, _) => Ci::Passed,
+            (Landed::Covered(head), _) => Ci::PassedAt(head),
             (Landed::None, theirs) => theirs,
         })
     }

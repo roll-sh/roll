@@ -4292,6 +4292,29 @@ async fn a_password_lets_visitors_in() {
     assert_eq!(send("GET", "/docs", Some(session), None, "203.0.113.5").await.0, StatusCode::UNAUTHORIZED);
 }
 
+/// An existing environment the store can't read for a moment (a dropped connection, a timeout) is
+/// never taken for a new one: its PUT fails, and its running instance and its volume stay. Only
+/// "not found" makes an environment, and only a new one's leftover volume is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_the_store_cant_read_keeps_its_instances_and_volume() {
+    let w = world().await;
+    let (_, t) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = t["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", t["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let volume = apps_control::volume_name(&id, "production");
+    w.fake.put_volume(&volume, b"production's rows");
+    let running = w.fake.instances(&id);
+    assert!(!running.is_empty());
+    let raw = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    let sql = |q: &'static str| raw.write(|c| -> code_sql::Result<()> { c.execute(q, ())?; Ok(()) }).unwrap();
+    sql("ALTER TABLE environments RENAME TO environments_away");
+    let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({}))).await;
+    sql("ALTER TABLE environments_away RENAME TO environments");
+    assert!(st.is_server_error(), "{st} {e}");
+    assert_eq!(w.fake.volume(&volume).as_deref(), Some(&b"production's rows"[..]), "its volume stays");
+    assert_eq!(w.fake.instances(&id), running, "and its instance");
+}
+
 /// A rotated deployment key (docs/secrets.md, "Key rotation"): the reseal moves what roll apps
 /// keeps sealed and never writes again (a deployment's variables as it went live, a registry
 /// login) onto the current key, so the previous one can go; health says when.
@@ -4315,6 +4338,9 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
         let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
         Store::new(db, Sealer::with_keys(&keys).unwrap()).unwrap()
     };
+    // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing.
+    let unmoved = open(DeploymentKeys::new(zeroize::Zeroizing::new(old.into()), None, Some(zeroize::Zeroizing::new(new.into()))).unwrap());
+    assert!(!unmoved.reseal_page().unwrap(), "never seals back under the key about to be the previous one");
     let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
     assert!(!rotated.resealed().unwrap().all, "not yet");
     while rotated.reseal_page().unwrap() {}

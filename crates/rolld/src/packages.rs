@@ -90,8 +90,10 @@ impl apps_control::integrations::Packages for AppsPulls {
             let (owners, service) = (owners.clone(), service.clone());
             move || anyhow::anyhow!("{why}{}", owners.project_note(&service))
         };
-        let Some((full, reference)) = split_image(image) else { return Err(refused()) };
+        let image = image.to_string();
+        // (On the blocking pool: the note reads the apps store and the workspace.)
         tokio::task::spawn_blocking(move || {
+            let Some((full, reference)) = split_image(&image) else { return Err(refused()) };
             let Some((digest, public)) = packages.resolve_image(&full, &reference) else { return Err(refused()) };
             let pinned = format!("{host}/{full}@{digest}");
             if public {

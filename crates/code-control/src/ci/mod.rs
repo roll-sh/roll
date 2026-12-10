@@ -253,6 +253,9 @@ pub enum Landed {
     /// contains it failed. A later head that passes decides it.
     Held(String),
     Passed,
+    /// Passed as part of a later checked head that contains it (the git commit named): its own tree
+    /// never ran its checks, so that head is what goes out.
+    Covered(String),
     /// The check that didn't pass.
     Failed(String),
 }
@@ -269,9 +272,10 @@ impl Code {
     ///
     /// Post-merge runs check the branch's head and coalesce, so a landing can have no run of its
     /// own: a batch's member under its tip, or a landing a newer one replaced while a run was
-    /// going. Such a landing is decided by the heads checked after it that contain it, among the
-    /// newest [`COVERING_RUNS`] records: passed once one of them passed, held while they failed,
-    /// pending until one is decided.
+    /// going (or while roll retried a check it couldn't run). Such a landing is decided by the heads
+    /// checked after it that contain it, among the newest [`COVERING_RUNS`] records: covered by the
+    /// first that passed (that head is what deploys), held while they failed, pending until one is
+    /// decided.
     pub async fn landed_ci(&self, r: &RepoRow, rev: &str) -> crate::Result<Landed> {
         if self.runner.read().is_none() || self.settings(r).await.declared_checks.is_empty() {
             return Ok(Landed::None);
@@ -280,7 +284,13 @@ impl Code {
         let main = || RunFilter { stage: Some(Stage::Main.as_str().into()), limit: COVERING_RUNS, ..Default::default() };
         let own = self.db.ci_runs(&r.id, &RunFilter { changeset: Some(cs_id(&cs)), ..main() })?;
         if !own.is_empty() {
-            return Ok(main_verdict(&own));
+            let verdict = main_verdict(&own);
+            // Pending with nothing queued or running: only checks roll couldn't run, whose retry a
+            // newer landing replaced. The heads after it decide, as for a landing with no records.
+            let going = own.iter().any(|row| matches!(row.status.as_str(), "queued" | "running"));
+            if verdict != Landed::Pending || going {
+                return Ok(verdict);
+            }
         }
         // The heads checked since, oldest first, as far as the newest records reach.
         let rows = self.db.ci_runs(&r.id, &main())?;
@@ -296,9 +306,12 @@ impl Code {
             if !self.store.is_ancestor(&r.id, &cs, &id).unwrap_or(false) {
                 continue;
             }
+            if id == cs {
+                continue;
+            }
             let of: Vec<RunRow> = rows.iter().filter(|row| row.changeset == head).cloned().collect();
             match main_verdict(&of) {
-                Landed::Passed => return Ok(Landed::Passed),
+                Landed::Passed => return Ok(Landed::Covered(self.store.derive_git(&r.id, &id)?.0.hex())),
                 Landed::Failed(check) => {
                     held = Some(format!("it has no post-merge run of its own, and the head checked with it ({}) failed {check}", &id.hex()[..12]));
                 }

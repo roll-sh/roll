@@ -613,10 +613,11 @@ back from `postgres_query` word for word, and a model can't tell roll's words fr
 (Supabase's MCP incident). So every tool whose answer is customer data (`tools::answers_data`: the
 read-only ones in `tools::DATA`, the [metadata-only](#metadata-only) list; `postgres_execute`,
 `nosql_cql` and `redis_command`, which write and answer what they read; and roll apps' figures
-that carry visitors', the app's or authors' text, `tools::OTHERS_TEXT`: `apps_analytics`'s paths
-and `utm_*` strings, `apps_vitals`, `apps_route_stats`, `apps_traces`, `apps_app_metrics` and
-`apps_profiles`' names, `apps_deploy_commits`' messages and `apps_explain_deploy`'s answer, still
-listed on a metadata-only connection) comes back like this
+and records that carry visitors', the app's or authors' text, `tools::OTHERS_TEXT`: the route
+paths and names of `apps_vitals`, `apps_route_stats`, `apps_traces`, `apps_app_metrics` and
+`apps_profiles`, and the commit subjects of `apps_list_deploys`, `apps_service_deploys`,
+`apps_get_deploy` and `apps_wait_deploy`, still listed on a metadata-only connection, which needs
+the figures and the deploy list) comes back like this
 (as Supabase's `execute_sql` does since supabase/mcp #339):
 
 ```text

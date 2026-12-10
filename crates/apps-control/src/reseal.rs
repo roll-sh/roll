@@ -7,18 +7,25 @@
 //! converge record's source, beside the variables and tokens themselves.
 //!
 //! A pass goes over [`COLUMNS`] in pages of [`PAGE`] rows by their keys. Each page is one write:
-//! the cursor (a `state` row) moves and each value is replaced only while it's still the one read
-//! (a value written meanwhile is the current key's already), so nodes take pages in turn and none
-//! is done twice. Sealing needs no I/O, so a write that runs again only seals again. A pass is
-//! recorded with the current key's id ([`Sealer::key_id`]); once one finishes under it, every
-//! value older than the rotation opens with it ([`Store::resealed`]).
+//! the cursor (a `state` row per current key, `apps:reseal:<key id>`) moves and each value is
+//! replaced only while it's still the one read (a value written meanwhile is the current key's
+//! already), so nodes take pages in turn. (Two nodes can do one page under Postgres's read
+//! committed: each value stays right through its compare-and-swap, and only the counts can be
+//! off.) Sealing needs no I/O, so a write that runs again only seals again. Only a node that seals
+//! with the rotation's new key reseals ([`Sealer::rotating`]: an older key opens, no next key is
+//! set). Once a pass under the current key finishes, every value older than the rotation opens
+//! with it ([`Store::resealed`]); one that found values no key opened runs again when the keys
+//! the node opens with change (a key put back).
 
 use super::*;
 
 /// Rows a page reads, of one column.
 pub(crate) const PAGE: i64 = 250;
 
-const CURSOR: &str = "apps:reseal";
+/// The cursor's `state` key, per current key id.
+fn cursor_key(key: &str) -> String {
+    format!("apps:reseal:{key}")
+}
 
 /// A sealed column: its table, the keys a page walks in order, the other columns its associated
 /// data names, and that data from the keys' values then the others'.
@@ -91,6 +98,9 @@ struct Cursor {
     unopened: u64,
     started_at: i64,
     finished_at: Option<i64>,
+    /// The keys the pass opened with ([`Sealer::opening_ids`]).
+    #[serde(default)]
+    opening: Vec<String>,
 }
 
 /// What [`Store::resealed`] says of the current key.
@@ -112,7 +122,7 @@ impl Store {
     /// recorded, there's nothing another key could open: all.
     pub fn resealed(&self) -> Result<Resealed> {
         let key = self.sealer.key_id();
-        let c = self.get_state(CURSOR)?.and_then(|v| serde_json::from_str::<Cursor>(&v).ok()).filter(|c| c.key == key);
+        let c = self.get_state(&cursor_key(&key))?.and_then(|v| serde_json::from_str::<Cursor>(&v).ok());
         Ok(match c {
             Some(c) => Resealed { all: c.finished_at.is_some() && c.unopened == 0, key, resealed: c.resealed, unopened: c.unopened, finished_at: c.finished_at },
             None => Resealed { all: !self.sealer.rotating(), key, resealed: 0, unopened: 0, finished_at: None },
@@ -125,17 +135,23 @@ impl Store {
         if !self.sealer.rotating() {
             return Ok(false);
         }
-        let key = self.sealer.key_id();
+        let (key, opening) = (self.sealer.key_id(), self.sealer.opening_ids());
+        let at = cursor_key(&key);
         let now = code_sql::now_ms();
         self.write(|c| {
-            let kept: Option<String> = c.query_row("SELECT value FROM state WHERE key = ?", [CURSOR], |r| r.get(0)).optional()?;
-            let mut cur = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()).filter(|c| c.key == key).unwrap_or(Cursor { key: key.clone(), started_at: now, ..Default::default() });
+            let kept: Option<String> = c.query_row("SELECT value FROM state WHERE key = ?", [at.as_str()], |r| r.get(0)).optional()?;
+            let fresh = || Cursor { key: key.clone(), started_at: now, opening: opening.clone(), ..Default::default() };
+            let mut cur = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()).unwrap_or_else(fresh);
             if cur.finished_at.is_some() {
-                return Ok(false);
+                // Values no key opened, and a key since put back: once more.
+                if cur.unopened == 0 || cur.opening == opening {
+                    return Ok(false);
+                }
+                cur = fresh();
             }
             let Some(column) = COLUMNS.get(cur.column) else {
                 cur.finished_at = Some(now);
-                put(c, &cur)?;
+                put(c, &at, &cur)?;
                 return Ok(false);
             };
             let rows = page(c, column, cur.after.as_deref())?;
@@ -160,7 +176,7 @@ impl Store {
                 Some(last) if rows.len() as i64 == PAGE => cur.after = Some(last[..column.keys.len()].to_vec()),
                 _ => (cur.column, cur.after) = (cur.column + 1, None),
             }
-            put(c, &cur)?;
+            put(c, &at, &cur)?;
             Ok(true)
         })
     }
@@ -219,8 +235,8 @@ fn page(c: &code_sql::Conn<'_>, column: &Column, after: Option<&[String]>) -> Re
     Ok(c.query(&sql, &args[..], |r| (0..n).map(|i| r.get::<_, String>(i)).collect::<std::result::Result<Vec<_>, _>>())?)
 }
 
-fn put(c: &code_sql::Conn<'_>, cur: &Cursor) -> code_sql::Result<()> {
+fn put(c: &code_sql::Conn<'_>, at: &str, cur: &Cursor) -> code_sql::Result<()> {
     let v = serde_json::to_string(cur).expect("serializes");
-    c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [CURSOR, v.as_str()])?;
+    c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [at, v.as_str()])?;
     Ok(())
 }

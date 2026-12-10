@@ -2244,7 +2244,8 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 /// and explains without seeing a customer's data. roll code's (`code_*`, a fronted set) are in
 /// [`CODE_DATA`]. A test keeps every read-only tool whose name reads like data here or explained.
 pub const DATA: &[&str] = &[
-    "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events", "apps_fetch",
+    "apps_analytics", "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_commits", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events",
+    "apps_explain_deploy", "apps_fetch",
     "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_visitors", "apps_wait_cron_run",
     "nosql_diff",
     "postgres_query",
@@ -2269,13 +2270,15 @@ pub const CODE_DATA: &[&str] = &["code_read_file", "code_search", "code_blame", 
 /// data all the same ([`answers_data`]).
 pub const WRITES_DATA: &[&str] = &["nosql_cql", "postgres_execute", "redis_command"];
 
-/// roll apps' tools whose answer is roll's own figures about a service but carries text that
-/// visitors, the app or a repo's authors wrote: paths and `utm_*` strings (analytics, vitals, route
-/// stats), span, metric and frame names and attributes the app sends (traces, metrics, profiles),
-/// commit messages, and a model's answer over a build log. A metadata-only connection still lists
-/// them (they're counts and timings), but their answers are fenced and mark the grant as
-/// [`DATA`]'s do ([`answers_data`]).
-pub const OTHERS_TEXT: &[&str] = &["apps_analytics", "apps_app_metrics", "apps_deploy_commits", "apps_explain_deploy", "apps_profiles", "apps_route_stats", "apps_traces", "apps_vitals"];
+/// roll apps' tools whose answer is roll's own figures and records about a service but carries text
+/// that visitors, the app or a repo's authors wrote: route paths (vitals, route stats), span, metric
+/// and frame names and attributes the app sends (traces, metrics, profiles), and deploys' commit
+/// subjects (a fork's, on a preview). A metadata-only connection still lists them (it needs the
+/// figures and the deploy list), but their answers are fenced and mark the grant as [`DATA`]'s do
+/// ([`answers_data`]).
+pub const OTHERS_TEXT: &[&str] = &[
+    "apps_app_metrics", "apps_get_deploy", "apps_list_deploys", "apps_profiles", "apps_route_stats", "apps_service_deploys", "apps_traces", "apps_vitals", "apps_wait_deploy",
+];
 
 /// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
 /// [`OTHERS_TEXT`]): what it read comes back inside a per-call boundary (`text::fence`), and marks
@@ -3309,13 +3312,15 @@ mod tests {
             ("search_list_query_rulesets", "rules people set"),
             ("search_get_query_ruleset", "rules people set"),
             ("secrets_suggestions", "which keys a link would fill, never a value"),
-            ("apps_analytics", "counts by page, referrer and country"),
             ("previews_mask_suggestions", "column names to mask"),
             ("previews_visitors", "roll team members who opened it, not the app's users"),
         ];
         let ro = |t: &Tool| t.definition()["annotations"]["readOnlyHint"] == true;
+        // A POST that asks and keeps the answer (it changes nothing the service runs), answering
+        // what it read of a deploy's logs: data, kept from metadata-only connections.
+        const ASKS: &[&str] = &["apps_explain_deploy"];
         for n in DATA {
-            assert!(all().iter().any(|t| t.name == *n && ro(t)), "{n} in DATA isn't a read-only tool");
+            assert!(all().iter().any(|t| t.name == *n && (ro(t) || ASKS.contains(n))), "{n} in DATA isn't a read-only tool");
         }
         for n in WRITES_DATA {
             assert!(all().iter().any(|t| t.name == *n && !ro(t)), "{n} in WRITES_DATA isn't a tool that writes");

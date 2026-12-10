@@ -2641,11 +2641,12 @@ declares, a check roll itself couldn't run pending while it's tried again), and 
 statuses outside CI posts other than roll's deploy statuses (roll apps' own `roll/apps/…`, and
 roll previews' `roll/preview`, which is about a preview environment, not the code). A failure in
 either fails it. Post-merge runs check the branch's head and coalesce, so a queue batch's member
-under its tip, or a landing that came while a run was going and was replaced in its queue, has no
-run of its own: it's decided by the heads checked after it that contain it (among the newest 200
-post-merge records), deployed at its own commit once one of them passes, and held while they fail
-(the bisect of a red head then runs it by itself, and that run decides it; the log says why if the
-hour ends on it)
+under its tip, or a landing that came while a run was going and was replaced in its queue (or whose
+checks roll couldn't run, and whose retry a newer landing replaced), has no verdict of its own: it's
+decided by the heads checked after it that contain it (among the newest 200 post-merge records).
+Once one of them passes, that head's commit deploys, never the landing's own tree, which ran no
+checks (nothing the service watches changed in between, or the wait would have moved to that
+push); while they fail it's held, and the log says why if the hour ends on it
 (`service.rs::a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on`). With no runner on the
 server, no declared checks and no statuses, it deploys at once. One that's pending waits (a
 newer push takes its place, as it would supersede the deploy; `Environment.waiting_for_ci` names

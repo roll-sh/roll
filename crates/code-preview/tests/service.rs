@@ -289,7 +289,8 @@ async fn post_merge_opens_one_broken_main_item_and_closes_it_on_green() {
 /// roll CI's verdict on a landed head, which roll apps' `wait_for_ci` deploys on
 /// (docs/apps/README.md, "Wait for CI"): pending until its post-merge run decides it, then failed
 /// or passed. Asked by the head's git commit, as roll apps asks. A landing whose run a newer one
-/// replaced (it landed while a run was going) is decided by the checked head that contains it.
+/// replaced (it landed while a run was going) is covered by the checked head that contains it,
+/// which is what then deploys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     use code_control::ci::Landed;
@@ -330,12 +331,13 @@ async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     a.land(json!({ "delay": { "content": "0" }, "n": { "content": "4" } })).await;
     let skipped = head(&a);
     a.land(json!({ "n": { "content": "5" } })).await;
+    let covering = head(&a);
     let deadline = Instant::now() + Duration::from_secs(10);
     while of(&a, skipped.clone()).await == Landed::Pending {
         assert!(Instant::now() < deadline, "the covering head's verdict");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(of(&a, skipped.clone()).await, Landed::Passed);
+    assert_eq!(of(&a, skipped.clone()).await, Landed::Covered(covering), "the head that ran the checks is what deploys");
     assert!(!a.main_runs().contains(&"4".to_string()), "decided with no run of its own: {:?}", a.main_runs());
 }
 

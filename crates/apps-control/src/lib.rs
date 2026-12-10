@@ -1496,7 +1496,7 @@ impl Apps {
         let (id, env_s, branch) = (svc.id.clone(), env.to_string(), branch.map(|b| b.map(str::to_string)));
         let ports = self.cfg.ports;
         let (sid, e) = (svc.id.clone(), env.to_string());
-        let new = self.db(move |s| Ok(s.environment(&sid, &e).is_err())).await?;
+        let new = self.db(move |s| s.environment_if(&sid, &e)).await?.is_none();
         // A new environment never starts on an earlier one's files: a volume of its name left
         // behind (its delete couldn't remove it: something still mounted it, or Docker failed)
         // goes first, and while it can't, the environment isn't made.
@@ -3454,7 +3454,7 @@ impl Apps {
             Some(_) => return Err(Error::BadRequest("variables_from is another environment's name".into())),
         };
         let (sid, e) = (service.to_string(), env.to_string());
-        let existed = self.db(move |s| s.environment(&sid, &e)).await.is_ok();
+        let existed = self.db(move |s| s.environment_if(&sid, &e)).await?.is_some();
         let copied = match (&variables_from, existed) {
             (Some(f), false) => {
                 let (sid, f) = (service.to_string(), f.clone());
@@ -3600,7 +3600,7 @@ impl Apps {
             let mut more = 0;
             for (t, _) in self.linked_templates(&svc).await? {
                 let (tid, e) = (t.id.clone(), env.to_string());
-                more += usize::from(self.db(move |s| Ok(s.environment(&tid, &e).is_err())).await?);
+                more += usize::from(self.db(move |s| s.environment_if(&tid, &e)).await?.is_none());
             }
             self.template_preview_room(&svc.project, more).await?;
         }

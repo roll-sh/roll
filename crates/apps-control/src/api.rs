@@ -2278,8 +2278,6 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
         .into_response())
 }
 
-/// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
-/// `known_hosts` (`roll apps ssh-keyscan`).
 /// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
 /// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
 /// many values were moved onto the current one so far.
@@ -2289,6 +2287,8 @@ async fn health(State(apps): S) -> R {
     ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at }))
 }
 
+/// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
+/// `known_hosts` (`roll apps ssh-keyscan`).
 async fn ssh_info(State(apps): S) -> R {
     let key = apps.ssh_host_key().await?;
     ok(crate::ssh::info(&apps, &key))
