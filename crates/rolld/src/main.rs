@@ -184,8 +184,8 @@ struct Args {
     code_hosts_allow_private: Option<bool>,
     /// Where owners' model gateways answer from any computer: `<org>-<four letters>.<host>`
     /// (docs/code/gateway.md, "The public address"), and `roll connect` asks the bare host. Default:
-    /// `https://gateway.<edge domain>` behind the edge, else `http://gateway.localhost:<API port>`.
-    /// Empty: off.
+    /// `https://gateway.<edge domain>` behind the edge (`ROLL_EDGE`), else off: a self-hosted rolld
+    /// serves the address only when it's set. Empty: off.
     #[arg(long, env = "ROLL_CODE_GATEWAY_URL")]
     code_gateway_url: Option<String>,
     /// roll code previews answer on `<change>.<this domain>` (on the API port).
@@ -1589,7 +1589,8 @@ async fn start_code(
         gateway_public_url: match &args.code_gateway_url {
             Some(u) if u.trim().is_empty() => None,
             Some(u) => Some(u.trim().trim_end_matches('/').to_string()),
-            None => Some(format!("http://gateway.localhost:{}", args.api.port())),
+            // Behind the edge `edge::configure` set it; anywhere else it's off until it's set.
+            None => None,
         },
         ..code_control::Config::local(home.to_path_buf())
     };

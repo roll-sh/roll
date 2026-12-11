@@ -1240,12 +1240,13 @@ async fn pool_commands_add_an_account_sealed_to_the_pool_machine() {
     assert!(!printed.iter().any(|l| l.contains(CODE)), "{printed:?}");
 }
 
-/// `roll connect <key>` (docs/code/gateway.md, "The public address"): the key's gateway asked of
-/// roll (a fake `/v1/connect`), then Claude Code's settings, Codex's config, opencode's and the
+/// `roll connect` (docs/code/gateway.md, "The public address"): the key read from stdin (never an
+/// argument), its gateway asked of roll (a fake `/v1/connect`), then Claude Code's settings (a link
+/// to a dotfiles copy here, written through and left a link), Codex's config, opencode's and the
 /// shell's startup file set up, the key only in Claude Code's settings and a 0600 file Codex and
 /// opencode read through an environment variable, never in what's printed. `--undo` puts every
-/// file back as it was, its permissions too, and removes what roll made. A key roll doesn't know
-/// changes nothing.
+/// file back as it was, its permissions too, and removes what roll made, but leaves what was
+/// changed since and says so. A key roll doesn't know changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
     use axum::http::HeaderMap;
@@ -1280,26 +1281,34 @@ async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
         std::fs::create_dir_all(h.join(d)).unwrap();
     }
     let settings = "{\n  \"env\": {\n    \"FOO\": \"1\"\n  },\n  \"model\": \"opus\"\n}\n";
+    std::fs::create_dir_all(h.join("dotfiles")).unwrap();
     let codex = "model = \"o5\"\nmodel_provider = \"openai\"\n\n[mcp_servers.x]\nurl = \"https://x.example\"\n";
     let zshrc = "export A=1\n";
-    std::fs::write(h.join(".claude/settings.json"), settings).unwrap();
-    std::fs::set_permissions(h.join(".claude/settings.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(h.join("dotfiles/claude.json"), settings).unwrap();
+    std::fs::set_permissions(h.join("dotfiles/claude.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(h.join("dotfiles/claude.json"), h.join(".claude/settings.json")).unwrap();
     std::fs::write(h.join(".codex/config.toml"), codex).unwrap();
     std::fs::write(h.join(".zshrc"), zshrc).unwrap();
-    let roll = |args: &[&str]| {
+    let roll_with = |args: &[&str], stdin: &str| {
+        use std::io::Write as _;
         let mut c = Command::new(env!("CARGO_BIN_EXE_roll"));
-        c.args(args).env_clear().env("HOME", h).env("SHELL", "/bin/zsh").env("PATH", "/nonexistent").env("ROLL_GATEWAY_URL", &base).stdin(Stdio::null());
-        c.output().unwrap()
+        c.args(args).env_clear().env("HOME", h).env("SHELL", "/bin/zsh").env("PATH", "/nonexistent").env("ROLL_GATEWAY_URL", &base);
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
     };
+    let roll = |args: &[&str]| roll_with(args, "");
+    let connect = |key: &str| roll_with(&["connect"], &format!("{key}\n"));
 
-    // A key roll doesn't know: nothing changes.
+    // The key is never an argument; one roll doesn't know changes nothing.
+    assert!(!roll(&["connect", &key]).status.success());
     let other = roll_auth::credentials::new_secret("rgk_");
-    let out = roll(&["connect", &other]);
+    let out = connect(&other);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't know this key"), "{out:?}");
     assert_eq!(std::fs::read_to_string(h.join(".claude/settings.json")).unwrap(), settings);
-    assert!(!roll(&["connect", "rgk_not-a-key"]).status.success());
+    assert!(!connect("rgk_not-a-key").status.success());
 
-    let out = roll(&["connect", &key]);
+    let out = connect(&key);
     let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{printed}");
     assert!(!printed.contains(&key), "the key was printed: {printed}");
@@ -1309,6 +1318,8 @@ async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
     assert_eq!((s["env"]["ANTHROPIC_BASE_URL"].as_str(), s["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), s["env"]["FOO"].as_str(), s["model"].as_str()), (Some(base.as_str()), Some(key.as_str()), Some("1"), Some("opus")));
     let mode = |p: &str| std::fs::metadata(h.join(p)).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(".claude/settings.json"), 0o600);
+    assert!(std::fs::symlink_metadata(h.join(".claude/settings.json")).unwrap().file_type().is_symlink(), "still a link");
+    assert_eq!(std::fs::read_to_string(h.join(".roll/connect-backups/.claude%settings.json")).unwrap(), settings, "backed up first");
     let c: toml::Table = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap().parse().unwrap();
     assert_eq!((c["model_provider"].as_str(), c["model"].as_str(), c["mcp_servers"]["x"]["url"].as_str()), (Some("roll"), Some("o5"), Some("https://x.example")));
     let p = &c["model_providers"]["roll"];
@@ -1322,12 +1333,20 @@ async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
     let rc = std::fs::read_to_string(h.join(".zshrc")).unwrap();
     assert!(rc.starts_with(zshrc) && rc.contains(".roll/gateway.env"), "{rc}");
 
-    // Connecting again starts from the files as they were, and undo puts them back.
-    assert!(roll(&["connect", &key]).status.success());
+    // Connecting again starts from the files as they were, and undo puts them back but for what the
+    // person changed since: that stays, and undo says so.
+    assert!(connect(&key).status.success());
     assert_eq!(std::fs::read_to_string(h.join(".zshrc")).unwrap().matches("roll connect >>>").count(), 1);
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    s["env"]["ANTHROPIC_BASE_URL"] = json!("https://my-proxy.example");
+    std::fs::write(h.join(".claude/settings.json"), serde_json::to_string_pretty(&s).unwrap()).unwrap();
     let out = roll(&["connect", "--undo"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(std::fs::read_to_string(h.join(".claude/settings.json")).unwrap(), settings);
+    assert!(said.contains("Left as it is") && said.contains("env.ANTHROPIC_BASE_URL"), "{said}");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    assert_eq!(s, json!({ "env": { "FOO": "1", "ANTHROPIC_BASE_URL": "https://my-proxy.example" }, "model": "opus" }), "the key went, the person's address stayed");
+    assert!(std::fs::symlink_metadata(h.join(".claude/settings.json")).unwrap().file_type().is_symlink());
     assert_eq!(mode(".claude/settings.json"), 0o644);
     assert_eq!(std::fs::read_to_string(h.join(".codex/config.toml")).unwrap(), codex);
     assert_eq!(std::fs::read_to_string(h.join(".zshrc")).unwrap(), zshrc);

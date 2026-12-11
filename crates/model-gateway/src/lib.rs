@@ -37,8 +37,10 @@
 //! - [`subscription`]: sign-ins, accounts, renewal and each provider's requests.
 //! - [`moving`]: the accounts as a move to another machine carries them.
 //! - [`price`]: list prices and cost.
+//! - [`budget`]: a key's tokens a day, reserved while its requests run.
 //! - [`config`]: the standalone config file and its hot reload.
 
+pub mod budget;
 pub mod config;
 pub mod moving;
 pub mod net;
@@ -98,7 +100,8 @@ pub(crate) struct Listing {
 type Ring = VecDeque<(u64, Option<u32>)>;
 
 enum Job {
-    Record(Box<Record>, Vec<agent_proto::ModelPrice>, bool),
+    /// A record, and the reservation it settles (let go once the record is written).
+    Record(Box<Record>, Vec<agent_proto::ModelPrice>, bool, Option<budget::Reserved>),
 }
 
 pub(crate) struct Inner {
@@ -115,6 +118,8 @@ pub(crate) struct Inner {
     /// One refresh of the model lists at a time.
     pub(crate) listing: tokio::sync::Mutex<()>,
     pub(crate) inflight: Arc<tokio::sync::Semaphore>,
+    /// Keys' daily tokens reserved by the requests running now.
+    pub(crate) budgets: Arc<budget::Budgets>,
     recorder: Mutex<Option<(std::sync::mpsc::SyncSender<Job>, std::thread::JoinHandle<()>)>>,
     retention: Arc<AtomicU16>,
     pub(crate) vertex_token_uri: Mutex<Option<String>>,
@@ -176,6 +181,7 @@ impl Gateway {
             models: Mutex::new(HashMap::new()),
             listing: tokio::sync::Mutex::new(()),
             inflight: Arc::new(tokio::sync::Semaphore::new(server::MAX_IN_FLIGHT)),
+            budgets: Arc::default(),
             recorder: Mutex::new(Some((tx, thread))),
             retention,
             vertex_token_uri: Mutex::new(None),
@@ -403,9 +409,11 @@ impl Gateway {
     }
 
     /// Queues a finished request for the store (written off the async path).
-    pub(crate) fn record(&self, record: Record) {
+    /// Writes `record` to the store (off the request's task); `settles` is let go after it's
+    /// written.
+    pub(crate) fn record(&self, record: Record, settles: Option<budget::Reserved>) {
         let live = self.live();
-        let job = Job::Record(Box::new(record), live.settings.prices.clone(), live.settings.log_bodies);
+        let job = Job::Record(Box::new(record), live.settings.prices.clone(), live.settings.log_bodies, settles);
         let recorder = self.inner.recorder.lock().unwrap();
         if let Some((tx, _)) = recorder.as_ref()
             && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(job)
@@ -444,10 +452,11 @@ fn record_loop(store: &store::Store, rx: &std::sync::mpsc::Receiver<Job>, retent
             pruned = Instant::now();
         }
         match rx.recv_timeout(Duration::from_secs(600)) {
-            Ok(Job::Record(record, prices, log_bodies)) => {
+            Ok(Job::Record(record, prices, log_bodies, settles)) => {
                 if let Err(e) = store.record(&record, &prices, log_bodies) {
                     tracing::warn!("gateway: recording a request: {e:#}");
                 }
+                drop(settles);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,

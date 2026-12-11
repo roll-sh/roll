@@ -126,7 +126,7 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
     let (hellos, heard_hello) = tokio::sync::watch::channel(Some(info));
     let ended = if socket.send(text(&welcome)).await.is_ok() {
         super::endpoint_refs::follow(code.clone(), machine.clone(), heard_hello);
-        run(&code, &machine, &mut socket, attached.rx, attached.streams, attached.conn, &attached.close, &hellos).await
+        run(&code, &machine, &mut socket, attached.rx, (attached.streams, attached.public), attached.conn, &attached.close, &hellos).await
     } else {
         End::Gone
     };
@@ -168,7 +168,7 @@ async fn run(
     machine: &MachineRow,
     socket: &mut WebSocket,
     mut rx: tokio::sync::mpsc::Receiver<RelayFrame>,
-    mut streams: tokio::sync::mpsc::Receiver<axum::body::Bytes>,
+    (mut streams, mut public): (tokio::sync::mpsc::Receiver<axum::body::Bytes>, tokio::sync::mpsc::Receiver<axum::body::Bytes>),
     conn: u64,
     close: &Closer,
     hellos: &tokio::sync::watch::Sender<Option<agent_proto::MachineInfo>>,
@@ -269,6 +269,11 @@ async fn run(
                 }
             }
             Some(b) = streams.recv() => {
+                if socket.send(Message::Binary(b)).await.is_err() {
+                    return End::Gone;
+                }
+            }
+            Some(b) = public.recv() => {
                 if socket.send(Message::Binary(b)).await.is_err() {
                     return End::Gone;
                 }

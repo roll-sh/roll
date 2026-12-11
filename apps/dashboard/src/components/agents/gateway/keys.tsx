@@ -38,10 +38,11 @@ export function gatewayDomain(url: string): string {
   }
 }
 
-/** The command that sets up a computer (`key`: with it; else it asks for it). */
-export function connectCommand(url: string, key?: string): string {
+/** The command that sets up a computer. It asks for the key (never an argument: that would put
+ *  the key in the shell's history and the process list). */
+export function connectCommand(url: string): string {
   const domain = gatewayDomain(url);
-  return ["roll connect", ...(domain === DEFAULT_GATEWAY ? [] : [`--gateway ${domain}`]), ...(key ? [key] : [])].join(" ");
+  return ["roll connect", ...(domain === DEFAULT_GATEWAY ? [] : [`--gateway ${domain}`])].join(" ");
 }
 
 const day = (t: number) => new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
@@ -227,7 +228,7 @@ function CopyBox({ label, value, shown, secret, prompt }: { label: string; value
   );
 }
 
-/** Make a key: a name, then the key once, its URL and the one command that sets a computer up. */
+/** Make a key: a name, then the key once, its URL and the command that sets a computer up. */
 function NewKeyDialog({ open, onClose, url }: { open: boolean; onClose: () => void; url: string | undefined }) {
   const { services, owner } = useAgents();
   const [name, setName] = useState("");
@@ -279,7 +280,10 @@ function NewKeyDialog({ open, onClose, url }: { open: boolean; onClose: () => vo
         <div className="space-y-4">
           <CopyBox label="Gateway URL" value={made.url} />
           <CopyBox label="Key · shown once" value={made.key} secret />
-          <CopyBox label="Or set up everything on that computer in one go" value={connectCommand(made.url, made.key)} shown={connectCommand(made.url, `${made.key.slice(0, 14)}…`)} secret prompt />
+          <div className="space-y-1.5">
+            <CopyBox label="Or set up everything on that computer" value={connectCommand(made.url)} prompt />
+            <p className="text-[12px] text-subtle">It asks for the key: paste the one above. It's never on the command line or in the shell's history.</p>
+          </div>
         </div>
       </Dialog>
     );

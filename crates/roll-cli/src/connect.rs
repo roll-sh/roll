@@ -1,6 +1,7 @@
-//! `roll connect <key>`: this computer's coding tools pointed at an owner's model gateway through
-//! its public address (docs/code/gateway.md, "The public address"), with the key the dashboard's
-//! Connect made for it.
+//! `roll connect`: this computer's coding tools pointed at an owner's model gateway through its
+//! public address (docs/code/gateway.md, "The public address"), with the key the dashboard's
+//! Connect made for it. The key is asked for (not shown) or read from stdin, never an argument, so
+//! it stays out of the shell's history and the process list.
 //!
 //! - The key's gateway is asked of roll (`GET <ROLL_GATEWAY_URL>/v1/connect`, the key as a bearer
 //!   token): its address and the key's name. Nothing is changed for a key roll doesn't know.
@@ -12,10 +13,13 @@
 //! - opencode, when it's here: a `roll` provider in `~/.config/opencode/opencode.json` with the
 //!   gateway's Claude models, its key from the same variable.
 //!
-//! Every change is written down (`~/.roll/connect-undo.json`, 0600) before the next, and
-//! `roll connect --undo` puts each one back: a key's earlier value, a file roll made removed, the
-//! rest of every file as it is now. Connecting again undoes the last connect first. The key never
-//! goes on a command line roll runs, in a log, or in an error.
+//! Files are written whole through a new file made readable by its owner only (so a key is never
+//! in a file others can read, even for a moment) and moved into place; a file that's a link is
+//! written through to where it points (the link stays), and a file that was there is copied to
+//! `~/.roll/connect-backups/` first. Every change is written down (`~/.roll/connect-undo.json`,
+//! 0600) before the next, and `roll connect --undo` puts each one back, but only where it's still
+//! what `roll connect` set: anything changed since is left as it is, and said so. Connecting again
+//! undoes the last connect first. The key never goes on a command line, in a log, or in an error.
 
 use anyhow::{Context, bail};
 use clap::Args;
@@ -26,11 +30,8 @@ use zeroize::Zeroizing;
 
 #[derive(Args)]
 pub struct Connect {
-    /// The key Connect in the dashboard made for this computer (`rgk_…`). Left out, or `-`: read
-    /// from stdin, not shown.
-    key: Option<String>,
-    /// Put back everything `roll connect` changed on this computer.
-    #[arg(long, conflicts_with = "key")]
+    /// Put back what `roll connect` changed on this computer (what's been changed since is left).
+    #[arg(long)]
     undo: bool,
     /// Where roll's model gateways are.
     #[arg(long, env = "ROLL_GATEWAY_URL", default_value = "https://gateway.roll.sh", hide_env_values = true)]
@@ -49,23 +50,33 @@ struct Record {
     changes: Vec<Change>,
 }
 
+/// A key path set in a JSON file: what it held before (none: it wasn't there), and the SHA-256 of
+/// what `roll connect` set (so undo can tell it's still that, without keeping the key here).
+#[derive(Serialize, Deserialize)]
+struct Set {
+    keys: Vec<String>,
+    before: Option<Value>,
+    ours: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Change {
-    /// Keys set in a JSON file, each with its value before (none: it wasn't there).
-    Json { path: PathBuf, set: Vec<(Vec<String>, Option<Value>)>, created: bool, mode: Option<u32> },
-    /// Codex's config: `[model_providers.roll]` added, and the top-level `model_provider` line it had.
-    Codex { path: PathBuf, model_provider: Option<String>, created: bool },
-    /// A file roll wrote whole (none before).
-    File { path: PathBuf },
-    /// A marked block in a shell's startup file.
-    Block { path: PathBuf, created: bool },
+    /// Keys set in a JSON file.
+    Json { path: PathBuf, set: Vec<Set>, created: bool, mode: Option<u32> },
+    /// Codex's config: `[model_providers.roll]` added (at `base_url`), and the top-level
+    /// `model_provider` line it had.
+    Codex { path: PathBuf, model_provider: Option<String>, created: bool, base_url: String },
+    /// A file roll wrote whole (none before), the SHA-256 of what it wrote.
+    File { path: PathBuf, ours: String },
+    /// A marked block in a shell's startup file, holding `body`.
+    Block { path: PathBuf, created: bool, body: String },
 }
 
 impl Change {
     fn path(&self) -> &Path {
         match self {
-            Change::Json { path, .. } | Change::Codex { path, .. } | Change::File { path } | Change::Block { path, .. } => path,
+            Change::Json { path, .. } | Change::Codex { path, .. } | Change::File { path, .. } | Change::Block { path, .. } => path,
         }
     }
 }
@@ -88,6 +99,17 @@ impl Here {
     fn record(&self) -> PathBuf {
         self.home.join(".roll/connect-undo.json")
     }
+
+    fn backups(&self) -> PathBuf {
+        self.home.join(".roll/connect-backups")
+    }
+}
+
+/// What an undo did: what it put back, and what it left because it changed since.
+#[derive(Default)]
+pub struct Undone {
+    pub put_back: Vec<String>,
+    pub left: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,23 +121,29 @@ struct Lookup {
 pub async fn run(json_out: bool, c: Connect) -> anyhow::Result<()> {
     let here = Here::from_env()?;
     if c.undo {
-        let lines = undo(&here)?;
+        let u = undo(&here)?;
         if json_out {
-            println!("{}", json!({ "undone": lines }));
-        } else if lines.is_empty() {
+            println!("{}", json!({ "undone": u.put_back, "left": u.left }));
+            return Ok(());
+        }
+        if u.put_back.is_empty() && u.left.is_empty() {
             println!("roll connect changed nothing here.");
-        } else {
+        }
+        if !u.put_back.is_empty() {
             println!("Put back:");
-            for l in &lines {
+            for l in &u.put_back {
+                println!("  {l}");
+            }
+        }
+        if !u.left.is_empty() {
+            println!("Left as it is (changed since roll connect set it):");
+            for l in &u.left {
                 println!("  {l}");
             }
         }
         return Ok(());
     }
-    let key = match c.key.filter(|k| k != "-") {
-        Some(k) => Zeroizing::new(k),
-        None => crate::secrets::read_secret("The gateway key", false)?,
-    };
+    let key = crate::secrets::read_secret("The gateway key (rgk_…, from New key in the gateway's Connect)", false)?;
     let key = Zeroizing::new(key.trim().to_string());
     if !roll_auth::credentials::checksum_ok(&key) || !key.starts_with(roll_auth::credentials::GATEWAY_KEY_PREFIX) {
         bail!("that isn't a roll gateway key (rgk_…, from Connect in the gateway's window): nothing changed");
@@ -174,11 +202,13 @@ async fn claude_models(http: &reqwest::Client, url: &str, key: &str) -> Vec<Stri
 
 /// Sets this computer's tools up for `url` with `key`: what changed, and what was left and why.
 pub fn connect(here: &Here, url: &str, key: &str, models: &[String]) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let (mut changed, mut skipped) = (Vec::new(), Vec::new());
     if here.record().exists() {
-        undo(here)?;
+        for l in undo(here)?.left {
+            skipped.push(format!("left as it is from the last roll connect (changed since): {l}"));
+        }
     }
     let mut record = Record { url: url.to_string(), changes: Vec::new() };
-    let (mut changed, mut skipped) = (Vec::new(), Vec::new());
     let claude = here.home.join(".claude").is_dir() || (here.on_path)("claude");
     let codex = here.home.join(".codex").is_dir() || (here.on_path)("codex");
     let opencode = here.home.join(".config/opencode").is_dir() || (here.on_path)("opencode");
@@ -186,11 +216,11 @@ pub fn connect(here: &Here, url: &str, key: &str, models: &[String]) -> anyhow::
     if claude {
         let path = crate::mcp_install::claude_settings(&here.home);
         let sets = [(vec!["env", "ANTHROPIC_BASE_URL"], json!(url)), (vec!["env", "ANTHROPIC_AUTH_TOKEN"], json!(key))];
-        match json_set(&path, &sets) {
-            Ok(c) => {
+        match json_set(here, &path, &sets) {
+            Ok((c, backup)) => {
                 record.changes.push(c);
                 save(here, &record)?;
-                changed.push(format!("Claude Code ({}: ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN)", path.display()));
+                changed.push(format!("Claude Code ({}: ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN){}", path.display(), backed_up(backup)));
             }
             Err(e) => skipped.push(format!("skipped Claude Code: {e:#}")),
         }
@@ -198,11 +228,11 @@ pub fn connect(here: &Here, url: &str, key: &str, models: &[String]) -> anyhow::
     let needs_env = codex || opencode;
     if codex {
         let path = here.home.join(".codex/config.toml");
-        match codex_set(&path, url) {
-            Ok(c) => {
+        match codex_set(here, &path, url) {
+            Ok((c, backup)) => {
                 record.changes.push(c);
                 save(here, &record)?;
-                changed.push(format!("Codex ({}: [model_providers.roll], model_provider = \"roll\"; its key from {KEY_ENV})", path.display()));
+                changed.push(format!("Codex ({}: [model_providers.roll], model_provider = \"roll\"; its key from {KEY_ENV}){}", path.display(), backed_up(backup)));
             }
             Err(e) => skipped.push(format!("skipped Codex: {e:#}")),
         }
@@ -219,11 +249,11 @@ pub fn connect(here: &Here, url: &str, key: &str, models: &[String]) -> anyhow::
                 "options": { "baseURL": format!("{url}/v1"), "apiKey": format!("{{env:{KEY_ENV}}}") },
                 "models": listed,
             });
-            match json_set(&path, &[(vec!["provider", "roll"], provider)]) {
-                Ok(c) => {
+            match json_set(here, &path, &[(vec!["provider", "roll"], provider)]) {
+                Ok((c, backup)) => {
                     record.changes.push(c);
                     save(here, &record)?;
-                    changed.push(format!("opencode ({}: the roll provider; its key from {KEY_ENV})", path.display()));
+                    changed.push(format!("opencode ({}: the roll provider; its key from {KEY_ENV}){}", path.display(), backed_up(backup)));
                 }
                 Err(e) => skipped.push(format!("skipped opencode: {e:#}")),
             }
@@ -231,13 +261,14 @@ pub fn connect(here: &Here, url: &str, key: &str, models: &[String]) -> anyhow::
     }
     if needs_env && record.changes.iter().any(|c| !c.path().ends_with(".claude/settings.json")) {
         let env = here.home.join(".roll/gateway.env");
-        write_private(&env, &format!("{KEY_ENV}={key}\n"))?;
-        record.changes.push(Change::File { path: env.clone() });
+        let text = Zeroizing::new(format!("{KEY_ENV}={key}\n"));
+        write_file(&env, &text, Mode::Private)?;
+        record.changes.push(Change::File { path: env.clone(), ours: fingerprint(&text) });
         save(here, &record)?;
         changed.push(format!("{} ({KEY_ENV}, readable by you only)", env.display()));
         match shell_block(here) {
-            Ok(Some(c)) => {
-                changed.push(format!("{} (reads {})", c.path().display(), env.display()));
+            Ok(Some((c, backup))) => {
+                changed.push(format!("{} (reads {}){}", c.path().display(), env.display(), backed_up(backup)));
                 record.changes.push(c);
                 save(here, &record)?;
             }
@@ -251,43 +282,107 @@ pub fn connect(here: &Here, url: &str, key: &str, models: &[String]) -> anyhow::
     Ok((changed, skipped))
 }
 
-/// Puts back everything the last `roll connect` changed (newest first): what was put back.
-pub fn undo(here: &Here) -> anyhow::Result<Vec<String>> {
+fn backed_up(backup: Option<PathBuf>) -> String {
+    backup.map(|b| format!(", as it was in {}", b.display())).unwrap_or_default()
+}
+
+/// Puts back what the last `roll connect` changed (newest first), where it's still what roll
+/// connect set: what was put back, and what was left because it changed since.
+pub fn undo(here: &Here) -> anyhow::Result<Undone> {
     let path = here.record();
     let record: Record = match std::fs::read_to_string(&path) {
         Ok(t) => serde_json::from_str(&t).with_context(|| format!("{} isn't roll connect's", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Undone::default()),
         Err(e) => return Err(e.into()),
     };
-    let mut done = Vec::new();
+    let mut u = Undone::default();
     for c in record.changes.iter().rev() {
         let p = c.path().display().to_string();
-        match c {
+        let left = match c {
             Change::Json { path, set, created, mode } => json_unset(path, set, *created, *mode)?,
-            Change::Codex { path, model_provider, created } => codex_unset(path, model_provider.as_deref(), *created)?,
-            Change::File { path } => match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
+            Change::Codex { path, model_provider, created, base_url } => codex_unset(path, model_provider.as_deref(), *created, base_url)?,
+            Change::File { path, ours } => match std::fs::read_to_string(path).map(Zeroizing::new) {
+                Ok(t) if fingerprint(&t) == *ours => {
+                    std::fs::remove_file(path)?;
+                    Vec::new()
+                }
+                Ok(_) => vec![String::new()],
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e.into()),
             },
-            Change::Block { path, created } => block_unset(path, *created)?,
+            Change::Block { path, created, body } => block_unset(path, *created, body)?,
+        };
+        if left.is_empty() {
+            u.put_back.push(p);
+        } else {
+            u.left.extend(left.into_iter().map(|what| if what.is_empty() { p.clone() } else { format!("{p}: {what}") }));
         }
-        done.push(p);
     }
     std::fs::remove_file(&path)?;
-    Ok(done)
+    Ok(u)
 }
 
 fn save(here: &Here, record: &Record) -> anyhow::Result<()> {
-    write_private(&here.record(), &format!("{}\n", serde_json::to_string_pretty(record)?))
+    write_file(&here.record(), &format!("{}\n", serde_json::to_string_pretty(record)?), Mode::Private)
 }
 
-/// A file only its owner reads (created so: never readable by others even for a moment).
-fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// The SHA-256 of what `roll connect` wrote somewhere, hex.
+fn fingerprint(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn value_fingerprint(v: &Value) -> String {
+    fingerprint(&Zeroizing::new(v.to_string()))
+}
+
+/// Who may read a file roll writes.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Its owner only (0600): it holds a key.
+    Private,
+    /// As it was (0644 when it's new).
+    Keep,
+}
+
+/// Where a write to `path` goes: `path`, or where it points when it's a link (the link stays a link).
+/// A link to nothing is refused.
+fn resolved(path: &Path) -> anyhow::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|_| anyhow::anyhow!("{} is a link to a file that isn't there: left as it is", path.display())),
+        _ => Ok(path.to_path_buf()),
     }
-    let tmp = path.with_extension("roll-tmp");
+}
+
+/// Copies `path` as it is (if it's there) to `~/.roll/connect-backups/` (readable by its owner only):
+/// where it went.
+fn back_up(here: &Here, path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let text = match std::fs::read(resolved(path)?) {
+        Ok(t) => Zeroizing::new(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let rel = path.strip_prefix(&here.home).unwrap_or(path);
+    let name: String = rel.to_string_lossy().chars().map(|c| if c == '/' || c == '\\' || c == ':' { '%' } else { c }).collect();
+    let to = here.backups().join(name.trim_start_matches('%'));
+    write_bytes(&to, &text, Mode::Private)?;
+    Ok(Some(to))
+}
+
+/// Writes `text` to `path` (through a link to where it points): a new file, made readable by its
+/// owner only before anything is in it, then given `mode` and moved into place.
+fn write_file(path: &Path, text: &str, mode: Mode) -> anyhow::Result<()> {
+    write_bytes(path, text.as_bytes(), mode)
+}
+
+fn write_bytes(path: &Path, bytes: &[u8], mode: Mode) -> anyhow::Result<()> {
+    let path = resolved(path)?;
+    let dir = path.parent().context("a file with no folder")?;
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().context("a file with no name")?.to_string_lossy().into_owned();
+    let tmp = dir.join(format!(".{name}.roll-tmp"));
     let _ = std::fs::remove_file(&tmp);
+    let was = mode_of(&path);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -295,14 +390,21 @@ fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         o.mode(0o600);
     }
-    {
+    let written = (|| -> anyhow::Result<()> {
         use std::io::Write as _;
         let mut f = o.open(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()?;
+        if let Mode::Keep = mode {
+            set_mode(&tmp, was.unwrap_or(0o644))?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    written
 }
 
 #[cfg(unix)]
@@ -350,8 +452,8 @@ fn object_at<'a>(doc: &'a mut Value, path: &[String]) -> Option<&'a mut serde_js
 }
 
 /// Sets each key path in a JSON file (made if it isn't there), remembering what each held; the file
-/// is then readable by its owner only (it holds the key).
-fn json_set(path: &Path, sets: &[(Vec<&str>, Value)]) -> anyhow::Result<Change> {
+/// is then readable by its owner only (it holds the key). Where the file was backed up.
+fn json_set(here: &Here, path: &Path, sets: &[(Vec<&str>, Value)]) -> anyhow::Result<(Change, Option<PathBuf>)> {
     let existing = read_json(path)?;
     let created = existing.is_none();
     let mut doc = existing.unwrap_or_else(|| json!({}));
@@ -360,20 +462,29 @@ fn json_set(path: &Path, sets: &[(Vec<&str>, Value)]) -> anyhow::Result<Change> 
         let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
         let (last, parents) = keys.split_last().context("an empty key")?;
         let Some(obj) = object_at(&mut doc, parents) else { bail!("{}'s {} isn't an object: left as it is", path.display(), parents.join(".")) };
-        was.push((keys.clone(), obj.insert(last.clone(), value.clone())));
+        let before = obj.insert(last.clone(), value.clone());
+        was.push(Set { keys: keys.clone(), before, ours: value_fingerprint(value) });
     }
     let mode = mode_of(path);
-    crate::mcp_install::write(path, &format!("{}\n", serde_json::to_string_pretty(&doc)?))?;
-    set_mode(path, 0o600)?;
-    Ok(Change::Json { path: path.to_path_buf(), set: was, created, mode })
+    let backup = back_up(here, path)?;
+    write_file(path, &Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(&doc)?)), Mode::Private)?;
+    Ok((Change::Json { path: path.to_path_buf(), set: was, created, mode }, backup))
 }
 
-fn json_unset(path: &Path, set: &[(Vec<String>, Option<Value>)], created: bool, mode: Option<u32>) -> anyhow::Result<()> {
-    let Some(mut doc) = read_json(path)? else { return Ok(()) };
-    for (keys, before) in set.iter().rev() {
-        let Some((last, parents)) = keys.split_last() else { continue };
+/// Puts each key path back where it still holds what roll connect set: the ones left.
+fn json_unset(path: &Path, set: &[Set], created: bool, mode: Option<u32>) -> anyhow::Result<Vec<String>> {
+    let Some(mut doc) = read_json(path)? else { return Ok(Vec::new()) };
+    let mut left = Vec::new();
+    for s in set.iter().rev() {
+        let Some((last, parents)) = s.keys.split_last() else { continue };
         let Some(obj) = object_at(&mut doc, parents) else { continue };
-        match before {
+        if obj.get(last).map(value_fingerprint).as_deref() != Some(s.ours.as_str()) {
+            if obj.contains_key(last) {
+                left.push(s.keys.join("."));
+            }
+            continue;
+        }
+        match &s.before {
             Some(v) => {
                 obj.insert(last.clone(), v.clone());
             }
@@ -392,14 +503,14 @@ fn json_unset(path: &Path, set: &[(Vec<String>, Option<Value>)], created: bool, 
         }
     }
     if created && doc.as_object().is_some_and(|o| o.is_empty()) {
-        std::fs::remove_file(path)?;
-        return Ok(());
+        std::fs::remove_file(resolved(path)?)?;
+        return Ok(left);
     }
-    crate::mcp_install::write(path, &format!("{}\n", serde_json::to_string_pretty(&doc)?))?;
+    write_file(path, &Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(&doc)?)), Mode::Private)?;
     if let Some(m) = mode {
-        set_mode(path, m)?;
+        set_mode(&resolved(path)?, m)?;
     }
-    Ok(())
+    Ok(left)
 }
 
 /// The top-level `model_provider = …` line of a Codex config: (its index, the line).
@@ -418,7 +529,17 @@ fn top_level_line(text: &str, name: &str) -> Option<(usize, String)> {
     None
 }
 
-fn codex_set(path: &Path, url: &str) -> anyhow::Result<Change> {
+/// The `[model_providers.roll]` roll connect writes for `base_url`.
+fn codex_section(base_url: &str) -> toml::Table {
+    let mut t = toml::Table::new();
+    t.insert("name".into(), "roll gateway".into());
+    t.insert("base_url".into(), base_url.into());
+    t.insert("env_key".into(), KEY_ENV.into());
+    t.insert("wire_api".into(), "responses".into());
+    t
+}
+
+fn codex_set(here: &Here, path: &Path, url: &str) -> anyhow::Result<(Change, Option<PathBuf>)> {
     let (text, created) = match std::fs::read_to_string(path) {
         Ok(t) => (t, false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), true),
@@ -444,27 +565,39 @@ fn codex_set(path: &Path, url: &str) -> anyhow::Result<Change> {
     if !next.ends_with('\n') {
         next.push('\n');
     }
-    let section = format!(
-        "\n[model_providers.roll]\nname = \"roll gateway\"\nbase_url = {}\nenv_key = \"{KEY_ENV}\"\nwire_api = \"responses\"\n",
-        toml::Value::String(format!("{url}/v1"))
-    );
+    let base_url = format!("{url}/v1");
+    let s = codex_section(&base_url);
+    let section = format!("\n[model_providers.roll]\nname = {}\nbase_url = {}\nenv_key = {}\nwire_api = {}\n", s["name"], s["base_url"], s["env_key"], s["wire_api"]);
     next.push_str(&section);
     next.parse::<toml::Table>().map_err(|e| anyhow::anyhow!("{} would no longer be TOML ({e}): left as it is", path.display()))?;
-    crate::mcp_install::write(path, &next)?;
-    Ok(Change::Codex { path: path.to_path_buf(), model_provider: before, created })
+    let backup = back_up(here, path)?;
+    write_file(path, &next, Mode::Keep)?;
+    Ok((Change::Codex { path: path.to_path_buf(), model_provider: before, created, base_url }, backup))
 }
 
-fn codex_unset(path: &Path, before: Option<&str>, created: bool) -> anyhow::Result<()> {
+fn codex_unset(path: &Path, before: Option<&str>, created: bool, base_url: &str) -> anyhow::Result<Vec<String>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let Some(mut text) = crate::mcp_install::without_sections(&text, "model_providers", &["roll".to_string()]) else {
-        bail!("{} names [model_providers.roll] in a way roll can't take out: take it out yourself", path.display());
+    let mut left = Vec::new();
+    let parsed: Option<toml::Table> = text.parse().ok();
+    let section = parsed.as_ref().and_then(|t| t.get("model_providers")).and_then(|m| m.get("roll"));
+    let mut text = match section {
+        Some(s) if s.as_table() == Some(&codex_section(base_url)) => match crate::mcp_install::without_sections(&text, "model_providers", &["roll".to_string()]) {
+            Some(t) => t,
+            None => bail!("{} names [model_providers.roll] in a way roll can't take out: take it out yourself", path.display()),
+        },
+        Some(_) => {
+            left.push("[model_providers.roll]".to_string());
+            text
+        }
+        None => text,
     };
     if let Some((i, line)) = top_level_line(&text, "model_provider")
         && line.trim() == "model_provider = \"roll\""
+        && left.is_empty()
     {
         let mut lines: Vec<&str> = text.lines().collect();
         match before {
@@ -477,17 +610,20 @@ fn codex_unset(path: &Path, before: Option<&str>, created: bool) -> anyhow::Resu
         if !text.is_empty() {
             text.push('\n');
         }
+    } else if top_level_line(&text, "model_provider").is_some_and(|(_, l)| l.trim() != "model_provider = \"roll\"") {
+        left.push("model_provider".to_string());
     }
     let text = text.trim_end_matches('\n').to_string();
     if created && text.trim().is_empty() {
-        std::fs::remove_file(path)?;
-        return Ok(());
+        std::fs::remove_file(resolved(path)?)?;
+        return Ok(left);
     }
-    crate::mcp_install::write(path, &format!("{text}\n"))
+    write_file(path, &format!("{text}\n"), Mode::Keep)?;
+    Ok(left)
 }
 
 /// The shell's startup file gets a marked block reading `~/.roll/gateway.env`.
-fn shell_block(here: &Here) -> anyhow::Result<Option<Change>> {
+fn shell_block(here: &Here) -> anyhow::Result<Option<(Change, Option<PathBuf>)>> {
     let (path, body) = match here.shell.as_deref() {
         Some("zsh") => (here.home.join(".zshrc"), "[ -f \"$HOME/.roll/gateway.env\" ] && { set -a; . \"$HOME/.roll/gateway.env\"; set +a; }"),
         Some("bash") => (here.home.join(".bashrc"), "[ -f \"$HOME/.roll/gateway.env\" ] && { set -a; . \"$HOME/.roll/gateway.env\"; set +a; }"),
@@ -503,19 +639,23 @@ fn shell_block(here: &Here) -> anyhow::Result<Option<Change>> {
         Err(e) => return Err(e.into()),
     };
     let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
-    crate::mcp_install::write(&path, &format!("{text}{gap}{BLOCK_START}\n{body}\n{BLOCK_END}\n"))?;
-    Ok(Some(Change::Block { path, created }))
+    let backup = back_up(here, &path)?;
+    write_file(&path, &format!("{text}{gap}{BLOCK_START}\n{body}\n{BLOCK_END}\n"), Mode::Keep)?;
+    Ok(Some((Change::Block { path, created, body: body.to_string() }, backup)))
 }
 
-fn block_unset(path: &Path, created: bool) -> anyhow::Result<()> {
+fn block_unset(path: &Path, created: bool, body: &str) -> anyhow::Result<Vec<String>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let (Some(start), Some(end)) = (text.find(BLOCK_START), text.find(BLOCK_END)) else { return Ok(()) };
+    let (Some(start), Some(end)) = (text.find(BLOCK_START), text.find(BLOCK_END)) else { return Ok(Vec::new()) };
     if end < start {
-        return Ok(());
+        return Ok(Vec::new());
+    }
+    if text[start + BLOCK_START.len()..end].trim() != body {
+        return Ok(vec!["the roll connect block".into()]);
     }
     let after = &text[end + BLOCK_END.len()..];
     let after = after.strip_prefix('\n').unwrap_or(after);
@@ -523,8 +663,9 @@ fn block_unset(path: &Path, created: bool) -> anyhow::Result<()> {
     let head = &text[..start];
     let next = format!("{}{after}", head.strip_suffix('\n').unwrap_or(head));
     if created && next.trim().is_empty() {
-        std::fs::remove_file(path)?;
-        return Ok(());
+        std::fs::remove_file(resolved(path)?)?;
+        return Ok(Vec::new());
     }
-    crate::mcp_install::write(path, &next)
+    write_file(path, &next, Mode::Keep)?;
+    Ok(Vec::new())
 }

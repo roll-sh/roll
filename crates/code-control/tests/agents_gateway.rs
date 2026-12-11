@@ -34,6 +34,8 @@ async fn world() -> World {
     let mut a = common::app_with(|c| {
         c.admin_token = Some(ADMIN.into());
         c.gateway_public_url = Some(PUBLIC.into());
+        // The test server has no peer addresses: sources are named the way a proxy would.
+        c.trust_forwarded_for = true;
     });
     a.router = a.router.clone().layer(axum::middleware::from_fn_with_state(a.code.clone(), code_control::agents::public::route));
     let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), Some(ADMIN)).await;
@@ -696,8 +698,34 @@ async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoke
     assert_eq!(revoking.await.unwrap(), StatusCode::NO_CONTENT);
     assert_eq!(ask(Some(&key), "/v1/messages").await.unwrap().status(), 401);
 
+    // Keys that don't work from one address make its failures wait, never a key that works from
+    // there (one office, one address).
+    let pending = mint("Office");
+    let office = issue(&mut h, "00000000000000a3", "OFFICE").await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+    let from_office = |key: &str| http.post(format!("{at}/v1/messages")).header("x-forwarded-for", "198.51.100.7").bearer_auth(key).body(r#"{"model":"claude-haiku-4-5"}"#);
+    for _ in 0..=code_control::agents::public::FREE_FAILURES {
+        assert_eq!(from_office("rgk_nope").send().await.unwrap().status(), 401);
+    }
+    let r = from_office("rgk_nope").send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().contains_key("retry-after"));
+    let call = tokio::spawn(from_office(&office).send());
+    let stream = loop {
+        match h.recv_any().await {
+            Err(TunnelFrame::Open { stream, .. }) => break stream,
+            Err(TunnelFrame::Window { .. } | TunnelFrame::End { .. } | TunnelFrame::Close { .. }) => continue,
+            other => panic!("expected the office key's request, got {other:?}"),
+        }
+    };
+    h.send_tunnel(&TunnelFrame::Opened { stream }).await;
+    read_request(&mut h, stream).await;
+    h.send_tunnel(&TunnelFrame::Data { stream, bytes: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec() }).await;
+    h.send_tunnel(&TunnelFrame::End { stream }).await;
+    assert_eq!(call.await.unwrap().unwrap().status(), 200);
+
     // The relay never wrote a key down.
-    for k in [&key, &leaked] {
+    for k in [&key, &leaked, &office] {
         assert_eq!(files_holding(w.a.dir.path(), k), Vec::<std::path::PathBuf>::new());
     }
 }

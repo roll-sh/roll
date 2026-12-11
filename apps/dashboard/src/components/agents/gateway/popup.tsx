@@ -14,6 +14,7 @@ import { gatewayOn } from "@/lib/agents-gateway";
 import { useOneClick } from "../model-access";
 import { Menu } from "../menu";
 import { cn } from "../ui";
+import { Connecting } from "../../ui";
 import { DialogSheet, DialogTitle } from "../ui/dialog";
 import { useAgents } from "../use-agents";
 import { gatewayEntries, ManageLine, useGatewayManage } from "./manage";
@@ -208,7 +209,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
             {g.error && <Problem>{g.error}</Problem>}
           </div>
           {plan === undefined ? (
-            <p className="p-6 text-[12.5px] text-subtle">Loading…</p>
+            <div className="p-6"><Connecting shape="lines" rows={3} label="Loading the gateway…" /></div>
           ) : plan === null ? (
             <NoGateway onSetup={() => one.start()} />
           ) : ROWS[tab] ? (

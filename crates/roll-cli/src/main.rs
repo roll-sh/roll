@@ -121,7 +121,7 @@ enum Cmd {
     /// `client add|list|revoke`).
     Gateway(gateway::Gateway),
     /// Point this computer's coding tools (Claude Code, Codex, opencode) at an owner's model
-    /// gateway with the key its Connect made: `roll connect rgk_…`; `--undo` puts it all back.
+    /// gateway with the key its Connect made: `roll connect` asks for it; `--undo` puts it all back.
     Connect(connect::Connect),
     /// Serverless Postgres.
     #[command(subcommand, alias = "pg")]
