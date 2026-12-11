@@ -62,7 +62,10 @@ pub(super) fn tokens_since(db: &Connection, client: &str, from: u64) -> anyhow::
     Ok(from_sql(n))
 }
 
-pub(super) fn report(db: &Connection, from: u64, to: u64, by: UsageBy, bucket: UsageBucket) -> anyhow::Result<UsageReport> {
+pub(super) fn report(db: &Connection, from: u64, to: u64, by: UsageBy, bucket: UsageBucket, clients: &[String]) -> anyhow::Result<UsageReport> {
+    if clients.len() > gateway_limits::USAGE_CLIENTS {
+        anyhow::bail!("usage is narrowed to at most {} client keys", gateway_limits::USAGE_CLIENTS);
+    }
     // `Model` groups by the model that answered (an alias's target), which is what was
     // priced; a request no upstream answered falls back to the model asked for.
     let key = match by {
@@ -79,16 +82,22 @@ pub(super) fn report(db: &Connection, from: u64, to: u64, by: UsageBy, bucket: U
         UsageBucket::Day => DAY,
     };
     // Every hour that overlaps [from, to); the newest buckets first, one more row than the
-    // cap to tell whether it was reached.
+    // cap to tell whether it was reached. A narrowed report names its clients as ?5, ?6, …
+    let only = match clients.len() {
+        0 => String::new(),
+        n => format!(" AND client IN ({})", (5..5 + n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ")),
+    };
     let sql = format!(
         "SELECT (hour / ?1) * ?1 AS at, {key} AS k, sum(requests), sum(errors), sum(input), sum(output),
                 sum(cache_read), sum(cache_write), sum(cost)
-         FROM usage WHERE hour >= ?2 AND hour < ?3
+         FROM usage WHERE hour >= ?2 AND hour < ?3{only}
          GROUP BY at, k ORDER BY at DESC, k LIMIT ?4"
     );
     let mut q = db.prepare_cached(&sql)?;
+    let mut args: Vec<rusqlite::types::Value> = vec![sql_int(size).into(), sql_int(from - from % HOUR).into(), sql_int(to).into(), sql_int(gateway_limits::USAGE_ROWS as u64 + 1).into()];
+    args.extend(clients.iter().map(|c| rusqlite::types::Value::from(c.clone())));
     let mut rows: Vec<UsageRow> = q
-        .query_map(params![sql_int(size), sql_int(from - from % HOUR), sql_int(to), sql_int(gateway_limits::USAGE_ROWS as u64 + 1)], |r| {
+        .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(UsageRow {
                 at: from_sql(r.get(0)?),
                 key: r.get(1)?,

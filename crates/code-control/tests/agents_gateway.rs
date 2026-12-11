@@ -729,3 +729,206 @@ async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoke
         assert_eq!(files_holding(w.a.dir.path(), k), Vec::<std::path::PathBuf>::new());
     }
 }
+
+/// acme's people for "Your model access": ana and bo, members who don't manage it.
+#[derive(Default)]
+struct People {
+    by_user: std::sync::Mutex<std::collections::BTreeMap<String, code_control::Orgs>>,
+}
+
+impl code_control::OrgReach for People {
+    fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
+        Ok(self.by_user.lock().unwrap().get(user).cloned().unwrap_or_default())
+    }
+    fn orgs_of_owner(&self, _code_owner: &str) -> Result<code_control::Orgs, String> {
+        Ok(code_control::Orgs::default())
+    }
+    fn people(&self, _code_owner: &str, _all: bool, _limit: usize) -> Result<code_control::OrgPeople, String> {
+        Ok(code_control::OrgPeople { count: 0, members: vec![] })
+    }
+}
+
+/// ana and bo as acme's members (reading its repos, managing nothing): their roll user ids.
+fn members(w: &World) -> (String, String) {
+    let acme = w.a.code.owner_or_404("acme").unwrap().id;
+    let reach = Arc::new(People::default());
+    let mut ids = vec![];
+    for name in ["ana", "bo"] {
+        let id = w.a.code.create_user_owner(name, &name.to_uppercase()).unwrap().unwrap();
+        let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Read), manages: false };
+        reach.by_user.lock().unwrap().insert(format!("usr_{name}"), code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(acme.clone(), access)]))));
+        ids.push(id);
+    }
+    w.a.code.set_org_reach(reach);
+    (ids[0].clone(), ids[1].clone())
+}
+
+/// A request as `user` (roll code owner `id`), signed in.
+async fn as_person(a: &App, user: &str, id: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+        .unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(id.into()), session: format!("ses_{user}") });
+    let r = a.send(req).await;
+    let s = r.status();
+    let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    (s, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// A gateway host whose hello reports ana's and bo's keys for the public address.
+fn hello_with_keys(ana: &str, bo: &str) -> MachineInfo {
+    let mut v = serde_json::to_value(hello_hosting(1)).unwrap();
+    v["settings"]["gateway"]["clients"] = json!([
+        { "id": "gwc_ana", "name": "ana's laptop", "created_at": 1, "public": true, "last4": "AAAA", "created_by": ana },
+        { "id": "gwc_bo", "name": "bo's desktop", "created_at": 1, "public": true, "last4": "BBBB", "created_by": bo },
+    ]);
+    serde_json::from_value(v).unwrap()
+}
+
+/// The host's `gateway.status`: ana's Claude and bo's ChatGPT, both keys seen.
+fn status_of(ana: &str, bo: &str) -> Reply {
+    Reply::GatewayStatus(
+        serde_json::from_value(json!({
+            "run": { "state": "running", "addresses": [], "since": 1 },
+            "upstreams": [],
+            "clients_seen": [{ "client": "gwc_ana", "at": 5 }, { "client": "gwc_bo", "at": 6 }],
+            "accounts": [
+                { "id": "gwa_ana", "provider": "claude", "email": "ana@acme.dev", "state": "ready", "created_at": 1, "added_by": ana },
+                { "id": "gwa_bo", "provider": "codex", "email": "bo@secret.dev", "label": "Pro", "state": "ready", "created_at": 1, "added_by": bo },
+            ],
+        }))
+        .unwrap(),
+    )
+}
+
+/// Answers the host's `gateway.status` with [`status_of`].
+async fn answer_status(h: &mut Daemon, ana: &str, bo: &str) {
+    let (id, c) = next_command(h).await;
+    assert!(matches!(c, Command::GatewayStatus {}), "not gateway.status: {c:?}");
+    h.send(&DaemonFrame::Reply { id, result: status_of(ana, bo) }).await;
+}
+
+/// "Your model access" (docs/code/gateway.md): a member changes only what they connected. Each
+/// check reads the host's own answer: bo can't remove or see ana's account or sign-in; ana
+/// removes hers, bo pauses his, and the owner (who manages the gateway) removes anyone's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_changes_only_the_accounts_they_connected() {
+    let w = Arc::new(world().await);
+    let (ana, bo) = members(&w);
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello_with_keys(&ana, &bo)).await;
+    assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let base = "/v1/code/agents/acme/gateway";
+    let person = |user: &'static str, id: &str, method: &'static str, path: String, body: Option<Value>| {
+        let (w, id) = (w.clone(), id.to_string());
+        tokio::spawn(async move { as_person(&w.a, user, &id, method, &path, body).await })
+    };
+
+    // bo, on ana's account: refused once the host says whose it is, and nothing else goes out.
+    let pending = person("bo", &bo, "DELETE", format!("{base}/accounts/gwa_ana"), None);
+    answer_status(&mut h, &ana, &bo).await;
+    let (s, v) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let pending = person("bo", &bo, "PATCH", format!("{base}/accounts/gwa_ana"), Some(json!({ "paused": true })));
+    answer_status(&mut h, &ana, &bo).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::FORBIDDEN);
+    // …and on ana's sign-in: it isn't there for him.
+    let pending = person("bo", &bo, "POST", format!("{base}/signins/gws_1/finish"), Some(json!({ "sealed": sealed_box("PASTE") })));
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewaySigninStatus { id: "gws_1".into() });
+    let st = json!({ "id": "gws_1", "state": "waiting", "added_by": ana });
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewaySigninStatus(serde_json::from_value(st).unwrap()) }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::NOT_FOUND);
+
+    // A sign-in bo starts is his, whatever the body says.
+    let pending = person("bo", &bo, "POST", format!("{base}/signins"), Some(json!({ "provider": "claude", "added_by": ana })));
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    let Command::GatewaySigninStart { added_by, .. } = c else { panic!("not gateway.signin.start: {c:?}") };
+    assert_eq!(added_by.as_deref(), Some(bo.as_str()));
+    let started = json!({ "id": "gws_2", "provider": "claude", "flow": "browser", "url": "https://claude.ai/oauth", "expires_at": 9 });
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewaySignin(serde_json::from_value(started).unwrap()) }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+
+    // ana removes hers; bo pauses his.
+    let pending = person("ana", &ana, "DELETE", format!("{base}/accounts/gwa_ana"), None);
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayAccountRemove { account: "gwa_ana".into() });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::NO_CONTENT);
+    let pending = person("bo", &bo, "PATCH", format!("{base}/accounts/gwa_bo"), Some(json!({ "paused": true })));
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayAccountPause { account: "gwa_bo".into(), paused: true });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let (s, v) = pending.await.unwrap();
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("paused")), "{v}");
+
+    // The owner manages the gateway: anyone's.
+    let pending = {
+        let w = w.clone();
+        tokio::spawn(async move { w.req("DELETE", "/v1/code/agents/acme/gateway/accounts/gwa_bo", None, &w.owner).await })
+    };
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayAccountRemove { account: "gwa_bo".into() });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::NO_CONTENT);
+    // An agent's token isn't a person.
+    assert_eq!(w.req("GET", &format!("{base}/me"), None, &w.agent).await.0, StatusCode::FORBIDDEN);
+}
+
+/// "Your model access": a member's page has their accounts, keys and usage in full, and of
+/// everyone else only totals and each account's provider and state: never another person's
+/// email, key or usage. What they used is asked of the host narrowed to their own keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_page_shows_others_only_as_totals() {
+    let w = Arc::new(world().await);
+    let (ana, bo) = members(&w);
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello_with_keys(&ana, &bo)).await;
+    assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let pending = {
+        let (w, ana) = (w.clone(), ana.clone());
+        tokio::spawn(async move { as_person(&w.a, "ana", &ana, "GET", "/v1/code/agents/acme/gateway/me", None).await })
+    };
+    answer_status(&mut h, &ana, &bo).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let row = |key: &str, tokens: u64, cost: u64| json!({ "at": now, "key": key, "requests": 2, "errors": 0, "input_tokens": tokens, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_micros": cost });
+    let mut narrowed = vec![];
+    for _ in 0..4 {
+        let (id, c) = next_command(&mut h).await;
+        let Command::GatewayUsage { from, to, by, clients, .. } = c else { panic!("not gateway.usage: {c:?}") };
+        let rows = match (by, clients.is_empty()) {
+            (agent_proto::UsageBy::Client, true) => vec![row("gwc_ana", 100, 0), row("gwc_bo", 300, 0)],
+            (agent_proto::UsageBy::Account, true) => vec![row("gwa_ana", 100, 0), row("gwa_bo", 300, 0)],
+            (agent_proto::UsageBy::Model, false) => vec![row("claude-sonnet-4-5", 100, 0)],
+            (agent_proto::UsageBy::Account, false) => vec![row("gwa_ana", 90, 0), row("", 10, 7)],
+            other => panic!("not asked: {other:?}"),
+        };
+        if !clients.is_empty() {
+            narrowed.push(clients);
+        }
+        let report = json!({ "by": by, "bucket": "day", "from": from, "to": to, "rows": rows });
+        h.send(&DaemonFrame::Reply { id, result: Reply::GatewayUsage(serde_json::from_value(report).unwrap()) }).await;
+    }
+    assert_eq!(narrowed, vec![vec!["gwc_ana".to_string()]; 2], "what she used is asked of her keys only");
+    let (s, me) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!((me["role"].as_str(), me["manages"].as_bool(), me["person"].as_str()), (Some("member"), Some(false), Some(ana.as_str())), "{me}");
+    assert_eq!(me["accounts"].as_array().map(|a| a.iter().map(|a| a["email"].as_str().unwrap()).collect::<Vec<_>>()), Some(vec!["ana@acme.dev"]));
+    assert_eq!(me["others"], json!([{ "provider": "codex", "state": "ready" }]), "another's account: its provider and state");
+    assert_eq!(me["keys"].as_array().map(|k| k.iter().map(|k| k["id"].as_str().unwrap()).collect::<Vec<_>>()), Some(vec!["gwc_ana"]));
+    assert_eq!(me["keys_seen"], json!([{ "client": "gwc_ana", "at": 5 }]));
+    let u = &me["usage"];
+    assert_eq!((u["tokens"].as_u64(), u["everyone_tokens"].as_u64(), u["requests"].as_u64()), (Some(100), Some(400), Some(2)), "{u}");
+    assert_eq!((u["api_key_cost_micros"].as_u64(), u["models"][0]["key"].as_str()), (Some(7), Some("claude-sonnet-4-5")), "{u}");
+    let page = me.to_string();
+    for theirs in ["bo@secret.dev", "gwa_bo", "gwc_bo", "BBBB", &bo, "Pro"] {
+        assert!(!page.contains(theirs), "{theirs} is bo's: {page}");
+    }
+}

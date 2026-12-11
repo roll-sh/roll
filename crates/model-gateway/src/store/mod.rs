@@ -151,6 +151,9 @@ const MIGRATIONS: &[&str] = &[r"
     DROP TABLE usage;
     ALTER TABLE usage_accounts RENAME TO usage;
     CREATE INDEX usage_client ON usage (client, hour);
+", r"
+    ALTER TABLE accounts ADD COLUMN added_by TEXT;
+    ALTER TABLE accounts ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
 "];
 
 pub struct Store {
@@ -285,8 +288,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn usage(&self, from: u64, to: u64, by: UsageBy, bucket: UsageBucket) -> anyhow::Result<UsageReport> {
-        usage::report(&self.db(), from, to, by, bucket)
+    /// Usage summed by `by`; `clients` narrows it to those client keys' requests (empty: all).
+    pub fn usage(&self, from: u64, to: u64, by: UsageBy, bucket: UsageBucket, clients: &[String]) -> anyhow::Result<UsageReport> {
+        usage::report(&self.db(), from, to, by, bucket, clients)
     }
 
     /// A page of the log, newest first: with `after`, the newest entries with a greater `seq`

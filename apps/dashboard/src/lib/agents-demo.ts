@@ -2594,6 +2594,7 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.signin.status":
       case "gateway.signin.cancel":
       case "gateway.account.remove":
+      case "gateway.account.pause":
       case "gateway.restart":
       case "gateway.export":
       case "gateway.import":

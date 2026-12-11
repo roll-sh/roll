@@ -22,6 +22,11 @@ pub struct MovingAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub tokens: Zeroizing<String>,
+    /// Who connected it (a roll user id), and whether it's paused: it stays theirs, as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 impl std::fmt::Debug for MovingAccount {
@@ -50,14 +55,14 @@ impl Gateway {
                 left.push(MoveLeft { what: named(&a.provider, a.email.as_deref().or(a.label.as_deref())), why: "it was signed out: sign in again".into() });
                 continue;
             }
-            moving.push(MovingAccount { provider: a.provider, label: a.label, email: a.email, key: a.key, tokens: a.tokens });
+            moving.push(MovingAccount { provider: a.provider, label: a.label, email: a.email, key: a.key, tokens: a.tokens, added_by: a.added_by, paused: a.paused });
         }
         Ok((moving, left))
     }
 
     /// Takes moved accounts in beside any here (the same account again replaces its sign-in, as
     /// signing it in again would). How many it took, and what it couldn't with why.
-    pub fn import_accounts(&self, accounts: Vec<MovingAccount>) -> (u32, Vec<MoveLeft>) {
+    pub async fn import_accounts(&self, accounts: Vec<MovingAccount>) -> (u32, Vec<MoveLeft>) {
         let mut took = 0;
         let mut left = Vec::new();
         for a in accounts {
@@ -71,8 +76,13 @@ impl Gateway {
                 continue;
             };
             let signed = Signed { tokens, who: Who { label: a.label, email: a.email, key: a.key } };
-            match self.inner.accounts.add(provider, signed, crate::now_ms()) {
-                Ok(_) => took += 1,
+            match self.inner.accounts.add(provider, signed, crate::now_ms(), a.added_by) {
+                Ok(id) => {
+                    took += 1;
+                    if a.paused && let Err(e) = self.inner.accounts.pause(&id, true).await {
+                        tracing::warn!(account = %id, "gateway: a moved account wasn't paused again: {e:#}");
+                    }
+                }
                 Err(e) => left.push(MoveLeft { what, why: format!("{e:#}") }),
             }
         }

@@ -15,6 +15,7 @@ pub mod lookup;
 pub mod docs;
 pub mod endpoints;
 pub mod gateway;
+pub mod gateway_me;
 pub mod public;
 mod code;
 pub mod endpoint_refs;

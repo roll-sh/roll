@@ -204,7 +204,7 @@ fn usage_rolls_up_by_every_group_in_hours_and_days() {
     let haiku = cost_micros("claude-haiku-4-5", fast.usage, &prices);
     assert_eq!(haiku, 1000);
 
-    let report = |by, bucket| store.usage(T0, T0 + 3 * DAY, by, bucket).unwrap();
+    let report = |by, bucket| store.usage(T0, T0 + 3 * DAY, by, bucket, &[]).unwrap();
     let rows = |by, bucket| report(by, bucket).rows.into_iter().map(|r| (r.at, r.key, r.requests, r.errors, r.cost_micros)).collect::<Vec<_>>();
     let day = |n: u64| T0 + n * DAY;
 
@@ -231,6 +231,12 @@ fn usage_rolls_up_by_every_group_in_hours_and_days() {
     assert_eq!(keys(UsageBy::Thread), [(day(0), "thr_1".into(), 3, 0), (day(0), "thr_2".into(), 1, 0), (day(1), String::new(), 1, 1)]);
     assert_eq!(keys(UsageBy::Upstream), [(day(0), "anthropic".into(), 3, 0), (day(0), "bedrock".into(), 1, 0), (day(1), String::new(), 1, 1)]);
 
+    // Narrowed to some keys (a person's, "Your model access"): only their requests.
+    let narrowed = store.usage(T0, T0 + 3 * DAY, UsageBy::Model, UsageBucket::Day, &["gwc_box".to_string()]).unwrap();
+    assert_eq!(narrowed.rows.iter().map(|r| (r.key.as_str(), r.requests)).collect::<Vec<_>>(), [("claude-haiku-4-5", 1)]);
+    let too_many: Vec<String> = (0..=agent_proto::gateway_limits::USAGE_CLIENTS).map(|n| format!("gwc_{n}")).collect();
+    assert!(store.usage(T0, T0 + DAY, UsageBy::Model, UsageBucket::Day, &too_many).is_err());
+
     // Token sums.
     let r = report(UsageBy::Machine, UsageBucket::Day);
     let laptop_row = r.rows.iter().find(|r| r.key == "mch_laptop").unwrap();
@@ -239,8 +245,8 @@ fn usage_rolls_up_by_every_group_in_hours_and_days() {
     assert_eq!((r.from, r.to, r.by, r.bucket), (T0, T0 + 3 * DAY, UsageBy::Machine, UsageBucket::Day));
 
     // The window: hours overlapping [from, to).
-    assert_eq!(store.usage(at + HOUR + 1, at + DAY, UsageBy::Model, UsageBucket::Hour).unwrap().rows.len(), 1);
-    assert!(store.usage(at + DAY + HOUR, T0 + 3 * DAY, UsageBy::Model, UsageBucket::Hour).unwrap().rows.is_empty());
+    assert_eq!(store.usage(at + HOUR + 1, at + DAY, UsageBy::Model, UsageBucket::Hour, &[]).unwrap().rows.len(), 1);
+    assert!(store.usage(at + DAY + HOUR, T0 + 3 * DAY, UsageBy::Model, UsageBucket::Hour, &[]).unwrap().rows.is_empty());
 }
 
 #[test]
@@ -250,7 +256,7 @@ fn a_usage_report_keeps_the_newest_rows_when_capped() {
     for i in 0..n {
         store.record(&Record { at: T0 + i * HOUR, ..record(0) }, &[], false).unwrap();
     }
-    let r = store.usage(T0, T0 + n * HOUR, UsageBy::Model, UsageBucket::Hour).unwrap();
+    let r = store.usage(T0, T0 + n * HOUR, UsageBy::Model, UsageBucket::Hour, &[]).unwrap();
     assert!(r.truncated);
     assert_eq!(r.rows.len(), gateway_limits::USAGE_ROWS);
     assert_eq!(r.rows.first().unwrap().at, T0 + 10 * HOUR);
@@ -293,7 +299,7 @@ fn cost_is_the_owners_price_first_then_the_list() {
     store.record(&r, &prices, false).unwrap();
     let log = store.log(None, None, 10, false).unwrap();
     assert_eq!(log[0].cost_micros, 7);
-    assert_eq!(store.usage(T0, T0 + DAY, UsageBy::Model, UsageBucket::Day).unwrap().rows[0].cost_micros, 7);
+    assert_eq!(store.usage(T0, T0 + DAY, UsageBy::Model, UsageBucket::Day, &[]).unwrap().rows[0].cost_micros, 7);
 }
 
 #[test]
@@ -390,7 +396,7 @@ fn retention_drops_old_usage_and_log_rows() {
     }
     let now = T0 + 39 * DAY + HOUR;
     store.prune(now, 30).unwrap();
-    let usage = store.usage(0, u64::MAX >> 2, UsageBy::Model, UsageBucket::Day).unwrap();
+    let usage = store.usage(0, u64::MAX >> 2, UsageBy::Model, UsageBucket::Day, &[]).unwrap();
     // Days 9 (its hour starts after now - 30 days) to 39.
     assert_eq!(usage.rows.first().unwrap().at, T0 + 10 * DAY);
     assert_eq!(usage.rows.len(), 30);
@@ -420,7 +426,7 @@ fn the_log_keeps_at_most_100k_rows() {
     assert_eq!(count, 100_000);
     assert_eq!(oldest, Some(T0 + 5));
     // Usage is roll-ups, untouched by the log's cap: one hour's row holds every request.
-    assert_eq!(store.usage(T0, T0 + DAY, UsageBy::Model, UsageBucket::Day).unwrap().rows[0].requests, 100_005);
+    assert_eq!(store.usage(T0, T0 + DAY, UsageBy::Model, UsageBucket::Day, &[]).unwrap().rows[0].requests, 100_005);
 }
 
 const CONFIG: &str = r#"

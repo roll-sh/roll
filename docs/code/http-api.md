@@ -1835,8 +1835,42 @@ POST /v1/code/agents/{owner}/gateway/keys GatewayKeyNew {name, seal_key, limits?
 DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
        Revokes a public key: refused at the address at once, and `gateway.client.revoke` to the host
        now or at its next `hello`. A key that isn't there is revoked already (204). 404 no plan.
-       Every gateway route is Code::manages: 401 anonymous, 403 agent tokens, review apps and other
-       owners; machine tokens are 401.
+       Every gateway route above is Code::manages (401 anonymous, 403 agent tokens, review apps and
+       other owners; machine tokens are 401), except POST and DELETE …/keys, which the owner's
+       people (below) use too, for keys of their own: someone who doesn't manage the gateway makes
+       at most 16 live ones (409) and revokes only one they made (403 another's).
+
+"Your model access" (docs/code/gateway.md): the owner's people (the owner, its org's admins and
+members, signed in; 401 anonymous, 403 agent tokens, bots, review apps and anyone else). A person's
+accounts and keys are the ones they added or made (`added_by`, `created_by`, set by the relay to the
+person asking); whoever manages the gateway acts on anyone's. 404 no plan; 409 the host is gone; a
+daemon's failure as for members.
+
+GET /v1/code/agents/{owner}/gateway/me → GatewayMe {owner, person, name, role: owner|admin|member,
+       manages, host, seal_key?, signins, live, url?, accounts, others: [{provider, state}], keys,
+       keys_seen, usage?: {from, to, tokens, requests, cost_micros, api_key_cost_micros,
+       last_week_requests, everyone_tokens, models: [{key, tokens}], accounts: [{key, tokens}],
+       accounts_tokens}}
+       Their accounts and keys in full (from the host's `gateway.status` and last `hello`), their
+       week from `gateway.usage` (by `client` over two weeks, by `account`, and by `model` and
+       `account` narrowed to their keys with `clients`; models at most 8); of everyone else only
+       totals and each account's provider and state, never an email, key or usage. `live: false`
+       and no `usage` while the host is away.
+POST /v1/code/agents/{owner}/gateway/signins GatewaySigninNew {provider, flow?} → GatewaySignin
+       `gateway.signin.start {provider, flow, added_by: <the person>}` to the host. 409 someone who
+       doesn't manage the gateway with 16 accounts already.
+GET /v1/code/agents/{owner}/gateway/signins/{id} → GatewaySigninStatus {id, state, account?, error?, added_by?}
+DELETE /v1/code/agents/{owner}/gateway/signins/{id} → 204
+POST /v1/code/agents/{owner}/gateway/signins/{id}/finish GatewaySigninPaste {sealed} → GatewaySigninStatus
+       A sign-in's status, cancelled, or finished with the pasted address sealed to the host in the
+       browser (`roll-gateway-signin:<id>`), passed unchanged in `gateway.signin.finish`. Each asks
+       the host's `gateway.signin.status` first: 404 someone else's sign-in (unless they manage the
+       gateway). 400 a box's shape.
+PATCH /v1/code/agents/{owner}/gateway/accounts/{account} GatewayAccountSet {paused} → GatewayAccount
+DELETE /v1/code/agents/{owner}/gateway/accounts/{account} → 204
+       `gateway.account.pause {account, paused}` (it rests, still signed in, or is back in the turn)
+       or `gateway.account.remove {account}` to the host, after its `gateway.status` says whose it is:
+       403 someone else's (unless they manage the gateway), 404 no such account.
 
 POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, command: Command} → Reply
        Forwarded to the machine's daemon; waits up to 30 s for its reply. `id` (1–128 characters) is

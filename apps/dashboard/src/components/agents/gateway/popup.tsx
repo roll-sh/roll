@@ -7,7 +7,7 @@
  * foot says once where requests go out from.
  */
 
-import { ArrowRightLeft, MoreHorizontal, Network, X } from "lucide-react";
+import { ArrowRightLeft, MoreHorizontal, Network, UserRound, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { reachable, type GatewayStatus } from "@/lib/agents-api";
 import { gatewayOn } from "@/lib/agents-gateway";
@@ -22,9 +22,9 @@ import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
 import { ConnectPane } from "./keys";
 import { OverviewPane, UsagePane } from "./panes";
-import { closeGatewayPopup, setGatewayTab, useGatewayPopup, type GatewayTab } from "./popup-state";
+import { closeGatewayPopup, openGatewayMe, setGatewayTab, useGatewayPopup, type GatewayTab } from "./popup-state";
 
-export { closeGatewayPopup, openGatewayPopup, type GatewayTab } from "./popup-state";
+export { closeGatewayPopup, openGatewayMe, openGatewayPopup, type GatewayTab } from "./popup-state";
 
 const setTab = setGatewayTab;
 
@@ -78,7 +78,7 @@ export interface GatewayView extends GatewayState {
 
 function GatewayPopup({ tab }: { tab: GatewayTab }) {
   const g = useGatewayPlan();
-  const { client } = useAgents();
+  const { client, owner } = useAgents();
   const one = useOneClick();
   const manage = useGatewayManage();
   const host = g.host;
@@ -145,6 +145,10 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
         </div>
         {plan && (
           <div className="flex shrink-0 items-center gap-1.5">
+            {/* "Your model access": the same frame, this person's view of it. */}
+            <button type="button" onClick={() => openGatewayMe(owner)} className={smallBtn} title="Your model access: your accounts, keys and usage">
+              <UserRound className="size-3.5" /> You
+            </button>
             <Menu
               label="Move the gateway to…"
               triggerClassName={cn(smallBtn, "max-sm:hidden")}

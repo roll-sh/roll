@@ -467,7 +467,7 @@ async fn usage_and_cost_are_recorded_per_request() {
     assert!(whole.has_body);
     let body = g.gw.log_body(whole.seq).unwrap().unwrap();
     assert!(body.request.contains("\"hi\"") && body.response.contains("hello"));
-    let usage = g.gw.usage(0, u64::MAX / 2, UsageBy::Model, UsageBucket::Day).unwrap();
+    let usage = g.gw.usage(0, u64::MAX / 2, UsageBy::Model, UsageBucket::Day, &[]).unwrap();
     assert_eq!(usage.rows.iter().map(|r| r.requests).sum::<u64>(), 2);
     assert_eq!(usage.rows.iter().map(|r| r.input_tokens).sum::<u64>(), 1012);
 }
@@ -639,7 +639,7 @@ async fn a_keys_limits_hold_and_its_usage_is_its_own() {
     assert!(r.headers().get("retry-after").is_some());
     assert_eq!(mock.seen().iter().filter(|s| s.uri.ends_with("/messages")).count(), 1);
 
-    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day).unwrap();
+    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day, &[]).unwrap();
     assert!(report.rows.iter().any(|r| r.key == client.id && r.input_tokens == 600), "{:?}", report.rows);
     let seen = g.gw.clients().into_iter().find(|c| c.id == client.id).unwrap();
     assert_eq!(seen.tools, ["Claude Code"]);
@@ -707,7 +707,7 @@ async fn a_keys_daily_tokens_hold_in_parallel_and_for_streams_left_early() {
     assert!(left.error.as_deref().is_some_and(|e| e.contains("closed")), "{left:?}");
     assert_eq!(left.input_tokens, body.to_string().len() as u64 / 4);
     assert!(left.output_tokens >= 1, "{left:?}");
-    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day).unwrap();
+    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day, &[]).unwrap();
     assert!(report.rows.iter().any(|r| r.key == client.id && r.input_tokens > 0), "{:?}", report.rows);
 }
 

@@ -197,7 +197,7 @@ async fn the_daemon_hosts_the_gateway_with_sealed_keys() {
         assert!(s.roll_headers.is_empty(), "{:?}", s.roll_headers);
     }
     let usage = loop {
-        let Reply::GatewayUsage(report) = run(&host, Command::GatewayUsage { from: 0, to: u64::MAX / 2, by: UsageBy::Thread, bucket: UsageBucket::Day }).await else { panic!("no usage") };
+        let Reply::GatewayUsage(report) = run(&host, Command::GatewayUsage { from: 0, to: u64::MAX / 2, by: UsageBy::Thread, bucket: UsageBucket::Day, clients: vec![] }).await else { panic!("no usage") };
         if !report.rows.is_empty() {
             break report;
         }
@@ -408,8 +408,8 @@ async fn mock_claude_oauth() -> String {
 
 /// Subscriptions on the host: `gateway.signin.*` needs a gateway here; a browser sign-in's pasted
 /// address opens only with that sign-in's context; the account shows in `hello` and
-/// `gateway.status` (never a token) and adds its provider's upstream; `gateway.account.remove`
-/// signs it out.
+/// `gateway.status` (never a token), as the person's who signed it in, and adds its provider's
+/// upstream; `gateway.account.pause` rests it and `gateway.account.remove` signs it out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_host_signs_subscription_accounts_in() {
     let (upstream, _) = mock_anthropic().await;
@@ -417,7 +417,7 @@ async fn the_host_signs_subscription_accounts_in() {
     let home = tempfile::tempdir().unwrap();
     let host = open(home.path(), vec![FakeProvider::new("claude")]).await;
     let seal_key = host.info().await.seal_key.unwrap();
-    let start = Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None };
+    let start = Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None, added_by: Some("own_ada".into()) };
     assert!(matches!(run(&host, start.clone()).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })), "no gateway here yet");
 
     assert_eq!(run(&host, Command::GatewayConfigure { settings: Box::new(settings(&upstream, free_port().await)) }).await, Reply::Ok);
@@ -432,12 +432,12 @@ async fn the_host_signs_subscription_accounts_in() {
     assert!(matches!(r, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "only this sign-in's box opens: {r:?}");
     let sealed = agent_host::endpoints::seal_with(&seal_key, &agent_host::gateway::signin_context(&s.id), &pasted).unwrap();
     let Reply::GatewaySigninStatus(done) = run(&host, Command::GatewaySigninFinish { id: s.id.clone(), sealed }).await else { panic!("no status") };
-    assert_eq!(done.state, SigninState::Done, "{done:?}");
+    assert_eq!((done.state, done.added_by.as_deref()), (SigninState::Done, Some("own_ada")), "{done:?}");
     let Reply::GatewaySigninStatus(again) = run(&host, Command::GatewaySigninStatus { id: s.id.clone() }).await else { panic!("no status") };
     assert_eq!(again.account, done.account);
 
     let g = wait_gateway(&host, "the account and its upstream", |g| g.accounts.len() == 1 && g.settings.upstream("claude-subscription").is_some()).await;
-    assert_eq!(g.accounts[0].email.as_deref(), Some("ada@example.com"));
+    assert_eq!((g.accounts[0].email.as_deref(), g.accounts[0].added_by.as_deref()), (Some("ada@example.com"), Some("own_ada")));
     assert!(g.signins.contains(&SubscriptionProvider::Codex));
     let Reply::GatewayStatus(status) = run(&host, Command::GatewayStatus {}).await else { panic!("no status") };
     assert_eq!(status.accounts.len(), 1);
@@ -446,6 +446,11 @@ async fn the_host_signs_subscription_accounts_in() {
 
     assert!(matches!(run(&host, Command::GatewaySigninCancel { id: "gws_nope".into() }).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })));
     let account = g.accounts[0].id.clone();
+    let pause = |paused| Command::GatewayAccountPause { account: account.clone(), paused };
+    assert_eq!(run(&host, pause(true)).await, Reply::Ok);
+    wait_gateway(&host, "paused", |g| g.accounts[0].state == agent_proto::AccountState::Paused).await;
+    assert_eq!(run(&host, pause(false)).await, Reply::Ok);
+    wait_gateway(&host, "resumed", |g| g.accounts[0].state == agent_proto::AccountState::Ready).await;
     assert_eq!(run(&host, Command::GatewayAccountRemove { account: account.clone() }).await, Reply::Ok);
     wait_gateway(&host, "signed out", |g| g.accounts.is_empty()).await;
     assert!(matches!(run(&host, Command::GatewayAccountRemove { account }).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })));
@@ -474,7 +479,7 @@ async fn the_gateway_moves_sealed_from_machine_to_machine() {
     let sealed = agent_host::endpoints::seal_with(&old_seal, &agent_host::gateway::upstream_key_context("anthropic"), UPSTREAM_KEY).unwrap();
     assert_eq!(run(&old, Command::GatewayKey { upstream: "anthropic".into(), key: KeyChange::Set { sealed } }).await, Reply::Ok);
     old.hosted_gateway_for_tests().unwrap().set_provider_base_for_tests(Some(oauth));
-    let Reply::GatewaySignin(s) = run(&old, Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None }).await else { panic!("no sign-in") };
+    let Reply::GatewaySignin(s) = run(&old, Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None, added_by: None }).await else { panic!("no sign-in") };
     let state = url::Url::parse(&s.url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
     let pasted = agent_host::endpoints::seal_with(&old_seal, &agent_host::gateway::signin_context(&s.id), &format!("the-code#{state}")).unwrap();
     assert!(matches!(run(&old, Command::GatewaySigninFinish { id: s.id.clone(), sealed: pasted }).await, Reply::GatewaySigninStatus(_)));

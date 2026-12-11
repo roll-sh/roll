@@ -9,7 +9,7 @@
 
 import { MoreHorizontal } from "lucide-react";
 import { useMemo, useState } from "react";
-import { IDENTITY_COLORS, PUBLIC_KEY_CONTEXT, type GatewayClient, type IdentityColor, type KeyLimits } from "@/lib/agents-api";
+import { IDENTITY_COLORS, PUBLIC_KEY_CONTEXT, type GatewayClient, type GatewayKeyMade, type GatewayKeyNew, type IdentityColor, type KeyLimits } from "@/lib/agents-api";
 import { oneTimeKey } from "@/lib/agents-seal";
 import { compact } from "@/lib/agents-gateway";
 import { copyPlain, copySecret } from "@/lib/clipboard";
@@ -133,7 +133,7 @@ export function ConnectPane({ view }: { view: GatewayView }) {
             Public
             <Switch checked={!!pub?.on} disabled={busy || !services?.gateway} onCheckedChange={(on) => void setPublic(on)} aria-label="Its public address answers" />
           </label>
-          <button type="button" disabled={!view.live} onClick={() => setMaking((m) => ({ n: m.n + 1, open: true }))} className={primaryBtn} title={view.live ? undefined : `${view.hostName} makes keys: it isn't connected`}>
+          <button type="button" disabled={!view.live || !services?.gateway} onClick={() => setMaking((m) => ({ n: m.n + 1, open: true }))} className={primaryBtn} title={view.live ? undefined : `${view.hostName} makes keys: it isn't connected`}>
             New key
           </button>
         </div>
@@ -185,13 +185,13 @@ export function ConnectPane({ view }: { view: GatewayView }) {
         <p className="rounded-xl border border-dashed border-line-2 px-4 py-6 text-center text-[12.5px] text-muted">No keys yet. Make one for each person or computer that uses it.</p>
       )}
       <p className="text-[12px] text-subtle">{note ?? "Tokens are this week's. Click a row for its usage and limits."}</p>
-      <NewKeyDialog key={making.n} open={making.open} onClose={() => setMaking((m) => ({ ...m, open: false }))} url={url} />
+      <NewKeyDialog key={making.n} open={making.open} onClose={() => setMaking((m) => ({ ...m, open: false }))} url={url} make={(k) => services!.gateway!.newKey(owner, k)} />
       {limits && <LimitsDialog key={limits.id} open={limitsOpen} client={limits} view={view} tokens={used.get(limits.id) ?? 0} last={seen.get(limits.id)} onClose={() => setLimitsOpen(false)} onExited={() => setLimits(null)} />}
     </div>
   );
 }
 
-function CopyButton({ text, secret = false, label = "Copy" }: { text: string; secret?: boolean; label?: string }) {
+export function CopyButton({ text, secret = false, label = "Copy" }: { text: string; secret?: boolean; label?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -228,22 +228,21 @@ function CopyBox({ label, value, shown, secret, prompt }: { label: string; value
   );
 }
 
-/** Make a key: a name, then the key once, its URL and the command that sets a computer up. */
-function NewKeyDialog({ open, onClose, url }: { open: boolean; onClose: () => void; url: string | undefined }) {
-  const { services, owner } = useAgents();
+/** Make a key: a name, then the key once, its URL and the command that sets a computer up. `make`: the relay's `POST …/gateway/keys`. */
+export function NewKeyDialog({ open, onClose, url, make }: { open: boolean; onClose: () => void; url: string | undefined; make: (key: GatewayKeyNew) => Promise<GatewayKeyMade> }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [made, setMade] = useState<{ name: string; key: string; url: string; limits?: KeyLimits } | null>(null);
   const create = async () => {
     const n = name.trim();
-    if (!n || !services?.gateway) return;
+    if (!n) return;
     setBusy(true);
     setProblem(null);
     try {
       // A key pair for this one answer: the key comes sealed to it and is opened only here.
       const one = await oneTimeKey();
-      const answer = await services.gateway.newKey(owner, { name: n, seal_key: one.public });
+      const answer = await make({ name: n, seal_key: one.public });
       setMade({ name: answer.client.name, key: await one.open(PUBLIC_KEY_CONTEXT, answer.sealed), url: answer.url || url || "", limits: answer.client.limits });
     } catch (e) {
       setProblem(message(e));

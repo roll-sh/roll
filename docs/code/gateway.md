@@ -219,6 +219,40 @@ gateway's computer.
 | Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`): the sign-ins, the members, the log, and the computer, upstreams, routes and options. Never a copy. |
 | Connect | The public address: Public on or off, its URL, and its keys (name, the tools it was used from, its last four, its limits, this week's tokens and when it was last used). New key makes one (see "Keys"); a row opens its usage and limits; ⋯ has Copy setup (`roll connect`, which asks for the key), Limits and Revoke (asked first). |
 
+## Your model access
+
+Everyone who uses the gateway gets a page of their own in the same popup (`components/agents/
+gateway/me.tsx`, loaded when it opens): the owner, its org's admins and its org's members, signed
+in. Its header switches between **You** and **Whole gateway**; only whoever manages the gateway
+sees the switch (a member sees only You). The gateway card's "…" opens Whole gateway for a manager,
+and every way in that's about the person (the account menu's "Your model access", the You button on
+the card and in the popup's header) opens You.
+
+| Part | What it shows |
+|---|---|
+| Header | Their avatar, "Your model access", and who they are on it: name, role and org, and the gateway's computer. |
+| Numbers | Their tokens this week (and their share of everyone's), their requests (against last week), and what that's worth at list prices ("you paid $0" when subscriptions carried it all). |
+| Your accounts | The subscription accounts they connected: provider, name and email, plan, how much of the week's tokens it carried, its state (resting while it cools down, paused). ⋯ has Sign in again, Pause or Resume, Remove. They manage them alone; everyone on the gateway shares them. Connect another is a tile per provider (connected ones say how many), and, for a manager, API key. |
+| Your computers | Their keys for the public address: name, the tools seen, last four, last used. New key makes one ("Keys"); ⋯ has Limits (a member reads them) and Revoke. Then the address, and `roll connect` to set one up. |
+| What you used | This week's models through their keys, each with its maker's mark. |
+| Your limits | What their keys allow, or unlimited for whoever manages the gateway. |
+
+**What's theirs.** Every account and key records who added or made it: `added_by` on an account
+(the host keeps it, `gateway.signin.start {added_by}`), `created_by` on a key (the relay's
+`agent_gateway_keys` and the host). The relay sets it to the person asking, never from a body. A
+person pauses, removes and signs in again only what they connected, and revokes only the keys they
+made; whoever manages the gateway does it to anyone's. Each check reads the host's own answer on the
+request (`gateway.status`, `gateway.signin.status`), never a copy.
+
+**What they see of others.** `GET …/gateway/me` (`GatewayMe`) has their accounts and keys in full
+and their week, asked of the host narrowed to their own keys (`gateway.usage {clients}`); of
+everyone else only totals (everyone's tokens, all accounts' tokens) and each account's provider and
+state. Never another person's email, key or usage, whoever asks: the Whole gateway view is where a
+manager sees those.
+
+**Bounds.** Someone who doesn't manage the gateway connects at most 16 accounts and makes at most 16
+keys; `gateway.usage` narrows to at most 64 keys; the page lists at most 8 models.
+
 ## THE NOTICE
 
 When a machine uses the gateway, every AI request from it goes out from the gateway's computer:
@@ -736,13 +770,14 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.test {upstream?}` | Check one upstream, or all of them |
 | `gateway.remove {}` | Stop, and forget settings, keys, clients and history |
 | `gateway.status {}` | Health of the gateway and its upstreams (query) |
-| `gateway.usage {from, to, by, bucket}` | Usage (query) |
+| `gateway.usage {from, to, by, bucket, clients?}` | Usage (query), narrowed to some keys when `clients` names them (at most 64) |
 | `gateway.log {after?, before?, limit, errors}` | The request log (query) |
 | `gateway.log.body {seq}` | A logged request's bodies (query) |
-| `gateway.signin.start {provider, flow?}` | Start signing a plan's account in on the host (`GatewaySignin`: URL, code) |
+| `gateway.signin.start {provider, flow?, added_by?}` | Start signing a plan's account in on the host (`GatewaySignin`: URL, code), for `added_by` (a roll user id, set by the relay: the person asking) |
 | `gateway.signin.finish {id, sealed}` | A browser sign-in's pasted address, sealed with `roll-gateway-signin:<id>` (`GatewaySigninStatus`) |
 | `gateway.signin.status {id}` | Whether a sign-in finished (query) |
 | `gateway.signin.cancel {id}` | Stop waiting for a sign-in |
+| `gateway.account.pause {account, paused}` | Rest an account (no request goes to it; it stays signed in) or put it back in the turn |
 | `gateway.account.remove {account}` | Sign an account out (its tokens are deleted) |
 | `gateway.restart {}` | Stop it and open it again from what's stored ("Managing it") |
 | `gateway.export {move_id, seal_key}` | Its keys and sign-ins sealed to `seal_key` with `roll-gateway-move:<move_id>` (`gateway_exported`; roll's relay only) |
@@ -758,7 +793,10 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `POST …/gateway/move` | Move it to another of the owner's machines ("Moving it") |
 | `PUT …/gateway/public` | Turn the public address on or off ("The public address") |
 | `POST …/gateway/keys` | A key for the public address, sealed to the asker |
-| `DELETE …/gateway/keys/{client}` | Revoke one |
+| `DELETE …/gateway/keys/{client}` | Revoke one (a member: one they made) |
+| `GET …/gateway/me` | The person's own page ("Your model access") |
+| `POST …/gateway/signins`, `GET/DELETE …/gateway/signins/{id}`, `POST …/gateway/signins/{id}/finish` | A sign-in of the person's own, started, read, cancelled and finished on the host |
+| `PATCH/DELETE …/gateway/accounts/{account}` | Pause, resume or remove an account (a member: one they connected) |
 
 Changing the host while machines use it is refused (remove them first); moving it is how it
 changes machines with them.

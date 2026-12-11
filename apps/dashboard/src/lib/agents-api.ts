@@ -803,6 +803,9 @@ export const GATEWAY_LIMITS = {
   header: 1024,
   logPage: 200,
   usageRows: 5000,
+  /** Someone who doesn't manage the gateway connects at most this many accounts, and makes this many keys ("Your model access"). */
+  personAccounts: 16,
+  personKeys: 16,
   /** The members' endpoint id on every machine that uses the gateway. */
   endpointId: "roll-gateway",
 } as const;
@@ -866,9 +869,12 @@ export interface GatewaySigninStatus {
   /** `done`: the account's id. */
   account?: string;
   error?: string;
+  /** Who it's for (a roll user id): the account it makes is theirs. */
+  added_by?: string;
 }
 
-export type AccountState = "ready" | "refreshing" | "cooling" | "failed" | "signed_out";
+/** `paused`: its person rests it ("Your model access"); no request goes to it, it stays signed in. */
+export type AccountState = "ready" | "refreshing" | "cooling" | "failed" | "signed_out" | "paused";
 
 /** A subscription account on the gateway's machine (never a token). */
 export interface GatewayAccount {
@@ -881,6 +887,8 @@ export interface GatewayAccount {
   error?: string;
   cooling_until?: Millis;
   created_at: Millis;
+  /** Who connected it (a roll user id): theirs to pause and remove. */
+  added_by?: string;
 }
 
 /** An upstream as the owner sets it: everything but its key. */
@@ -1072,6 +1080,75 @@ export interface GatewayStatus {
   /** What `GET /v1/models` offers. */
   models: string[];
   accounts: GatewayAccount[];
+}
+
+/** Who someone is on an owner's gateway: the owner, one of its org's admins, or a member. */
+export type GatewayRole = "owner" | "admin" | "member";
+
+/** Another person's account, as a member sees it: never its email, label or usage. */
+export interface SharedAccount {
+  provider: SubscriptionProvider;
+  state: AccountState;
+}
+
+export interface UsageShare {
+  key: string;
+  tokens: number;
+}
+
+/** The person's week on the gateway, and of everyone's, only totals. */
+export interface GatewayMeUsage {
+  from: Millis;
+  to: Millis;
+  tokens: number;
+  requests: number;
+  cost_micros: number;
+  /** Of `cost_micros`, what API keys answered (the rest, subscriptions). */
+  api_key_cost_micros: number;
+  last_week_requests: number;
+  everyone_tokens: number;
+  /** What they used, by model (at most 8). */
+  models: UsageShare[];
+  /** How much of the week each of their accounts carried, everyone's requests through it. */
+  accounts: UsageShare[];
+  /** Everyone's tokens through any account this week. */
+  accounts_tokens: number;
+}
+
+/** `GET …/gateway/me` ("Your model access", docs/code/gateway.md). */
+export interface GatewayMe {
+  owner: string;
+  /** Their roll user id. */
+  person: string;
+  name: string;
+  role: GatewayRole;
+  /** They manage the gateway (and see Whole gateway). */
+  manages: boolean;
+  host: string;
+  /** The host's seal key: a pasted sign-in address is sealed to it. */
+  seal_key?: string;
+  /** The providers the host signs in. */
+  signins: SubscriptionProvider[];
+  /** The host answered now. */
+  live: boolean;
+  /** The public address, while it's on. */
+  url?: string;
+  accounts: GatewayAccount[];
+  others: SharedAccount[];
+  keys: GatewayClient[];
+  keys_seen: ClientSeen[];
+  usage?: GatewayMeUsage;
+}
+
+export interface GatewaySigninNew {
+  provider: SubscriptionProvider;
+  flow?: SigninFlow;
+}
+export interface GatewaySigninPaste {
+  sealed: SealedSecret;
+}
+export interface GatewayAccountSet {
+  paused: boolean;
 }
 
 /** What `gateway.test` found for one upstream (it never generates). */
@@ -1706,18 +1783,21 @@ export type Command =
   | { type: "gateway.test"; upstream?: string }
   | { type: "gateway.remove" }
   | { type: "gateway.status" }
-  | { type: "gateway.usage"; from: Millis; to: Millis; by?: UsageBy; bucket?: UsageBucket }
+  /** `clients`: only these keys' requests (at most 64). */
+  | { type: "gateway.usage"; from: Millis; to: Millis; by?: UsageBy; bucket?: UsageBucket; clients?: string[] }
   /** Newest first: after `after` (the live tail) or before `before` (paging back). */
   | { type: "gateway.log"; after?: number; before?: number; limit: number; errors?: boolean }
   | { type: "gateway.log.body"; seq: number }
   /** Sign an account of a plan in on the gateway's machine (answers `gateway_signin`); needs a gateway there. */
-  | { type: "gateway.signin.start"; provider: SubscriptionProvider; flow?: SigninFlow }
+  | { type: "gateway.signin.start"; provider: SubscriptionProvider; flow?: SigninFlow; added_by?: string }
   /** A browser sign-in: `sealed` is the pasted address, sealed to the host with `gatewaySigninContext(id)`. */
   | { type: "gateway.signin.finish"; id: string; sealed: SealedSecret }
   | { type: "gateway.signin.status"; id: string }
   | { type: "gateway.signin.cancel"; id: string }
   /** Signs the account out there (its tokens are deleted). */
   | { type: "gateway.account.remove"; account: string }
+  /** Rests the account (no request goes to it; it stays signed in), or puts it back in the turn. */
+  | { type: "gateway.account.pause"; account: string; paused: boolean }
   /** Stop the gateway and start it again with the same settings, accounts and keys. */
   | { type: "gateway.restart" }
   /**
@@ -2563,15 +2643,17 @@ const pairD: Decoder<[string, string]> = (v, p, ctx) => {
 const upstreamKindD = literal(...UPSTREAM_KINDS);
 const subscriptionProviderD = literal(...SUBSCRIPTION_PROVIDERS);
 const signinFlowD = literal("device", "browser");
+const accountStateD = literal("ready", "refreshing", "cooling", "failed", "signed_out", "paused");
 const gatewayAccountD = obj<GatewayAccount>({
   id: str,
   provider: subscriptionProviderD,
   label: optional(str),
   email: optional(str),
-  state: literal("ready", "refreshing", "cooling", "failed", "signed_out"),
+  state: accountStateD,
   error: optional(str),
   cooling_until: optional(int),
   created_at: int,
+  added_by: optional(str),
 });
 const gatewaySigninD = obj<GatewaySignin>({ id: str, provider: subscriptionProviderD, flow: signinFlowD, url: str, code: optional(str), expires_at: int });
 const gatewaySigninStatusD = obj<GatewaySigninStatus>({
@@ -2579,6 +2661,7 @@ const gatewaySigninStatusD = obj<GatewaySigninStatus>({
   state: literal("waiting", "done", "failed", "expired"),
   account: optional(str),
   error: optional(str),
+  added_by: optional(str),
 });
 const upstreamSpecD = obj<UpstreamSpec>({
   id: str,
@@ -2711,6 +2794,42 @@ export const gatewayPublicSetD = obj<GatewayPublicSet>({ on: bool });
 export const gatewayKeyNewD = obj<GatewayKeyNew>({ name: str, seal_key: str, limits: optional(keyLimitsD) });
 export const gatewayConnectD = obj<GatewayConnect>({ url: str, name: str });
 export const gatewayKeyMadeD = obj<GatewayKeyMade>({ client: gatewayClientD, sealed: sealedSecretD, url: str });
+const usageShareD = obj<UsageShare>({ key: str, tokens: int });
+export const gatewayMeD = obj<GatewayMe>({
+  owner: str,
+  person: str,
+  name: str,
+  role: literal("owner", "admin", "member"),
+  manages: bool,
+  host: str,
+  seal_key: optional(str),
+  signins: vec(subscriptionProviderD),
+  live: bool,
+  url: optional(str),
+  accounts: vec(gatewayAccountD),
+  others: vec(obj<SharedAccount>({ provider: subscriptionProviderD, state: accountStateD })),
+  keys: vec(gatewayClientD),
+  keys_seen: vec(obj<ClientSeen>({ client: str, at: int })),
+  usage: optional(
+    obj<GatewayMeUsage>({
+      from: int,
+      to: int,
+      tokens: zero,
+      requests: zero,
+      cost_micros: zero,
+      api_key_cost_micros: zero,
+      last_week_requests: zero,
+      everyone_tokens: zero,
+      models: vec(usageShareD),
+      accounts: vec(usageShareD),
+      accounts_tokens: zero,
+    }),
+  ),
+});
+export const gatewaySigninNewD = obj<GatewaySigninNew>({ provider: subscriptionProviderD, flow: optional(signinFlowD) });
+export const gatewaySigninPasteD = obj<GatewaySigninPaste>({ sealed: sealedSecretD });
+export const gatewayAccountSetD = obj<GatewayAccountSet>({ paused: bool });
+export { gatewayAccountD, gatewaySigninD, gatewaySigninStatusD };
 const moveLeftD = obj<MoveLeft>({ what: str, why: str });
 export const gatewayMoveD = obj<GatewayMove>({ to: str });
 export const gatewayMovedD = obj<GatewayMoved>({ plan: gatewayPlanD, left: optional(array(moveLeftD)), wiped: bool });
@@ -2872,14 +2991,15 @@ export const commandD: Decoder<Command> = tagged("type", {
   "gateway.test": cmd<"gateway.test">(obj({ upstream: optional(str) })),
   "gateway.remove": cmd<"gateway.remove">(obj({})),
   "gateway.status": cmd<"gateway.status">(obj({})),
-  "gateway.usage": cmd<"gateway.usage">(obj({ from: int, to: int, by: optional(usageByD), bucket: optional(usageBucketD) })),
+  "gateway.usage": cmd<"gateway.usage">(obj({ from: int, to: int, by: optional(usageByD), bucket: optional(usageBucketD), clients: optional(array(str)) })),
   "gateway.log": cmd<"gateway.log">(obj({ after: optional(int), before: optional(int), limit: withDefault(int, () => 0), errors: optional(bool) })),
   "gateway.log.body": cmd<"gateway.log.body">(obj({ seq: int })),
-  "gateway.signin.start": cmd<"gateway.signin.start">(obj({ provider: subscriptionProviderD, flow: optional(signinFlowD) })),
+  "gateway.signin.start": cmd<"gateway.signin.start">(obj({ provider: subscriptionProviderD, flow: optional(signinFlowD), added_by: optional(str) })),
   "gateway.signin.finish": cmd<"gateway.signin.finish">(obj({ id: str, sealed: sealedSecretD })),
   "gateway.signin.status": cmd<"gateway.signin.status">(obj({ id: str })),
   "gateway.signin.cancel": cmd<"gateway.signin.cancel">(obj({ id: str })),
   "gateway.account.remove": cmd<"gateway.account.remove">(obj({ account: str })),
+  "gateway.account.pause": cmd<"gateway.account.pause">(obj({ account: str, paused: bool })),
   "gateway.restart": cmd<"gateway.restart">(obj({})),
   "gateway.export": cmd<"gateway.export">(obj({ move_id: str, seal_key: str })),
   "gateway.import": cmd<"gateway.import">(obj({ move_id: str, settings: gatewaySettingsD, sealed: sealedSecretD })),

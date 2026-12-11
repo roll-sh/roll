@@ -4,8 +4,30 @@
  * the screens that show them.
  */
 
-import { gatewayKeyMadeD, gatewayMovedD, gatewayPlanD, type GatewayJoin, type GatewayKeyMade, type GatewayKeyNew, type GatewayMoved, type GatewayPlan, type MachineId } from "./agents-api";
+import {
+  gatewayAccountD,
+  gatewayKeyMadeD,
+  gatewayMeD,
+  gatewayMovedD,
+  gatewayPlanD,
+  gatewaySigninD,
+  gatewaySigninStatusD,
+  type GatewayAccount,
+  type GatewayJoin,
+  type GatewayKeyMade,
+  type GatewayKeyNew,
+  type GatewayMe,
+  type GatewayMoved,
+  type GatewayPlan,
+  type GatewaySignin,
+  type GatewaySigninStatus,
+  type MachineId,
+  type SealedSecret,
+  type SigninFlow,
+  type SubscriptionProvider,
+} from "./agents-api";
 import type { Call } from "./automations-api";
+import { ApiError } from "./code-call";
 import { decode } from "./decode";
 
 const enc = encodeURIComponent;
@@ -32,6 +54,20 @@ export interface GatewayApi {
   newKey(owner: string, key: GatewayKeyNew): Promise<GatewayKeyMade>;
   /** Revoke a public key: refused at the address from the next request. */
   revokeKey(owner: string, client: string): Promise<void>;
+  /**
+   * "Your model access" (docs/code/gateway.md): the asker's own page on `owner`'s gateway, for the
+   * owner, its admins and its members. `null`: `owner` has no gateway.
+   */
+  me(owner: string): Promise<GatewayMe | null>;
+  /** A sign-in of the asker's own on the gateway's machine (theirs to pause and remove). */
+  signinStart(owner: string, provider: SubscriptionProvider, flow?: SigninFlow): Promise<GatewaySignin>;
+  signinStatus(owner: string, id: string): Promise<GatewaySigninStatus>;
+  /** The pasted address, already sealed to the gateway's machine in this browser. */
+  signinFinish(owner: string, id: string, sealed: SealedSecret): Promise<GatewaySigninStatus>;
+  signinCancel(owner: string, id: string): Promise<void>;
+  /** Rest an account they connected (no request goes to it), or put it back in the turn. */
+  pauseAccount(owner: string, account: string, paused: boolean): Promise<GatewayAccount>;
+  removeAccount(owner: string, account: string): Promise<void>;
 }
 
 /** `GatewayApi` over the relay. */
@@ -57,6 +93,24 @@ export function createGatewayApi(call: Call): GatewayApi {
     newKey: async (owner, key) => decode(gatewayKeyMadeD, await call("POST", `${base(owner)}/keys`, key)),
     revokeKey: async (owner, client) => {
       await call("DELETE", `${base(owner)}/keys/${enc(client)}`);
+    },
+    me: async (owner) => {
+      try {
+        return decode(gatewayMeD, await call("GET", `${base(owner)}/me`));
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    signinStart: async (owner, provider, flow) => decode(gatewaySigninD, await call("POST", `${base(owner)}/signins`, { provider, ...(flow ? { flow } : {}) })),
+    signinStatus: async (owner, id) => decode(gatewaySigninStatusD, await call("GET", `${base(owner)}/signins/${enc(id)}`)),
+    signinFinish: async (owner, id, sealed) => decode(gatewaySigninStatusD, await call("POST", `${base(owner)}/signins/${enc(id)}/finish`, { sealed })),
+    signinCancel: async (owner, id) => {
+      await call("DELETE", `${base(owner)}/signins/${enc(id)}`);
+    },
+    pauseAccount: async (owner, account, paused) => decode(gatewayAccountD, await call("PATCH", `${base(owner)}/accounts/${enc(account)}`, { paused })),
+    removeAccount: async (owner, account) => {
+      await call("DELETE", `${base(owner)}/accounts/${enc(account)}`);
     },
   };
 }

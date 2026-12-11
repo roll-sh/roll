@@ -58,6 +58,16 @@ pub mod gateway_limits {
     pub const MOVE_ID: usize = 64;
     /// Model patterns one key may name.
     pub const KEY_MODELS: usize = 32;
+    /// Client keys one `gateway.usage` may be narrowed to (a person's own, "Your model access").
+    pub const USAGE_CLIENTS: usize = 64;
+    /// Public keys one person may hold on a gateway they don't manage.
+    pub const PERSON_KEYS: usize = 16;
+    /// Accounts one person may connect to a gateway they don't manage.
+    pub const PERSON_ACCOUNTS: usize = 16;
+    /// A roll user id (`added_by`, `created_by`).
+    pub const USER_ID: usize = 128;
+    /// Models one person's page lists.
+    pub const ME_ROWS: usize = 8;
 }
 
 /// The associated data an upstream's key is sealed with (`gateway.key`), so a box made for one
@@ -311,6 +321,10 @@ pub struct GatewaySigninStatus {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Who started it (a roll user id, as `gateway.signin.start` said): the relay lets only them,
+    /// or someone who manages the gateway, finish or cancel it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
 }
 
 /// An account's health.
@@ -327,6 +341,9 @@ pub enum AccountState {
     Failed,
     /// The provider no longer takes its sign-in (its refresh was refused): sign in again.
     SignedOut,
+    /// Whoever connected it (or someone who manages the gateway) paused it: no request goes to it
+    /// until it's resumed (`gateway.account.pause`).
+    Paused,
 }
 
 /// A subscription account signed in on the gateway (never a token).
@@ -346,6 +363,10 @@ pub struct GatewayAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_until: Option<Millis>,
     pub created_at: Millis,
+    /// Who connected it (a roll user id): only they, or someone who manages the gateway, pause or
+    /// remove it. Unset: connected before roll kept it, or on a standalone gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
 }
 
 impl UpstreamKind {
@@ -870,6 +891,123 @@ pub struct GatewayConnect {
     pub url: String,
     /// The key's name ("Matthew's laptop").
     pub name: String,
+}
+
+/// Someone's place in the owner whose gateway it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayRole {
+    /// The owner is this person (a personal gateway).
+    Owner,
+    /// One of the org's owners or admins: they manage the gateway.
+    Admin,
+    /// One of the org's members: they use it, and manage only what they connected and made.
+    Member,
+}
+
+/// `GET …/gateway/me`: one person's page on the owner's gateway ("Your model access",
+/// docs/code/gateway.md). What's theirs in full; of everyone else's, only totals and, per
+/// account, a provider and a state. Never another person's email, key or usage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMe {
+    /// The owner whose gateway it is.
+    pub owner: String,
+    /// The person: a roll user id, and their name.
+    pub person: String,
+    pub name: String,
+    pub role: GatewayRole,
+    /// They manage the gateway: its settings, and everyone's accounts and keys.
+    pub manages: bool,
+    /// The computer it runs on, by name.
+    pub host: String,
+    /// The host's seal key, to seal a sign-in's pasted address to it in the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_key: Option<String>,
+    /// The providers the host signs in to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signins: Vec<SubscriptionProvider>,
+    /// The host answered just now: account states and usage are live.
+    pub live: bool,
+    /// The public address, while it's on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The accounts this person connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GatewayAccount>,
+    /// Everyone else's accounts, which this person's requests share: nothing that says whose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<SharedAccount>,
+    /// This person's keys for the public address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<GatewayClient>,
+    /// When each of those keys last sent a request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys_seen: Vec<ClientSeen>,
+    /// This week's usage (unset: the host didn't answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<GatewayMeUsage>,
+}
+
+/// Another person's account on the gateway, as a person who doesn't manage it sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedAccount {
+    pub provider: SubscriptionProvider,
+    pub state: AccountState,
+}
+
+/// A person's week on the gateway: `[from, to)`, whole UTC days, and the week before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMeUsage {
+    pub from: Millis,
+    pub to: Millis,
+    /// Theirs this week.
+    pub tokens: u64,
+    pub requests: u64,
+    /// What it's worth at list prices (micro-dollars): an estimate, not a bill.
+    pub cost_micros: u64,
+    /// The part of it that went through API keys, not subscriptions.
+    pub api_key_cost_micros: u64,
+    /// Theirs the week before.
+    pub last_week_requests: u64,
+    /// Everyone's this week (a total: nobody's own).
+    pub everyone_tokens: u64,
+    /// The models they used this week, most first (at most [`gateway_limits::ME_ROWS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<UsageShare>,
+    /// Each of their accounts' tokens this week (everyone's requests through it), and every
+    /// account's together: how much of the week each one carried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<UsageShare>,
+    pub accounts_tokens: u64,
+}
+
+/// Tokens by a model or an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageShare {
+    pub key: String,
+    pub tokens: u64,
+}
+
+/// `POST …/gateway/signins`: start signing an account of `provider` in on the gateway's host, as
+/// the person asking (it's theirs to pause and remove).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySigninNew {
+    pub provider: SubscriptionProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<SigninFlow>,
+}
+
+/// `POST …/gateway/signins/{id}/finish`: the address the browser landed on (or the code its page
+/// showed), sealed in the browser to the host with [`signin_context`]`(id)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySigninPaste {
+    pub sealed: SealedSecret,
+}
+
+/// `PATCH …/gateway/accounts/{account}`: pause an account or resume it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayAccountSet {
+    pub paused: bool,
 }
 
 /// Whether the gateway is serving.
