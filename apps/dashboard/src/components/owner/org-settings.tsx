@@ -1,3 +1,4 @@
+import { LoadFailed } from "../loading";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowUpRight, Eye, EyeOff, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -68,18 +69,20 @@ function Section({ id, title, lead, children }: { id: string; title: string; lea
 export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => void }) {
   const [members, setMembers] = useState<OrgMember[] | null>(null);
   const [invites, setInvites] = useState<OrgInvite[] | null>(null);
+  // A members read that failed says so with Retry, never an empty list ("No member matches").
+  const [membersError, setMembersError] = useState<string | null>(null);
   const reload = useCallback(async () => {
     const [m, i] = await Promise.all([orgsApi.members(org.id), orgsApi.invites(org.id).catch(() => [] as OrgInvite[])]);
     setMembers(m);
     setInvites(i);
+    setMembersError(null);
   }, [org.id]);
-  useEffect(() => {
-    reload().catch(() => setMembers([]));
-  }, [reload]);
+  const load = useCallback(() => void reload().catch((e: unknown) => setMembersError(e instanceof Error ? e.message : String(e))), [reload]);
+  useEffect(load, [load]);
 
   return (
     <>
-      <Members org={org} members={members} reload={reload} />
+      {members === null && membersError ? <LoadFailed what={`${org.name}'s members`} error={membersError} onRetry={() => (setMembersError(null), load())} className="mb-8" /> : <Members org={org} members={members} reload={reload} />}
       <Invitations org={org} invites={invites} reload={reload} />
       <GroupLinks org={org} reloadMembers={reload} />
       <BasePermissions org={org} onChanged={onChanged} />

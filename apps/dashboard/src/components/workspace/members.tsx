@@ -1,3 +1,4 @@
+import { LoadFailed } from "../loading";
 import { Check, Copy, LogOut, Trash2, UserPlus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
@@ -83,7 +84,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
         )}
       </div>
 
-      <ErrorNote error={error} />
+      <ErrorNote error={members === null ? null : error} />
 
       {inviting && (
         <InviteForm
@@ -131,7 +132,9 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <span>Added</span>
           <span className="w-16" />
         </div>
-        {members === null ? (
+        {members === null && error ? (
+          <LoadFailed what="Its members" error={error} onRetry={() => (setError(null), load())} className="m-3" />
+        ) : members === null ? (
           <div className="px-4 py-6 text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading members…" /></div>
         ) : members.length === 0 ? (
           <div className="px-4 py-6 text-[13px] text-muted">No members yet. {manages(me) ? "Invite someone to share this project." : ""}</div>

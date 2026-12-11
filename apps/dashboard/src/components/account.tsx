@@ -1,3 +1,4 @@
+import { noticeFailed } from "@/lib/notice";
 import { Building2, Check, Copy, Fingerprint, KeyRound, LoaderCircle, Monitor, ShieldCheck, UserPlus } from "lucide-react";
 import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type SshKeyChallenge, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
@@ -868,11 +869,21 @@ function Networks() {
 
 function Sessions() {
   const [list, setList] = useState<Session[] | null>(null);
-  const load = useCallback(() => accountsApi.sessions().then(setList, () => setList([])), []);
+  // A read that failed says so with Retry, never an empty card.
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(
+    () =>
+      accountsApi.sessions().then(
+        (l) => (setList(l), setFailed(null)),
+        (e: unknown) => setFailed(e instanceof Error ? e.message : String(e)),
+      ),
+    [],
+  );
   useEffect(() => void load(), [load]);
   return (
     <Section title="Sessions" lead="Where you're signed in. Signing one out takes effect at once.">
-      <div className={card}>
+      {!list && failed && <LoadFailed what="Your sessions" error={failed} onRetry={() => (setFailed(null), void load())} />}
+      <div className={card} hidden={!list && !!failed}>
         {!list ? (
           <div className="grid h-14 place-items-center">
             <LoaderCircle className="size-4 animate-spin text-subtle motion-reduce:animate-none" />
@@ -892,7 +903,7 @@ function Sessions() {
               {s.current ? (
                 <span className="text-[11px] text-accent">This browser</span>
               ) : (
-                <button onClick={() => accountsApi.revokeSession(s.id).then(load)} className={btn}>
+                <button onClick={() => accountsApi.revokeSession(s.id).then(load, (e) => noticeFailed("Couldn't sign that session out", e))} className={btn} aria-label={`Sign out of ${browser(s.user_agent)}, last seen ${when(s.seen_at)}`}>
                   Sign out
                 </button>
               )}
@@ -902,7 +913,7 @@ function Sessions() {
       </div>
       {list && list.some((s) => !s.current) && (
         <div className="mt-2 flex flex-wrap items-center gap-3">
-          <button onClick={() => accountsApi.endOtherSessions().then(load)} className={btn}>
+          <button onClick={() => accountsApi.endOtherSessions().then(load, (e) => noticeFailed("Couldn't sign the other sessions out", e))} className={btn}>
             Sign out of all other sessions
           </button>
           <span className="text-[11.5px] text-subtle">
