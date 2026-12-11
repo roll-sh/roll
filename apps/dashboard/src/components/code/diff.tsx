@@ -590,6 +590,9 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
     });
   };
   const viewedCount = viewedScope ? files.filter((f) => viewedState(viewed, f) === "viewed").length : 0;
+  // Every file at a glance, each a jump to it (GitHub's file tree, as a list): for diffs of a few files on.
+  const [listing, setListing] = useState(false);
+  const jump = (path: string) => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
   const [mode, setMode] = useState<DiffMode>("unified");
   const [innerFocus, setInnerFocus] = useState<string | null>(null);
   const focused = review?.focused !== undefined ? review.focused : innerFocus;
@@ -704,6 +707,17 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
           )}
         </p>
         <div className="ml-auto flex items-center gap-2">
+          {files.length > 2 && (
+            <button
+              type="button"
+              onClick={() => setListing((l) => !l)}
+              aria-expanded={listing}
+              aria-controls="diff-files"
+              className={`h-7 rounded-lg border border-line px-2.5 text-[12px] transition hover:text-fg ${listing ? "bg-panel-2 text-fg" : "bg-panel text-subtle"}`}
+            >
+              Files
+            </button>
+          )}
           <button
             type="button"
             onClick={openFind}
@@ -729,6 +743,30 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
           </div>
         </div>
       </div>
+      {listing && (
+        <ul id="diff-files" aria-label="Files changed" className="max-h-72 overflow-y-auto overscroll-contain rounded-lg border border-line bg-panel py-1">
+          {files.map((f) => {
+            const v = viewedScope ? viewedState(viewed, f) : null;
+            const slash = f.path.lastIndexOf("/");
+            return (
+              <li key={f.path}>
+                <button type="button" onClick={() => jump(f.path)} className="flex w-full min-w-0 items-center gap-2 px-3 py-1 text-left font-mono text-[12px] transition-colors hover:bg-fg/[0.06]">
+                  <span className={`w-3 shrink-0 text-[11px] ${f.change === "added" ? "text-ok" : f.change === "deleted" ? "text-danger" : "text-muted"}`}>{f.change === "added" ? "A" : f.change === "deleted" ? "D" : "M"}</span>
+                  <span className="min-w-0 flex-1 truncate" title={f.path}>
+                    {slash > 0 && <span className="text-subtle">{f.path.slice(0, slash + 1)}</span>}
+                    {f.path.slice(slash + 1)}
+                  </span>
+                  {v === "viewed" && <span className="shrink-0 font-sans text-[11px] text-subtle">viewed</span>}
+                  {v === "changed" && <span className="shrink-0 font-sans text-[11px] text-accent">changed</span>}
+                  <span className="shrink-0 text-[11px] tabular-nums">
+                    <span className="text-ok">+{f.additions}</span> <span className="text-danger">−{f.deletions}</span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <div>
         {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
         <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} />

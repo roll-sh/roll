@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Thread } from "@/lib/code-api";
 import { fileDiff, thread } from "@/test/fixtures";
 import { DiffViewer, type DiffReview } from "./diff";
@@ -110,5 +110,19 @@ describe("DiffViewer: Viewed", () => {
     render(<DiffViewer files={[fileDiff()]} viewedScope="chg_1" />);
     expect(screen.getByRole("checkbox", { name: /^Viewed / })).toBeChecked();
     expect(screen.queryByText("const c = 4;")).toBeNull();
+  });
+});
+
+describe("DiffViewer: Files", () => {
+  it("lists every file of a longer diff, each a jump to it", async () => {
+    const files = ["src/a.ts", "src/b.ts", "README.md"].map((path) => ({ ...fileDiff(), path }));
+    const to = vi.fn();
+    Element.prototype.scrollIntoView = to;
+    render(<DiffViewer files={files} />);
+    await userEvent.click(screen.getByRole("button", { name: "Files" }));
+    const list = screen.getByRole("list", { name: "Files changed" });
+    expect(within(list).getAllByRole("button")).toHaveLength(3);
+    await userEvent.click(within(list).getByRole("button", { name: /README\.md/ }));
+    expect(to).toHaveBeenCalledOnce();
   });
 });
