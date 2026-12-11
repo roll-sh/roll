@@ -8,7 +8,7 @@ import { ExternalLink, Link2, Share2, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentsApi, type ShareSummary, type Thread } from "@/lib/agents-api";
 import { codeApi } from "@/lib/code-api";
-import { btn, Connecting, CopyButton, ErrorNote, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, ErrorNote, LoadError, Panel, primary, useCopy } from "../ui";
 import { formatBytes } from "@/lib/roll-api";
 import { openSettings } from "./provider-setup";
 import { useAgents } from "./use-agents";
@@ -253,7 +253,9 @@ export function ShareLinks({ owner, flush = false }: { owner: string; /** In a s
 
   return (
     <div>
-        {shares === null ? (
+        {shares === null && error ? (
+          <LoadError what="your shares" error={error} onRetry={() => (setError(null), void load())} className={`${pad} py-4`} />
+        ) : shares === null ? (
           <div className={`${pad} py-4`}>
             <Connecting shape="lines" rows={3} label="Loading shares…" />
           </div>

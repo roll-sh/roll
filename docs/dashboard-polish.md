@@ -1151,37 +1151,207 @@ with a reason line where none showed, each worded from its validator; a conventi
 new one without it. A service's month on Home, the canvas and the sidebar is every environment's
 and its previews' (its project's month, one read a minute), not production's alone.
 
+## The ninth review: the data products' consoles (#2399-#2405)
+
+A fresh review of Postgres, Redis, NoSQL, search, storage, streams, queues and tasks against Neon,
+Upstash, Supabase, Confluent Cloud and CloudAMQP:
+- Streams', queues' and tasks' copy buttons said Copied before the clipboard answered, beside
+  secrets shown once; they're the shell's `useCopy`, and a refused copy says so (`copyOrSay`, also
+  seven copies that swallowed a failure) (#2399).
+- Postgres's SQL console keeps what's typed per project, keeps a History that never holds a typed
+  password (`redactSql`), asks before a DROP, a TRUNCATE or a DELETE/UPDATE of every row, and
+  downloads a result as CSV, every row (#2400, tested, driven).
+- Postgres's and Streams' failed actions are said where the person is (the shell's notice), and
+  their costs read as the customer's price, not roll's AWS bill; autoscaling's "up to" uses the
+  server's CU price (#2402).
+- A topic's tail starts from the last 50 of each partition, new records only, the beginning or a
+  time (the tail's `from`, which the drive showed `offset` isn't), keeps 200 and opens a record
+  whole (#2403, driven).
+- NoSQL's CQL console asks before a DROP or TRUNCATE and its history keeps no password (what was
+  kept is rewritten); Redis asks before FLUSHALL or FLUSHDB; a scan cut short says so (#2404).
+- Tasks' Dead letters and Events load more past the server's 1,000 by cursor (#2405).
+
+## Connect, consumer groups and key edits (#2408-#2410)
+
+The ninth review's last items. Postgres's Connect gives the lines for psql, Node.js, Python, Go and
+Prisma with the branch's URI (masked until revealed, copied whole) and Copy as .env (#2408, driven).
+A stream's consumer groups show their state, consumers and lag, a group's per-partition offsets,
+and reset (to the beginning, the end or a time) and delete, both asked first (#2409, driven: lag 6
+to 0). Redis's key browser adds a string key (never over one that's there), edits a string's value
+keeping its expiry, and sets or removes any key's expiry (#2410, driven; the drive caught a new key
+lost to the page's first scan finishing after it).
+
+## The tenth review: public pages, CI, bots' settings (#2415-#2420)
+
+A fresh review of what nine hadn't reached, against GitHub, Linear and Vercel:
+- Signing in from a public page came back to the dashboard and the star was never made: Star,
+  Follow and the header's Sign in carry `return_to` (server-rendered, `useSigninHref`), a failed
+  star or follow says so, and four copy buttons the honest-copy pass missed tick only when the
+  copy worked (#2415).
+- A bot's name or role that failed to save kept neither the text nor the reason; a budget of
+  "12.5.3" removed the cap and 500 minutes saved as 240. The text and the reason stay, and a
+  budget it can't read says so and saves nothing (#2416, tested).
+- A failed CI run opens at its first error, and Errors steps through each line that reads as one
+  (#2417, tested).
+- A ref picker, the shares list and a terminal's close said nothing when they failed (#2418).
+- A run page told every reader its provider cost, roll's markup and the node: they're its writers';
+  commits say committed, not landed; bots' radio groups take the arrows (#2419).
+- A repo has a Branches and Tags page, each ref with its latest changeset, served for visitors
+  (#2420, driven).
+
+## The eleventh review: ⌘K, failed reads, members (#2423-#2428)
+
+What the tenth hadn't reached, against Linear, Vercel and GitHub, while the disk kept Rust builds
+off (dashboard-only fixes):
+- ⌘K's Ask scripted an answer when nothing matched: it asks the agents now, the goal composed on
+  the shown owner's canvas (#2423, tested).
+- An organisation's members, a person's sessions and a project's members and invites read as
+  empty when their read failed. They say it with Try again, and signing out (one browser or all
+  the others) says when it fails (#2424).
+- ⌘K reaches an organisation: its page, settings, members and billing, and switching to it or
+  back to your own (#2425, tested).
+- Billing read a failed statement as nothing: the Spend card vanished and the failed months
+  dropped out ("No past months yet"). Both say it with Try again, a list that's partly read says
+  how many months it's missing, and signed out, Sign in is a link back (#2426, tested).
+- A project's Members page has its History: who joined, left, was invited and changed role,
+  newest first, each a sentence naming who did it (a person gone too, the operator, a token),
+  Older reading back. The events feed was never read (#2427, tested).
+- A developer's environments are picked from the project's own (a pattern still typed) and saved
+  by Save, not on blur; a role change says so with Undo; Revoke names the invite (#2428, tested).
+
+## Calls the dashboard never made (#2430-#2437)
+
+A scan of every `lib/*-api.ts` for a call nothing in the dashboard makes turned up 43 (each
+client's methods against every other file). The ones a person reaches for first:
+- A secrets registration's credential is replaced in place (a GitHub App's private key, a
+  directory's bind password, a Snowflake admin key, an Atlas client secret): roll tries the new one
+  first, so a refused one keeps the old and says why (#2430, tested). Before, a leaked key meant
+  deleting the registration, refused while anything used it.
+- A secrets folder is deleted from the environment's menu (its name typed first when it holds
+  anything), and a sync is edited in place, its kind and source locked (#2431, tested).
+- A task schedule is edited in place: its target sent only when it changed, over the request it
+  had, so headers and retries stay (#2432, tested).
+- A repo's star count is the split button's other half and lists who starred it (#2433, tested).
+- Tasks' Messages cancels every waiting message a queue or label names; all of them only once
+  `cancel` is typed (#2434, tested).
+- A search judgment list is deleted (#2435, tested); a secrets lease is renewed (#2436).
+- An intermediate CA made from the CLI is finished here (its CSR copied, the signed certificate
+  and chain installed and checked), and a root is renewed, with a new key or the same (#2437,
+  tested).
+
+## The rest of the scan (#2439-#2445)
+
+- An SSH CA signs a key someone already has: a person's for the logins it allows, a server's host
+  key for its names, the certificate and known_hosts line to copy. A private key pasted by mistake
+  is refused in the browser before it's sent (#2439, tested).
+- A transit key's rotation schedule is chosen per key; a period set from the CLI stays its own
+  option (#2440).
+- A repo's settings have its CI usage for its managers (an org repo's admins who don't manage the
+  org saw none), read once the section opens (#2441), and start roll CI's carried state again
+  (#2442).
+- A TOTP key checks a code from an authenticator app against its seed, yes or no, for whoever may
+  write it (#2444, tested).
+- A protected environment's All change requests page back with Older: they stopped at the newest
+  200 (#2445, tested).
+
+## Routes no client had (#2447)
+
+The second scan read every route in the products' contracts (docs/code/http-api.md,
+docs/apps/http-api.md, docs/packages/http-api.md, docs/queues/http-api.md, docs/secrets.md,
+docs/workspace.md, docs/members.md, docs/billing.md) against every dashboard client. One a person
+reaches for had none: an issue's blockers. An issue's sidebar says what it's blocked by, each with
+its state; writers add one by number and take one off, a refused cycle said (#2447, tested). The
+rest are wire protocols (OCI's `/v2`, ACME, OCSP, the queues' consumer API, the platforms secrets
+syncs call), webhooks and runners' calls, the operator's quotas and an email's unsubscribe link.
+
+## The thirteenth review: today's work read again, and reviewing a long pull request (#2449-#2451)
+
+An independent read of #2423-#2447 for bugs, contract mismatches and races (no credential leak
+found; the replace, SSH and TOTP flows were checked for one), fixed in #2450:
+- A secrets folder's delete judged "empty" from the list on screen, which can be the previous
+  folder's while it reloads, unread, and never shows other people's personal values: it always
+  asks the folder's name now.
+- Editing a schedule's URL dropped a binary body (`body_base64`, set from the API or CLI): kept
+  unless the body was edited (tested).
+- The sync edit offered on an internal kind the server won't edit; a late Older page of change
+  requests could land in another tab or environment; member history's Older could double a page.
+- TOTP's Check says five wrong codes lock that key's checks for 15 minutes, a service's too.
+
+Against GitHub's pull request review: a file is marked Viewed, folds, is counted and remembered
+per pull request in this browser, and says when a newer revision changed it (#2449, tested); a
+diff of three files or more lists them under Files, each a jump (#2451, tested).
+
+## Today's work driven (#2453)
+
+The day's PRs on a real rolld (built from main 986ba54680), desktop and phone: Blocked by, Viewed,
+the repo settings' CI usage and reset, member history and a schedule's edit (its PATCH sent only
+the cron and time zone) worked as built, and nothing scrolls sideways at 390 px. Fixed (#2453): an
+unlabelled pull request showed a bare "None" under its title (now "Add labels" to a writer), Blocked
+by sent the issue's own number (now refused before asking), and a schedule's edit kept the hidden
+Id field's empty column. Seen for other threads: previews' note crops fetched four times each and
+404, and an issue's `…/goal` 404 (its contract's "none") in the console.
+
+## Today's surfaces through axe, and review keys (#2455, #2456)
+
+axe (WCAG 2.1 A/AA, both schemes) over a pull request with Files open, an issue with Blocked by,
+members with a developer's environments open, a schedule's edit, repo settings' CI usage and
+runners, secrets and branches: one failure, on every page with the projects sidebar in light: its
+"1 preview needs you" was 10.5 px accent text on the selected row, 4.37:1. It reads as "agents
+working" does now, an accent dot and the row's own colour (#2455); all clean after. The star's
+stargazers card costs the repo frame a shared 5.4 KB chunk (`follow`) and the hover card's 3.8.
+A pull request's diff takes GitHub's review keys: j / k between files, v to mark the one at the
+top Viewed (#2456, tested).
+
+## Weight since 12-07, and asking a reviewer again (#2459)
+
+Both scans again on main after the other threads' day: no new call or route without a client. The
+weight against main of 12-07 (986ba54680; its dashboard routes were `routes/app/`), both built
+with `--sourcemap --manifest` and counted by source: the entry went 533 → 468 KiB and Home 893 →
+876 (`automations-ui` off Home, −20.9; `ask.tsx`, −6.1; the brand marks moved, not grew). Code
+browsing next to GitHub's has the permalink, raw, download, blame, line links and an outline
+already. A reviewer asked about an older revision dropped out of the review panel after a push:
+they're listed apart now, with a ↻ that asks them again about this revision (#2459, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **Issues page and search, in roll code.** `…/work` answers 500 ordered by state and priority,
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
-   pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
-   the 70 GB build floor.
-2. **"Copied" only when it was.** Streams', queues' and tasks' own copy buttons say Copied
-   before the clipboard answers, beside secrets shown once (a topic's API secret, a vhost user's
-   password, the tasks key); the shared `useCopy` waits.
-3. **Postgres's console and Connect** (the ninth review, against Neon and Supabase): no history or
-   draft (it starts at `select now()` every visit and on a branch switch), no cancel, the last
-   statement's first 200 rows only; Connect is one URI (no pooled choice, snippets or rotation),
-   and its errors land in a banner far from the button.
-4. **Streams from an offset or a time.** The tail opens at the latest record, so a full topic reads
-   "Waiting for records…", and keeps 40 truncated rows; the API takes `offset` and `timestamp` and
-   lists consumer groups (Confluent Cloud's jump and lag).
-5. **The rest of the ninth review:** Redis's key browser can't add or edit a key or its TTL, and a
-   scan cut short says "No keys match"; NoSQL's console history keeps `PASSWORD '…'` in
-   localStorage, and no console asks before `DROP`, `TRUNCATE` or `FLUSHALL`; Postgres's and
-   Streams' cost lines read as roll's AWS bill; tasks' Load more stops at the server's 1000.
-6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+   pull requests. Built (`work_page`, the list's tabs, Older and search) and kept current with main
+   (fa06101c88 on `code/work-paging`: one import conflict, dashboard tsc and vitest pass, no Rust
+   file changed on both sides); its Rust gate waits for the 70 GB build floor. After it lands, the
+   new issue form prefills from the repo's issue template (GitHub's `.github/ISSUE_TEMPLATE.md`):
+   dashboard-only, but in `work.tsx`, which this branch changes.
+2. **Your work across repos** (GitHub's Pull requests and Issues pages, Linear's My issues):
+   every change and work list is per repo, so "my open pull requests" and "issues assigned to me"
+   need a route that reads across the repos a person reads (server). An issue list's "blocked"
+   mark needs `blocked_by` on `WorkItem` (server).
+3. **Suggestions in one revision** (GitHub's "Add suggestion to batch"): each Apply makes its own
+   revision (`POST …/threads/{id}/apply`); several at once needs a route that takes many (server).
+4. **Left from the tenth review:** an issue names no author and its comments aren't in the served
+   page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
+   request shows changeset ids, not branch names (the change carries none); no preview image for a
+   repo, profile, pull request or issue link (GitHub makes a card); no archive download or
+   releases.
+   From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
+   lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
+5. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+   agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
+   operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
+   or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
+   route a person reaches for has a client now (#2447).
+6. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+   (pooling is #2317).
+7. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+8. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+9. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

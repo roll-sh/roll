@@ -2582,6 +2582,7 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.key":
       case "gateway.client.issue":
       case "gateway.client.revoke":
+      case "gateway.client.limits":
       case "gateway.test":
       case "gateway.remove":
       case "gateway.status":
@@ -2593,6 +2594,9 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.signin.status":
       case "gateway.signin.cancel":
       case "gateway.account.remove":
+      case "gateway.restart":
+      case "gateway.export":
+      case "gateway.import":
         // `command` hands these to the demo gateway before they get here.
         return { type: "error", code: "internal", message: "the demo's gateway answers gateway commands" };
       // roll's relay sends these from roll secrets; the demo has no relay.

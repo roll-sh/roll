@@ -633,11 +633,11 @@ impl Daemon for PoolFake {
                 Reply::PoolClient(agent_proto::PoolClientKey { client, sealed, url: None, local_url: "http://127.0.0.1:8317".into() })
             }
             // As the gateway's host: a client key sealed straight to the member's endpoint.
-            Command::GatewayClientIssue { name, machine, seal_key } => {
+            Command::GatewayClientIssue { name, machine, seal_key, .. } => {
                 let context = agent_proto::SealedSecret::context(agent_proto::gateway_limits::ENDPOINT_ID);
                 let sealed = agent_proto::seal::seal_with(&seal_key, &context, "rgk_for_the_laptop").unwrap();
-                let client = agent_proto::GatewayClient { id: "gwc_00000000000000aa".into(), name, machine, created_at: 1 };
-                Reply::GatewayClient(agent_proto::IssuedClient { client, sealed })
+                let client = agent_proto::GatewayClient { id: "gwc_00000000000000aa".into(), name, machine, created_at: 1, ..Default::default() };
+                Reply::GatewayClient(agent_proto::IssuedClient { client, sealed, key_hash: None })
             }
             Command::EndpointSet { endpoint, key: agent_proto::KeyChange::Set { sealed } } => match self.seal.open(&endpoint.id, &sealed) {
                 Ok(k) => {

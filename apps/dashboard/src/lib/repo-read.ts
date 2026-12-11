@@ -138,6 +138,23 @@ export async function readCommits(code: CodeApi, repo: string, rev: string, path
   return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor })), now: nowSeconds() };
 }
 
+/** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */
+export const BRANCHES_READ = 60;
+
+/** A repo's branches and tags (GitHub's Branches and Tags), each with its latest changeset when it's among the first BRANCHES_READ. */
+export async function readBranches(code: CodeApi, repo: string) {
+  const refs = await orNull(code.refs(repo));
+  if (!refs) return { refs: null, now: nowSeconds() };
+  const latest = new Map<string, ChangesetSummary | null>();
+  const queue = refs.slice(0, BRANCHES_READ);
+  await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) latest.set(r.name, (await orNull(code.log(repo, { rev: r.name, limit: 1 })))?.items[0] ?? null);
+    }),
+  );
+  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), now: nowSeconds() };
+}
+
 export async function readChangeset(code: CodeApi, repo: string, id: string) {
   return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
 }

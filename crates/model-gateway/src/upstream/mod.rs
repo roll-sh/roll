@@ -65,6 +65,12 @@ pub enum Framing {
     Http,
     /// Bedrock's event stream: each `chunk` is one Messages stream event.
     EventStream,
+    /// Gemini's `generateContent` JSON, or its SSE chunks: read as a Messages answer
+    /// ([`crate::wire::gemini_to_messages`], [`crate::wire::GeminiStream`]).
+    Gemini,
+    /// Devin's Connect-RPC frames: read as a Messages answer ([`crate::wire::devin_to_messages`],
+    /// [`crate::wire::DevinStream`]).
+    Devin,
 }
 
 /// A request ready to send.

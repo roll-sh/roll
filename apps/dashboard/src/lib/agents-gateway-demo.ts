@@ -1,6 +1,6 @@
 /**
  * The demo's model gateway (docs/code/gateway.md), in memory: a gateway on `ai-server` with four
- * upstreams (one with an open circuit), routes and an alias, three machines using it, a week of
+ * upstreams (one with an open circuit), routes and an alias, three machines using it, five weeks of
  * usage, and a request log that keeps ticking, failovers included. It answers the host's
  * `gateway.*` commands the way the daemon does and the plan routes the way the relay does
  * (joining asks the host for a client key sealed to the member, then sets the member's
@@ -16,6 +16,7 @@ import {
   type GatewayAccount,
   type GatewayClient,
   type GatewayInfo,
+  type KeyLimits,
   type GatewaySigninStatus,
   type SubscriptionProvider,
   type GatewayPlan,
@@ -27,10 +28,12 @@ import {
   type UpstreamHealth,
   type UsageRow,
   type WireFormat,
+  PUBLIC_KEY_CONTEXT,
+  SUBSCRIPTION_PROVIDERS,
 } from "./agents-api";
 import { checkSettings, loopbackUrl, memberEndpointName } from "./agents-gateway";
 import type { GatewayApi } from "./agents-gateway-api";
-import { sealKey } from "./agents-seal";
+import { sealKey, sealTo } from "./agents-seal";
 import { ApiError } from "./code-api";
 
 export interface DemoGatewayHost {
@@ -90,7 +93,7 @@ export class DemoGateway {
   private health = new Map<string, UpstreamHealth>();
   private seen = new Map<string, number>();
   private log: LogEntry[] = [];
-  private usage: (UsageRow & { model: string; machine: string; project: string; thread: string; upstream: string })[] = [];
+  private usage: (UsageRow & { model: string; machine: string; project: string; thread: string; upstream: string; client: string; account: string })[] = [];
   private seq = 0;
   private since = 0;
   private ticking = false;
@@ -142,7 +145,23 @@ export class DemoGateway {
       fallback: true,
       acknowledged_at: t - 26 * HOUR,
       updated_at: t - 26 * HOUR,
+      // Its public address: one per gateway, a key per person or computer (docs/code/gateway.md, "The public address").
+      public: { slug: DEMO_SLUG, on: true, url: `https://${DEMO_SLUG}.gateway.roll.sh` },
     };
+    const day = 24 * HOUR;
+    this.clients.push(
+      { id: "gwc_demo0laptop00", name: "Matthew's laptop", public: true, last4: "Lm4a", tools: ["Claude Code", "Codex"], created_by: "demo", created_at: t - 40 * day },
+      { id: "gwc_demo0linhome0", name: "Lin (home)", public: true, last4: "07c2", tools: ["Claude Code"], created_by: "demo", limits: { expires_at: Date.UTC(new Date(t).getUTCFullYear() + 1, 0, 1) }, created_at: t - 30 * day },
+      { id: "gwc_demo0ci000000", name: "CI", public: true, last4: "e3b8", created_by: "demo", limits: { models: ["claude-*"], daily_tokens: 200_000 }, created_at: t - 2 * day },
+    );
+    if (!oldHost())
+      this.accounts = [
+        { id: "gwa_demo_claude1", provider: "claude", email: "matthew@acme.dev", label: "Max", state: "ready", created_at: t - 60 * day },
+        { id: "gwa_demo_claude2", provider: "claude", email: "ada@acme.dev", label: "Max", state: "cooling", cooling_until: t + 4 * 60_000, created_at: t - 50 * day },
+        { id: "gwa_demo_codex01", provider: "codex", email: "matthew@acme.dev", label: "Pro", state: "ready", created_at: t - 45 * day },
+        { id: "gwa_demo_gemini1", provider: "gemini-cli", email: "matthew@acme.dev", label: "AI Pro", state: "ready", created_at: t - 20 * day },
+        { id: "gwa_demo_copilot", provider: "copilot", email: "lin@acme.dev", state: "ready", created_at: t - 6 * day },
+      ];
     for (const [i, { machine: m, providers }] of members.entries()) {
       const c: GatewayClient = { id: `gwc_demo${(i + 1).toString(16).padStart(11, "0")}`, name: this.h.machines().get(m)?.name ?? m, machine: m, created_at: t - 26 * HOUR + i * 60_000 };
       this.clients.push(c);
@@ -186,7 +205,8 @@ export class DemoGateway {
       keys: ups.map((u) => ({ upstream: u.id, key: u.key_ref ? "reference" : (this.keys.get(u.id) ?? "none") })),
       clients: [...this.clients],
       run: this.settings.enabled ? { state: "running", addresses, since: this.since } : { state: "stopped" },
-      signins: [...DEMO_SIGNINS],
+      // `&old-gateway`: a host from before subscription sign-ins, which takes API keys only.
+      ...(oldHost() ? {} : { signins: [...DEMO_SIGNINS] }),
       accounts: [...this.accounts],
     };
   }
@@ -236,13 +256,16 @@ export class DemoGateway {
     const last = attempts[attempts.length - 1];
     const ok = last?.status === 200;
     const [input, output, cached] = shape.size;
-    const client = this.clients.find((c) => c.machine === w.machine);
+    // A quarter of the requests come through the public address, on its keys (CI's was never used).
+    const keys = this.clients.filter((c) => c.public && c.id !== "gwc_demo0ci000000");
+    const viaKey = keys.length && r() < 0.25 ? keys[Math.floor(r() * keys.length)] : undefined;
+    const client = viaKey ?? this.clients.find((c) => c.machine === w.machine);
     const e: LogEntry = {
       seq: ++this.seq,
       at,
-      ...(client ? { client: client.id, machine: w.machine } : {}),
-      ...(w.project ? { project: w.project } : {}),
-      ...(w.thread ? { thread: w.thread } : {}),
+      ...(viaKey ? { client: viaKey.id } : client ? { client: client.id, machine: w.machine } : {}),
+      ...(!viaKey && w.project ? { project: w.project } : {}),
+      ...(!viaKey && w.thread ? { thread: w.thread } : {}),
       format: shape.format,
       model: shape.model,
       stream: shape.format !== "chat" || r() < 0.5,
@@ -260,10 +283,16 @@ export class DemoGateway {
     };
     // Usage, as the gateway rolls it up by the hour.
     const upstream = ok ? last.upstream : (attempts[0]?.upstream ?? "");
+    // The subscription account that answered: Claude's two take turns, ChatGPT's answers GPT.
+    const provider = upstream === "anthropic" ? "claude" : upstream === "openai" ? "codex" : "";
+    const answering = this.accounts.filter((a) => a.provider === provider);
+    const account = ok && answering.length ? answering[r() < 0.62 ? 0 : answering.length - 1].id : "";
     this.usage.push({
       at: Math.floor(at / HOUR) * HOUR,
       key: "",
       model: e.model,
+      client: e.client ?? "",
+      account,
       machine: e.machine ?? "",
       project: e.project ?? "",
       thread: e.thread ?? "",
@@ -287,12 +316,13 @@ export class DemoGateway {
     return e;
   }
 
-  /** A week of requests, a few a minute in the working hours, fewer at night. */
+  /** Five weeks of requests (a month and the weeks before it to compare with), a few a minute in the working hours, fewer at night and at weekends. */
   private history(t: number) {
-    const start = t - 7 * 24 * HOUR;
+    const start = t - 35 * 24 * HOUR;
     for (let at = start; at < t - 60_000; ) {
       const hour = new Date(at).getUTCHours();
-      const busy = hour >= 7 && hour <= 19 ? 1 : 0.25;
+      const weekend = [0, 6].includes(new Date(at).getUTCDay());
+      const busy = (hour >= 7 && hour <= 19 ? 1 : 0.25) * (weekend ? 0.45 : 1);
       at += Math.round((90_000 + this.random() * 240_000) / busy);
       if (at >= t - 60_000) break;
       const e = this.request(at, false);
@@ -347,6 +377,19 @@ export class DemoGateway {
       // roll's relay sends it from roll secrets; the demo has no relay.
       case "gateway.upstream_key":
         return bad("gateway.upstream_key comes from roll's relay only");
+      // A move's: the relay sends them in `POST …/gateway/move` (the demo's `api().move`).
+      case "gateway.export":
+      case "gateway.import":
+        return bad(`${c.type} comes from roll's relay only`);
+      case "gateway.restart": {
+        // Stopped and started again with what it had: open circuits close, counts start over.
+        await new Promise<void>((r) => this.h.after(600, r));
+        for (const u of this.settings.upstreams ?? []) this.health.set(u.id, { upstream: u.id, circuit: "closed", failures: 0, requests_hour: 0 });
+        this.since = now();
+        this.publish();
+        if (this.settings.enabled) this.tick();
+        return { type: "ok" };
+      }
       case "gateway.signin.start":
       case "gateway.signin.finish":
       case "gateway.signin.status":
@@ -363,12 +406,31 @@ export class DemoGateway {
       }
       case "gateway.client.issue": {
         const t = now();
-        const client: GatewayClient = { id: `gwc_${Math.floor(this.random() * 2 ** 48).toString(16).padStart(16, "0").slice(0, 16)}`, name: c.name, ...(c.machine ? { machine: c.machine } : {}), created_at: t };
+        const key = demoKey(this.random);
+        const client: GatewayClient = {
+          id: `gwc_${Math.floor(this.random() * 2 ** 48).toString(16).padStart(16, "0").slice(0, 16)}`,
+          name: c.name,
+          ...(c.machine ? { machine: c.machine } : {}),
+          ...(c.public ? { public: true, last4: key.slice(-4), ...(c.by ? { created_by: c.by } : {}) } : {}),
+          ...(c.limits && Object.keys(c.limits).length ? { limits: c.limits } : {}),
+          created_at: t,
+        };
         this.clients = [...this.clients.filter((x) => !c.machine || x.machine !== c.machine), client];
-        // Minted, sealed to the machine that will use it as its `roll-gateway` endpoint's key, dropped.
-        const sealed = await sealKey(c.seal_key, GATEWAY_LIMITS.endpointId, `rgk_demo_${client.id}`);
+        // Minted, sealed to whoever will use it (a machine's `roll-gateway` endpoint, or the browser
+        // that asked for a public key), dropped: the gateway keeps its hash.
+        const sealed = c.public ? await sealTo(c.seal_key, PUBLIC_KEY_CONTEXT, key) : await sealKey(c.seal_key, GATEWAY_LIMITS.endpointId, key);
         this.publish();
-        return { type: "gateway_client", client, sealed };
+        return { type: "gateway_client", client, sealed, ...(c.public ? { key_hash: "0".repeat(64) } : {}) };
+      }
+      case "gateway.client.limits": {
+        const at = this.clients.findIndex((x) => x.id === c.client);
+        if (at < 0) return { type: "error", code: "not_found", message: `no client ${c.client}` };
+        const limits: KeyLimits = { ...(c.limits.models?.length ? { models: c.limits.models } : {}), ...(c.limits.expires_at ? { expires_at: c.limits.expires_at } : {}), ...(c.limits.daily_tokens ? { daily_tokens: c.limits.daily_tokens } : {}) };
+        const { limits: _old, ...rest } = this.clients[at];
+        this.clients[at] = { ...rest, ...(c.name ? { name: c.name } : {}), ...(Object.keys(limits).length ? { limits } : {}) };
+        this.clients = [...this.clients];
+        this.publish();
+        return { type: "ok" };
       }
       case "gateway.client.revoke": {
         if (!this.clients.some((x) => x.id === c.client)) return { type: "error", code: "not_found", message: `no client ${c.client}` };
@@ -464,7 +526,7 @@ export class DemoGateway {
       if (!this.plan) throw new ApiError("no gateway plan", 404, null);
       return this.plan;
     };
-    return {
+    const api: GatewayApi = {
       get: async () => (owner(), plan()),
       save: async (_o, next) => {
         owner();
@@ -519,7 +581,62 @@ export class DemoGateway {
         await this.h.command(machine, { type: "endpoint.remove", endpoint: GATEWAY_LIMITS.endpointId }).catch(() => {});
         if (member.client) await this.h.command(p.host, { type: "gateway.client.revoke", client: member.client }).catch(() => {});
       },
+      move: async (_o, to) => {
+        owner();
+        const p = need();
+        const m = this.h.machines().get(to);
+        if (!m) throw new ApiError(`no machine ${to}`, 404, null);
+        if (to === p.host) throw new ApiError(`the gateway runs on ${m.name} already`, 400, null);
+        if (!m.online || !m.info?.seal_key) throw new ApiError(`${m.name} isn't connected`, 503, null);
+        const from = p.host;
+        // The old machine seals its keys and sign-ins to the new one, which opens them and starts.
+        await new Promise<void>((r) => this.h.after(1400, r));
+        const left = (this.settings?.upstreams ?? [])
+          .filter((u) => u.key_ref?.startsWith("op://"))
+          .map((u) => ({ what: `${u.name}'s key`, why: `a 1Password reference: sign in to 1Password on ${m.name}` }));
+        this.h.setInfo(from, undefined);
+        this.host = to;
+        if (this.settings) this.settings = { ...this.settings, listen: [] };
+        // The public keys move with it (the address stays the same); members get new ones as they join again.
+        this.clients = this.clients.filter((c) => c.public);
+        // Its usage and log stay with the old machine's gateway, which forgets them.
+        this.log = [];
+        this.usage = [];
+        this.seen.clear();
+        for (const u of this.settings?.upstreams ?? []) this.health.set(u.id, { upstream: u.id, circuit: "closed", failures: 0, requests_hour: 0 });
+        this.since = now();
+        const members = [...(p.members ?? [])].sort((a, b) => Number(a.machine !== to) - Number(b.machine !== to));
+        this.plan = { ...p, host: to, urls: [], members: [], acknowledged_at: now(), updated_at: now() };
+        this.publish();
+        if (this.settings?.enabled) this.tick();
+        // Every member joins again: through roll, unless it's the gateway's own machine now.
+        for (const x of members) await api.join("demo", { machine: x.machine, ...(x.providers ? { providers: x.providers } : {}) });
+        return { plan: plan()!, ...(left.length ? { left } : {}), wiped: true };
+      },
+      setPublic: async (_o, on) => {
+        owner();
+        const p = need();
+        const slug = p.public?.slug ?? DEMO_SLUG;
+        p.public = { slug, on, url: `https://${slug}.gateway.roll.sh` };
+        p.updated_at = now();
+        return plan()!;
+      },
+      newKey: async (_o, req) => {
+        owner();
+        const p = need();
+        if (!req.name.trim() || req.name.length > 64 || /[\r\n]/.test(req.name)) throw new ApiError("a key's name is 1 to 64 characters, one line", 400, null);
+        if (!p.public) p.public = { slug: DEMO_SLUG, on: true, url: `https://${DEMO_SLUG}.gateway.roll.sh` };
+        const issued = await this.h.command(p.host, { type: "gateway.client.issue", name: req.name.trim(), seal_key: req.seal_key, public: true, ...(req.limits ? { limits: req.limits } : {}), by: "demo" });
+        if (issued.type !== "gateway_client") throw new ApiError(issued.type === "error" ? issued.message : "the gateway's computer didn't answer", 409, null);
+        return { client: issued.client, sealed: issued.sealed, url: p.public.url ?? `https://${p.public.slug}.gateway.roll.sh` };
+      },
+      revokeKey: async (_o, client) => {
+        owner();
+        const p = need();
+        await this.h.command(p.host, { type: "gateway.client.revoke", client }).catch(() => {});
+      },
     };
+    return api;
   }
 
   /** Start the ticking log once anyone reads the gateway. */
@@ -527,7 +644,7 @@ export class DemoGateway {
     if (this.settings?.enabled) this.tick();
   }
 
-  /** A new sandbox said hello: it joins, as the relay's `sandbox_hello` does with `new_sandboxes` on. */
+  /** A new sandbox said hello: it joins, as the relay's `member_hello` does with `new_sandboxes` on. */
   async joinNew(machine: MachineId) {
     if (!this.plan?.new_sandboxes || !this.settings?.enabled || machine === this.plan.host) return;
     if (this.plan.members?.some((m) => m.machine === machine)) return;
@@ -590,7 +707,21 @@ type SigninCommand = Extract<
 >;
 
 /** The subscriptions the demo's gateway reports it can sign in to. */
-const DEMO_SIGNINS: SubscriptionProvider[] = ["claude", "codex", "copilot"];
+const DEMO_SIGNINS: readonly SubscriptionProvider[] = SUBSCRIPTION_PROVIDERS;
+
+/** The page asked for a gateway host that predates sign-ins (`&old-gateway`). */
+const oldHost = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("old-gateway");
+
+/** The demo's public address: `<owner>-<four letters>`. */
+const DEMO_SLUG = "acme-x7k2";
+
+/** A made-up `rgk_` key, shaped like a real one (52 random base32 characters and a checksum): it opens nothing. */
+function demoKey(random: () => number): string {
+  const abc = "abcdefghijklmnopqrstuvwxyz234567";
+  let body = "";
+  for (let i = 0; i < 58; i++) body += abc[Math.floor(random() * abc.length)];
+  return `rgk_${body}`;
+}
 
 /** The first port a member's daemon listens on for the relay's forward (the daemon picks any free one). */
 const RELAY_PORT = 41875;

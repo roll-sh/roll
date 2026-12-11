@@ -9,6 +9,11 @@
 //! code, an account's id and health, never a token. The first account of a provider adds the
 //! upstream `<provider>-subscription` (its default models) unless one of that provider is there.
 //!
+//! Moving it (`gateway.export` here, `gateway.import` on the machine it moves to; only roll's
+//! relay sends either): the keys and sign-ins leave in one box sealed to the other daemon for
+//! that move, and nothing changes here until the relay removes the gateway, once the other machine
+//! took them in.
+//!
 //! Also the member side's hooks: whether a provider's gateway endpoint is used for its next
 //! process (the fallback) and the per-thread attribution variables.
 
@@ -176,30 +181,51 @@ impl Host {
         Ok(Reply::Ok)
     }
 
-    /// `gateway.client.issue`: a new client key, sealed to `seal_key` as the `roll-gateway`
-    /// endpoint's key (the member's own `endpoint.set` opens it), and dropped.
-    pub(crate) async fn gateway_client_issue(&self, name: &str, machine: Option<MachineId>, seal_key: &str) -> Res<Reply> {
-        let name = name.trim();
+    /// `gateway.client.issue`: a new client key, sealed to `seal_key` and dropped: a machine's as
+    /// its `roll-gateway` endpoint's key (the member's own `endpoint.set` opens it), a public
+    /// one with [`agent_proto::gateway::PUBLIC_KEY_CONTEXT`] for the browser that asked. The reply
+    /// carries the key's hash (the relay keeps it to refuse unknown keys and revoke leaked ones).
+    pub(crate) async fn gateway_client_issue(&self, new: model_gateway::store::NewClient, seal_key: &str) -> Res<Reply> {
+        let name = new.name.trim();
         if name.is_empty() || name.len() > gateway_limits::NAME || name.chars().any(char::is_control) {
             return Err(Fail::Invalid(format!("a client's name is one line of 1 to {} bytes", gateway_limits::NAME)));
         }
+        if new.public && new.machine.is_some() {
+            return Err(Fail::Invalid("a key for the public address is a person's or a computer's, not a machine's".into()));
+        }
+        new.limits.clone().check().map_err(Fail::Invalid)?;
         let _guard = self.gateway.changing.lock().await;
         let hosted = self.hosted_or_404()?;
-        let (client, key) = hosted.gateway.issue_client(name, machine)?;
-        let sealed = match endpoints::seal(seal_key, gateway_limits::ENDPOINT_ID, key.expose()) {
+        let (client, key, hash) = hosted.gateway.issue_client_with(&new)?;
+        let sealed = match new.public {
+            true => endpoints::seal_with(seal_key, agent_proto::gateway::PUBLIC_KEY_CONTEXT, key.expose()),
+            false => endpoints::seal(seal_key, gateway_limits::ENDPOINT_ID, key.expose()),
+        };
+        drop(key);
+        let sealed = match sealed {
             Ok(s) => s,
             Err(e) => {
-                drop(key);
                 // Nobody can ever use it: take it back.
                 if let Err(e) = hosted.gateway.revoke_client(&client.id) {
                     tracing::warn!(client = %client.id, "revoking a client key nobody got: {e:#}");
                 }
-                return Err(Fail::Invalid(format!("the machine's seal key isn't one: {e}")));
+                return Err(Fail::Invalid(format!("the seal key isn't one: {e}")));
             }
         };
-        drop(key);
         self.publish_info().await;
-        Ok(Reply::GatewayClient(IssuedClient { client, sealed }))
+        Ok(Reply::GatewayClient(IssuedClient { client, sealed, key_hash: Some(hash) }))
+    }
+
+    /// `gateway.client.limits`: a client's name or limits, from its next request.
+    pub(crate) async fn gateway_client_limits(&self, client: &str, name: Option<&str>, limits: KeyLimits) -> Res<Reply> {
+        let limits = limits.check().map_err(Fail::Invalid)?;
+        let _guard = self.gateway.changing.lock().await;
+        let hosted = self.hosted_or_404()?;
+        if !hosted.gateway.set_client_limits(client, name, limits).map_err(|e| Fail::Invalid(format!("{e:#}")))? {
+            return Err(Fail::NotFound(format!("client {client}")));
+        }
+        self.publish_info().await;
+        Ok(Reply::Ok)
     }
 
     pub(crate) async fn gateway_client_revoke(&self, client: &str) -> Res<Reply> {
@@ -283,6 +309,97 @@ impl Host {
         }
         self.publish_info().await;
         Ok(Reply::Ok)
+    }
+
+    /// `gateway.restart`: stop it and open it again from what's stored (listeners bound again;
+    /// circuits, cool-downs and sign-ins in progress forgotten). Its `roll://` keys stay as the
+    /// relay last sent them.
+    pub(crate) async fn gateway_restart(&self) -> Res<Reply> {
+        let _guard = self.gateway.changing.lock().await;
+        let Some(old) = self.gateway.live.lock().unwrap().take() else {
+            return Err(Fail::NotFound("there's no gateway on this machine: set it up first".into()));
+        };
+        if let Some(w) = &old.watcher {
+            w.abort();
+        }
+        old.gateway.stop().await;
+        let Hosted { stored, refs, .. } = old;
+        let gw = match model_gateway::Gateway::open(&self.gateway_dir()).await {
+            Ok(gw) => gw,
+            Err(e) => {
+                // Not running now; at the next start it opens from what's stored.
+                self.publish_info().await;
+                return Err(e.into());
+            }
+        };
+        let hosted = Hosted { watcher: Some(spawn_watcher(self.me.clone(), gw.clone())), gateway: gw, stored, refs };
+        hosted.gateway.refuse_keys(hosted.refused());
+        let run = hosted.gateway.apply(hosted.stored.settings.clone(), hosted.keys()).await;
+        tracing::info!("the gateway restarted: {}", describe(&run));
+        *self.gateway.live.lock().unwrap() = Some(hosted);
+        self.publish_info().await;
+        Ok(Reply::Ok)
+    }
+
+    /// `gateway.export`: everything of the hosted gateway that's secret (its upstreams' sealed
+    /// keys, its accounts' sign-ins) sealed to `seal_key` for `move_id`, and what can't move. The
+    /// reply is the box alone; nothing changes here (the relay removes the gateway here only once
+    /// the other machine took the box in).
+    pub(crate) async fn gateway_export(&self, move_id: &str, seal_key: &str) -> Res<Reply> {
+        check_move(move_id)?;
+        let _guard = self.gateway.changing.lock().await;
+        let hosted = self.hosted_or_404()?;
+        let (accounts, left) = hosted.gateway.export_accounts()?;
+        let clients = hosted.gateway.export_clients()?;
+        let moving = gateway::Moving { keys: hosted.stored.keys.clone(), accounts, left, clients };
+        let plain = zeroize::Zeroizing::new(serde_json::to_string(&moving).map_err(|e| Fail::Internal(e.into()))?);
+        drop(moving);
+        let sealed = endpoints::seal_with(seal_key, &gateway::move_context(move_id), &plain).map_err(|e| Fail::Invalid(format!("the machine's seal key isn't one: {e}")))?;
+        drop(plain);
+        agent_proto::gateway::check_move_box(&sealed).map_err(|_| Fail::Invalid("the gateway holds more than one move carries (2 MiB): remove accounts or keys it no longer uses first".into()))?;
+        Ok(Reply::GatewayExported { sealed })
+    }
+
+    /// `gateway.import`: the gateway runs here with `settings` and what the box carries (opened
+    /// only with this move's context). Keys are stored as `gateway.key` stores them, accounts
+    /// taken in beside any here. Replies what it took and what it couldn't, once applied.
+    pub(crate) async fn gateway_import(&self, move_id: &str, settings: GatewaySettings, sealed: &SealedSecret) -> Res<Reply> {
+        check_move(move_id)?;
+        let settings = settings.check().map_err(Fail::Invalid)?;
+        let plain = self.seal.open_bytes(&gateway::move_context(move_id), sealed, gateway_limits::MOVE_SEALED).map_err(|e| Fail::Invalid(format!("the gateway's box: {e}")))?;
+        let moving: gateway::Moving = serde_json::from_slice(&plain).map_err(|_| Fail::Invalid("the gateway's box doesn't read".into()))?;
+        drop(plain);
+        let _guard = self.gateway.changing.lock().await;
+        let mut stored = self.hosted().map(|h| h.stored).unwrap_or_default();
+        let gateway::Moving { keys, accounts, left: carried, clients } = moving;
+        let mut taken = 0;
+        for (id, key) in keys {
+            if settings.upstream(&id).is_some_and(|u| u.key_ref.is_none()) {
+                stored.keys.insert(id, key);
+                taken += 1;
+            }
+        }
+        stored.keys.retain(|id, _| settings.upstream(id).is_some_and(|u| u.key_ref.is_none()));
+        stored.settings = settings;
+        self.store.put_setting(gateway::SETTING, &stored)?;
+        let hosted = self.gateway_apply(stored).await?;
+        let (took, mut left) = hosted.gateway.import_accounts(accounts);
+        left.splice(0..0, carried);
+        if let Err(e) = hosted.gateway.import_clients(&clients) {
+            left.push(MoveLeft { what: "the public address's keys".into(), why: format!("they couldn't be kept here ({e:#}): make new ones") });
+        }
+        // A 1Password key is read where the gateway runs: here, now.
+        for u in &hosted.stored.settings.upstreams {
+            if u.key_ref.is_some()
+                && u.roll_ref().is_none()
+                && let Some(Err(e)) = hosted.refs.get(&u.id).map(|r| &r.value)
+            {
+                left.push(MoveLeft { what: format!("{}'s key", u.name), why: format!("its 1Password reference couldn't be read on this machine: {e}") });
+            }
+        }
+        tracing::info!(accounts = took, keys = taken, left = left.len(), "the gateway moved here");
+        self.publish_info().await;
+        Ok(Reply::GatewayImported(GatewayImported { accounts: took, keys: taken, left }))
     }
 
     /// The first account of a provider: its upstream, when the settings have none of that
@@ -441,6 +558,10 @@ fn spawn_watcher(me: Weak<Host>, gw: model_gateway::Gateway) -> tokio::task::Abo
         }
     })
     .abort_handle()
+}
+
+fn check_move(move_id: &str) -> Res<()> {
+    agent_proto::gateway::check_move_id(move_id).map_err(Fail::Invalid)
 }
 
 fn signin_fail(e: model_gateway::subscription::SigninError) -> Fail {

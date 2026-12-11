@@ -51,6 +51,13 @@ pub mod gateway_limits {
     pub const USAGE_ROWS: usize = 5000;
     /// The members' endpoint id (`EndpointSpec::id`) on every machine that uses the gateway.
     pub const ENDPOINT_ID: &str = "roll-gateway";
+    /// A move's box (`gateway.export` → `gateway.import`), base64url: every upstream key and
+    /// account sign-in at once.
+    pub const MOVE_SEALED: usize = 2 << 20;
+    /// A move's id (`gwm_` and hex).
+    pub const MOVE_ID: usize = 64;
+    /// Model patterns one key may name.
+    pub const KEY_MODELS: usize = 32;
 }
 
 /// The associated data an upstream's key is sealed with (`gateway.key`), so a box made for one
@@ -63,6 +70,27 @@ pub fn upstream_key_context(upstream: &str) -> String {
 /// (`gateway.upstream_key`): not [`upstream_key_context`], so one never opens as the other.
 pub fn upstream_ref_context(upstream: &str) -> String {
     format!("roll-gateway-upstream-ref:{upstream}")
+}
+
+/// The associated data a move's box is sealed with (`gateway.export` on the gateway's machine,
+/// `gateway.import` on the one it moves to): it opens only on the machine it was sealed to, and
+/// only for that move, never as any other key.
+pub fn move_context(move_id: &str) -> String {
+    format!("roll-gateway-move:{move_id}")
+}
+
+/// A move's id: 1 to [`gateway_limits::MOVE_ID`] of `a-z`, `0-9` and `_`.
+pub fn check_move_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > gateway_limits::MOVE_ID || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return Err(format!("a move's id is 1 to {} of a-z, 0-9 and _", gateway_limits::MOVE_ID));
+    }
+    Ok(())
+}
+
+/// A move's box: its shape, at most [`gateway_limits::MOVE_SEALED`] (only its recipient can tell
+/// whether it opens).
+pub fn check_move_box(sealed: &SealedSecret) -> Result<(), String> {
+    roll_seal::Sealed::from(sealed).check_shape(gateway_limits::MOVE_SEALED).map(|_| ()).map_err(|_| "a move's box isn't a roll-seal-v1 or roll-seal-v2-p256 box of at most 2 MiB".into())
 }
 
 /// An API a request or an upstream speaks.
@@ -109,7 +137,9 @@ pub enum UpstreamKind {
 }
 
 /// A provider whose subscription sign-ins the gateway holds (docs/code/gateway.md,
-/// "Subscriptions"), as CLIProxyAPI v8.1.4 supports them.
+/// "Subscriptions"): CLIProxyAPI's sign-ins (v8.1.20 and its own Gemini CLI plugin). Every one
+/// goes out as roll except Antigravity and Devin, which work only as their own clients and
+/// present roll as them at the owner's request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SubscriptionProvider {
     /// Claude Pro/Max: Claude Code's OAuth (a browser sign-in, its code pasted back).
@@ -133,10 +163,22 @@ pub enum SubscriptionProvider {
     /// Meta's Muse Code sign-in (a device code; the key it mints).
     #[serde(rename = "meta")]
     Meta,
+    /// A Google account's Gemini Code Assist (Gemini CLI's OAuth: a browser sign-in, the address
+    /// pasted back; requests to Code Assist's `v1internal` API).
+    #[serde(rename = "gemini-cli")]
+    GeminiCli,
+    /// A Google account's Antigravity (the Antigravity IDE's OAuth: a browser sign-in, the
+    /// address pasted back; requests to Code Assist's `v1internal` API as the IDE).
+    #[serde(rename = "antigravity")]
+    Antigravity,
+    /// Devin (Windsurf/Codeium) through `devin-cli`'s sign-in: a browser sign-in, its code pasted
+    /// back; requests to Codeium's Connect-RPC API as `devin-cli`.
+    #[serde(rename = "devin")]
+    Devin,
 }
 
 impl SubscriptionProvider {
-    pub const ALL: [SubscriptionProvider; 7] = [
+    pub const ALL: [SubscriptionProvider; 10] = [
         SubscriptionProvider::Claude,
         SubscriptionProvider::Codex,
         SubscriptionProvider::Copilot,
@@ -144,6 +186,9 @@ impl SubscriptionProvider {
         SubscriptionProvider::KimiAi,
         SubscriptionProvider::Xai,
         SubscriptionProvider::Meta,
+        SubscriptionProvider::GeminiCli,
+        SubscriptionProvider::Antigravity,
+        SubscriptionProvider::Devin,
     ];
 
     /// Its id (`claude`, `kimi-ai`): what `gateway.signin.start` names.
@@ -156,6 +201,9 @@ impl SubscriptionProvider {
             SubscriptionProvider::KimiAi => "kimi-ai",
             SubscriptionProvider::Xai => "xai",
             SubscriptionProvider::Meta => "meta",
+            SubscriptionProvider::GeminiCli => "gemini-cli",
+            SubscriptionProvider::Antigravity => "antigravity",
+            SubscriptionProvider::Devin => "devin",
         }
     }
 
@@ -168,13 +216,16 @@ impl SubscriptionProvider {
             SubscriptionProvider::KimiAi => "Kimi (kimi.ai)",
             SubscriptionProvider::Xai => "xAI Grok",
             SubscriptionProvider::Meta => "Meta Muse",
+            SubscriptionProvider::GeminiCli => "Gemini (Google account)",
+            SubscriptionProvider::Antigravity => "Antigravity",
+            SubscriptionProvider::Devin => "Devin",
         }
     }
 
     /// The sign-in flows it has, the default first.
     pub fn flows(self) -> &'static [SigninFlow] {
         match self {
-            SubscriptionProvider::Claude => &[SigninFlow::Browser],
+            SubscriptionProvider::Claude | SubscriptionProvider::GeminiCli | SubscriptionProvider::Antigravity | SubscriptionProvider::Devin => &[SigninFlow::Browser],
             SubscriptionProvider::Codex => &[SigninFlow::Device, SigninFlow::Browser],
             _ => &[SigninFlow::Device],
         }
@@ -189,6 +240,10 @@ impl SubscriptionProvider {
             SubscriptionProvider::Kimi | SubscriptionProvider::KimiAi => &["kimi-*"],
             SubscriptionProvider::Xai => &["grok-*"],
             SubscriptionProvider::Meta => &["muse-*"],
+            SubscriptionProvider::GeminiCli => &["gemini-*"],
+            SubscriptionProvider::Antigravity => &["gemini-*", "claude-*"],
+            // Devin's own model ids (`swe-2-high`), or any of its ids behind `devin/`.
+            SubscriptionProvider::Devin => &["swe-*", "devin/*"],
         }
     }
 
@@ -694,9 +749,10 @@ pub struct UpstreamKey {
     pub key: KeyState,
 }
 
-/// A client key (`rgk_…`): one per machine that uses the gateway, and any made by hand. The
-/// gateway keeps only its hash; nothing can show it again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A client key (`rgk_…`): one per machine that uses the gateway, one per person or computer
+/// on its public address, and any made by hand. The gateway keeps only its hash; nothing can show
+/// it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayClient {
     /// `gwc_…`.
     pub id: String,
@@ -705,6 +761,115 @@ pub struct GatewayClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineId>,
     pub created_at: Millis,
+    /// A key for the gateway's public address (docs/code/gateway.md, "The public address"):
+    /// made by a person on the relay, for a person or a computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+    /// What it may do.
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub limits: KeyLimits,
+    /// The key's last 4 characters, to tell keys apart (they're part of its checksum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last4: Option<String>,
+    /// Who made it (a roll user id), for usage by person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// The tools it was used from ("Claude Code", "Codex"), read from their user agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// What a client key may do. Unset parts don't limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyLimits {
+    /// The models it may ask for, as patterns (`claude-*`; a route's name is a model); empty:
+    /// every model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// When it stops working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Millis>,
+    /// The tokens (input, output and cache) it may use in a UTC day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_tokens: Option<u64>,
+}
+
+impl KeyLimits {
+    pub fn is_none(&self) -> bool {
+        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none()
+    }
+
+    pub fn check(mut self) -> Result<KeyLimits, String> {
+        if self.models.len() > gateway_limits::KEY_MODELS {
+            return Err(format!("a key names at most {} models", gateway_limits::KEY_MODELS));
+        }
+        for m in &mut self.models {
+            *m = m.trim().to_string();
+            if m.is_empty() || m.len() > gateway_limits::MODEL || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err("a key's model is a name or a pattern ending in *".into());
+            }
+        }
+        self.models.sort();
+        self.models.dedup();
+        if self.daily_tokens == Some(0) {
+            return Err("a daily token budget is at least 1".into());
+        }
+        Ok(self)
+    }
+
+    /// Whether the key may ask for `model`.
+    pub fn allows(&self, model: &str) -> bool {
+        self.models.is_empty() || self.models.iter().any(|p| pattern_matches(p, model))
+    }
+}
+
+/// What a public key is sealed with for the browser that asked for it (it opens it once, shows
+/// it, and drops it).
+pub const PUBLIC_KEY_CONTEXT: &str = "roll-gateway-public-key";
+
+/// The gateway's public address (docs/code/gateway.md, "The public address"): one per gateway,
+/// `https://<slug>.gateway.roll.sh`, the same wherever the gateway runs. Kept by the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPublic {
+    /// `<owner>-<4 random lowercase characters>`: readable, not a secret.
+    pub slug: String,
+    /// It takes requests (off: every request through it is refused, keys kept).
+    pub on: bool,
+    /// The address, as the relay serves it (filled in on reads).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
+/// `PUT …/gateway/public`: turn the public address on or off (the first time makes its slug).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPublicSet {
+    pub on: bool,
+}
+
+/// `POST …/gateway/keys`: a key for the public address, sealed to the browser's one-time
+/// `seal_key` with [`PUBLIC_KEY_CONTEXT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeyNew {
+    pub name: String,
+    pub seal_key: String,
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub limits: KeyLimits,
+}
+
+/// `POST …/gateway/keys`' answer: the key's client, the key sealed to the asker, and the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeyMade {
+    pub client: GatewayClient,
+    pub sealed: SealedSecret,
+    pub url: String,
+}
+
+/// `GET /v1/connect` on the public domain: where a key's gateway is (`roll connect`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayConnect {
+    pub url: String,
+    /// The key's name ("Matthew's laptop").
+    pub name: String,
 }
 
 /// Whether the gateway is serving.
@@ -827,6 +992,10 @@ pub enum UsageBy {
     Project,
     Thread,
     Upstream,
+    /// The client key (`gwc_…`): a machine's, or a public key's.
+    Client,
+    /// The subscription account that answered (`gwa_…`; empty for an API key's upstream).
+    Account,
 }
 
 /// The bucket usage is summed over.
@@ -947,6 +1116,10 @@ pub struct LogBody {
 pub struct IssuedClient {
     pub client: GatewayClient,
     pub sealed: SealedSecret,
+    /// The key's SHA-256 (hex): the relay keeps it to refuse unknown keys at the public address
+    /// and to revoke a key found leaked. It opens nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hash: Option<String>,
 }
 
 /// A way the owner's machines reach the gateway: a URL the host listens on (`http://<a listen
@@ -1001,6 +1174,9 @@ pub struct GatewayPlan {
     /// The owner read the notice (every AI request from the members goes out from the host).
     #[serde(default)]
     pub acknowledged_at: Millis,
+    /// Its public address, once it was turned on (the relay's: a `PUT` keeps what's there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<GatewayPublic>,
     #[serde(default)]
     pub updated_at: Millis,
 }
@@ -1040,6 +1216,41 @@ pub struct GatewayJoin {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ProviderId>,
+}
+
+/// Something a move couldn't carry, and why (docs/code/gateway.md, "Moving it"): a signed-out
+/// account, a 1Password key the new machine can't read. Names and reasons only, never a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveLeft {
+    /// "Claude (ada@example.com)", "Amazon Bedrock's key".
+    pub what: String,
+    pub why: String,
+}
+
+/// `gateway.import`'s answer: how many accounts and upstream keys the new machine took, and what
+/// it couldn't (the old machine's `left` too).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayImported {
+    pub accounts: u32,
+    pub keys: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<MoveLeft>,
+}
+
+/// `POST …/gateway/move`: run the gateway on another of the owner's machines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMove {
+    pub to: MachineId,
+}
+
+/// The move's answer: the plan on its new machine, what couldn't move, and whether the old
+/// machine forgot its copy (`false`: it was away, and forgets it as it next connects).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMoved {
+    pub plan: GatewayPlan,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<MoveLeft>,
+    pub wiped: bool,
 }
 
 /// The gateway commands' key changes for upstreams reuse the endpoints' [`KeyChange`].

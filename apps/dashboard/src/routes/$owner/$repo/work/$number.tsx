@@ -2,6 +2,7 @@ import { createFileRoute, notFound, useRouter } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
+import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
@@ -134,6 +135,9 @@ function IssuePage() {
           </Side>
           <Side title="Priority">
             <PriorityField priority={w.priority} canEdit={writer} onSave={(priority) => update({ priority })} />
+          </Side>
+          <Side title="Blocked by">
+            <BlockedByField work={w.id} number={w.number} repo={repo.full_name} canEdit={writer} />
           </Side>
           <Side title="Pull requests">
             {w.linked?.length ? (

@@ -252,7 +252,7 @@ export function settled(p: Pending, link: AccessLink | undefined): boolean {
 
 /**
  * The canvas graph with the access cards: roots after the machines (`agents-layout.ts` places them
- * in a column of their own, `placeAccess`), shown while any machine is.
+ * in a column of their own left of the machines, `placeAccess`), shown while any machine is.
  */
 export function withAccess(graph: Graph, cards: readonly AccessCard[]): Graph {
   if (!cards.length || ![...graph.nodes.values()].some((n) => n.kind === "machine")) return graph;

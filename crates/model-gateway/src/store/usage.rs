@@ -18,14 +18,15 @@ pub(super) fn add(tx: &Transaction<'_>, r: &Record, prices: &[ModelPrice]) -> an
     let last = r.attempts.last();
     let upstream = last.map_or("", |a| a.upstream.as_str());
     let upstream_model = last.map_or("", |a| a.model.as_str());
+    let account = last.and_then(|a| a.account.as_deref()).unwrap_or("");
     let priced = if upstream_model.is_empty() { r.model.as_str() } else { upstream_model };
     let cost = cost_micros(priced, r.usage, prices);
     let key = |s: Option<&str>| cut(s.unwrap_or(""), gateway_limits::MODEL).to_string();
     tx.prepare_cached(
-        "INSERT INTO usage (hour, client, machine, project, thread, model, upstream, upstream_model,
+        "INSERT INTO usage (hour, client, machine, project, thread, model, upstream, upstream_model, account,
                             requests, errors, input, output, cache_read, cache_write, cost)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT (hour, client, machine, project, thread, model, upstream, upstream_model) DO UPDATE SET
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?15, 1, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT (hour, client, machine, project, thread, model, upstream, upstream_model, account) DO UPDATE SET
              requests = requests + 1,
              errors = errors + excluded.errors,
              input = input + excluded.input,
@@ -49,8 +50,16 @@ pub(super) fn add(tx: &Transaction<'_>, r: &Record, prices: &[ModelPrice]) -> an
         sql_int(r.usage.cache_read),
         sql_int(r.usage.cache_write),
         sql_int(cost),
+        key(Some(account)),
     ])?;
     Ok(cost)
+}
+
+pub(super) fn tokens_since(db: &Connection, client: &str, from: u64) -> anyhow::Result<u64> {
+    let n: i64 = db
+        .prepare_cached("SELECT coalesce(sum(input + output + cache_read + cache_write), 0) FROM usage WHERE client = ?1 AND hour >= ?2")?
+        .query_row(params![client, sql_int(from - from % HOUR)], |r| r.get(0))?;
+    Ok(from_sql(n))
 }
 
 pub(super) fn report(db: &Connection, from: u64, to: u64, by: UsageBy, bucket: UsageBucket) -> anyhow::Result<UsageReport> {
@@ -62,6 +71,8 @@ pub(super) fn report(db: &Connection, from: u64, to: u64, by: UsageBy, bucket: U
         UsageBy::Project => "project",
         UsageBy::Thread => "thread",
         UsageBy::Upstream => "upstream",
+        UsageBy::Client => "client",
+        UsageBy::Account => "account",
     };
     let size = match bucket {
         UsageBucket::Hour => HOUR,

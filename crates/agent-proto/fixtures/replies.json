@@ -168,6 +168,34 @@
     }
   },
   {
+    "type": "gateway_client",
+    "client": {
+      "id": "gwc_0a1b2c3d4e5f6071",
+      "name": "Ada's laptop",
+      "created_at": 1762000000000,
+      "public": true,
+      "limits": {
+        "models": [
+          "claude-*"
+        ],
+        "daily_tokens": 2000000
+      },
+      "last4": "k3qa",
+      "created_by": "ada",
+      "tools": [
+        "Claude Code",
+        "Codex"
+      ]
+    },
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    },
+    "key_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  },
+  {
     "type": "gateway_tested",
     "checks": [
       {
@@ -354,6 +382,35 @@
     "request": "{\"model\":\"fast\"}",
     "response": "event: message_start\n",
     "truncated": true
+  },
+  {
+    "type": "gateway_exported",
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    }
+  },
+  {
+    "type": "gateway_imported",
+    "accounts": 2,
+    "keys": 1,
+    "left": [
+      {
+        "what": "Claude (ada@example.com)",
+        "why": "signed out: sign in again"
+      },
+      {
+        "what": "Amazon Bedrock's key",
+        "why": "a 1Password reference the new machine couldn't read: op isn't signed in"
+      }
+    ]
+  },
+  {
+    "type": "gateway_imported",
+    "accounts": 0,
+    "keys": 0
   },
   {
     "type": "pool_status",

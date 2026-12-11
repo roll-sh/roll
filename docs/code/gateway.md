@@ -15,7 +15,8 @@ and inside roll:
   OpenAI Responses (Codex) and OpenAI Chat Completions (most ACP agents).
 - **Upstreams.** It sends requests to Anthropic, OpenAI, Azure OpenAI, Amazon Bedrock, Google Vertex
   AI, OpenRouter, or any Anthropic- or OpenAI-compatible base URL. It also uses the owner's own plan
-  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta; "Subscriptions").
+  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, Gemini through a
+  Google account's Code Assist, Antigravity and Devin; "Subscriptions").
 - **Translation.** Where an upstream speaks another API, it translates the request, the response and
   the stream.
 - **Routing.**
@@ -23,8 +24,10 @@ and inside roll:
   - Priority order, and failover between upstreams on errors and outages.
   - Circuit breaking and session affinity.
 - **Client keys.** Each machine gets its own key, which can be revoked.
+- **A public address.** `https://<owner>-<four letters>.gateway.roll.sh` reaches it from any
+  computer, with a key of its own per person or computer ("The public address").
 - **Records.**
-  - Usage and cost history by machine, project, thread, model and upstream.
+  - Usage and cost history by machine, key, account, project, thread, model and upstream.
   - A request log.
 
 ## Limits
@@ -43,6 +46,11 @@ These are the user's and roll's rules, not settings:
 - **No disguised clients.** Requests go out as `roll-gateway/<version>`, followed by the client's
   own user agent. The gateway never presents a request as Claude Code or Codex, the "cloaking"
   CLIProxyAPI does by default.
+  - **The one exception: Antigravity and Devin** (the owner's request). Neither works as anything
+    but its own client, so those two subscriptions go out as the Antigravity IDE and as
+    `devin-cli`, as CLIProxyAPI sends them. Every faked value is in
+    `model-gateway/src/subscription/disguise.rs`, one block per provider, to update when those
+    clients change version. No other provider, and nothing else, is presented as another client.
 - **No working around rate limits with keys.** A 429 cools that upstream down for its
   `retry-after`, and only an upstream of another provider may take over. The gateway never tries
   another API key of the same provider to get around that provider's limits (OpenAI's Terms: no
@@ -88,29 +96,128 @@ computer": the same steps on that machine) and the top of machine settings › E
 no separate setup wizard: API keys, routes and addresses are the gateway's settings afterwards. Signing in on that machine alone stays, as a quiet link ("Sign in on this
 machine only"); every other endpoint is behind "Custom endpoint" there.
 
-- **No gateway yet: "Set up model access".** One press runs every step, each said as it happens
-  (`lib/model-access.ts`, `setUpModelAccess`):
+- **No gateway yet: "Set up model access".** One press runs every step quietly, without a dialog
+  (`lib/model-access.ts`, `setUpModelAccess`; `useOneClick` in `components/agents/model-access.tsx`).
+  Where it was pressed (and in the canvas toolbar, and on the gateway's card once it's there) one
+  line says "Setting up model access…" with the step as a detail; a failure is one line with Try
+  again, which waits for the sandbox it rented rather than renting another. Nothing asks for a
+  sign-in at the end:
   1. Rent the owner's smallest sandbox size, named `model-access` (the secondary option, "Run it on
      <machine> instead", skips this and uses that machine).
   2. Wait for its daemon's `hello` (its seal key), up to five minutes.
   3. Start the gateway there (`gateway.configure`, enabled on the default port).
   4. Save the plan with `new_sandboxes` on. The button's line ("roll rents a small sandbox for it,
-     billed to you. Your machines' AI requests go out from it.") and the dialog's notice are THE
-     NOTICE, so pressing it is the acknowledgement (`acknowledged_at`).
+     billed to you. Your machines' AI requests go out from it.", `ONE_CLICK_LINE`, beside every
+     place it's offered, the "+ Add" menu's row too) is THE NOTICE, so pressing it is the
+     acknowledgement (`acknowledged_at`).
   5. Join every machine of the owner, the host first. One that's offline, has no provider, or keeps
      its providers on another endpoint is skipped and said why; one whose join fails says so, and
      the rest go on.
-  6. The sign-in: what the host reports (`GatewayInfo.signins`): a subscription's device code, or a
-     browser sign-in whose pasted address is sealed in the browser to the host
-     (`roll-gateway-signin:<id>`) before it's sent. A host that reports none takes an API key
-     (Anthropic or OpenAI), sealed to the host the same way (`roll-gateway-upstream:<id>`). The
-     field is emptied before anything is sent. Nothing is shown as signed in that the host didn't
-     report.
+- **Your accounts, when you want one.** Accounts are the gateway's, which is the owner's: every
+  machine on it uses the same ones, and the UI never says they're on a machine or names the host.
+  Every provider the gateway signs in to (`MODEL_PROVIDERS`: Claude, ChatGPT, Gemini, GitHub
+  Copilot, Grok, Kimi, Meta AI, Antigravity, Devin), each with its mark (`AccountLogo`), is a tile
+  in the picker: connected ones first with their accounts and state, then "Subscription" or "API
+  key", then "Custom endpoint". A tile opens one chooser (a popover): "Sign in with your <X>
+  subscription" first (recommended), then "Use an <Anthropic/OpenAI> API key", then "Custom
+  endpoint…" (the owner's endpoint profiles).
+  - A subscription: what the host reports (`GatewayInfo.signins`): a device code, or a browser
+    sign-in whose pasted address is sealed in the browser to the host
+    (`roll-gateway-signin:<id>`) before it's sent. Several accounts of one provider take turns
+    (see Subscriptions); "Add another <X> account" goes through the same chooser.
+  - An API key: sealed to the host the same way (`roll-gateway-upstream:<id>`). The field is
+    emptied before anything is sent.
+  - A host that reports no sign-ins (a roll from before them; a sandbox keeps the image it was
+    made with) shows the subscription disabled, saying so and that a new sandbox has it; the API
+    key stays. Nothing is shown as signed in that the host didn't report.
+  - They're connected in one place: the popup's Accounts and the Gateway settings ("Your
+    accounts", the picker). The gateway's canvas card lists the connected ones ("Claude · 2
+    accounts" with Manage), then the others' marks and Connect. A machine that sends a provider
+    through the gateway with nothing there to serve it (`accountsNeeded`) says so in one quiet line
+    on its card: the providers' marks and "Connect an account", which opens the popup's Accounts;
+    the launcher, where the person is about to use it, offers the same picker in a popover. An empty
+    state is a row of marks and one "Connect an account", never a sentence naming providers.
 - **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
 - **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
   joining instead of asking for a sign-in.
-- **The gateway's card** on the canvas lists the host's accounts (or its API keys) and has
-  "Add account", the same sign-in step.
+- **Sign in on this machine only** stays a quiet link on a machine card's offer: the provider's own
+  login on that one machine, never the default.
+
+## Managing it
+
+Everything an owner does to the gateway as a whole is one click on the gateway card's "…"
+(`GatewayMenu`, `components/agents/gateway/manage.tsx`), and the same in Gateway settings' "Gateway
+computer" row. Each runs quietly, like one click: one line on the card and in settings says what's
+going, a failure is one line with Try again. Only removing asks first.
+
+| Item | What it does |
+|---|---|
+| Move to… | Each of the owner's other machines (one that can't take it says why: `hostProblem`), and "A new sandbox" (rented and waited for as one click does). Each row says THE NOTICE in brief: picking it is choosing where requests go out from. See "Moving it". |
+| Restart | `gateway.restart`: stopped and opened again from what's stored. Accounts, keys, clients and `roll://` keys stay; circuits, cool-downs and sign-ins in progress don't. |
+| Stop / Start | `gateway.configure` with `enabled` off or on: it stops listening, everything kept. |
+| Settings | The owner's Gateway settings. |
+| Remove model access… | Asks first, saying what goes. Every machine leaves (its endpoint removed, its key revoked), the gateway's machine stops it and signs out of every account (`gateway.remove`: sign-ins, keys, usage and log deleted; a machine that's away forgets it as it next connects), and the plan goes. When the gateway ran on the sandbox one click rented (`model-access`), it then asks whether to delete that sandbox too. |
+
+### Moving it
+
+`POST /v1/code/agents/{owner}/gateway/move {to}` → `GatewayMoved {plan, left?, wiped}`
+(`agents/gateway.rs`, `move_gateway`). The owner's only (agents get a 403). The gateway keeps its
+settings (port, upstreams, routes, aliases, prices, options), every account's sign-in and every
+upstream key; nothing secret is ever readable outside the two daemons:
+
+1. The relay reads `to`'s seal key from `to`'s own `hello`, never from the caller, and binds
+   `to`'s `roll://` upstream keys as `gateway.configure` does.
+2. **`gateway.export {move_id, seal_key}`** to the gateway's machine: it seals its upstreams' keys
+   and its accounts' tokens (with what can't move, below) to that key with the context
+   `roll-gateway-move:<move_id>` and answers only the box (`gateway_exported`; at most 2 MiB).
+   Nothing changes there.
+3. **`gateway.import {move_id, settings, sealed}`** to `to`, with the box exactly as it came: `to`
+   opens it (only it can, and only for that move), stores the keys as `gateway.key` does, takes the
+   accounts in beside any it has, starts the gateway, and answers what it took and what it
+   couldn't (`gateway_imported`). The settings are the old machine's without its listen addresses
+   (its tailnet, its LAN).
+4. Once `to` took it in, the plan names `to` without URLs (they were the old machine's network),
+   and every member joins again: `to` itself on loopback, the others through roll's relay (a
+   forwarded port; the owner can add addresses of `to`'s in Gateway settings later). A member
+   that's offline joins as it next connects (`member_hello`).
+5. The old machine forgets the gateway (`gateway.remove`): its sign-ins, keys, usage and log are
+   deleted, so two machines never use one sign-in's rotating tokens. When it doesn't answer, it's
+   noted (`agent_gateway_retired`) and it forgets the gateway as it next connects, unless it's the
+   gateway's machine again by then (`wiped: false` says so).
+
+`gateway.export` and `gateway.import` come from roll's relay only: `…/commands` refuses them (403),
+so no browser can have a gateway's sign-ins sealed to a key of its own. The relay keeps the box
+only in memory, for the one request, and never logs it.
+
+Until step 4, a failure changes nothing: the old machine keeps serving with everything it had, and
+`to` removes what it took in (when it had no gateway before). A move that fails is said in one
+line with Try again; a move to a new sandbox waits for the sandbox it rented rather than renting
+another.
+
+What doesn't move, said by name in `left` (the line after the move lists each):
+
+- an account that was signed out ("sign in again");
+- a 1Password key (`op://`) the new machine can't read: it's read where the gateway runs;
+- the usage and the request log, which start fresh on the new machine (the old machine's go with
+  it).
+
+An account whose token the old machine renews in the seconds of a move may need signing in again.
+
+## The popup
+
+Clicking the gateway card on the canvas opens its popup (`components/agents/gateway/popup.tsx`);
+the card itself stays small. The popup is the whole window's: portaled to the page's body, its scrim
+over the dashboard's sidebar and header and the agents popup alike, sized to the viewport. Its header says what it is and where it runs (state, computer,
+accounts, machines and keys, Public), with Move to…, the card's "…" (`gatewayEntries`) and close.
+A nav on the left picks one pane, and its foot says THE NOTICE once: requests go out from the
+gateway's computer.
+
+| Pane | What it shows |
+|---|---|
+| Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's provider mark, state (resting while it cools down) and share of the week's tokens through accounts. |
+| Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model (each model's maker's mark in the legend when its name says); one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
+| Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`): the sign-ins, the members, the log, and the computer, upstreams, routes and options. Never a copy. |
+| Connect | The public address: Public on or off, its URL, and its keys (name, the tools it was used from, its last four, its limits, this week's tokens and when it was last used). New key makes one (see "Keys"); a row opens its usage and limits; ⋯ has Copy setup (`roll connect`, which asks for the key), Limits and Revoke (asked first). |
 
 ## THE NOTICE
 
@@ -123,9 +230,11 @@ roll says so plainly, with the gateway computer's name, everywhere the gateway i
 - in setup, which the owner acknowledges (`GatewayPlan.acknowledged_at`);
 - in the Gateway section's list of machines;
 - in a member's machine settings (its endpoint and its providers' rows);
+- on the canvas's gateway card, as one line ("Requests go out from <computer>") with the whole
+  notice on hover and focus;
 - in the new-sandbox dialog when new sandboxes join;
-- beside "Set up model access" and in its dialog, and beside "Use roll gateway on <machine>"
-  ("One click");
+- beside "Set up model access" (pressing it is the acknowledgement), and beside "Use roll gateway on
+  <machine>" ("One click");
 - in a provider's status ("via roll gateway on <computer>").
 
 The notice also says what happens when that computer is offline:
@@ -221,6 +330,103 @@ Members reach the gateway over a network the owner already has, or through roll:
 
    Every token of such a member's requests goes through roll's relay, in frames it doesn't read.
 
+## The public address
+
+Machines roll runs agents on reach the gateway as members. Any other computer (a person's laptop,
+a CI runner, a script) reaches it through its public address, with a key of its own.
+
+- **One address per gateway**, `https://<owner>-<four letters>.gateway.roll.sh`
+  (`ROLL_CODE_GATEWAY_URL`'s host, `gateway.roll.sh` behind roll's edge): readable, not a
+  secret, made the first time it's turned on (`agent_gateway_slugs`), and the same after the
+  gateway moves. Turned off, every request to it is refused at once and the keys are kept. A
+  self-hosted rolld (not behind the edge, `ROLL_EDGE`) serves no public addresses unless
+  `ROLL_CODE_GATEWAY_URL` is set.
+- **One key per person or computer**, named, with optional limits (`KeyLimits`): the models it may
+  use (every model, a family like `claude-*`, or a pick), an expiry, and a daily token budget
+  (UTC days). The gateway checks them where it counts usage: a model outside the list is a 403
+  (and missing from `/v1/models`), a spent day a 429 with `Retry-After`, an expired key a 401.
+  The models hold for what's asked of an upstream too: a route's target (a wildcard's, an alias's)
+  naming a model the key can't use is dropped, and a request left with none is a 403. Each
+  request holds what it could use (its input, about four bytes a token, plus its `max_tokens`, or
+  4,096 when it names none) against the day's budget while it runs (`model-gateway/src/budget.rs`),
+  let go once its real usage is in the store, so requests in parallel can't go past it together:
+  one that doesn't fit is a 429 saying how many tokens are left. Revoking a key stops only it.
+- **The route.** The name resolves to roll's edge (DNS only, not proxied, so streams and 32 MiB
+  bodies pass; `gateway.roll.sh` and `*.gateway.roll.sh` in `deploy/cloud/cloudflare/zones.json`). rolld's API router has a layer in front of its gate
+  (`code_control::agents::public::route`) that decides by `Host` alone, through the slug lookup:
+  nothing in a request but its host names the gateway. In a cluster the request runs where the
+  owner's agents are (lease `agents:<owner id>`); the hop keeps the client's `Host` and the owner
+  reads the slug from it again (no header names it). There the relay opens a stream to the
+  gateway's machine over the link its daemon keeps (the frames, windows and limits of
+  "Reachability"), as it does for a member through roll: the host opens no port, and an `open` from
+  roll's own end goes to the gateway's loopback listener. The request goes on over HTTP/1.1 in that
+  stream and its answer, SSE too, comes back as it comes.
+- **Streams of their own.** At most 32 public streams at once per owner and 8 per key (the host
+  takes 128 in all), a 429 past them. Their frames go on a queue of their own on the host's link
+  and wait for room there, so they never fill the queue members' streams use. A stream that moves
+  nothing either way for 16 minutes closes, and so does one whose client stops reading the answer
+  for a minute.
+- **What passes.** The five APIs of "Inbound" (`/health` and anything else is a 404), bodies up to
+  32 MiB (413), and a request's headers less roll's own (`x-roll-*`), cookies, `Forwarded`,
+  `X-Forwarded-*`, `CF-*` and hop-by-hop ones.
+- **Logs** say the route pattern, the status and the time; never the slug, a key or a header.
+  roll's edge logs the host as `gateway`.
+
+### Keys
+
+A public key is the gateway's own client key, not a roll token. **Why not a roll-access grant:**
+what a key may do is the gateway's (models, a day's tokens, an expiry, counted where the tokens
+are), which scope rules (product × resource × action) can't say, and the gateway already checks a
+key on every request where its usage is. A grant beside it would be a second permission system for
+the same requests. The relay keeps only what it needs to refuse at the edge.
+
+- **Made on the host.** `gateway.client.issue {public: true, machine: null, limits, by}` mints
+  `rgk_` + 260 random bits + a CRC-32 checksum (`roll_auth::credentials`, like roll's tokens), keeps
+  its SHA-256 only, and answers it sealed to the asker's one-time browser key with
+  `roll-gateway-public-key` (never as an endpoint's key), with its hash. The dashboard opens it and
+  shows it once. The relay keeps the hash (`agent_gateway_keys`), never the key; a host too old to
+  answer the hash has the key revoked again (409).
+- **Checked twice, every request, never cached.** The relay refuses a key that isn't a live public
+  key of this owner (the hash looked up now) before anything reaches the host; the host checks it
+  again in constant time with its limits. A revoke takes effect at the relay at once and on the
+  host now or as it next connects (`revoke_pending`, sent with its `hello`).
+- **Leaked keys are revoked.** The checksum lets roll's scans find them
+  (`Access::on_leaked("rgk_")`: a key landed in a roll repo, or GitHub's secret scanning), and
+  `Code::revoke_leaked_gateway_key` revokes it like Revoke does; a member machine's leaked key is
+  replaced when the machine next connects.
+- **Failures are counted per source address** (each node its own; an IPv6 address by its /64, and
+  past 100,000 sources the least recently seen is forgotten): after 20 in 10 minutes the source's
+  failures wait, twice as long each time up to 15 minutes (429). The key is looked up first: a
+  live key is never refused for its address, so one bad client behind an office's, a CI's or a
+  carrier's address doesn't lock out the others there. A key never goes in a log, an error, the
+  request log, a `Debug` or a command line roll runs.
+- **Moving** the gateway carries its public keys (their hashes, inside the sealed box) and keeps
+  their ids, so the relay's records stay right and every key keeps working.
+
+### `roll connect`
+
+`roll connect` (`crates/roll-cli/src/connect.rs`) asks for the key without showing it (or reads it
+from stdin when it's piped: `roll connect < key.txt`); it never takes it as an argument, so the key
+stays out of the shell's history and the process list. It asks
+`GET https://gateway.roll.sh/v1/connect` (the bare domain, the key as a bearer token) for the key's
+address and name, then sets up what it finds: Claude Code (`ANTHROPIC_BASE_URL` and
+`ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`, readable by its owner only), Codex
+(`[model_providers.roll]`, Responses at `<address>/v1`, its key from `ROLL_GATEWAY_KEY`) and
+opencode (a `roll` provider with the gateway's Claude models). The variable is set from
+`~/.roll/gateway.env` (0600) by a marked block in the shell's startup file.
+
+- **Files** are written whole through a new file made 0600 before anything is in it, then moved
+  into place, so a key is never in a file others can read, even for a moment. A file that's a link
+  (dotfiles) is written through to where it points and stays a link; a link to nothing is left
+  alone. A file that was there is copied to `~/.roll/connect-backups/` (0600) first.
+- **Undo.** Each change is written down first (`~/.roll/connect-undo.json`, 0600, with what each
+  value held before and a hash of what roll set). `roll connect --undo` puts a value back only
+  where it's still what `roll connect` set; anything changed since is left as it is, and it says
+  which. Connecting again undoes the last connect first.
+
+The New key dialog shows `$ roll connect` (with `--gateway` off roll's own domain) beside the URL
+and the key, each with Copy; it asks for the key. The keys list's Copy setup copies the same.
+
 ## Routing
 
 For a request asking for model `m`:
@@ -256,7 +462,9 @@ For a request asking for model `m`:
 **Which API goes upstream:**
 
 - the client's own API when the upstream speaks it (passed through: only the model name changes,
-  and streams are byte-exact);
+  and streams are byte-exact). A Chat stream is always asked for its usage
+  (`stream_options.include_usage`), so its tokens count; the extra usage chunk is kept from a client
+  that didn't ask for it;
 - else Messages for the Anthropic family;
 - else Responses for an OpenAI-family upstream when the client sent Responses;
 - else Chat.
@@ -312,8 +520,8 @@ For a request asking for model `m`:
 
 A subscription upstream (`kind: subscription`, `provider`) serves requests on the owner's own plan
 sign-ins, the way CLIProxyAPI's logins do. Pooling several of them is the owner's call. Code:
-`model-gateway/src/subscription/` (`providers.rs` names the CLIProxyAPI v8.1.4 file each provider
-is ported from, MIT).
+`model-gateway/src/subscription/` (`providers.rs` names the CLIProxyAPI file each provider is
+ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI plugin).
 
 - **Signing in** runs on the gateway's machine:
   - `gateway.signin.start {provider, flow?}` answers a URL, and a code for a device sign-in
@@ -321,8 +529,9 @@ is ported from, MIT).
   - **Device.** The gateway polls the provider until the person approves (honouring its interval
     and `slow_down`), then keeps the account. `gateway.signin.status {id}` says `waiting`, `done`,
     `failed` or `expired`.
-  - **Browser** (Claude, and Codex's other flow). The person pastes back the address their browser
-    was sent to, or the `code#state` the page shows. It is sealed to the host with
+  - **Browser** (Claude, Gemini CLI, Antigravity, Devin, and Codex's other flow). The person
+    pastes back the address their browser was sent to, or the `code#state` (Devin: the code) the
+    page shows. It is sealed to the host with
     `roll-gateway-signin:<id>` (`signin_context`, `gatewaySigninContext`). `gateway.signin.finish`
     checks its state against the sign-in's and exchanges the PKCE code.
   - **Limits.** At most 16 sign-ins wait at once. A device sign-in waits until its code expires (at
@@ -342,10 +551,11 @@ is ported from, MIT).
   - A renewal the provider refuses (`invalid_grant`, 400/401/403) signs the account out
     (`signed_out`, kept across restarts) until the person signs in again.
   - A renewal that only failed leaves an unexpired token in use.
+  - A renewal that answers no new refresh token (Google's) keeps the old one.
 - **Several accounts.** A session goes back to the account it started on; otherwise accounts take
   turns.
-  - A 429 cools that account for its `retry-after` (60 s without one, at most 6 hours), and the
-    request moves to the next account.
+  - A 429 cools that account for its `retry-after`, or the `retryDelay` of Google's `RetryInfo` in
+    the body (60 s without one, at most 6 hours), and the request moves to the next account.
   - A 401/403 renews that account before its next use and moves on.
   - An outage or 5xx goes to the next upstream, as for a key. Three in a row rest that account for
     a minute.
@@ -360,16 +570,21 @@ is ported from, MIT).
 - **Honest identity** (see Limits). Requests go out as `roll-gateway/<version> (<client's user
   agent>)`, with the provider's documented auth (bearer, Claude's `oauth-2025-04-20` beta, Codex's
   `chatgpt-account-id`, Copilot's API version, Kimi's `X-Msh-Platform: roll-gateway` and a device
-  id roll made per account).
+  id roll made per account, Code Assist's project in its envelope).
   - A client's own identifying headers (Claude Code's `x-app`; Codex's `originator`, `version` and
     `session_id`) go on only when that client sent them.
-  - Nothing CLIProxyAPI adds to present a request as another client is ported: user agents,
-    editor and integration ids, device profiles, system prompts.
+  - Nothing CLIProxyAPI adds to present a request as another client is ported: user agents
+    (Gemini CLI's `GeminiCLI/<version>/<model>` too), SDK headers (the Node SDK's
+    `X-Goog-Api-Client`), editor and integration ids, device profiles, system prompts.
   - A provider that refuses an honest request refuses it.
+  - **Except Antigravity and Devin** (Limits): their requests carry the IDE's and `devin-cli`'s
+    identity from `subscription/disguise.rs` and nothing else does.
 - **Testing** (`gateway.test`). A subscription is never asked to generate (that spends the plan).
   It's ready when one of its accounts is.
 
-What CLIProxyAPI v8.1.4 signs into, and what roll built:
+What CLIProxyAPI v8.1.20 (and its Gemini CLI plugin) signs into, and what roll built. Every
+provider keeps several accounts, takes turns between them and moves to the next on a 429; removing
+one leaves the others serving (`Accounts`, the same code for all of them).
 
 | CLIProxyAPI login | Provider | Sign-in | Renewal | Requests go to | Speaks | Built |
 |---|---|---|---|---|---|---|
@@ -379,17 +594,46 @@ What CLIProxyAPI v8.1.4 signs into, and what roll built:
 | `kimi` (`internal/auth/kimi`) | `kimi`, `kimi-ai` (`kimi.com`, `kimi.ai`) | Device | Refresh token | `api.kimi.{com,ai}/coding` | Messages, Chat, Responses | Yes |
 | `xai` (`internal/auth/xai`) | `xai` | Discovery, then device | Refresh token at the discovered endpoint | `api.x.ai/v1` | Responses, Chat | Yes |
 | `meta` (`internal/auth/meta`) | `meta` | Device, then a key Meta mints | None (the key doesn't expire) | The base URL Meta names (under `meta.ai`) | Responses | Yes |
-| `devin` (`internal/auth/devin`) | n/a | n/a | n/a | n/a | n/a | No. Its upstream is a private Connect-RPC protobuf protocol (`server.codeium.com`, `exa.*`, about 8,000 lines in CLIProxyAPI) with a device fingerprint and a suppressed user agent. That is a protocol of its own, not a sign-in, and its client identity is the part roll doesn't copy. |
-| `antigravity` (`internal/auth/antigravity`) | n/a | n/a | n/a | n/a | n/a | No. It needs Gemini's wire format (the gateway speaks Messages, Chat and Responses) and Code Assist's `v1internal` envelope (`loadCodeAssist`, `onboardUser`). CLIProxyAPI presents its requests as the Antigravity IDE (its user agent, a `userAgent` body field), which roll won't do, and whether an honest client is served is unknown. |
+| `gemini-cli` (the plugin `router-for-me/CLIProxyAPIPlugins/geminicli`: `internal/auth/oauth.go`, `internal/executor/request.go`) | `gemini-cli` | Google's browser sign-in (Gemini CLI's installed-app client), PKCE, the pasted loopback address; then Code Assist's `loadCodeAssist` and `onboardUser` find or make the account's project (a Cloud project of the person's own when the tier needs one) | Google's refresh grant (the refresh token is kept) | `cloudcode-pa.googleapis.com/v1internal:generateContent` and `:streamGenerateContent?alt=sse`, in the `{model, project, request}` envelope | Gemini's `generateContent` (`wire/gemini.rs`; every client API is translated to it and back) | Yes. Not ported: the plugin's `GeminiCLI/…` user agent and `X-Goog-Api-Client`, its several projects per account, and its switch to the `EXPERIMENTAL` release channel. |
+| `antigravity` (`internal/auth/antigravity`, `internal/runtime/executor/antigravity_executor*.go`) | `antigravity` | Google's browser sign-in on the IDE's OAuth client and scopes, the pasted loopback address; then `loadCodeAssist` and `onboardUser` as the IDE (`ideType: ANTIGRAVITY`) find or make the project | Google's refresh grant on the IDE's client | `daily-cloudcode-pa.googleapis.com/v1internal:generateContent` and `:streamGenerateContent?alt=sse`, as the IDE: its user agent and the `{model, project, userAgent: "antigravity", requestType: "agent", requestId, request: {…, sessionId, labels}}` envelope | Gemini's `generateContent` (`wire/gemini.rs`, as Gemini CLI) | Yes, as the IDE (Limits). Not ported: replaying the IDE's session state, and CLIProxyAPI's updater fetching the IDE's latest version (the version is a constant in `disguise.rs`). |
+| `devin` (`internal/auth/devin`, `internal/runtime/executor/devin_executor.go`, `helps/devin_wire.go`) | `devin` | `devin-cli`'s manual browser flow (PKCE, `cli_pkce_marker=1`): the code the page shows is pasted back and exchanged for a session token (a pasted session token is kept as it is) | None (the session token doesn't expire) | `server.codeium.com/…/GetChatMessage`, Connect-RPC protobuf, as `devin-cli`: its client metadata ("chisel"), a fingerprint per request, Sentry's trace header, no user agent | Its own protobuf (`wire/devin.rs`; every client API is translated to it, and its frames to a Messages answer) | Yes, as `devin-cli` (Limits). Not ported: CLIProxyAPI's rewriting of system prompts and tool descriptions, and its catalogue of model names (a model id goes through as it's named, `devin/` taken off). |
+| `google-ultra` (`internal/auth/googleultra`) | n/a | n/a | n/a | n/a | n/a | No, not yet: it has no client of its own. The operator brings a Google OAuth client cleared for the restricted `generative-language.peruserquota` scope (`constants.go`, `config.go`); requests are DPoP-bound (`dpop.go`) to the Gemini API's Interactions endpoints. roll would need a verified Google client of its own and the Interactions wire. |
 | `vertex` (a service account import) | n/a | n/a | n/a | n/a | n/a | Already built: the `vertex` kind is an API credential. |
-| AI Studio (a websocket relay) | n/a | n/a | n/a | n/a | n/a | No. It's a tunnel to a browser tab, not an account. |
-| Gemini API keys | n/a | n/a | n/a | n/a | n/a | An API key, not a subscription: an `openai_compatible` upstream. CLIProxyAPI v8.1.4 has no Gemini CLI sign-in. |
+| AI Studio (a websocket relay, `internal/wsrelay`) | n/a | n/a | n/a | n/a | n/a | No. It's a tunnel to a browser tab, not an account. |
+| Gemini API keys | n/a | n/a | n/a | n/a | n/a | An API key, not a subscription: an `openai_compatible` upstream. |
+| `qwen`, `iflow` | n/a | n/a | n/a | n/a | n/a | Removed from CLIProxyAPI in April 2026; nothing to port. |
+
+Third-party plugins for CLIProxyAPI (outside its repo, not CLIProxyAPI's code) aren't in this
+table: each would be looked at on its own, by the same rule.
 
 **Translation.** The gateway translates where CLIProxyAPI does. Each request goes in the first API
 its provider speaks when the client's isn't one of them, and `wire` translates every pair. A
 Messages or Chat client reaches Codex and Meta (Responses), and a Responses client reaches a
 Copilot `claude-*` model (Messages). Codex's always-streamed answer is collected for a client that
 asked for no stream.
+
+Gemini CLI is the one upstream no client speaks: every client's request becomes Gemini's
+`generateContent` (`wire::gemini_request`: system instruction, function calls and responses with
+their ids, tools as `functionDeclarations` with the JSON Schema keywords Gemini refuses taken out,
+`thinkingConfig` from the request's effort), and its answer and stream become a Messages answer
+(`wire::gemini_to_messages`, `GeminiStream`), which the client's own API is made from as for any
+Messages upstream. A part's `thoughtSignature` rides back to the client as a `roll-gem:` thinking
+signature and goes back on its part next turn; a function call that came with none is sent with
+`skip_thought_signature_validator`, as CLIProxyAPI does. Another upstream never sees a Gemini
+signature. Antigravity is the same Gemini wire inside the IDE's envelope.
+
+Devin speaks only its own Connect-RPC protobuf (`wire/devin.rs`, ported from CLIProxyAPI's
+`devin_wire.go`): every client's request becomes `GetChatMessage` (the system prompt, the turns
+with their tool calls and results, tools with their JSON Schema as text, the conversation's id
+from the account and the session), and its frames become a Messages answer or stream. Its errors
+come in the end-of-stream frame of a 200; `resource_exhausted` (out of credits) is a 429 there, so
+the request moves to the next account before anything reaches the client. A thinking block's
+signature rides back as a `roll-dvn:` signature; another upstream never sees one.
+
+**Other ways to Antigravity.** T3 Code drives Google's own Antigravity CLI over ACP, so its sign-in
+stays on the machine that runs it: that's roll's agents' ACP providers ("Logging providers in",
+agents.md), not a gateway sign-in. pi dropped Antigravity in v0.71.0 (April 2026). Neither offers a
+gateway sign-in that isn't the IDE's.
 
 ## Standalone
 
@@ -462,12 +706,16 @@ from the file's directory. Unlike the daemon's settings, `enabled` defaults to o
 
 Every finished request adds to an hourly roll-up for each combination of:
 
-- client (machine), project and thread;
+- client (a machine's key or a public key), machine, project and thread;
 - the model asked for;
-- the upstream and its model.
+- the upstream, its model and the account that answered (a subscription's, by its id).
 
-It also adds a log row. `gateway.usage` sums the roll-ups by model, machine, project, thread or
-upstream, in hours or days.
+It also adds a log row. `gateway.usage` sums the roll-ups by model, machine, client, account,
+project, thread or upstream, in hours or days. A key's daily budget is read from the same roll-ups.
+
+A stream that ends before its final usage (the client left, the upstream broke off, or it never
+said) still counts: at least a token for each event passed on, and its input at about four bytes a
+token.
 
 Cost is an estimate from list prices (`model-gateway/src/price.rs`, dated) or the owner's
 `prices`. It is in micro-dollars, and it is not a bill: the bill is each provider's own.
@@ -482,7 +730,8 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.configure {settings}` | Replace the settings, apply them live, and send `hello` with `MachineConfig.gateway` |
 | `gateway.key {upstream, key}` | Set or clear an upstream's sealed key |
 | `gateway.upstream_key {upstream, key}` | An upstream's `roll://` key from roll secrets, sealed, or why it's refused (roll's relay only) |
-| `gateway.client.issue {name, machine, seal_key}` | Mint a client key and answer it sealed to `seal_key` (`IssuedClient`) |
+| `gateway.client.issue {name, machine, seal_key, public?, limits?, by?}` | Mint a client key and answer it sealed to `seal_key` (`IssuedClient`; a public key with no machine, sealed with `roll-gateway-public-key`, its hash too; a public one is roll's relay's only) |
+| `gateway.client.limits {client, name?, limits}` | Change a key's name and limits |
 | `gateway.client.revoke {client}` | Revoke a client key |
 | `gateway.test {upstream?}` | Check one upstream, or all of them |
 | `gateway.remove {}` | Stop, and forget settings, keys, clients and history |
@@ -495,6 +744,9 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.signin.status {id}` | Whether a sign-in finished (query) |
 | `gateway.signin.cancel {id}` | Stop waiting for a sign-in |
 | `gateway.account.remove {account}` | Sign an account out (its tokens are deleted) |
+| `gateway.restart {}` | Stop it and open it again from what's stored ("Managing it") |
+| `gateway.export {move_id, seal_key}` | Its keys and sign-ins sealed to `seal_key` with `roll-gateway-move:<move_id>` (`gateway_exported`; roll's relay only) |
+| `gateway.import {move_id, settings, sealed}` | Run the gateway here with `settings` and what the box carries (`gateway_imported`: what it took, what it couldn't; roll's relay only) |
 
 The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway"):
 
@@ -503,5 +755,10 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `GET/PUT/DELETE /v1/code/agents/{owner}/gateway` | Read, set or remove the plan |
 | `POST …/gateway/members` | Join a machine |
 | `DELETE …/gateway/members/{machine}` | Leave |
+| `POST …/gateway/move` | Move it to another of the owner's machines ("Moving it") |
+| `PUT …/gateway/public` | Turn the public address on or off ("The public address") |
+| `POST …/gateway/keys` | A key for the public address, sealed to the asker |
+| `DELETE …/gateway/keys/{client}` | Revoke one |
 
-Changing the host while machines use it is refused: remove them first.
+Changing the host while machines use it is refused (remove them first); moving it is how it
+changes machines with them.

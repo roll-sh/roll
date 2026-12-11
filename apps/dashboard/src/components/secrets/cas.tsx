@@ -1,4 +1,5 @@
-import { Check, Copy, FileSignature, ListChecks, Plus, ShieldCheck, Trash2, Workflow } from "lucide-react";
+import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, ShieldCheck, Trash2, Workflow } from "lucide-react";
+import { copyOrSay, showNotice } from "@/lib/notice";
 import { useState } from "react";
 import type { AcmeBinding, Ca, CaRevokeReason, NewAcmeKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
@@ -26,6 +27,8 @@ export function Cas() {
   const [signing, setSigning] = useState<string | null>(null);
   const [viewing, setViewing] = useState<string | null>(null);
   const [acme, setAcme] = useState<string | null>(null);
+  // A pending intermediate's signed certificate, or a root's renewal.
+  const [tending, setTending] = useState<string | null>(null);
   const list_ = domains.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean);
   const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name) && list_.length > 0 && list_.every((d) => DOMAIN.test(d));
 
@@ -118,13 +121,24 @@ export function Cas() {
                 <span className="ml-auto text-[11px] text-subtle">
                   made {ago(c.created_at)} · <ActorMark who={c.created_by} />
                 </span>
-                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setAcme((a) => (a === c.id ? null : c.id)))} aria-expanded={acme === c.id} aria-label={`ACME on ${c.name}`} title="ACME: cert-manager, certbot, lego and Caddy get certificates with a binding's key">
+                {(c.status === "pending" || !c.intermediate) && (
+                  <button
+                    className={ghost}
+                    onClick={() => (setSigning(null), setViewing(null), setAcme(null), setTending((t) => (t === c.id ? null : c.id)))}
+                    aria-expanded={tending === c.id}
+                    aria-label={c.status === "pending" ? `Install ${c.name}'s signed certificate` : `Renew ${c.name}`}
+                    title={c.status === "pending" ? "Its CSR for your root to sign, and the certificate it signed" : "A new certificate for the root, with the same key or a new one"}
+                  >
+                    {c.status === "pending" ? <FileUp className="size-3.5" /> : <RotateCw className="size-3.5" />}
+                  </button>
+                )}
+                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setAcme((a) => (a === c.id ? null : c.id)))} aria-expanded={acme === c.id} aria-label={`ACME on ${c.name}`} title="ACME: cert-manager, certbot, lego and Caddy get certificates with a binding's key">
                   <Workflow className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setSigning(null), setAcme(null), setViewing((v) => (v === c.id ? null : c.id)))} aria-expanded={viewing === c.id} aria-label={`Certificates ${c.name} signed`} title="What it signed that hasn't expired; revoke one">
+                <button className={ghost} onClick={() => (setSigning(null), setAcme(null), setTending(null), setViewing((v) => (v === c.id ? null : c.id)))} aria-expanded={viewing === c.id} aria-label={`Certificates ${c.name} signed`} title="What it signed that hasn't expired; revoke one">
                   <ListChecks className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setViewing(null), setAcme(null), setSigning((s) => (s === c.id ? null : c.id)))} aria-expanded={signing === c.id} aria-label={`Sign a CSR with ${c.name}`} title="Sign a CSR: the device or mesh keeps its private key">
+                <button className={ghost} onClick={() => (setViewing(null), setAcme(null), setTending(null), setSigning((s) => (s === c.id ? null : c.id)))} aria-expanded={signing === c.id} aria-label={`Sign a CSR with ${c.name}`} title="Sign a CSR: the device or mesh keeps its private key">
                   <FileSignature className="size-3.5" />
                 </button>
                 <button className={ghost} onClick={() => copy(c)} aria-label={`Copy ${c.name}'s certificate`} title="Copy the CA's certificate (PEM) for clients to trust">
@@ -147,6 +161,7 @@ export function Cas() {
                 {signing === c.id && <SignCsr ca={c} />}
                 {viewing === c.id && <Certificates ca={c} />}
                 {acme === c.id && <Acme ca={c} />}
+                {tending === c.id && (c.status === "pending" ? <InstallChain ca={c} onDone={() => (setTending(null), list.reload())} /> : <RenewRoot ca={c} onDone={() => (setTending(null), list.reload())} />)}
               </div>
             ))}
           </div>
@@ -234,6 +249,135 @@ function SignCsr({ ca }: { ca: Ca }) {
         </form>
       )}
     </div>
+  );
+}
+
+/**
+ * A pending intermediate made active (`PUT …/cas/{id}/chain`): its CSR, for the root you run to
+ * sign, then the certificate it signed and the chain up to that root. roll checks it's for the
+ * CA's key, a CA's, valid now, and name-constrained to its domains (unless it says otherwise).
+ */
+function InstallChain({ ca, onDone }: { ca: Ca; onDone: () => void }) {
+  const { api } = useSecrets();
+  const [certificate, setCertificate] = useState("");
+  const [chain, setChain] = useState("");
+  const [unconstrained, setUnconstrained] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const ok = certificate.includes("BEGIN CERTIFICATE");
+  const install = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.installCaChain(ca.id, { certificate: certificate.trim(), chain: chain.trim() || undefined, unconstrained: unconstrained || undefined });
+      showNotice({ text: `${ca.name} is active: it signs for ${ca.domains.join(", ")} now.` });
+      onDone();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="rise basis-full space-y-2 pt-1"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (ok && !busy) void install();
+      }}
+    >
+      <ErrorNote error={error} onDismiss={() => setError(null)} />
+      {ca.csr && (
+        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
+          <span>1. Sign its CSR with your root, as an intermediate CA name-constrained to {ca.domains.join(", ")}.</span>
+          <button
+            type="button"
+            className={button}
+            onClick={() =>
+              void copyOrSay(ca.csr!).then((done) => {
+                if (!done) return;
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1200);
+              })
+            }
+          >
+            {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />} Copy the CSR
+          </button>
+        </div>
+      )}
+      <p className="text-[11.5px] text-muted">2. Paste the certificate your root signed, and the chain up to the root.</p>
+      <textarea autoFocus value={certificate} onChange={(e) => setCertificate(e.target.value)} rows={5} spellCheck={false} placeholder={"-----BEGIN CERTIFICATE-----\n…"} aria-label="The signed certificate (PEM)" className={`${textareaField} font-mono text-[11px]`} />
+      <textarea value={chain} onChange={(e) => setChain(e.target.value)} rows={3} spellCheck={false} placeholder="The chain to your root, PEM (optional when the root signed it directly)" aria-label="The chain (PEM)" className={`${textareaField} font-mono text-[11px]`} />
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-1.5 text-[12px] text-muted" title="Accept a certificate with no name constraints within its domains: only your root then limits what it may sign">
+          <input type="checkbox" checked={unconstrained} onChange={(e) => setUnconstrained(e.target.checked)} /> It has no name constraints, and that&apos;s meant
+        </label>
+        <button type="submit" className={`${primary} ml-auto`} disabled={!ok || busy}>
+          {busy ? "Checking it…" : "Install"}
+        </button>
+        <button type="button" className={ghost} onClick={onDone}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * A root's new certificate (`POST …/cas/{id}/renew`): the same subject for `days`. With a new key,
+ * the old root and the new one are each signed by the other while the old lasts, so clients that
+ * trust either keep working through the move.
+ */
+function RenewRoot({ ca, onDone }: { ca: Ca; onDone: () => void }) {
+  const { api } = useSecrets();
+  const [days, setDays] = useState(3650);
+  const [rekey, setRekey] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ok = Number.isInteger(days) && days >= 1 && days <= 3650;
+  const renew = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.renewCa(ca.id, { days, rekey: rekey || undefined });
+      showNotice({ text: rekey ? `${ca.name} has a new key (generation ${r.generation}). Give clients its new certificate; the old one is cross-signed while it lasts.` : `${ca.name} has a new certificate for ${days} days, with the same key.` });
+      onDone();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="rise basis-full space-y-2 pt-1"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (ok && !busy) void renew();
+      }}
+    >
+      <ErrorNote error={error} onDismiss={() => setError(null)} />
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-muted">
+          Valid for
+          <input type="number" min={1} max={3650} value={days} onChange={(e) => setDays(Number(e.target.value))} className={`${field} h-7 w-20 font-mono text-[12px]`} aria-label="Days" />
+          days
+        </label>
+        <label className="flex items-center gap-1.5 text-[12px] text-muted">
+          <input type="checkbox" checked={rekey} onChange={(e) => setRekey(e.target.checked)} /> With a new key
+        </label>
+        <button type="submit" className={`${primary} ml-auto`} disabled={!ok || busy}>
+          {busy ? "Renewing…" : "Renew"}
+        </button>
+        <button type="button" className={ghost} onClick={onDone}>
+          Cancel
+        </button>
+      </div>
+      <p className="text-[11px] text-subtle">
+        {rekey ? "A new key: clients need the new certificate. The old root and the new one are signed by each other while the old one lasts, so either trust keeps working." : "The same key: what it signed stays valid, and clients that trust it need its new certificate only once the old one ends."}
+      </p>
+    </form>
   );
 }
 

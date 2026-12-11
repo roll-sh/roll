@@ -98,6 +98,10 @@ pub struct Config {
     /// Key anonymous streams by the first `X-Forwarded-For` address (only behind a proxy that
     /// sets it; otherwise a client could pick its own bucket).
     pub trust_forwarded_for: bool,
+    /// Where model gateways' public addresses are served (`https://gateway.roll.sh`: each gateway is
+    /// `https://<slug>.gateway.roll.sh`, and `roll connect` asks the bare domain;
+    /// docs/code/gateway.md, "The public address"). `None`: not on this roll.
+    pub gateway_public_url: Option<String>,
     /// How long a search waits for a repo's first code-index build before answering 503 (big
     /// repos keep building in the background).
     pub search_index_wait_ms: u64,
@@ -158,6 +162,7 @@ impl std::fmt::Debug for Config {
             max_streams_per_caller,
             max_streams,
             trust_forwarded_for,
+            gateway_public_url,
             search_index_wait_ms,
             review_index_wait_ms,
             database,
@@ -190,6 +195,7 @@ impl std::fmt::Debug for Config {
             .field("max_streams_per_caller", max_streams_per_caller)
             .field("max_streams", max_streams)
             .field("trust_forwarded_for", trust_forwarded_for)
+            .field("gateway_public_url", gateway_public_url)
             .field("search_index_wait_ms", search_index_wait_ms)
             .field("review_index_wait_ms", review_index_wait_ms)
             .field("database", database)
@@ -291,6 +297,7 @@ impl Config {
             max_streams_per_caller: 32,
             max_streams: 10_000,
             trust_forwarded_for: false,
+            gateway_public_url: None,
             search_index_wait_ms: 10_000,
             review_index_wait_ms: 60_000,
             database: None,

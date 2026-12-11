@@ -31,6 +31,10 @@ function memoryGateway(seed: GatewayPlan | null = null) {
     leave: vi.fn(async (_o, m) => {
       plan = { ...plan!, members: (plan!.members ?? []).filter((x) => x.machine !== m) };
     }),
+    move: vi.fn(async (_o, to) => ({ plan: (plan = { ...plan!, host: to, urls: [] }), wiped: true })),
+    setPublic: vi.fn(),
+    newKey: vi.fn(),
+    revokeKey: vi.fn(),
   };
   return { api, plan: () => plan };
 }

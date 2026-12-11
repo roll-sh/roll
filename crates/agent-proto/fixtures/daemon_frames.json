@@ -463,7 +463,10 @@
             "kimi",
             "kimi-ai",
             "xai",
-            "meta"
+            "meta",
+            "gemini-cli",
+            "antigravity",
+            "devin"
           ],
           "accounts": [
             {

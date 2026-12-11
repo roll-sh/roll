@@ -223,19 +223,20 @@ function Amounts({ a, strong }: { a: UsageAmounts; strong?: boolean }) {
 /**
  * What an owner's CI runs cost in a month, beside the reviewer's spend on the owner's billing: per
  * repo (and per check), the provider's cost, roll's markup and the total, the same breakdown
- * sandboxes show. Says plainly when runs cost nothing because the runner has no rates.
+ * sandboxes show. Says plainly when runs cost nothing because the runner has no rates. With
+ * `repo`, that repo's alone (its settings, for its managers), its checks open.
  */
-export function CiUsagePanel({ owner }: { owner: string }) {
+export function CiUsagePanel({ owner, repo }: { owner: string; repo?: string }) {
   const months = useMemo(() => recentMonths(new Date(), 12), []);
   const [month, setMonth] = useState(() => monthKey(new Date()));
   const [usage, setUsage] = useState<CiUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(repo ?? null);
 
   useEffect(() => {
     let alive = true;
     setUsage(null);
-    codeApi.ownerCiUsage(owner, month).then(
+    (repo ? codeApi.repoCiUsage(repo, month) : codeApi.ownerCiUsage(owner, month)).then(
       (u) => {
         if (!alive) return;
         setUsage(u);
@@ -246,7 +247,7 @@ export function CiUsagePanel({ owner }: { owner: string }) {
     return () => {
       alive = false;
     };
-  }, [owner, month]);
+  }, [owner, repo, month]);
 
   return (
     <section id="ci-usage" className="scroll-mt-24">

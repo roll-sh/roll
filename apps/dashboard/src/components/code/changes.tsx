@@ -415,7 +415,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               </EditableTitle>
               {((c.labels?.length ?? 0) > 0 || (writer && c.state !== "landed")) && (
                 <div className="mt-2 text-[12.5px]">
-                  <LabelsField labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
+                  <LabelsField inline labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
                 </div>
               )}
               <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] text-muted">
@@ -469,7 +469,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
-                    <DiffViewer files={diff.files} review={diffReview} />
+                    <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} />
                   ) : (
                     <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
                   )}
@@ -552,7 +552,15 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">
-                    <ReviewStatusView repo={c.repo} summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
+                    <ReviewStatusView
+                      repo={c.repo}
+                      summary={c.review}
+                      status={review.status}
+                      requests={review.requests}
+                      ended={c.state === "landed" || c.state === "closed" ? c.state : undefined}
+                      asking={busy?.startsWith("ask-again:") ? busy.slice("ask-again:".length) : null}
+                      onAskAgain={writer && reviewable ? (who, required) => void run(`ask-again:${who}`, () => codeApi.requestReview(c.id, who, required)) : undefined}
+                    />
                     {writer && reviewable && <RequestReview change={c} busy={busy} run={run} />}
                   </div>
                 </Part>

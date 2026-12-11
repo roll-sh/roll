@@ -1,5 +1,5 @@
 //! Each subscription provider: how a person signs in, how its tokens are renewed, and where (and
-//! how) a request goes, ported from CLIProxyAPI v8.1.4 (MIT), file by file:
+//! how) a request goes, ported from CLIProxyAPI v8.1.4 (MIT; the same in v8.1.20), file by file:
 //!
 //! - Claude: `internal/auth/claude/anthropic_auth.go` (the browser sign-in, its code exchange and
 //!   refresh) and `internal/runtime/executor/claude_executor_request.go` (the bearer token and
@@ -16,16 +16,39 @@
 //!   `internal/runtime/executor/xai_executor_execute.go` (`/responses`).
 //! - Meta: `internal/auth/meta/meta.go` (device flow, then the key it mints) and
 //!   `internal/runtime/executor/meta_executor_execute.go` (`/responses`).
+//! - Gemini CLI (a Google account's Gemini Code Assist): CLIProxyAPI's own plugin,
+//!   `github.com/router-for-me/CLIProxyAPIPlugins/geminicli` (MIT): `internal/auth/oauth.go`
+//!   (Google's browser sign-in with PKCE, the code exchange and refresh, `loadCodeAssist` and `onboardUser` for the
+//!   account's Code Assist project, a Cloud project of the person's own when their tier needs one)
+//!   and `internal/executor/request.go` (`v1internal:generateContent` and
+//!   `:streamGenerateContent?alt=sse`, the `{model, project, request}` envelope). Its requests
+//!   are Gemini's own API (`wire::gemini_request`).
 //!
-//! What isn't ported, on purpose: every header, user agent, device profile, body field or system
+//! - Antigravity (a Google account's Antigravity, as the Antigravity IDE):
+//!   `internal/auth/antigravity/{constants,auth}.go` (the IDE's browser sign-in, its exchange and
+//!   refresh, `loadCodeAssist` and `onboardUser` on the daily endpoint) and
+//!   `internal/runtime/executor/antigravity_executor{,_request}.go` (`v1internal` on
+//!   `daily-cloudcode-pa`, the envelope's `userAgent`, `requestType` and `requestId`). Requests
+//!   are Gemini's own API, as Gemini CLI's are.
+//! - Devin (as `devin-cli`): `internal/auth/devin/devin_auth.go` (the CLI's browser sign-in with
+//!   PKCE, the pasted code exchanged for a session token that doesn't expire, `/v3/self`) and
+//!   `internal/runtime/executor/devin_executor.go` (`GetChatMessage` over Connect-RPC with the
+//!   session token as `Basic <token>-<token>`). Its requests are protobuf (`wire::devin_proto`).
+//!
+//! Antigravity and Devin work only as their own clients, so they present roll as them, at the
+//! owner's request; every value that does is in [`super::disguise`] and nowhere else.
+//!
+//! What isn't ported, for every other provider: every header, user agent, device profile, body field or system
 //! prompt CLIProxyAPI uses to present a request as another client ("cloaking": Claude Code's
 //! axios headers on the token endpoint, `codex-tui`'s user agent and `originator`, Copilot's
-//! editor and integration ids, Muse Code's user agent). Requests go out as
+//! editor and integration ids, Muse Code's user agent, Gemini CLI's `GeminiCLI/<version>` user
+//! agent and the Node SDK's `X-Goog-Api-Client`). Requests go out as
 //! `roll-gateway/<version> (<the client's own user agent>)`; a client's own identifying headers
 //! (Claude Code's `x-app`, Codex's `originator`, `version` and `session_id`) go on only when that
 //! client sent them. A provider that refuses an honest request refuses it; the gateway doesn't
 //! work around that.
 
+use super::disguise;
 use super::oauth::{self, Body, Hosts};
 use crate::net::Net;
 use crate::upstream::{Forward, Framing, Outgoing};
@@ -83,6 +106,36 @@ const META_MINT: &str = "https://api.meta.ai/muse-code/key";
 const META_DEFAULT_API: &str = "https://api.meta.ai/v1";
 const META_HOSTS: &[&str] = &["api.meta.ai", ".meta.ai"];
 
+// Gemini CLI's installed-app OAuth client (published in google-gemini/gemini-cli's
+// `packages/core/src/code_assist/oauth2.ts`, and in the plugin's `internal/auth/oauth.go`; an
+// installed app's secret isn't one) and Code Assist.
+const GOOGLE_AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
+const GOOGLE_USERINFO: &str = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json";
+const GOOGLE_PROJECTS: &str = "https://cloudresourcemanager.googleapis.com/v1/projects";
+const GEMINI_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+const GEMINI_CLIENT_SECRET: &str = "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";
+const GEMINI_REDIRECT: &str = "http://localhost:8085/oauth2callback";
+const GEMINI_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+const CODE_ASSIST: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+// Antigravity's Code Assist (antigravity/constants.go `DailyAPIEndpoint`, `UserInfoEndpoint`):
+// its client and identity are `disguise::antigravity`.
+const ANTIGRAVITY_API: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+const GOOGLE_USERINFO_V2: &str = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json";
+
+// Devin (devin_auth.go, devin_wire.go): its identity is `disguise::devin`.
+const DEVIN_AUTHORIZE: &str = "https://app.devin.ai/auth/cli/continue";
+const DEVIN_TOKEN: &str = "https://api.devin.ai/auth/cli/token";
+const DEVIN_SELF: &str = "https://api.devin.ai/v3/self";
+const DEVIN_CHAT: &str = "https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage";
+/// The prefix a Devin session token carries (`FormatSessionToken`).
+const DEVIN_TOKEN_PREFIX: &str = "devin-session-token$";
+
+/// Code Assist's tier for individuals: it makes the project itself.
+const FREE_TIER: &str = "free-tier";
+/// `onboardUser` is asked again this many times (2 s apart) until its operation is done.
+const ONBOARD_POLLS: u32 = 10;
+
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// A device code that names no expiry waits this long (seconds).
 const DEVICE_DEFAULT_EXPIRY: u64 = 900;
@@ -117,6 +170,9 @@ pub struct Tokens {
     /// xAI: its token endpoint, from discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
+    /// Gemini CLI, Antigravity: the account's Code Assist project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl std::fmt::Debug for Tokens {
@@ -221,6 +277,52 @@ pub async fn start(net: &Net, hosts: &Hosts, p: P, flow: SigninFlow) -> Result<S
                 .append_pair("prompt", "login")
                 .append_pair("id_token_add_organizations", "true")
                 .append_pair("codex_cli_simplified_flow", "true");
+            Ok(Started::Browser { url: u.to_string(), verifier, state })
+        }
+        (P::GeminiCli, SigninFlow::Browser) => {
+            let (verifier, challenge) = oauth::pkce();
+            let state = oauth::random_token();
+            let mut u = hosts.url(GOOGLE_AUTHORIZE)?;
+            u.query_pairs_mut()
+                .append_pair("client_id", GEMINI_CLIENT_ID)
+                .append_pair("response_type", "code")
+                .append_pair("redirect_uri", GEMINI_REDIRECT)
+                .append_pair("scope", GEMINI_SCOPE)
+                .append_pair("access_type", "offline")
+                .append_pair("prompt", "consent")
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state);
+            Ok(Started::Browser { url: u.to_string(), verifier, state })
+        }
+        (P::Antigravity, SigninFlow::Browser) => {
+            let (verifier, challenge) = oauth::pkce();
+            let state = oauth::random_token();
+            let mut u = hosts.url(GOOGLE_AUTHORIZE)?;
+            u.query_pairs_mut()
+                .append_pair("access_type", "offline")
+                .append_pair("client_id", disguise::antigravity::CLIENT_ID)
+                .append_pair("prompt", "consent")
+                .append_pair("redirect_uri", disguise::antigravity::REDIRECT)
+                .append_pair("response_type", "code")
+                .append_pair("scope", disguise::antigravity::SCOPE)
+                .append_pair("state", &state)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            Ok(Started::Browser { url: u.to_string(), verifier, state })
+        }
+        (P::Devin, SigninFlow::Browser) => {
+            // `devin-cli`'s manual flow (`cli_pkce_marker=1`, no redirect): the page shows a code
+            // to paste back.
+            let (verifier, challenge) = oauth::pkce();
+            let state = oauth::random_token();
+            let mut u = hosts.url(DEVIN_AUTHORIZE)?;
+            u.query_pairs_mut()
+                .append_pair("state", &state)
+                .append_pair("prompt", "select_account")
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("cli_pkce_marker", "1");
             Ok(Started::Browser { url: u.to_string(), verifier, state })
         }
         (P::Codex, SigninFlow::Device) => {
@@ -431,8 +533,205 @@ pub async fn finish_browser(net: &Net, hosts: &Hosts, p: P, code: &str, state: &
             Ok(Signed { tokens, who })
         }
         P::Codex => codex_exchange(net, hosts, code, verifier, CODEX_REDIRECT).await,
+        P::GeminiCli => gemini_signin(net, hosts, code, verifier).await,
+        P::Antigravity => antigravity_signin(net, hosts, code, verifier).await,
+        P::Devin => devin_signin(net, hosts, code, verifier).await,
         p => Err(format!("{} has no browser sign-in", p.label())),
     }
+}
+
+/// Google's code exchanged, the person's Google account read, and their Code Assist project set
+/// up (Gemini CLI's own `setupUser`).
+async fn gemini_signin(net: &Net, hosts: &Hosts, code: &str, verifier: &str) -> Result<Signed, String> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", GEMINI_CLIENT_ID),
+        ("client_secret", GEMINI_CLIENT_SECRET),
+        ("code", code),
+        ("redirect_uri", GEMINI_REDIRECT),
+        ("code_verifier", verifier),
+    ];
+    let (status, v) = oauth::call(net, hosts, reqwest::Method::POST, &hosts.url(GOOGLE_TOKEN)?, &[], Body::Form(&form)).await?;
+    if status != 200 || oauth::text(&v, "/access_token").is_none() {
+        return Err(format!("Google refused the code: {}", oauth::why(status, &v)));
+    }
+    let mut tokens = Tokens { access: zt(&v, "/access_token").unwrap_or_default(), refresh: zt(&v, "/refresh_token"), expires_at: expires(&v, now_ms()), ..Default::default() };
+    if tokens.refresh.is_none() {
+        return Err("Google gave no refresh token: remove roll's access at myaccount.google.com/connections and sign in again".into());
+    }
+    let auth = [("authorization", format!("Bearer {}", tokens.access.as_str()))];
+    let (status, user) = oauth::call(net, hosts, reqwest::Method::GET, &hosts.url(GOOGLE_USERINFO)?, &auth, Body::None).await?;
+    if status != 200 {
+        return Err(format!("Google's account: {}", oauth::why(status, &user)));
+    }
+    let email = oauth::text(&user, "/email");
+    let id = oauth::text(&user, "/id");
+    let (project, tier) = code_assist_project(net, hosts, &auth).await?;
+    tokens.project = Some(project);
+    Ok(Signed { tokens, who: Who { label: tier, key: id.or_else(|| email.clone()), email } })
+}
+
+/// A Code Assist call (`loadCodeAssist`, `onboardUser`).
+async fn code_assist(net: &Net, hosts: &Hosts, auth: &[(&str, String)], method: &str, body: Value) -> Result<Value, String> {
+    code_assist_at(net, hosts, CODE_ASSIST, auth, method, body).await
+}
+
+async fn code_assist_at(net: &Net, hosts: &Hosts, base: &str, auth: &[(&str, String)], method: &str, body: Value) -> Result<Value, String> {
+    let (status, v) = oauth::call(net, hosts, reqwest::Method::POST, &hosts.url(&format!("{base}:{method}"))?, auth, Body::Json(body)).await?;
+    if !(200..300).contains(&status) {
+        let message = v.pointer("/error/message").and_then(Value::as_str).map(|m| oauth::clip(m, 200)).unwrap_or_else(|| oauth::why(status, &v));
+        return Err(format!("Gemini Code Assist ({method}): {message}"));
+    }
+    Ok(v)
+}
+
+/// Antigravity: Google's code exchanged on the IDE's client, the account read, and its Code
+/// Assist project found or made as the IDE does (`fetchProject`).
+async fn antigravity_signin(net: &Net, hosts: &Hosts, code: &str, verifier: &str) -> Result<Signed, String> {
+    use disguise::antigravity as ide;
+    let form = [
+        ("code", code),
+        ("client_id", ide::CLIENT_ID),
+        ("client_secret", ide::CLIENT_SECRET),
+        ("redirect_uri", ide::REDIRECT),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", verifier),
+    ];
+    let (status, v) = oauth::call(net, hosts, reqwest::Method::POST, &hosts.url(GOOGLE_TOKEN)?, &[], Body::Form(&form)).await?;
+    if status != 200 || oauth::text(&v, "/access_token").is_none() {
+        return Err(format!("Google refused the code: {}", oauth::why(status, &v)));
+    }
+    let mut tokens = Tokens { access: zt(&v, "/access_token").unwrap_or_default(), refresh: zt(&v, "/refresh_token"), expires_at: expires(&v, now_ms()), ..Default::default() };
+    if tokens.refresh.is_none() {
+        return Err("Google gave no refresh token: remove Antigravity's access at myaccount.google.com/connections and sign in again".into());
+    }
+    let auth = [("authorization", format!("Bearer {}", tokens.access.as_str())), ("user-agent", ide::user_agent())];
+    let (status, user) = oauth::call(net, hosts, reqwest::Method::GET, &hosts.url(GOOGLE_USERINFO_V2)?, &auth[..1], Body::None).await?;
+    if status != 200 {
+        return Err(format!("Google's account: {}", oauth::why(status, &user)));
+    }
+    let email = oauth::text(&user, "/email");
+    let id = oauth::text(&user, "/id");
+    let metadata = json!({ "ideType": ide::IDE_TYPE });
+    let load = code_assist_at(net, hosts, ANTIGRAVITY_API, &auth, "loadCodeAssist", json!({ "metadata": metadata, "mode": "FULL_ELIGIBILITY_CHECK" })).await?;
+    let tier_name = |t: Option<&Value>| t.and_then(|t| oauth::text(t, "/name"));
+    let label = tier_name(load.get("paidTier")).or_else(|| tier_name(load.get("currentTier")));
+    let project = match project_of(load.get("cloudaicompanionProject")) {
+        Some(p) => p,
+        None => {
+            // `defaultAntigravityTierID`: the default allowed tier, else the current one.
+            let tiers = load.get("allowedTiers").and_then(Value::as_array).cloned().unwrap_or_default();
+            let tier = tiers
+                .iter()
+                .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
+                .and_then(|t| oauth::text(t, "/id"))
+                .or_else(|| load.get("currentTier").and_then(|t| oauth::text(t, "/id")))
+                .unwrap_or_else(|| FREE_TIER.into());
+            antigravity_onboard(net, hosts, &auth, &tier, metadata).await?
+        }
+    };
+    tokens.project = Some(project);
+    Ok(Signed { tokens, who: Who { label, key: id.or_else(|| email.clone()), email } })
+}
+
+async fn antigravity_onboard(net: &Net, hosts: &Hosts, auth: &[(&str, String)], tier: &str, metadata: Value) -> Result<String, String> {
+    let req = json!({ "tierId": tier, "metadata": metadata });
+    for i in 0..ONBOARD_POLLS {
+        let op = code_assist_at(net, hosts, ANTIGRAVITY_API, auth, "onboardUser", req.clone()).await?;
+        if op.get("done").and_then(Value::as_bool) == Some(true) {
+            return project_of(op.pointer("/response/cloudaicompanionProject")).ok_or_else(|| "Antigravity set the account up without a project".into());
+        }
+        if i + 1 < ONBOARD_POLLS {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+    Err("Antigravity is still setting the account up: sign in again in a minute".into())
+}
+
+/// Devin: the pasted code exchanged for a session token (or the session token itself, pasted, as
+/// `devin-cli`'s manual flow allows), then the account read.
+async fn devin_signin(net: &Net, hosts: &Hosts, code: &str, verifier: &str) -> Result<Signed, String> {
+    let token = if code.starts_with(DEVIN_TOKEN_PREFIX) || code.starts_with("eyJ") {
+        code.to_string()
+    } else {
+        let (status, v) = oauth::call(net, hosts, reqwest::Method::POST, &hosts.url(DEVIN_TOKEN)?, &[], Body::Json(json!({ "code": code, "code_verifier": verifier }))).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("Devin refused the code: {}", oauth::why(status, &v)));
+        }
+        oauth::text(&v, "/token").ok_or("Devin answered no session token")?
+    };
+    // `FormatSessionToken`: a bare JWT gets the prefix; anything else stays as it came.
+    let token = Zeroizing::new(if token.starts_with("eyJ") { format!("{DEVIN_TOKEN_PREFIX}{token}") } else { token });
+    let (status, me) = oauth::call(net, hosts, reqwest::Method::GET, &hosts.url(DEVIN_SELF)?, &[("authorization", format!("Bearer {}", token.as_str()))], Body::None).await?;
+    if status == 401 || status == 403 {
+        return Err(format!("Devin refused the session: {}", oauth::why(status, &me)));
+    }
+    let (name, id) = if status == 200 { (oauth::text(&me, "/user_name"), oauth::text(&me, "/user_id")) } else { (None, None) };
+    let email = oauth::text(&me, "/email");
+    Ok(Signed { tokens: Tokens { access: token, ..Default::default() }, who: Who { label: name, key: id.or_else(|| email.clone()), email } })
+}
+
+/// A Code Assist answer's project: a string or `{id}`.
+fn project_of(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(o) => o.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The account's Code Assist project and what its tier is called: the one it has, else the one
+/// onboarding makes (individuals' free tier) or the person's first Cloud project (a tier that
+/// needs one of theirs; the plugin's fallback). Its `metadata` says no IDE is in use and names
+/// the product (`GEMINI`), as Gemini CLI's own does: not another client.
+async fn code_assist_project(net: &Net, hosts: &Hosts, auth: &[(&str, String)]) -> Result<(String, Option<String>), String> {
+    let metadata = json!({ "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI" });
+    let load = code_assist(net, hosts, auth, "loadCodeAssist", json!({ "metadata": metadata })).await?;
+    let current = load.get("currentTier");
+    let name = |t: Option<&Value>| t.and_then(|t| oauth::text(t, "/name"));
+    if current.is_some()
+        && let Some(p) = project_of(load.get("cloudaicompanionProject"))
+    {
+        return Ok((p, name(current)));
+    }
+    let tiers = load.get("allowedTiers").and_then(Value::as_array).cloned().unwrap_or_default();
+    let tier = tiers.iter().find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true)).or(current).cloned().unwrap_or_else(|| json!({ "id": "legacy-tier", "userDefinedCloudaicompanionProject": true }));
+    let tier_id = oauth::text(&tier, "/id").unwrap_or_else(|| "legacy-tier".into());
+    let own = if tier_id == FREE_TIER {
+        None
+    } else {
+        match project_of(load.get("cloudaicompanionProject")) {
+            Some(p) => Some(p),
+            None => first_cloud_project(net, hosts, auth).await?,
+        }
+    };
+    if tier.get("userDefinedCloudaicompanionProject").and_then(Value::as_bool) == Some(true) && own.is_none() {
+        return Err("this Google account's Gemini Code Assist needs a Google Cloud project, and it has none: make one at console.cloud.google.com, then sign in again".into());
+    }
+    let mut req = json!({ "tierId": tier_id, "metadata": metadata });
+    if let Some(p) = &own {
+        req["cloudaicompanionProject"] = json!(p);
+    }
+    for i in 0..ONBOARD_POLLS {
+        let op = code_assist(net, hosts, auth, "onboardUser", req.clone()).await?;
+        if op.get("done").and_then(Value::as_bool) == Some(true) {
+            let project = project_of(op.pointer("/response/cloudaicompanionProject")).or(own).ok_or("Gemini Code Assist set the account up without a project")?;
+            return Ok((project, name(Some(&tier))));
+        }
+        if i + 1 < ONBOARD_POLLS {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+    Err("Gemini Code Assist is still setting the account up: sign in again in a minute".into())
+}
+
+/// The first of the person's Google Cloud projects (none: `None`).
+async fn first_cloud_project(net: &Net, hosts: &Hosts, auth: &[(&str, String)]) -> Result<Option<String>, String> {
+    let (status, v) = oauth::call(net, hosts, reqwest::Method::GET, &hosts.url(GOOGLE_PROJECTS)?, auth, Body::None).await?;
+    if status != 200 {
+        return Ok(None);
+    }
+    Ok(v.get("projects").and_then(Value::as_array).into_iter().flatten().find_map(|p| oauth::text(p, "/projectId")))
 }
 
 async fn codex_exchange(net: &Net, hosts: &Hosts, code: &str, verifier: &str, redirect: &str) -> Result<Signed, String> {
@@ -487,9 +786,9 @@ async fn copilot_exchange(net: &Net, hosts: &Hosts, t: &mut Tokens) -> Result<()
     Ok(())
 }
 
-/// Whether `p` renews its tokens (Meta's minted key doesn't expire).
+/// Whether `p` renews its tokens (Meta's minted key and Devin's session token don't expire).
 pub fn refreshes(p: P) -> bool {
-    !matches!(p, P::Meta)
+    !matches!(p, P::Meta | P::Devin)
 }
 
 /// Renews `t`'s access token.
@@ -523,7 +822,16 @@ pub async fn refresh(net: &Net, hosts: &Hosts, p: P, t: &mut Tokens) -> Result<(
             let form = [("client_id", XAI_CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())];
             return refresh_form(net, hosts, p, t, url, &[], &form).await;
         }
-        P::Copilot | P::Meta => return Ok(()),
+        P::GeminiCli => {
+            let form = [("client_id", GEMINI_CLIENT_ID), ("client_secret", GEMINI_CLIENT_SECRET), ("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())];
+            return refresh_form(net, hosts, p, t, hosts.url(GOOGLE_TOKEN).map_err(fail)?, &[], &form).await;
+        }
+        P::Antigravity => {
+            use disguise::antigravity as ide;
+            let form = [("client_id", ide::CLIENT_ID), ("client_secret", ide::CLIENT_SECRET), ("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())];
+            return refresh_form(net, hosts, p, t, hosts.url(GOOGLE_TOKEN).map_err(fail)?, &[], &form).await;
+        }
+        P::Copilot | P::Meta | P::Devin => return Ok(()),
     };
     let (status, v) = oauth::call(net, hosts, reqwest::Method::POST, &url, &headers, body).await.map_err(fail)?;
     apply_refresh(p, t, status, &v)
@@ -565,7 +873,16 @@ pub fn speaks(p: P, model: &str) -> &'static [WireFormat] {
         P::Copilot => &[Chat, Responses],
         P::Kimi | P::KimiAi => &[Messages, Chat, Responses],
         P::Xai => &[Responses, Chat],
+        // Gemini's own API (or Devin's protobuf) goes up; its answers come back as Messages
+        // (`Framing::Gemini`, `Framing::Devin`).
+        P::GeminiCli | P::Antigravity | P::Devin => &[Messages],
     }
+}
+
+/// Whether `p`'s requests are Gemini's `generateContent` (made by `wire::gemini_request` from
+/// the client's own request, not from [`speaks`]'s).
+pub fn speaks_gemini(p: P) -> bool {
+    matches!(p, P::GeminiCli | P::Antigravity)
 }
 
 /// The host an upstream of `p` sends requests to (`route::same_provider`).
@@ -578,16 +895,25 @@ pub fn api_host(p: P) -> &'static str {
         P::KimiAi => "api.kimi.ai",
         P::Xai => "api.x.ai",
         P::Meta => "api.meta.ai",
+        P::GeminiCli => "cloudcode-pa.googleapis.com",
+        P::Antigravity => "daily-cloudcode-pa.googleapis.com",
+        P::Devin => "server.codeium.com",
     }
 }
 
 /// A generation request to `p` on the account's `tokens`: `body` already in `format` with the
-/// model set. The bool says the upstream streams even though the client didn't ask (Codex's
-/// backend only streams): its stream is read whole and its last response kept.
-pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut body: Value, stream: bool, fwd: &Forward) -> Result<(Outgoing, bool), String> {
+/// model set (Gemini's request for a Gemini provider, `wire::devin_request`'s for Devin). The
+/// bool says the upstream streams even though the client didn't ask (Codex's backend only
+/// streams): its stream is read whole and its last response kept. `session`: the client's
+/// session (affinity), which Antigravity and Devin keep a conversation id for.
+#[allow(clippy::too_many_arguments)]
+pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut body: Value, stream: bool, fwd: &Forward, session: Option<&str>) -> Result<(Outgoing, bool), String> {
     let mut headers = vec![("user-agent".to_string(), fwd.user_agent.clone()), ("content-type".to_string(), "application/json".to_string())];
-    let bearer = format!("Bearer {}", tokens.access.as_str());
+    let mut bearer = format!("Bearer {}", tokens.access.as_str());
     let mut collect = false;
+    let mut framing = Framing::Http;
+    // A body that isn't JSON (Devin's protobuf).
+    let mut raw: Option<Vec<u8>> = None;
     let client = |names: &[&str], headers: &mut Vec<(String, String)>| {
         for (k, v) in &fwd.client {
             if names.contains(&k.as_str()) {
@@ -664,14 +990,82 @@ pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut bod
             let base = hosts.trusted(tokens.base_url.as_deref().unwrap_or(META_DEFAULT_API), META_HOSTS)?;
             join(&base, "/responses")?
         }
+        (P::GeminiCli, _) => {
+            // `body` is already Gemini's request (`wire::gemini_request`): it goes in Code
+            // Assist's envelope with the model and the account's project.
+            let project = tokens.project.clone().ok_or("the account has no Code Assist project: sign in again")?;
+            let model = body.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+            if let Some(o) = body.as_object_mut() {
+                o.remove("model");
+            }
+            body = json!({ "model": model, "project": project, "request": body });
+            framing = Framing::Gemini;
+            if stream { hosts.url(&format!("{CODE_ASSIST}:streamGenerateContent?alt=sse"))? } else { hosts.url(&format!("{CODE_ASSIST}:generateContent"))? }
+        }
+        (P::Antigravity, _) => {
+            // Gemini's request in Code Assist's envelope, as the IDE sends it
+            // (`geminiToAntigravityDocForAuthWithFailover`): its `userAgent`, an agent turn, and
+            // the conversation's ids.
+            use disguise::antigravity as ide;
+            let project = tokens.project.clone().ok_or("the account has no Code Assist project: sign in again")?;
+            let model = body.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+            let cascade = conversation_id(&project, session);
+            let trajectory = oauth::random_uuid();
+            if let Some(o) = body.as_object_mut() {
+                o.remove("model");
+                o.insert("sessionId".into(), Value::String(cascade.clone()));
+                o.insert("labels".into(), json!({ "cascade_id": cascade, "trajectory_id": trajectory, "request_id": format!("{trajectory}-1") }));
+            }
+            let request_id = format!("{}/{cascade}/{}/{trajectory}/1", ide::REQUEST_TYPE, now_ms());
+            body = json!({
+                "model": model,
+                "project": project,
+                "userAgent": ide::BODY_USER_AGENT,
+                "requestType": ide::REQUEST_TYPE,
+                "requestId": request_id,
+                "request": body,
+            });
+            headers[0].1 = ide::user_agent();
+            framing = Framing::Gemini;
+            if stream { hosts.url(&format!("{ANTIGRAVITY_API}:streamGenerateContent?alt=sse"))? } else { hosts.url(&format!("{ANTIGRAVITY_API}:generateContent"))? }
+        }
+        (P::Devin, _) => {
+            // `devin-cli`'s `GetChatMessage`: always a stream of Connect frames, read as Messages
+            // (`Framing::Devin`); its auth is the session token twice.
+            let cascade = conversation_id(tokens.access.as_str(), session);
+            let proto = crate::wire::devin_proto(&body, tokens.access.as_str(), &cascade).map_err(|e| e.to_string())?;
+            raw = Some(crate::wire::connect_frame(&proto));
+            headers.clear();
+            if disguise::devin::SENDS_USER_AGENT {
+                headers.push(("user-agent".into(), fwd.user_agent.clone()));
+            }
+            headers.push(("content-type".into(), "application/connect+proto".into()));
+            headers.push(("connect-protocol-version".into(), "1".into()));
+            headers.push(("accept".into(), "*/*".into()));
+            headers.push(("sentry-trace".into(), disguise::devin::sentry_trace()));
+            bearer = format!("Basic {0}-{0}", tokens.access.as_str());
+            framing = Framing::Devin;
+            hosts.url(DEVIN_CHAT)?
+        }
         (p, f) => return Err(format!("{} doesn't speak {f:?}", p.label())),
     };
     headers.push(("authorization".into(), bearer));
-    if stream || collect {
+    if (stream || collect) && raw.is_none() {
         headers.push(("accept".into(), "text/event-stream".into()));
     }
-    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-    Ok((Outgoing { method: reqwest::Method::POST, url, headers, body: Some(body), framing: Framing::Http }, collect))
+    let body = match raw {
+        Some(b) => b,
+        None => serde_json::to_vec(&body).map_err(|e| e.to_string())?,
+    };
+    Ok((Outgoing { method: reqwest::Method::POST, url, headers, body: Some(body), framing }, collect))
+}
+
+/// A conversation's id at a provider that keeps one (Antigravity's session and cascade, Devin's
+/// cascade): the same for a client's session on one account, a new one without a session.
+fn conversation_id(account: &str, session: Option<&str>) -> String {
+    let Some(session) = session else { return oauth::random_uuid() };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{account}\0{session}").as_bytes());
+    oauth::uuid_of(digest[..16].try_into().unwrap_or_default())
 }
 
 fn join(base: &url::Url, path: &str) -> Result<url::Url, String> {

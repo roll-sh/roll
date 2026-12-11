@@ -32,7 +32,7 @@ import { onThreadContextMenu, openThreadMenuAt, ThreadMenuButton } from "./threa
 import { useLongPress } from "./thread-list";
 import type { MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
-import { connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
+import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
 import { Link } from "@/components/link";
 import { rollProjectOf, useRollProjects } from "./roll-projects";
 import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
@@ -66,7 +66,7 @@ export function Card({
   edge?: boolean;
   children: ReactNode;
   className?: string;
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
   /** Its menu on a right-click (a thread's: thread-menu.tsx). */
   onContextMenu?: (e: React.MouseEvent) => void;
   /** A touch screen's long press (a thread's menu). */
@@ -314,6 +314,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
           )
         )}
         <ViaChips machine={machine} />
+        {!setup && <CardAccountNeeded machine={machine} />}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         <MoreProjects machine={machine} onAdd={add} />
         {reachable(machine) && projects === 0 && (

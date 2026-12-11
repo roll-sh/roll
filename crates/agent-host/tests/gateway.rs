@@ -136,7 +136,7 @@ async fn ask(port: u16, key: &str, headers: &[(&str, &str)]) -> (u16, Value) {
 }
 
 fn issue(seal_key: &str, machine: &str) -> Command {
-    Command::GatewayClientIssue { name: format!("{machine}'s key"), machine: Some(MachineId(machine.into())), seal_key: seal_key.into() }
+    Command::GatewayClientIssue { name: format!("{machine}'s key"), machine: Some(MachineId(machine.into())), seal_key: seal_key.into(), public: false, limits: Default::default(), by: None }
 }
 
 /// Hosting: configured, it listens on a free loopback port and says so in `hello`; an upstream's
@@ -449,4 +449,136 @@ async fn the_host_signs_subscription_accounts_in() {
     assert_eq!(run(&host, Command::GatewayAccountRemove { account: account.clone() }).await, Reply::Ok);
     wait_gateway(&host, "signed out", |g| g.accounts.is_empty()).await;
     assert!(matches!(run(&host, Command::GatewayAccountRemove { account }).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })));
+}
+
+/// Moving the gateway (docs/code/gateway.md, "Moving it"), with this test as roll's relay between
+/// two daemons: the old machine seals its upstream key and its account's sign-in to the new
+/// machine's seal key (`gateway.export`), and the box, which never holds them readably, opens
+/// only on that machine and only for that move (`gateway.import`). The new machine then serves
+/// with the same key and account, through a restart too; the old one forgets it all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gateway_moves_sealed_from_machine_to_machine() {
+    let (upstream, seen) = mock_anthropic().await;
+    let oauth = mock_claude_oauth().await;
+    let (old_home, new_home, other_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let old = open(old_home.path(), vec![FakeProvider::new("claude")]).await;
+    let new = open(new_home.path(), vec![FakeProvider::new("claude")]).await;
+    let other = open(other_home.path(), vec![FakeProvider::new("claude")]).await;
+    let (old_seal, new_seal) = (old.info().await.seal_key.unwrap(), new.info().await.seal_key.unwrap());
+    let move_id = "gwm_0123456789abcdef";
+    let export = |seal_key: &str| Command::GatewayExport { move_id: move_id.into(), seal_key: seal_key.into() };
+    assert!(matches!(run(&old, export(&new_seal)).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })), "no gateway to move yet");
+
+    // The old machine's gateway: a sealed upstream key and a signed-in account.
+    assert_eq!(run(&old, Command::GatewayConfigure { settings: Box::new(settings(&upstream, free_port().await)) }).await, Reply::Ok);
+    let sealed = agent_host::endpoints::seal_with(&old_seal, &agent_host::gateway::upstream_key_context("anthropic"), UPSTREAM_KEY).unwrap();
+    assert_eq!(run(&old, Command::GatewayKey { upstream: "anthropic".into(), key: KeyChange::Set { sealed } }).await, Reply::Ok);
+    old.hosted_gateway_for_tests().unwrap().set_provider_base_for_tests(Some(oauth));
+    let Reply::GatewaySignin(s) = run(&old, Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None }).await else { panic!("no sign-in") };
+    let state = url::Url::parse(&s.url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let pasted = agent_host::endpoints::seal_with(&old_seal, &agent_host::gateway::signin_context(&s.id), &format!("the-code#{state}")).unwrap();
+    assert!(matches!(run(&old, Command::GatewaySigninFinish { id: s.id.clone(), sealed: pasted }).await, Reply::GatewaySigninStatus(_)));
+    let was = wait_gateway(&old, "the account", |g| g.accounts.len() == 1 && g.settings.upstream("claude-subscription").is_some()).await;
+
+    // Exported: only ciphertext, and nothing changed on the old machine.
+    assert!(matches!(run(&old, export("not-a-seal-key")).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
+    let bad_id = Command::GatewayExport { move_id: "../x".into(), seal_key: new_seal.clone() };
+    assert!(matches!(run(&old, bad_id).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
+    let Reply::GatewayExported { sealed: moving } = run(&old, export(&new_seal)).await else { panic!("no box") };
+    let wire = serde_json::to_string(&moving).unwrap();
+    for secret in [UPSTREAM_KEY, "at-host-1", "rt-host-1"] {
+        assert!(!wire.contains(secret), "the box shows {secret}");
+    }
+    assert!(gateway(&old).await.is_some_and(|g| g.accounts.len() == 1 && g.keys[0].key == KeyState::Sealed));
+
+    // It opens only on the machine it was sealed to, for this move.
+    let mut to = was.settings.clone();
+    to.port = free_port().await;
+    let import = |id: &str| Command::GatewayImport { move_id: id.into(), settings: Box::new(to.clone()), sealed: moving.clone() };
+    assert!(matches!(run(&other, import(move_id)).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "another machine can't open it");
+    assert!(gateway(&other).await.is_none());
+    assert!(matches!(run(&new, import("gwm_another")).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "nor another move");
+    assert!(gateway(&new).await.is_none());
+    let Reply::GatewayImported(took) = run(&new, import(move_id)).await else { panic!("not imported") };
+    assert_eq!((took.accounts, took.keys, took.left.len()), (1, 1, 0), "{took:?}");
+
+    // The new machine serves with the old one's key and account.
+    let g = wait_gateway(&new, "running with the key and the account", |g| matches!(g.run, GatewayRun::Running { .. }) && g.accounts.len() == 1).await;
+    assert_eq!(g.keys.iter().find(|k| k.upstream == "anthropic").map(|k| k.key), Some(KeyState::Sealed));
+    assert_eq!(g.accounts[0].email.as_deref(), Some("ada@example.com"));
+    let member = agent_host::endpoints::SealKey::generate();
+    let Reply::GatewayClient(issued) = run(&new, issue(&member.public(), "mch_member")).await else { panic!("no client") };
+    let client_key = member.open(gateway_limits::ENDPOINT_ID, &issued.sealed).unwrap();
+    assert_eq!(ask(to.port, client_key.expose(), &[]).await.0, 200);
+    assert!(seen.lock().unwrap().keys.iter().any(|k| k.contains(UPSTREAM_KEY)));
+
+    // Restarted: the same settings, key, account and clients.
+    assert_eq!(run(&new, Command::GatewayRestart {}).await, Reply::Ok);
+    wait_gateway(&new, "running again", |g| matches!(g.run, GatewayRun::Running { .. }) && g.accounts.len() == 1).await;
+    assert_eq!(ask(to.port, client_key.expose(), &[]).await.0, 200);
+    assert!(matches!(run(&other, Command::GatewayRestart {}).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })));
+
+    // The relay has the old machine forget it: its account's tokens and key are gone with it.
+    assert_eq!(run(&old, Command::GatewayRemove {}).await, Reply::Ok);
+    assert!(gateway(&old).await.is_none());
+    assert!(!old_home.path().join("gateway").exists());
+    let db = std::fs::read(old_home.path().join("agent.db")).unwrap();
+    assert!(!db.windows(UPSTREAM_KEY.len()).any(|w| w == UPSTREAM_KEY.as_bytes()), "the old machine kept the key");
+}
+
+/// A key for the gateway's public address (docs/code/gateway.md, "The public address"): issued for
+/// no machine, sealed to the asker's one-time key with `roll-gateway-public-key` (never opening as
+/// an endpoint's key), answered with its hash for the relay; never for a machine. Its limits hold
+/// on the host (a model outside its list refused). Moving the gateway keeps it: the same client
+/// and key work on the new machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_public_key_is_sealed_to_the_asker_and_moves_with_the_gateway() {
+    let (upstream, _) = mock_anthropic().await;
+    let (old_home, new_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let old = open(old_home.path(), vec![FakeProvider::new("claude")]).await;
+    let new = open(new_home.path(), vec![FakeProvider::new("claude")]).await;
+    let (old_seal, new_seal) = (old.info().await.seal_key.unwrap(), new.info().await.seal_key.unwrap());
+    let port = free_port().await;
+    assert_eq!(run(&old, Command::GatewayConfigure { settings: Box::new(settings(&upstream, port)) }).await, Reply::Ok);
+    let sealed = agent_host::endpoints::seal_with(&old_seal, &agent_host::gateway::upstream_key_context("anthropic"), UPSTREAM_KEY).unwrap();
+    assert_eq!(run(&old, Command::GatewayKey { upstream: "anthropic".into(), key: KeyChange::Set { sealed } }).await, Reply::Ok);
+    let was = wait_gateway(&old, "running", |g| matches!(g.run, GatewayRun::Running { .. })).await;
+
+    let browser = agent_host::endpoints::SealKey::generate();
+    let limits = KeyLimits { models: vec!["claude-*".into()], ..KeyLimits::default() };
+    let public = |machine: Option<MachineId>| Command::GatewayClientIssue { name: "Ada's laptop".into(), machine, seal_key: browser.public(), public: true, limits: limits.clone(), by: Some("ada".into()) };
+    assert!(matches!(run(&old, public(Some(MachineId("mch_member".into())))).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "a public key is nobody's machine's");
+    let Reply::GatewayClient(issued) = run(&old, public(None)).await else { panic!("no client") };
+    assert!(issued.client.public && issued.client.machine.is_none() && issued.client.limits == limits, "{:?}", issued.client);
+    assert!(browser.open(gateway_limits::ENDPOINT_ID, &issued.sealed).is_err(), "never as an endpoint's key");
+    let key = browser.open_with(gateway::PUBLIC_KEY_CONTEXT, &issued.sealed).expect("the asker opens it");
+    let hash = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(key.expose().as_bytes()))
+    };
+    assert_eq!(issued.key_hash.as_deref(), Some(hash.as_str()));
+    assert!(key.expose().starts_with("rgk_") && key.expose().len() == 62, "260 random bits and a checksum");
+    assert_eq!(issued.client.last4.as_deref(), Some(&key.expose()[58..]));
+
+    // Its limits hold here: a model outside its list is refused before anything goes upstream.
+    assert_eq!(ask(port, key.expose(), &[]).await.0, 200);
+    let other = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
+        .bearer_auth(key.expose())
+        .json(&json!({ "model": "gpt-5", "max_tokens": 8, "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 403);
+
+    // Moved: the same client and key on the new machine.
+    let move_id = "gwm_00000000000000aa";
+    let Reply::GatewayExported { sealed: moving } = run(&old, Command::GatewayExport { move_id: move_id.into(), seal_key: new_seal }).await else { panic!("no box") };
+    assert!(!serde_json::to_string(&moving).unwrap().contains(key.expose()));
+    let mut to = was.settings.clone();
+    to.port = free_port().await;
+    assert!(matches!(run(&new, Command::GatewayImport { move_id: move_id.into(), settings: Box::new(to.clone()), sealed: moving }).await, Reply::GatewayImported(_)));
+    let g = wait_gateway(&new, "running with the key", |g| matches!(g.run, GatewayRun::Running { .. }) && !g.clients.is_empty()).await;
+    assert_eq!(g.clients.iter().map(|c| (c.id.as_str(), c.public)).collect::<Vec<_>>(), vec![(issued.client.id.as_str(), true)]);
+    assert_eq!(ask(to.port, key.expose(), &[]).await.0, 200);
 }

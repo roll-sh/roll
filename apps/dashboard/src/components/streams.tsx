@@ -1,3 +1,4 @@
+import { GroupsPanel } from "./streams-groups";
 import { showNotice } from "@/lib/notice";
 import { useCopy } from "./ui";
 import { DotField, HorizonMark } from "@roll/brand";
@@ -27,7 +28,11 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
-const TAIL_ROWS = 40;
+/** How many records the tail keeps on the page. */
+const TAIL_ROWS = 200;
+/** "The last N": of each partition, as the API reads a negative offset. */
+const RECENT = 50;
+type Start = "latest" | "recent" | "earliest" | "time";
 
 const btn =
   "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:opacity-40";
@@ -242,6 +247,8 @@ export function Streams() {
           {detail && topic && detail.id === stream.id && (
             <TopicView key={`${detail.id}/${topic.name}`} streamId={detail.id} name={topic.name} busy={busy} run={run} />
           )}
+
+          {detail && detail.id === stream.id && <GroupsPanel key={detail.id} streamId={detail.id} topics={detail.topic_list.map((t) => t.name)} busy={busy} run={run} />}
 
           <div className="mt-8 flex items-center justify-between border-t border-line pt-4 text-[12px] text-subtle">
             <span className="font-mono">
@@ -538,6 +545,11 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
   const [topic, setTopic] = useState<TopicDetail | null>(null);
   const [records, setRecords] = useState<StreamRecord[]>([]);
   const [live, setLive] = useState(true);
+  // Where the tail starts (Confluent Cloud's jump to an offset or a time): new records only by
+  // default; from the last few, the beginning or a time, a full topic shows what it holds.
+  const [start, setStart] = useState<Start>("recent");
+  const [at, setAt] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
   const [key, setKey] = useState("");
   const [value, setValue] = useState('{"hello":"roll"}');
   const [sending, setSending] = useState(false);
@@ -556,19 +568,25 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
 
   // Live tail over SSE (with the operator token, which EventSource can't send); a reconnect
   // resumes from the last event id.
+  const from = start === "recent" ? { from: `-${RECENT}` } : start === "earliest" ? { from: "earliest" } : start === "time" && at ? { timestamp: new Date(at).getTime() } : undefined;
+  // New records only: the newest first. From a point: in order from there, the first TAIL_ROWS.
+  const newestFirst = start === "latest";
   useEffect(() => {
-    if (!live) return;
+    if (!live || (start === "time" && !at)) return;
+    setRecords([]);
     let last: string | undefined;
-    return streamSse(streams.tailUrl(streamId, name), {
+    return streamSse(streams.tailUrl(streamId, name, from), {
       headers: () => ({ ...operatorHeaders(), ...(last ? { "last-event-id": last } : {}) }),
       onEvent: (e) => {
         if (e.event !== "record") return;
         if (e.id) last = e.id;
         const r = JSON.parse(e.data) as StreamRecord;
-        setRecords((rs) => [r, ...rs].slice(0, TAIL_ROWS));
+        setRecords((rs) => (newestFirst ? [r, ...rs].slice(0, TAIL_ROWS) : rs.length >= TAIL_ROWS ? rs : [...rs, r]));
       },
     });
-  }, [streamId, name, live]);
+    // `from` is read through start and at.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streamId, name, live, start, at]);
 
   const send = async () => {
     if (sending || !value.trim()) return;
@@ -593,9 +611,18 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
             <span className="font-mono">{name}</span>
             {live && <span className="inline-block size-1.5 animate-pulse rounded-full bg-accent" title="live" />}
           </h2>
+          <span className="flex flex-wrap items-center gap-2">
+          <select value={start} onChange={(e) => setStart(e.target.value as Start)} aria-label="Start from" className="h-7 rounded-lg border border-line bg-panel px-1.5 text-[12px] text-muted outline-none">
+            <option value="recent">The last {RECENT} of each partition</option>
+            <option value="latest">New records only</option>
+            <option value="earliest">The beginning</option>
+            <option value="time">A time…</option>
+          </select>
+          {start === "time" && <input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} aria-label="Start at" className="h-7 rounded-lg border border-line bg-panel px-1.5 text-[12px] text-muted outline-none" />}
           <button onClick={() => setLive((l) => !l)} className={btn}>
             {live ? <Pause className="size-3.5" /> : <Play className="size-3.5" />} {live ? "Pause" : "Tail"}
           </button>
+          </span>
         </div>
         <form
           className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3"
@@ -614,21 +641,26 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
         <div className="max-h-80 min-h-40 overflow-auto">
           {records.length === 0 ? (
             <p className="px-5 py-6 text-[12px] text-subtle">
-              {live ? <span className="shimmer">Waiting for records…</span> : "Paused."}
+              {!live ? "Paused." : start === "time" && !at ? "Pick a time to read from." : <span className="shimmer">{start === "latest" ? "Waiting for new records…" : "Reading…"}</span>}
             </p>
           ) : (
             <table className="w-full text-left font-mono text-[11px]">
               <tbody>
-                {records.map((r) => (
-                  <tr key={`${r.partition}:${r.offset}`} className="rise border-b border-line last:border-0">
-                    <td className="w-16 px-5 py-1.5 text-subtle tabular-nums">
-                      {r.partition}:{r.offset}
-                    </td>
-                    <td className="max-w-32 truncate px-2 py-1.5 text-muted">{show(r.key)}</td>
-                    <td className="max-w-md truncate px-2 py-1.5">{show(r.value)}</td>
-                    <td className="px-5 py-1.5 text-right text-subtle">{new Date(r.timestamp).toLocaleTimeString()}</td>
-                  </tr>
-                ))}
+                {records.map((r) => {
+                  const k = `${r.partition}:${r.offset}`;
+                  // A record opens to its whole key and value (they're cut to a line otherwise).
+                  const whole = open === k;
+                  return (
+                    <tr key={k} {...pressable(() => setOpen(whole ? null : k))} aria-expanded={whole} className="rise cursor-pointer border-b border-line last:border-0 hover:bg-fg/[0.03]">
+                      <td className="w-16 px-5 py-1.5 align-top text-subtle tabular-nums">{k}</td>
+                      <td className={`max-w-32 px-2 py-1.5 align-top text-muted ${whole ? "break-all whitespace-pre-wrap" : "truncate"}`}>{show(r.key)}</td>
+                      <td className={`max-w-md px-2 py-1.5 align-top ${whole ? "break-all whitespace-pre-wrap" : "truncate"}`}>{show(r.value)}</td>
+                      <td className="px-5 py-1.5 text-right align-top text-subtle" title={new Date(r.timestamp).toLocaleString()}>
+                        {new Date(r.timestamp).toLocaleTimeString()}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

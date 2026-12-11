@@ -11,8 +11,7 @@
  */
 
 import { Check, ChevronRight, KeyRound, Network, RefreshCw } from "lucide-react";
-import { useState } from "react";
-import { useKept } from "../ui/dialog";
+import { useEffect, useRef, useState } from "react";
 import { reachable, type EndpointCheck, type EndpointInfo, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
 import { endpointOf } from "@/lib/agents-endpoints";
 import { setAgentsView } from "@/lib/agents-surface";
@@ -23,7 +22,7 @@ import { useAgents } from "../use-agents";
 import { GatewayNotice } from "./notice";
 import { hostOfEndpoint, iconBtn, message, RunState, smallBtn, textBtn, useGatewayPlan } from "./shared";
 import { hostProblem } from "@/lib/model-access";
-import { ModelAccessSetup } from "../model-access";
+import { OneClickLine, useOneClick } from "../model-access";
 
 export const GATEWAY_MACHINE_SETTING: Setting = {
   id: "machine.gateway",
@@ -49,8 +48,13 @@ function ManageLink() {
 
 export function GatewayMachineCard({ machine }: { machine: Machine }) {
   const g = useGatewayPlan();
-  const [setup, setSetup] = useState(false);
-  const oneClick = useKept(setup);
+  const one = useOneClick();
+  const going = one.state.phase !== "idle";
+  const was = useRef(going);
+  useEffect(() => {
+    if (was.current && !going) void g.reload();
+    was.current = going;
+  }, [going, g]);
   const info = machine.info?.settings?.gateway;
   const hosts = g.plan?.host === machine.id || !!info;
   if (g.unavailable || g.plan === undefined) return null;
@@ -76,13 +80,16 @@ export function GatewayMachineCard({ machine }: { machine: Machine }) {
         <SettingRow
           s={{ ...GATEWAY_MACHINE_SETTING, title: "Model access on this computer", description: "Sign in once here, and your other machines reach their models through it. Their requests then go out from this computer." }}
           control={
-            <button type="button" disabled={!reachable(machine)} onClick={() => setSetup(true)} className={smallBtn}>
-              Set up here
-            </button>
+            !going && (
+              <button type="button" disabled={!reachable(machine)} onClick={() => one.start(machine.id)} className={smallBtn}>
+                Set up here
+              </button>
+            )
           }
-        />
+        >
+          <OneClickLine className="mt-2" />
+        </SettingRow>
       )}
-      {oneClick.value && <ModelAccessSetup key={oneClick.key} open={oneClick.open} onExited={oneClick.onExited} host={machine.id} onClose={() => (setSetup(false), void g.reload())} />}
     </SettingsSection>
   );
 }

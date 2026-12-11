@@ -612,6 +612,26 @@
     "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
   },
   {
+    "type": "gateway.client.issue",
+    "name": "Ada's laptop",
+    "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+    "public": true,
+    "limits": {
+      "models": [
+        "claude-*"
+      ],
+      "expires_at": 1764592000000,
+      "daily_tokens": 2000000
+    },
+    "by": "ada"
+  },
+  {
+    "type": "gateway.client.limits",
+    "client": "gwc_5f1d2c3b4a596877",
+    "name": "Ada's laptop",
+    "limits": {}
+  },
+  {
     "type": "gateway.client.revoke",
     "client": "gwc_5f1d2c3b4a596877"
   },
@@ -634,6 +654,20 @@
     "to": 1762000000000,
     "by": "machine",
     "bucket": "day"
+  },
+  {
+    "type": "gateway.usage",
+    "from": 1761395200000,
+    "to": 1762000000000,
+    "by": "client",
+    "bucket": "day"
+  },
+  {
+    "type": "gateway.usage",
+    "from": 1761395200000,
+    "to": 1762000000000,
+    "by": "account",
+    "bucket": "hour"
   },
   {
     "type": "gateway.log",
@@ -675,6 +709,132 @@
   {
     "type": "gateway.account.remove",
     "account": "gwa_3e8f1a2b9c0d7e64"
+  },
+  {
+    "type": "gateway.restart"
+  },
+  {
+    "type": "gateway.export",
+    "move_id": "gwm_5c2e8a1f9b3d7064",
+    "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+  },
+  {
+    "type": "gateway.import",
+    "move_id": "gwm_5c2e8a1f9b3d7064",
+    "settings": {
+      "enabled": true,
+      "port": 8790,
+      "listen": [
+        "100.64.0.10"
+      ],
+      "upstreams": [
+        {
+          "id": "anthropic",
+          "name": "Anthropic",
+          "kind": "anthropic"
+        },
+        {
+          "id": "bedrock",
+          "name": "Amazon Bedrock",
+          "kind": "bedrock",
+          "region": "us-east-1",
+          "models": [
+            "anthropic.claude-*"
+          ],
+          "key_ref": "op://Dev/Bedrock/credential"
+        },
+        {
+          "id": "vertex",
+          "name": "Google Vertex AI",
+          "kind": "vertex",
+          "region": "us-east5",
+          "project": "acme-ai",
+          "disabled": true
+        },
+        {
+          "id": "openrouter",
+          "name": "OpenRouter",
+          "kind": "openrouter",
+          "headers": [
+            [
+              "http-referer",
+              "https://roll.sh"
+            ]
+          ]
+        },
+        {
+          "id": "azure",
+          "name": "Azure OpenAI",
+          "kind": "azure_openai",
+          "base_url": "https://acme.openai.azure.com"
+        },
+        {
+          "id": "compat",
+          "name": "Anthropic-compatible",
+          "kind": "anthropic_compatible",
+          "base_url": "https://gw.example.com"
+        },
+        {
+          "id": "openai",
+          "name": "OpenAI",
+          "kind": "openai",
+          "base_url": "https://api.openai.com/v1"
+        },
+        {
+          "id": "local",
+          "name": "OpenAI-compatible",
+          "kind": "openai_compatible",
+          "base_url": "http://127.0.0.1:11434/v1",
+          "models": [
+            "qwen3-coder*"
+          ],
+          "responses": true,
+          "allow_private": true
+        },
+        {
+          "id": "claude-subscription",
+          "name": "Subscription",
+          "kind": "subscription",
+          "models": [
+            "claude-*"
+          ],
+          "provider": "claude"
+        }
+      ],
+      "routes": [
+        {
+          "model": "fast",
+          "targets": [
+            {
+              "upstream": "anthropic",
+              "model": "claude-haiku-4-5"
+            },
+            {
+              "upstream": "bedrock",
+              "model": "anthropic.claude-haiku-4-5"
+            }
+          ]
+        }
+      ],
+      "prices": [
+        {
+          "model": "qwen3-coder*",
+          "input": 0,
+          "output": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        }
+      ],
+      "log_bodies": true,
+      "affinity": false,
+      "retention_days": 90
+    },
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    }
   },
   {
     "type": "pool.setup",

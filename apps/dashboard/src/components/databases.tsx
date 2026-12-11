@@ -25,6 +25,7 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { useDraft } from "@/lib/drafts";
 import { destructive, redactSql, toCsv } from "@/lib/sql-console";
+import { PG_SNIPPET_LABEL, PG_SNIPPETS, pgSnippet, type PgSnippet } from "@/lib/pg-snippets";
 
 const POLL_MS = 2500;
 
@@ -519,6 +520,7 @@ function BranchSettings({
   const ep = branch.endpoint;
   const { copied, copy } = useCopy();
   const [reveal, setReveal] = useState(false);
+  const [tool, setTool] = useState<PgSnippet>("psql");
   const [min, setMin] = useState(ep?.min_cu ?? 0.25);
   const [max, setMax] = useState(ep?.max_cu ?? 2);
   const [suspend, setSuspend] = useState(ep?.suspend_timeout_s ?? 300);
@@ -551,10 +553,10 @@ function BranchSettings({
         ) : (
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
             <code title={reveal ? uri : maskUri(uri)} className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
-            <button onClick={() => setReveal((r) => !r)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Reveal">
+            <button onClick={() => setReveal((r) => !r)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title={reveal ? "Hide the password" : "Show the password"} aria-label={reveal ? "Hide the password" : "Show the password"} aria-pressed={reveal}>
               {reveal ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
             </button>
-            <button onClick={() => copy("uri", uri)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy">
+            <button onClick={() => copy("uri", uri)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy the connection string" aria-label="Copy the connection string">
               {copied === "uri" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
             </button>
           </div>
@@ -563,6 +565,30 @@ function BranchSettings({
           Works with psql, any driver or ORM. The compute wakes on connect.
           {own ? " It signs in as the branch's own role: it owns the database, but isn't the superuser." : ""}
         </p>
+        {uri && (
+          // From code (Neon's Connect): the tool's lines with the URI in them, its password shown
+          // only when revealed above, copied whole.
+          <div className="space-y-1.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1">
+              {PG_SNIPPETS.map((k) => (
+                <button key={k} type="button" aria-pressed={tool === k} onClick={() => setTool(k)} className={`inline-flex min-h-6 items-center rounded px-1.5 text-[11px] ${tool === k ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-fg"}`}>
+                  {PG_SNIPPET_LABEL[k]}
+                </button>
+              ))}
+            </div>
+            <div className="relative">
+              <pre aria-label={`Connect from ${PG_SNIPPET_LABEL[tool]}`} className="max-h-48 overflow-auto rounded-lg border border-line bg-bg px-2.5 py-2 pr-9 font-mono text-[11px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] text-muted">
+                {pgSnippet(tool, reveal ? uri : maskUri(uri))}
+              </pre>
+              <button type="button" onClick={() => copy(`snippet:${tool}`, pgSnippet(tool, uri))} aria-label={`Copy the ${PG_SNIPPET_LABEL[tool]} lines`} title="Copy" className="absolute top-1.5 right-1.5 inline-flex min-h-6 min-w-6 items-center justify-center text-subtle hover:text-fg">
+                {copied === `snippet:${tool}` ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+              </button>
+            </div>
+            <button type="button" onClick={() => copy("env", `DATABASE_URL=${uri}\n`)} className={btn}>
+              {copied === "env" ? "Copied .env" : "Copy as .env"}
+            </button>
+          </div>
+        )}
       </div>
 
       {ep && (

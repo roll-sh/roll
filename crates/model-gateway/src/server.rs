@@ -63,6 +63,7 @@ use crate::stream::{self, BedrockFrames, Early, RawEvent, SseFrames};
 use crate::subscription::{Account, REFRESH_LEAD, providers};
 use crate::upstream::{Ctx, FORWARDED, Forward, Framing, Upstream};
 use crate::wire::{self, StreamTranslator, UsageTap};
+use crate::budget::{self, Reserved};
 use crate::{ClientRef, Gateway, Listing, Live, Record, Usage, now_ms};
 use agent_proto::{Attempt, GatewayRun, GatewaySettings, UpstreamKind, UpstreamSpec, WireFormat};
 use axum::Router;
@@ -401,7 +402,18 @@ async fn authenticate(gw: &Gateway, headers: &HeaderMap, format: WireFormat) -> 
     let refused = || error(format, 401, "a roll gateway client key is needed (Authorization: Bearer rgk_…, or x-api-key)");
     let Some(key) = client_key(headers) else { return Err(Box::new(refused())) };
     let store = gw.inner.store.clone();
-    match tokio::task::spawn_blocking(move || store.verify(&key, now_ms())).await {
+    let tool = tool_of(headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default());
+    let now = now_ms();
+    let checked = tokio::task::spawn_blocking(move || {
+        let client = store.verify(&key, now)?;
+        if let (Some(c), Some(t)) = (&client, tool) {
+            store.saw_tool(&c.id, t)?;
+        }
+        anyhow::Ok(client)
+    })
+    .await;
+    match checked {
+        Ok(Ok(Some(client))) if client.limits.expires_at.is_some_and(|t| t <= now) => Err(Box::new(error(format, 401, "this roll gateway key expired: ask for a new one"))),
         Ok(Ok(Some(client))) => Ok(client),
         Ok(Ok(None)) => Err(Box::new(refused())),
         Ok(Err(e)) => {
@@ -409,6 +421,60 @@ async fn authenticate(gw: &Gateway, headers: &HeaderMap, format: WireFormat) -> 
             Err(Box::new(error(format, 500, "the gateway couldn't check the key")))
         }
         Err(_) => Err(Box::new(error(format, 500, "the gateway couldn't check the key"))),
+    }
+}
+
+/// The tool a request came from, by its user agent: a key's list says where it's used.
+fn tool_of(ua: &str) -> Option<&'static str> {
+    let ua = ua.to_ascii_lowercase();
+    [
+        ("claude-cli", "Claude Code"),
+        ("claude-code", "Claude Code"),
+        ("codex", "Codex"),
+        ("opencode", "opencode"),
+        ("cursor", "Cursor"),
+        ("aider", "Aider"),
+        ("zed", "Zed"),
+        ("cline", "Cline"),
+        ("anthropic/", "Anthropic SDK"),
+        ("openai/", "OpenAI SDK"),
+    ]
+    .iter()
+    .find(|(needle, _)| ua.contains(needle))
+    .map(|(_, name)| *name)
+}
+
+fn not_allowed(format: WireFormat, model: &str) -> Response {
+    error(format, 403, &format!("this roll gateway key can't use {model}"))
+}
+
+/// Whether `client` may ask for `model` now: its models, and its daily tokens (input, output and
+/// cache, as usage counts them, in this UTC day), with what this request could use reserved
+/// against them until it's recorded ([`crate::budget`]). Why not, as the client's API's error.
+async fn within_limits(gw: &Gateway, client: &ClientRef, model: &str, format: WireFormat, wants: u64) -> Result<Option<Reserved>, Box<Response>> {
+    if !client.limits.allows(model) {
+        return Err(Box::new(not_allowed(format, model)));
+    }
+    let Some(budget) = client.limits.daily_tokens else { return Ok(None) };
+    let (store, budgets, id, now) = (gw.inner.store.clone(), gw.inner.budgets.clone(), client.id.clone(), now_ms());
+    let day = now - now % (24 * 3_600_000);
+    match tokio::task::spawn_blocking(move || budgets.reserve(&id, wants, budget, || store.tokens_since(&id, day))).await {
+        Ok(Ok(Ok(held))) => Ok(Some(held)),
+        Ok(Ok(Err(over))) => {
+            let secs = (day + 24 * 3_600_000).saturating_sub(now).div_ceil(1000).max(1);
+            let message = if over.left == 0 {
+                "this roll gateway key used its tokens for today; it works again tomorrow (UTC)".to_string()
+            } else {
+                format!(
+                    "this request could use {} tokens (its input and max_tokens) and this roll gateway key has {} left today: ask for fewer, or wait until tomorrow (UTC)",
+                    over.wants, over.left
+                )
+            };
+            let mut r = error(format, 429, &message);
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            Err(Box::new(r))
+        }
+        _ => Err(Box::new(error(format, 500, "the gateway couldn't check the key's budget"))),
     }
 }
 
@@ -470,11 +536,14 @@ struct Req {
     attempts: Vec<Attempt>,
     session: Option<String>,
     fwd: Forward,
+    /// The key's daily tokens this request holds, settled by its record.
+    reserved: std::sync::Mutex<Option<Reserved>>,
 }
 
 impl Req {
     fn record(&self, status: u16, usage: Usage, error: Option<String>, first_byte_ms: Option<u32>, response: &[u8]) {
         let bodies = self.live.settings.log_bodies.then(|| (clip(&self.raw), clip(response)));
+        let settles = self.reserved.lock().unwrap().take();
         self.gw.record(Record {
             at: self.at,
             client: Some(self.client.clone()),
@@ -490,7 +559,7 @@ impl Req {
             usage,
             error,
             bodies,
-        });
+        }, settles);
     }
 
     fn ctx(&self) -> (Option<String>, &crate::net::Net) {
@@ -538,6 +607,10 @@ async fn generate(gw: Gateway, format: WireFormat, headers: HeaderMap, body: Bod
     let Some(model) = wire::request_model(&body).map(str::to_string).filter(|m| !m.is_empty() && m.len() <= agent_proto::gateway_limits::MODEL) else {
         return error(format, 400, "the request names no model");
     };
+    let reserved = match within_limits(&gw, &client, &model, format, budget::request_tokens(raw.len(), &body)).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
     let live = gw.live();
     let session = if live.settings.affinity { route::session_id(&headers, &body).map(|s| format!("{}/{s}", client.id)) } else { None };
     let req = Req {
@@ -556,6 +629,7 @@ async fn generate(gw: Gateway, format: WireFormat, headers: HeaderMap, body: Bod
         attempts: Vec::new(),
         session,
         fwd: forward(&headers),
+        reserved: std::sync::Mutex::new(reserved),
     };
     proxy(req, permit).await
 }
@@ -567,6 +641,12 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     let targets = route::targets(&live.settings, &req.model, |u, m| gw.lists(u, m));
     if targets.is_empty() {
         return req.fail(404, &format!("no upstream of this gateway serves {}", req.model));
+    }
+    // A route may name other models (a wildcard's targets, an alias): the key's models hold for
+    // what's asked of the upstream too.
+    let targets = allowed_targets(&req.client, targets);
+    if targets.is_empty() {
+        return not_allowed(req.format, &req.model);
     }
     let order = match gw.inner.health.order(targets, req.session.as_deref(), now_ms()) {
         Ok(o) => o,
@@ -648,10 +728,25 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     r
 }
 
+/// The targets whose model the key may use.
+fn allowed_targets(client: &ClientRef, targets: Vec<Target>) -> Vec<Target> {
+    targets.into_iter().filter(|t| client.limits.allows(&t.model)).collect()
+}
+
 /// `retry-after-ms`, else `retry-after` in seconds.
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
     get("retry-after-ms").map(|ms| Duration::from_millis(ms as u64)).or_else(|| get("retry-after").map(|s| Duration::from_millis((s * 1000.0) as u64)))
+}
+
+/// The wait a Google error names in its body (`RetryInfo`'s `retryDelay`, `"30s"`), when no
+/// header did.
+fn retry_delay(body: &[u8]) -> Option<Duration> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let details = v.pointer("/error/details")?.as_array()?;
+    let delay = details.iter().find_map(|d| d.get("retryDelay").and_then(Value::as_str))?;
+    let secs: f64 = delay.trim().strip_suffix('s')?.parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_millis((secs * 1000.0) as u64))
 }
 
 /// The message of an error body in any of the three shapes.
@@ -667,20 +762,23 @@ fn message_of(body: &[u8]) -> String {
 /// Drops reasoning another provider signed from a pass-through body: a thinking block whose
 /// `signature` [`crate::wire`] gave an Anthropic client for an OpenAI reasoning item
 /// (`roll-oai:`), or a reasoning item whose `encrypted_content` it gave a Responses client for
-/// an Anthropic thinking block (`roll-ant:`, `roll-ant-r:`). Either is only valid to the
-/// provider that made it, and a conversation may come back here after a failover.
+/// an Anthropic thinking block (`roll-ant:`, `roll-ant-r:`), or either for a Gemini or Devin
+/// signature (`roll-gem:`, `roll-dvn:`). Each is only valid to the provider that made it, and a
+/// conversation may come back here after a failover.
 fn drop_foreign_reasoning(format: WireFormat, body: &mut Value) {
     match format {
         WireFormat::Messages => {
             for m in body.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) {
-                    blocks.retain(|b| !(b["type"] == "thinking" && b["signature"].as_str().is_some_and(|s| s.starts_with("roll-oai:"))));
+                    blocks.retain(|b| !(b["type"] == "thinking" && b["signature"].as_str().is_some_and(|s| s.starts_with("roll-oai:") || s.starts_with("roll-gem:") || s.starts_with("roll-dvn:"))));
                 }
             }
         }
         WireFormat::Responses => {
             if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
-                items.retain(|i| !(i["type"] == "reasoning" && i["encrypted_content"].as_str().is_some_and(|s| s.starts_with("roll-ant:") || s.starts_with("roll-ant-r:"))));
+                items.retain(|i| {
+                    !(i["type"] == "reasoning" && i["encrypted_content"].as_str().is_some_and(|s| s.starts_with("roll-ant:") || s.starts_with("roll-ant-r:") || s.starts_with("roll-gem:") || s.starts_with("roll-dvn:")))
+                });
             }
         }
         WireFormat::Chat => {}
@@ -730,7 +828,7 @@ async fn subscription(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mu
 /// A whole answer from a stream the client didn't ask for (Codex's backend only streams): its
 /// last `response`. Err((rate limited, why)).
 async fn collect_response(resp: reqwest::Response, idle: Duration) -> Result<Vec<u8>, (bool, String)> {
-    let mut reader = Reader::new(resp, Framing::Http, idle);
+    let mut reader = Reader::new(resp, Framing::Http, idle, "");
     let mut read = 0usize;
     while let Some(ev) = reader.next().await.map_err(|e| (false, e))? {
         read += ev.raw.len();
@@ -769,13 +867,35 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     let mut tried = |req: &mut Req, status: u16, error: Option<String>| {
         req.attempts.push(Attempt { upstream: t.upstream.clone(), model: t.model.clone(), status, ms: started.elapsed().as_millis() as u32, error, account: account_id.clone() });
     };
-    let body = if pass {
+    // A Gemini upstream takes Gemini's own request, and answers as Messages (`Framing::Gemini`);
+    // Devin takes its own (`Framing::Devin`).
+    let subscription = up.spec.kind == UpstreamKind::Subscription;
+    let gemini = subscription && up.spec.provider.is_some_and(providers::speaks_gemini);
+    let devin = subscription && up.spec.provider == Some(agent_proto::SubscriptionProvider::Devin);
+    let body = if pass && !gemini && !devin {
         let mut b = req.body.clone();
         b["model"] = Value::from(t.model.as_str());
         drop_foreign_reasoning(req.format, &mut b);
+        if req.stream && upfmt == WireFormat::Chat {
+            // A Chat stream says its usage only when asked: always asked, and the extra chunk
+            // kept from a client that didn't ask (`Mode::Pass`).
+            match b.get_mut("stream_options").and_then(Value::as_object_mut) {
+                Some(o) => {
+                    o.insert("include_usage".into(), Value::Bool(true));
+                }
+                None => b["stream_options"] = json!({ "include_usage": true }),
+            }
+        }
         b
     } else {
-        match wire::translate_request(req.format, upfmt, req.body.clone(), &t.model) {
+        let translated = if gemini {
+            wire::gemini_request(req.format, &req.body, &t.model)
+        } else if devin {
+            wire::devin_request(req.format, &req.body, &t.model)
+        } else {
+            wire::translate_request(req.format, upfmt, req.body.clone(), &t.model)
+        };
+        match translated {
             Ok(b) => b,
             Err(wire::WireError::Invalid(e)) => {
                 tried(req, 0, Some(e.clone()));
@@ -801,7 +921,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
                     return Step::Next(Failure { account: true, status: 0, error, rate_limited: false, retry_after: None, body: None });
                 }
             };
-            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd).and_then(|(out, c)| {
+            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd, req.session.as_deref()).and_then(|(out, c)| {
                 collect = c;
                 let framing = out.framing;
                 crate::upstream::send_on(net, out, hosts.allow_private()).map(|r| (r, framing))
@@ -833,8 +953,11 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     if !resp.status().is_success() {
         let wait = retry_after(resp.headers());
         let body = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
+        let wait = wait.or_else(|| retry_delay(&body));
         let why = format!("{}: {status}: {}", up.spec.name, message_of(&body));
-        let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body: Some((upfmt, body)) };
+        // Gemini's and Devin's errors aren't in the shape of the API their answers are read as.
+        let body = (!matches!(framing, Framing::Gemini | Framing::Devin)).then_some((upfmt, body));
+        let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body };
         if status == 429 {
             match account {
                 // The account cools; the next one may serve.
@@ -893,6 +1016,21 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
             Err((false, e)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
         };
+        let body = if framing == Framing::Devin {
+            match wire::devin_to_messages(&body, &req.model) {
+                Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
+                Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
+                Err((false, m)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {m}", up.spec.name)),
+            }
+        } else if framing == Framing::Gemini {
+            let as_messages = serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()).and_then(|v| wire::gemini_to_messages(&v, &req.model).map_err(|e| e.to_string()));
+            match as_messages {
+                Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
+                Err(e) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}'s answer couldn't be read: {e}", up.spec.name)),
+            }
+        } else {
+            body
+        };
         gw.inner.health.success(&t.upstream, now_ms());
         gw.note_attempt(&t.upstream, at, Some(headers_ms));
         tried(req, status, None);
@@ -913,8 +1051,11 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         return Step::Done((StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], out).into_response());
     }
     // A stream: read until its first event, which decides whether this upstream serves.
-    let mut reader = Reader::new(resp, framing, idle);
-    let mut mode = if pass { Mode::Pass(UsageTap::new(upfmt)) } else { Mode::Translate(Box::new(StreamTranslator::new(upfmt, req.format, &req.model).with_request(&req.body))) };
+    let mut reader = Reader::new(resp, framing, idle, &req.model);
+    let mut mode = if pass {
+        let asked = req.body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
+        Mode::Pass { tap: UsageTap::new(upfmt), hide_usage: upfmt == WireFormat::Chat && !asked }
+    } else { Mode::Translate(Box::new(StreamTranslator::new(upfmt, req.format, &req.model).with_request(&req.body))) };
     let mut first: Vec<Bytes> = Vec::new();
     loop {
         let ev = match reader.next().await {
@@ -1006,6 +1147,7 @@ fn placeholder(req: &Req) -> Req {
         attempts: Vec::new(),
         session: None,
         fwd: Forward::default(),
+        reserved: std::sync::Mutex::new(None),
     }
 }
 
@@ -1022,15 +1164,37 @@ struct Reader {
 enum Frames {
     Sse(SseFrames),
     Bedrock(BedrockFrames),
+    /// Gemini's chunks, turned into Messages events as they come.
+    Gemini(SseFrames, Box<wire::GeminiStream>),
+    /// Devin's frames, likewise.
+    Devin(Box<wire::DevinStream>),
+}
+
+/// Messages events as the raw events a Messages upstream would have sent.
+fn as_raw(events: Vec<wire::sse::Event>) -> impl Iterator<Item = RawEvent> {
+    events.into_iter().map(|e| RawEvent { raw: Bytes::from(e.encode()), event: Some(e) })
 }
 
 impl Reader {
-    fn new(resp: reqwest::Response, framing: Framing, idle: Duration) -> Reader {
+    /// `model`: the name a translated stream (Gemini's) says back.
+    fn new(resp: reqwest::Response, framing: Framing, idle: Duration, model: &str) -> Reader {
         let frames = match framing {
             Framing::Http => Frames::Sse(SseFrames::new()),
             Framing::EventStream => Frames::Bedrock(BedrockFrames::new()),
+            Framing::Gemini => Frames::Gemini(SseFrames::new(), Box::new(wire::GeminiStream::new(model))),
+            Framing::Devin => Frames::Devin(Box::new(wire::DevinStream::new(model))),
         };
         Reader { resp, idle, frames, queue: Default::default(), done: false }
+    }
+
+    fn gemini(events: Vec<RawEvent>, g: &mut wire::GeminiStream) -> Result<Vec<RawEvent>, String> {
+        let mut out = Vec::new();
+        for e in events {
+            if let Some(ev) = &e.event {
+                out.extend(as_raw(g.push(ev).map_err(|e| e.to_string())?));
+            }
+        }
+        Ok(out)
     }
 
     /// The next event (`None`: the stream ended).
@@ -1046,15 +1210,24 @@ impl Reader {
             match chunk {
                 Ok(Some(c)) => {
                     let events = match &mut self.frames {
-                        Frames::Sse(f) => f.feed(&c),
-                        Frames::Bedrock(f) => f.feed(&c),
+                        Frames::Sse(f) => f.feed(&c).map_err(|e| e.to_string())?,
+                        Frames::Bedrock(f) => f.feed(&c).map_err(|e| e.to_string())?,
+                        Frames::Gemini(f, g) => Self::gemini(f.feed(&c).map_err(|e| e.to_string())?, g)?,
+                        Frames::Devin(d) => as_raw(d.push(&c).map_err(|e| e.to_string())?).collect(),
                     };
-                    self.queue.extend(events.map_err(|e| e.to_string())?);
+                    self.queue.extend(events);
                 }
                 Ok(None) => {
                     self.done = true;
-                    if let Frames::Sse(f) = &mut self.frames {
-                        self.queue.extend(f.finish());
+                    match &mut self.frames {
+                        Frames::Sse(f) => self.queue.extend(f.finish()),
+                        Frames::Gemini(f, g) => {
+                            let rest = Self::gemini(f.finish().into_iter().collect(), g)?;
+                            self.queue.extend(rest);
+                            self.queue.extend(as_raw(g.finish()));
+                        }
+                        Frames::Devin(d) => self.queue.extend(as_raw(d.finish())),
+                        Frames::Bedrock(_) => {}
                     }
                 }
                 Err(e) => return Err(format!("the stream broke: {}", error_chain(&e))),
@@ -1065,17 +1238,21 @@ impl Reader {
 
 /// How a stream reaches the client.
 enum Mode {
-    /// Byte for byte (usage read on the way).
-    Pass(UsageTap),
+    /// Byte for byte (usage read on the way). `hide_usage`: a Chat stream's usage chunk, which
+    /// the gateway asked for and the client didn't, isn't passed on.
+    Pass { tap: UsageTap, hide_usage: bool },
     Translate(Box<StreamTranslator>),
 }
 
 impl Mode {
     fn push(&mut self, ev: &RawEvent) -> Result<Vec<Bytes>, wire::WireError> {
         match self {
-            Mode::Pass(tap) => {
+            Mode::Pass { tap, hide_usage } => {
                 if let Some(e) = &ev.event {
                     tap.push(e);
+                    if *hide_usage && wire::chat_usage_chunk(e) {
+                        return Ok(Vec::new());
+                    }
                 }
                 Ok(vec![ev.raw.clone()])
             }
@@ -1088,14 +1265,14 @@ impl Mode {
 
     fn finish(&mut self) -> Vec<Bytes> {
         match self {
-            Mode::Pass(_) => Vec::new(),
+            Mode::Pass { .. } => Vec::new(),
             Mode::Translate(tr) => tr.finish().into_iter().map(|e| Bytes::from(e.encode())).collect(),
         }
     }
 
     fn usage(&self) -> Usage {
         match self {
-            Mode::Pass(tap) => tap.usage(),
+            Mode::Pass { tap, .. } => tap.usage(),
             Mode::Translate(tr) => tr.usage(),
         }
     }
@@ -1116,6 +1293,9 @@ async fn pump(
     let log = req.live.settings.log_bodies;
     let mut error: Option<String> = None;
     let mut gone = false;
+    // Events passed on: about a token each, what's counted when the stream ends before its usage.
+    let mut events = first.len() as u64;
+    let mut ended = false;
     if !send_all(&tx, first, log, &mut logged).await {
         gone = true;
     }
@@ -1129,7 +1309,10 @@ async fn pump(
         };
         let out = match next {
             Ok(Some(ev)) => match mode.push(&ev) {
-                Ok(out) => out,
+                Ok(out) => {
+                    events += out.len() as u64;
+                    out
+                }
                 Err(e) => {
                     error = Some(format!("the stream couldn't be translated: {e}"));
                     break;
@@ -1138,6 +1321,7 @@ async fn pump(
             Ok(None) => {
                 let out = mode.finish();
                 gone = !send_all(&tx, out, log, &mut logged).await;
+                ended = !gone;
                 break;
             }
             Err(e) => {
@@ -1155,7 +1339,23 @@ async fn pump(
     if gone && error.is_none() {
         error = Some("the client closed the stream".into());
     }
-    req.record(200, mode.usage(), error, Some(first_byte), &logged);
+    let usage = settled_usage(mode.usage(), ended && error.is_none(), events, req.raw.len());
+    req.record(200, usage, error, Some(first_byte), &logged);
+}
+
+/// A stream's usage as it's counted: what the upstream said, or, when the stream ended before
+/// its final usage (the client or the upstream went, or it never said), at least an estimate:
+/// a token an event passed on, and the input at about four bytes a token.
+fn settled_usage(said: Usage, complete: bool, events: u64, raw_len: usize) -> Usage {
+    let mut u = said;
+    if complete && u.output > 0 {
+        return u;
+    }
+    u.output = u.output.max(events);
+    if u.input + u.cache_read + u.cache_write == 0 {
+        u.input = raw_len as u64 / 4;
+    }
+    u
 }
 
 /// Sends `chunks` to the client (keeping the start for the request log when `log`); `false`:
@@ -1177,17 +1377,26 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
     let Ok(_permit) = gw.inner.inflight.clone().try_acquire_owned() else {
         return error(format, 503, "the gateway is serving as many requests as it takes; try again shortly");
     };
-    if let Err(r) = authenticate(&gw, &headers, format).await {
-        return *r;
-    }
+    let client = match authenticate(&gw, &headers, format).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
     let (raw, body) = match read_body(body, format).await {
         Ok(b) => b,
         Err(r) => return *r,
     };
     let model = wire::request_model(&body).unwrap_or_default().to_string();
+    if !client.limits.allows(&model) {
+        return not_allowed(format, &model);
+    }
     let live = gw.live();
     gw.ensure_lists(&live, false).await;
     let targets = route::targets(&live.settings, &model, |u, m| gw.lists(u, m));
+    let any = !targets.is_empty();
+    let targets = allowed_targets(&client, targets);
+    if any && targets.is_empty() {
+        return not_allowed(format, &model);
+    }
     let fwd = forward(&headers);
     let token_uri = gw.inner.vertex_token_uri.lock().unwrap().clone();
     for t in gw.inner.health.order(targets, None, now_ms()).unwrap_or_default() {
@@ -1209,14 +1418,16 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
 
 async fn models(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
     let format = if headers.contains_key("anthropic-version") { WireFormat::Messages } else { WireFormat::Chat };
-    if let Err(r) = authenticate(&gw, &headers, format).await {
-        return *r;
-    }
+    let client = match authenticate(&gw, &headers, format).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
     let live = gw.live();
     gw.ensure_lists(&live, true).await;
     let data: Vec<Value> = gw
         .offered(&live)
         .into_iter()
+        .filter(|m| client.limits.allows(m))
         .map(|id| json!({ "id": id, "object": "model", "type": "model", "created": 0, "created_at": "1970-01-01T00:00:00Z", "owned_by": "roll-gateway", "display_name": id }))
         .collect();
     let first = data.first().and_then(|m| m.get("id")).cloned().unwrap_or(Value::Null);
