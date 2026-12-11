@@ -674,10 +674,11 @@ export function NewServiceSheet({
                     spellCheck={false}
                     aria-label="Variables"
                     aria-invalid={parsed.errors.length > 0}
+                    aria-describedby={parsed.errors.length > 0 ? "new-service-vars-error" : undefined}
                     className={`${field} h-auto resize-y py-1.5 ${parsed.errors.length ? "border-danger/60" : ""}`}
                   />
                   <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">KEY=value lines, a .env pasted as is. They&apos;re in the first deploy.</p>
-                  {parsed.errors.length > 0 && <p className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
+                  {parsed.errors.length > 0 && <p id="new-service-vars-error" className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
                 </Fold>
                 {from !== "repo" && (
                   <Fold

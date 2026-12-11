@@ -157,12 +157,12 @@ function TasksConsole() {
         </nav>
 
         {error && (
-          <p
-            onClick={() => setError(null)}
-            className="rise mt-4 cursor-pointer rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger"
-          >
-            {error}
-          </p>
+          <div role="alert" className="rise mt-4 flex items-start gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
+            <span className="min-w-0 flex-1">{error}</span>
+            <button type="button" onClick={() => setError(null)} aria-label="Dismiss" className="shrink-0 text-[12px] text-danger/80 hover:text-danger">
+              Dismiss
+            </button>
+          </div>
         )}
 
         {/* Once it has loaded, the page keeps its data while rolld is away (the shell says so). */}
