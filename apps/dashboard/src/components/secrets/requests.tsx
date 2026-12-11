@@ -76,6 +76,9 @@ export async function openRequests(api: SecretsApi, env: string): Promise<Change
   return lists.flat().sort((a, b) => Number(b.state === "approved") - Number(a.state === "approved") || b.at - a.at || (a.id < b.id ? 1 : -1));
 }
 
+/** How many requests the All tab reads at a time. */
+const REQUESTS_PAGE = 50;
+
 /**
  * An environment's change requests: review, apply (or bypass, as an admin), close. `focus`: the
  * request a link names (`?request=`, the approvers' mail), shown first and picked out whatever its
@@ -84,15 +87,35 @@ export async function openRequests(api: SecretsApi, env: string): Promise<Change
 export function RequestsPanel({ env, focus, onChanged }: { env: Environment; focus?: string; onChanged: () => void }) {
   const { api, project } = useSecrets();
   const [state, setState] = useState<"open" | "all">("open");
-  const list = useLoad(() => (state === "open" ? openRequests(api, env.slug) : api.requests(env.slug)), [api, env.slug, state]);
+  // Open: every one still waiting on someone. All: a page at a time, newest first, Older reading back.
+  const list = useLoad((): Promise<{ requests: ChangeRequest[]; next?: string }> => (state === "open" ? openRequests(api, env.slug).then((requests) => ({ requests })) : api.requestsPage(env.slug, { limit: REQUESTS_PAGE })), [api, env.slug, state]);
+  const [older, setOlder] = useState<{ requests: ChangeRequest[]; next?: string } | null>(null);
+  const [reading, setReading] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  useEffect(() => (setOlder(null), setOlderError(null)), [env.slug, state]);
+  const cursor = older ? older.next : list.data?.next;
+  const readOlder = async () => {
+    if (!cursor) return;
+    setReading(true);
+    setOlderError(null);
+    try {
+      const page = await api.requestsPage(env.slug, { limit: REQUESTS_PAGE, before: cursor });
+      setOlder((had) => ({ requests: [...(had?.requests ?? []), ...page.requests], next: page.next }));
+    } catch (e) {
+      setOlderError(errorText(e));
+    } finally {
+      setReading(false);
+    }
+  };
   const linked = useLoad(() => (focus ? api.request(env.slug, focus) : Promise.resolve(null)), [api, env.slug, focus]);
   const pinned = linked.data;
-  const rows = (list.data ?? []).filter((r) => r.id !== pinned?.id);
+  const rows = [...(list.data?.requests ?? []), ...(older?.requests ?? [])].filter((r) => r.id !== pinned?.id);
   // The project's people by id, to name an author or a reviewer (only ids without it).
   const members = useLoad(() => workspaceApi.members(project.id).catch((): Member[] => []), [project.id]);
   const name = (who: string) => members.data?.find((m) => m.user === who)?.handle ?? who;
   const changed = (next: ChangeRequest) => {
-    if (list.data) list.set(list.data.map((x) => (x.id === next.id ? next : x)));
+    if (list.data) list.set({ ...list.data, requests: list.data.requests.map((x) => (x.id === next.id ? next : x)) });
+    setOlder((had) => had && { ...had, requests: had.requests.map((x) => (x.id === next.id ? next : x)) });
     if (pinned?.id === next.id) linked.set(next);
     onChanged();
   };
@@ -129,6 +152,18 @@ export function RequestsPanel({ env, focus, onChanged }: { env: Environment; foc
           onChanged={changed}
         />
       ))}
+      {state === "all" && cursor && (
+        <div className="flex items-center gap-3">
+          <button type="button" className={button} disabled={reading} onClick={() => void readOlder()}>
+            {reading ? "Reading…" : "Older"}
+          </button>
+          {olderError && (
+            <span role="alert" className="text-[11.5px] text-danger">
+              {olderError}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
