@@ -242,16 +242,14 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </button>
     </>
   );
-  // A folder and everything under it, as one change in its history (`DELETE …/folders`). Typing its
-  // name first when it holds anything, as GitHub asks before a repository goes.
+  // A folder and everything under it, as one change in its history (`DELETE …/folders`): its name
+  // typed first, as GitHub asks before a repository goes. Always: the list shown can be a moment
+  // old or not read, and other people's personal values under it go too without being listed.
   const deletable = path !== "/" && can("delete");
   const deleteFolder = async () => {
-    const name = folderName(path);
-    const holds = secrets.length > 0 || childFolders.length > 0;
-    const sure = await confirmAction(
-      holds ? `Delete ${path} in ${env.name}? Every key in it and in the folders under it goes, as one change in its history.` : `Delete ${path} in ${env.name}? It's empty.`,
-      holds ? { word: name } : {},
-    );
+    const sure = await confirmAction(`Delete ${path} in ${env.name}? Every key in it and in the folders under it goes, other people's personal values too, as one change in its history.`, {
+      word: folderName(path),
+    });
     if (!sure) return;
     try {
       await api.deleteFolder(env.slug, path);

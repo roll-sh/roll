@@ -54,7 +54,7 @@ export function TotpCheck({ name, check }: { name: string; check: (code: string)
           {said.text}
         </span>
       )}
-      <button type="submit" className={ghost} disabled={!ok || busy}>
+      <button type="submit" className={ghost} disabled={!ok || busy} title="Five wrong codes in 15 minutes lock checks on this key for the rest of the window, a service's too">
         {busy ? "Checking…" : "Check"}
       </button>
     </form>

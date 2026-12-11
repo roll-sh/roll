@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { workspaceApi, type Member, type WorkspaceEvent } from "@/lib/workspace-api";
 import { before, eventLine, HISTORY_PAGE, namesOf } from "@/lib/workspace-history";
 import { agoMs } from "@/lib/time";
@@ -15,18 +15,27 @@ export function MemberHistory({ project, members, changed }: { project: string; 
   const [events, setEvents] = useState<WorkspaceEvent[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState(false);
+  // The newest read wins: a fresh read supersedes one in flight (two quick changes, another
+  // project), and Older waits for the read before it.
+  const reads = useRef(0);
 
   const read = useCallback(
     async (from: number | null) => {
+      const n = ++reads.current;
+      setBusy(true);
       setError(null);
       try {
         // The first page ends at the head: `latest` answers its cursor and no events.
         const end = from ?? (await workspaceApi.events(project, { latest: true })).next + 1;
         const page = end > 1 ? (await workspaceApi.events(project, { after: before(end), limit: HISTORY_PAGE })).events.filter((e) => e.seq < end).reverse() : [];
+        if (n !== reads.current) return;
         setEvents((had) => (from === null ? page : [...(had ?? []), ...page]));
         setMore((page.at(-1)?.seq ?? 1) > 1);
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (n === reads.current) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (n === reads.current) setBusy(false);
       }
     },
     [project],
@@ -69,8 +78,8 @@ export function MemberHistory({ project, members, changed }: { project: string; 
       {events !== null && (more || error) && (
         <div className="flex items-center gap-3 border-t border-line px-4 py-2.5 text-[12.5px]">
           {error && <span role="alert" className="text-danger">{error}</span>}
-          <button type="button" className={btn} onClick={() => void read(events.at(-1)?.seq ?? 1)}>
-            {error ? "Try again" : "Older"}
+          <button type="button" className={btn} disabled={busy} onClick={() => void read(events.at(-1)?.seq ?? 1)}>
+            {busy ? "Reading…" : error ? "Try again" : "Older"}
           </button>
         </div>
       )}

@@ -92,19 +92,27 @@ export function RequestsPanel({ env, focus, onChanged }: { env: Environment; foc
   const [older, setOlder] = useState<{ requests: ChangeRequest[]; next?: string } | null>(null);
   const [reading, setReading] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
-  useEffect(() => (setOlder(null), setOlderError(null)), [env.slug, state]);
+  // Which tab and environment an Older read is for: one answering after a switch is dropped.
+  const reads = useRef(0);
+  useEffect(() => {
+    reads.current++;
+    setOlder(null);
+    setOlderError(null);
+    setReading(false);
+  }, [env.slug, state]);
   const cursor = older ? older.next : list.data?.next;
   const readOlder = async () => {
-    if (!cursor) return;
+    if (!cursor || reading) return;
+    const n = reads.current;
     setReading(true);
     setOlderError(null);
     try {
       const page = await api.requestsPage(env.slug, { limit: REQUESTS_PAGE, before: cursor });
-      setOlder((had) => ({ requests: [...(had?.requests ?? []), ...page.requests], next: page.next }));
+      if (n === reads.current) setOlder((had) => ({ requests: [...(had?.requests ?? []), ...page.requests], next: page.next }));
     } catch (e) {
-      setOlderError(errorText(e));
+      if (n === reads.current) setOlderError(errorText(e));
     } finally {
-      setReading(false);
+      if (n === reads.current) setReading(false);
     }
   };
   const linked = useLoad(() => (focus ? api.request(env.slug, focus) : Promise.resolve(null)), [api, env.slug, focus]);
