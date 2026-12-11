@@ -6,7 +6,7 @@
  * re-exports all of this, and `appsApi` holds these calls too.
  */
 
-import type { DeployStatus, InstanceState, Link, LinkKind, Service, SshInfo, Source, Tone, Usage } from "./apps-api";
+import type { DeployStatus, InstanceState, Link, LinkKind, ProjectUsage, Service, SshInfo, Source, Tone, Usage } from "./apps-api";
 import { call, callPage } from "./roll-api";
 
 export const PRODUCTION = "production";
@@ -41,6 +41,8 @@ export const servicesApi = {
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
+  /** A project's month by service and environment (its previews and deleted services as rows of their own). */
+  projectUsage: (project: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage`),
 };
 
 const DEPLOY: Record<DeployStatus, { label: string; tone: Tone }> = {
