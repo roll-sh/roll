@@ -23,18 +23,29 @@ const OPERATOR: &str = "test-operator-token-0123456789abcdef";
 const WEB: &str = "https://roll.test";
 const API: &str = "http://api.roll.test";
 
-/// roll code's owners, in memory: names taken, and the ones made.
+/// roll code's owners, in memory: names taken, and the ones made (`org-…` names are orgs'); and
+/// the owners cut off.
 #[derive(Default)]
-struct FakeOwners(Mutex<Vec<String>>);
+struct FakeOwners(Mutex<Vec<String>>, Mutex<Vec<String>>);
 
 impl Owners for FakeOwners {
     fn available(&self, handle: &str) -> Result<bool, String> {
         Ok(handle != "admin" && !self.0.lock().unwrap().iter().any(|h| h == handle))
     }
 
+    fn find(&self, handle: &str) -> Result<Option<roll_accounts::FoundOwner>, String> {
+        let found = self.0.lock().unwrap().iter().any(|h| h == handle);
+        Ok(found.then(|| roll_accounts::FoundOwner { id: format!("own_{handle}"), org: handle.starts_with("org-") }))
+    }
+
     fn create(&self, handle: &str, _name: &str) -> Result<Option<String>, String> {
         self.0.lock().unwrap().push(handle.to_string());
         Ok(Some(format!("own_{handle}")))
+    }
+
+    fn suspend(&self, owner_id: &str) -> Result<(), String> {
+        self.1.lock().unwrap().push(owner_id.to_string());
+        Ok(())
     }
 }
 
@@ -416,6 +427,54 @@ async fn an_invite_becomes_a_session_by_email_code() {
     // Signing in again needs no invite, and a code works once.
     let mut b2 = Browser::default();
     assert_eq!(env.email_sign_in(&mut b2, "ada@example.com", None).await.json["status"], "signed_in");
+}
+
+/// The operator's token made an owner no account holds (docs/accounts.md, "Claiming an owner"):
+/// an invite naming it gives the person who signs in with that address that owner, not a new one,
+/// in the write that uses the invite up. Never an org's, nor one an account holds (on or off).
+#[tokio::test]
+async fn an_invite_claims_an_owner_no_account_holds() {
+    let env = Env::new().await;
+    let events = Arc::new(Events::default());
+    env.accounts.set_audit(events.clone());
+    for h in ["meszmate", "org-acme"] {
+        env.owners.create(h, h).unwrap();
+    }
+    let invite = async |email: &str, handle: &str| env.operator(Method::POST, "/v1/accounts/invites", json!({ "email": email, "admin": true, "handle": handle })).await;
+    let a = invite("ada@example.com", "meszmate").await;
+    assert_eq!((a.status, a.json["claims"].as_bool(), a.json["handle"].as_str()), (StatusCode::CREATED, Some(true), Some("meszmate")), "{}", a.json);
+    let token = a.json["token"].as_str().unwrap().to_string();
+    // A second claim may wait too; whichever is used first wins.
+    let second = invite("grace@example.com", "meszmate").await;
+    assert_eq!(second.json["claims"], true, "{}", second.json);
+    // A handle no owner has is a new owner's name, as ever.
+    assert_eq!(invite("alan@example.com", "alan").await.json["claims"], false);
+    let a = invite("alan2@example.com", "org-acme").await;
+    assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::CONFLICT, Some("owner_org")), "{}", a.json);
+
+    // GitHub proves the address: the account holds meszmate (its handle too), and no owner is made.
+    let mut ada = Browser::default();
+    let a = env.oauth(&mut ada, "github", json!({ "invite": token })).await;
+    assert_eq!(a.status, StatusCode::SEE_OTHER);
+    let me = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await;
+    assert_eq!((me.json["handle"].as_str(), me.json["admin"].as_bool()), (Some("meszmate"), Some(true)), "{}", me.json);
+    let user = me.json["id"].as_str().unwrap().to_string();
+    assert_eq!(env.accounts.code_owner_id(&user).unwrap().as_deref(), Some("own_meszmate"));
+    assert_eq!(env.accounts.person(&user).unwrap().unwrap().code_owner.as_deref(), Some("own_meszmate"));
+    assert_eq!(env.accounts.user_of_code_owner("own_meszmate").unwrap().as_deref(), Some(user.as_str()));
+    assert!(!env.owners.0.lock().unwrap().iter().any(|h| h.starts_with("ada")), "no new owner");
+    let made = events.0.lock().unwrap().iter().find(|e| e.action == "user.create").cloned().unwrap();
+    assert_eq!((made.detail["via"].as_str(), made.detail["owner"]["name"].as_str()), (Some("invite"), Some("meszmate")), "{:?}", made.detail);
+
+    // The other claim, used now: refused, and nothing made.
+    let a = env.email_sign_in(&mut Browser::default(), "grace@example.com", second.json["token"].as_str()).await;
+    assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::CONFLICT, Some("owner_held")), "{}", a.json);
+    assert!(env.accounts.user_by_handle("grace").unwrap().is_none());
+    // Held now, then held by an account that's off: an invite can't claim it either way.
+    assert_eq!(invite("eve@example.com", "meszmate").await.json["code"], "owner_held");
+    assert_eq!(env.operator(Method::PATCH, &format!("/v1/accounts/users/{user}"), json!({ "disabled": true })).await.status, StatusCode::OK);
+    assert_eq!(*env.owners.1.lock().unwrap(), vec!["own_meszmate".to_string()], "turning the account off cuts the claimed owner off");
+    assert_eq!(invite("eve@example.com", "meszmate").await.json["code"], "owner_suspended");
 }
 
 #[tokio::test]
