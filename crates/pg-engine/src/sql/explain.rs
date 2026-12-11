@@ -16570,7 +16570,26 @@ impl Builder<'_, '_> {
         let mut cur = c.node;
         // A scan sorted for the windows returns just the columns needed (CP_SMALL_TLIST):
         // those used above, then the windows' keys.
-        if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) {
+        // (The list the binder made for the windows' input, make_window_input_target: the
+        // level's entries that are window keys, whole and in the target list's order, then
+        // the columns the other entries read. Taken as it is where it has only columns; a
+        // computed key's place among them, below.)
+        let target_cols: Option<Vec<usize>> = calls.first().and_then(|w| w.input_target.as_ref()).and_then(|t| {
+            t.iter()
+                .map(|e| match e {
+                    Expr::Col(i, _) if *i < c.internal.len() => Some(*i),
+                    _ => None,
+                })
+                .collect()
+        });
+        if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) && let Some(tc) = &target_cols {
+            let ninput = c.internal.len();
+            let need = self.needed.get(&key);
+            let order: Vec<usize> = tc.iter().copied().filter(|&i| need.is_none_or(|n| n.get(i).copied().unwrap_or(true))).collect();
+            if !order.is_empty() && order.len() < ninput {
+                cur.output = order.iter().map(|&i| self.pick(&c.internal[i], Cx::Output)).collect();
+            }
+        } else if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) {
             let ninput = c.internal.len();
             let mut order: Vec<usize> = Vec::new();
             // (make_window_input_target: the windows' plain keys first — in the target
