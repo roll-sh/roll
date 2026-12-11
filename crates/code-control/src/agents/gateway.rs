@@ -17,7 +17,8 @@
 //! - **Move** (`POST …/gateway/move`, [`move_gateway`]): the host seals its keys and sign-ins to
 //!   the new machine's seal key (`gateway.export`), the relay passes the box on unchanged
 //!   (`gateway.import`), then the plan names the new machine, members join again, and the old host
-//!   forgets it (`gateway.remove`, or at its next `hello`: `agent_gateway_retired`).
+//!   forgets it (`gateway.remove`, or at its next `hello`: `agent_gateway_retired`). A host too old
+//!   to export moves its settings alone (`gateway.configure`), `left` naming what stayed ([`not_moved`]).
 //! - **Hello** ([`member_hello`], spawned from the link, which runs on the node holding the
 //!   owner's `agents:` lease): with `new_sandboxes`, a sandbox's first `hello` joins it; a member a
 //!   move left without a key joins again; a machine the gateway moved away from forgets it.
@@ -814,19 +815,32 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     super::endpoint_refs::bind_upstreams(&code, &o, &to, Some(&settings), &asker).await?;
     let export = Command::GatewayExport { move_id: move_id.clone(), seal_key };
     let sealed = match code.machine_command(&from, format!("{move_id}-export"), by.clone(), export, None).await {
-        Reply::GatewayExported { sealed } => sealed,
+        Reply::GatewayExported { sealed } => Some(sealed),
+        // A roll from before moves: its settings go, nothing sealed does (`not_moved` names it).
+        Reply::Error(e) if e.code == ErrorCode::Invalid && e.message == agent_proto::UNKNOWN_COMMAND => None,
         other => {
             undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, false).await;
             return Err(command_error(&from.name, other));
         }
     };
-    let import = Command::GatewayImport { move_id: move_id.clone(), settings: Box::new(settings), sealed };
-    let imported = match code.machine_command(&to, format!("{move_id}-import"), by.clone(), import, None).await {
-        Reply::GatewayImported(i) => i,
-        other => {
-            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
-            return Err(command_error(&to.name, other));
+    let imported = match sealed {
+        Some(sealed) => {
+            let import = Command::GatewayImport { move_id: move_id.clone(), settings: Box::new(settings), sealed };
+            match code.machine_command(&to, format!("{move_id}-import"), by.clone(), import, None).await {
+                Reply::GatewayImported(i) => i,
+                other => {
+                    undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+                    return Err(command_error(&to.name, other));
+                }
+            }
         }
+        None => match code.machine_command(&to, format!("{move_id}-configure"), by.clone(), Command::GatewayConfigure { settings: Box::new(settings) }, None).await {
+            Reply::Ok => agent_proto::GatewayImported { accounts: 0, keys: 0, left: not_moved(&from) },
+            other => {
+                undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+                return Err(command_error(&to.name, other));
+            }
+        },
     };
 
     // 3.
@@ -892,6 +906,31 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     }
     let plan = plan(db, &o.id)?.unwrap_or(switched);
     Ok(Json(GatewayMoved { plan, left: imported.left, wiped }))
+}
+
+/// What a gateway too old to export keeps when it moves (docs/code/gateway.md, "Moving it"): its
+/// upstreams' sealed keys, its accounts' sign-ins and its public address's keys, by name. A
+/// `roll://` key moves (the relay binds it to the new machine); a 1Password one is read there.
+fn not_moved(from: &MachineRow) -> Vec<agent_proto::MoveLeft> {
+    use agent_proto::{KeyState, MoveLeft};
+    let Some(info) = from.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()) else { return vec![] };
+    let mut left: Vec<MoveLeft> = info
+        .keys
+        .iter()
+        .filter(|k| k.key == KeyState::Sealed)
+        .map(|k| {
+            let name = info.settings.upstream(&k.upstream).map_or(k.upstream.as_str(), |u| u.name.as_str());
+            MoveLeft { what: format!("{name}'s key"), why: agent_proto::gateway::MOVE_OLD_KEY.into() }
+        })
+        .collect();
+    left.extend(info.accounts.iter().map(|a| {
+        let who = a.email.as_deref().or(a.label.as_deref()).map(|w| format!(" ({w})")).unwrap_or_default();
+        MoveLeft { what: format!("{}{who}", a.provider.label()), why: agent_proto::gateway::MOVE_OLD_SIGNIN.into() }
+    }));
+    if info.clients.iter().any(|c| c.public) {
+        left.push(MoveLeft { what: "the public address's keys".into(), why: "the old machine's roll was too old to move them: make new ones".into() });
+    }
+    left
 }
 
 /// A move that didn't happen: `to` drops what it took in when it had no gateway of its own before

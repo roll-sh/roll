@@ -9,7 +9,7 @@ import type { GatewayInfo, GatewayPlan, Machine } from "./agents-api";
 import { AgentsClient } from "./agents-client";
 import { DemoOwner } from "./agents-demo";
 import { gatewayOn } from "./agents-gateway";
-import { accessOffer, accountsNeeded, gatewayProviders, gatewaySigninsOn, HELLO_WAIT_MS, hostAccounts, hostProblem, hostSignins, setUpModelAccess, signinBlocked, type AccessDeps, type AccessStep } from "./model-access";
+import { accessOffer, accountsNeeded, gatewayBehind, gatewayProviders, gatewaySigninsOn, HELLO_WAIT_MS, hostAccounts, hostProblem, hostSignins, MODEL_PROVIDERS, NEEDS_UPDATE, setUpModelAccess, signinBlocked, type AccessDeps, type AccessStep } from "./model-access";
 import type { SandboxList, SandboxOffer } from "./sandboxes-api";
 import { machine, machineConfig, provider } from "@/test/agents";
 
@@ -162,13 +162,14 @@ describe("model access in one click", () => {
       return { ...m, info: { ...m.info!, providers: [provider({ id: "claude", name: "Claude Code" }), provider({ id: "codex", name: "Codex" })], settings: machineConfig({}, { endpoints: [{ id: "roll-gateway", name: "roll gateway on model-access", kind: "gateway", base_url: "http://127.0.0.1:8790", providers, key: "sealed", models: [] }] }) } } as Machine;
     };
 
-    // An older host: Claude and ChatGPT by API key only, the subscription said why.
+    // An older host: every provider still listed, each needing a gateway update; the API keys stay.
     const old = gw(info({}));
-    expect(gatewayProviders(old).map((p) => p.provider.name)).toEqual(["Claude", "ChatGPT"]);
-    expect(signinBlocked(old, gatewayProviders(old)[0].provider)).toMatch(/too old/);
+    expect(gatewayProviders(old).map((p) => p.provider.id)).toEqual(MODEL_PROVIDERS.map((p) => p.id));
+    expect(gatewayProviders(old).every((p) => signinBlocked(old, p.provider) === NEEDS_UPDATE)).toBe(true);
+    expect(gatewayBehind(old)).toBe(true);
     expect(accountsNeeded(laptop(["claude", "codex"]), plan, old).map((p) => p.id)).toEqual(["claude", "codex"]);
 
-    // Two Claude accounts take turns; a ChatGPT key; Copilot shows because the host can sign in to it.
+    // Two Claude accounts take turns; a ChatGPT key; the rest listed, Copilot the only other it can sign in to.
     const two = gw(
       info({
         signins: ["claude", "codex", "copilot"],
@@ -181,12 +182,13 @@ describe("model access in one click", () => {
       }),
     );
     const rows = gatewayProviders(two);
-    expect(rows.map((p) => [p.provider.id, p.accounts.length, p.key])).toEqual([
+    expect(rows.slice(0, 2).map((p) => [p.provider.id, p.accounts.length, p.key])).toEqual([
       ["claude", 2, false],
       ["codex", 0, true],
-      ["copilot", 0, false],
     ]);
-    expect(signinBlocked(two, rows[0].provider)).toBeNull();
+    expect(rows.filter((p) => !signinBlocked(two, p.provider)).map((p) => p.provider.id)).toEqual(["claude", "codex", "copilot"]);
+    expect(gatewayBehind(two)).toBe(true);
+    expect(gatewayBehind(gw(info({ signins: MODEL_PROVIDERS.map((p) => p.id) })))).toBe(false);
     expect(accountsNeeded(laptop(["claude", "codex"]), plan, two)).toEqual([]);
 
     // Only what it sends through the gateway: a machine keeping Codex elsewhere doesn't need ChatGPT.

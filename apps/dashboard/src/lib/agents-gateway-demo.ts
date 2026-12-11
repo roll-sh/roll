@@ -32,6 +32,7 @@ import {
   SUBSCRIPTION_PROVIDERS,
 } from "./agents-api";
 import { checkSettings, loopbackUrl, memberEndpointName } from "./agents-gateway";
+import { MOVE_OLD_KEY } from "./gateway-move";
 import type { GatewayApi } from "./agents-gateway-api";
 import { sealKey, sealTo } from "./agents-seal";
 import { ApiError } from "./code-api";
@@ -87,6 +88,8 @@ function rng(seed: number) {
 export class DemoGateway {
   private plan: GatewayPlan | null = null;
   private host: MachineId | null = null;
+  /** `&old-gateway`: the machine whose roll predates sign-ins and moves (the seeded host), so a move away from it carries nothing sealed. */
+  private old: MachineId | null = null;
   private settings: GatewaySettings | null = null;
   private keys = new Map<string, "sealed" | "reference" | "none">();
   private clients: GatewayClient[] = [];
@@ -109,6 +112,7 @@ export class DemoGateway {
     const tailnet = [100, 88, 12, 7].join(".");
     const bridge = [172, 18, 0, 1].join(".");
     this.host = host;
+    this.old = oldHost() ? host : null;
     this.settings = {
       enabled: true,
       port: GATEWAY_PORT,
@@ -206,7 +210,7 @@ export class DemoGateway {
       clients: [...this.clients],
       run: this.settings.enabled ? { state: "running", addresses, since: this.since } : { state: "stopped" },
       // `&old-gateway`: a host from before subscription sign-ins, which takes API keys only.
-      ...(oldHost() ? {} : { signins: [...DEMO_SIGNINS] }),
+      ...(this.host === this.old ? {} : { signins: [...DEMO_SIGNINS] }),
       accounts: [...this.accounts],
     };
   }
@@ -594,6 +598,15 @@ export class DemoGateway {
         const left = (this.settings?.upstreams ?? [])
           .filter((u) => u.key_ref?.startsWith("op://"))
           .map((u) => ({ what: `${u.name}'s key`, why: `a 1Password reference: sign in to 1Password on ${m.name}` }));
+        // A roll too old to export: its settings move, nothing sealed does (the relay names each key).
+        if (from === this.old) {
+          for (const [id, k] of this.keys) {
+            if (k !== "sealed") continue;
+            left.push({ what: `${this.settings?.upstreams?.find((u) => u.id === id)?.name ?? id}'s key`, why: MOVE_OLD_KEY });
+            this.keys.delete(id);
+          }
+          this.old = null;
+        }
         this.h.setInfo(from, undefined);
         this.host = to;
         if (this.settings) this.settings = { ...this.settings, listen: [] };
@@ -709,8 +722,8 @@ type SigninCommand = Extract<
 /** The subscriptions the demo's gateway reports it can sign in to. */
 const DEMO_SIGNINS: readonly SubscriptionProvider[] = SUBSCRIPTION_PROVIDERS;
 
-/** The page asked for a gateway host that predates sign-ins (`&old-gateway`). */
-const oldHost = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("old-gateway");
+/** The page asked for a gateway host that predates sign-ins (`&old-gateway`: a sandbox; `&old-gateway=machine`: the person's own). */
+export const oldHost = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("old-gateway");
 
 /** The demo's public address: `<owner>-<four letters>`. */
 const DEMO_SLUG = "acme-x7k2";
