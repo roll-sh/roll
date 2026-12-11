@@ -17,7 +17,7 @@
  */
 
 import { ArrowUpRight, BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
 import { hideAgents, setAgentsView } from "@/lib/agents-surface";
 import type { ProjectChoice, RepoChoice } from "@/lib/agents-services";
@@ -887,6 +887,7 @@ function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & 
   const { owner, services, demo } = useAgents();
   const { busy, error, act } = useAct();
   const [name, setName] = useState(initialName);
+  const errId = useId();
   const [description, setDescription] = useState("");
   const [priv, setPriv] = useState(true);
   // The idempotency key of this form's create: a retry after a timeout answers the same.
@@ -946,14 +947,15 @@ function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & 
           placeholder="repo-name"
           aria-label="Repo name"
           aria-invalid={!!problem || exists}
+          aria-describedby={problem || exists ? errId : undefined}
           spellCheck={false}
           className="min-w-0 flex-1 bg-transparent py-2 pr-2.5 outline-none placeholder:text-subtle"
         />
       </div>
-      {problem && <p className="text-[11.5px] text-danger">{problem}</p>}
+      {problem && <p id={errId} className="text-[11.5px] text-danger">{problem}</p>}
       {!problem && exists && (
         <p className="flex flex-wrap items-center gap-x-2 text-[11.5px] text-danger">
-          {owner}/{name.trim()} already exists.
+          <span id={errId}>{owner}/{name.trim()} already exists.</span>
           <button type="button" onClick={onCloneInstead} className="font-medium text-accent hover:underline">
             Clone it instead
           </button>
