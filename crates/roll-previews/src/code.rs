@@ -554,7 +554,7 @@ impl Source for CodeSource {
         let r = self.repo(repo)?;
         let (Some(a), Some(b)) = (self.code.store.resolve(&r.id, from)?, self.code.store.resolve(&r.id, to)?) else { return Ok(None) };
         let files = self.code.store.compare(&r.id, &a, &b)?;
-        Ok(Some(files.into_iter().map(|d| (d.path.as_str().to_string(), d.status == code_store::FileStatus::Modified && d.old_mode == d.new_mode)).collect()))
+        Ok(Some(files.into_iter().map(|d| (d.path.as_str().to_string(), d.old_oid.is_some() && d.new_oid.is_some() && d.old_mode == d.new_mode)).collect()))
     }
 
     async fn merge_base(&self, repo: &str, head: &str) -> anyhow::Result<Option<String>> {

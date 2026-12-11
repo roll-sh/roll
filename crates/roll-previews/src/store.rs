@@ -376,7 +376,7 @@ CREATE TABLE IF NOT EXISTS flow_log (
 );
 CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
 -- What a flow's page ran on main's preview, per revision of its service it ran at
--- (docs/previews.md, "Flows picked by what a change's code reaches"): the files its scripts'
+-- (docs/previews.md, Flows picked by what a change's code reaches): the files its scripts'
 -- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
 -- digest). The newest `coverage::HEADS_KEPT` revisions a flow, `coverage::PROJECT_BYTES` a project.
 CREATE TABLE IF NOT EXISTS flow_coverage (
