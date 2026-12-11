@@ -1090,6 +1090,37 @@ threads landed this week (agents' model access, pool and sandboxes; previews' se
   service named "". A sandbox is never "shared" in a tooltip, and the pool's notice says nothing
   about a machine it doesn't know (#2372).
 
+## A notice for what a menu couldn't do (#2377)
+
+Pinning or unpinning an org's resource, a bot row's Pause, Resume and Start fresh, and a For you
+item's Not interested failed silently: the dashboard had no notice outside the agents surface.
+`lib/notice.ts` (`showNotice`, `noticeFailed`) and `NoticeHost` (the shell and repo pages; `pop`,
+CSS only) say it, an alert for a failure, with an optional action. A hidden feed item comes back.
+
+## The seventh review: the daily loop of running an app (#2378-#2384)
+
+A fresh review of Home, a project's canvas and Review and deploy, a service's page, the project's
+Logs and Metrics and a pull request's preview, against Vercel and Railway:
+- A deploy started from the header or the Redeploy banner showed nothing on any tab but
+  Deployments. A strip under the service's header says its step and since when, with View the
+  build log; a failed one while another serves says why; the banner steps aside meanwhile; Review
+  and deploy's started rows link to their service (#2378, tested, driven: Building, Deploying,
+  gone in 3 s).
+- Log lines had no date though a search reads back 90 days: each day's lines are under its date,
+  the full time on hover; a preview's log follows its newest line (#2379, driven).
+- A failed deploy on a live service read "Running". Its card says "· last deploy failed" (the
+  latest row or the API's `deploy_failed`), its sheet links the log, and the alert goes to the
+  build log (#2380, tested).
+- A crash's Roll back went on one click; it asks, and every rollback names its target by revision,
+  message and age, not its id (#2381).
+- A spend read that failed summed as $0.00: totals show a floor (≥) and say why (#2382, tested,
+  driven).
+- Block on a request line says it's the firewall's first rule now, with Undo; removing a Git or
+  registry login and moving a service ask first; Review and deploy says "made, but not linked"
+  (#2383).
+- The project's Logs pause without losing lines and say Live, Connecting or Reconnecting; its
+  Metrics read again every 30 s and offer a week (#2384, driven: Resume (5 new)).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1098,10 +1129,10 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **Left from the sixth review:** pinning and unpinning an org's resource fail silently (the
-   menu and the sidebar swallow the error; roll has no toast to say it in); a failed read of the
-   gateway's plan counts as "no gateway" on the canvas; moving a project with its repositories
-   has no test.
+2. **Left from the seventh review:** Home counts a service's production only (staging's spend is
+   on its Usage tab, with no total); the project's Logs have no search or jump to a time across
+   services (each service's tab has both); a service's Logs tab says "Connecting…" forever when
+   its stream is refused.
 3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
