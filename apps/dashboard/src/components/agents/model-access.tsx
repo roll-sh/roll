@@ -18,6 +18,7 @@ import { accessChanged } from "@/lib/agents-access";
 import { gatewayOn, joinProviders, joinUrl, KIND_PRESETS, noticeText, reachLine } from "@/lib/agents-gateway";
 import { gatewayName, gatewaySigninsOn, hostAccounts, hostProblem, hostSignins, setUpModelAccess, signinName, type AccessDeps, type AccessStep } from "@/lib/model-access";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "@/components/confirm-dialog";
 import { field } from "./settings-ui";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
@@ -41,7 +42,7 @@ function apply(rows: Row[], s: AccessStep): Row[] {
   const add = (r: Row) => [...settle(rows), r];
   switch (s.step) {
     case "renting":
-      return add({ key: "rent", words: `Rent a sandbox (${s.size})`, state: "busy" });
+      return add({ key: "rent", words: `Rent a ${s.size.charAt(0).toUpperCase()}${s.size.slice(1)} sandbox`, state: "busy" });
     case "starting":
       return add({ key: "start", words: `Wait for ${s.name} to start (about a minute)`, state: "busy" });
     case "configuring":
@@ -328,7 +329,9 @@ const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready",
 export function Accounts({ host, accounts }: { host: Machine; accounts: readonly GatewayAccount[] }) {
   const { client } = useAgents();
   const [busy, setBusy] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   return (
+    <>
     <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line-2" aria-label="Accounts">
       {accounts.map((a) => (
         <li key={a.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]">
@@ -342,10 +345,14 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
           <button
             type="button"
             disabled={busy !== null}
-            onClick={() => {
+            onClick={async () => {
+              const name = `${signinName(a.provider)}${a.label ?? a.email ? ` (${a.label ?? a.email})` : ""}`;
+              if (!(await confirmAction(`Remove ${name} from the gateway? Machines using it lose its models until another account is added.`, { action: "Remove", danger: true }))) return;
               setBusy(a.id);
-              void gatewaySigninsOn(client, host)
+              setRemoveError(null);
+              gatewaySigninsOn(client, host)
                 .removeAccount(a.id)
+                .catch((e: unknown) => setRemoveError(`${name} wasn't removed: ${e instanceof Error ? e.message : String(e)}`))
                 .finally(() => setBusy(null));
             }}
             className="rounded px-1 text-[11.5px] text-muted hover:text-danger disabled:opacity-40"
@@ -356,6 +363,12 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
         </li>
       ))}
     </ul>
+    {removeError && (
+      <p role="alert" className="mt-1.5 text-[12px] text-danger">
+        {removeError}
+      </p>
+    )}
+    </>
   );
 }
 

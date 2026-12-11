@@ -19,7 +19,7 @@
 import { ArrowUpRight, BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
-import { setAgentsView } from "@/lib/agents-surface";
+import { hideAgents, setAgentsView } from "@/lib/agents-surface";
 import type { ProjectChoice, RepoChoice } from "@/lib/agents-services";
 import { Link } from "@/components/link";
 import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
@@ -714,6 +714,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
                     </button>
                     <Link
                       href={`/dashboard/projects/${p.id}`}
+                      onClick={() => hideAgents()}
                       title={`Open ${p.name}'s page`}
                       aria-label={`Open ${p.name}'s page`}
                       className="ml-0.5 grid size-7 shrink-0 place-items-center rounded-md text-subtle opacity-60 transition-[opacity,background-color,color] group-hover/project:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:opacity-100"
