@@ -41,8 +41,9 @@ pub async fn recover(control: &Arc<Control>) -> anyhow::Result<()> {
     for ep in control.store.all_endpoints()? {
         let name = container_name(&ep.id);
         let running = control.driver.is_running(&name).await;
-        if running && let Ok(port) = control.driver.port(&ep.id).await {
-            control.store.set_endpoint_state(&ep.id, EndpointState::Running, Some(port))?;
+        if running && let Ok(ports) = control.driver.ports(&ep.id, control.config.pooler.is_some()).await {
+            let port = ports.direct;
+            control.store.set_endpoint_state(&ep.id, EndpointState::Running, Some(ports))?;
             control.store.open_segment(&ep.id, &ep.project_id, ep.cu)?;
             control.store.touch_endpoint(&ep.id)?;
             if ep.is_primary()
@@ -99,6 +100,12 @@ pub async fn scale(control: &Arc<Control>, low: &mut HashMap<String, u32>) -> an
     for ep in &running {
         let idle_for = now() - ep.last_active;
         if ep.suspend_timeout_s > 0 && control.connections(&ep.id) == 0 && idle_for >= ep.suspend_timeout_s {
+            // Pooled clients aren't connections, but one whose query or transaction is running
+            // (a long report, a CREATE INDEX: no bytes move while it waits) keeps the compute up.
+            if ep.pooled_port.is_some() && control.driver.pooler_busy(&ep.id).await {
+                control.store.touch_endpoint(&ep.id)?;
+                continue;
+            }
             info!(endpoint = %ep.id, idle_for, "suspending idle compute");
             control.suspend(&ep.id).await?;
         }
