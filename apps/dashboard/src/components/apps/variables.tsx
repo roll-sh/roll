@@ -669,7 +669,7 @@ function Links({ service, project, runner, onChange }: { service: string; projec
  * Variables or settings changed since the live deployment: what the next deploy changes, named,
  * and Redeploy (the same image, no build), on every tab (Railway's "Apply changes" bar).
  */
-export function RedeployBanner({ service, env, runner, onRedeploy }: { service: string; env: Environment; runner: Runner; onRedeploy: () => void }) {
+export function RedeployBanner({ service, env, runner, onRedeploy, deploying = false }: { service: string; env: Environment; runner: Runner; onRedeploy: () => void; deploying?: boolean }) {
   const [pending, setPending] = useState<string | null>(null);
   useEffect(() => {
     if (!env.needs_deploy) return setPending(null);
@@ -679,7 +679,8 @@ export function RedeployBanner({ service, env, runner, onRedeploy }: { service: 
       live = false;
     };
   }, [service, env.name, env.needs_deploy, env.active?.id]);
-  if (!env.needs_deploy) return null;
+  // A deploy on its way applies them (the strip above says how it's going).
+  if (!env.needs_deploy || deploying) return null;
   return (
     <div className="rise mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-accent/40 bg-accent/[0.06] px-4 py-3">
       <div className="min-w-0 flex-1">
