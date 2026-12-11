@@ -387,6 +387,7 @@ function RunLog({ run }: { run: Run }) {
         version={version}
         cut={cut}
         live={isLive(run) && state?.phase !== "ended"}
+        failed={run.status === "failure"}
         name={`${run.repo.replace("/", "-")}-run-${run.number}.log`}
         status={<LogStatus state={state} run={run} />}
       />

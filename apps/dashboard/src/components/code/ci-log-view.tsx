@@ -2,7 +2,7 @@ import { showNotice } from "@/lib/notice";
 import { ArrowDownToLine, ChevronDown, ChevronUp, Copy, Download, Search } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { copyPlain } from "@/lib/clipboard";
-import { isCutMarker, LINE_SHOW_MAX, LogText, markMatches, parseLine, parseLineHash, plainLine, searchLines, visibleRange, type Seg } from "@/lib/ci-log";
+import { isCutMarker, LINE_SHOW_MAX, LogText, markMatches, parseLine, parseLineHash, plainLine, searchLines, visibleRange, type Seg, errorLines } from "@/lib/ci-log";
 import { btn, input } from "../ui";
 
 /** One row's height, in px: the window's arithmetic depends on every line having it (no wrapping). */
@@ -79,6 +79,8 @@ interface Props {
   name: string;
   /** Shown in the status strip (connecting, waiting, the end). */
   status?: ReactNode;
+  /** The run failed: once it's ended, the log opens at its first error (GitHub Actions' failed step), not its tail. */
+  failed?: boolean;
 }
 
 /**
@@ -88,7 +90,7 @@ interface Props {
  * "Follow" starts it again. `#L12` links a line, search finds lines by their shown text, and copy
  * and download take the whole log.
  */
-export function LogView({ log, version, cut, live, name, status }: Props) {
+export function LogView({ log, version, cut, live, name, status, failed = false }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [view, setView] = useState({ top: 0, height: 600 });
   const [follow, setFollow] = useState(true);
@@ -207,6 +209,33 @@ export function LogView({ log, version, cut, live, name, status }: Props) {
   );
   const current = matches.length ? matches[Math.min(at, matches.length - 1)] : -1;
 
+  // The lines that read as errors, stepped through with "Errors" (read again as a live log grows).
+  const [errors, setErrors] = useState<number[]>([]);
+  const [atError, setAtError] = useState(-1);
+  useEffect(() => {
+    const t = setTimeout(() => setErrors(errorLines(log)), live ? 1000 : 0);
+    return () => clearTimeout(t);
+  }, [log, version, live]);
+  const goError = useCallback(
+    (k: number) => {
+      if (!errors.length) return;
+      const i = ((k % errors.length) + errors.length) % errors.length;
+      setAtError(i);
+      setFollow(false);
+      setHl({ from: errors[i] + 1, to: errors[i] + 1 });
+      const el = box.current;
+      if (el) scrollTo(Math.max(0, errors[i] * LH - el.clientHeight / 3));
+    },
+    [errors, scrollTo],
+  );
+  // A failed run that's over opens where it failed, unless a line was linked.
+  const opened = useRef(false);
+  useEffect(() => {
+    if (opened.current || live || !failed || !errors.length || parseLineHash(window.location.hash)) return;
+    opened.current = true;
+    goError(0);
+  }, [live, failed, errors, goError]);
+
   const { first, last } = visibleRange(view.top, view.height, LH, lines);
   const q = query.trim();
   const rows: ReactNode[] = [];
@@ -299,6 +328,11 @@ export function LogView({ log, version, cut, live, name, status }: Props) {
           </span>
         )}
         <span className="ml-auto flex items-center gap-1.5">
+          {errors.length > 0 && (
+            <button type="button" onClick={() => goError(atError + 1)} className={`${btn} text-danger`} title="Each line that reads as an error, in turn">
+              {atError >= 0 ? `Error ${atError + 1} of ${errors.length}` : `${errors.length >= 1000 ? "1000+" : errors.length} ${errors.length === 1 ? "error" : "errors"}`}
+            </button>
+          )}
           {live && (
             <button
               type="button"
