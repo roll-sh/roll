@@ -401,6 +401,19 @@ async fn changes_and_work() {
     assert_eq!(w["labels"], json!(["ops"]));
     let w = a.ok("POST", &format!("/v1/code/work/{}/complete", w0["id"].as_str().unwrap()), Some(json!({}))).await;
     assert_eq!(w["state"], "done");
+
+    // Several states, finished ones newest first, a page at a time, and a title search.
+    let w3 = a.ok("POST", &format!("{p}/work"), Some(json!({ "title": "Docs" }))).await;
+    a.ok("PATCH", &format!("/v1/code/work/{}", w3["id"].as_str().unwrap()), Some(json!({ "state": "closed" }))).await;
+    let numbers = |v: serde_json::Value| v.as_array().unwrap().iter().map(|w| w["number"].as_i64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed"), None).await), vec![3, 2]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed&limit=1"), None).await), vec![3]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?before=2"), None).await), vec![1]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?q=OUT"), None).await), vec![2]);
+    for bad in ["state=open,nope", "limit=0", "limit=501"] {
+        let (s, _) = a.req("GET", &format!("{p}/work?{bad}"), None, None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
 }
 
 #[tokio::test]

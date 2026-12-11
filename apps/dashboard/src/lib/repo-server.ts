@@ -8,7 +8,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { serverCode } from "./code-server";
 import type { RunFilter } from "./code-api";
-import { readBlob, readChange, readChanges, type ChangeTab, readChangeset, readCommits, readHome, readRun, readRuns, readWork, readWorkItem, runSearch, type Query } from "./repo-read";
+import { readBlob, readChange, readChanges, type ChangeTab, type WorkTab, readChangeset, readCommits, readHome, readRun, readRuns, readWork, readWorkItem, runSearch, type Query } from "./repo-read";
 
 export const loadHome = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
@@ -36,8 +36,8 @@ export const loadChange = createServerFn({ method: "GET" })
   .handler(({ data: { repo, number } }) => readChange(serverCode(), repo, number));
 
 export const loadWork = createServerFn({ method: "GET" })
-  .validator((repo: string) => repo)
-  .handler(({ data: repo }) => readWork(serverCode(), repo));
+  .validator((d: { repo: string; tab: WorkTab; before?: number; q?: string }) => d)
+  .handler(({ data: { repo, tab, before, q } }) => readWork(serverCode(), repo, tab, { before, q }));
 
 export const loadWorkItem = createServerFn({ method: "GET" })
   .validator((d: { repo: string; number: number }) => d)

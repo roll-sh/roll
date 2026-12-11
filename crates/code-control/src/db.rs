@@ -1650,6 +1650,46 @@ impl Db {
         rows.into_iter().map(|w| self.with_changes(w)).collect()
     }
 
+    /// A page of a repo's work items: in any of `states` (none: every state), with `label`,
+    /// numbered below `before`, whose title holds `q` (any case). Only finished items (done,
+    /// closed) come newest first; anything else in the board's order (claimed, open, review, the
+    /// rest; then priority and number). What the work list's route answers.
+    pub fn work_page(&self, repo_id: &str, states: &[WorkState], label: Option<&str>, before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<WorkItem>> {
+        self.expire_leases(Some(repo_id))?;
+        let mut sql = format!("SELECT {WORK_COLS} FROM work_items WHERE repo_id = ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
+        if !states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
+            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        }
+        if let Some(label) = label {
+            sql.push_str(match self.sql.backend() {
+                Backend::Sqlite => " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)",
+                Backend::Postgres => " AND EXISTS (SELECT 1 FROM json_array_elements_text(labels::json) AS l(value) WHERE l.value = ?)",
+            });
+            args.push(code_sql::Value::Text(label.to_string()));
+        }
+        if let Some(before) = before {
+            sql.push_str(" AND number < ?");
+            args.push(code_sql::Value::Int(before));
+        }
+        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+            args.push(code_sql::Value::Text(format!("%{escaped}%")));
+        }
+        let finished = !states.is_empty() && states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
+        sql.push_str(if finished {
+            " ORDER BY number DESC"
+        } else {
+            " ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"
+        });
+        sql.push_str(" LIMIT ?");
+        args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        let rows = self.sql.query(&sql, args, work_row)?;
+        rows.into_iter().map(|w| self.with_changes(w)).collect()
+    }
+
     pub fn count_work(&self, repo_id: &str, states: &[&str]) -> Result<u64> {
         self.expire_leases(Some(repo_id))?;
         let list = states.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
