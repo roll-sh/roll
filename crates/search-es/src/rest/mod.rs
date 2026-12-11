@@ -763,6 +763,7 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
                         // Not boxed: the handler's future is (`crate::api::dispatch`). Its internal
                         // calls run in its workflow and as its API for a browser key's allowlist.
                         let r = crate::xpack::security::in_workflow(&ctx, crate::xpack::security::browser::in_request(&ctx, dispatch_off_reactor(&ctx))).await;
+                        crate::thread_pool::debug_assert_settled();
                         drop(admission);
                         r
                     }

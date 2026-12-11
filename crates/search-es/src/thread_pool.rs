@@ -364,14 +364,34 @@ impl Held {
     }
 
     fn enter(&self) {
-        self.flows.lock().waiting += 1;
+        let mut f = self.flows.lock();
+        f.waiting += 1;
+        // More waits than branches: a fan-out of the request that isn't `join_branches` (its
+        // waits would give the slots back while its other branches run).
+        debug_assert!(f.waiting <= f.live, "a fan-out of a request that isn't join_branches ({} waits, {} branches)", f.waiting, f.live);
+        drop(f);
         self.release_if_idle();
     }
 
     /// A wait ended: the branch goes on inside the slots.
     fn exit(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         self.flows.lock().waiting -= 1;
-        Box::pin(self.settle())
+        self.settle_chain()
+    }
+
+    /// [`Held::settle`] for this request and every caller up its chain, outermost first: a
+    /// request that runs runs inside its callers' slots, so a caller left owed (its take-back
+    /// dropped half way) is settled too.
+    fn settle_chain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            // A caller that counts this request as waiting is settled through `settle`'s `exit`.
+            if let Some(o) = &self.outer
+                && !self.flows.lock().in_outer
+            {
+                o.settle_chain().await;
+            }
+            self.settle().await;
+        })
     }
 
     /// A wait dropped before its end: the slots stay out (owed) if they are, until [`settle`].
@@ -444,10 +464,6 @@ impl Held {
         self.release_if_idle();
     }
 
-    /// The fan-out's caller goes on: one branch again.
-    fn fan_in(&self) {
-        self.flows.lock().live += 1;
-    }
 }
 
 impl Drop for Held {
@@ -522,43 +538,64 @@ pub async fn remote<F: Future>(wait: F) -> F::Output {
     out
 }
 
-/// Takes the request's slots back if a wait dropped before its end left them out ([`remote`]).
-/// A no-op otherwise, and outside a request.
+/// Takes the request's slots back if a wait dropped before its end left them out ([`remote`]),
+/// its callers' too (an internal call's). A no-op otherwise, and outside a request.
 pub async fn settle() {
     if let Ok(held) = HELD.try_with(Arc::clone) {
-        held.settle().await;
+        held.settle_chain().await;
     }
+}
+
+/// Checks, in debug builds, that a request ends holding what it holds: a wait dropped and gone
+/// on from without [`settle`] would end it owed (its pool task never counted completed).
+pub(crate) fn debug_assert_settled() {
+    if cfg!(debug_assertions) {
+        let _ = HELD.try_with(|h| debug_assert!(!h.flows.lock().out, "a request ends with its slots owed: a dropped wait went on without thread_pool::settle"));
+    }
+}
+
+/// Whether the request's caller (an internal call's, up the chain) holds a slot of `pool`: the
+/// internal call runs on it rather than admitting on the pool again. Otherwise callers that hold
+/// every slot of a pool (SQL, EQL, MVT, whose internal `_search`es admit on the same `search`
+/// pool) would wait for each other's internal calls forever.
+pub(crate) fn rides_caller(pool: &Arc<Pool>) -> bool {
+    HELD.try_with(|h| {
+        let mut up = h.outer.clone();
+        while let Some(o) = up {
+            if matches!(&*o.pool.lock(), PoolSlot::Held(a) if Arc::ptr_eq(&a.pool, pool)) {
+                return true;
+            }
+            up = o.outer.clone();
+        }
+        false
+    })
+    .unwrap_or(false)
 }
 
 /// Polls `futs` to completion together, as branches of the request ([`remote`] gives its slots
 /// back only while every branch waits), and returns their outputs in order.
 pub(crate) async fn join_branches<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     let held = HELD.try_with(Arc::clone).ok().filter(|_| !futs.is_empty());
-    struct Branch<'a>(Option<&'a Held>);
+    // Branches still running. The last one to end is the caller going on: its count stays and
+    // nothing is given back for it (however the fan-out ends: dropping `futs` drops them all).
+    let left = AtomicUsize::new(futs.len());
+    struct Branch<'a>(Option<&'a Held>, &'a AtomicUsize);
     impl Drop for Branch<'_> {
         fn drop(&mut self) {
-            if let Some(h) = self.0 {
+            if let Some(h) = self.0
+                && self.1.fetch_sub(1, Ordering::SeqCst) > 1
+            {
                 h.branch_ended();
-            }
-        }
-    }
-    struct FanIn<'a>(Option<&'a Held>);
-    impl Drop for FanIn<'_> {
-        fn drop(&mut self) {
-            if let Some(h) = self.0 {
-                h.fan_in();
             }
         }
     }
     if let Some(h) = &held {
         h.fan_out(futs.len());
     }
-    // Back to one branch however the fan-out ends (its branches' guards drop first).
-    let _fan_in = FanIn(held.as_deref());
     let mut futs: Vec<Pin<Box<_>>> = futs
         .into_iter()
         .map(|f| {
-            let branch = Branch(held.as_deref());
+            let branch = Branch(held.as_deref(), &left);
             Box::pin(async move {
                 let out = f.await;
                 drop(branch);
@@ -713,7 +750,12 @@ impl ThreadPools {
 /// each item refused, single-document APIs fail with the rejection itself.
 pub(crate) async fn admit_request(ctx: &crate::rest::Ctx<'_>) -> Result<Option<Admission>, crate::error::EsResult<crate::rest::Reply>> {
     let Some(name) = pool_of(ctx.api) else { return Ok(None) };
-    match ctx.cluster.thread_pools.pool(name).admit().await {
+    let pool = ctx.cluster.thread_pools.pool(name);
+    // An internal call of a request that holds this pool's slot runs on that slot.
+    if rides_caller(pool) {
+        return Ok(None);
+    }
+    match pool.admit().await {
         Ok(a) => Ok(Some(a)),
         Err(r) => Err(rejection_reply(ctx, &r)),
     }
@@ -932,5 +974,83 @@ mod tests {
         .await;
         assert_eq!(node.most.load(Ordering::SeqCst), 1, "take-backs of one request in flight at once");
         assert!(node.held.load(Ordering::SeqCst));
+    }
+
+    fn gated(permits: usize) -> Arc<Gated> {
+        Arc::new(Gated { taking: AtomicUsize::new(0), most: AtomicUsize::new(0), held: true.into(), gate: tokio::sync::Semaphore::new(permits) })
+    }
+
+    /// A fan-out inside a branch (a by-query slice's `semantic_text` embedding wave): when its
+    /// last branch ends, the branch it ran in goes on holding the slots, whether the wave was
+    /// answered at once or waited, while a sibling branch (another slice's throttle delay) waits.
+    #[tokio::test]
+    async fn a_nested_fan_out_ends_into_its_branch_holding_the_slots() {
+        let node = gated(16);
+        let slots: Arc<dyn NodeSlots> = node.clone();
+        let (n, m) = (node.clone(), node.clone());
+        holding(Some(slots), async move {
+            let (ta, ra) = tokio::sync::oneshot::channel::<()>();
+            let (tb, rb) = tokio::sync::oneshot::channel::<()>();
+            let a: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                tokio::task::yield_now().await;
+                join_branches(vec![async {}]).await;
+                assert!(n.held.load(Ordering::SeqCst), "the slice went on after a wave answered at once holding no slot");
+                join_branches(vec![async move {
+                    remote(async move { ra.await.ok() }).await;
+                }])
+                .await;
+                assert!(n.held.load(Ordering::SeqCst), "the slice went on after a wave that waited holding no slot");
+                tb.send(()).unwrap();
+            });
+            let b: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                remote(async move { rb.await.ok() }).await;
+            });
+            let driver = async {
+                until("the wave waits too, the slots go back", || !m.held.load(Ordering::SeqCst)).await;
+                ta.send(()).unwrap();
+            };
+            tokio::join!(join_branches(vec![a, b]), driver);
+        })
+        .await;
+        assert!(node.held.load(Ordering::SeqCst));
+    }
+
+    /// An internal call dropped by its caller's timeout while all of it waited (chat's
+    /// retrieval): the caller is owed its slots until it settles.
+    #[tokio::test]
+    async fn a_caller_that_drops_a_waiting_internal_call_settles_its_slots() {
+        let node = gated(16);
+        let slots: Arc<dyn NodeSlots> = node.clone();
+        let n = node.clone();
+        holding(Some(slots), async move {
+            tokio::select! {
+                biased;
+                _ = holding(None, remote(std::future::pending::<()>())) => {}
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(!n.held.load(Ordering::SeqCst), "the internal call's wait gave the caller's slots back");
+            settle().await;
+            assert!(n.held.load(Ordering::SeqCst), "settled");
+        })
+        .await;
+    }
+
+    /// EQL's internal point in time and `_search` pages admit on the `search` pool their caller
+    /// already holds a slot of (as SQL's and MVT's do): with one slot (and so whenever callers hold
+    /// every slot) they run on the caller's slot instead of waiting for it forever.
+    #[tokio::test]
+    async fn an_internal_call_runs_on_its_callers_slot_of_the_same_pool() {
+        let mut cfg = crate::ClusterConfig::new("c");
+        cfg.node_settings = vec![("thread_pool.search.size".into(), "1".into())];
+        let c = crate::Cluster::open(cfg, Arc::new(crate::MemoryStore::new())).await.unwrap();
+        let doc = r#"{"@timestamp":"2020-01-01T00:00:00Z","event":{"category":"process"}}"#;
+        let r = crate::rest::handle(&c, crate::EsRequest::json("PUT", "/t/_doc/1?refresh=true", doc.to_string())).await;
+        assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+        let eql = crate::rest::handle(&c, crate::EsRequest::json("POST", "/t/_eql/search", r#"{"query":"process where true"}"#.to_string()));
+        let r = tokio::time::timeout(std::time::Duration::from_secs(10), eql).await.expect("an EQL search waited for its own internal search's slot");
+        let body = String::from_utf8_lossy(&r.body).into_owned();
+        assert_eq!(r.status, 200, "{body}");
+        assert!(body.contains(r#""_id":"1""#), "{body}");
+        assert_eq!(c.thread_pools.pool(PoolName::Search).stats().active, 0);
     }
 }

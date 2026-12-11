@@ -662,8 +662,13 @@ impl Answering {
         }
         loop {
             let Some(values) = self.values.as_mut() else { return Some(self.flush_or_end()) };
-            let read = match tokio::time::timeout_at(self.deadline, values.next()).await {
-                Err(_) => return Some(self.fail(EsError::status(504, format!("the answer took longer than its [{}ms]", self.timeout.as_millis())))),
+            // A wait on the model: a non-streamed answer, read inside its request, holds no slot
+            // meanwhile (a streamed one is read after the request gave its slots back).
+            let read = match tokio::time::timeout_at(self.deadline, crate::thread_pool::remote(values.next())).await {
+                Err(_) => {
+                    crate::thread_pool::settle().await;
+                    return Some(self.fail(EsError::status(504, format!("the answer took longer than its [{}ms]", self.timeout.as_millis()))));
+                }
                 Ok(None) => {
                     self.values = None;
                     return Some(self.flush_or_end());
@@ -793,7 +798,11 @@ pub async fn run(ctx: &Ctx<'_>, profile: &Profile, ask: Ask) -> EsResult<Answeri
     let (uri, body) = retrieval(ctx, profile, &ask)?;
     let resp = match tokio::time::timeout_at(deadline, internal::call(c, "POST", &uri, Some(&body))).await {
         Ok(r) => r?,
-        Err(_) => return Err(EsError::status(504, format!("the answer's search took longer than its [{}ms]", timeout.as_millis()))),
+        Err(_) => {
+            // The search may have been in a remote wait (a query's embedding) with our slots out.
+            crate::thread_pool::settle().await;
+            return Err(EsError::status(504, format!("the answer's search took longer than its [{}ms]", timeout.as_millis())));
+        }
     };
     let resp_bytes = json_bytes(&resp) as u64;
     held.add(resp_bytes, "<chat sources>")?;
