@@ -1880,7 +1880,7 @@ impl Access {
             _ => Vec::new(),
         };
         if admins.is_empty() {
-            self.alert(CHANGED_ALERT, data);
+            return self.alert(CHANGED_ALERT, data);
         }
         for admin in &admins {
             self.alert_for(CHANGED_ALERT, data.clone(), Some(admin));
