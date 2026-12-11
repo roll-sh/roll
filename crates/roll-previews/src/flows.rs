@@ -122,7 +122,7 @@ impl FlowStep {
             // Literal words, matched as words: nothing in them is run or parsed.
             FlowStep::Text(t) => !t.trim().is_empty() && t.chars().count() <= MAX_ASSERT_TEXT && !t.chars().any(char::is_control),
             FlowStep::Present(sel) | FlowStep::Absent(sel) => selector_ok(sel),
-            FlowStep::Path(p) => crate::settings::page_path_ok(p) && !p.contains('?'),
+            FlowStep::Path(p) => page_ok(p),
         }
     }
 
@@ -158,6 +158,10 @@ pub struct FlowFrom {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Made from a Playwright test (`checkout.spec.ts`) instead of a recording: its steps are the
+    /// test's, and `preview` one of the previews of its repo with its service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
 }
 
 /// A flow's last run: on which preview and head, when, whether it failed and where, what each
@@ -457,9 +461,10 @@ pub struct Flow {
 impl Flow {
     /// The values given to its typed steps: masked wherever a preview's words are kept, as
     /// `github.login`'s are (the app's code can print what it's sent).
+    /// A `$NAME` says nothing by itself: what it names is masked where a run reads it.
     pub fn given(&self) -> impl Iterator<Item = String> + '_ {
         self.steps.iter().filter_map(|s| match s {
-            FlowStep::Type(_, Some(v)) => Some(v.clone()),
+            FlowStep::Type(_, Some(v)) if crate::settings::var_ref(v).is_none() => Some(v.clone()),
             _ => None,
         })
     }
@@ -583,6 +588,21 @@ pub fn derive(json: &str) -> Result<Derived, String> {
 /// its order (steps may be taken out, typed values given, waits, checkpoints and assertions
 /// added anywhere).
 pub fn check_edit(recorded: &[FlowStep], steps: &[FlowStep]) -> Result<(), String> {
+    check_steps(steps)?;
+    let mut from = recorded.iter().filter_map(FlowStep::action);
+    for step in steps {
+        let Some(want) = step.action() else { continue };
+        if !from.by_ref().any(|a| a == want) {
+            return Err(format!("steps: {} isn't one of its recording's, in its order (a flow replays only what was recorded)", serde_json::to_string(step).unwrap_or_default()));
+        }
+    }
+    Ok(())
+}
+
+/// A flow's steps as roll replays any: every step bounded and in roll's grammar (a selector the
+/// recorder's), 30 at most, 1 to [`MAX_CHECKPOINTS`] checkpoints, and no assertion after the last
+/// one. What an edit and a flow made from a Playwright test are held to.
+pub fn check_steps(steps: &[FlowStep]) -> Result<(), String> {
     let shots = steps.iter().filter(|s| **s == FlowStep::Shot).count();
     if steps.len() > MAX_FLOW_STEPS || !(1..=MAX_CHECKPOINTS).contains(&shots) || !steps.iter().all(FlowStep::ok) {
         return Err(format!("steps: at most {MAX_FLOW_STEPS}, 1 to {MAX_CHECKPOINTS} of them checkpoints (\"shot\"), each a click, type, press, scroll or wait as the recording gave them, or an assertion: text (1 to {MAX_ASSERT_TEXT} characters), present or absent (a selector), path (a page path)"));
@@ -592,14 +612,12 @@ pub fn check_edit(recorded: &[FlowStep], steps: &[FlowStep]) -> Result<(), Strin
     if steps.iter().skip(last).any(FlowStep::asserts) {
         return Err("steps: an assertion after the last checkpoint never runs; put a checkpoint after it".into());
     }
-    let mut from = recorded.iter().filter_map(FlowStep::action);
-    for step in steps {
-        let Some(want) = step.action() else { continue };
-        if !from.by_ref().any(|a| a == want) {
-            return Err(format!("steps: {} isn't one of its recording's, in its order (a flow replays only what was recorded)", serde_json::to_string(step).unwrap_or_default()));
-        }
-    }
     Ok(())
+}
+
+/// A page a flow starts on: a path from `/`, no query.
+pub fn page_ok(page: &str) -> bool {
+    crate::settings::page_path_ok(page) && !page.contains('?')
 }
 
 
@@ -837,7 +855,7 @@ mod tests {
     #[test]
     fn a_listed_flow_says_a_given_value_is_set_without_it() {
         use super::FlowStep::*;
-        let from = super::FlowFrom { preview: "pv_1".into(), repo: None, service: None, session: None, note: None };
+        let from = super::FlowFrom { preview: "pv_1".into(), repo: None, service: None, session: None, note: None, spec: None };
         let steps = vec![Type("#email".into(), Some("ada@example.com".into())), Type("#name".into(), None), Shot];
         let flow = super::Flow { id: "pvf_1".into(), name: "checkout".into(), page: "/".into(), recorded: steps.clone(), steps, from, by: "ada".into(), at: 0, changed_by: None, changed_at: None, version: 2, to_give: 1, last_run: None };
         let listed = flow.listed();
