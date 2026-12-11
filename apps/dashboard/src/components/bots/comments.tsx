@@ -1,5 +1,5 @@
 import { useSigninHref } from "@/lib/signin-href";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { EditableBody } from "@/components/code/edit-in-place";
 import { Markdown } from "@/components/code/markdown";
@@ -59,6 +59,18 @@ export function ConversationView({
   const signin = useSigninHref();
   const { state, mine, post, drop, refresh } = conv;
   const bots = useRef(new Map<string, { owner: string; handle: string }>());
+  // A link to one comment (`#cmt_…`, its time's link; the inbox's) lands on it once the comments
+  // are in: the browser's own jump came before they were.
+  const loaded = state.status !== "absent" && state.status !== "loading" && state.status !== "error";
+  const [target, setTarget] = useState<string | null>(null);
+  useEffect(() => {
+    if (!loaded) return;
+    const id = decodeURIComponent(window.location.hash.slice(1));
+    const el = id.startsWith("cmt_") ? document.getElementById(id) : null;
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    setTarget(id);
+  }, [loaded]);
   if (state.status === "absent") return null;
   if (state.status === "loading") return null;
   if (state.status === "error")
@@ -88,7 +100,7 @@ export function ConversationView({
             </li>
           ) : (
             <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
-              <CommentCard comment={c} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
+              <CommentCard comment={c} target={c.id === target} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
             </li>
           ),
         )}
@@ -141,6 +153,7 @@ function CommentCard({
   onDrop,
   subject,
   mine,
+  target,
   onChanged,
 }: {
   comment: Shown;
@@ -150,13 +163,15 @@ function CommentCard({
   subject: ConvSubject;
   /** The viewer wrote it: they edit and delete it where it is (GitHub's). */
   mine: boolean;
+  /** The comment the page's link named: marked as `:target` marks one clicked to. */
+  target?: boolean;
   onChanged: () => void;
 }) {
   const bot = c.author.kind === "bot" ? c.author : null;
   const saved = mine && !c.pending && !c.failed;
   const person = c.author.kind === "person" ? c.author.name : "";
   return (
-    <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`rounded-xl border bg-panel transition-opacity duration-200 ${c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
+    <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`scroll-mt-20 rounded-xl border bg-panel transition-opacity duration-200 target:border-accent/60 ${target ? "border-accent/60" : c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
       <header className="flex min-w-0 items-center gap-2 px-4 pt-3 text-[13px]">
         {bot ? (
           <>
@@ -175,7 +190,17 @@ function CommentCard({
           </>
         )}
         <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle">
-          {c.pending ? "sending…" : c.failed ? "not sent" : `${ago(c.created_at, now)}${c.edited_at ? " · edited" : ""}`}
+          {c.pending ? (
+            "sending…"
+          ) : c.failed ? (
+            "not sent"
+          ) : (
+            // Its time is its link (GitHub's): copy it to point someone at this comment.
+            <a href={`#${c.id}`} title={new Date(c.created_at * 1000).toLocaleString()} className="outline-none hover:text-muted hover:underline focus-visible:underline">
+              {ago(c.created_at, now)}
+              {c.edited_at ? " · edited" : ""}
+            </a>
+          )}
         </span>
         {saved && (
           <button
