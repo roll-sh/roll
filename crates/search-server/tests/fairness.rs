@@ -323,14 +323,22 @@ async fn a_write_dropped_while_it_waits_gives_everything_back() {
     let _ = gone.await;
     release.send(true).unwrap();
     let (writes, running) = (t.node.write_scheduler().unwrap().clone(), t.node.scheduler().unwrap().clone());
-    let settled = || (writes.running(), writes.waiting(), running.running(), running.waiting()) == (0, 0, 0, 0);
+    // The bulk may still be finishing (its server side can outlive its client): wait for the
+    // node's slots and its cluster's write pool to come back, which a leak never does.
+    let node = || (writes.running(), writes.waiting(), running.running(), running.waiting());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !settled() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut pool = String::new();
+    loop {
+        // The node's slots first: the `_cat` request takes a running slot of its own.
+        let quiet = node() == (0, 0, 0, 0);
+        pool = send(t.addr, "GET", "/_cat/thread_pool/write?h=active,queue", &[("Authorization", &a1)], b"").await.text();
+        if quiet && pool.split_whitespace().eq(["0", "0"]) || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(settled(), "slots held after the client went: writes {}/{} waiting, running {}/{} waiting", writes.running(), writes.waiting(), running.running(), running.waiting());
-    let r = send(t.addr, "GET", "/_cat/thread_pool/write?h=active,queue", &[("Authorization", &a1)], b"").await;
-    assert_eq!(r.text().split_whitespace().collect::<Vec<_>>(), ["0", "0"], "the write pool's slot came back");
+    assert_eq!(node(), (0, 0, 0, 0), "the node's write and running slots (held, waiting) after the client went");
+    assert_eq!(pool.split_whitespace().collect::<Vec<_>>(), ["0", "0"], "the write pool's slot (active, queue) after the client went");
     let r = tokio::time::timeout(Duration::from_secs(10), send(t.addr, "POST", "/docs/_bulk", &[("Authorization", &a1), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"the next write\"}\n")).await;
     let r = r.expect("the tenant's next write waited");
     assert_eq!(r.status, 200, "{}", r.text());
