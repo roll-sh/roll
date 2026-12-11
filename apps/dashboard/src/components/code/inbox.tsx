@@ -40,8 +40,8 @@ export function CodeInbox() {
   useEffect(() => {
     let live = true;
     setItems(null);
-    codeApi.inbox({ all: done, limit: PAGE }).then(
-      (list) => live && (setItems(done ? list.filter((i) => i.done) : list), setMore(list.length === PAGE), setError(null)),
+    codeApi.inbox({ done, limit: PAGE }).then(
+      (list) => live && (setItems(list), setMore(list.length === PAGE), setError(null)),
       (e) => live && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
@@ -53,8 +53,8 @@ export function CodeInbox() {
     const last = items?.[items.length - 1];
     if (!last) return;
     try {
-      const list = await codeApi.inbox({ all: done, before: last.cursor, limit: PAGE });
-      setItems((cur) => [...(cur ?? []), ...(done ? list.filter((i) => i.done) : list)]);
+      const list = await codeApi.inbox({ done, before: last.cursor, limit: PAGE });
+      setItems((cur) => [...(cur ?? []), ...list]);
       setMore(list.length === PAGE);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -66,7 +66,9 @@ export function CodeInbox() {
     const hit = (i: InboxItem) => !ids || ids.includes(i.id);
     setItems((cur) => cur && (kind === "done" && !done ? cur.filter((i) => !hit(i)) : cur.map((i) => (hit(i) ? { ...i, read: true } : i))));
     try {
-      await (kind === "read" ? codeApi.inboxRead(ids) : codeApi.inboxDone(ids));
+      // Without ids: only what this page has shown (its newest row and older), never rows that came since.
+      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0 };
+      await (kind === "read" ? codeApi.inboxRead(which) : codeApi.inboxDone(which));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
