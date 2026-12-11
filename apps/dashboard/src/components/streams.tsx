@@ -1,3 +1,4 @@
+import { GroupsPanel } from "./streams-groups";
 import { showNotice } from "@/lib/notice";
 import { useCopy } from "./ui";
 import { DotField, HorizonMark } from "@roll/brand";
@@ -246,6 +247,8 @@ export function Streams() {
           {detail && topic && detail.id === stream.id && (
             <TopicView key={`${detail.id}/${topic.name}`} streamId={detail.id} name={topic.name} busy={busy} run={run} />
           )}
+
+          {detail && detail.id === stream.id && <GroupsPanel key={detail.id} streamId={detail.id} topics={detail.topic_list.map((t) => t.name)} busy={busy} run={run} />}
 
           <div className="mt-8 flex items-center justify-between border-t border-line pt-4 text-[12px] text-subtle">
             <span className="font-mono">
