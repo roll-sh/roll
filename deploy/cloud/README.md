@@ -83,7 +83,7 @@
   a system-database connection: the 8 s answers and failed health checks (what held them isn't in
   its log; the healthy-node wait keeps a deploy from starting beside such a node). Imports (GitHub's and
   other hosts') now run under `while_owner_yielding`, which stops them as soon as their repo starts
-  being handed off; the next owner imports again (#PR_NUMBER). Then ec062e0a2 swapped
+  being handed off; the next owner imports again (#2495). Then ec062e0a2 swapped
   cleanly (21:56) but its "Close the failure issue" step failed on a GitHub GraphQL error
   ("Something went wrong"), turning a deploy that went out red. Now `diagnose` prints a crashed
   node's log events (not its access lines or metrics), a deploy waits until ECS counts every node
