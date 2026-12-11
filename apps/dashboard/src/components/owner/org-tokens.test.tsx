@@ -8,6 +8,7 @@ import { OrgTokens } from "./org-tokens";
 
 const { access } = vi.hoisted(() => ({ access: { tokens: vi.fn(), suspend: vi.fn(), revoke: vi.fn(), resume: vi.fn() } }));
 vi.mock("@/lib/access-api", async (orig) => ({ ...(await orig()), accessApi: access }));
+vi.mock("@/lib/orgs-api", async (orig) => ({ ...(await orig()), orgsApi: { members: async () => [{ user: "usr_linus", handle: "linus" }] } }));
 
 const org: Org = { id: "org_1", name: "rollhq", display_name: "roll HQ", kind: "org", base_repo_permission: "read", base_project_role: "viewer", created_by: "usr_ada", created_at: 0, role: "admin", members: 3 };
 const grant = (id: string, name: string, suspended = false) =>
@@ -25,6 +26,9 @@ describe("tokens in an org", () => {
     const row = (name: string) => screen.getByText(name).closest("li") as HTMLElement;
     await screen.findByText("ci");
     expect(access.tokens).toHaveBeenCalledWith(expect.objectContaining({ org: "org_1" }));
+    // Whose it is, by handle, never the account id.
+    expect(await within(row("ci")).findByText(/@linus/)).toBeTruthy();
+    expect(screen.queryByText(/usr_linus/)).toBeNull();
     // A suspended one: Revoke, no Suspend and never Resume (its owner's or a roll admin's).
     expect(within(row("deploy")).queryByRole("button", { name: /Suspend/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Resume/ })).toBeNull();

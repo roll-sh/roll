@@ -101,13 +101,29 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
   const me = session.status === "signed_in" ? session.user.id : null;
   const { busy, error, run } = useAction(reload);
   const grantable = grantableOrgRoles(org.role);
+  // A long list narrows as a name, an email or a role is typed (GitHub's and Linear's member search).
+  const [find, setFind] = useState("");
+  const q = find.trim().toLowerCase().replace(/^@/, "");
+  const shown = members && q ? members.filter((m) => m.handle.toLowerCase().includes(q) || (m.email ?? "").toLowerCase().includes(q) || m.role === q) : members;
   return (
     <Section id="members" title="Members" lead={`Owners and admins manage ${org.name}; members get the base permissions below.`}>
-      {members === null ? (
+      {members !== null && members.length > 8 && (
+        <input
+          type="search"
+          value={find}
+          onChange={(e) => setFind(e.target.value)}
+          placeholder={`Find among ${members.length} members`}
+          aria-label="Find a member"
+          className="mb-3 h-8 w-full max-w-xs rounded-lg border border-line-2 bg-panel px-2.5 text-[13px] outline-none placeholder:text-subtle focus:border-accent/60"
+        />
+      )}
+      {members === null || shown === null ? (
         <Connecting shape="lines" rows={3} label="Loading members…" />
+      ) : shown.length === 0 ? (
+        <p className="rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">No member matches &ldquo;{find.trim()}&rdquo;.</p>
       ) : (
         <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
-          {members.map((m) => {
+          {shown.map((m) => {
             const mine = m.user === me;
             const may = !mine && coversOrgRole(org.role, m.role);
             // Kept in by a linked group: their identity provider takes them out (the API's 403 `managed`).
