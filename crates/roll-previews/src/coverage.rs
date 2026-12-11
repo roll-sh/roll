@@ -95,11 +95,12 @@ pub fn from_browser(line: &str) -> Vec<Ran> {
 /// dependency under `node_modules`); `Err`: one roll can't read (too long, control characters),
 /// which makes the flow's coverage say nothing.
 pub fn tail(source: &str) -> Result<Option<String>, ()> {
-    if source.len() > MAX_PATH * 2 || source.chars().any(char::is_control) {
-        return Err(());
-    }
+    // Rollup's virtual modules start with a NUL.
     if source.starts_with('\0') || source.is_empty() {
         return Ok(None);
+    }
+    if source.len() > MAX_PATH * 2 || source.chars().any(char::is_control) {
+        return Err(());
     }
     let s = source.split(['?', '#']).next().unwrap_or("").replace('\\', "/");
     let s = match s.find("://") {
