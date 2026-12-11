@@ -1181,6 +1181,24 @@ to 0). Redis's key browser adds a string key (never over one that's there), edit
 keeping its expiry, and sets or removes any key's expiry (#2410, driven; the drive caught a new key
 lost to the page's first scan finishing after it).
 
+## The tenth review: public pages, CI, bots' settings (#2415-#2420)
+
+A fresh review of what nine hadn't reached, against GitHub, Linear and Vercel:
+- Signing in from a public page came back to the dashboard and the star was never made: Star,
+  Follow and the header's Sign in carry `return_to` (server-rendered, `useSigninHref`), a failed
+  star or follow says so, and four copy buttons the honest-copy pass missed tick only when the
+  copy worked (#2415).
+- A bot's name or role that failed to save kept neither the text nor the reason; a budget of
+  "12.5.3" removed the cap and 500 minutes saved as 240. The text and the reason stay, and a
+  budget it can't read says so and saves nothing (#2416, tested).
+- A failed CI run opens at its first error, and Errors steps through each line that reads as one
+  (#2417, tested).
+- A ref picker, the shares list and a terminal's close said nothing when they failed (#2418).
+- A run page told every reader its provider cost, roll's markup and the node: they're its writers';
+  commits say committed, not landed; bots' radio groups take the arrows (#2419).
+- A repo has a Branches and Tags page, each ref with its latest changeset, served for visitors
+  (#2420, driven).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1189,11 +1207,13 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **A tenth fresh review**: what nine haven't reached (the agents surface's own pages beyond
-   model access, bots' settings and profiles, the public repo pages a visitor sees, roll code's CI
-   pages), against Linear, GitHub and Vercel, and the other threads' work that lands meanwhile.
-3. Left from the ninth review: Postgres password rotation (pg-control has no route) and a pooled
-   connection choice (pooling is #2317, open).
+2. **Left from the tenth review:** an issue names no author and its comments aren't in the served
+   page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
+   request shows changeset ids, not branch names (the change carries none); no preview image for a
+   repo, profile, pull request or issue link (GitHub makes a card); no archive download or
+   releases.
+3. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+   (pooling is #2317).
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
