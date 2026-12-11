@@ -1040,6 +1040,38 @@ Reset all, a resource's reset, a restore point's Restore and its delete each ran
 with nothing to undo them. Reset all asks for the preview's name, as its Delete does; the others
 confirm in roll's dialog, naming what's lost.
 
+## An issue's assignee from its page (#2366)
+
+The page showed who answered for an issue but only let a writer hand it to a bot. Its writers
+assign it to themselves, to anyone in the repo's people list (filtered as typed, ↑ ↓ Enter),
+reassign or unassign it; the bot list under it filters too. Driven as Ada: Assign to me and
+Unassign sent `{"assignee":"ada"}` and `{"assignee":null}`. The list's filter, focused where it
+first landed, scrolled the page sideways at the right edge; it takes focus without scrolling.
+
+## An offline machine's threads say so (#2367)
+
+A thread whose machine went offline mid-run kept saying "Working", kept its busy frame and was
+counted in the agents row. `stranded` (agents-store) is one rule: busy, on a machine known to be
+offline (an asleep sandbox wakes, so it isn't). Such a thread reads "Offline · was working" in the
+list, the board, the canvas, the sidebar and its header, isn't counted or notified, and its
+composer says "build-box is offline: run roll agent up there to go on".
+
+## Sign-in is never a dead end (#2368)
+
+The second-factor step has Sign in another way (the half-made session is signed out). Sign-in
+options roll couldn't read said "Sign-in isn't set up"; they say Can't reach roll, with Try again.
+
+## What's typed for a bot and a new service outlives a close (#2369)
+
+A message to a bot, its unsaved instructions (with the leave guard) and the New service sheet's
+fields are drafts for the tab's life (`useDraft`; `forgetDrafts` once the service is made). The
+registry password and the databases it would make are never kept.
+
+## Lists that stopped short go on; org tokens name their owner (#2370)
+
+A bot's Work list pages past 50 (Older), a cron's runs show all after the newest 10, an org's
+members narrow as a name, email or role is typed, and an org's tokens say `@handle`, not `usr_…`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1048,24 +1080,18 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **An issue's assignee from its page.** Assign to me, clear, or a name, whether or not bots are
-   on (Linear's and GitHub's side rail); today the field is there only where bots are on.
-3. **An offline machine's threads.** A thread on a machine that went away still reads "working"
-   and counts in the agents row; it says "Offline · was working", isn't counted, and its composer
-   names `roll agent up`.
-4. **Left from the fifth review:** a second-factor step with no way to start over, and a sign-in
-   page whose setup couldn't be read saying "Sign-in isn't set up"; a bot's chat and instructions keep no draft,
-   nor does the New service sheet; lists that stop short (a bot's Work at 50, a cron's runs, org
-   members with no search); org tokens show `usr_` ids.
-5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **A sixth fresh review**, against Linear, Vercel and GitHub, of what the fifth didn't reach:
+   phones (nothing was rendered), packages and CI on a real registry and runner, and the pages
+   other threads changed this week.
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
