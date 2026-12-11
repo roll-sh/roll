@@ -353,8 +353,22 @@ function ProjectRowLine({ project, staged, waits }: { project: WorkspaceProject;
         </span>
       </>
     );
-  if (waits.previews) return <span className="text-accent">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>;
-  if (staged) return <span className="text-accent">{staged} staged</span>;
+  // The accent as a dot, the words in the row's own colour: 10.5 px accent text over a selected
+  // row is under 4.5:1 in light (#2065df on #eaeaeb), as "agents working" already does it.
+  if (waits.previews)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-accent" />
+        <span className="text-fg/80">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>
+      </>
+    );
+  if (staged)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-accent" />
+        <span className="text-fg/80">{staged} staged</span>
+      </>
+    );
   const n = project.resources.length;
   return <>{n ? `${n} ${n === 1 ? "resource" : "resources"}` : "empty"}</>;
 }
