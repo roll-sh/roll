@@ -1,3 +1,4 @@
+import { showNotice } from "@/lib/notice";
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, GitBranch, Moon, Play, Plus, Power, Trash2 } from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
@@ -58,7 +59,6 @@ export function Databases() {
   const [branchId, setBranchId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
   const project = projects?.find((p) => p.id === projectId) ?? projects?.[0] ?? null;
@@ -94,14 +94,15 @@ export function Databases() {
   const [deleting, setDeleting] = useState(false);
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
-    setError(null);
     setState("deploying");
     try {
       await fn();
       play([["success", 1400]]);
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // Said where the person is (the notice at the window's foot), not in a banner at the top
+      // of a long page: Restore, Delete branch and Delete topic are far below it.
+      showNotice({ text: e instanceof Error ? e.message : String(e), error: true });
       play([["error", 1600]]);
     } finally {
       setBusy(null);
@@ -131,11 +132,6 @@ export function Databases() {
         )}
       </div>
 
-      {error && (
-        <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
-          {error}
-        </p>
-      )}
 
       {creating && health && (
         <CreateDatabase
@@ -199,7 +195,7 @@ export function Databases() {
             {branch && (
               <div className="mt-4 grid gap-4 lg:grid-cols-5">
                 <SqlConsole key={branch.id} branch={branch} />
-                <BranchSettings key={`s-${branch.id}`} project={project} branch={branch} busy={busy} run={run} />
+                <BranchSettings key={`s-${branch.id}`} project={project} branch={branch} busy={busy} run={run} cuHour={usage?.pricing.usd_per_cu_hour ?? null} />
               </div>
             )}
 
@@ -319,10 +315,10 @@ function UsageStats({ project, usage }: { project: Project; usage: Usage | null 
     {
       label: "Storage",
       value: usage ? formatBytes(usage.storage.current_bytes) : "—",
-      hint: usage ? `${formatUsd(usage.pricing.usd_per_gb_month)}/GB-mo on gp3` : " ",
+      hint: usage ? `${formatUsd(usage.pricing.usd_per_gb_month)} per GB-month` : " ",
     },
     {
-      label: "AWS cost · projected / mo",
+      label: "Cost · projected this month",
       value: usage ? formatUsd(usage.projected_month_usd) : "—",
       hint:
         savings != null ? `${Math.round(savings * 100)}% below always-on (${formatUsd(usage!.always_on_month_usd)})` : " ",
@@ -365,7 +361,7 @@ function UsageChart({ usage }: { usage: Usage | null }) {
       </div>
       <p className="border-t border-line px-5 py-3 text-[12px] text-subtle">
         {usage
-          ? `${formatUsd(usage.pricing.usd_per_cu_hour)} per CU-hour · Graviton on-demand, 1 CU = 1 vCPU + 4 GiB`
+          ? `${formatUsd(usage.pricing.usd_per_cu_hour)} per CU-hour, while it runs · 1 CU = 1 vCPU + 4 GiB`
           : " "}
       </p>
     </section>
@@ -511,11 +507,14 @@ function BranchSettings({
   branch,
   busy,
   run,
+  cuHour,
 }: {
   project: Project;
   branch: Branch;
   busy: string | null;
   run: (key: string, fn: () => Promise<unknown>) => Promise<void>;
+  /** The server's price of a CU-hour (its config), once usage is read. */
+  cuHour: number | null;
 }) {
   const ep = branch.endpoint;
   const { copied, copy } = useCopy();
@@ -603,7 +602,8 @@ function BranchSettings({
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-subtle">
-              up to {formatUsd(max * 730 * 0.0408)}/mo at max, {suspend === 0 ? "always on" : "$0 while idle"}
+              {cuHour != null ? `up to ${formatUsd(max * 730 * cuHour)}/mo at max, ` : ""}
+              {suspend === 0 ? "always on" : "$0 while idle"}
             </span>
             <button
               disabled={!dirty || busy !== null}
