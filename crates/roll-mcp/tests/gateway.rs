@@ -1988,6 +1988,21 @@ impl Daemon {
         (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
     }
 
+    /// The deployment live in a stdio upstream's service, once it's `want` (any, with `None`), or
+    /// what's live after about ten seconds.
+    async fn live_in(&self, service: &str, want: Option<&str>) -> Option<String> {
+        let mut live = None;
+        for _ in 0..1000 {
+            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
+            live = deps.as_array().into_iter().flatten().find(|x| x["status"] == "active").and_then(|x| x["id"].as_str()).map(str::to_string);
+            if live.is_some() && want.is_none_or(|w| live.as_deref() == Some(w)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        live
+    }
+
     /// Wait until a stdio upstream's service has a live deployment (its build done).
     async fn deployed(&self, service: &str, builds: usize) {
         for _ in 0..1000 {
@@ -2137,27 +2152,23 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
     assert_eq!(d.apps(Method::GET, &format!("{env}/variables")).await.0, StatusCode::OK, "reads stay as they are");
 
     // Changed through the gateway: deployed again, and once that's live, the one before it isn't the gateway's any more.
+    let first = d.live_in(&service, None).await.expect("its first deployment is live");
     let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.5.0", "env": "TRACKER_TOKEN" } });
-    assert_eq!(d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(newer)).await.0, StatusCode::OK);
-    d.deployed(&service, 2).await;
+    let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(newer)).await;
+    assert_eq!(s, StatusCode::OK, "{patched}");
+    let second = patched["stdio"]["deployed"]["id"].as_str().expect("the deployment the gateway made").to_string();
+    assert_eq!(d.live_in(&service, Some(&second)).await.as_deref(), Some(second.as_str()));
     assert_eq!(echo().await.0, StatusCode::OK);
-    let (_, deps) = d.apps(Method::GET, &format!("{env}/deploys")).await;
-    let ids = |status: &str| deps.as_array().unwrap().iter().filter(|x| x["status"] == status).map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let second = ids("active").pop().unwrap();
-    let first = deps.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).find(|x| *x != second).unwrap();
 
     // The first put back past the gateway (as a hole in roll apps' rule would let anyone):
     // nothing is sent to it, its tools are held, and it's audited.
     let req = Request::builder().method(Method::POST).uri(format!("{env}/deploys/{first}/rollback")).header("content-type", "application/json").extension(roll_auth::Operator).extension(apps_control::mcp_env::Gateway).body(Body::from("{}")).unwrap();
     let resp = d.apps.as_ref().unwrap().api.clone().oneshot(req).await.unwrap();
     assert!(resp.status().is_success(), "{}", resp.status());
-    for _ in 0..1000 {
-        let (_, deps) = d.apps(Method::GET, &format!("{env}/deploys")).await;
-        if deps.as_array().into_iter().flatten().any(|x| x["status"] == "active" && x["id"] != second.as_str()) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let rolled = resp.into_body().collect().await.unwrap().to_bytes();
+    let rolled: Value = serde_json::from_slice(&rolled).unwrap();
+    let back = rolled["id"].as_str().unwrap();
+    assert_eq!(d.live_in(&service, Some(back)).await.as_deref(), Some(back), "the rollback is live");
     let fake = d.apps.as_ref().unwrap().fake.clone();
     let sent = fake.mcp_bearers.lock().len();
     let (s, out, _) = echo().await;
