@@ -78,7 +78,12 @@ export function Sinks() {
                     Skip this batch
                   </button>
                 )}
-                <button onClick={() => void act(() => accessApi.removeSink(s.id))} className={btn}>
+                <button
+                  onClick={async () => {
+                    if (await confirmAction(`Remove the audit sink ${s.url}? The audit log stops going there; what it owes isn't sent.`)) void act(() => accessApi.removeSink(s.id));
+                  }}
+                  className={btn}
+                >
                   Remove
                 </button>
                 {s.error && <p className={`basis-full [overflow-wrap:anywhere] ${s.status === "partial" ? "text-muted" : "text-danger"}`}>{s.error}</p>}

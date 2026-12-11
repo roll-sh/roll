@@ -1,3 +1,4 @@
+import { showNotice } from "@/lib/notice";
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, GitBranch, Moon, Play, Plus, Power, Trash2 } from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
@@ -9,6 +10,7 @@ import {
   formatUsd,
   maskUri,
   type Branch,
+  type BranchHistory,
   type Endpoint,
   type Health,
   type Project,
@@ -16,9 +18,14 @@ import {
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
-import { ago, btn, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
+import { ago, btn, Confirm, Connecting, input, Offline, pressable, primary, StaleNote, useCopy, AdminsOnly, adminsOnly } from "./ui";
+import { formatTime, fromLocalInput, toLocalInput } from "./redis/shared";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
+import { usePollLoop } from "@/lib/use-poll-loop";
+import { useDraft } from "@/lib/drafts";
+import { destructive, redactSql, toCsv } from "@/lib/sql-console";
+import { PG_SNIPPET_LABEL, PG_SNIPPETS, pgSnippet, type PgSnippet } from "@/lib/pg-snippets";
 
 const POLL_MS = 2500;
 
@@ -39,7 +46,7 @@ function StateDot({ state }: { state: Endpoint["state"] | undefined }) {
 export function Databases() {
   const { play, setState } = useMarkActions();
   const [health, setHealth] = useState<Health | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
   const [projects, setProjects] = useState<Project[] | null>(null);
   // The project in the address (`?project=`), so a link to it (roll MCP's `roll_find` gives one)
   // opens it, and picking one keeps the address in step without a history entry each time.
@@ -48,12 +55,11 @@ export function Databases() {
   const [projectId, setProjectIdState] = useState<string | null>(linked ?? null);
   const setProjectId = (id: string | null) => {
     setProjectIdState(id);
-    void navigate({ href: id ? `/app/databases?project=${encodeURIComponent(id)}` : "/app/databases", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/dashboard/databases?project=${encodeURIComponent(id)}` : "/dashboard/databases", replace: true, resetScroll: false });
   };
   const [branchId, setBranchId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
   const project = projects?.find((p) => p.id === projectId) ?? projects?.[0] ?? null;
@@ -65,24 +71,12 @@ export function Databases() {
       setHealth(h);
       setProjects(ps);
       setOffline(false);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   const pid = project?.id;
   useEffect(() => {
@@ -98,16 +92,18 @@ export function Databases() {
   }, [pid]);
 
   /** Run a control-plane action with the logo reflecting progress. */
+  const [deleting, setDeleting] = useState(false);
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
-    setError(null);
     setState("deploying");
     try {
       await fn();
       play([["success", 1400]]);
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // Said where the person is (the notice at the window's foot), not in a banner at the top
+      // of a long page: Restore, Delete branch and Delete topic are far below it.
+      showNotice({ text: e instanceof Error ? e.message : String(e), error: true });
       play([["error", 1600]]);
     } finally {
       setBusy(null);
@@ -118,7 +114,7 @@ export function Databases() {
     <AppShell
       crumb="Databases"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline} className={primary}>
           <Plus className="size-3.5" /> New database
         </button>
       }
@@ -137,11 +133,6 @@ export function Databases() {
         )}
       </div>
 
-      {error && (
-        <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
-          {error}
-        </p>
-      )}
 
       {creating && health && (
         <CreateDatabase
@@ -159,8 +150,9 @@ export function Databases() {
         />
       )}
 
+      {offline && projects !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && projects === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="Postgres" /> : <Offline />
       ) : projects === null ? (
         <Connecting shape="list" />
       ) : projects.length === 0 ? (
@@ -204,7 +196,7 @@ export function Databases() {
             {branch && (
               <div className="mt-4 grid gap-4 lg:grid-cols-5">
                 <SqlConsole key={branch.id} branch={branch} />
-                <BranchSettings key={`s-${branch.id}`} project={project} branch={branch} busy={busy} run={run} />
+                <BranchSettings key={`s-${branch.id}`} project={project} branch={branch} busy={busy} run={run} cuHour={usage?.pricing.usd_per_cu_hour ?? null} />
               </div>
             )}
 
@@ -212,20 +204,29 @@ export function Databases() {
               <span className="font-mono">
                 {project.id} · postgres {project.pg_version} · {project.region}
               </span>
-              <button
-                className="inline-flex items-center gap-1.5 hover:text-danger"
-                onClick={async () => {
-                  if ((await confirmAction(`Delete ${project.name} and all of its branches? This can't be undone.`))) {
-                    run("delete-project", async () => {
-                      await api.deleteProject(project.id);
-                      setProjectId(null);
-                    });
-                  }
-                }}
-              >
+              <button className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger" onClick={() => setDeleting(true)}>
                 <Trash2 className="size-3.5" /> Delete database
               </button>
             </div>
+            {deleting && (
+              <div className="mt-3">
+                <Confirm
+                  word={project.name}
+                  action="Delete database"
+                  busy={busy === "delete-project"}
+                  onCancel={() => setDeleting(false)}
+                  onConfirm={() =>
+                    void run("delete-project", async () => {
+                      await api.deleteProject(project.id);
+                      setDeleting(false);
+                      setProjectId(null);
+                    })
+                  }
+                >
+                  Delete <span className="text-fg">{project.name}</span> and all {project.branches.length === 1 ? "of its data" : `${project.branches.length} of its branches`}? This can&apos;t be undone.
+                </Confirm>
+              </div>
+            )}
           </>
         )
       )}
@@ -315,10 +316,10 @@ function UsageStats({ project, usage }: { project: Project; usage: Usage | null 
     {
       label: "Storage",
       value: usage ? formatBytes(usage.storage.current_bytes) : "—",
-      hint: usage ? `${formatUsd(usage.pricing.usd_per_gb_month)}/GB-mo on gp3` : " ",
+      hint: usage ? `${formatUsd(usage.pricing.usd_per_gb_month)} per GB-month` : " ",
     },
     {
-      label: "AWS cost · projected / mo",
+      label: "Cost · projected this month",
       value: usage ? formatUsd(usage.projected_month_usd) : "—",
       hint:
         savings != null ? `${Math.round(savings * 100)}% below always-on (${formatUsd(usage!.always_on_month_usd)})` : " ",
@@ -361,7 +362,7 @@ function UsageChart({ usage }: { usage: Usage | null }) {
       </div>
       <p className="border-t border-line px-5 py-3 text-[12px] text-subtle">
         {usage
-          ? `${formatUsd(usage.pricing.usd_per_cu_hour)} per CU-hour · Graviton on-demand, 1 CU = 1 vCPU + 4 GiB`
+          ? `${formatUsd(usage.pricing.usd_per_cu_hour)} per CU-hour, while it runs · 1 CU = 1 vCPU + 4 GiB`
           : " "}
       </p>
     </section>
@@ -507,15 +508,19 @@ function BranchSettings({
   branch,
   busy,
   run,
+  cuHour,
 }: {
   project: Project;
   branch: Branch;
   busy: string | null;
   run: (key: string, fn: () => Promise<unknown>) => Promise<void>;
+  /** The server's price of a CU-hour (its config), once usage is read. */
+  cuHour: number | null;
 }) {
   const ep = branch.endpoint;
   const { copied, copy } = useCopy();
   const [reveal, setReveal] = useState(false);
+  const [tool, setTool] = useState<PgSnippet>("psql");
   const [min, setMin] = useState(ep?.min_cu ?? 0.25);
   const [max, setMax] = useState(ep?.max_cu ?? 2);
   const [suspend, setSuspend] = useState(ep?.suspend_timeout_s ?? 300);
@@ -548,10 +553,10 @@ function BranchSettings({
         ) : (
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
             <code title={reveal ? uri : maskUri(uri)} className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
-            <button onClick={() => setReveal((r) => !r)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Reveal">
+            <button onClick={() => setReveal((r) => !r)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title={reveal ? "Hide the password" : "Show the password"} aria-label={reveal ? "Hide the password" : "Show the password"} aria-pressed={reveal}>
               {reveal ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
             </button>
-            <button onClick={() => copy("uri", uri)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy">
+            <button onClick={() => copy("uri", uri)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy the connection string" aria-label="Copy the connection string">
               {copied === "uri" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
             </button>
           </div>
@@ -560,6 +565,30 @@ function BranchSettings({
           Works with psql, any driver or ORM. The compute wakes on connect.
           {own ? " It signs in as the branch's own role: it owns the database, but isn't the superuser." : ""}
         </p>
+        {uri && (
+          // From code (Neon's Connect): the tool's lines with the URI in them, its password shown
+          // only when revealed above, copied whole.
+          <div className="space-y-1.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1">
+              {PG_SNIPPETS.map((k) => (
+                <button key={k} type="button" aria-pressed={tool === k} onClick={() => setTool(k)} className={`inline-flex min-h-6 items-center rounded px-1.5 text-[11px] ${tool === k ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-fg"}`}>
+                  {PG_SNIPPET_LABEL[k]}
+                </button>
+              ))}
+            </div>
+            <div className="relative">
+              <pre aria-label={`Connect from ${PG_SNIPPET_LABEL[tool]}`} className="max-h-48 overflow-auto rounded-lg border border-line bg-bg px-2.5 py-2 pr-9 font-mono text-[11px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] text-muted">
+                {pgSnippet(tool, reveal ? uri : maskUri(uri))}
+              </pre>
+              <button type="button" onClick={() => copy(`snippet:${tool}`, pgSnippet(tool, uri))} aria-label={`Copy the ${PG_SNIPPET_LABEL[tool]} lines`} title="Copy" className="absolute top-1.5 right-1.5 inline-flex min-h-6 min-w-6 items-center justify-center text-subtle hover:text-fg">
+                {copied === `snippet:${tool}` ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+              </button>
+            </div>
+            <button type="button" onClick={() => copy("env", `DATABASE_URL=${uri}\n`)} className={btn}>
+              {copied === "env" ? "Copied .env" : "Copy as .env"}
+            </button>
+          </div>
+        )}
       </div>
 
       {ep && (
@@ -599,7 +628,8 @@ function BranchSettings({
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-subtle">
-              up to {formatUsd(max * 730 * 0.0408)}/mo at max, {suspend === 0 ? "always on" : "$0 while idle"}
+              {cuHour != null ? `up to ${formatUsd(max * 730 * cuHour)}/mo at max, ` : ""}
+              {suspend === 0 ? "always on" : "$0 while idle"}
             </span>
             <button
               disabled={!dirty || busy !== null}
@@ -616,12 +646,14 @@ function BranchSettings({
         </div>
       )}
 
+      <BranchRewind project={project} branch={branch} busy={busy} run={run} />
+
       {branch.parent_id && (
         <div className="mt-auto border-t border-line px-5 py-3">
           <button
             disabled={busy !== null}
             onClick={async () => {
-              if ((await confirmAction(`Delete branch ${branch.name}?`))) run("delete-branch", () => api.deleteBranch(project.id, branch.id));
+              if (await confirmAction(`Delete branch ${branch.name}? Its data goes with it.`, { word: branch.name })) void run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
             className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
@@ -633,15 +665,138 @@ function BranchSettings({
   );
 }
 
+/** Rows a result shows: past this, it says how many there are. */
+const SHOWN_ROWS = 200;
+
+/**
+ * A branch back to a moment, or to its parent as it is now (Neon's Restore and Reset from parent),
+ * both in place: the same endpoint and connection string. A restore keeps what the branch held as a
+ * branch of its own; both ask for the branch's name.
+ */
+function BranchRewind({ project, branch, busy, run }: { project: Project; branch: Branch; busy: string | null; run: (key: string, fn: () => Promise<unknown>) => Promise<void> }) {
+  const [history, setHistory] = useState<BranchHistory | null>(null);
+  const [at, setAt] = useState<number | null>(null);
+  const [confirming, setConfirming] = useState<"restore" | "reset" | null>(null);
+  const [kept, setKept] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.history(project.id, branch.id).then(
+      (h) => {
+        if (!live) return;
+        setHistory(h);
+        if (h.start != null && h.end != null) setAt(Math.max(h.start, h.end - 900));
+      },
+      () => live && setHistory(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [project.id, branch.id]);
+  const parent = project.branches.find((b) => b.id === branch.parent_id);
+  const reach = history?.start != null && history.end != null ? { start: history.start, end: history.end } : null;
+  if (!reach && !parent) return null;
+  const valid = reach && at != null && at >= reach.start && at <= reach.end;
+  return (
+    <div className="space-y-3 border-t border-line px-5 py-4">
+      <p className="text-[12px] text-subtle">Restore</p>
+      {reach ? (
+        <div className="space-y-2">
+          <input
+            type="datetime-local"
+            step={1}
+            aria-label="Restore to"
+            value={at != null ? toLocalInput(at) : ""}
+            min={toLocalInput(reach.start)}
+            max={toLocalInput(reach.end)}
+            onChange={(e) => setAt(fromLocalInput(e.target.value))}
+            className={`${input} w-full font-mono text-[12px]`}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-subtle">
+              {formatTime(reach.start)} → {formatTime(reach.end)}
+            </span>
+            <button disabled={!valid || busy !== null} onClick={() => setConfirming("restore")} className={btn}>
+              Review restore
+            </button>
+          </div>
+        </div>
+      ) : (
+        <p className="text-[11px] text-subtle">Nothing to restore to yet: its history starts with its first writes.</p>
+      )}
+      {parent && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-subtle">
+            Or back to <span className="font-mono">{parent.name}</span> as it is now.
+          </span>
+          <button disabled={busy !== null} onClick={() => setConfirming("reset")} className={btn}>
+            Reset from parent
+          </button>
+        </div>
+      )}
+      {confirming && (
+        <Confirm
+          word={branch.name}
+          action={confirming === "restore" ? "Restore" : "Reset"}
+          busy={busy === "restore" || busy === "reset"}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() =>
+            void run(confirming, async () => {
+              if (confirming === "restore" && at != null) setKept((await api.restore(project.id, branch.id, at)).backup_branch.name);
+              else await api.reset(project.id, branch.id);
+              setConfirming(null);
+            })
+          }
+        >
+          {confirming === "restore" ? (
+            <>
+              Restore <span className="font-mono text-fg">{branch.name}</span> to <span className="font-mono text-fg">{at != null ? formatTime(at) : ""}</span>? Every write after it is replaced; what the branch holds now is kept as a branch of its own. Connections are dropped and reconnect.
+            </>
+          ) : (
+            <>
+              Reset <span className="font-mono text-fg">{branch.name}</span> to <span className="font-mono text-fg">{parent?.name}</span> as it is now? Everything written on it since it branched is gone. Connections are dropped and reconnect.
+            </>
+          )}
+        </Confirm>
+      )}
+      {kept && (
+        <p className="rise text-[11px] text-muted">
+          Restored. What it held is the branch <span className="font-mono text-fg">{kept}</span>.
+        </p>
+      )}
+    </div>
+  );
+}
+
 const EXAMPLES = [
   "select now(), version();",
   "select relname, n_live_tup from pg_stat_user_tables order by 2 desc limit 10;",
   "select pg_size_pretty(pg_database_size(current_database()));",
 ];
 
+const HISTORY_MAX = 20;
+const historyKey = (project: string) => `roll.sql.history.${project}`;
+
 function SqlConsole({ branch }: { branch: Branch }) {
   const { setState, play } = useMarkActions();
-  const [sql, setSql] = useState(EXAMPLES[0]);
+  // What's typed outlives a visit elsewhere and a branch switch (lib/drafts.ts), per project.
+  const [sql, setSql] = useDraft(`sql:${branch.project_id}`, () => EXAMPLES[0]);
+  // What ran here before, newest first, per project in this browser: never a password (redactSql).
+  const [history, setHistory] = useState<string[]>([]);
+  useEffect(() => {
+    try {
+      const h = JSON.parse(localStorage.getItem(historyKey(branch.project_id)) ?? "[]");
+      if (Array.isArray(h)) setHistory(h.filter((x): x is string => typeof x === "string").slice(0, HISTORY_MAX));
+    } catch {}
+  }, [branch.project_id]);
+  const remember = (text: string) =>
+    setHistory((h) => {
+      const t = redactSql(text.trim());
+      const next = [t, ...h.filter((x) => x !== t)].slice(0, HISTORY_MAX);
+      try {
+        localStorage.setItem(historyKey(branch.project_id), JSON.stringify(next));
+      } catch {}
+      return next;
+    });
   const [running, setRunning] = useState(false);
   const [out, setOut] = useState<QueryOutput | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -650,6 +805,11 @@ function SqlConsole({ branch }: { branch: Branch }) {
 
   const exec = async () => {
     if (!ep || running || !sql.trim()) return;
+    // What can't be taken back asks first (Supabase's SQL editor): a drop, a truncate, a delete or
+    // update of every row.
+    const harm = destructive(sql);
+    if (harm.length && !(await confirmAction(`Run it? This query ${harm.join(", ")} on ${branch.name}, and it can't be undone (a restore point can bring the branch back).`, { action: "Run", danger: true }))) return;
+    remember(sql);
     setRunning(true);
     setErr(null);
     setState("thinking");
@@ -671,7 +831,25 @@ function SqlConsole({ branch }: { branch: Branch }) {
     <section className="flex min-w-0 flex-col rounded-2xl border border-line bg-panel lg:col-span-3">
       <div className="flex items-center justify-between border-b border-line px-5 py-4">
         <h2 className="text-[15px] font-medium">SQL</h2>
-        <div className="flex gap-1">
+        <div className="flex items-center gap-1">
+          {history.length > 0 && (
+            <select
+              aria-label="Run before"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) setSql(e.target.value);
+                ref.current?.focus();
+              }}
+              className="h-6 max-w-40 rounded border border-line bg-panel px-1 font-mono text-[11px] text-subtle outline-none hover:text-fg"
+            >
+              <option value="">History</option>
+              {history.map((h) => (
+                <option key={h} value={h}>
+                  {h.replace(/\s+/g, " ").slice(0, 80)}
+                </option>
+              ))}
+            </select>
+          )}
           {EXAMPLES.slice(1).map((e, i) => (
             <button key={e} onClick={() => setSql(e)} className="inline-flex min-h-6 items-center rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
               {["tables", "size"][i]}
@@ -734,10 +912,10 @@ function SqlConsole({ branch }: { branch: Branch }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {last.rows.slice(0, 200).map((r, i) => (
+                    {last.rows.slice(0, SHOWN_ROWS).map((r, i) => (
                       <tr key={i} className="border-b border-line last:border-0">
                         {r.map((v, j) => (
-                          <td key={j} className="max-w-xs truncate px-5 py-1.5">
+                          <td key={j} title={v ?? undefined} className="max-w-xs truncate px-5 py-1.5">
                             {v ?? <span className="text-subtle">null</span>}
                           </td>
                         ))}
@@ -747,6 +925,31 @@ function SqlConsole({ branch }: { branch: Branch }) {
                 </table>
               </div>
             ) : null}
+            {last && last.rows.length > 0 && (
+              <div className="flex items-center justify-end border-t border-line px-5 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Every row the query answered, not only those shown.
+                    const url = URL.createObjectURL(new Blob([toCsv(last.columns, last.rows)], { type: "text/csv" }));
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `${branch.name}-query.csv`;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                  className="text-[11.5px] text-subtle hover:text-fg"
+                >
+                  Download {last.rows.length.toLocaleString()} {last.rows.length === 1 ? "row" : "rows"} as CSV
+                </button>
+              </div>
+            )}
+            {last && last.rows.length > SHOWN_ROWS && (
+              <p className="border-t border-line px-5 py-2 text-[11px] text-muted">
+                Showing the first {SHOWN_ROWS} of {last.rows.length.toLocaleString()} rows: add a <span className="font-mono">limit</span> or a <span className="font-mono">where</span> to see others.
+              </p>
+            )}
+            {out.results.filter((r) => r.columns.length > 0).length > 1 && <p className="border-t border-line px-5 py-2 text-[11px] text-subtle">The last statement's rows; the others' counts below.</p>}
             <p className="px-5 py-2 text-[11px] text-subtle">
               {out.results.map((r) => `${r.affected} row${r.affected === 1 ? "" : "s"}`).join(" · ") || "ok"} ·{" "}
               {out.took_ms} ms

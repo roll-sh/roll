@@ -538,6 +538,16 @@ pub(crate) enum Registration {
     RotatorUrl,
     /// `outside_dbs.url`: the admin URL carries the database's admin password.
     OutsideUrl,
+    /// `kubernetes_clusters.token`: the service account token roll manages the cluster with.
+    KubernetesToken,
+    /// `github_apps.private_key`: the App's private key.
+    GitHubAppKey,
+    /// `snowflake_accounts.admin_key`: the admin user's private key.
+    SnowflakeKey,
+    /// `atlas_projects.client_secret`: the service account's secret.
+    AtlasSecret,
+    /// `directories.bind_password`: the bind account's password.
+    DirectoryPassword,
 }
 
 /// Write a registration's new (sealed) credential and make `by` its maker in the same statement: a
@@ -551,6 +561,11 @@ pub(crate) fn replace_registration_credential(c: &code_sql::Conn<'_>, what: Regi
         Registration::PublicCertDns => ("public_certs", "dns_credential"),
         Registration::RotatorUrl => ("rotators", "url"),
         Registration::OutsideUrl => ("outside_dbs", "url"),
+        Registration::KubernetesToken => ("kubernetes_clusters", "token"),
+        Registration::GitHubAppKey => ("github_apps", "private_key"),
+        Registration::SnowflakeKey => ("snowflake_accounts", "admin_key"),
+        Registration::AtlasSecret => ("atlas_projects", "client_secret"),
+        Registration::DirectoryPassword => ("directories", "bind_password"),
     };
     c.execute(&format!("UPDATE {table} SET {column} = ? WHERE id = ?"), code_sql::params![sealed, id])?;
     remake(c, table, id, by)

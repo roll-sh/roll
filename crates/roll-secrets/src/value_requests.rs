@@ -169,7 +169,8 @@ pub struct ValuePeek {
     pub note: String,
     pub keys: Vec<String>,
     pub expires_at: i64,
-    /// base64url X25519 public key: seal each value to it (`roll-seal-v1`).
+    /// The request's seal key (base64url): seal each value to it, `roll-seal-v1` to an X25519 key,
+    /// `roll-seal-v2-p256` to a P-256 one (what a FIPS build makes).
     pub public_key: String,
     /// Who asked, as roll knows them now (never what the note says): a person's handle (a token's
     /// person's), or `the operator`.
@@ -557,7 +558,7 @@ fn notify_landed(c: &Conn<'_>, web: Option<&str>, project: &str, env_id: &str, s
     if notify.is_none() {
         return Ok(());
     }
-    let link = web.map(|w| format!("{}/app/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
+    let link = web.map(|w| format!("{}/dashboard/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
     let at = if path == "/" { slug.to_string() } else { format!("{slug}{path}") };
     let mut text = format!("roll secrets: secret request {id}, asked by {requester}, was answered: {} set in {at} (change #{seq}).", keys.join(", "));
     if let Some(l) = &link {

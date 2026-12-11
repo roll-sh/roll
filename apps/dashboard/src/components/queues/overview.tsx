@@ -96,12 +96,12 @@ export function QueuesOverview() {
             <Panel title="Topology" className="lg:col-span-2">
               <div className="grid flex-1 grid-cols-2 gap-px bg-line">
                 {[
-                  ["Vhosts", o.totals.vhosts, "/app/queues/vhosts"],
-                  ["Queues", o.totals.queues, "/app/queues/queues"],
-                  ["Exchanges", o.totals.exchanges, "/app/queues/exchanges"],
-                  ["Consumers", o.totals.consumers, "/app/queues/connections"],
-                  ["Connections", o.totals.connections, "/app/queues/connections"],
-                  ["Channels", o.totals.channels, "/app/queues/connections"],
+                  ["Vhosts", o.totals.vhosts, "/dashboard/queues/vhosts"],
+                  ["Queues", o.totals.queues, "/dashboard/queues/queues"],
+                  ["Exchanges", o.totals.exchanges, "/dashboard/queues/exchanges"],
+                  ["Consumers", o.totals.consumers, "/dashboard/queues/connections"],
+                  ["Connections", o.totals.connections, "/dashboard/queues/connections"],
+                  ["Channels", o.totals.channels, "/dashboard/queues/connections"],
                 ].map(([label, n, href]) => (
                   <Link key={label as string} href={href as string} className="group bg-panel px-5 py-4 transition hover:bg-panel-2">
                     <span className="flex items-center justify-between text-[12px] text-subtle">
@@ -138,7 +138,7 @@ export function QueuesOverview() {
               title="Vhosts"
               meta={vhosts.data ? `${vhosts.data.filter((v) => v.state === "running").length} awake` : undefined}
               actions={
-                <Link href="/app/queues/vhosts" className="inline-flex min-h-6 items-center text-[12px] text-accent hover:underline">
+                <Link href="/dashboard/queues/vhosts" className="inline-flex min-h-6 items-center text-[12px] text-accent hover:underline">
                   Manage
                 </Link>
               }

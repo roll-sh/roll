@@ -816,10 +816,11 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   /**
    * `resolve` with the values sealed to `secretKey`'s public key on the server and opened here (they
    * are never in the clear between the two), as the other clients' `resolveSealed`: opened only
-   * as the project, environment, folder and consumer asked for.
+   * as the project, environment, folder and consumer asked for. `p256`: the key is a P-256 one
+   * (`generateKeyPair({ p256: true })`), sealed `roll-seal-v2-p256`.
    */
-  async function resolveSealed(environment: string, o: { consumer: string; path?: string; secretKey: Uint8Array }): Promise<Values> {
-    const r = await resolve(environment, { consumer: o.consumer, path: o.path, sealTo: publicKey(o.secretKey) });
+  async function resolveSealed(environment: string, o: { consumer: string; path?: string; secretKey: Uint8Array; p256?: boolean }): Promise<Values> {
+    const r = await resolve(environment, { consumer: o.consumer, path: o.path, sealTo: publicKey(o.secretKey, { p256: o.p256 }) });
     const values = await open(r, o.secretKey, { environment, consumer: o.consumer, path: o.path });
     const { sealed: _sealed, context: _context, ...rest } = r;
     return redacted({ ...rest, values });

@@ -96,7 +96,7 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     assert!(roll(&api, "", &["mcp", "approve", &approval]).status.success());
     let deleted = delete.join().unwrap();
     let said = String::from_utf8_lossy(&deleted.stderr);
-    assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/app/access/approvals?id="), "{deleted:?}");
+    assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/dashboard/access/approvals?id="), "{deleted:?}");
 
     // Tightened to what it used: read as before (a list names no project), delete only on prj_a,
     // still asking.
@@ -162,7 +162,7 @@ async fn a_read_only_token_runs_sql_read_only() {
     let (token, id) = (made["token"].as_str().unwrap(), made["grant"]["id"].as_str().unwrap());
     let refused = roll(&api, token, &["db", "sql", "ep_a", "select 1"]);
     let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success() && said.contains("--read-only") && !said.contains("/app/access/tokens/"), "{said}");
+    assert!(!refused.status.success() && said.contains("--read-only") && !said.contains("/dashboard/access/tokens/"), "{said}");
     assert_eq!(json_of(&roll(&api, token, &["--json", "db", "sql", "--read-only", "ep_a", "select 1"]))["read_only"], true);
     let rows = |range: &[&str]| {
         let mut args = vec!["--json", "mcp", "audit", "--token", id];

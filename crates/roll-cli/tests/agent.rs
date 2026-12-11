@@ -118,7 +118,7 @@ impl Env {
                 break c.trim().to_string();
             }
         };
-        assert!(printed.iter().any(|l| l.contains("/app/agents/connect?code=")), "{printed:?}");
+        assert!(printed.iter().any(|l| l.contains("/dashboard/agents/connect?code=")), "{printed:?}");
         // It said which machine it is, for the dashboard to show before approving.
         let (s, p) = self.req("GET", &format!("/v1/code/agents/acme/login/{code}"), None).await;
         assert_eq!(s, 200, "{p}");
@@ -412,6 +412,104 @@ async fn a_machine_token_logs_in_without_a_code() {
     assert!(!e.login.exists());
 }
 
+/// "Connect your computer": the dashboard's install code, given as install.sh gives it
+/// (`ROLL_AGENT_CODE`), becomes this machine's login once; `service install` writes a user unit that
+/// runs this binary's `agent up` with no credential in it (launchd or systemd are fakes on `PATH`
+/// that only log what they're asked), again the same; `logout` takes the service with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_code_logs_in_once_and_the_service_runs_up_without_a_secret() {
+    let e = env().await;
+    let mint = || async { e.req("POST", "/v1/code/agents/acme/install-codes", None).await };
+    let (s, made) = mint().await;
+    assert_eq!(s, 201, "{made}");
+    let (code, machine) = (made["code"].as_str().unwrap().to_string(), made["machine"].as_str().unwrap().to_string());
+
+    // A home of its own, and the service managers as fakes.
+    let home = e.dir.path().join("home-svc");
+    let bin = e.dir.path().join("fakebin");
+    let calls = e.dir.path().join("calls.log");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["launchctl", "systemctl", "loginctl"] {
+        let script = format!("#!/bin/sh\necho \"{tool} $*\" >> {:?}\n", calls.to_str().unwrap());
+        std::fs::write(bin.join(tool), script).unwrap();
+        std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let run = |args: &[&str], code: Option<&str>| {
+        let mut c = e.cmd(args);
+        c.env("HOME", &home).env("PATH", &path).env_remove("XDG_CONFIG_HOME").env_remove("ROLL_AGENT_CODE");
+        if let Some(code) = code {
+            c.env("ROLL_AGENT_CODE", code);
+        }
+        async move { tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap() }
+    };
+
+    let out = run(&["agent", "login"], Some(&code)).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("to acme as"), "{}", String::from_utf8_lossy(&out.stdout));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&e.login).unwrap()).unwrap();
+    assert_eq!((saved["machine"].as_str(), saved["owner"].as_str()), (Some(machine.as_str()), Some("acme")));
+    let token = saved["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("rlm_"));
+    assert_eq!(std::fs::metadata(&e.login).unwrap().permissions().mode() & 0o777, 0o600);
+    // Once.
+    let out = run(&["agent", "login"], Some(&code)).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already used or has expired"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&e.login).unwrap()).unwrap(), saved, "nothing new written");
+
+    let unit = if cfg!(target_os = "macos") { home.join("Library/LaunchAgents/sh.roll.agent.plist") } else { home.join(".config/systemd/user/roll-agent.service") };
+    let out = run(&["agent", "service", "install"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&unit).unwrap();
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_roll")).unwrap();
+    for want in [exe.to_str().unwrap(), "ROLL_AGENT_SERVICE", e.login.to_str().unwrap(), bin.to_str().unwrap()] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    for never in [token.as_str(), code.as_str(), "ROLL_AGENT_TOKEN", "ROLL_AGENT_CODE"] {
+        assert!(!text.contains(never), "{never} in {text}");
+    }
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("<string>agent</string>\n        <string>up</string>"), "{text}");
+        assert!(text.contains("<key>RunAtLoad</key>\n    <true/>") && text.contains("<key>SuccessfulExit</key>\n        <false/>"), "{text}");
+        assert!(text.contains(home.join("Library/Logs/roll/agent.log").to_str().unwrap()), "{text}");
+    } else {
+        assert!(text.contains(&format!("ExecStart=\"{}\" agent up", exe.display())), "{text}");
+        assert!(text.contains("Restart=on-failure") && text.contains("WantedBy=default.target"), "{text}");
+    }
+    let said = std::fs::read_to_string(&calls).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(said.contains(&format!("launchctl bootstrap gui/{} {}", unsafe { libc::getuid() }, unit.display())), "{said}");
+    } else {
+        for want in ["systemctl --user daemon-reload", "systemctl --user enable roll-agent.service", "systemctl --user restart roll-agent.service", "loginctl enable-linger"] {
+            assert!(said.contains(want), "{want} in {said}");
+        }
+    }
+    // Again: the same unit, restarted.
+    let out = run(&["agent", "service", "install"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&unit).unwrap(), text);
+    let out = run(&["--json", "agent", "service", "status"], None).await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["installed"], true, "{v}");
+
+    // A second code on this computer replaces its login: the old machine leaves roll.
+    let (_, made) = mint().await;
+    let out = run(&["agent", "login"], Some(made["code"].as_str().unwrap())).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ids: Vec<Value> = e.machines().await.iter().map(|m| m["id"].clone()).collect();
+    assert_eq!(ids, vec![made["machine"].clone()]);
+
+    // Logout: the machine, the login and the service go.
+    let out = run(&["agent", "logout"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!unit.exists() && !e.login.exists());
+    assert!(e.machines().await.is_empty());
+    let said = std::fs::read_to_string(&calls).unwrap();
+    assert!(said.contains(if cfg!(target_os = "macos") { "launchctl bootout" } else { "systemctl --user disable --now roll-agent.service" }), "{said}");
+}
+
 /// What a sandbox going to sleep does to `roll agent up`: SIGTERM while a run waits on an approval
 /// stops it cleanly with the run still waiting on roll (records sent before it exits), and after the
 /// next start the approval is still answerable: the answer resumes the conversation, the agent's ask
@@ -460,7 +558,7 @@ async fn sigterm_parks_a_waiting_run_and_the_answer_resumes_it_after_a_restart()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // SIGTERM (`docker stop`, agent37's stop): a clean exit, the run still waiting on roll.
+    // SIGTERM (`docker stop`, a machine's stop): a clean exit, the run still waiting on roll.
     // SAFETY: signalling the child this test started.
     unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
     let status = tokio::task::spawn_blocking(move || wait_for(&mut daemon, Duration::from_secs(10))).await.unwrap().expect("stopped on SIGTERM");
@@ -1140,4 +1238,120 @@ async fn pool_commands_add_an_account_sealed_to_the_pool_machine() {
     assert!(status.success(), "{status:?}");
     let printed: Vec<String> = log.try_iter().collect();
     assert!(!printed.iter().any(|l| l.contains(CODE)), "{printed:?}");
+}
+
+/// `roll connect` (docs/code/gateway.md, "The public address"): the key read from stdin (never an
+/// argument), its gateway asked of roll (a fake `/v1/connect`), then Claude Code's settings (a link
+/// to a dotfiles copy here, written through and left a link), Codex's config, opencode's and the
+/// shell's startup file set up, the key only in Claude Code's settings and a 0600 file Codex and
+/// opencode read through an environment variable, never in what's printed. `--undo` puts every
+/// file back as it was, its permissions too, and removes what roll made, but leaves what was
+/// changed since and says so. A key roll doesn't know changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
+    use axum::http::HeaderMap;
+    // A key as the gateway makes them (260 random bits and a checksum).
+    let key = roll_auth::credentials::new_secret("rgk_");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (k, b) = (key.clone(), base.clone());
+    let authorized = move |h: &HeaderMap| h.get("authorization").and_then(|v| v.to_str().ok()) == Some(format!("Bearer {k}").as_str());
+    let a2 = authorized.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/connect",
+            axum::routing::get(move |h: HeaderMap| {
+                let (ok, b) = (authorized(&h), b.clone());
+                async move { if ok { axum::Json(json!({ "url": b, "name": "Ada's laptop" })).into_response() } else { axum::http::StatusCode::UNAUTHORIZED.into_response() } }
+            }),
+        )
+        .route(
+            "/v1/models",
+            axum::routing::get(move |h: HeaderMap| {
+                let ok = a2(&h);
+                async move { axum::Json(if ok { json!({ "data": [{ "id": "claude-sonnet-4-5" }, { "id": "gpt-5" }] }) } else { json!({}) }) }
+            }),
+        );
+    use axum::response::IntoResponse;
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    for d in [".claude", ".codex", ".config/opencode"] {
+        std::fs::create_dir_all(h.join(d)).unwrap();
+    }
+    let settings = "{\n  \"env\": {\n    \"FOO\": \"1\"\n  },\n  \"model\": \"opus\"\n}\n";
+    std::fs::create_dir_all(h.join("dotfiles")).unwrap();
+    let codex = "model = \"o5\"\nmodel_provider = \"openai\"\n\n[mcp_servers.x]\nurl = \"https://x.example\"\n";
+    let zshrc = "export A=1\n";
+    std::fs::write(h.join("dotfiles/claude.json"), settings).unwrap();
+    std::fs::set_permissions(h.join("dotfiles/claude.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(h.join("dotfiles/claude.json"), h.join(".claude/settings.json")).unwrap();
+    std::fs::write(h.join(".codex/config.toml"), codex).unwrap();
+    std::fs::write(h.join(".zshrc"), zshrc).unwrap();
+    let roll_with = |args: &[&str], stdin: &str| {
+        use std::io::Write as _;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(args).env_clear().env("HOME", h).env("SHELL", "/bin/zsh").env("PATH", "/nonexistent").env("ROLL_GATEWAY_URL", &base);
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let roll = |args: &[&str]| roll_with(args, "");
+    let connect = |key: &str| roll_with(&["connect"], &format!("{key}\n"));
+
+    // The key is never an argument; one roll doesn't know changes nothing.
+    assert!(!roll(&["connect", &key]).status.success());
+    let other = roll_auth::credentials::new_secret("rgk_");
+    let out = connect(&other);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't know this key"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(h.join(".claude/settings.json")).unwrap(), settings);
+    assert!(!connect("rgk_not-a-key").status.success());
+
+    let out = connect(&key);
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{printed}");
+    assert!(!printed.contains(&key), "the key was printed: {printed}");
+    assert!(printed.contains("Claude Code") && printed.contains("Codex") && printed.contains("opencode"), "{printed}");
+
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    assert_eq!((s["env"]["ANTHROPIC_BASE_URL"].as_str(), s["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), s["env"]["FOO"].as_str(), s["model"].as_str()), (Some(base.as_str()), Some(key.as_str()), Some("1"), Some("opus")));
+    let mode = |p: &str| std::fs::metadata(h.join(p)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(".claude/settings.json"), 0o600);
+    assert!(std::fs::symlink_metadata(h.join(".claude/settings.json")).unwrap().file_type().is_symlink(), "still a link");
+    assert_eq!(std::fs::read_to_string(h.join(".roll/connect-backups/.claude%settings.json")).unwrap(), settings, "backed up first");
+    let c: toml::Table = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap().parse().unwrap();
+    assert_eq!((c["model_provider"].as_str(), c["model"].as_str(), c["mcp_servers"]["x"]["url"].as_str()), (Some("roll"), Some("o5"), Some("https://x.example")));
+    let p = &c["model_providers"]["roll"];
+    assert_eq!((p["base_url"].as_str(), p["env_key"].as_str(), p["wire_api"].as_str()), (Some(format!("{base}/v1").as_str()), Some("ROLL_GATEWAY_KEY"), Some("responses")));
+    assert!(!std::fs::read_to_string(h.join(".codex/config.toml")).unwrap().contains(&key));
+    let o: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".config/opencode/opencode.json")).unwrap()).unwrap();
+    assert_eq!(o["provider"]["roll"]["options"]["apiKey"], "{env:ROLL_GATEWAY_KEY}");
+    assert_eq!(o["provider"]["roll"]["models"].as_object().unwrap().keys().collect::<Vec<_>>(), ["claude-sonnet-4-5"]);
+    assert_eq!(std::fs::read_to_string(h.join(".roll/gateway.env")).unwrap(), format!("ROLL_GATEWAY_KEY={key}\n"));
+    assert_eq!((mode(".roll/gateway.env"), mode(".roll/connect-undo.json")), (0o600, 0o600));
+    let rc = std::fs::read_to_string(h.join(".zshrc")).unwrap();
+    assert!(rc.starts_with(zshrc) && rc.contains(".roll/gateway.env"), "{rc}");
+
+    // Connecting again starts from the files as they were, and undo puts them back but for what the
+    // person changed since: that stays, and undo says so.
+    assert!(connect(&key).status.success());
+    assert_eq!(std::fs::read_to_string(h.join(".zshrc")).unwrap().matches("roll connect >>>").count(), 1);
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    s["env"]["ANTHROPIC_BASE_URL"] = json!("https://my-proxy.example");
+    std::fs::write(h.join(".claude/settings.json"), serde_json::to_string_pretty(&s).unwrap()).unwrap();
+    let out = roll(&["connect", "--undo"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains("Left as it is") && said.contains("env.ANTHROPIC_BASE_URL"), "{said}");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    assert_eq!(s, json!({ "env": { "FOO": "1", "ANTHROPIC_BASE_URL": "https://my-proxy.example" }, "model": "opus" }), "the key went, the person's address stayed");
+    assert!(std::fs::symlink_metadata(h.join(".claude/settings.json")).unwrap().file_type().is_symlink());
+    assert_eq!(mode(".claude/settings.json"), 0o644);
+    assert_eq!(std::fs::read_to_string(h.join(".codex/config.toml")).unwrap(), codex);
+    assert_eq!(std::fs::read_to_string(h.join(".zshrc")).unwrap(), zshrc);
+    for gone in [".config/opencode/opencode.json", ".roll/gateway.env", ".roll/connect-undo.json"] {
+        assert!(!h.join(gone).exists(), "{gone}");
+    }
+    assert!(String::from_utf8_lossy(&roll(&["connect", "--undo"]).stdout).contains("changed nothing"));
 }

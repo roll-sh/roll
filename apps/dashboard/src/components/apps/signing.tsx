@@ -1,5 +1,5 @@
 import { FileKey2, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { appsApi } from "@/lib/apps-api";
 import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { message, type Runner } from "./shared";
@@ -32,6 +32,7 @@ export function pemKeys(text: string): { keys: string[]; rest: string } {
  * project, which signs the provenance of what roll builds.
  */
 export function SigningPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
+  const problemId = useId();
   const [rule, setRule] = useState<Rule | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   // The rule as edited: its keys (some removed), whether it's enforced, and keys pasted to add.
@@ -127,10 +128,11 @@ export function SigningPanel({ project, projectName, runner }: { project: string
                 placeholder={"Add a key: paste cosign.pub\n-----BEGIN PUBLIC KEY-----"}
                 aria-label="Public keys to add, in PEM"
                 aria-invalid={!!problem}
+                aria-describedby={problem ? problemId : undefined}
                 spellCheck={false}
                 className={`${input} w-full resize-y py-1.5 font-mono text-[12px] ${problem ? "border-danger/60" : ""}`}
               />
-              {problem && <p className="text-[12px] text-danger">{problem}</p>}
+              {problem && <p id={problemId} className="text-[12px] text-danger">{problem}</p>}
               {rule.keys.length > 0 && keys.length === 0 && added.keys.length === 0 && <p className="text-[12px] text-muted">A rule names at least one key. To let any image deploy, remove the rule.</p>}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                 <input ref={file} type="file" accept=".pub,.pem,text/plain" multiple hidden aria-label="Public key files" onChange={(e) => void read(e.target.files)} />

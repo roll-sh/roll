@@ -1,11 +1,13 @@
+import { copyOrSay } from "@/lib/notice";
 import { HorizonMark } from "@roll/brand";
-import { Boxes, Check, Copy, Database, ExternalLink, Eye, Inbox, ListChecks, Moon, Package, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, Waves, X, Zap, type LucideIcon } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { Check, Copy, ExternalLink, Eye, Moon, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
 import { codeApi, type PreviewRead } from "@/lib/code-api";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
-import { type RestorePoint, endpointSlower, type EndpointTime, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, qrUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type TextDiff, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
+import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
 import { workFromError } from "@/lib/preview-work";
 import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
 import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
@@ -14,6 +16,7 @@ import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, type PreviewFeedback } from "./preview-feedback";
 import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
+import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "./preview-parts";
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
@@ -60,17 +63,6 @@ function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: b
 
 /** "1 story", "3 stories". */
 const storiesUntaken = (n: number) => (n === 1 ? "1 story" : `${n} stories`);
-
-export const PREVIEW_KIND_ICON: Record<PreviewKind, LucideIcon> = {
-  postgres: Database,
-  redis: Zap,
-  nosql: Boxes,
-  stream: Waves,
-  bucket: Package,
-  queue: Inbox,
-  tasks: ListChecks,
-  search: Search,
-};
 
 const KIND_NAME: Record<PreviewKind, string> = {
   postgres: "Postgres",
@@ -147,6 +139,12 @@ export function PreviewSheet({
     } finally {
       setBusy(null);
     }
+  };
+  /** Every resource branched again from its parent: what this preview wrote is gone, so it asks
+   *  for the preview's name, as its Delete does. */
+  const resetAll = async () => {
+    if (await confirmAction(`Reset every resource of ${p.slug} from its parent? What this preview wrote to its data is gone.`, { action: "Reset all", danger: true, word: p.slug }))
+      await run("reset", () => previewsApi.reset(p.id));
   };
 
   return (
@@ -383,7 +381,7 @@ export function PreviewSheet({
             <Label>
               <span>Data branches</span>
               {p.resources.length > 1 && !gone && (
-                <button disabled={busy !== null} onClick={() => run("reset", () => previewsApi.reset(p.id))} className="text-muted hover:text-fg disabled:opacity-40">
+                <button disabled={busy !== null} onClick={() => void resetAll()} className="text-muted hover:text-fg disabled:opacity-40">
                   {busy === "reset" ? <span className="shimmer">Resetting…</span> : "Reset all"}
                 </button>
               )}
@@ -442,7 +440,10 @@ export function PreviewSheet({
                       {!gone && (
                         <button
                           disabled={busy !== null}
-                          onClick={() => run(`reset:${id}`, () => previewsApi.reset(p.id, [id]))}
+                          onClick={async () => {
+                            if (await confirmAction(`Reset ${names.get(id) ?? r.parent} from its parent? What this preview wrote to it is gone.`, { action: "Reset", danger: true }))
+                              run(`reset:${id}`, () => previewsApi.reset(p.id, [id]));
+                          }}
                           aria-label={`Reset ${names.get(id) ?? r.parent}`}
                           title="Branch it again from its parent"
                           className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
@@ -615,8 +616,8 @@ export function PreviewSheet({
                 ))}
               </ul>
             )}
-            {p.visual_review?.flows && (
-              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, engine: f.engine, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main }))} branch={p.visual_review.branch} />
+            {p.visual_review && (p.visual_review.flows || p.visual_review.engines_missed) && (
+              <FlowResults flows={(p.visual_review.flows ?? []).map((f) => ({ name: f.name, engine: f.engine, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main, kept_from: f.kept_from, sign_in: f.sign_in, quarantined: f.quarantined }))} branch={p.visual_review.branch} missed={p.visual_review.engines_missed} />
             )}
             {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
               <p className="mt-1 text-[11.5px] text-subtle">
@@ -787,7 +788,7 @@ export function PreviewSheet({
               <RefreshCw className="size-3.5" /> Refresh
             </button>
             {p.resources.length > 0 && (
-              <button className={small} disabled={busy !== null} onClick={() => run("reset", () => previewsApi.reset(p.id))} title="Branch every resource again from its parent">
+              <button className={small} disabled={busy !== null} onClick={() => void resetAll()} title="Branch every resource again from its parent">
                 <RotateCcw className="size-3.5" /> Reset data
               </button>
             )}
@@ -902,7 +903,7 @@ function Shares({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
             Copy
           </button>
         </div>
@@ -984,7 +985,7 @@ function Webhooks({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
             Copy
           </button>
         </div>
@@ -1390,61 +1391,6 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
 
 /** The first page's words against the default branch's (Chromatic's DOM snapshots, in words):
  * lines it lost and gained, as text. */
-export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; branch: string; what?: "words" | "api" }) {
-  if (diff.added_n + diff.removed_n === 0) return null;
-  const more = diff.added_n + diff.removed_n - diff.added.length - diff.removed.length;
-  const label = what === "api" ? `Its API against ${branch}` : `Its words against ${branch}`;
-  return (
-    <div className="mt-1.5 text-[11.5px]" aria-label={label}>
-      <p className={what === "api" && diff.removed_n > 0 ? "text-danger" : "text-muted"}>
-        {what === "api" ? `${label}: ${diff.added_n} added, ${diff.removed_n} removed${diff.removed_n > 0 ? " (breaking for its callers)" : ""}` : `${label}: ${diff.added_n} new, ${diff.removed_n} gone`}
-      </p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] [overflow-wrap:anywhere]">
-        {diff.removed.map((l, i) => (
-          <li key={`-${i}`} className="text-subtle line-through decoration-white/20">
-            − {l}
-          </li>
-        ))}
-        {diff.added.map((l, i) => (
-          <li key={`+${i}`} className="text-fg">
-            + {l}
-          </li>
-        ))}
-      </ul>
-      {more > 0 && <p className="mt-0.5 text-subtle">and {more} more lines</p>}
-    </div>
-  );
-}
-
-/** The project's endpoints timed on the preview's data (`github.endpoints`: the median of 10
- * GETs) against main's, the clearly slower ones in red, and what each JSON answer lost (a field
- * gone, a type widened) under it. */
-export function Endpoints({ items, branch }: { items: EndpointTime[]; branch: string }) {
-  if (!items.length) return null;
-  return (
-    <div className="mt-1.5 text-[11.5px]" aria-label={`Its endpoints against ${branch}`}>
-      <p className="text-muted">Its endpoints against {branch}</p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] tabular-nums">
-        {items.map((e) => (
-          <li key={e.path} className={endpointSlower(e) ? "text-danger" : "text-fg"}>
-            GET {e.path} {e.ms} ms{e.main_ms != null ? ` (${branch} ${e.main_ms} ms)` : ""}
-            {e.status === 0 ? ", no answer" : e.status >= 400 ? `, ${e.status}` : ""}
-            {!!e.shape_changes?.length && (
-              <ul className="ml-3 text-danger" aria-label={`What its answer lost against ${branch}`}>
-                {e.shape_changes.map((c) => (
-                  <li key={c.path} className="break-words">
-                    {c.path} {c.now == null ? "gone" : `${c.main} → ${c.now}`}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 /** With the project's regressions rule, a change's regressions against main wait for someone other
  * than its author to accept them at this head (as its visual review does). */
 function RegressionsAccept({ p }: { p: Preview }) {
@@ -1604,20 +1550,6 @@ function Promote({ preview: p }: { preview: Preview }) {
 
 /** What a change breaks inside the API operations main's and its own both have (a parameter
  * that becomes required, a response field that goes): the change's own document's words. */
-export function ApiBreaking({ items }: { items: string[] }) {
-  if (!items.length) return null;
-  return (
-    <div className="mt-1.5 text-[11.5px]" aria-label="What it breaks in the operations it keeps">
-      <p className="text-danger">It breaks callers of the operations it keeps:</p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] text-fg [overflow-wrap:anywhere]">
-        {items.map((b, i) => (
-          <li key={i}>{b}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 /** A note's reviewer's own requests through roll in the two minutes before it (Jam's backend
  * logs): newest first, each with its status and time, and one whose trace the preview keeps
  * opens its spans under it. A guest's, and a fork's preview's, say whose words their paths are. */
@@ -1934,34 +1866,6 @@ function CopyConnection({ previewId, kind, parent, name }: { previewId: string; 
 
 /** A service's link, with the preview's access, as a QR code to scan (Vercel's toolbar): fetched
  * when asked, released when closed. */
-export function PhoneCode({ id, service }: { id: string; service: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let url: string | null = null;
-    let live = true;
-    qrUrl(id, service).then(
-      (u) => {
-        url = u;
-        if (live) setSrc(u);
-        else URL.revokeObjectURL(u);
-      },
-      (e) => live && setError(errorText(e)),
-    );
-    return () => {
-      live = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [id, service]);
-  if (error) return <p className="mt-1 text-[11px] text-danger">{error}</p>;
-  return (
-    <div className="mt-1.5 flex items-center gap-2.5">
-      {src ? <img src={src} alt={`A QR code that opens ${service} on a phone`} className="size-28 rounded-md bg-white p-1" /> : <div className="size-28 rounded-md bg-fg/[0.04]" />}
-      <p className="text-[11px] text-subtle">Scan it with a phone's camera: it opens with the preview's access, so share it only with people who may see it.</p>
-    </div>
-  );
-}
-
 /** Lines a followed log keeps. */
 const LOG_KEEP = 2000;
 
@@ -2378,7 +2282,10 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             </div>
             <button
               disabled={busy !== null || working !== null}
-              onClick={() => run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id))}
+              onClick={async () => {
+                if (await confirmAction(`Put the data back as "${pt.label || "this restore point"}" left it? What it holds now is replaced.`, { action: "Restore", danger: true }))
+                  run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id));
+              }}
               title="Put the data back as this point left it: its services sleep meanwhile, and the seed doesn't run again"
               className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
@@ -2386,7 +2293,9 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             </button>
             <button
               disabled={working !== null}
-              onClick={() => act(`delete:${pt.id}`, () => previewsApi.deletePoint(previewId, pt.id))}
+              onClick={async () => {
+                if (await confirmAction(`Delete the restore point "${pt.label || pt.id}"?`)) act(`delete:${pt.id}`, () => previewsApi.deletePoint(previewId, pt.id));
+              }}
               aria-label={`Delete ${pt.label || pt.id}`}
               className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
@@ -2648,7 +2557,7 @@ function Shell({ preview: p }: { preview: Preview }) {
  * terminal lines for files in and for a port on this machine (`roll preview cp`/`forward`; a roll
  * apps service's are roll apps' own). */
 function FilesAndPorts({ preview: p, service, apps, env }: { preview: Preview; service: string; apps: string | null; env: string }) {
-  const [path, setPath] = useState("/app/");
+  const [path, setPath] = useState("/dashboard/");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const download = async () => {
@@ -2750,6 +2659,12 @@ function Logs({ preview: p }: { preview: Preview }) {
       abort.abort();
     };
   }, [p.id, service, running, visible, n]);
+  // It follows the newest line, as a log view does, unless its person scrolled up to read.
+  const box = useRef<HTMLPreElement>(null);
+  const stuck = useRef(true);
+  useLayoutEffect(() => {
+    if (stuck.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [lines]);
   const filter = logFilter(q);
   const shown = (lines ?? []).map(({ text, stderr }) => ({ line: text, stderr, level: logLevel(text) })).filter((l) => (filter ? filter(l.line) : true) && (!problems || isProblem(l.level)) && (!stderrOnly || l.stderr));
   if (!p.services.length) return <p className="text-[11.5px] text-subtle">No services, so no logs.</p>;
@@ -2802,7 +2717,13 @@ function Logs({ preview: p }: { preview: Preview }) {
               {filter ? `${shown.length} of ${lines.length} lines` : "That regex doesn't read: fix it to filter."}
             </p>
           )}
-          <pre className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
+          <pre
+            ref={box}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+            }}
+            className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
             {!lines.length
               ? "No output yet."
               : !shown.length

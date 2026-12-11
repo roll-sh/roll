@@ -11,8 +11,7 @@
  */
 
 import { Check, ChevronRight, KeyRound, Network, RefreshCw } from "lucide-react";
-import { useState } from "react";
-import { useKept } from "../ui/dialog";
+import { useEffect, useRef, useState } from "react";
 import { reachable, type EndpointCheck, type EndpointInfo, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
 import { endpointOf } from "@/lib/agents-endpoints";
 import { setAgentsView } from "@/lib/agents-surface";
@@ -22,13 +21,14 @@ import { cn } from "../ui";
 import { useAgents } from "../use-agents";
 import { GatewayNotice } from "./notice";
 import { hostOfEndpoint, iconBtn, message, RunState, smallBtn, textBtn, useGatewayPlan } from "./shared";
-import { GatewaySetup, hostProblem } from "./wizard";
+import { hostProblem } from "@/lib/model-access";
+import { OneClickLine, useOneClick } from "../model-access";
 
 export const GATEWAY_MACHINE_SETTING: Setting = {
   id: "machine.gateway",
   title: "Model gateway",
   section: "Gateway",
-  description: "roll's model gateway: your machines' model requests go out from this computer to your own API keys.",
+  description: "roll's model gateway: your machines' model requests go out from this computer, on your sign-ins and keys.",
   terms: ["gateway", "proxy", "upstream", "api key", "usage", "cost", "failover"],
 };
 
@@ -48,14 +48,19 @@ function ManageLink() {
 
 export function GatewayMachineCard({ machine }: { machine: Machine }) {
   const g = useGatewayPlan();
-  const [setup, setSetup] = useState(false);
-  const wizard = useKept(setup);
+  const one = useOneClick();
+  const going = one.state.phase !== "idle";
+  const was = useRef(going);
+  useEffect(() => {
+    if (was.current && !going) void g.reload();
+    was.current = going;
+  }, [going, g]);
   const info = machine.info?.settings?.gateway;
   const hosts = g.plan?.host === machine.id || !!info;
   if (g.unavailable || g.plan === undefined) return null;
   // Another computer runs it: this machine's part is its endpoint (Endpoints, below).
   if (!hosts && g.plan) return null;
-  if (!hosts && (machine.sandbox || hostProblem(machine))) return null;
+  if (!hosts && hostProblem(machine)) return null;
   const members = (g.plan?.members ?? []).filter((m) => m.machine !== machine.id);
   const ups = info?.settings.upstreams ?? [];
   return (
@@ -73,15 +78,18 @@ export function GatewayMachineCard({ machine }: { machine: Machine }) {
         </SettingRow>
       ) : (
         <SettingRow
-          s={{ ...GATEWAY_MACHINE_SETTING, title: "Set up the gateway on this computer", description: "Your other machines send their model requests through it, to your own API keys. Their requests then go out from here." }}
+          s={{ ...GATEWAY_MACHINE_SETTING, title: "Model access on this computer", description: "Sign in once here, and your other machines reach their models through it. Their requests then go out from this computer." }}
           control={
-            <button type="button" disabled={!reachable(machine)} onClick={() => setSetup(true)} className={smallBtn}>
-              Set up…
-            </button>
+            !going && (
+              <button type="button" disabled={!reachable(machine)} onClick={() => one.start(machine.id)} className={smallBtn}>
+                Set up here
+              </button>
+            )
           }
-        />
+        >
+          <OneClickLine className="mt-2" />
+        </SettingRow>
       )}
-      {wizard.value && <GatewaySetup key={wizard.key} open={wizard.open} onExited={wizard.onExited} machines={g.machines} initialHost={machine.id} onClose={() => (setSetup(false), void g.reload())} onDone={(p) => g.setPlan(p)} />}
     </SettingsSection>
   );
 }
@@ -140,12 +148,13 @@ export function GatewayEndpointItem({ machine, endpoint: e, providerName }: { ma
 
 /**
  * The new-sandbox dialog: new sandboxes join the gateway as they first connect (`new_sandboxes`).
- * Sandboxes roll hosts elsewhere (`backend` isn't `docker`) can't reach it, and never join.
+ * Sandboxes roll hosts elsewhere (not `local`: not in this server's own Docker) can't reach it,
+ * and never join.
  */
-export function NewSandboxGatewayNotice({ backend }: { backend: string }) {
+export function NewSandboxGatewayNotice({ local }: { local: boolean }) {
   const g = useGatewayPlan();
   if (!g.plan?.new_sandboxes) return null;
-  if (backend !== "docker")
+  if (!local)
     return <p className="text-[11.5px] text-subtle">Sandboxes roll hosts can&apos;t reach your gateway on {g.host?.name ?? "your computer"}: this one uses its own keys or login.</p>;
   return (
     <GatewayNotice host={g.host?.name ?? "your gateway's computer"} who={{ kind: "sandboxes" }} fallback={!!g.plan.fallback}>

@@ -21,7 +21,7 @@ Metadata:
       - Label: { default: Slack }
         Parameters: [SlackClientId]
       - Label: { default: Isolated work }
-        Parameters: [PreviewPort, ChecksOnSpot, SandboxImage, Agent37Template]
+        Parameters: [PreviewPort, ChecksOnSpot, MachinesImage, MachinesUrl, SandboxImage]
 
 Parameters:
   ImageTag:
@@ -182,15 +182,19 @@ Parameters:
     Type: String
     Default: ""
     Description: >-
-      The agent sandbox image (deploy/agent/Dockerfile, arm64) for sandboxes as Fargate tasks.
-      Empty: no sandboxes on the fleet (unless Agent37Template is set).
-  Agent37Template:
+      The agent sandbox image (deploy/agent/Dockerfile, arm64) for sandboxes as Fargate tasks,
+      for a stack without roll's machines. Empty: no Fargate sandboxes (MachinesImage wins).
+  MachinesImage:
     Type: String
     Default: ""
     Description: >-
-      ROLL_AGENT37_TEMPLATE, the agent37 workspace template made from deploy/agent/Dockerfile
-      (amd64; e.g. roll-agent-sandbox): agent sandboxes run as agent37 instances, not Fargate
-      tasks. Put the API key in its Secrets Manager entry first. Empty: agent37 is off.
+      ROLL_MACHINES_IMAGE, the agent sandbox image (deploy/agent/Dockerfile) pinned by digest
+      (registry/repo@sha256:<64 hex>): agent sandboxes run on roll's machines. Put the tenant
+      API key in its Secrets Manager entry first. Empty: sandboxes don't run on machines.
+  MachinesUrl:
+    Type: String
+    Default: https://machines.roll.sh
+    Description: ROLL_MACHINES_URL, the machines service sandboxes run on (read only when MachinesImage is set).
   # Accounts and sign-in (docs/accounts.md). Each is off until set; put a provider's client
   # secret in its Secrets Manager entry before setting its client id.
   MailFrom:
@@ -239,7 +243,7 @@ Conditions:
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
   UseEips: !Equals [!Ref UseElasticIps, "true"]
   HasSandboxes: !Not [!Equals [!Ref SandboxImage, ""]]
-  HasAgent37: !Not [!Equals [!Ref Agent37Template, ""]]
+  HasMachines: !Not [!Equals [!Ref MachinesImage, ""]]
   ChecksSpot: !Equals [!Ref ChecksOnSpot, "true"]
   CreateOidc: !Equals [!Ref GitHubOidcProviderArn, ""]
   HasMail: !Not [!Equals [!Ref MailFrom, ""]]
@@ -432,8 +436,11 @@ Resources:
       GroupId: !Ref NodeSecurityGroup
       SourceSecurityGroupId: !Ref NodeSecurityGroup
       IpProtocol: tcp
+      # 7070 is the node's API; 7071 to 7073 are its rolld slots' own (a swap runs two for a
+      # moment, a rollback during a handover three, and each advertises its own:
+      # deploy/cloud/README.md, "Swaps").
       FromPort: 7070
-      ToPort: 7070
+      ToPort: 7073
       Description: signed internal hops between nodes
   # Isolated tasks: out to the internet (images, packages, roll's public endpoints); in, only
   # nodes on the preview port. Nothing admits this group (NodeSecurityGroup lists the NLB and
@@ -511,6 +518,17 @@ Resources:
             Prefix: dashboard/
             ExpirationInDays: 30
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # Swaps (deploy/cloud/README.md): the builds nodes fetch (deploy.sh keeps the last few
+          # and deletes the rest) and what the fleet runs (release.json, the nodes' reports every
+          # minute). Nothing reads an old version.
+          - Id: releases-noncurrent-1-day
+            Status: Enabled
+            Prefix: releases/
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          - Id: fleet-noncurrent-1-day
+            Status: Enabled
+            Prefix: fleet/
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
       PublicAccessBlockConfiguration:
@@ -521,6 +539,16 @@ Resources:
   # The deploy build's compiler cache (deploy.sh build: sccache objects under sccache/), so a build
   # compiles only the crates a commit changed. Nothing in it is needed: an object it lacks is
   # compiled again. Never customer data, so S3's own encryption, not the stack's key.
+  # The agent sandbox image (deploy/agent/Dockerfile), public so roll's machines pull it
+  # anonymously; .github/workflows/agent-image.yml pushes it, and MachinesImage pins a digest.
+  AgentImageRepo:
+    Type: AWS::ECR::PublicRepository
+    Properties:
+      RepositoryName: roll-agent
+      RepositoryCatalogData:
+        AboutText: roll code's agent sandbox (deploy/agent/Dockerfile in roll-sh/roll).
+        OperatingSystems: [Linux]
+        Architectures: [x86-64]
   BuildCacheBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -554,6 +582,14 @@ Resources:
             Action: s3:*
             Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
             Condition: { Bool: { aws:SecureTransport: "false" } }
+          # What a node runs comes only from roll's own build: the builds a swap fetches and the
+          # record of which one serves are the deploy role's to write (deploy.sh), never a
+          # node's, whatever the task role allows elsewhere in the bucket.
+          - Sid: ReleasesAreTheDeploysAlone
+            Effect: Deny
+            Principal: { AWS: !GetAtt TaskRole.Arn }
+            Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion, s3:PutObjectTagging, s3:RestoreObject, s3:PutObjectAcl]
+            Resource: [!Sub "${DataBucket.Arn}/releases/*", !Sub "${DataBucket.Arn}/fleet/release.json"]
 
   ClusterTable:
     # Membership and leases only: rebuilt by the nodes.
@@ -636,14 +672,15 @@ Resources:
       Description: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, the GitHub OAuth app's client secret. Put the real value before setting GitHubOAuthClientId.
       KmsKeyId: !Ref Key
       SecretString: unset
-  # agent37's API key (docs/code/agents.md, "Sandboxes"): read only when Agent37Template is set.
-  Agent37Key:
+  # The machines service's tenant API key (docs/code/agents.md, "Sandboxes"): read only when
+  # MachinesImage is set.
+  MachinesKey:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Type: AWS::SecretsManager::Secret
     Properties:
-      Name: !Sub ${AWS::StackName}/agent37-api-key
-      Description: ROLL_AGENT37_API_KEY, agent37's Sandbox API key (sk_live_…). Put the real value before setting Agent37Template.
+      Name: !Sub ${AWS::StackName}/machines-api-key
+      Description: ROLL_MACHINES_API_KEY, a tenant API key of roll's machines (mk_…). Put the real value before setting MachinesImage.
       KmsKeyId: !Ref Key
       SecretString: unset
   # roll code's GitHub App (docs/code/github-app.md): read only when GitHubAppId is set (the
@@ -721,7 +758,9 @@ Resources:
     Properties:
       RepositoryName: !Ref AWS::StackName
       ImageScanningConfiguration: { ScanOnPush: true }
-      # Tags are commit SHAs: one image per commit, never moved.
+      # Tags are commit SHAs: one image per commit, never moved. A swap serves another build on
+      # the tasks' image, so that image can outlive the last 30: deploy.sh tags it (and the
+      # rollback's, and the stack's fetch image) live-<tag>, which the second rule keeps.
       ImageTagMutability: IMMUTABLE
       EmptyOnDelete: true
       LifecyclePolicy:
@@ -730,7 +769,10 @@ Resources:
             {"rulePriority": 1, "description": "untagged layers after a day",
              "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
              "action": {"type": "expire"}},
-            {"rulePriority": 2, "description": "keep the last 30 images (rollbacks)",
+            {"rulePriority": 2, "description": "never the images live- tags name (deploy.sh: the tasks', a rollback's, the stack's fetch image)",
+             "selection": {"tagStatus": "tagged", "tagPrefixList": ["live-"], "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 36500},
+             "action": {"type": "expire"}},
+            {"rulePriority": 3, "description": "keep the last 30 images (rollbacks)",
              "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 30},
              "action": {"type": "expire"}}
           ]}
@@ -932,7 +974,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
+                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: !GetAtt Key.Arn
@@ -1254,6 +1296,15 @@ Resources:
             - { Name: ROLL_ACME_EMAIL, Value: !Ref AcmeEmail }
             - { Name: ROLL_DASHBOARD_UPSTREAM, Value: "http://127.0.0.1:3000" }
             - { Name: ROLL_DRAIN_TIMEOUT, Value: "90" }
+            # Swaps (deploy/cloud/README.md): the supervisor holds these ports and runs the
+            # fleet's build as its child (deploy/cloud/entrypoint.sh), each in its own slot
+            # (7071 to 7073: what ROLL_ADVERTISE_URL names). A second child starts only with this
+            # much memory free on the instance (and as much as the serving one holds); else
+            # deploy.sh replaces tasks.
+            - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
+            - Name: ROLL_SWAP_SHARE
+              Value: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
+            - { Name: ROLL_SWAP_MIN_MEMORY_MB, Value: "1024" }
             # JSON lines: the metric filters and the Embedded Metric Format metrics below read them.
             - { Name: ROLL_LOG_FORMAT, Value: json }
             - { Name: ROLL_CODE_PREVIEW_DOMAIN, Value: !Ref SiteDomain }
@@ -1266,10 +1317,11 @@ Resources:
             - { Name: ROLL_CODE_FARGATE_CHECK_TASK, Value: !Sub "${AWS::StackName}-check" }
             - { Name: ROLL_CODE_FARGATE_PREVIEW_TASK, Value: !Sub "${AWS::StackName}-preview" }
             - !If [HasSandboxes, { Name: ROLL_CODE_FARGATE_SANDBOX_TASK, Value: !Sub "${AWS::StackName}-sandbox" }, !Ref AWS::NoValue]
-            # agent37 when its template is named (its instances keep their disk across a sleep),
+            # roll's machines when their image is named (a sandbox keeps its disk across a sleep),
             # else Fargate tasks when there's a sandbox image.
-            - { Name: ROLL_SANDBOX_BACKEND, Value: !If [HasAgent37, agent37, !If [HasSandboxes, fargate, none]] }
-            - !If [HasAgent37, { Name: ROLL_AGENT37_TEMPLATE, Value: !Ref Agent37Template }, !Ref AWS::NoValue]
+            - { Name: ROLL_SANDBOX_BACKEND, Value: !If [HasMachines, machines, !If [HasSandboxes, fargate, none]] }
+            - !If [HasMachines, { Name: ROLL_MACHINES_IMAGE, Value: !Ref MachinesImage }, !Ref AWS::NoValue]
+            - !If [HasMachines, { Name: ROLL_MACHINES_URL, Value: !Ref MachinesUrl }, !Ref AWS::NoValue]
             # No NAT: a public IP is a task's only way to the internet (nothing reaches it: the
             # security group admits nodes only).
             - { Name: ROLL_CODE_FARGATE_PUBLIC_IP, Value: "1" }
@@ -1298,7 +1350,7 @@ Resources:
             - { Name: ROLL_SYSTEM_DATABASE, ValueFrom: !Ref SystemDatabase }
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubOAuthSecret }, !Ref AWS::NoValue]
             - !If [HasGoogleSignIn, { Name: ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET, ValueFrom: !Ref GoogleOAuthSecret }, !Ref AWS::NoValue]
-            - !If [HasAgent37, { Name: ROLL_AGENT37_API_KEY, ValueFrom: !Ref Agent37Key }, !Ref AWS::NoValue]
+            - !If [HasMachines, { Name: ROLL_MACHINES_API_KEY, ValueFrom: !Ref MachinesKey }, !Ref AWS::NoValue]
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_PRIVATE_KEY, ValueFrom: !Ref GitHubAppPrivateKey }, !Ref AWS::NoValue]
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref GitHubAppWebhookSecret }, !Ref AWS::NoValue]
             - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubAppClientSecret }, !Ref AWS::NoValue]
@@ -1329,10 +1381,16 @@ Resources:
           RestartPolicy: { Enabled: true, RestartAttemptPeriod: 60 }
           Cpu: 256
           MemoryReservation: 256
-          Memory: 768
+          # Two servers for the moment of a swap. Its /data is its own (the image's volume, not
+          # rolld's cache): nothing it writes is ever run by rolld's supervisor.
+          Memory: 1024
           StopTimeout: 30
           Environment:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
+            - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
+            # The second server starts only with this much free under the container's limit, and
+            # as much as the serving one holds (its resident set); else deploy.sh replaces tasks.
+            - { Name: ROLL_SWAP_MIN_MEMORY_MB, Value: "256" }
             - { Name: DASHBOARD_HOST, Value: 127.0.0.1 }
             - { Name: DASHBOARD_PORT, Value: "3000" }
             # Another build's assets during a roll: deploy.sh uploads each build's under
@@ -2088,6 +2146,18 @@ Resources:
                   - ecr:PutImage
                   - ecr:DescribeImages
                 Resource: [!GetAtt Repository.Arn, !GetAtt CacheRepository.Arn]
+              # The live- tags that keep the images the fleet may need from the lifecycle policy
+              # (deploy.sh, "the images the fleet needs"): a tag only, the image stays.
+              - Sid: EcrLiveTags
+                Effect: Allow
+                Action: [ecr:BatchDeleteImage, ecr:GetLifecyclePolicy]
+                Resource: !GetAtt Repository.Arn
+              # Scaling held still while a swap runs and is watched (two processes a node, and the
+              # watch counts nodes), then let go.
+              - Sid: HoldScaling
+                Effect: Allow
+                Action: [application-autoscaling:RegisterScalableTarget, application-autoscaling:DescribeScalableTargets]
+                Resource: "*"
               - Sid: TaskDefinitions
                 Effect: Allow
                 Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition]
@@ -2104,7 +2174,9 @@ Resources:
                 Resource: [!Ref NodeService, !Ref CanaryService]
               - Sid: Tasks
                 Effect: Allow
-                Action: [ecs:ListTasks, ecs:DescribeTasks]
+                # DescribeContainerInstances: which instance each task is on (a swap's reports
+                # are by instance).
+                Action: [ecs:ListTasks, ecs:DescribeTasks, ecs:DescribeContainerInstances]
                 Resource: "*"
                 Condition: { ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn } }
               - Sid: PassTaskRoles
@@ -2118,6 +2190,17 @@ Resources:
                 Effect: Allow
                 Action: [s3:GetObject, s3:PutObject]
                 Resource: !Sub "${DataBucket.Arn}/dashboard/*"
+              # Swaps (deploy.sh, "swaps"): each build's files, taken from the image this job
+              # pushed, the fleet's desired release, and the nodes' reports.
+              - Sid: Releases
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: [!Sub "${DataBucket.Arn}/releases/*", !Sub "${DataBucket.Arn}/fleet/*"]
+              - Sid: ListReleases
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+                Condition: { StringLike: { s3:prefix: ["releases/*", "fleet/*"] } }
               - Sid: DashboardAssetsKey
                 Effect: Allow
                 Action: [kms:GenerateDataKey, kms:Decrypt]
@@ -2132,6 +2215,14 @@ Resources:
                 Effect: Allow
                 Action: s3:ListBucket
                 Resource: !GetAtt BuildCacheBucket.Arn
+              - Sid: AgentImage
+                Effect: Allow
+                Action: [ecr-public:BatchCheckLayerAvailability, ecr-public:InitiateLayerUpload, ecr-public:UploadLayerPart, ecr-public:CompleteLayerUpload, ecr-public:PutImage, ecr-public:DescribeImages, ecr-public:DescribeRepositories]
+                Resource: !GetAtt AgentImageRepo.Arn
+              - Sid: AgentImageLogin
+                Effect: Allow
+                Action: [ecr-public:GetAuthorizationToken, sts:GetServiceBearerToken]
+                Resource: "*"
               - Sid: Watch
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
@@ -2151,7 +2242,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
 
 Outputs:
   LoadBalancerDnsName:
@@ -2165,6 +2256,9 @@ Outputs:
     Value: !Ref DataBucket
   BuildCacheBucket:
     Value: !Ref BuildCacheBucket
+  AgentImageRepo:
+    Description: The public repository the agent sandbox image is pushed to (agent-image.yml prints the image to put in MachinesImage).
+    Value: !Ref AgentImageRepo
   ClusterTable:
     Value: !Ref ClusterTable
   RepositoryUri:
@@ -2184,8 +2278,8 @@ Outputs:
     Description: The alarms a canary's bake watches (and that roll a deploy back).
     Value: !Join [",", [!Ref CapacityAlarm, !Ref ResetsAlarm, !Ref TaskFailuresAlarm, !Ref ErrorsAlarm, !Ref LatencyAlarm, !Ref HandoffFailuresAlarm, !Ref TakeoversAlarm]]
   SuppliedSecrets:
-    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
-    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
+    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, the machines key before setting MachinesImage, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
+    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
   MailDkimRecords:
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).
     Value: !Join

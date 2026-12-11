@@ -15,12 +15,12 @@ describe("the route tree", () => {
     expect(route("/acme/web/changes/12")).toBe("/$owner/$repo/changes/$number");
     expect(route("/acme/web/work")).toBe("/$owner/$repo/work/");
     expect(route("/acme/web/work/12")).toBe("/$owner/$repo/work/$number");
-    expect(route("/app")).toBe("/app/");
+    expect(route("/dashboard")).toBe("/dashboard/");
     expect(route("/acme/web/queue")).toBe("/$owner/$repo/queue");
     expect(route("/acme/web/settings")).toBe("/$owner/$repo/settings");
-    expect(route("/app/code")).toBe("/app/code/");
-    expect(route("/app/storage/-/iam")).toBe("/app/storage/-/iam");
-    expect(route("/app/storage/photos")).toBe("/app/storage/$bucket");
+    expect(route("/dashboard/code")).toBe("/dashboard/code/");
+    expect(route("/dashboard/storage/-/iam")).toBe("/dashboard/storage/-/iam");
+    expect(route("/dashboard/storage/photos")).toBe("/dashboard/storage/$bucket");
     expect(route("/agents/s/shr_1")).toBe("/agents/s/$id/");
     expect(route("/agents/s/shr_1/opengraph-image")).toBe("/agents/s/$id/opengraph-image");
   });

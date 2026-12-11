@@ -665,7 +665,7 @@ Rates in the repo:
 - **Fargate**, on-demand Linux/ARM64, us-east-1 (`code-preview/src/sandbox.rs`): $0.03238 a
   vCPU-hour and $0.00356 a GB-hour. Billed per second from the start of the image pull, with a
   **1-minute minimum** ([AWS Fargate pricing](https://aws.amazon.com/fargate/pricing/)).
-- **agent37** default instances (`ResourceRates::AGENT37`): per 730-hour month, $0.80 a vCPU,
+- **agent37** default instances (their published rates then; roll has no agent37 backend now): per 730-hour month, $0.80 a vCPU,
   $0.70 a GB of memory and $0.09 a GB of disk, **metered by the minute**; stopped, the disk alone.
 - **agent37's VM type** is **2.5× for compute**, with disk unchanged
   ([their docs](https://www.agent37.com/docs/agents-api/vm-instances)).

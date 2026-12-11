@@ -6533,7 +6533,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/visit": {
       "post": {
-        "description": "Answers `{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/app/apps/visit` asks for it and goes on.",
+        "description": "Answers `{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/dashboard/apps/visit` asks for it and goes on.",
         "operationId": "postServicesIdEnvironmentsEnvVisit",
         "parameters": [
           {
@@ -6565,7 +6565,7 @@
         },
         "responses": {
           "200": {
-            "description": "`{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/app/apps/visit` asks for it and goes on"
+            "description": "`{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/dashboard/apps/visit` asks for it and goes on"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6771,7 +6771,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore": {
       "post": {
-        "description": "Answers `Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails (8 tries at most; the backup environment's administrator is read once, at the restore, and kept sealed until then), and audited as `audit.template.converged`.",
+        "description": "Answers `Backup` (the volume as it was; what's there now backed up first under this environment's name, except a template's preview, never backed up; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails (8 tries at most; the backup environment's administrator is read once, at the restore, and kept sealed until then), and audited as `audit.template.converged`.",
         "operationId": "postServicesIdEnvironmentsEnvVolumeBackupsBidRestore",
         "parameters": [
           {
@@ -6807,11 +6807,11 @@
               }
             }
           },
-          "description": "`{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have)"
+          "description": "`{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have). `bid` `latest`: its newest. Into a `pv-` environment, whatever the source, its own backups included: 403 unless roll previews said its preview is the repo's own code (README, \"Templates in previews\"); recorded, so `untrusted: true` deletes it later. A template preview, or a `pv-` environment ever seeded, has no backups to restore from (409), and a template preview where the node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`) none restored into (409)"
         },
         "responses": {
           "200": {
-            "description": "`Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails (8 tries at most; the backup environment's administrator is read once, at the restore, and kept sealed until then), and audited as `audit.template.converged`"
+            "description": "`Backup` (the volume as it was; what's there now backed up first under this environment's name, except a template's preview, never backed up; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails (8 tries at most; the backup environment's administrator is read once, at the restore, and kept sealed until then), and audited as `audit.template.converged`"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

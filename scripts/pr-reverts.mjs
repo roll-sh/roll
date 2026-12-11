@@ -61,6 +61,14 @@ for (const t of targets) {
   const base = git("merge-base", "origin/main", ref).trim();
   // Deleted ranges per file, on the base's side.
   const diff = git("diff", "-U0", "--no-color", "--no-renames", base, ref, "--", ...paths);
+  // Renames (old path → new path): a moved file isn't a deleted one.
+  const moves = new Map(
+    git("diff", "--name-status", "-M", "--diff-filter=R", base, ref, "--", ...paths)
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => l.split("\t"))
+      .map(([, from, to]) => [from, to]),
+  );
   const ranges = new Map();
   let file = null;
   let header = false; // between `diff --git` and its first hunk: a deleted line can start with "--" too
@@ -78,6 +86,20 @@ for (const t of targets) {
     try {
       blob = git("rev-parse", `${ref}:${f}`).trim();
     } catch {
+      // Moved by the pull request (a renamed directory): what moved is checked like any other file.
+      const to = moves.get(f);
+      if (to) {
+        if (git("rev-parse", `${ref}:${to}`).trim() === git("rev-parse", `${base}:${f}`).trim()) continue;
+        const stale = git("rev-list", `--since=${days} days ago`, "--max-count=60", base, "--", f).split("\n").filter(Boolean).slice(1).find((c) => {
+          try {
+            return git("rev-parse", `${c}:${f}`).trim() === git("rev-parse", `${ref}:${to}`).trim();
+          } catch {
+            return false;
+          }
+        });
+        if (stale) older.push(`${f}, moved to ${to}, is as main had it at ${stale.slice(0, 10)}`);
+        continue;
+      }
       // Deleted by the pull request: someone else's new file?
       const added = git("log", "--diff-filter=A", `--since=${days} days ago`, "--format=%s", base, "--", f).split("\n").filter(Boolean).map((s) => Number(s.match(/\(#(\d+)\)$/)?.[1] ?? 0)).find((n) => n && n !== t.n);
       if (added) older.push(`${f}, which #${added} added, is deleted`);

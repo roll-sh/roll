@@ -1,5 +1,5 @@
 import { Eye, EyeOff, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Link } from "@/components/link";
 import {
   agoMs,
@@ -55,7 +55,7 @@ export function StorageDevApi() {
     <AppShell
       crumb={
         <>
-          <Link href="/app/storage" className="text-muted hover:text-fg">
+          <Link href="/dashboard/storage" className="text-muted hover:text-fg">
             Storage
           </Link>{" "}
           <span className="text-subtle">/</span> API
@@ -269,6 +269,7 @@ function randomSecret() {
 
 function JwtPanel({ view, onView }: { view: StorageApiView; onView: (v: StorageApiView) => void }) {
   const auth = view.auth;
+  const secretErrId = useId();
   const [secret, setSecret] = useState("");
   const [show, setShow] = useState(false);
   const [issuer, setIssuer] = useState(auth.jwt_issuer ?? "");
@@ -322,6 +323,7 @@ function JwtPanel({ view, onView }: { view: StorageApiView; onView: (v: StorageA
         <Field
           label={auth.jwt_secret_set ? "Replace secret" : "Secret"}
           hint={secretErr ?? (secret ? `${secret.length} characters` : auth.jwt_secret_set ? "empty: keep the current secret" : "32–512 characters")}
+          hintId={secretErrId}
         >
           <span className="flex items-center gap-1 rounded-lg border border-line bg-bg pr-1 focus-within:border-line-2">
             <input
@@ -332,6 +334,7 @@ function JwtPanel({ view, onView }: { view: StorageApiView; onView: (v: StorageA
               spellCheck={false}
               placeholder={auth.jwt_secret_set ? "••••••••  (unchanged)" : "at least 32 characters"}
               aria-invalid={!!secretErr}
+              aria-describedby={secretErr ? secretErrId : undefined}
               className="min-w-0 flex-1 bg-transparent px-2.5 py-1.5 font-mono text-[12px] outline-none placeholder:text-subtle"
             />
             {secret && (
@@ -588,7 +591,7 @@ function RulesPanel({ view }: { view: StorageApiView }) {
         ) : buckets.length === 0 ? (
           <p className="text-[13px] text-muted">
             No buckets yet.{" "}
-            <Link href="/app/storage" className="text-accent hover:underline">
+            <Link href="/dashboard/storage" className="text-accent hover:underline">
               Create one
             </Link>{" "}
             to give it rules.
@@ -657,7 +660,7 @@ function RulesPanel({ view }: { view: StorageApiView }) {
             {applied && (
               <p className="rise text-[13px] text-ok">
                 Applied to <span className="font-mono">{applied}</span>.{" "}
-                <Link href={`/app/storage/${encodeURIComponent(applied)}#settings`} className="text-accent hover:underline">
+                <Link href={`/dashboard/storage/${encodeURIComponent(applied)}#settings`} className="text-accent hover:underline">
                   View its policy
                 </Link>
               </p>

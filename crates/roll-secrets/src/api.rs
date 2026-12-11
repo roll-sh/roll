@@ -178,16 +178,16 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cloud-accounts"), get(cloud_accounts).post(add_cloud_account))
         .route(&format!("{P}/cloud-accounts/{{id}}"), axum::routing::delete(delete_cloud_account))
         .route(&format!("{P}/github-apps"), get(github_apps).post(add_github_app))
-        .route(&format!("{P}/github-apps/{{id}}"), axum::routing::delete(delete_github_app))
+        .route(&format!("{P}/github-apps/{{id}}"), axum::routing::delete(delete_github_app).patch(update_github_app))
         .route(&format!("{P}/outside-databases"), get(outside_databases).post(add_outside_database))
         .route(&format!("{P}/outside-databases/{{id}}"), axum::routing::delete(delete_outside_database).patch(update_outside_database))
         .route(&format!("{P}/outside-databases/{{id}}/rotate-admin"), post(rotate_outside_admin))
         .route(&format!("{P}/directories"), get(directories).post(add_directory))
-        .route(&format!("{P}/directories/{{id}}"), axum::routing::delete(delete_directory))
+        .route(&format!("{P}/directories/{{id}}"), axum::routing::delete(delete_directory).patch(update_directory))
         .route(&format!("{P}/snowflake-accounts"), get(snowflake_accounts).post(add_snowflake_account))
-        .route(&format!("{P}/snowflake-accounts/{{id}}"), axum::routing::delete(delete_snowflake_account))
+        .route(&format!("{P}/snowflake-accounts/{{id}}"), axum::routing::delete(delete_snowflake_account).patch(update_snowflake_account))
         .route(&format!("{P}/atlas-projects"), get(atlas_projects).post(add_atlas_project))
-        .route(&format!("{P}/atlas-projects/{{id}}"), axum::routing::delete(delete_atlas_project))
+        .route(&format!("{P}/atlas-projects/{{id}}"), axum::routing::delete(delete_atlas_project).patch(update_atlas_project))
         .route(&format!("{P}/gateways"), get(gateways).post(add_gateway))
         .route(&format!("{P}/gateways/{{id}}"), axum::routing::delete(delete_gateway))
         .route(&format!("{P}/kubernetes"), get(kubernetes_clusters).post(add_kubernetes_cluster))
@@ -601,7 +601,7 @@ async fn set_imports(State(s): S, Who(c): Who, Path((project, env)): Path<(Strin
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackupBody {
-    /// An X25519 public key (base64url): only its holder opens the archive.
+    /// A seal key (base64url X25519, or a P-256 point: roll-seal): only its holder opens the archive.
     recipient: String,
 }
 
@@ -1094,6 +1094,11 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         (Some(to), 2) => Some((to, format!("roll-secrets:v2:{project}:{env}:{path}:{consumer}"))),
         _ => return Err(Error::BadRequest("seal_version is 1 or 2".into())),
     };
+    // The key's format is the box's (roll-seal-v1 to X25519, v2 to P-256), checked before anything
+    // is read: a FIPS build refuses an X25519 key here.
+    if let Some((to, _)) = &seal {
+        roll_seal::check_public(to).map_err(|e| Error::BadRequest(format!("seal_to: {e}")))?;
+    }
     let (p, e, cons) = (project.clone(), env.clone(), consumer.clone());
     let (untrusted, dynamic, codes, placeholders, minutes, maker) = (r.untrusted, r.dynamic, r.codes, r.placeholders, r.placeholder_minutes, r.maker);
     if (minutes.is_some() || maker.is_some()) && !placeholders {
@@ -1864,6 +1869,26 @@ async fn github_apps(State(s): S, Who(c): Who, Path(project): Path<String>) -> c
 async fn add_github_app(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {
     let n: crate::github_app::NewGitHubApp = body(&b)?;
     Ok(created(blocking(s, move |s| s.add_github_app(&project, n, &c)).await?))
+}
+
+async fn update_github_app(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: crate::github_app::GitHubAppChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.update_github_app(&project, &id, ch, &c)).await?))
+}
+
+async fn update_directory(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: crate::directories::DirectoryChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.update_directory(&project, &id, ch, &c)).await?))
+}
+
+async fn update_snowflake_account(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: crate::snowflake::SnowflakeAccountChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.update_snowflake_account(&project, &id, ch, &c)).await?))
+}
+
+async fn update_atlas_project(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: crate::atlas::AtlasProjectChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.update_atlas_project(&project, &id, ch, &c)).await?))
 }
 
 async fn delete_github_app(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<StatusCode> {

@@ -1517,8 +1517,9 @@ pub enum AppsCmd {
     },
     /// The environment's volume backups (daily and the newest seven kept, unless
     /// `run.volume.backups` says otherwise): list them, `--now` to back up now, or `--restore
-    /// <id>` to put the volume back as it was then; `--from <env>`: list or restore another
-    /// environment's backups here (seeding staging from production). Asks first; `--yes` doesn't.
+    /// <id>` (or `latest`) to put the volume back as it was then; `--from <env>`: list or restore
+    /// another environment's backups here (seeding staging, or a preview's database, from
+    /// production). Asks first; `--yes` doesn't.
     Backups {
         #[command(flatten)]
         target: Target,

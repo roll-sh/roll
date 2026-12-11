@@ -4,11 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, Machine, Reply } from "@/lib/agents-api";
 import type { GithubRepoChoice, HostConnection } from "@/lib/code-api";
 import type { RepoPick } from "@/lib/project-repos";
-import { openProjectDialog, resetProjectDialogs } from "@/lib/agents-project-dialogs";
+import { closeProjectDialog, openProjectDialog, resetProjectDialogs } from "@/lib/agents-project-dialogs";
 import { resetAgentsSurface } from "@/lib/agents-surface";
 import { ProjectDialogs } from "./project-actions";
 import { repoNameProblem } from "./project-new";
-import { mirrored, project } from "@/test/agents";
+import { machine, mirrored, project } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { api, resetApi } from "@/test/api";
 
@@ -67,6 +67,21 @@ describe("adding a project (one dialog)", () => {
     await userEvent.click(within(sheet()).getByRole("button", { name: "Start an agent" }));
     expect(startNew).toHaveBeenCalledWith("prj_new");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("lists the person's roll projects first, each with its page, and clones the repo picked from one", async () => {
+    const projects = vi.fn(async () => [{ id: "prj_app", name: "Acme app", icon: null, repos: ["acme/web", "acme/roll"] }]);
+    const { h } = dialog({ services: { repos: vi.fn(async () => [...repos, { ...repos[1], name: "docs", full_name: "acme/docs" }]), projects } });
+    const list = within(sheet()).getByRole("list", { name: "Repos" });
+    await within(list).findByRole("button", { name: /^docs/ });
+    const app = within(list).getByRole("button", { name: /Acme app/ });
+    expect(within(list).getByRole("link", { name: "Open Acme app's page" })).toHaveAttribute("href", "/dashboard/projects/prj_app");
+    // A project's repos aren't listed again under the others.
+    expect(within(list).getByText("Other repos on roll")).toBeInTheDocument();
+    expect(within(list).queryAllByRole("button", { name: /^web/ })).toHaveLength(0);
+    await userEvent.click(app);
+    await userEvent.click(within(list).getByRole("button", { name: /^web/ }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "web" } }));
   });
 
   it("clones one of the owner's repos with its steps shown, retrying with the same command id", async () => {
@@ -158,6 +173,24 @@ describe("adding a project (one dialog)", () => {
     expect(await within(sheet()).findByRole("status")).toHaveTextContent("acme/site");
     expect(make).toHaveBeenCalledWith("acme", expect.objectContaining({ type: "host", owner: "acme", connection: forgejo, repo: expect.objectContaining({ path: "ada/site" }) }), expect.any(Function));
     expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "site" } });
+  });
+
+  it("adds to a sandbox that's asleep (it wakes for it), and never to another machine than the one asked for", async () => {
+    const nap: Machine = { ...machine(), id: "mch_nap", name: "nap", online: false, sandbox: { local: true, size: "standard", tier: "shared", status: "stopped" } };
+    const gone: Machine = { ...machine(), id: "mch_off", name: "old-laptop", online: false };
+    const { h } = dialog({ machines: [machine(), nap, gone], on: "mch_nap", services: { repos: vi.fn(async () => repos) } });
+    expect(within(sheet()).getByText(/nap is asleep\. Adding a project wakes it/)).toBeInTheDocument();
+    const list = within(sheet()).getByRole("list", { name: "Repos" });
+    await userEvent.click(await within(list).findByRole("button", { name: /^roll/ }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_nap", expect.any(String), expect.objectContaining({ type: "project.add" })));
+    act(() => closeProjectDialog());
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    // Offline: it says so, and adding goes to another machine only when asked.
+    act(() => openProjectDialog({ kind: "add", machine: "mch_off" }));
+    expect(await screen.findByText(/old-laptop is offline/)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Repos" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Add it to another machine" }));
+    expect(await screen.findByRole("list", { name: "Repos" })).toBeInTheDocument();
   });
 
   it("repo names: what the server takes", () => {

@@ -7,7 +7,7 @@ vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
   useNavigate: () => navigate,
   useLocation: <T,>(opts?: { select?: (l: { pathname: string }) => T }) => {
-    const l = { pathname: "/app/projects/prj_1" };
+    const l = { pathname: "/dashboard/projects/prj_1" };
     return opts?.select ? opts.select(l) : l;
   },
 }));
@@ -22,7 +22,7 @@ it("G then a letter goes there (the project's own pages too); typed in a field i
 
   fireEvent.keyDown(window, { key: "g" });
   fireEvent.keyDown(window, { key: "s" });
-  expect(navigate).toHaveBeenLastCalledWith({ href: "/app/projects/prj_1/secrets" });
+  expect(navigate).toHaveBeenLastCalledWith({ href: "/dashboard/projects/prj_1/secrets" });
 
   navigate.mockClear();
   const field = screen.getByLabelText("Name");

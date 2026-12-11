@@ -26,7 +26,8 @@ For every agent at once, whatever their tokens allow: the policy's `agents_ask`,
 ## What the agent sees
 
 The agent's call doesn't fail. It answers `approval_pending` with the approval's id (`apr_…`) and a
-link. The agent tells you, then sends the same call again, which runs once you approve. The CLI
+link. The agent tells you, then sends the same call again, which runs once you approve (in search
+mode, through the same run tool: the answer's `retry` is that call). The CLI
 waits by itself and prints the link.
 
 ## Decide

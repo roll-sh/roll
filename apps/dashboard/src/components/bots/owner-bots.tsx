@@ -5,7 +5,7 @@ import type { PublicBot } from "@/lib/bots-api";
 import { BotAvatar } from "./bot-avatar";
 import { BotCard } from "./bot-card";
 
-const NEW_BOT = "/app/bots/new";
+const NEW_BOT = "/dashboard/bots/new";
 
 /**
  * An owner's Bots tab (`/<owner>?tab=bots`, docs/code/bots.md §10.2.1): the teammates it made, in

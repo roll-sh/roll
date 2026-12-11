@@ -142,7 +142,7 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", random(16))
 }
 
-pub use roll_auth::credentials::{SECRET_PREFIXES, checksum_ok, new_secret};
+pub use roll_auth::credentials::{SECRET_PREFIXES, checksum_ok, new_secret, secret_len};
 
 /// Every roll grant secret in `text` whose checksum holds (in a pushed file, a paste, a log).
 pub fn find_secrets(text: &str) -> Vec<String> {
@@ -151,7 +151,7 @@ pub fn find_secrets(text: &str) -> Vec<String> {
         let mut from = 0;
         while let Some(i) = text[from..].find(p) {
             let start = from + i;
-            let end = start + p.len() + 40;
+            let end = start + p.len() + secret_len(p);
             if let Some(candidate) = text.get(start..end)
                 && checksum_ok(candidate)
                 && text[end..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
@@ -1208,6 +1208,7 @@ impl Access {
                             "rlp_" => Some("accounts".to_string()),
                             "rlq_" => Some("secrets".to_string()),
                             "rlph" => Some("secrets".to_string()),
+                            "rgk_" => Some("agents".to_string()),
                             _ => None,
                         }),
                         action: Some("admin".into()),
@@ -1293,7 +1294,7 @@ impl Access {
                     None,
                     format!("roll revoked your token \"{}\"", mail_name(&g.name)),
                     format!(
-                        "roll revoked your token \"{}\" ({}): its secret was found where others could read it. Its page says where: {}/app/access/tokens/{}\n\nMake a new one if you still need it, and keep it out of code and logs.\n",
+                        "roll revoked your token \"{}\" ({}): its secret was found where others could read it. Its page says where: {}/dashboard/access/tokens/{}\n\nMake a new one if you still need it, and keep it out of code and logs.\n",
                         mail_name(&g.name),
                         g.id,
                         self.web_url(),
@@ -1440,7 +1441,7 @@ impl Access {
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
-        let link = format!("Agent activity: {}/app/access", self.web_url());
+        let link = format!("Agent activity: {}/dashboard/access", self.web_url());
         for (tool, subject, line) in &due {
             self.tell_admins(&format!("activity_alert:{tool}"), subject.clone(), format!("{line}\n\n{link}"));
             if let Some((chat, (install, channel))) = self.chat.get().cloned().zip(self.chat_target())
@@ -1481,7 +1482,7 @@ impl Access {
                 })
                 .collect();
             let count = if grants.len() == 1 { "One roll token expires".to_string() } else { format!("{} roll tokens expire", grants.len()) };
-            format!("{count} within a week: {}. Give one longer at {}/app/access, or let it go.", names.join(", "), self.web_url())
+            format!("{count} within a week: {}. Give one longer at {}/dashboard/access, or let it go.", names.join(", "), self.web_url())
         };
         // Each person hears of their own tokens only.
         let mut people: std::collections::BTreeMap<&str, Vec<&store::Grant>> = Default::default();
@@ -1684,7 +1685,7 @@ impl Access {
         let from = ip.as_deref().map(|i| format!(" from {i}")).unwrap_or_default();
         let subject = format!("A decoy token was used: \"{name}\"");
         let text = format!(
-            "Someone used roll's decoy token \"{name}\" ({}){from}, calling {route}. Nobody should ever use it: whoever did found it where it was planted. Nothing was allowed, and they were told it isn't a valid token.\n\nIts page has when and from where: {}/app/access/tokens/{}\n",
+            "Someone used roll's decoy token \"{name}\" ({}){from}, calling {route}. Nobody should ever use it: whoever did found it where it was planted. Nothing was allowed, and they were told it isn't a valid token.\n\nIts page has when and from where: {}/dashboard/access/tokens/{}\n",
             g.id,
             self.web_url(),
             g.id,
@@ -1711,7 +1712,7 @@ impl Access {
         let name = plain(name);
         let roams = if new.networks >= store::ROAMING { " It's used from many networks now, so this is the last message like this about it." } else { "" };
         let text = format!(
-            "roll token \"{name}\" was used from a new network, {} (it's been used from {} now). Not you? Revoke it: {}/app/access/tokens/{id}.{roams}",
+            "roll token \"{name}\" was used from a new network, {} (it's been used from {} now). Not you? Revoke it: {}/dashboard/access/tokens/{id}.{roams}",
             new.network,
             new.networks,
             self.web_url(),
@@ -1719,7 +1720,7 @@ impl Access {
         if user.is_some() {
             let name = mail_name(&name);
             let mail = format!(
-                "Your roll token \"{name}\" ({id}) was used from a new network, {} (it's been used from {} now). Not you? Revoke it: {}/app/access/tokens/{id}\n",
+                "Your roll token \"{name}\" ({id}) was used from a new network, {} (it's been used from {} now). Not you? Revoke it: {}/dashboard/access/tokens/{id}\n",
                 new.network,
                 new.networks,
                 self.web_url(),
@@ -1787,14 +1788,14 @@ impl Access {
             };
             let name = mail_name(&a.grant_name);
             let because = a.asked_because.as_ref().map(|b| format!(" It asked because {}.", b.kind.words())).unwrap_or_default();
-            let url = format!("{}/app/access/approvals?id={}", me.web_url(), a.id);
+            let url = format!("{}/dashboard/access/approvals?id={}", me.web_url(), a.id);
             for to in deciders(&gates, user.as_deref(), &admins) {
                 let own = user.as_deref() == Some(to.as_str());
                 let (subject, text) = if own {
                     (
                         format!("Your roll token \"{name}\" waits on your approval"),
                         format!(
-                            "Your roll token \"{name}\" ({}) asks to {} in {}.{because} See what it asks and approve or deny it at {url}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/app/access/tokens/{}\n",
+                            "Your roll token \"{name}\" ({}) asks to {} in {}.{because} See what it asks and approve or deny it at {url}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
                             a.grant_id,
                             a.action,
                             a.product,
@@ -1912,7 +1913,7 @@ impl Access {
 
     /// Where a person approves `a` on the dashboard.
     pub fn approval_url(&self, id: &str) -> String {
-        format!("{}/app/access/approvals?id={id}", self.web_url())
+        format!("{}/dashboard/access/approvals?id={id}", self.web_url())
     }
 
     /// Decide an approval as `by`, under the policy's approval rules: when rules cover it, `by`

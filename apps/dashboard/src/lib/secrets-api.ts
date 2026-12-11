@@ -135,7 +135,8 @@ export function secretsApi(project: string) {
     secrets: (env: string, path = "/") => req<Secret[]>("GET", `${E(env)}/secrets${qs({ path })}`),
     secret: (env: string, key: string, path = "/", type?: SecretType) => req<Secret>("GET", `${K(env, key)}${qs({ path, type })}`),
     set: (env: string, key: string, body: SetSecret, path = "/") => req<Written>("PUT", `${K(env, key)}${qs({ path })}`, body),
-    remove: (env: string, key: string, path = "/", type?: SecretType) => req<Written>("DELETE", `${K(env, key)}${qs({ path, type })}`),
+    /** `ifVersion`: refused (409 `stale`) when the key moved on since it was read, as a set is. */
+    remove: (env: string, key: string, path = "/", type?: SecretType, ifVersion?: number) => req<Written>("DELETE", `${K(env, key)}${qs({ path, type, if_version: ifVersion })}`),
     /** A decoy key (an admin's): answered as the key, never its value. */
     addDecoy: (env: string, d: NewDecoy) => req<Secret>("POST", `${E(env)}/decoys`, d),
     /** Reveals one value (audited). `resolve` (default true) expands references. */
@@ -169,7 +170,8 @@ export function secretsApi(project: string) {
     change: (env: string, seq: number, state = false) => req<ChangeDetail>("GET", `${E(env)}/changes/${seq}${qs({ state: state ? 1 : undefined })}`),
     /** `bypass` (an admin's, past a protected environment's approvals) takes a `reason`, audited with it. */
     rollback: (env: string, body: { to?: number; at?: number; message?: string; bypass?: boolean; reason?: string }) => req<Applied>("POST", `${E(env)}/rollback`, body),
-    promote: (to: string, from: string, body: { path?: string; keys?: string[]; message?: string }) => req<Applied>("POST", `${E(to)}/promote${qs({ from })}`, body),
+    /** `expect`: each key reviewed with its plan row's `source_stamp` (409 `stale` if the source moved since). */
+    promote: (to: string, from: string, body: { path?: string; keys?: string[]; message?: string; expect?: Record<string, string> }) => req<Applied>("POST", `${E(to)}/promote${qs({ from })}`, body),
     /** What a promote would add or change, by fingerprint, writing nothing (needs reveal in `from` and write in `to`). */
     promotePlan: (to: string, from: string, body: { path?: string; keys?: string[] }) => req<PromotePlan>("POST", `${E(to)}/promote${qs({ from })}`, { ...body, dry_run: true }),
 
@@ -275,6 +277,8 @@ export function secretsApi(project: string) {
     /** Postgres outside roll: registering one connects to it and checks both roles. */
     githubApps: () => req<GitHubApp[]>("GET", `${P}/github-apps`),
     addGitHubApp: (a: { name: string; app_id: number; installation_id: number; private_key: string; api_base?: string; repositories: string[]; permissions: Record<string, string> }) => req<GitHubApp>("POST", `${P}/github-apps`, a),
+    /** A new private key (PEM), proven with GitHub first; the App is then the caller's. */
+    replaceGitHubAppKey: (id: string, private_key: string) => req<GitHubApp>("PATCH", `${P}/github-apps/${enc(id)}`, { private_key }),
     deleteGitHubApp: (id: string) => req<null>("DELETE", `${P}/github-apps/${enc(id)}`),
     outsideDatabases: () => req<OutsideDatabase[]>("GET", `${P}/outside-databases`),
     addOutsideDatabase: (d: { name: string; url: string; roles: [string, string] | []; group?: string; ca?: string; gateway?: string }) => req<OutsideDatabase>("POST", `${P}/outside-databases`, d),
@@ -282,14 +286,20 @@ export function secretsApi(project: string) {
     /** LDAP and Active Directory: registering one binds to it and finds its accounts, groups and base. */
     directories: () => req<Directory[]>("GET", `${P}/directories`),
     addDirectory: (d: NewDirectory) => req<Directory>("POST", `${P}/directories`, d),
+    /** A new bind password, bound with first; the directory is then the caller's. */
+    replaceDirectoryPassword: (id: string, bind_password: string) => req<Directory>("PATCH", `${P}/directories/${enc(id)}`, { bind_password }),
     deleteDirectory: (id: string) => req<null>("DELETE", `${P}/directories/${enc(id)}`),
     /** Snowflake: registering one signs in as its admin user and finds the managed user and the roles. */
     snowflakeAccounts: () => req<SnowflakeAccount[]>("GET", `${P}/snowflake-accounts`),
     addSnowflakeAccount: (a: NewSnowflakeAccount) => req<SnowflakeAccount>("POST", `${P}/snowflake-accounts`, a),
+    /** A new admin private key (PEM), signed in with first; the account is then the caller's. */
+    replaceSnowflakeKey: (id: string, admin_private_key: string) => req<SnowflakeAccount>("PATCH", `${P}/snowflake-accounts/${enc(id)}`, { admin_private_key }),
     deleteSnowflakeAccount: (id: string) => req<null>("DELETE", `${P}/snowflake-accounts/${enc(id)}`),
     /** MongoDB Atlas: registering one takes a token as its service account and finds the managed users. */
     atlasProjects: () => req<AtlasProject[]>("GET", `${P}/atlas-projects`),
     addAtlasProject: (a: NewAtlasProject) => req<AtlasProject>("POST", `${P}/atlas-projects`, a),
+    /** A new secret of the same service account, used first; the registration is then the caller's. */
+    replaceAtlasSecret: (id: string, client_secret: string) => req<AtlasProject>("PATCH", `${P}/atlas-projects/${enc(id)}`, { client_secret }),
     deleteAtlasProject: (id: string) => req<null>("DELETE", `${P}/atlas-projects/${enc(id)}`),
     /** Gateways into private networks: making one returns its roll token once. */
     gateways: () => req<Gateway[]>("GET", `${P}/gateways`),

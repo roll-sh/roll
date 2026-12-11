@@ -351,7 +351,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit': its replay in that engine (github.flow_browsers), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -401,7 +401,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state= → Change[]
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds it, any case (at most 200 bytes); limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -740,6 +740,7 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
+GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
 POST  /v1/code/changes/{id}/review-requests {reviewer: "@name" | "agent:name" | "app:name" | "roll", required?} → 201 (the list)
@@ -1355,8 +1356,12 @@ Answered anywhere (here, the agents canvas, the session screen, a chat card), it
 
 An org can pool its members' provider subscriptions for its bots (docs/code/bots.md §6.3). The
 pool is a proxy (CLIProxyAPI) on one of the org's machines, whose `config.toml` names it (`[pool]
-proxy = …`); roll sets it up and manages it only through the daemon's fixed `pool.*` commands.
-Sign-ins live only inside that proxy on that machine: never in roll's database, the relay or a
+proxy = …`), or on one of its sandboxes, whose image carries a pinned release (the sandbox's
+daemon says so in `hello`: `MachineInfo.pool`); roll sets it up and manages it only through the
+daemon's fixed `pool.*` commands. A sandbox's pool listens on loopback only (sandboxes share no
+network): the org's other machines reach it through a port the relay forwards (bots.md §6.3, "the
+relay-forwarded port"), which roll opens on a bot's home for a pool turn and on a machine an admin
+puts on the pool (`…/pool/machines`, once `pool_for` is `bots_and_members`). Sign-ins live only inside that proxy on that host: never in roll's database, the relay or a
 reply. A member adds their own account: the dashboard (or `roll code bot pool add`) opens the
 provider's sign-in, and the address the provider sends them to is sealed in their browser to the
 host's `seal_key` (`roll-pool-signin:<signin id>` as the context) and passed on unopened. Nothing
@@ -1379,20 +1384,26 @@ PoolAccount = {id /* pac_… */, member: string | null /* null: the org's own */
                health: {state: PoolAccountState, windows: {id, used_percent, resets_at: number | null}[],
                         recovery_stage: string | null, checked_at: number | null},
                requests_today: null, created_at}
-Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine", id, label}, proxy_version,
-               pool_for: "bots", join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
+Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine" | "sandbox", id /* its machine */, label}, proxy_version,
+               pool_for: "bots" | "bots_and_members" /* also the machines an admin puts on it */, join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
                when_limited: "hold" | "fallback", fallback_endpoint: string | null, max_live: number | null, monthly_usd: number | null,
                live, live_limit, seal_key /* the host's: seal a sign-in's address to it */, error: string | null,
-               accounts: PoolAccount[] /* an admin sees all; a member their own */, created_by, created_at, updated_at}
+               accounts: PoolAccount[] /* an admin sees all; a member their own */,
+               machines: PoolMachine[] /* an admin's only; [] to others */, created_by, created_at, updated_at}
+PoolMachine = {machine /* mch_… */, name, providers: string[] /* the ones the endpoint serves */, joined_at,
+               error: string | null /* the last join or leave that failed, and why */}
 PoolSignin  = {id /* psi_… */, provider, url /* the provider's sign-in page */, state: "wait" | "ok" | "error", error: string | null,
                account: PoolAccount | null /* once ok */, expires_at /* 5 minutes after it started */}
 
 GET    /v1/code/agents/{owner}/bots/pool → Pool                              member (403 a bot); 404 `no_pool`. Reads the host's status when it's online
-POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine", id}} → 201 Pool
-       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`; `{kind: "sandbox"}`: 400 `pool_sandbox`,
-       not built); 409 `pool_exists`. Set up on the host now when it's online, else at the next read or pool turn.
-PATCH  /v1/code/agents/{owner}/bots/pool Partial<{join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
-       admin; 400 `pool_for` (`bots_and_members`: not built), 400 `no_endpoint` (not one of the org's endpoints, or
+                                                                              (an asleep sandbox host is woken only while the pool isn't ready)
+POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine" | "sandbox", id}} → 201 Pool
+       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`) or sandboxes, by `sbx_…` or its
+       machine's id (400 `not_your_sandbox`); a sandbox only once its daemon said it can run the proxy (400 `pool_sandbox`:
+       it hasn't connected yet, or its image has none); 409 `pool_exists`. Set up on the host now when it's online (a
+       sandbox is woken), else at the next read or pool turn.
+PATCH  /v1/code/agents/{owner}/bots/pool Partial<{pool_for, join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
+       admin; 400 `pool_for` (not one of the two), 409 `machines_on_pool` (back to `bots` while machines are on it), 400 `no_endpoint` (not one of the org's endpoints, or
        `fallback` without one). A new strategy goes to the host first. Held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool → 204                               admin: the host stops the proxy and deletes every sign-in, then the rows go
        A `Notice` (`notice` on the stream, kept for `…/automations/notices`) goes to the org's and to
@@ -1410,6 +1421,15 @@ PATCH  /v1/code/agents/{owner}/bots/pool/accounts/{id} Partial<{enabled, label, 
        its member sets `label` and `cap_percent`, an admin `priority` and `weight` (403 the other's fields), either `enabled`;
        404 anyone else. Goes to the host first. Turned on: held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id} → 204                 its member or an admin (404 others): the host deletes its sign-in
+POST   /v1/code/agents/{owner}/bots/pool/machines {machine, providers?: string[]} → Pool
+       admin; puts one of the org's machines on the pool: a forwarded port on it (`forward.listen`), its own client key
+       (`machine:<id>`) sealed by the host straight to it as the endpoint's key (`pool.client` with `endpoint`), and the
+       endpoint `roll-pool` (kind `cliproxy`, `http://127.0.0.1:<port>`, `providers` or its Claude Code and Codex). 409
+       `pool_for` (the pool serves bots only), 404 (no pool; not the org's machine: a member's own machines are another
+       owner's), 400 `pool_host`, 409 (it seals no keys yet; neither provider), 503 `pool_unreachable`. Again: the same
+       port, a new key. A step that fails undoes the ones before it and is kept in `error`.
+DELETE /v1/code/agents/{owner}/bots/pool/machines/{machine} → Pool          admin: the key revoked on the host (that must
+       work), the endpoint and port removed from the machine (if it's online), its streams closed. 404 not on the pool.
 ```
 
 A host that's away is 503 `pool_unreachable`; a host that lost its pool (its `[pool]` taken out, its
@@ -1655,14 +1675,20 @@ times in these shapes are **milliseconds** (`Millis`), unlike the rest of this A
 ```
 POST /v1/code/agents/login {name?, hostname?, os? /* what the machine says about itself, one line, ≤ 64 */}
        → DeviceLogin {device_code /* rld_… */, user_code /* "BCDF-GHJK" */,
-       verification_uri /* {web}/app/agents/connect?code=… */, interval: 5, expires_in: 900}
+       verification_uri /* {web}/dashboard/agents/connect?code=… */, interval: 5, expires_in: 900}
        No caller needed. 429 (Retry-After) while 20 logins from the client's address (an IPv6 address's
        /64; `X-Forwarded-For` only with trust_forwarded_for, as for event streams) are waiting; when
        10,000 are waiting in all, the oldest pending login of the address with the most goes to make
        room (never a refusal for everyone). 400 a non-string field.
-POST /v1/code/agents/login/poll {device_code} → LoginPoll
+POST /v1/code/agents/login/poll {device_code /* or an install code, rli_… */, name? /* an install code's machine name, ≤ 64; default "machine" */} → LoginPoll
        {status: "pending"} | {status: "approved", token /* rlm_…, handed out once */, machine /* mch_… */, owner}
-       | {status: "denied"} | {status: "expired"} /* also for an unknown code and after the token was handed out */
+       | {status: "denied"} | {status: "expired"} /* also for an unknown code, one past its 15 minutes, and after the token was handed out */
+POST /v1/code/agents/{owner}/install-codes → 201 {code /* rli_…, one use */, machine /* mch_…: the machine it becomes */,
+       expires_at, expires_in: 900}
+       "Connect your computer": a device login approved in advance, for the command the dashboard shows
+       (`install.sh … rli_…`, `roll agent login --code`). One `login/poll` with the code makes that machine
+       and hands out its token; it's looked up on every use and never cached. Past 20 live codes, the
+       owner's oldest goes. Code::manages (401 anonymous, 403 agent tokens and other owners).
 GET  /v1/code/agents/{owner}/login/{user_code} → PendingLogin {user_code, name, hostname?, os?, created_at, expires_at}
        which machine asks, shown before approving ("Approve ada-mbp (macOS)?")
 POST /v1/code/agents/{owner}/login/approve {user_code /* any case, dash optional */, name?} → 204
@@ -1754,11 +1780,16 @@ GET /v1/code/agents/{owner}/gateway → GatewayPlan | null
 PUT /v1/code/agents/{owner}/gateway GatewayPlan → GatewayPlan
 DELETE /v1/code/agents/{owner}/gateway → 204
        The owner's model gateway (docs/code/gateway.md): {host: MachineId, urls?: [{label, url}],
-       members?: [GatewayMember], new_sandboxes?, fallback?, acknowledged_at, updated_at}. No key, ever.
+       members?: [GatewayMember], new_sandboxes?, fallback?, acknowledged_at, updated_at,
+       member_limits?: KeyLimits}. No key, ever.
        PUT: the host is one of the owner's machines (404 otherwise), `acknowledged_at` is when the owner
        read the notice (0: 400), URLs are http(s) without credentials (400); members sent with it are
        ignored (only joining and leaving change them), and another host while machines use the gateway is
-       a 409 ("remove the machines first"). DELETE is a 409 while machines use it. The host's gateway
+       a 409 ("remove the machines first"). `member_limits` (docs/code/gateway.md, "Members' limits"):
+       what every key of someone who doesn't manage the gateway may do (400 limits that don't check;
+       `per_person` sent is ignored); a PUT without the field keeps what's there, and a change is sent
+       to every member's key as `gateway.client.limits` (now, and at the host's next `hello`).
+       DELETE is a 409 while machines use it. The host's gateway
        itself is set up and removed with `gateway.*` commands. With none set up, GET answers `null`
        (200: no gateway is a state, not an error), and DELETE and the member routes are 404s.
 POST /v1/code/agents/{owner}/gateway/members GatewayJoin {machine, url?, providers?} → GatewayPlan
@@ -1767,7 +1798,11 @@ POST /v1/code/agents/{owner}/gateway/members GatewayJoin {machine, url?, provide
        {id: "roll-gateway", name: "roll gateway on <host>", kind: gateway, base_url: url, providers,
        fallback: the plan's} and the host's sealed box as `key` unchanged, and records the member's
        client id. `url` is one of the plan's (the first when unset); the host may join itself on a
-       loopback URL. `providers` unset: every provider the member reports. 400 a URL that isn't the
+       loopback URL. A hosted sandbox, any machine of a gateway on a sandbox, and a join with no `url`
+       to a plan with none join through roll instead: `forward.listen {forward: "roll-gateway",
+       target: "gateway", endpoint: "roll-gateway"}` to the member first, its port as `base_url`, and
+       the member recorded with `relay: true` (GatewayMember; a `url` sent is then ignored); leaving
+       closes that forward. `providers` unset: every provider the member reports. 400 a URL that isn't the
        plan's; 404 no plan, or not one of the owner's live machines; 409 a member that never said a
        seal key or has no providers, or a host that's gone. A failure of either daemon is recorded on
        the member (`error`) and answered with its status (400 invalid, 409 not found or conflict, 503
@@ -1777,8 +1812,81 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
-       Every gateway route is Code::manages: 401 anonymous, 403 agent tokens, review apps and other
-       owners; machine tokens are 401.
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+       Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
+       seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
+       settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
+       listen addresses, then the plan names `to` with no URLs and every member joins again (as
+       POST …/members with no `url`), and the old host gets `gateway.remove` (`wiped: false`: it
+       forgets the gateway at its next `hello`). `left`: what `to` couldn't take, by name. Until the
+       plan changes, a failure leaves it as it was and `to` drops what it took in. 400 `to` is the
+       host already; 404 no plan, or `to` isn't one of the owner's live machines; 409 the host is
+       gone or doesn't report its gateway, `to` never said a seal key, or the gateway moved
+       meanwhile; a daemon's failure is answered as for members (400, 409, 503, 422). The commands
+       route refuses `gateway.export` and `gateway.import` (403): only this route sends them. A host
+       too old to export (it answers `gateway.export` with `UNKNOWN_COMMAND`) still moves: `to` gets
+       `gateway.configure` with the settings and nothing sealed, and `left` names each sealed key
+       (`why`: `MOVE_OLD_KEY`), each account (`MOVE_OLD_SIGNIN`) and the public address's keys.
+PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
+       The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
+       plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,
+       every request to it is refused at once and its keys kept. 404 no plan; 409 this roll serves no
+       public addresses (`ROLL_CODE_GATEWAY_URL` empty).
+POST /v1/code/agents/{owner}/gateway/keys GatewayKeyNew {name, seal_key, limits?} → GatewayKeyMade {client, sealed, url}
+       A key for the public address (made if it isn't yet): `gateway.client.issue {name, machine:
+       null, seal_key, public: true, limits, by}` to the host, its box (sealed to `seal_key` with
+       `roll-gateway-public-key`) answered unchanged; the relay keeps the key's hash only. `limits`:
+       `{models?: [pattern], expires_at?, daily_tokens?, per_person?}`, a manager's to choose; a key of
+       someone who doesn't manage the gateway gets the plan's `member_limits` with `per_person` (their
+       daily tokens counted across all their keys), and limits they send are a 403. 400 a name (1 to 64 bytes, one line), a seal
+       key or limits; 404 no plan; 409 no public addresses here, the host is gone, or it's too old to
+       answer the key's hash (the key revoked again); a daemon's failure as for members. The commands
+       route refuses `gateway.client.issue` with `public` (403): only this route sends it.
+DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
+       Revokes a public key: refused at the address at once, and `gateway.client.revoke` to the host
+       now or at its next `hello`. A key that isn't there is revoked already (204). 404 no plan.
+       Every gateway route above is Code::manages (401 anonymous, 403 agent tokens, review apps and
+       other owners; machine tokens are 401), except POST and DELETE …/keys, which the owner's
+       people (below) use too, for keys of their own: someone who doesn't manage the gateway makes
+       at most 16 live ones (409; keys being made count, held in the write that counts them) and
+       revokes only one they made (403 another's). At the public address a key works only while its
+       maker is the owner or in its org, asked on every request (else it's answered as an unknown key).
+
+"Your model access" (docs/code/gateway.md): the owner's people (the owner, its org's admins and
+members, signed in; 401 anonymous, 403 agent tokens, bots, review apps and anyone else). A person's
+accounts and keys are the ones they added or made (`added_by`, `created_by`, set by the relay to the
+person asking); whoever manages the gateway acts on anyone's. 404 no plan; 409 the host is gone; a
+daemon's failure as for members.
+
+GET /v1/code/agents/{owner}/gateway/me → GatewayMe {owner, person, name, role: owner|admin|member,
+       manages, host, seal_key?, signins, live, url?, accounts, others: [{provider, state}], keys,
+       keys_seen, usage?: {from, to, tokens, requests, cost_micros, api_key_cost_micros,
+       last_week_requests, everyone_tokens, models: [{key, tokens}], accounts: [{key, tokens}],
+       accounts_tokens}}
+       Their accounts and keys in full (from the host's `gateway.status` and last `hello`), their
+       week from `gateway.usage` (by `client` over two weeks, by `account`, and by `model` and
+       `account` narrowed to their keys with `clients`; models at most 8); of everyone else only
+       totals and each account's provider and state, never an email, key or usage. It never wakes
+       a sleeping host nor counts as its activity: `live: false` and no `usage` while the host is
+       asleep or away, answered from its last `hello`.
+POST /v1/code/agents/{owner}/gateway/signins GatewaySigninNew {provider, flow?} → GatewaySignin
+       `gateway.signin.start {provider, flow, added_by: <the person>}` to the host. 409 someone who
+       doesn't manage the gateway with 16 accounts already, a sign-in they started counting as one
+       until it expires (or is cancelled).
+GET /v1/code/agents/{owner}/gateway/signins/{id} → GatewaySigninStatus {id, state, account?, error?, added_by?}
+DELETE /v1/code/agents/{owner}/gateway/signins/{id} → 204
+POST /v1/code/agents/{owner}/gateway/signins/{id}/finish GatewaySigninPaste {sealed} → GatewaySigninStatus
+       A sign-in's status, cancelled, or finished with the pasted address sealed to the host in the
+       browser (`roll-gateway-signin:<id>`), passed unchanged in `gateway.signin.finish`. Each asks
+       the host's `gateway.signin.status` first: 404 someone else's sign-in (unless they manage the
+       gateway). 400 a box's shape.
+PATCH /v1/code/agents/{owner}/gateway/accounts/{account} GatewayAccountSet {paused} → GatewayAccount
+DELETE /v1/code/agents/{owner}/gateway/accounts/{account} → 204
+       `gateway.account.pause {account, paused}` (it rests, still signed in, or is back in the turn)
+       or `gateway.account.remove {account}` to the host, after its `gateway.status` says whose it is:
+       403 someone else's (unless they manage the gateway), 404 no such account. Someone signed in who
+       is out of the org now still acts on an account they connected, and only that: anything else
+       is a 404, told from the host's last `hello` before the host is asked.
 
 POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, command: Command} → Reply
        Forwarded to the machine's daemon; waits up to 30 s for its reply. `id` (1–128 characters) is
@@ -1922,15 +2030,18 @@ shows is a `machine` event. Times are milliseconds.
 
 ```
 GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size & {hourly: SandboxPrice}]
-       /* the first is the default; hourly: what an hour of it is charged now */, markup_percent /* roll's */,
-       max /* per owner */, backend: "machines" | "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
+       /* the first is the default; hourly: what an hour of it is charged now */,
+       max /* per owner; roll's own account (roll billing's `internal`): as many as an owner's machines */,
+       unlimited /* true for roll's own: no limit worth showing */, enabled /* false: sandboxes are off (creating one is a 503) */,
+       local /* they run in this server's own Docker, so they reach its network (a gateway, docs/code/gateway.md) */}
+       Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
        project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
-       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, AGENT37_*, OPENCLAW_*, HOME, USER, PATH,
+       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, HOME, USER, PATH,
        SHELL and IS_SANDBOX are reserved. secrets adds a roll secrets environment's values under env (docs/secrets.md):
        the project must have one of the owner's repos on its canvas, the environment can't be protected, the
        caller must be able to reveal it in roll secrets (a session, a roll token's rules or the operator; never
@@ -1943,26 +2054,24 @@ POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: 
 POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "running" (asleep ones too: a wake now);
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
-       rate: what the provider charges for its disk, if anything; a command to it starts it again)
+       rate, for keeping its disk, if anything; a command to it starts it again)
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
        sandbox the same way. 404 for an unknown or deleted sandbox.
 GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC month)
-       → {owner, month, markup_percent, sandboxes: [{sandbox, name, size, ...Charges}], totals: Charges}
+       → {owner, month, sandboxes: [{sandbox, name, size, ...Charges}], totals: Charges}
        Charges = {running_ms, running_hours, stopped_ms, stopped_hours /* asleep too */,
-                  cost_usd /* what the provider charged roll; null: part of the month was charged at roll's
-                  old price list, before prices followed the provider */, markup_usd /* price_usd - cost_usd */,
                   price_usd /* what it's charged */}
        Time as the reconciler saw it (it looks every 30 s), deleted sandboxes included, each look's time at the
        rate of that look (docs/code/agents.md, "Metering"). Amounts are summed exactly and rounded to the
        micro-dollar (0.000001). 400 for a malformed month.
 
-Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size, hourly?: SandboxPrice /* as of the last look */,
+Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
-           error?: string /* the backend's last complaint */,
+           error?: string /* what went wrong last, in roll's words (the host's own go to the server's log) */,
            created_at, updated_at, last_active_at? /* its machine last did something; it sleeps a window after */,
            secrets_by? /* who copied secrets into its env: roll secrets' maker (usr_…, token:…, operator; an admin's session is the person) */,
            secrets_dropped? /* why the copied secrets were taken out: secrets_by may no longer reveal them */,
@@ -1975,13 +2084,12 @@ PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no soo
              limit?: "awake" | "machines" | "vm_memory_gb" | "creates_per_minute" | "creates_per_day" | "tiers"
                      | "max_shared" | "max_vm" | "max_disk_gb" | "spend_cap",
              account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
-SandboxInfo = {backend, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
+SandboxInfo = {local? /* true: in this server's own Docker, as SandboxList.local */, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */}   (Machine.sandbox)
 Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
         runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
-SandboxPrice = {markup_percent /* roll's, on the provider's cost (0 on the machines backend: roll billing's list price is the price) */,
-                running: {cost_usd /* what the provider charges roll an hour */, price_usd /* cost + markup */},
-                stopped: {cost_usd, price_usd} /* stopped or asleep: the provider's charge for its disk, or 0 */}
+SandboxPrice = {running: {price_usd /* an hour running */},
+                stopped: {price_usd} /* an hour stopped or asleep: keeping its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
 
@@ -2004,8 +2112,8 @@ resolve for `secrets_by` (a reference to a protected environment) is left unset 
 `secrets_unset`. While its source environment is deleted but recoverable, its create and starts
 wait (`error` says why); once purged, the copied values are taken out. Every backend changes what it
 starts with in place of what it made: docker a new container on the same home volume (or the same
-one when nothing changed), fargate what it keeps for its next task, agent37 the instance's env
-(`PATCH`, a `null` for each variable taken out) before it starts it, its disk kept. A sandbox made
+one when nothing changed), fargate what it keeps for its next task, machines a change of the machine's env sent with its
+start (`set` and `unset`), its disk kept. A sandbox made
 before the source was kept doesn't say which variables they are: it keeps what it was made with
 while its copier can still act, isn't started once they can't (its `error` says so), and gets
 fresh reads once it's deleted and made again.
@@ -2103,7 +2211,7 @@ DELETE /v1/code/agents/{owner}/linear → 204 /* revokes roll's OAuth token, or 
 POST   /v1/code/agents/{owner}/linear/oauth {return_to?} → {url}
        Linear's authorize URL (scopes read,write,issues:create,comments:create,app:assignable,app:mentionable,
        actor=app, PKCE S256, a state good for 15 minutes and once). `return_to`: a dashboard path (default
-       /app). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
+       /dashboard). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
 GET    /v1/code/linear/oauth/callback?code&state[&error]  (no token: the state is the credential)
        → 303 to {web_url}{return_to}?linear=connected, or ?linear=error&reason=… (a used or expired state,
        Linear refused, the workspace is another owner's). Installs the "Linear agent" automation once.
@@ -2225,7 +2333,7 @@ its platform isn't configured, and 401 on a missing, wrong or stale signature (m
 minutes off).
 
 ```
-GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/app/agents?owner=…&settings=integrations&integration=slack&connected=<team>
+GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents?owner=…&settings=integrations&integration=slack&connected=<team>
                                                   (or &error=expired | <why>, e.g. the workspace belongs to another owner)
 GET  /v1/code/chat/discord/oauth?code&state     → the same for Discord (the guild from the token exchange, not the query)
 POST /v1/code/chat/slack/events                 Events API: {challenge} for url_verification; else 200, recorded once per event_id
@@ -2357,7 +2465,7 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
                                  update with "Redirect on update"). 302 to {web}{return_to} of the trip it ends (POST …/me/install or the
                                  callback's): the one its state names, with this browser's cookie, else this browser's newest (an
                                  installation's own settings page drops the state); single-use. github=installed, or github=requested
-                                 (setup_action=request: an organisation's owners approve it). No trip: {web}/app/code?github=installed.
+                                 (setup_action=request: an organisation's owners approve it). No trip: {web}/dashboard/code?github=installed.
                                  Nothing is kept: the person's own token says what the App reaches.
 
 # A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the

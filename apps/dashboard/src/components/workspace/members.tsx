@@ -1,12 +1,16 @@
+import { LoadFailed } from "../loading";
 import { Check, Copy, LogOut, Trash2, UserPlus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { ROLES, workspaceApi, type Invite, type Member, type Role, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
 import { secretsApi } from "@/lib/secrets-api";
-import { controlsFor, describeEnvironments, developerReach, grantable, manages, parseEnvironments, type ReachedEnvironment } from "@/lib/workspace-members";
+import { controlsFor, describeEnvironments, developerReach, grantable, manages, parseEnvironments, toggleEnvironment, type ReachedEnvironment } from "@/lib/workspace-members";
+import { showNotice } from "@/lib/notice";
 import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
+import { FIND_FROM, found } from "@/lib/find";
 import { ProjectElevation } from "./elevation";
 import { ProjectGroups } from "./groups";
+import { MemberHistory } from "./member-history";
 
 const ROLE_NOTE: Record<Role, string> = {
   viewer: "Names and history, never a value",
@@ -26,6 +30,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
   const self = session.status === "signed_in" && !session.user.admin ? session.user.id : undefined;
   const me: Role | undefined = project.role;
   const [members, setMembers] = useState<Member[] | null>(null);
+  const [find, setFind] = useState("");
   const [invites, setInvites] = useState<Invite[]>([]);
   const [rules, setRules] = useState<RoleRules | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -34,6 +39,8 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
   const [envs, setEnvs] = useState<ReachedEnvironment[] | null>(null);
   const [link, setLink] = useState<{ email: string; url: string } | null>(null);
   const { copied, copy } = useCopy();
+  // Bumped by every change made here, so the history reads it.
+  const [changed, setChanged] = useState(0);
 
   const load = useCallback(() => {
     workspaceApi.members(project.id).then(setMembers, (e: Error) => setError(e.message));
@@ -44,8 +51,8 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
     workspaceApi.roles().then(setRules, () => setRules(null));
   }, []);
   useEffect(() => {
-    if (inviting) secretsApi(project.id).environments().then(setEnvs, () => setEnvs(null));
-  }, [inviting, project.id]);
+    if (manages(me)) secretsApi(project.id).environments().then(setEnvs, () => setEnvs(null));
+  }, [me, project.id]);
 
   const owners = useMemo(() => (members ?? []).filter((m) => m.role === "owner" && !m.inactive).length, [members]);
   const act = async (f: () => Promise<unknown>) => {
@@ -53,8 +60,11 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
     try {
       await f();
       load();
+      setChanged((n) => n + 1);
+      return true;
     } catch (e) {
       setError((e as Error).message);
+      return false;
     }
   };
 
@@ -81,7 +91,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
         )}
       </div>
 
-      <ErrorNote error={error} />
+      <ErrorNote error={members === null ? null : error} />
 
       {inviting && (
         <InviteForm
@@ -96,6 +106,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
               setLink({ email: inv.email, url: inv.url });
               setInviting(false);
               load();
+              setChanged((n) => n + 1);
             } catch (e) {
               setError((e as Error).message);
             }
@@ -118,6 +129,9 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
         </div>
       )}
 
+      {members && members.length > FIND_FROM && (
+        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder={`Find one of ${members.length} members`} aria-label="Find a member" spellCheck={false} className={`${input} w-full max-w-sm`} />
+      )}
       <section className={`${panel} overflow-hidden`}>
         <div className="hidden grid-cols-[minmax(0,1.6fr)_7rem_minmax(0,1fr)_7rem_auto] gap-3 border-b border-line px-4 py-2 text-[11px] font-medium text-subtle md:grid">
           <span>Person</span>
@@ -126,21 +140,33 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <span>Added</span>
           <span className="w-16" />
         </div>
-        {members === null ? (
+        {members === null && error ? (
+          <LoadFailed what="Its members" error={error} onRetry={() => (setError(null), load())} className="m-3" />
+        ) : members === null ? (
           <div className="px-4 py-6 text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading members…" /></div>
         ) : members.length === 0 ? (
           <div className="px-4 py-6 text-[13px] text-muted">No members yet. {manages(me) ? "Invite someone to share this project." : ""}</div>
+        ) : !members.some((m) => found(find, m.handle, m.email)) ? (
+          <div className="px-4 py-6 text-[13px] text-muted">No member has &ldquo;{find.trim()}&rdquo; in their handle or address.</div>
         ) : (
           <ul className="divide-y divide-line">
-            {members.map((m) => (
+            {members.filter((m) => found(find, m.handle, m.email)).map((m) => (
               <MemberRow
                 key={m.user}
                 m={m}
                 self={self}
                 me={me}
                 def={rules?.developer_default ?? "unprotected"}
+                envs={envs}
                 controls={controlsFor(me, self, m, owners)}
-                onRole={(role, envs) => act(() => workspaceApi.setRole(project.id, m.user, role, envs))}
+                onRole={async (role, next) => {
+                  if (!(await act(() => workspaceApi.setRole(project.id, m.user, role, next)))) return;
+                  // Saved at once, so it can be taken back at once (Linear's role change).
+                  showNotice({
+                    text: role === m.role ? `${m.handle}'s environments are saved.` : `${m.handle} is ${role === "admin" || role === "owner" ? "an" : "a"} ${role} now.`,
+                    action: { label: "Undo", run: () => void act(() => workspaceApi.setRole(project.id, m.user, m.role, m.environments)) },
+                  });
+                }}
                 onRemove={() => act(() => workspaceApi.removeMember(project.id, m.user))}
                 onLeave={() =>
                   act(async () => {
@@ -168,7 +194,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
                 <span className="text-muted">{i.role}</span>
                 <span className="font-mono text-[12px] text-subtle">expires {when(i.expires_at)}</span>
                 {grantable(me).includes(i.role) && (
-                  <button className={btn} onClick={() => act(() => workspaceApi.revokeInvite(project.id, i.id))}>
+                  <button className={btn} onClick={() => act(() => workspaceApi.revokeInvite(project.id, i.id))} aria-label={`Revoke the invite to ${i.email}`}>
                     Revoke
                   </button>
                 )}
@@ -177,6 +203,8 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           </ul>
         </section>
       )}
+
+      <MemberHistory project={project.id} members={members} changed={changed} />
     </div>
   );
 }
@@ -186,6 +214,7 @@ function MemberRow({
   self,
   me,
   def,
+  envs: projectEnvs,
   controls,
   onRole,
   onRemove,
@@ -195,13 +224,16 @@ function MemberRow({
   self: string | undefined;
   me: Role | undefined;
   def: "unprotected" | "all" | "none";
+  envs: ReachedEnvironment[] | null;
   controls: ReturnType<typeof controlsFor>;
   onRole: (role: Role, envs: string[] | null) => void;
   onRemove: () => void;
   onLeave: () => void;
 }) {
   const [confirm, setConfirm] = useState<"remove" | "leave" | null>(null);
-  const [envs, setEnvs] = useState((m.environments ?? []).join(", "));
+  // The environments' editor, open with what's typed so far; saved only by Save.
+  const [editing, setEditing] = useState<string | null>(null);
+  const envs = (m.environments ?? []).join(", ");
   const options = grantable(me);
   return (
     <li className="px-4 py-3">
@@ -220,7 +252,7 @@ function MemberRow({
               aria-label={`${m.handle}'s role`}
               value={m.role}
               onChange={(e) => onRole(e.target.value as Role, e.target.value === "developer" ? parseEnvironments(envs) : null)}
-              className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none"
+              className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none focus-visible:border-line-2"
             >
               {ROLES.filter((r) => options.includes(r)).map((r) => (
                 <option key={r} value={r}>
@@ -234,17 +266,15 @@ function MemberRow({
         </div>
         <div className="min-w-0 max-md:order-4 max-md:col-span-2">
           {controls.changeRole && m.role === "developer" ? (
-            <input
-              aria-label={`${m.handle}'s environments`}
-              value={envs}
-              placeholder={def === "unprotected" ? "every unprotected one" : def}
-              onChange={(e) => setEnvs(e.target.value)}
-              onBlur={() => {
-                const next = parseEnvironments(envs);
-                if (JSON.stringify(next) !== JSON.stringify(m.environments)) onRole("developer", next);
-              }}
-              className={`${input} h-7 w-full py-0 font-mono text-[12px]`}
-            />
+            <button
+              type="button"
+              aria-expanded={editing !== null}
+              aria-label={`${m.handle}'s environments: ${describeEnvironments(m, def)}. Change`}
+              onClick={() => setEditing(editing === null ? envs : null)}
+              className="min-h-6 max-w-full truncate rounded-md border border-line px-2 py-0.5 text-left font-mono text-[12px] text-muted transition-colors hover:border-line-2 hover:text-fg"
+            >
+              {describeEnvironments(m, def)}
+            </button>
           ) : (
             <span className="truncate font-mono text-[12px] text-muted">{describeEnvironments(m, def)}</span>
           )}
@@ -263,6 +293,27 @@ function MemberRow({
           )}
         </div>
       </div>
+      {editing !== null && (
+        <form
+          className="rise mt-3 flex flex-col gap-2 rounded-lg border border-line px-3 py-2.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const next = parseEnvironments(editing);
+            if (JSON.stringify(next) !== JSON.stringify(m.environments)) onRole("developer", next);
+            setEditing(null);
+          }}
+        >
+          <EnvironmentsField value={editing} onChange={setEditing} def={def} envs={projectEnvs} label={`${m.handle}'s environments`} />
+          <div className="flex gap-2">
+            <button type="submit" className={primary}>
+              Save
+            </button>
+            <button type="button" className={btn} onClick={() => setEditing(null)}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
       {confirm && (
         <div className="rise mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-danger/40 bg-danger/5 px-3 py-2 text-[13px]">
           <span className="min-w-0 flex-1 text-muted">
@@ -327,13 +378,7 @@ function InviteForm({
         </label>
       </div>
       <p className="text-[12px] text-muted">{ROLE_NOTE[role]}.</p>
-      {role === "developer" && (
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] text-subtle">Environments, comma separated</span>
-          <input value={named} onChange={(e) => setNamed(e.target.value)} placeholder={def === "unprotected" ? "Leave empty: every environment that isn't protected, never production" : def} className={`${input} font-mono text-[12px]`} />
-        </label>
-      )}
-      {role === "developer" && envs && <Reach slugs={developerReach(envs, parseEnvironments(named), def)} />}
+      {role === "developer" && <EnvironmentsField value={named} onChange={setNamed} def={def} envs={envs} label="Environments" />}
       <div className="flex gap-2">
         <button type="submit" disabled={busy || !email.trim()} className={primary}>
           {busy ? <span className="shimmer">Inviting…</span> : "Send invite"}
@@ -346,7 +391,41 @@ function InviteForm({
   );
 }
 
-/** What a developer invited this way reads and writes values in. */
+/**
+ * A developer's environments: the project's own to pick (a pressed one is named), or typed, comma
+ * separated, for a pattern (`pv-*`); then what that reaches.
+ */
+function EnvironmentsField({ value, onChange, def, envs, label }: { value: string; onChange: (v: string) => void; def: "unprotected" | "all" | "none"; envs: ReachedEnvironment[] | null; label: string }) {
+  const named = parseEnvironments(value) ?? [];
+  const standard = (envs ?? []).filter((e) => e.kind === "standard");
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] text-subtle">{label}, comma separated</span>
+        <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={def === "unprotected" ? "Leave empty: every environment that isn't protected, never production" : def} spellCheck={false} className={`${input} font-mono text-[12px]`} />
+      </label>
+      {standard.length > 0 && (
+        <div role="group" aria-label="Pick from the project's environments" className="flex flex-wrap gap-1.5">
+          {standard.map((e) => (
+            <button
+              key={e.slug}
+              type="button"
+              aria-pressed={named.includes(e.slug)}
+              onClick={() => onChange(toggleEnvironment(value, e.slug))}
+              className="inline-flex h-6 items-center gap-1 rounded-md border border-line px-2 font-mono text-[11.5px] text-muted transition-colors hover:border-line-2 hover:text-fg aria-pressed:border-accent/50 aria-pressed:bg-accent/10 aria-pressed:text-fg"
+            >
+              {e.slug}
+              {e.protected && <span className="font-sans text-[10.5px] text-subtle">protected</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {envs && <Reach slugs={developerReach(envs, parseEnvironments(value), def)} />}
+    </div>
+  );
+}
+
+/** What a developer with these environments reads and writes values in. */
 function Reach({ slugs }: { slugs: string[] }) {
   return (
     <p className="text-[12px] text-muted" role="status">

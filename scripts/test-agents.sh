@@ -18,7 +18,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib/gate.sh
 
-RUST_PATHS=(crates/agent-proto crates/roll-secrets-ref crates/agent-host crates/model-gateway crates/code-control/src/agents
+RUST_PATHS=(crates/agent-proto crates/roll-secrets-ref crates/roll-seal crates/agent-host crates/model-gateway crates/code-control/src/agents
             crates/code-control/tests/{agents,agents_code,agents_gateway,automations,linear,mcp,routes,coverage_map}.rs crates/code-control/tests/common
             crates/roll-cli/src/agent.rs crates/roll-cli/tests/agent.rs crates/roll-cli/src/gateway.rs crates/roll-cli/tests/gateway.rs crates/roll-cli/Cargo.toml
             docs/code/test-coverage.md Cargo.toml Cargo.lock scripts/test-agents.sh scripts/lib/gate.sh)
@@ -137,6 +137,18 @@ if [[ $e2e == 1 ]]; then
     fi
     grep -q "provenance" "$work/err"
     [[ ! -e $work/bin/roll ]]
+    # With an install code it connects this computer once roll is installed (`roll agent login`
+    # with the code in its environment): a code roll doesn't take (nothing answers here) stops it
+    # with what to do, roll installed; an option it doesn't know installs nothing.
+    if ROLL_RELEASES="file://$work/rel" ROLL_VERSION=9.9.9 ROLL_INSTALL_DIR="$work/bin" ROLL_AGENT_CONFIG="$work/agent.json" \
+      sh apps/dashboard/public/install.sh rli_0000 --api http://127.0.0.1:9 2>"$work/err"; then
+      echo "agents: install.sh connected with a code nothing accepted" >&2
+      exit 1
+    fi
+    grep -q "copy a fresh command" "$work/err"
+    [[ -x $work/bin/roll && ! -e $work/agent.json ]]
+    if sh apps/dashboard/public/install.sh --frobnicate 2>"$work/err"; then exit 1; fi
+    grep -q "unknown option --frobnicate" "$work/err"
     echo "agents: install.sh checks out"
   fi
 fi

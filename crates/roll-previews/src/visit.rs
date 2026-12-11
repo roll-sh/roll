@@ -2,7 +2,7 @@
 //! apps' sign-in-gated environments (`apps_control::visit`), Vercel Authentication and Netlify's
 //! team access: only people signed in to roll who may open the project open its previews. A
 //! preview's host never sees roll's session cookie, so a page load with no session of the
-//! preview's own is sent to roll's dashboard (`/app/previews/visit`), which asks the API,
+//! preview's own is sent to roll's dashboard (`/dashboard/previews/visit`), which asks the API,
 //! as the person, for a one-use ticket (`POST /v1/previews/{id}/visit`, a minute) to the page they
 //! wanted. The ticket goes back to the preview's own host ([`PATH`]), which trades it for a
 //! host-only session cookie ([`cookie`], 12 hours) and sends them on. Tickets and sessions are
@@ -490,7 +490,7 @@ mod tests {
         assert_eq!((status, location.as_str()), (302, "/hello"));
         let (status, location, ..) = visit("/hello", "text/html", None).await;
         assert_eq!(status, 302);
-        assert!(location.starts_with(&format!("https://roll.test/app/previews/visit?preview={id}&to=http%3A%2F%2Fweb-pr1-shop.preview.test%2Fhello")), "{location}");
+        assert!(location.starts_with(&format!("https://roll.test/dashboard/previews/visit?preview={id}&to=http%3A%2F%2Fweb-pr1-shop.preview.test%2Fhello")), "{location}");
         assert_eq!(visit("/hello", "application/json", None).await.0, 401);
         // A ticket: only for a person who may open the project, only to the preview's own hosts,
         // and only good on its own preview.
@@ -540,7 +540,7 @@ mod tests {
         // The feedback button: its script sends notes to the preview in roll's dashboard (where
         // the person, signed in, posts them as themselves), and the page's notes name who left
         // them. Nobody without a session gets either.
-        let target = format!("\"https://roll.test/app/projects/{project}/previews?preview={id}\"");
+        let target = format!("\"https://roll.test/dashboard/projects/{project}/previews?preview={id}\"");
         let (status, _, _, script) = visit("/__roll/feedback.js", "*/*", Some(&session)).await;
         assert!(status == 200 && script.contains(&target), "{status} {script}");
         let (status, _, _, notes) = visit("/__roll/feedback.json?path=%2Fhello", "*/*", Some(&session)).await;
@@ -1147,6 +1147,16 @@ mod tests {
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let s = &listed["sessions"][0];
         assert!(s["id"] == session.as_str() && s["errors"] == 20 && s["console"] == 50 && s["requests"] == requests.len() && s["error"].as_str().is_some_and(|e| e.starts_with("TypeError: boom 6 ")), "{listed}");
+        // And its console lines' words, only as they're kept: masked.
+        let found = |q: &str| {
+            let (app, project, q) = (p.app.clone(), project.clone(), q.to_string());
+            async move {
+                let (_, _, body) = call(&app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions?q={q}")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["sessions"].as_array().unwrap().len()
+            }
+        };
+        assert_eq!(found("KEY%20***%20expired").await, 1, "what the console said");
+        assert_eq!(found("sk_live_hidden").await, 0, "never what it said before it was masked");
     }
 
     /// What people did, as a project's list filters its sessions (PostHog's event filters): those
@@ -1162,7 +1172,7 @@ mod tests {
         let now = p.store.now_ms().unwrap();
         // A summary as roll makes it from a page's recording and Ada's requests (`(sent ms ago, status)`).
         let rec = |events: serde_json::Value, requests: &[(i64, u16)]| {
-            let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, false).unwrap();
+            let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, &[], false).unwrap();
             let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None }).collect();
             crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &lines, 0))
         };
@@ -1202,6 +1212,54 @@ mod tests {
         assert_eq!(list("?did=click:%23pay&then=status:500").await, Ok(vec![]));
         assert_eq!(list("?did=click:not%20a%20selector%7B").await, Err(400));
         assert_eq!(list("?then=error").await, Err(400), "then needs a did");
+        // A funnel: each step after the one before, and how many of the sessions read reached each.
+        let funnel = "?did=visit:/checkout&then=click:%23pay&then=error";
+        assert_eq!(list(funnel).await, Ok(vec!["paid"]), "visited, clicked, then errored");
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{funnel}")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["funnel"], serde_json::json!({ "read": 4, "reached": [2, 1, 1] }), "{body}");
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["funnel"].is_null(), "none without steps: {body}");
+        let six = format!("?did=error{}", "&then=error".repeat(crate::recording::FUNNEL_STEPS));
+        assert_eq!(list(&six).await, Err(400), "{} steps at most", crate::recording::FUNNEL_STEPS);
+    }
+
+    /// A project's saved filters of its sessions (PostHog's saved filters): made from the list's
+    /// own fields, checked as its address is (never a session's data), listed to whoever reads the
+    /// project's previews, except one naming a preview the caller doesn't read, and deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_session_filters_hold_only_a_filter_and_list_what_the_caller_reads() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let send = |method: &str, path: String, body: Option<serde_json::Value>, who: &str, only: Option<String>| {
+            let mut req = as_person(Request::builder().method(method).uri(path).body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap(), who);
+            if let Some(only) = only {
+                req.extensions_mut().insert(roll_auth::Reach(Arc::new(move |id: &str, _| id == only)));
+            }
+            let app = p.app.clone();
+            async move { call(&app, req).await }
+        };
+        let filters = format!("/v1/previews/projects/{project}/session-filters");
+        let save = |name: &str, filter: serde_json::Value| send("POST", filters.clone(), Some(serde_json::json!({ "name": name, "filter": filter })), "ada", None);
+        let (status, _, body) = save("Checkout errors", serde_json::json!({ "did": "visit:/checkout", "then": ["error"], "q": "pay" })).await;
+        assert_eq!(status, 201, "{body}");
+        let checkout = serde_json::from_str::<serde_json::Value>(&body).unwrap()["filter"]["id"].as_str().unwrap().to_string();
+        assert_eq!(save("Theirs", serde_json::json!({ "preview": p.other })).await.0, 201);
+        for (name, filter) in [("No did", serde_json::json!({ "then": ["error"] })), ("Nothing", serde_json::json!({})), ("", serde_json::json!({ "why": "rage" })), ("A session's", serde_json::json!({ "why": "rage", "events": [] }))] {
+            assert_eq!(save(name, filter.clone()).await.0, 400, "{name}: {filter}");
+        }
+        assert_eq!(save("Checkout errors", serde_json::json!({ "why": "rage" })).await.0, 409, "a name once");
+        let names = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["filters"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (status, _, body) = send("GET", filters.clone(), None, "ada", None).await;
+        assert!(status == 200 && names(&body) == ["Checkout errors", "Theirs"], "{body}");
+        assert!(body.contains(r#""then":["error"]"#) && body.contains(r#""by":"ada""#), "{body}");
+        let (_, _, body) = send("GET", filters.clone(), None, "ada", Some(p.id.clone())).await;
+        assert_eq!(names(&body), ["Checkout errors"], "not one naming a preview they don't read");
+        assert_eq!(send("GET", filters.clone(), None, "bob", None).await.0, 404);
+        assert_eq!(send("DELETE", format!("{filters}/{checkout}"), None, "ada", None).await.0, 204);
+        let (_, _, body) = send("GET", filters.clone(), None, "ada", None).await;
+        assert_eq!(names(&body), ["Theirs"]);
     }
 
     /// A kept session's link (`link`): roll's dashboard's previews page naming the session and
@@ -1225,10 +1283,10 @@ mod tests {
         let (_, _, body) = get(format!("/v1/previews/projects/{project}/sessions"), "ada").await;
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let link = listed["sessions"][0]["link"].as_str().unwrap().to_string();
-        assert_eq!(link, format!("https://roll.test/app/projects/{project}/previews?session={session}&of={}&at=1500", p.id), "at its first error");
+        assert_eq!(link, format!("https://roll.test/dashboard/projects/{project}/previews?session={session}&of={}&at=1500", p.id), "at its first error");
         let (_, _, body) = get(format!("/v1/previews/{}/sessions", p.id), "ada").await;
         let own: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(own["sessions"][0]["link"], format!("https://roll.test/app/projects/{project}/previews?session={session}&of={}", p.id));
+        assert_eq!(own["sessions"][0]["link"], format!("https://roll.test/dashboard/projects/{project}/previews?session={session}&of={}", p.id));
         // What the link opens: the session, by its preview, as the dashboard reads it.
         let url = url::Url::parse(&link).unwrap();
         let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -1426,7 +1484,8 @@ mod tests {
 
     /// A note's session replay: the page's recording comes in with the note from the page's own
     /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
-    /// typed value is never in it, nor a script or a handler); only the note's author attaches
+    /// typed value is never in it, nor a script or a handler, and its error lines and the paths it
+/// went to hold the preview's values masked); only the note's author attaches
     /// it, once; whoever reads the note reads it in roll (a fork's marked outside), and nobody
     /// reads it from the preview's host, nor through another preview, nor once the note is
     /// resolved; the preview's teardown takes what's left.
@@ -1474,6 +1533,8 @@ mod tests {
               "attr": [[5, "value", "ada+more@typed.example"], [6, "type", "text"], [6, "value", "hunter2-shown"], [3, "onclick", "steal()"]],
               "text": [[12, "4242 4242"], [4, "Paid"]] },
             { "k": "scroll", "t": 2000, "id": 0, "x": 0, "y": 320 },
+            { "k": "nav", "t": 2500, "path": "/orders/sk_live_hidden" },
+            { "k": "error", "t": 2600, "m": "fetch failed with sk_live_hidden" },
             { "k": "click", "t": 3000, "x": 40, "y": 60 },
         ] })
         .to_string()
@@ -1485,6 +1546,13 @@ mod tests {
         assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS, !!SESSIONS)"));
         let _ = store.sealer.set(Arc::new(Hex));
         assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
+        // A value the preview is given, which its page's error line and address hold (kept sealed: the key is set now).
+        store
+            .update_vars(&id, |v| {
+                v.insert("SHOP_KEY".into(), "sk_live_hidden".into());
+                Ok(())
+            })
+            .unwrap();
         // From the page's own origin only, read no further than its cap, and only a recording.
         assert_eq!(upload("https://evil.example", recording.clone()).await.0, 403);
         assert_eq!(upload(&own, vec![b' '; crate::recording::MAX + 1]).await.0, 413);
@@ -1532,6 +1600,11 @@ mod tests {
         for active in ["steal()", "script", "onload", "onclick", "JavaScript:", "roll's toolbar"] {
             assert!(!body.contains(active), "{active} runs, or is roll's own: {body}");
         }
+        // Its page's error line and the page it went to, the preview's values masked as a kept
+        // session's are.
+        let of = |k: &str| got["recording"]["events"].as_array().unwrap().iter().find(|e| e["k"] == k).cloned().unwrap_or_default();
+        assert_eq!((of("error")["m"].as_str(), of("nav")["path"].as_str()), (Some("fetch failed with ***"), Some("/orders/***")), "{body}");
+        assert!(!body.contains("sk_live_hidden"), "{body}");
         let nodes = got["recording"]["events"][0]["nodes"].as_array().unwrap();
         let attrs = |i: u64| nodes.iter().find(|n| n["i"] == i).map(|n| n["a"].clone()).unwrap_or_default();
         assert_eq!(attrs(5)["value"], "•".repeat("ada@typed.example".len()), "a typed value is as many dots");
@@ -1598,6 +1671,122 @@ mod tests {
         assert!(!store.claim_recording(&id, &waiting, "team", "rev_1").unwrap(), "gone with the preview");
     }
 
+    /// A PNG that's whole as roll checks one (its signature, then `pad` bytes, then its end).
+    fn png(pad: usize) -> Vec<u8> {
+        [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![7; pad], b"\0\0\0\0IEND\xae\x42\x60\x82"].concat()
+    }
+
+    /// A WebP that's whole as roll checks one (its RIFF size its length).
+    fn webp() -> Vec<u8> {
+        [b"RIFF".as_slice(), &24u32.to_le_bytes(), b"WEBPVP8L", &[0; 16]].concat()
+    }
+
+    /// A WOFF2 that's whole as roll checks one (its length in its header).
+    fn woff2(len: usize) -> Vec<u8> {
+        [b"wOF2\0\x01\0\0".as_slice(), &(len as u32).to_be_bytes(), &vec![0; len - 12]].concat()
+    }
+
+    /// A replay's pictures and fonts from a private preview are kept with it when it's kept, once
+    /// a preview however many recordings show them, and served from roll's copy to whoever reads
+    /// the note after the service stops answering: a picture past the 256 KiB a picture was read
+    /// live at too, never one past its cap, and none past the recording's own 2 MiB (another
+    /// recording of the page, near 2 MiB itself, keeps its font and not its picture). Each goes
+    /// in the write that drops the last recording showing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replays_pictures_and_fonts_are_kept_once_a_preview_until_none_shows_them() {
+        let Pair { _dir, store, engine, app, id, rt, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        let host = "web-pr1-shop.preview.test";
+        let own = format!("http://{host}");
+        let hero = png(300 << 10);
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        let down = Arc::new(AtomicBool::new(false));
+        let (is_down, served) = (down.clone(), hero.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                let (is_down, hero) = (is_down.clone(), served.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                    let (status, kind, body) = match path.as_str() {
+                        _ if is_down.load(Ordering::SeqCst) => ("404 Not Found", "text/plain", b"gone".to_vec()),
+                        "/hero.png" => ("200 OK", "image/png", hero),
+                        "/a.woff2" => ("200 OK", "application/octet-stream", woff2(64 << 10)),
+                        "/huge.png" => ("200 OK", "image/png", png(crate::recording::assets::PICTURE_MAX)),
+                        _ => ("404 Not Found", "text/plain", b"no".to_vec()),
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, kind) = (r.status().as_u16(), r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
+                (status, kind, axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap().to_vec())
+            }
+        };
+        let as_who = |mut req: Request<axum::body::Body>, who: &str| {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req
+        };
+        // The page, with its font, a picture past the old 256 KiB and one past the cap; the
+        // second recording of it carries 1.8 MiB of text besides.
+        let face = format!("@font-face{{font-family:Own;src:url(\"{own}/a.woff2\") format(\"woff2\")}}body{{font-family:Own}}");
+        let recording = |text: usize| {
+            serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+                { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                    { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": face },
+                    { "i": 5, "p": 1, "n": "body" }, { "i": 6, "p": 5, "n": "img", "a": { "src": "/hero.png" } }, { "i": 7, "p": 5, "n": "img", "a": { "src": "/huge.png" } },
+                    { "i": 8, "p": 5, "n": "p" }, { "i": 9, "p": 8, "x": "a".repeat(text) },
+                ] },
+            ] })
+            .to_string()
+        };
+        let cookie = format!("roll_access_{id}={}; roll_own_{id}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(&id).unwrap().unwrap().token);
+        let mut tokens = Vec::new();
+        for text in [10, 1_800_000] {
+            let (status, _, body) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, &cookie).body(axum::body::Body::from(recording(text))).unwrap()).await;
+            assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+            tokens.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string());
+        }
+        let (first, second) = (tokens[0].clone(), tokens[1].clone());
+        // Kept in the background: the first's font and picture, the second's font.
+        for _ in 0..100 {
+            if store.replay_asset(&id, &first, "p0").unwrap().is_some() && store.replay_asset(&id, &second, "f0").unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(store.replay_assets_kept(&id).unwrap().0, 2, "the font once, the picture once");
+        assert!(store.replay_asset(&id, &second, "p0").unwrap().is_none(), "past the second's own 2 MiB");
+        assert!(store.replay_asset(&id, &first, "p1").unwrap().is_none(), "past a picture's cap");
+        assert!(store.claim_recording(&id, &first, "team", "rev_1").unwrap());
+        // The service gone quiet, its note's replay shows them still, to its readers only.
+        down.store(true, Ordering::SeqCst);
+        let asset = |what: &str, who: &str| send(as_who(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/{what}")).body(axum::body::Body::empty()).unwrap(), who));
+        assert_eq!(asset("pictures/0", "ada").await, (200, "image/png".to_string(), hero));
+        assert_eq!(asset("fonts/0", "ada").await, (200, "font/woff2".to_string(), woff2(64 << 10)));
+        assert_eq!(asset("pictures/1", "ada").await.0, 404);
+        assert_eq!(asset("fonts/0", "bob").await.0, 404);
+        // The first's note resolved, its picture goes; the font stays for the second.
+        engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
+        assert_eq!(store.replay_assets_kept(&id).unwrap().0, 1);
+        assert!(store.replay_asset(&id, &second, "f0").unwrap().is_some());
+        // The second pushed out of the visit's waiting ones by newer, the font goes too.
+        for _ in 0..crate::recording::WAITING {
+            let (status, _, _) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, &cookie).body(axum::body::Body::from(serde_json::json!({ "v": 1, "path": "/", "at": 1, "events": [{ "k": "snap", "t": 0, "w": 1, "h": 1, "x": 0, "y": 0, "nodes": [] }] }).to_string())).unwrap()).await;
+            assert_eq!(status, 201);
+        }
+        assert_eq!(store.replay_assets_kept(&id).unwrap(), (0, 0));
+    }
+
     /// A private preview's session replay shows its page's own pictures (its host answers the
     /// player's frame nothing): roll lists the ones it shows when it keeps it, and serves each to
     /// whoever reads the note, read through roll's own way in. Only those: never one a masked
@@ -1624,9 +1813,9 @@ mod tests {
                     let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
                     seen.lock().push(path.clone());
                     let (kind, body) = match path.as_str() {
-                        "/hero.png" => ("image/png", b"\x89PNG hero".to_vec()),
-                        "/photo-640.webp" => ("image/webp; charset=binary", b"RIFF photo 640".to_vec()),
-                        "/big.png" => ("image/png", vec![b'x'; crate::ports::FETCH_MAX + 1]),
+                        "/hero.png" => ("image/png", png(8)),
+                        "/photo-640.webp" => ("image/webp; charset=binary", webp()),
+                        "/big.png" => ("image/png", png(crate::recording::assets::PICTURE_MAX)),
                         _ => ("text/html", b"<script>steal()</script>".to_vec()),
                     };
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
@@ -1677,8 +1866,8 @@ mod tests {
         assert_eq!(listed, [format!("{own}/hero.png"), format!("{own}/photo-640.webp"), format!("{own}/page"), format!("{own}/big.png")], "{got}");
         let picture = |n: &str, who: &str| send(as_who(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/pictures/{n}")).body(axum::body::Body::empty()).unwrap(), who));
         // Whoever reads the note gets each picture, as an image, from the private preview.
-        assert_eq!(picture("0", "ada").await, (200, "image/png".to_string(), b"\x89PNG hero".to_vec()));
-        assert_eq!(picture("1", "ada").await, (200, "image/webp".to_string(), b"RIFF photo 640".to_vec()));
+        assert_eq!(picture("0", "ada").await, (200, "image/png".to_string(), png(8)));
+        assert_eq!(picture("1", "ada").await, (200, "image/webp".to_string(), webp()));
         // Never a page (a document, a script) nor what's past the cap, nor one it doesn't list.
         assert_eq!(picture("2", "ada").await.0, 404);
         assert_eq!(picture("3", "ada").await.0, 404);

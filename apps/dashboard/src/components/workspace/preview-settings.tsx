@@ -1,5 +1,5 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
-import { useEffect, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
+import { useEffect, useId, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
 import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
@@ -25,6 +25,28 @@ function parseStates(text: string): PageState[] {
   } catch {
     return [{ name: "", page: "", steps: [] }];
   }
+}
+
+/** Why a JSON field won't parse (the parser's words), or null when it does or is empty. */
+export function jsonProblem(text: string): string | null {
+  if (!text.trim()) return null;
+  try {
+    JSON.parse(text);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** The flows' sign-ins field's JSON (empty: none): service → {page, steps}. Anything that isn't an
+ * object goes to roll as one service with no steps, which roll refuses and says why. */
+export function parseLogins(text: string): Record<string, { page: string; steps: PageState["steps"] }> {
+  if (!text.trim()) return {};
+  try {
+    const v = JSON.parse(text);
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {}
+  return { "": { page: "", steps: [] } };
 }
 
 export function PreviewSettingsDialog({
@@ -110,6 +132,9 @@ function Form({
   // Selectors can hold commas: one per line.
   const [hide, setHide] = useState((saved.github.hide ?? []).join("\n"));
   const [states, setStates] = useState(saved.github.states?.length ? JSON.stringify(saved.github.states, null, 2) : "");
+  // Each service's sign-in for its flows, as roll answers it (a typed value of its own as "***",
+  // which a save sends back to keep it).
+  const [logins, setLogins] = useState(Object.keys(saved.github.logins ?? {}).length ? JSON.stringify(saved.github.logins, null, 2) : "");
   const [env, setEnv] = useState<[string, string][]>(Object.entries(saved.env));
   // `bypass_issuers` as the switch for GitHub Actions in the project's repos, and other issuers' rows.
   const [ownRepos, setOwnRepos] = useState(() => issuerForm(saved.bypass_issuers).ownRepos);
@@ -166,7 +191,7 @@ function Form({
     );
   };
 
-  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, hide, env, perBranch, ownRepos, issuerRows]);
+  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
     ...s,
@@ -185,6 +210,8 @@ function Form({
       endpoints: words(endpoints),
       budget: { ...(s.github.budget ?? { load_ms: 0, bytes: 0 }), routes: parseRouteBudgets(routeBudgets).routes },
       states: parseStates(states),
+      // Left out while there are none and were none, so an untouched form changes nothing.
+      ...(logins.trim() || saved.github.logins ? { logins: parseLogins(logins) } : {}),
       hide: hide
         .split("\n")
         .map((x) => x.trim())
@@ -211,6 +238,14 @@ function Form({
     if (issuers.bad.length) {
       setError(`bypass_issuers: claims are name = pattern pairs separated by commas (repository_owner = acme); not ${issuers.bad.map((l) => `"${l}"`).join(", ")}`);
       return;
+    }
+    // A typo in the JSON fields says so here, not as roll's words about a service named "".
+    for (const [label, text] of [["Page states", states], ["Flows' sign-ins", logins]] as const) {
+      const bad = jsonProblem(text);
+      if (bad) {
+        setError(`${label} isn't valid JSON: ${bad}`);
+        return;
+      }
     }
     setBusy(true);
     setError(null);
@@ -733,10 +768,10 @@ function Form({
           </Field>
         )}
         {s.github.screenshot && (
-          <Field label="Other browsers" note="The first page in Firefox and WebKit too (and WebKit at a phone's size, mobile Safari's engine), each compared with main's in that browser and reviewed like a page.">
+          <Field group label="Other browsers" note="The first page in Firefox and WebKit too (and WebKit at a phone's size, mobile Safari's engine), each compared with main's in that browser and reviewed like a page.">
             <div className="flex gap-4">
               {(["firefox", "webkit", "webkit-phone"] as const).map((b) => (
-                <label key={b} className="flex items-center gap-1.5 text-[12px] text-soft">
+                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[12px] text-soft">
                   <input
                     type="checkbox"
                     checked={(s.github.browsers ?? []).includes(b)}
@@ -753,18 +788,26 @@ function Form({
             <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
           </Field>
         )}
-        {s.github.screenshot && <Flows projectId={projectId} />}
+        {s.github.screenshot && <Flows projectId={projectId} signIns={saved.github} />}
         {s.github.screenshot && (
-          <Field label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, each in a run of its own on a fresh copy of the data, its checkpoints compared with main's in that browser. Each browser is one more run: about as long again.">
-            <div className="flex gap-4">
-              {(["firefox", "webkit"] as const).map((b) => (
-                <label key={b} className="flex items-center gap-1.5 text-[12px] text-soft">
+          <Field
+            label="Flows' sign-ins"
+            note={`Each service's flows sign in first with its own (an admin or an API service), by the service's name: a JSON object of {page, steps}, as a page state's. A typed text may be $NAME, a variable of the preview's; any other is kept sealed and shown as "***", which saving keeps. Never on a fork's preview. The first service's flows use the screenshots' sign-in where they have none here.`}
+          >
+            <textarea aria-label="Flows' sign-ins" value={logins} onChange={(e) => setLogins(e.target.value)} rows={3} placeholder='{"admin": {"page": "/login", "steps": [{"type": ["#email", "$ADMIN_EMAIL"]}, {"type": ["#password", "$ADMIN_PASSWORD"]}, {"press": "Enter"}]}}' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
+          </Field>
+        )}
+        {s.github.screenshot && (
+          <Field group label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, or in WebKit at a phone's size, each browser in runs of its own on fresh copies of the data, its checkpoints compared with main's in that browser and size. The runs go side by side with Chromium's, so a browser adds little time; each run's containers are charged. At a phone's size a step on what only a desktop shows fails, saying so.">
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {(["firefox", "webkit", "webkit-phone"] as const).map((b) => (
+                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[12px] text-soft">
                   <input
                     type="checkbox"
                     checked={(s.github.flow_browsers ?? []).includes(b)}
                     onChange={(e) => set("github", { ...s.github, flow_browsers: e.target.checked ? [...(s.github.flow_browsers ?? []).filter((x) => x !== b), b] : (s.github.flow_browsers ?? []).filter((x) => x !== b) })}
                   />
-                  {b === "firefox" ? "Firefox" : "WebKit"}
+                  {b === "firefox" ? "Firefox" : b === "webkit" ? "WebKit" : "WebKit, phone"}
                 </label>
               ))}
             </div>
@@ -1073,11 +1116,14 @@ function Hooks({ projectId }: { projectId: string }) {
   );
 }
 
+/** A setting: one control's label around it, or (`group`) several controls' own labels named
+ *  together. A label around labels names every control inside it after the whole field. */
 function Field({ label, note, group, children }: { label: string; note?: string; group?: boolean; children: ReactNode }) {
+  const id = useId();
   const Tag = group ? "div" : "label";
   return (
-    <Tag className="block">
-      <span className="mb-1 block text-[12px] font-medium">{label}</span>
+    <Tag className="block" {...(group ? { role: "group", "aria-labelledby": id } : {})}>
+      <span id={id} className="mb-1 block text-[12px] font-medium">{label}</span>
       {children}
       {note && <span className="mt-1 block text-[11px] text-subtle">{note}</span>}
     </Tag>
@@ -1150,12 +1196,14 @@ function LinesArea({ lines, min, ...rest }: { lines: string; min: number } & Omi
  *  is taken in until every line reads. */
 function RelationsField({ label, relations, onChange }: { label: string; relations: Relation[] | undefined; onChange: (relations: Relation[]) => void }) {
   const [bad, setBad] = useState<string[]>([]);
+  const badId = useId();
   const lines = relationLines(relations);
   return (
     <>
       <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
+        aria-describedby={bad.length > 0 ? badId : undefined}
         key={lines}
         lines={lines}
         min={1}
@@ -1167,7 +1215,7 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
         }}
       />
       {bad.length > 0 && (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
           Not taken in: a line is schema.table(column, …) -&gt; schema.table(column, …); not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}
@@ -1179,12 +1227,14 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
  *  kept as typed: nothing is taken in until every line reads. */
 function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRule | undefined; onChange: (rule: SubsetRule | null) => void }) {
   const [bad, setBad] = useState<string[]>([]);
+  const badId = useId();
   const lines = subsetLines(rule);
   return (
     <>
       <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
+        aria-describedby={bad.length > 0 ? badId : undefined}
         key={lines}
         lines={lines}
         min={2}
@@ -1196,7 +1246,7 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
         }}
       />
       {bad.length > 0 && (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
           Not taken in: a line is schema.table = all, none, a share (5%), where &lt;condition&gt; or with &lt;parent&gt;; not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}

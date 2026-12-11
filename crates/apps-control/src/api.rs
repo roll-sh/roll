@@ -1117,8 +1117,22 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     // or let a fork's code register a service worker.
     // CI's issuers too: roll previews resolves its project's `bypass_issuers` (set there by those
     // who may set its access) for each preview; anyone else's would open it to CI of their choosing.
-    if put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some() || a.get("bypass_issuers").is_some()) && !operator {
-        return Err(Error::Forbidden("access.key_sha256, access.untrusted and access.bypass_issuers are the operator's to set (roll previews sets them on its pv- environments)".into()));
+    if (put.get("untrusted").is_some() || put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some() || a.get("bypass_issuers").is_some())) && !operator {
+        return Err(Error::Forbidden("untrusted, access.key_sha256, access.untrusted and access.bypass_issuers are the operator's to set (roll previews sets them on its pv- environments)".into()));
+    }
+    // An environment of a template turned ephemeral is a throwaway preview database (never
+    // backed up, deleted with its preview): only the operator (roll previews) makes an existing
+    // one so.
+    if put.get("ephemeral") == Some(&Value::Bool(true)) && !operator {
+        let (sid, e) = (id.clone(), env.clone());
+        // A new environment (none yet) is anyone's; a store that can't say refuses.
+        match apps.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await {
+            Ok((svc, row)) if svc.template.is_some() && !row.ephemeral => {
+                return Err(Error::Forbidden(format!("{env} of {} holds its own data: only roll previews makes an existing environment of a template ephemeral (a throwaway preview database, never backed up)", svc.name)));
+            }
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
     // Nor does anyone else's `access: null` drop them (a later write would find neither to keep).
     if put.get("access").is_some_and(Value::is_null) && !operator && apps.access(&id, &env).await?.is_some_and(|a| a.key_hash.is_some() || a.untrusted || !a.bypass_issuers.is_empty()) {

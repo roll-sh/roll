@@ -156,7 +156,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/databases",
+    dashboard: "/dashboard/databases",
     facts: [
       { value: "0.66 s", label: "cold start to first query" },
       { value: "205 ms", label: "branch from a suspended parent" },
@@ -197,7 +197,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/redis",
+    dashboard: "/dashboard/redis",
     visual: "branch",
   },
   {
@@ -231,7 +231,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/nosql",
+    dashboard: "/dashboard/nosql",
     facts: [
       { value: "84k", label: "lightweight transactions a second", against: { name: "ScyllaDB", value: "10k", ours: 84.5, theirs: 10.1 } },
       { value: "119k", label: "point reads a second", against: { name: "ScyllaDB", value: "122k", ours: 119.7, theirs: 121.9 } },
@@ -271,7 +271,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/search",
+    dashboard: "/dashboard/search",
     facts: [
       { value: "19.8 ms", label: "cold start", against: { name: "Elasticsearch", value: "35.7 s", ours: 19.8, theirs: 35700 } },
       { value: "23 MiB", label: "memory when idle", against: { name: "Elasticsearch", value: "2,395 MiB", ours: 23, theirs: 2395 } },
@@ -312,7 +312,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/storage",
+    dashboard: "/dashboard/storage",
     visual: "branch",
   },
   {
@@ -347,7 +347,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/streams",
+    dashboard: "/dashboard/streams",
     facts: [
       { value: "1.1M", label: "records/s produced at 200 B" },
       { value: "1–4 ms", label: "broker start" },
@@ -386,7 +386,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/queues",
+    dashboard: "/dashboard/queues",
     facts: [
       { value: "180k", label: "messages a second on a quorum queue", against: { name: "RabbitMQ 4", value: "71k", ours: 180.2, theirs: 71.3 } },
       { value: "510k", label: "messages a second, fanned out to ten queues", against: { name: "RabbitMQ 4", value: "91k", ours: 509.8, theirs: 90.9 } },
@@ -423,7 +423,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/tasks",
+    dashboard: "/dashboard/tasks",
     status: "Delivery is at least once.",
   },
   {
@@ -458,7 +458,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app",
+    dashboard: "/dashboard",
     facts: [
       { value: "13 ms", label: "resume from suspended" },
       { value: "360 ms", label: "cold start, Node" },
@@ -500,7 +500,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app",
+    dashboard: "/dashboard",
     facts: [
       { value: "4.6 s", label: "pull request opened to preview ready, with Postgres" },
       { value: "1.2 s", label: "without a database" },
@@ -541,7 +541,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/code",
+    dashboard: "/dashboard/code",
     facts: [
       { value: "1,700", label: "merges per second, at best" },
       { value: "40,000", label: "merges in one run" },
@@ -566,7 +566,7 @@ export const PRODUCTS: Product[] = [
       { icon: Laptop, title: "Your machines", body: "roll agent up turns a laptop or a build box into a machine roll can run agents on. Provider logins never leave it." },
       { icon: Waypoints, title: "Threads on a canvas", body: "Delegations, handoffs and forks as cards and edges; approvals wait on one click." },
       { icon: Flag, title: "Checkpoints", body: "Work is checkpointed in a private git index, so a rollback never touches your own index or working files unasked." },
-      { icon: Box, title: "Sandboxes", body: "Hosted sandboxes from 3¢ per running hour, for 2 vCPU and 4 GB." },
+      { icon: Box, title: "Sandboxes", body: "Hosted sandboxes from $0.03 per running hour, for 2 vCPU and 4 GB." },
     ],
     scenes: [
       {
@@ -580,7 +580,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/agents",
+    dashboard: "/dashboard/agents",
     visual: "agents",
   },
   {
@@ -613,7 +613,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app",
+    dashboard: "/dashboard",
   },
   {
     slug: "access",
@@ -644,7 +644,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/access",
+    dashboard: "/dashboard/access",
     facts: [
       { value: "~500", label: "MCP tools, one per route" },
       { value: "6.5 ms", label: "to build the tool list, p50" },
@@ -662,13 +662,13 @@ export const PRODUCTS: Product[] = [
     insteadOf: "LiteLLM-style proxies, keys on every laptop",
     connect: "the Messages, Chat or Responses API",
     headline: "Point every agent at one URL.",
-    tagline: "Your model keys, behind one gateway you run.",
-    blurb: "Anthropic Messages, OpenAI Responses and Chat Completions in; Anthropic, OpenAI, Azure, Bedrock, Vertex, OpenRouter or any compatible URL out.",
+    tagline: "Your team's model access, behind one gateway you run.",
+    blurb: "Anthropic Messages, OpenAI Responses and Chat Completions in; your team's subscriptions, Anthropic, OpenAI, Azure, Bedrock, Vertex, OpenRouter or any compatible URL out.",
     features: [
       { icon: Shuffle, title: "Failover", body: "Move to the next upstream when one fails, translating between APIs on the way." },
       { icon: KeyRound, title: "Keys per machine", body: "Each member's machine gets its own client key, revocable on its own." },
       { icon: Receipt, title: "Usage and cost", body: "Every request is recorded with its tokens and its cost." },
-      { icon: Scale, title: "Honest by design", body: "It takes API keys only, never a consumer-subscription login, and never presents itself as another client." },
+      { icon: Scale, title: "Sign-ins stay put", body: "Subscription sign-ins live only on the gateway's machine; roll never holds them, and each person manages their own." },
     ],
     scenes: [
       {
@@ -681,7 +681,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/app/agents",
+    dashboard: "/dashboard/agents",
   },
 ];
 

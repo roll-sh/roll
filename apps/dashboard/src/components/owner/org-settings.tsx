@@ -1,3 +1,4 @@
+import { LoadFailed } from "../loading";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowUpRight, Eye, EyeOff, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -68,18 +69,20 @@ function Section({ id, title, lead, children }: { id: string; title: string; lea
 export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => void }) {
   const [members, setMembers] = useState<OrgMember[] | null>(null);
   const [invites, setInvites] = useState<OrgInvite[] | null>(null);
+  // A members read that failed says so with Retry, never an empty list ("No member matches").
+  const [membersError, setMembersError] = useState<string | null>(null);
   const reload = useCallback(async () => {
     const [m, i] = await Promise.all([orgsApi.members(org.id), orgsApi.invites(org.id).catch(() => [] as OrgInvite[])]);
     setMembers(m);
     setInvites(i);
+    setMembersError(null);
   }, [org.id]);
-  useEffect(() => {
-    reload().catch(() => setMembers([]));
-  }, [reload]);
+  const load = useCallback(() => void reload().catch((e: unknown) => setMembersError(e instanceof Error ? e.message : String(e))), [reload]);
+  useEffect(load, [load]);
 
   return (
     <>
-      <Members org={org} members={members} reload={reload} />
+      {members === null && membersError ? <LoadFailed what={`${org.name}'s members`} error={membersError} onRetry={() => (setMembersError(null), load())} className="mb-8" /> : <Members org={org} members={members} reload={reload} />}
       <Invitations org={org} invites={invites} reload={reload} />
       <GroupLinks org={org} reloadMembers={reload} />
       <BasePermissions org={org} onChanged={onChanged} />
@@ -101,13 +104,29 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
   const me = session.status === "signed_in" ? session.user.id : null;
   const { busy, error, run } = useAction(reload);
   const grantable = grantableOrgRoles(org.role);
+  // A long list narrows as a name, an email or a role is typed (GitHub's and Linear's member search).
+  const [find, setFind] = useState("");
+  const q = find.trim().toLowerCase().replace(/^@/, "");
+  const shown = members && q ? members.filter((m) => m.handle.toLowerCase().includes(q) || (m.email ?? "").toLowerCase().includes(q) || m.role === q) : members;
   return (
     <Section id="members" title="Members" lead={`Owners and admins manage ${org.name}; members get the base permissions below.`}>
-      {members === null ? (
+      {members !== null && members.length > 8 && (
+        <input
+          type="search"
+          value={find}
+          onChange={(e) => setFind(e.target.value)}
+          placeholder={`Find among ${members.length} members`}
+          aria-label="Find a member"
+          className="mb-3 h-8 w-full max-w-xs rounded-lg border border-line-2 bg-panel px-2.5 text-[13px] outline-none placeholder:text-subtle focus:border-accent/60"
+        />
+      )}
+      {members === null || shown === null ? (
         <Connecting shape="lines" rows={3} label="Loading members…" />
+      ) : shown.length === 0 ? (
+        <p className="rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">No member matches &ldquo;{find.trim()}&rdquo;.</p>
       ) : (
         <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
-          {members.map((m) => {
+          {shown.map((m) => {
             const mine = m.user === me;
             const may = !mine && coversOrgRole(org.role, m.role);
             // Kept in by a linked group: their identity provider takes them out (the API's 403 `managed`).

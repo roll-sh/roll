@@ -1,13 +1,15 @@
+import { copyOrSay } from "@/lib/notice";
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 
 // A page's loading state lives with the skeletons it draws: route files import it from there,
 // without the rest of this module (its icons, `DotField`, the clipboard) on every page.
 export { Connecting } from "./loading";
-import { copyPlain } from "@/lib/clipboard";
+import { useUnreachableSince } from "@/lib/reach";
+import { useLeaveGuard } from "@/lib/drafts";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -25,14 +27,19 @@ export function ago(ts: number) {
   return since(ts, Date.now() / 1000);
 }
 
+/** The one copy-with-a-tick: "Copied" only once it was (a roll over plain http copies through a
+ *  selection instead), and a copy that failed says so, which matters beside a secret shown once. */
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
-  // "Copied" only once it was: a roll served over plain http copies through a selection instead.
-  const copy = (key: string, text: string) =>
-    void copyPlain(text).then(() => {
-      setCopied(key);
-      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-    }, () => {});
+  const copy = useCallback(
+    (key: string, text: string) =>
+      void copyOrSay(text).then((ok) => {
+        if (!ok) return;
+        setCopied(key);
+        setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
+      }),
+    [],
+  );
   return { copied, copy };
 }
 
@@ -152,7 +159,10 @@ export function pressable(onPress: () => void) {
 export function ErrorNote({ error }: { error: string | null }) {
   if (!error) return null;
   return (
-    <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>
+    // An alert, as LoadError is: a failed action is said to a screen reader too, not only shown.
+    <p role="alert" className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
+      {error}
+    </p>
   );
 }
 
@@ -211,6 +221,42 @@ export function Offline({ what = "roll", api = ROLL_API, children }: { what?: st
   );
 }
 
+/**
+ * A page whose refresh fails while it shows what it read before: one quiet line saying since when
+ * what's shown is old, and a way to try now. Not while rolld can't be reached at all: the shell's
+ * line says that on every page. It counts from when it first showed.
+ */
+export function StaleNote({ onRetry }: { onRetry: () => void }) {
+  const [since] = useState(() => new Date());
+  if (useUnreachableSince() !== null) return null;
+  return (
+    <p role="status" className="rise mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
+      <i aria-hidden className="size-1.5 rounded-full bg-subtle" />
+      Couldn&apos;t refresh: showing what roll said at {since.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+      <button type="button" onClick={onRetry} className="text-fg underline-offset-2 hover:underline">
+        Try again
+      </button>
+    </p>
+  );
+}
+
+/** A product's answer to a signed-in person who isn't roll's admin (403, `operator_only`). */
+export const adminsOnly = (e: unknown) => (e as { status?: unknown } | null)?.status === 403;
+
+/** The gate's sentence to such a person, where a page kept only an error's words (roll-auth's `operator_only`). */
+export const adminsOnlyText = (text: string | null | undefined) => !!text && /this API is for roll's admins/.test(text);
+
+/** In a product page's place for a person its product refuses: what's true, never "can't reach". */
+export function AdminsOnly({ what }: { what: string }) {
+  return (
+    <EmptyPanel>
+      <HorizonMark state="sleep" size={40} />
+      <h2 className="text-[15px] font-medium">Only roll&apos;s admins use {what} for now</h2>
+      <p className="max-w-md text-[13px] text-muted">Your account can use roll code, agents, projects, secrets, previews and search. What a project holds here stays on its canvas: ask an admin for what needs changing.</p>
+    </EmptyPanel>
+  );
+}
+
 /** Stat tiles in a hairline grid. Numbers are Geist Mono. */
 /** A figure that's a word ("scaled to zero", "active"), not a number or an id: set in the UI face. */
 const isWord = (v: ReactNode) => typeof v === "string" && /\p{L}{3}/u.test(v) && !/\d/.test(v);
@@ -251,6 +297,8 @@ export function Stats({
  * Reset and Save on the right. `invalid`: there are changes, but one of them can't be saved yet.
  */
 export function SaveBar({ dirty, busy, onReset, invalid = false, label = "Save" }: { dirty: boolean; busy: boolean; onReset: () => void; invalid?: boolean; label?: string }) {
+  // Unsaved changes ask before the tab closes.
+  useLeaveGuard(dirty);
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
       <span className="text-[12px] text-subtle">{dirty ? "Unsaved changes" : "Up to date"}</span>

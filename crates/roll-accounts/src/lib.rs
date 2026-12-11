@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS identities (
     PRIMARY KEY (provider, subject)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS identities_user ON identities (user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS users_code_owner ON users (code_owner_id);
 CREATE TABLE IF NOT EXISTS invites (
     id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -290,6 +291,9 @@ pub enum Error {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A 409 with the `code` the dashboard and CLI branch on.
+    #[error("{0}")]
+    ConflictCode(String, &'static str),
     #[error("{0}")]
     Unavailable(String, &'static str),
     #[error("accounts database: {0}")]
@@ -310,7 +314,7 @@ impl Error {
     /// The `code` a sign-in redirect carries in `?error=`.
     pub(crate) fn redirect_code(&self) -> &'static str {
         match self {
-            Error::BadRequest(_, Some(c)) | Error::Forbidden(_, c) => c,
+            Error::BadRequest(_, Some(c)) | Error::Forbidden(_, c) | Error::ConflictCode(_, c) => c,
             _ => "provider",
         }
     }
@@ -336,10 +340,22 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// An owner roll code has under a name: its id, and whether it's an org's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundOwner {
+    pub id: String,
+    pub org: bool,
+}
+
 /// roll code's owners, from rolld: every user gets a user owner named after their handle.
 pub trait Owners: Send + Sync + 'static {
     /// Whether `handle` could be a new owner's name (valid, not reserved, not taken).
     fn available(&self, handle: &str) -> Result<bool, String>;
+    /// The owner named `handle` now, if there is one (an invite that claims it, docs/accounts.md
+    /// "Claiming an owner").
+    fn find(&self, _handle: &str) -> Result<Option<FoundOwner>, String> {
+        Ok(None)
+    }
     /// A new user owner: its id, or `None` if the name was taken meanwhile.
     fn create(&self, handle: &str, name: &str) -> Result<Option<String>, String>;
     /// Cut owner `owner_id` off (its user was disabled): its tokens and machine links stop now.
@@ -476,6 +492,9 @@ pub struct Invite {
     pub expires_at: i64,
     pub used_at: Option<i64>,
     pub used_by: Option<String>,
+    /// Its account holds the existing roll code owner `handle` names instead of getting a new one
+    /// (docs/accounts.md, "Claiming an owner").
+    pub claims: bool,
 }
 
 /// A session just issued: its cookie's token (the only copy) and whether it owes a second
@@ -643,6 +662,10 @@ impl Accounts {
         // proof existed).
         if !db.has_column("ssh_keys", "verified")? {
             db.add_column("ssh_keys", "verified", "INTEGER")?;
+        }
+        // An invite whose account holds an existing roll code owner (its id) instead of a new one.
+        if !db.has_column("invites", "claim_owner_id")? {
+            db.add_column("invites", "claim_owner_id", "TEXT")?;
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
@@ -1105,11 +1128,22 @@ impl Accounts {
         Err(Error::Conflict(format!("no free handle like {base}")))
     }
 
-    /// A new user from a valid invite, in one write that uses the invite up.
+    /// A new user from a valid invite, in one write that uses the invite up. An invite that claims
+    /// an owner gives the account that owner, checked again here: still a person's, still named
+    /// its handle, and no account holds it (in the same write).
     pub(crate) fn create_user(&self, new: NewUser<'_>) -> Result<String> {
         self.domain_ok(new.email)?;
-        let invite_handle = self.db.read(|c| c.query_row("SELECT handle FROM invites WHERE id = ?", [new.invite_id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten();
-        let handle = self.pick_handle(invite_handle.as_deref().or(new.hint), new.email)?;
+        let row = self.db.read(|c| {
+            c.query_row("SELECT handle, claim_owner_id FROM invites WHERE id = ?", [new.invite_id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).optional()
+        })?;
+        let (invite_handle, claim) = row.unwrap_or((None, None));
+        let handle = match (&claim, &invite_handle) {
+            (Some(owner), Some(h)) => {
+                self.claimable(h)?.filter(|o| o == owner).ok_or_else(|| Error::ConflictCode(format!("the roll code owner {h} changed since the invite was made: make a new one"), "owner_changed"))?;
+                h.clone()
+            }
+            _ => self.pick_handle(invite_handle.as_deref().or(new.hint), new.email)?,
+        };
         let id = new_id("usr");
         let now = self.db.now_ms()?;
         let name: String = new.name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&handle).chars().take(100).collect();
@@ -1125,12 +1159,15 @@ impl Accounts {
             if email != new.email {
                 return Err(Error::BadRequest("the invite is for another email address".into(), Some("invite_email")));
             }
+            if let Some(owner) = &claim {
+                held_check(c, owner, &handle)?;
+            }
             if c.query_row("SELECT 1 FROM users WHERE email = ? OR handle = ?", [email.as_str(), handle.as_str()], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("an account has this email or handle; try again".into()));
             }
             c.execute(
-                "INSERT INTO users (id, email, handle, name, admin, disabled, code_owner_id, invited_by, created_at) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)",
-                params![id, email, handle, name, admin, by, now],
+                "INSERT INTO users (id, email, handle, name, admin, disabled, code_owner_id, invited_by, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                params![id, email, handle, name, admin, claim, by, now],
             )?;
             c.execute("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ?", params![now, id, new.invite_id])?;
             if let Some((provider, subject, login)) = new.identity {
@@ -1141,8 +1178,32 @@ impl Accounts {
             }
             Ok(())
         })?;
-        tracing::info!(user = %id, "accounts: user created from an invite");
+        match &claim {
+            Some(owner) => tracing::info!(user = %id, owner = %owner, "accounts: user created from an invite, holding an existing roll code owner"),
+            None => tracing::info!(user = %id, "accounts: user created from an invite"),
+        }
         Ok(id)
+    }
+
+    /// The roll code owner `handle` names, when an invite may claim it: `Some(id)` for a person's
+    /// owner no account holds; `None` when there's no such owner (or roll code doesn't run here);
+    /// a 409 for an org's (`owner_org`), or one an account holds (`owner_held`, or
+    /// `owner_suspended` when that account is off or deleted).
+    pub(crate) fn claimable(&self, handle: &str) -> Result<Option<String>> {
+        let Some(owners) = &self.owners else { return Ok(None) };
+        let Some(found) = owners.find(handle).map_err(Error::Internal)? else { return Ok(None) };
+        if found.org {
+            return Err(Error::ConflictCode(format!("{handle} is a team's owner: an invite claims only a person's"), "owner_org"));
+        }
+        self.db.read(|c| held_check(c, &found.id, handle))?;
+        Ok(Some(found.id))
+    }
+
+    /// Whose account `user`'s invite gave them an existing roll code owner: `(owner id, handle)`.
+    pub(crate) fn claimed_owner(&self, user: &str) -> Result<Option<(String, String)>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT claim_owner_id, handle FROM invites WHERE used_by = ? AND claim_owner_id IS NOT NULL", [user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()
+        })?)
     }
 
     /// A new account for a person an SSO connection vouched for (its sign-in with `provision`, or
@@ -1173,13 +1234,19 @@ impl Accounts {
 
     // ── invites ──
 
-    /// A new invite for `email`: it, its token (the only copy) and its link.
+    /// A new invite for `email`: it, its token (the only copy) and its link. A `handle` naming a
+    /// person's roll code owner that no account holds makes it claim that owner ([`Invite::claims`]):
+    /// only the admin routes call this.
     pub fn invite(&self, by: &str, email: &str, admin: bool, handle: Option<&str>) -> Result<(Invite, String, String)> {
         let email = normalize_email(email)?;
         self.domain_ok_naming(&email)?;
         let handle = match handle.map(str::trim).filter(|h| !h.is_empty()) {
             Some(h) if slug(h) == h => Some(h.to_string()),
             Some(_) => return Err(Error::BadRequest("a handle is 1–39 characters of a-z, 0-9 and single hyphens".into(), None)),
+            None => None,
+        };
+        let claim = match &handle {
+            Some(h) => self.claimable(h)?,
             None => None,
         };
         let token = new_token("rli");
@@ -1194,14 +1261,18 @@ impl Accounts {
             expires_at: now + INVITE_TTL_MS,
             used_at: None,
             used_by: None,
+            claims: claim.is_some(),
         };
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM users WHERE email = ?", [email.as_str()], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict(format!("an account has {email}")));
             }
+            if let (Some(owner), Some(h)) = (&claim, &invite.handle) {
+                held_check(c, owner, h)?;
+            }
             c.execute(
-                "INSERT INTO invites (id, token_hash, email, admin, handle, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![invite.id, sha256_hex(&token), invite.email, invite.admin, invite.handle, invite.created_by, invite.created_at, invite.expires_at],
+                "INSERT INTO invites (id, token_hash, email, admin, handle, created_by, created_at, expires_at, claim_owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![invite.id, sha256_hex(&token), invite.email, invite.admin, invite.handle, invite.created_by, invite.created_at, invite.expires_at, claim],
             )?;
             Ok(())
         })?;
@@ -1210,7 +1281,7 @@ impl Accounts {
     }
 
     pub fn invites(&self) -> Result<Vec<Invite>> {
-        Ok(self.db.read(|c| c.query("SELECT id, email, admin, handle, created_by, created_at, expires_at, used_at, used_by FROM invites ORDER BY created_at DESC, id", (), invite_row))?)
+        Ok(self.db.read(|c| c.query("SELECT id, email, admin, handle, created_by, created_at, expires_at, used_at, used_by, claim_owner_id IS NOT NULL FROM invites ORDER BY created_at DESC, id", (), invite_row))?)
     }
 
     /// A fresh link for unused invite `id`, valid another 7 days; the old link stops at once (its
@@ -1364,7 +1435,7 @@ impl Accounts {
         let hash = twofactor::hash_code(&code)?;
         let token = link.map(|_| zeroize::Zeroizing::new(new_token("rll")));
         let (browser, return_to) = link.unwrap_or_default();
-        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/app"));
+        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/dashboard"));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Codes that expired go with each new one.
@@ -1456,7 +1527,7 @@ impl Accounts {
             return Err(bad());
         }
         let (user, made) = self.proved_address(&email, user, invite)?;
-        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/app".into()) })
+        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/dashboard".into()) })
     }
 
     /// `email` just proved itself (its code or link came back): the account it signs in, made now
@@ -1660,7 +1731,21 @@ fn invite_row(r: &code_sql::Row<'_>) -> code_sql::Result<Invite> {
         expires_at: r.get(6)?,
         used_at: r.get(7)?,
         used_by: r.get(8)?,
+        claims: r.get(9)?,
     })
+}
+
+/// Refused when an account holds roll code owner `owner` or has handle `handle` already: 409
+/// `owner_suspended` when that account is off or deleted, else `owner_held`.
+fn held_check(c: &code_sql::Conn<'_>, owner: &str, handle: &str) -> Result<()> {
+    let holder = c
+        .query_row("SELECT handle, disabled FROM users WHERE code_owner_id = ? OR handle = ? LIMIT 1", [owner, handle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+        .optional()?;
+    match holder {
+        None => Ok(()),
+        Some((who, true)) => Err(Error::ConflictCode(format!("{handle} belongs to {who}'s account, which is turned off: an invite can't claim it"), "owner_suspended")),
+        Some((who, false)) => Err(Error::ConflictCode(format!("{handle} is already {who}'s: an account holds it"), "owner_held")),
+    }
 }
 
 /// An email address as we keep it: trimmed and lowercased, one `@`, at most 254 characters.

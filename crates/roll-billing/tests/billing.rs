@@ -8,7 +8,9 @@ use axum::routing::{get, post, put};
 use roll_billing::machines::{self, Interval, MachinesConfig};
 use roll_billing::money::{NANOS_PER_USD, usd};
 use roll_billing::stripe::{self, Checkout, InvoiceItem, Stripe, StripeError};
-use roll_billing::{Alone, Billing, Config, DAY_MS, Directory, StripeSetup, period_start_ms};
+use roll_billing::{
+    Alone, Billing, Config, DAY_MS, Directory, Internal, StripeSetup, period_start_ms,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -156,6 +158,17 @@ impl Directory for Orgs {
     fn org_id(&self, org: &str) -> Result<Option<String>, String> {
         Ok(match org {
             "acme" | "org_acme" => Some("org_acme".into()),
+            "roll" | "rollsh" | "org_roll" => Some("org_roll".into()),
+            _ => None,
+        })
+    }
+
+    /// roll's org, an admin (`usr_root`), and an org the operator made (`org_ops`).
+    fn internal(&self, account: &str) -> Result<Option<Internal>, String> {
+        Ok(match account {
+            "org_roll" => Some(Internal::Roll),
+            "usr_root" => Some(Internal::Admin),
+            "org_ops" => Some(Internal::Operator),
             _ => None,
         })
     }
@@ -450,7 +463,18 @@ async fn prices_to_the_nanodollar() {
     // roll's own machines (the operator's sandboxes, account `roll`) aren't billed: no account,
     // no quotas pushed.
     w.feed(vec![iv(
-        8, "roll", "m_roll", "shared", 2, 4, 8, "running", false, 1, at("2026-12", 0), HOUR,
+        8,
+        "roll",
+        "m_roll",
+        "shared",
+        2,
+        4,
+        8,
+        "running",
+        false,
+        1,
+        at("2026-12", 0),
+        HOUR,
     )]);
     w.b.tick().await.unwrap();
     assert!(!w.b.list().unwrap().to_string().contains("\"roll\""));
@@ -943,9 +967,7 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         held,
-        ["org_acme", "org_big", "org_new"]
-            .map(String::from)
-            .into()
+        ["org_acme", "org_big", "org_new"].map(String::from).into()
     );
 }
 
@@ -1003,7 +1025,7 @@ async fn checkout_and_portal() {
     );
     assert_eq!(
         w.stripe.calls.lock().unwrap().last().map(String::as_str),
-        Some("portal cus_1 https://roll.test/app/orgs/acme/billing"),
+        Some("portal cus_1 https://roll.test/dashboard/orgs/acme/billing"),
         "the customer is made once"
     );
     let (s, _) = w
@@ -1292,4 +1314,193 @@ async fn overage_is_invoiced_once_and_equals_the_statement() {
     );
     assert_eq!(w.stripe.items.lock().unwrap().len(), 1);
     let _ = NANOS_PER_USD;
+}
+
+#[tokio::test]
+async fn rolls_own_accounts_are_free_and_never_limited() {
+    let w = world().await;
+    let dec = at("2026-12", 0);
+    // Five VM-months each ($60): far past free's included usage, and past pro's cap.
+    let vms = |from: u64, account: &str| -> Vec<Interval> {
+        (0..5)
+            .map(|i| {
+                iv(
+                    from + i,
+                    account,
+                    &format!("{account}-v{i}"),
+                    "vm",
+                    2,
+                    4,
+                    8,
+                    "running",
+                    false,
+                    1,
+                    dec,
+                    MONTH,
+                )
+            })
+            .collect()
+    };
+    w.set_plan("org_acme", "pro").await;
+    w.feed([vms(1, "org_roll"), vms(10, "usr_root"), vms(20, "org_acme")].concat());
+    w.b.tick().await.unwrap();
+    let calls = w.calls();
+    assert!(
+        calls.contains(&"suspend org_acme spend_cap".to_string()),
+        "{calls:?}"
+    );
+    for a in ["org_roll", "usr_root"] {
+        assert!(
+            !calls.iter().any(|c| c.starts_with(&format!("suspend {a}"))),
+            "{calls:?}"
+        );
+        assert!(
+            w.b.check_spend(a).is_ok() && w.b.unlimited(a).unwrap(),
+            "{a}"
+        );
+        // No plan limit at machines but its own largest disk, and big VMs from the start.
+        assert_eq!(
+            w.machines.lock().unwrap().quotas[a],
+            json!({ "max_disk_gb": 256 }),
+            "{a}"
+        );
+    }
+    assert!(!w.b.unlimited("org_acme").unwrap() && w.b.unlimited("roll").unwrap());
+    // Usage is shown; nothing is charged, nor capped.
+    let (s, v) = w
+        .call("GET", "/v1/orgs/rollsh/billing", None, Some("usr_ada"))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        (
+            &v["plan"],
+            &v["plan_name"],
+            &v["internal"],
+            &v["price_usd"],
+            &v["overage_usd"],
+            &v["cap_usd"],
+            &v["capped"]
+        ),
+        (
+            &json!("internal"),
+            &json!("Internal"),
+            &json!("roll"),
+            &json!("0.000000000"),
+            &json!("0.000000000"),
+            &Value::Null,
+            &json!(false)
+        ),
+        "{v}"
+    );
+    assert_eq!(
+        v["usage_usd"],
+        w.b.summary("org_acme").unwrap()["usage_usd"]
+    );
+    // Nothing to buy and no cap to set; the plan isn't on offer, nor the operator's to pick.
+    let (s, _) = w
+        .call(
+            "POST",
+            "/v1/orgs/roll/billing/checkout",
+            Some(json!({ "plan": "pro" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(s, 409);
+    let (s, _) = w
+        .call(
+            "PUT",
+            "/v1/orgs/roll/billing/cap",
+            Some(json!({ "cap_usd": "5" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(s, 409);
+    let (_, plans) = w.call("GET", "/v1/billing/plans", None, None).await;
+    assert!(
+        !plans["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "internal"),
+        "{plans}"
+    );
+    let (s, _) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/org_acme",
+            Some(json!({ "plan": "internal" })),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400);
+    // The operator marks a customer's account roll's own: under no cap at once.
+    let (s, v) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/org_acme",
+            Some(json!({ "internal": true })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (s, &v["internal"], &v["capped"]),
+        (200, &json!("marked"), &json!(false)),
+        "{v}"
+    );
+    assert_eq!(
+        w.calls().last().map(String::as_str),
+        Some("resume org_acme")
+    );
+    // …and an admin's off: billed as a customer, free's limits, held at free's included usage.
+    let (s, v) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/usr_root",
+            Some(json!({ "internal": false })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (s, &v["plan"], &v["internal"], &v["capped"]),
+        (200, &json!("free"), &Value::Null, &json!(true)),
+        "{v}"
+    );
+    assert!(
+        w.calls()
+            .contains(&"suspend usr_root spend_cap".to_string())
+    );
+    let (s, v) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/usr_root",
+            Some(json!({ "internal": null })),
+            None,
+        )
+        .await;
+    assert_eq!((s, &v["internal"]), (200, &json!("admin")), "{v}");
+    // The month settles with nothing to send Stripe for roll's own: its usage kept, $0 due.
+    w.b.set_now(Some(at("2027-01", 2 * HOUR)));
+    w.b.tick().await.unwrap();
+    assert!(
+        w.stripe.items.lock().unwrap().is_empty(),
+        "{:?}",
+        w.stripe.items.lock().unwrap()
+    );
+    let st = w.statement("org_roll", "2026-12");
+    assert_eq!(
+        (
+            &st["state"],
+            &st["plan"],
+            &st["total_due_usd"],
+            &st["invoice"]
+        ),
+        (
+            &json!("settled"),
+            &json!("internal"),
+            &json!("0.000000000"),
+            &Value::Null
+        ),
+        "{st}"
+    );
+    assert_ne!(st["usage_usd"], "0.000000000");
 }

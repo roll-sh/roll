@@ -62,7 +62,7 @@ const CALLBACK: &str = "/v1/code/github/callback";
 /// Where the cookie goes: the callback and the setup URL, both GitHub's way back.
 const COOKIE_PATH: &str = "/v1/code/github";
 /// Where a trip back from GitHub goes when it isn't one of roll's (an install started on GitHub).
-const NO_TRIP: &str = "/app/code";
+const NO_TRIP: &str = "/dashboard/code";
 /// Bounds of `GET /me/repos`: installations, and pages of 100 repositories in each.
 const MAX_INSTALLATIONS: usize = 10;
 const MAX_PAGES: u32 = 3;
@@ -499,7 +499,7 @@ fn installed(setup_action: Option<&str>) -> &'static str {
 /// `GET /v1/code/github/setup?installation_id&setup_action&state`: GitHub's redirect after the App
 /// was installed or changed. Back where the browser's trip started (`?github=installed`, or
 /// `requested`): the one its state names, else this browser's newest (an installation's own
-/// settings page drops the state); `/app/code` for an install that didn't start in roll. Nothing
+/// settings page drops the state); `/dashboard/code` for an install that didn't start in roll. Nothing
 /// is kept: the person's own token says what the App reaches.
 pub async fn setup(code: &Code, q: Setup, headers: &HeaderMap) -> Result<Response> {
     let outcome = installed(q.setup_action.as_deref());
@@ -532,9 +532,9 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
             let st = take_browsers(code, headers)?;
             return Ok(back(code, st.as_ref().map_or(NO_TRIP, |s| s.return_to.as_str()), outcome, None));
         }
-        return Ok(back(code, "/app", "error", Some("state")));
+        return Ok(back(code, "/dashboard", "error", Some("state")));
     };
-    let Some(st) = take_state(code, &state)? else { return Ok(back(code, "/app", "error", Some("state"))) };
+    let Some(st) = take_state(code, &state)? else { return Ok(back(code, "/dashboard", "error", Some("state"))) };
     let Some(browser) = browser_of(headers, &st) else {
         return Ok(back(code, &st.return_to, "error", Some("state")));
     };

@@ -30,7 +30,7 @@ export function accountsCall<T>(method: string, path: string, body?: unknown): P
 }
 
 // With the operator's token kept (no person signed in), it's the caller here as on every product:
-// it invites the first person (`/app/people`).
+// it invites the first person (`/dashboard/people`).
 async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers = { ...operatorHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   const res = await fetch(

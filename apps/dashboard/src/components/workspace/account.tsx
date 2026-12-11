@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
+import { Cable, Check, ChevronsUpDown, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Owner } from "@/lib/code-api";
@@ -10,6 +10,7 @@ import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
+import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
@@ -132,15 +133,30 @@ export function AccountMenu() {
           </>
         )}
         {user && (
-          <Link href="/app/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <Link href="/dashboard/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <UserRound className="size-3.5" /> Account
           </Link>
         )}
-        <Link href="/app/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+        {!user && operator && (
+          // The admin token isn't a person: become the one who holds this owner (docs/accounts.md, "Claiming an owner").
+          <Link href="/dashboard/people?yourself=1" onClick={() => setOpen(false)} className={`${item} text-accent`}>
+            <UserRound className="size-3.5" /> Sign in as yourself
+          </Link>
+        )}
+        <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
           <KeyRound className="size-3.5" /> MCP &amp; access
         </Link>
+        <button
+          onClick={() => {
+            setOpen(false);
+            openGatewayMe();
+          }}
+          className={`${item} text-muted hover:text-fg`}
+        >
+          <Cable className="size-3.5" /> Your model access
+        </button>
         {(user?.admin || operator) && (
-          <Link href="/app/people" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <Link href="/dashboard/people" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <Users className="size-3.5" /> People
           </Link>
         )}

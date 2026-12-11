@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight, MessageSquare, Search } from "lucide-react";
 import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import type { FileDiff, Thread, ThreadSide } from "@/lib/code-api";
 import { parsePatch, splitRows, type Line, type Side } from "@/lib/diff";
 import {
@@ -410,6 +411,8 @@ export function FileDiffView({
   focused = null,
   index = 0,
   findLine = null,
+  viewed,
+  onViewed,
 }: {
   file: FileDiff;
   mode?: DiffMode;
@@ -419,6 +422,9 @@ export function FileDiffView({
   index?: number;
   /** The line (into its parsed lines) find in the diff is on: opens the file and keeps the row rendered. */
   findLine?: number | null;
+  /** Marked Viewed (a pull request's diff): folded; `changed`: a newer revision touched it since. */
+  viewed?: Viewed;
+  onViewed?: (on: boolean) => void;
 }) {
   const threads = useMemo(() => (review ? threadsForFile(file, review.threads) : []), [file, review]);
   const [open, setOpen] = useState(() => !file.patch || patchRows(file.patch) <= COLLAPSE_LINES || threads.length > 0);
@@ -432,6 +438,10 @@ export function FileDiffView({
     if (focusedHere || findLine != null) setOpen(true);
     if (focusedOutdated) setShowOutdated(true);
   }, [focusedHere, focusedOutdated, findLine]);
+  // A viewed file folds (when it's marked, and when the page reads the marks).
+  useEffect(() => {
+    if (viewed === "viewed") setOpen(false);
+  }, [viewed]);
 
   const ctx: FileCtx = useMemo(() => ({ file, index, lines, review, focused }), [file, index, lines, review, focused]);
   const kind = file.change === "added" ? "A" : file.change === "deleted" ? "D" : "M";
@@ -441,36 +451,46 @@ export function FileDiffView({
 
   return (
     <div id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-hidden rounded-lg border border-line">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 border-b border-line bg-panel-2 px-3 py-2 text-left"
-      >
-        {open ? <ChevronDown className="size-3.5 text-subtle" /> : <ChevronRight className="size-3.5 text-subtle" />}
-        <span
-          className={`w-3 font-mono text-[11px] ${kind === "A" ? "text-ok" : kind === "D" ? "text-danger" : "text-muted"}`}
-          title={file.change}
+      <div className="flex items-center border-b border-line bg-panel-2">
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left"
         >
-          {kind}
-        </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
-          {file.old_path && file.old_path !== file.path && <span className="text-subtle">{file.old_path} → </span>}
-          {file.path}
-        </span>
-        {threads.length > 0 && (
-          <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${unresolved ? "text-accent" : "text-subtle"}`} title="threads">
-            <MessageSquare className="size-3.5" /> {unresolved || threads.length}
+          {open ? <ChevronDown className="size-3.5 text-subtle" /> : <ChevronRight className="size-3.5 text-subtle" />}
+          <span
+            className={`w-3 font-mono text-[11px] ${kind === "A" ? "text-ok" : kind === "D" ? "text-danger" : "text-muted"}`}
+            title={file.change}
+          >
+            {kind}
           </span>
-        )}
-        {file.old_mode && file.mode && file.old_mode !== file.mode && (
-          <span className="font-mono text-[11px] text-subtle">
-            {file.old_mode} → {file.mode}
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
+            {file.old_path && file.old_path !== file.path && <span className="text-subtle">{file.old_path} → </span>}
+            {file.path}
           </span>
+          {threads.length > 0 && (
+            <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${unresolved ? "text-accent" : "text-subtle"}`} title="threads">
+              <MessageSquare className="size-3.5" /> {unresolved || threads.length}
+            </span>
+          )}
+          {file.old_mode && file.mode && file.old_mode !== file.mode && (
+            <span className="font-mono text-[11px] text-subtle">
+              {file.old_mode} → {file.mode}
+            </span>
+          )}
+          <span className="font-mono text-[11px] tabular-nums">
+            <span className="text-ok">+{file.additions}</span> <span className="text-danger">−{file.deletions}</span>
+          </span>
+        </button>
+        {onViewed && (
+          <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg">
+            {viewed === "changed" && <span className="text-accent">changed since you viewed</span>}
+            <input type="checkbox" checked={viewed === "viewed"} onChange={(e) => onViewed(e.target.checked)} className="accent-[var(--accent)]" aria-label={`Viewed ${file.path}`} />
+            Viewed
+          </label>
         )}
-        <span className="font-mono text-[11px] tabular-nums">
-          <span className="text-ok">+{file.additions}</span> <span className="text-danger">−{file.deletions}</span>
-        </span>
-      </button>
+      </div>
       {open &&
         (file.binary ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Binary file</p>
@@ -517,6 +537,8 @@ export function DiffList({
   review,
   focused = null,
   found = null,
+  viewed,
+  onViewed,
 }: {
   files: FileDiff[];
   mode?: DiffMode;
@@ -524,12 +546,24 @@ export function DiffList({
   focused?: string | null;
   /** The match find in the diff is on. */
   found?: DiffMatch | null;
+  viewed?: ViewedMap;
+  onViewed?: (f: FileDiff, on: boolean) => void;
 }) {
   if (!files.length) return <p className="text-[13px] text-subtle">No file changes.</p>;
   return (
     <div className="space-y-3">
       {files.map((f, i) => (
-        <FileDiffView key={f.path} file={f} mode={mode} review={review} focused={focused} index={i} findLine={found?.file === i ? found.line : null} />
+        <FileDiffView
+          key={f.path}
+          file={f}
+          mode={mode}
+          review={review}
+          focused={focused}
+          index={i}
+          findLine={found?.file === i ? found.line : null}
+          viewed={viewed ? viewedState(viewed, f) : undefined}
+          onViewed={onViewed && ((on) => onViewed(f, on))}
+        />
       ))}
     </div>
   );
@@ -539,9 +573,26 @@ const MODE_KEY = "roll.diff-mode";
 
 /**
  * Diff with a unified/split toggle and a file summary; the choice is remembered. With `review`,
- * threads sit at their lines and `n`/`p` walk them.
+ * threads sit at their lines and `n`/`p` walk them. With `viewedScope` (a pull request's id), files
+ * are marked Viewed in this browser, as on GitHub (`lib/diff-viewed.ts`).
  */
-export function DiffViewer({ files, review }: { files: FileDiff[]; review?: DiffReview }) {
+export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; review?: DiffReview; viewedScope?: string }) {
+  const [viewed, setViewed] = useState<ViewedMap>({});
+  useEffect(() => {
+    if (viewedScope) setViewed(readViewed(viewedScope));
+  }, [viewedScope]);
+  const markFile = (f: FileDiff, on: boolean) => {
+    if (!viewedScope) return;
+    setViewed((m) => {
+      const next = markViewed(m, f, on);
+      writeViewed(viewedScope, next);
+      return next;
+    });
+  };
+  const viewedCount = viewedScope ? files.filter((f) => viewedState(viewed, f) === "viewed").length : 0;
+  // Every file at a glance, each a jump to it (GitHub's file tree, as a list): for diffs of a few files on.
+  const [listing, setListing] = useState(false);
+  const jump = (path: string) => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
   const [mode, setMode] = useState<DiffMode>("unified");
   const [innerFocus, setInnerFocus] = useState<string | null>(null);
   const focused = review?.focused !== undefined ? review.focused : innerFocus;
@@ -570,6 +621,29 @@ export function DiffViewer({ files, review }: { files: FileDiff[]; review?: Diff
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [order, focused, setFocus]);
+
+  // A pull request's review keys (GitHub's): j / k to the next or previous file, v to mark the one
+  // at the top Viewed. Not while typing, and only where files are marked (a pull request's diff).
+  useEffect(() => {
+    if (!viewedScope || !files.length) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || !["j", "k", "v"].includes(e.key)) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]"))) return;
+      // The file at the top: the last whose header has reached the top of the window.
+      const tops = files.map((f) => document.getElementById(`diff-${f.path}`)?.getBoundingClientRect().top ?? Infinity);
+      const at = Math.max(0, tops.reduce((last, t, i) => (t <= 96 ? i : last), -1));
+      e.preventDefault();
+      if (e.key === "v") return markFile(files[at], viewedState(viewed, files[at]) !== "viewed");
+      // Before the first file reaches the top, j goes to it.
+      const to = e.key === "j" ? (tops[0] > 96 ? 0 : Math.min(at + 1, files.length - 1)) : Math.max(at - 1, 0);
+      document.getElementById(`diff-${files[to].path}`)?.scrollIntoView({ block: "start" });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // `markFile` reads the latest marks through its setter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewedScope, files, viewed]);
 
   // Threads on files this diff doesn't show (renamed away, or gone).
   const elsewhere = useMemo(() => {
@@ -648,8 +722,26 @@ export function DiffViewer({ files, review }: { files: FileDiff[]; review?: Diff
               {order.length > 0 && <span className="text-line-2"> · n / p to step</span>}
             </span>
           )}
+          {viewedScope && files.length > 0 && (
+            <span>
+              {" "}
+              · {viewedCount} / {files.length} viewed
+              <span className="text-line-2 max-sm:hidden"> · j / k files · v viewed</span>
+            </span>
+          )}
         </p>
         <div className="ml-auto flex items-center gap-2">
+          {files.length > 2 && (
+            <button
+              type="button"
+              onClick={() => setListing((l) => !l)}
+              aria-expanded={listing}
+              aria-controls="diff-files"
+              className={`h-7 rounded-lg border border-line px-2.5 text-[12px] transition hover:text-fg ${listing ? "bg-panel-2 text-fg" : "bg-panel text-subtle"}`}
+            >
+              Files
+            </button>
+          )}
           <button
             type="button"
             onClick={openFind}
@@ -675,9 +767,33 @@ export function DiffViewer({ files, review }: { files: FileDiff[]; review?: Diff
           </div>
         </div>
       </div>
+      {listing && (
+        <ul id="diff-files" aria-label="Files changed" className="max-h-72 overflow-y-auto overscroll-contain rounded-lg border border-line bg-panel py-1">
+          {files.map((f) => {
+            const v = viewedScope ? viewedState(viewed, f) : null;
+            const slash = f.path.lastIndexOf("/");
+            return (
+              <li key={f.path}>
+                <button type="button" onClick={() => jump(f.path)} className="flex w-full min-w-0 items-center gap-2 px-3 py-1 text-left font-mono text-[12px] transition-colors hover:bg-fg/[0.06]">
+                  <span className={`w-3 shrink-0 text-[11px] ${f.change === "added" ? "text-ok" : f.change === "deleted" ? "text-danger" : "text-muted"}`}>{f.change === "added" ? "A" : f.change === "deleted" ? "D" : "M"}</span>
+                  <span className="min-w-0 flex-1 truncate" title={f.path}>
+                    {slash > 0 && <span className="text-subtle">{f.path.slice(0, slash + 1)}</span>}
+                    {f.path.slice(slash + 1)}
+                  </span>
+                  {v === "viewed" && <span className="shrink-0 font-sans text-[11px] text-subtle">viewed</span>}
+                  {v === "changed" && <span className="shrink-0 font-sans text-[11px] text-accent">changed</span>}
+                  <span className="shrink-0 text-[11px] tabular-nums">
+                    <span className="text-ok">+{f.additions}</span> <span className="text-danger">−{f.deletions}</span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <div>
         {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} />
+        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} />
       </div>
       {elsewhere.length > 0 && (
         <div className="space-y-2">

@@ -1,5 +1,5 @@
 /**
- * A simulated owner for `/app/agents?demo`: two machines, projects, threads in every state,
+ * A simulated owner for `/dashboard/agents?demo`: two machines, projects, threads in every state,
  * subagents, approvals that arrive and wait, and text that streams, all behind the same
  * `AgentsTransport` the relay uses, so the canvas can't tell the difference. For development,
  * screenshots and the marketing page; never talks to the network.
@@ -9,6 +9,7 @@ import { avatarSvg } from "@roll/brand/geometry";
 import { checkProjectIcon } from "./agents-identity";
 import type {
   EndpointInfo,
+  ProviderId,
   NodeId,
   EndpointSpec,
   PullOutcome,
@@ -52,13 +53,13 @@ import type {
   ThreadId,
   Todo,
 } from "./agents-api";
-import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, reachable } from "./agents-api";
+import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { DemoAutomations } from "./automations-demo";
-import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type RepoChoice } from "./agents-services";
+import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
 import { checkEndpoint, demoModels, incompatible, setEndpoint, withEndpoints } from "./agents-endpoints";
-import { DemoGateway } from "./agents-gateway-demo";
+import { DemoGateway, oldHost } from "./agents-gateway-demo";
 import { PLAN_IMPLEMENTATION_PREFIX, planTitle } from "./agents-plan";
 import { ApiError } from "./code-api";
 import { memoryLinear, type LinearStatus, type LinearTeam } from "./linear-api";
@@ -262,21 +263,21 @@ const antigravity: ProviderInfo = {
 /**
  * roll's machines' list price for an hour of a size, per 730-hour month: shared $0.44 a vCPU and
  * $0.85 a GB of memory, a VM $1.24 and $2.20, $0.09 a GB of disk either way (asleep, the disk
- * alone). Their margin is in it: no markup.
+ * alone).
  */
 function machinesPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
   const hour = (monthly: number) => {
     const usd = Math.round((monthly / 730) * 1e6) / 1e6;
-    return { cost_usd: usd, price_usd: usd };
+    return { price_usd: usd };
   };
   const [vcpu, memory] = tier === "vm" ? [1.24, 2.2] : [0.44, 0.85];
-  return { markup_percent: 0, running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
+  return { running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
 }
 
 const size = (name: string, cpu: number, memory_gb: number, disk_gb: number, tier: SandboxTier = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, tier, hourly: machinesPrice(tier, cpu, memory_gb, disk_gb) });
 const DEMO_SIZES: SandboxOffer[] = [size("standard", 2, 4, 8), size("large", 4, 8, 16), size("xlarge", 4, 16, 32), size("vm", 2, 4, 8, "vm"), size("vm-large", 4, 8, 16, "vm")];
 /** A self-hosted sandbox whose server states no cost. */
-const FREE: SandboxPrice = { markup_percent: 20, running: { cost_usd: 0, price_usd: 0 }, stopped: { cost_usd: 0, price_usd: 0 } };
+const FREE: SandboxPrice = { running: { price_usd: 0 }, stopped: { price_usd: 0 } };
 
 /** How long a demo sandbox with nothing running stays up before it sleeps (scaled by `speed`). */
 const DEMO_IDLE_MS = 20_000;
@@ -286,6 +287,12 @@ const DEMO_REPOS: RepoChoice[] = [
   { owner: "acme", name: "web", full_name: "acme/web", description: "The marketing site", visibility: "private", updated_at: 1_761_900_000 },
   { owner: "acme", name: "infra", full_name: "acme/infra", description: null, visibility: "private", updated_at: 1_761_800_000 },
   { owner: "acme", name: "docs", full_name: "acme/docs", description: "Guides and the API reference", visibility: "public", updated_at: 1_761_700_000 },
+];
+
+/** The demo owner's roll projects: the app's two repos in one, infra in another; docs in none. */
+const DEMO_PROJECTS: ProjectChoice[] = [
+  { id: "prj_demo_app", name: "Acme app", icon: { kind: "emoji", emoji: "🚀" }, repos: ["acme/web", "acme/roll"] },
+  { id: "prj_demo_infra", name: "Infrastructure", icon: null, repos: ["acme/infra"] },
 ];
 
 /** The demo owner's Linear workspace: roll installed as its agent, deliveries coming in. */
@@ -429,6 +436,19 @@ const BOX = "mch_demo_box";
 const SRV = "mch_demo_srv";
 /** A local Docker sandbox on ai-server: it has no login of its own and uses the gateway. */
 const DOCK = "mch_demo_dock";
+/** A sandbox that hosts the org's CLIProxyAPI pool; build-box and ai-sandbox reach it through roll's relay. */
+const POOLBOX = "mch_demo_pool";
+/** A machine's endpoint at its port forwarded to the pool (the relay sets it on joining). */
+const poolEndpoint = (providers: ProviderId[], at: number): EndpointInfo => ({
+  id: POOL_ENDPOINT,
+  name: "demo's pool",
+  kind: "cliproxy",
+  base_url: "http://127.0.0.1:41873",
+  providers,
+  key: "sealed",
+  models: demoModels("cliproxy"),
+  checked_at: at,
+});
 /** The demo owner's CLIProxyAPI: set on ada-mbp for Gemini CLI, and kept as a profile (the default for new sandboxes). */
 const DEMO_CLIPROXY: EndpointSpec = { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://100.64.0.7:8317", providers: ["acp:gemini"] };
 
@@ -555,7 +575,7 @@ function orchestratorScript(goal: string, providers: readonly string[]): Step[] 
       model: "claude-opus-5-5",
       steps: [
         { think: "Find where this belongs before touching anything." },
-        { tool: { name: "Grep", kind: "search", title: "settings", output: "src/app/settings/page.tsx\nsrc/components/settings-form.tsx\n", ms: 900 } },
+        { tool: { name: "Grep", kind: "search", title: "settings", output: "src/dashboard/settings/page.tsx\nsrc/components/settings-form.tsx\n", ms: 900 } },
         { tool: { name: "Read", kind: "read", title: "src/components/settings-form.tsx", ms: 800 } },
         { tool: { name: "Edit", kind: "edit", title: "src/components/settings-form.tsx", files: [fc("src/components/settings-form.tsx", "modify", "@@ -12,3 +12,9 @@\n   return (\n     <form>\n+      <ThemeSwitch />\n")], ms: 1100 } },
         { tool: { name: "Bash", kind: "command", title: "pnpm build", output: "▲ Next.js 16.4.1\n✓ Compiled successfully in 9.8s\n", exit: 0, ms: 1800 } },
@@ -600,7 +620,7 @@ function orchestratorScript(goal: string, providers: readonly string[]): Step[] 
   ];
   return [
     { think: `The goal: "${g}". Look at how the project is laid out before splitting it up.` },
-    { tool: { name: "Bash", kind: "command", title: "git ls-files | head -40", output: "README.md\nsrc/app/settings/page.tsx\nsrc/components/settings-form.tsx\nsrc/components/settings-form.test.tsx\ndocs/settings.md\n", exit: 0, ms: 900 } },
+    { tool: { name: "Bash", kind: "command", title: "git ls-files | head -40", output: "README.md\nsrc/dashboard/settings/page.tsx\nsrc/components/settings-form.tsx\nsrc/components/settings-form.test.tsx\ndocs/settings.md\n", exit: 0, ms: 900 } },
     { tool: { name: "Read", kind: "read", title: "README.md", ms: 700 } },
     { plan: `1. Build it (Claude Code, own worktree)\n2. Tests for it (${other[0] === "codex" ? "Codex" : "Claude Code"}, own worktree)\n3. Docs and changelog (Claude Code, own worktree)\n4. Check each result, then sum up` },
     { say: "The plan: three agents in parallel, each in its own worktree so they never collide. I'll check each result as it comes in." },
@@ -854,7 +874,12 @@ export class DemoOwner implements AgentsTransport {
   /** The demo owner's agents settings, the same. */
   private settings = memorySettings();
   /** The demo owner's endpoint profiles (never a key), the same. */
-  private endpoints = memoryEndpoints([{ ...DEMO_CLIPROXY, providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: Date.now() - 86_400_000 }]);
+  private endpoints = memoryEndpoints([
+    { ...DEMO_CLIPROXY, providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: Date.now() - 86_400_000 },
+    // No machine uses it yet: the canvas offers it (a key asked for on connecting).
+    { id: "openrouter", name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1", providers: ["codex"], updated_at: Date.now() - 172_800_000 },
+  ]);
+  private noEndpoints = memoryEndpoints([]);
   /** The demo owner's Slack, Discord and GitHub, the same. */
   private integrations = demoIntegrations();
   /** The demo owner's Linear workspace (connected). */
@@ -863,6 +888,8 @@ export class DemoOwner implements AgentsTransport {
   private lookup = demoLookup();
   /** Every provider each demo machine has, on or off (its info lists the ones on). */
   private allProviders = new Map<MachineId, ProviderInfo[]>();
+  /** The machines on the org's pool, and what each sends through it (their `roll-pool` endpoint). */
+  private poolMachines = new Map<MachineId, ProviderId[]>();
   /** The demo's model gateway on ai-server (`agents-gateway-demo.ts`): the host's commands and the plan routes. */
   private gateway = new DemoGateway({
     machines: () => (this.start(), this.machines),
@@ -1119,7 +1146,7 @@ export class DemoOwner implements AgentsTransport {
   private sandboxMachine(s: Sandbox, patch: Partial<Machine>) {
     const m = this.machines.get(s.machine);
     if (!m) return;
-    const sandbox: SandboxInfo = { backend: s.backend, size: s.size.name, tier: s.size.tier, status: s.status, ...(s.hourly && { hourly: s.hourly }) };
+    const sandbox: SandboxInfo = { ...(m.sandbox?.local && { local: true }), size: s.size.name, tier: s.size.tier, status: s.status, ...(s.hourly && { hourly: s.hourly }) };
     if (s.status === "stopped") sandbox.stopped_reason = s.desired === "stopped" ? "owner" : "idle";
     const next: Machine = { ...m, ...patch, sandbox };
     this.machines.set(m.id, next);
@@ -1148,7 +1175,7 @@ export class DemoOwner implements AgentsTransport {
       sandboxes: {
         async list() {
           owner.start();
-          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, markup_percent: 0, max: 5, backend: "machines" };
+          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, unlimited: false, enabled: true, local: false };
         },
         async create(_o, req = {}) {
           owner.start();
@@ -1157,13 +1184,14 @@ export class DemoOwner implements AgentsTransport {
           const sid = id("sbx_");
           const mid = id("mch_");
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
-          const s: Sandbox = { id: sid, name, machine: mid, backend: "machines", size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
+          const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
           owner.sandboxes.set(sid, s);
           owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
           owner.sandboxMachine(s, {});
           const keys = new Set(Object.keys(req.env ?? {}));
-          // It boots for a few seconds, then connects like any machine.
-          owner.after(4500, () =>
+          // It boots for a few seconds, then connects like any machine (and, with the gateway's
+          // `new_sandboxes` on, joins it as the relay does on its hello).
+          owner.after(4500, () => {
             owner.setSandbox(
               sid,
               { status: "running" },
@@ -1180,8 +1208,9 @@ export class DemoOwner implements AgentsTransport {
                   ...owner.catalog(mid, "/home/roll", [claude(keys.has("ANTHROPIC_API_KEY") ? "ready" : "missing"), codex(keys.has("OPENAI_API_KEY") ? "ready" : "missing")]),
                 },
               },
-            ),
-          );
+            );
+            void owner.gateway.joinNew(mid).catch(() => {});
+          });
           return { sandbox: s, machine: owner.machines.get(mid)! };
         },
         async start(_o, sid) {
@@ -1206,7 +1235,7 @@ export class DemoOwner implements AgentsTransport {
         async usage(_o, month) {
           const rows: SandboxUsageRow[] = [...owner.sandboxes.values()].map((s) => {
             const hours = s.status === "running" ? Math.max(0.01, (now() - s.created_at) / 3_600_000) : 0;
-            const rate = s.hourly?.running ?? { cost_usd: 0, price_usd: 0 };
+            const rate = s.hourly?.running ?? { price_usd: 0 };
             return {
               sandbox: s.id,
               name: s.name,
@@ -1215,8 +1244,6 @@ export class DemoOwner implements AgentsTransport {
               running_hours: hours,
               stopped_ms: 0,
               stopped_hours: 0,
-              cost_usd: hours * rate.cost_usd,
-              markup_usd: hours * (rate.price_usd - rate.cost_usd),
               price_usd: hours * rate.price_usd,
             };
           });
@@ -1224,15 +1251,12 @@ export class DemoOwner implements AgentsTransport {
           return {
             owner: "demo",
             month: month ?? new Date().toISOString().slice(0, 7),
-            markup_percent: 20,
             sandboxes: rows,
             totals: {
               running_ms: sum((r) => r.running_ms),
               running_hours: sum((r) => r.running_hours),
               stopped_ms: 0,
               stopped_hours: 0,
-              cost_usd: sum((r) => r.cost_usd ?? 0),
-              markup_usd: sum((r) => r.markup_usd ?? 0),
               price_usd: sum((r) => r.price_usd),
             },
           };
@@ -1240,6 +1264,9 @@ export class DemoOwner implements AgentsTransport {
       },
       async repos() {
         return DEMO_REPOS;
+      },
+      async projects() {
+        return DEMO_PROJECTS;
       },
       async createProject(_o, machine, req) {
         await owner.sleep(600);
@@ -1282,14 +1309,62 @@ export class DemoOwner implements AgentsTransport {
           if (!owner.machines.delete(mid)) throw new ApiError("no such machine", 404, null);
           owner.emit({ type: "machine_removed", cursor: ++owner.cursor, machine: mid });
         },
+        async installCode() {
+          owner.start();
+          const mid = id("mch_");
+          // As if someone ran the command: the computer connects a few seconds later.
+          owner.after(6000, () => {
+            const name = "ada-mbp";
+            const m: Machine = {
+              id: mid,
+              name,
+              online: true,
+              sandbox: null,
+              appearance: {},
+              created_at: now(),
+              last_seen: now(),
+              info: { hostname: `${name}.local`, os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", seal_key: DEMO_SEAL_KEY, ...owner.catalog(mid, "/Users/ada", [claude("ready"), codex("ready")]) },
+            };
+            owner.machines.set(mid, m);
+            owner.emit({ type: "machine", cursor: ++owner.cursor, machine: m });
+          });
+          return { code: `rli_${"demo".padEnd(32, "0")}`, machine: mid, expires_at: now() + 900_000 };
+        },
       },
       canvas: owner.canvas,
       settings: owner.settings,
       integrations: owner.integrations,
       linear: owner.linear,
       lookup: owner.lookup,
-      endpoints: owner.endpoints,
+      // A first-run owner (`?demo=empty`) has no profiles yet: its first sandbox needs model access.
+      endpoints: owner.empty ? owner.noEndpoints : owner.endpoints,
       gateway: owner.gateway.api(),
+      // The org's pool on a sandbox, for its bots and its machines: build-box and ai-sandbox are on it.
+      pool: {
+        get: async () => {
+          if (owner.empty) return null;
+          owner.start();
+          const machines = [...owner.poolMachines].map(([machine, providers]) => ({ machine, providers, error: null }));
+          return { state: "ready", host: { kind: "sandbox", id: POOLBOX, label: "pool" }, pool_for: "bots_and_members", accounts: [{ provider: "claude" }, { provider: "claude" }, { provider: "codex" }], machines };
+        },
+        join: async (_o, { machine, providers }) => {
+          const m = owner.machines.get(machine);
+          if (!m?.info?.settings) throw new ApiError("no such machine", 404, null);
+          if (machine === POOLBOX) throw new ApiError("pool hosts the pool: its own bots reach it there.", 400, null);
+          const ps = (providers ?? ["claude", "codex"]) as ProviderId[];
+          owner.poolMachines.set(machine, ps);
+          // As the relay does it: the port first, then the endpoint a moment later.
+          owner.after(600, () => owner.layEndpoints(machine, setEndpoint(owner.machines.get(machine)?.info?.settings?.endpoints ?? [], poolEndpoint(ps, now()))));
+        },
+        leave: async (_o, machine) => {
+          owner.poolMachines.delete(machine);
+          owner.after(400, () => owner.layEndpoints(machine, (owner.machines.get(machine)?.info?.settings?.endpoints ?? []).filter((e) => e.id !== POOL_ENDPOINT)));
+        },
+        ownerKind: async () => "org",
+        onNewSandbox: async () => {
+          throw new Error("The demo has its pool already: it's on the sandbox called pool.");
+        },
+      },
     };
   }
 
@@ -1324,7 +1399,7 @@ export class DemoOwner implements AgentsTransport {
       name: "build-box",
       online: true,
       info: { hostname: "build-box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(BOX, "/home/roll", [codex(), claude("missing"), muse]) },
-      sandbox: { backend: "machines", size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
+      sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
       appearance: {},
       created_at: t0,
       last_seen: now(),
@@ -1333,7 +1408,6 @@ export class DemoOwner implements AgentsTransport {
       id: "sbx_demo_box",
       name: "build-box",
       machine: BOX,
-      backend: "machines",
       size: DEMO_SIZES[0],
       hourly: DEMO_SIZES[0].hourly,
       status: "running",
@@ -1359,12 +1433,17 @@ export class DemoOwner implements AgentsTransport {
       created_at: t0,
       last_seen: now(),
     });
+    // `&old-gateway`: the gateway's computer is a sandbox made before sign-ins (`=machine`: the person's own).
+    if (oldHost() && new URLSearchParams(location.search).get("old-gateway") !== "machine") {
+      this.machines.set(SRV, { ...this.machines.get(SRV)!, sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly } });
+      this.sandboxes.set("sbx_demo_srv", { ...this.sandboxes.get("sbx_demo_box")!, id: "sbx_demo_srv", name: "ai-server", machine: SRV, created_at: t0 - 30 * 86_400_000 });
+    }
     this.machines.set(DOCK, {
       id: DOCK,
       name: "ai-sandbox",
       online: true,
       info: { hostname: "ai-sandbox", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(DOCK, "/home/roll", [claude("missing"), codex("missing")]) },
-      sandbox: { backend: "docker", size: "standard", tier: "shared", status: "running", hourly: FREE },
+      sandbox: { local: true, size: "standard", tier: "shared", status: "running", hourly: FREE },
       appearance: {},
       created_at: t0,
       last_seen: now(),
@@ -1373,7 +1452,6 @@ export class DemoOwner implements AgentsTransport {
       id: "sbx_demo_dock",
       name: "ai-sandbox",
       machine: DOCK,
-      backend: "docker",
       size: DEMO_SIZES[0],
       hourly: FREE,
       status: "running",
@@ -1387,11 +1465,46 @@ export class DemoOwner implements AgentsTransport {
       account: null,
       plan_limit: null,
     });
-    this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK }]);
+    // The org's pool, on a sandbox of its own (its image carries the proxy).
+    this.machines.set(POOLBOX, {
+      id: POOLBOX,
+      name: "pool",
+      online: true,
+      info: { hostname: "pool", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, pool: "v8.1.4", ...this.catalog(POOLBOX, "/home/roll", [claude("missing"), codex("missing")]) },
+      sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
+      appearance: {},
+      created_at: t0,
+      last_seen: now(),
+    });
+    this.sandboxes.set("sbx_demo_pool", {
+      id: "sbx_demo_pool",
+      name: "pool",
+      machine: POOLBOX,
+      size: DEMO_SIZES[0],
+      hourly: DEMO_SIZES[0].hourly,
+      status: "running",
+      desired: "running",
+      stopped_reason: null,
+      error: null,
+      created_at: t0 - 2 * 86_400_000,
+      updated_at: t0,
+      last_active_at: t0,
+      project: null,
+      account: null,
+      plan_limit: null,
+    });
+    // Claude Code on build-box isn't signed in: it goes through the CLIProxyAPI too, and its Codex
+    // through the org's pool.
+    this.poolMachines.set(BOX, ["codex"]);
+    this.poolMachines.set(DOCK, ["claude"]);
+    this.layEndpoints(BOX, [{ ...DEMO_CLIPROXY, providers: ["claude"], key: "sealed", models: demoModels("cliproxy"), checked_at: t0 }, poolEndpoint(["codex"], t0)], false);
+    this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK, providers: ["codex"] }]);
     for (const mid of [SRV, MBP, DOCK]) {
       const ep = this.gateway.endpointFor(mid);
       if (ep) this.layEndpoints(mid, setEndpoint(this.machines.get(mid)?.info?.settings?.endpoints ?? [], ep), false);
     }
+    // ai-sandbox's Claude Code runs on the pool's accounts.
+    this.layEndpoints(DOCK, setEndpoint(this.machines.get(DOCK)?.info?.settings?.endpoints ?? [], poolEndpoint(["claude"], t0)), false);
     this.cursor = 4;
     this.nap();
 
@@ -2474,12 +2587,22 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.key":
       case "gateway.client.issue":
       case "gateway.client.revoke":
+      case "gateway.client.limits":
       case "gateway.test":
       case "gateway.remove":
       case "gateway.status":
       case "gateway.usage":
       case "gateway.log":
       case "gateway.log.body":
+      case "gateway.signin.start":
+      case "gateway.signin.finish":
+      case "gateway.signin.status":
+      case "gateway.signin.cancel":
+      case "gateway.account.remove":
+      case "gateway.account.pause":
+      case "gateway.restart":
+      case "gateway.export":
+      case "gateway.import":
         // `command` hands these to the demo gateway before they get here.
         return { type: "error", code: "internal", message: "the demo's gateway answers gateway commands" };
       // roll's relay sends these from roll secrets; the demo has no relay.
@@ -2502,6 +2625,9 @@ export class DemoOwner implements AgentsTransport {
       case "pool.cooldown.reset":
       case "pool.remove":
         return { type: "error", code: "invalid", message: "the pool's commands come from roll's relay only" };
+      case "forward.listen":
+      case "forward.close":
+        return { type: "error", code: "invalid", message: "forwarded ports come from roll's relay only" };
       case "endpoint.check": {
         const e = this.machines.get(machine)?.info?.settings?.endpoints?.find((x) => x.id === c.endpoint);
         if (!e) return notFound("endpoint");

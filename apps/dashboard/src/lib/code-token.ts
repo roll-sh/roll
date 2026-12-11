@@ -8,6 +8,7 @@
 import { useSyncExternalStore } from "react";
 import { forgetEarly } from "./prefetch";
 import { writeHint } from "./signed-in-hint";
+import { stashReturn } from "./return-to";
 
 const KEY = "roll.code.token";
 /** "1" while the saved token is the operator's. */
@@ -146,8 +147,16 @@ export function requestSignIn() {
 function openSignIn() {
   // In the dashboard, the sign-in page (it also takes an admin token); elsewhere, the token prompt.
   const { pathname, search } = window.location;
-  if (pathname === "/app" || pathname.startsWith("/app/")) {
+  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) {
     window.location.assign(`/signin?return_to=${encodeURIComponent(pathname + search)}`);
+    return;
+  }
+  // An OAuth client's consent or a device's page: roll's own sign-in (email, GitHub, Google, a
+  // passkey), then back here; never the operator's token prompt a person can't answer.
+  if (pathname.startsWith("/oauth/")) {
+    const back = pathname + search;
+    stashReturn(back);
+    window.location.assign(`/signin?return_to=${encodeURIComponent(back.length <= 500 ? back : "/dashboard")}`);
     return;
   }
   window.dispatchEvent(new Event(SIGN_IN));

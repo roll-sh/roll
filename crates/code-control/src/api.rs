@@ -115,6 +115,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/hosts/hooks/{repo}", post(host_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
         .route("/v1/code/repos", get(list_repos).post(create_repo))
         .route("/v1/code/search", get(search_documents))
+        .route("/v1/code/review-requests", get(my_review_requests))
         .route("/v1/code/documents/{id}", get(get_document))
         .route(&repo(""), get(get_repo).patch(update_repo).delete(delete_repo))
         .route(&repo("/transfer"), post(transfer_repo))
@@ -295,7 +296,10 @@ async fn info(
     })))
 }
 
-async fn check_name(State(code): S, caller: Caller, Path(name): Path<String>) -> Result<Json<Value>> {
+/// Needs no caller: a name check runs before sign-in, often with a stale token in the browser, so a bad
+/// token is an anonymous one here and never a 401. Only an admin learns that roll's own names are theirs.
+async fn check_name(State(code): S, caller: std::result::Result<Caller, Error>, Path(name): Path<String>) -> Result<Json<Value>> {
+    let caller = caller.unwrap_or(Caller::Anonymous);
     Ok(Json(code.check_name(&caller, &name)?))
 }
 
@@ -824,19 +828,48 @@ struct StateQuery {
     label: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ChangesQuery {
+    /// One state or several, comma-separated (`open,queued,conflict`: what's in flight).
+    state: Option<String>,
+    /// Only changes numbered below this: the next page after one ending at it.
+    before: Option<i64>,
+    /// Only changes whose title holds these words (any case).
+    q: Option<String>,
+    /// 1–200 (default 200).
+    limit: Option<usize>,
+}
+
+/// The open changes waiting on the caller's review, across the repos they read.
+async fn my_review_requests(State(code): S, caller: Caller) -> Result<Json<Vec<serde_json::Value>>> {
+    Ok(Json(code.review_requests_for(&caller)?))
+}
+
 async fn list_changes(
     State(code): S,
     caller: Caller,
     Path((owner, repo)): Path<(String, String)>,
-    Q(q): Q<StateQuery>,
+    Q(q): Q<ChangesQuery>,
 ) -> Result<Json<Vec<Change>>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let state = match q.state.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(ChangeState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}")))?),
-        None => None,
-    };
+    let states = q
+        .state
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ChangeState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}"))))
+        .collect::<Result<Vec<_>>>()?;
+    if q.q.as_deref().is_some_and(|t| t.len() > 200) {
+        return Err(Error::Invalid("q is at most 200 bytes".into()));
+    }
+    let limit = q.limit.unwrap_or(200);
+    if !(1..=200).contains(&limit) {
+        return Err(Error::Invalid("limit is 1–200".into()));
+    }
     code.settings(&r).await;
-    let list = code.db.changes(&r.id, state, 200)?;
+    let list = code.db.change_page(&r.id, &states, q.before, q.q.as_deref(), limit)?;
     for c in &list {
         code.prepare_review(&r, c).await;
     }

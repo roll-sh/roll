@@ -49,6 +49,11 @@ pub struct ClusterArgs {
     /// `--code-advertise-url` is an alias.
     #[arg(id = "roll_cluster_advertise_url", long = "advertise-url", env = "ROLL_ADVERTISE_URL")]
     pub advertise_url: Option<String>,
+    /// A second listener serving the control API, for this process alone: what
+    /// `--advertise-url` names when the API's own port is shared with another process on the
+    /// host (`rolld supervise`, whose children take turns on it during a swap).
+    #[arg(id = "roll_cluster_listen", long = "cluster-listen", env = "ROLL_CLUSTER_LISTEN")]
+    pub listen: Option<std::net::SocketAddr>,
     /// Seconds a stopping node (SIGTERM) waits for its leases to move to other nodes.
     /// `--code-drain-timeout` is an alias.
     #[arg(id = "roll_cluster_drain_timeout", long = "drain-timeout", env = "ROLL_DRAIN_TIMEOUT")]
@@ -193,6 +198,7 @@ pub fn handle(code: Option<&code_control::Code>, args: &crate::code::CodeArgs, d
         let url = r.advertise_url.unwrap_or_else(|| default_url.to_string());
         let mut cfg = ClusterConfig::new(r.node_id.unwrap_or_else(ClusterConfig::random_node_id), url.trim_end_matches('/'), secret.into_bytes());
         cfg.zone = args.cluster.zone();
+        cfg.held = crate::listen::held();
         let code_control::ClusterBackend::DynamoDb(d) = args.cluster.code_backend(r.backend) else { unreachable!("dynamodb") };
         // Joining blocks on the backend.
         return Ok(tokio::task::block_in_place(|| Cluster::join(Box::new(roll_cluster::DynamoDb::connect(d)?), cfg))?);

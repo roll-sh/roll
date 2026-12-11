@@ -1,5 +1,6 @@
 import { Bot, GitPullRequest, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { FIND_FROM, found } from "@/lib/find";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
@@ -40,12 +41,15 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
     };
   }, [repo.full_name, tick, version]);
 
-  const act = async (key: string, fn: () => Promise<unknown>) => {
-    await run(key, fn);
+  /** Runs it, reads the list again, and answers what it returned (undefined when it failed). */
+  const act = async <T,>(key: string, fn: () => Promise<T>) => {
+    const out = await run(key, fn);
     setVersion((v) => v + 1);
+    return out;
   };
 
-  const closed = items?.filter((i) => i.state === "closed") ?? [];
+  const [find, setFind] = useState("");
+  const closed = items?.filter((i) => i.state === "closed" && found(find, i.title, `#${i.number}`, ...i.labels)) ?? [];
 
   return (
     <div className="space-y-4">
@@ -67,13 +71,17 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           busy={busy === "work-create"}
           onCancel={() => setCreating(false)}
           onCreate={async (body) => {
-            await act("work-create", () => codeApi.createWork(repo.full_name, body));
-            setCreating(false);
+            // A save that failed keeps the form and what was typed (the error says why).
+            if (await act("work-create", () => codeApi.createWork(repo.full_name, body))) setCreating(false);
           }}
         />
       )}
 
       {error && <p className="text-[13px] text-danger">{error}</p>}
+
+      {items && items.length > FIND_FROM && (
+        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find an issue by its title, number or label" aria-label="Find an issue" spellCheck={false} className={`${input} w-full max-w-sm`} />
+      )}
 
       {items === null ? (
         <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading issues…" /></div>
@@ -82,6 +90,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           {COLUMNS.map((col) => {
             const list = items
               .filter((i) => i.state === col.state)
+              .filter((i) => found(find, i.title, `#${i.number}`, ...i.labels))
               .sort((a, b) => a.priority - b.priority || a.created_at - b.created_at);
             return (
               <section key={col.state} className={`${panel} flex min-h-40 flex-col`}>
@@ -137,7 +146,7 @@ function WorkCard({
   item: WorkItem;
   now: number;
   busy: string | null;
-  act: (key: string, fn: () => Promise<unknown>) => Promise<void>;
+  act: (key: string, fn: () => Promise<unknown>) => Promise<unknown>;
 }) {
   const left = item.lease_until != null ? item.lease_until - now : null;
   return (

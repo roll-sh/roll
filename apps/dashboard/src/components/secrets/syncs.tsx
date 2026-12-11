@@ -1,6 +1,7 @@
-import { Check, Copy, Plus, RefreshCw, Send } from "lucide-react";
+import { Check, Copy, Pencil, Plus, RefreshCw, Send } from "lucide-react";
+import { showNotice } from "@/lib/notice";
 import { copySecret } from "@/lib/clipboard";
-import { useDeferredValue, useEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import { FOLDER_PATH, offered, SECRET_KEY, type Action, type NewSync, type Sync, type SyncKind, type SyncPreview } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, label, primary, Section, Teach, useLoad } from "./ui";
@@ -25,6 +26,7 @@ export function SyncsView() {
   const { api } = useSecrets();
   const list = useLoad(() => api.listSyncs(), [api]);
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
   const [made, setMade] = useState<{ id: string; secret: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const syncs = list.data?.syncs ?? [];
@@ -108,9 +110,30 @@ export function SyncsView() {
         ) : (
           syncs.length > 0 && (
             <div className={`${card} divide-y divide-line`}>
-              {syncs.map((s) => (
-                <SyncRow key={s.id} sync={s} kind={kinds.find((k) => k.kind === s.kind)} can={offered(cans.data?.get(`${s.environment}\n${s.path}`))} onChanged={list.reload} onError={setError} />
-              ))}
+              {syncs.map((s) =>
+                editing === s.id ? (
+                  <div key={s.id} className="p-2">
+                    <NewSyncForm
+                      kinds={kinds}
+                      editing={s}
+                      onCancel={() => setEditing(null)}
+                      onCreate={async (d) => {
+                        setError(null);
+                        try {
+                          await api.editSync(s.id, { target: d.target, keys: d.keys, prefix: d.prefix, template: d.template, keep_removed: d.keep_removed });
+                          setEditing(null);
+                          showNotice({ text: `Saved the sync to ${targetSummary(s)}. It pushes again now.` });
+                          list.reload();
+                        } catch (e) {
+                          setError(errorText(e));
+                        }
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <SyncRow key={s.id} sync={s} kind={kinds.find((k) => k.kind === s.kind)} can={offered(cans.data?.get(`${s.environment}\n${s.path}`))} onEdit={() => setEditing(s.id)} onChanged={list.reload} onError={setError} />
+                ),
+              )}
             </div>
           )
         )}
@@ -178,7 +201,7 @@ const STATUS: Record<Sync["status"], { text: string; tone: string }> = {
 /** Running, pausing and deleting a sync take what making it did: `admin` in its folder, `reveal` for roll's own targets (a roll search cluster's inference). */
 const manages = (kind: string, can: (a: Action) => boolean) => (kind === "search-inference" ? can("reveal") : can("admin"));
 
-function SyncRow({ sync: s, kind, can, onChanged, onError }: { sync: Sync; kind?: SyncKind; can: (a: Action) => boolean; onChanged: () => void; onError: (e: string) => void }) {
+function SyncRow({ sync: s, kind, can, onEdit, onChanged, onError }: { sync: Sync; kind?: SyncKind; can: (a: Action) => boolean; onEdit: () => void; onChanged: () => void; onError: (e: string) => void }) {
   const { api } = useSecrets();
   const [running, setRunning] = useState(false);
   const [sure, setSure] = useState(false);
@@ -228,6 +251,11 @@ function SyncRow({ sync: s, kind, can, onChanged, onError }: { sync: Sync; kind?
         ) : (
           <button className={ghost} onClick={run} disabled={running} title="Push every key now">
             <RefreshCw className={`size-3.5 ${running ? "animate-spin motion-reduce:animate-none" : ""}`} /> Run now
+          </button>
+        )}
+        {kind && manages(s.kind, can) && !sure && (
+          <button className={ghost} onClick={onEdit} aria-label={`Edit the sync to ${targetSummary(s)}`} title="Change its target, keys or names">
+            <Pencil className="size-3.5" />
           </button>
         )}
         {!manages(s.kind, can) ? null : sure ? (
@@ -293,17 +321,22 @@ function SigningSecret({ id, secret, onDone }: { id: string; secret: string; onD
   );
 }
 
-function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreate: (s: NewSync) => Promise<void>; onCancel: () => void }) {
+/**
+ * A new sync, or `editing` one in place (`PUT …/syncs/{id}`): its kind, environment and folder are
+ * what it is, so they show but don't change; its target, keys and naming do, checked as a new one.
+ */
+function NewSyncForm({ kinds, editing, onCreate, onCancel }: { kinds: SyncKind[]; editing?: Sync; onCreate: (s: NewSync) => Promise<void>; onCancel: () => void }) {
   const { standard, previews, api } = useSecrets();
+  const errId = useId();
   const envs = [...standard, ...previews];
-  const [kindName, setKindName] = useState(kinds[0]?.kind ?? "");
-  const [target, setTarget] = useState<Record<string, string>>({});
-  const [env, setEnv] = useState(standard.find((e) => e.slug === "production")?.slug ?? envs[0]?.slug ?? "");
-  const [path, setPath] = useState("/");
-  const [keys, setKeys] = useState("");
-  const [prefix, setPrefix] = useState("");
-  const [template, setTemplate] = useState("");
-  const [keepRemoved, setKeepRemoved] = useState(false);
+  const [kindName, setKindName] = useState(editing?.kind ?? kinds[0]?.kind ?? "");
+  const [target, setTarget] = useState<Record<string, string>>(() => Object.fromEntries(Object.entries(editing?.target ?? {}).map(([k, v]) => [k, v == null ? "" : String(v)])));
+  const [env, setEnv] = useState(editing?.environment ?? standard.find((e) => e.slug === "production")?.slug ?? envs[0]?.slug ?? "");
+  const [path, setPath] = useState(editing?.path ?? "/");
+  const [keys, setKeys] = useState(editing?.keys?.join(", ") ?? "");
+  const [prefix, setPrefix] = useState(editing?.prefix ?? "");
+  const [template, setTemplate] = useState(editing?.template ?? "");
+  const [keepRemoved, setKeepRemoved] = useState(!!editing?.keep_removed);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<SyncPreview | string | null>(null);
   const kind = kinds.find((k) => k.kind === kindName);
@@ -370,6 +403,7 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
           <span className={label}>Kind</span>
           <select
             value={kindName}
+            disabled={!!editing}
             onChange={(e) => {
               setKindName(e.target.value);
               setTarget({});
@@ -394,7 +428,7 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
         </label>
         <label>
           <span className={label}>Environment</span>
-          <select value={env} onChange={(e) => setEnv(e.target.value)} className={field}>
+          <select value={env} disabled={!!editing} onChange={(e) => setEnv(e.target.value)} className={field}>
             {envs.map((e) => (
               <option key={e.slug} value={e.slug}>
                 {e.name} ({e.slug})
@@ -404,7 +438,8 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
         </label>
         <label>
           <span className={label}>Folder</span>
-          <input value={path} onChange={(e) => setPath(e.target.value)} className={`${field} font-mono`} aria-invalid={!FOLDER_PATH.test(path)} />
+          <input value={path} readOnly={!!editing} onChange={(e) => setPath(e.target.value)} className={`${field} font-mono`} aria-invalid={!FOLDER_PATH.test(path)} aria-describedby={FOLDER_PATH.test(path) ? undefined : `${errId}-path`} />
+          {!FOLDER_PATH.test(path) && <span id={`${errId}-path`} className="mt-1 block text-[11.5px] text-danger">A path is / or /folder/…</span>}
         </label>
       </div>
       {kind && kind.fields.length > 0 && (
@@ -424,22 +459,24 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
       {cert ? (
         <label className="block">
           <span className={label}>Key linked to the certificate</span>
-          <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="TLS_CERT" className={`${field} font-mono`} aria-invalid={badKeys.length > 0 || (keys !== "" && !keysOk)} />
+          <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="TLS_CERT" className={`${field} font-mono`} aria-invalid={badKeys.length > 0 || (keys !== "" && !keysOk)} aria-describedby={badKeys.length > 0 || keyList.length > 1 ? `${errId}-keys` : undefined} />
           <span className="mt-1 block text-[11.5px] text-muted">One key of this folder linked managed to a project CA. Its certificate, private key and chain go out on issue and on every rotation, replacing the same certificate at the target.</span>
         </label>
       ) : (
         <div className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
           <label>
             <span className={label}>Keys (empty for all)</span>
-            <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="DATABASE_URL, STRIPE_KEY" className={`${field} font-mono`} aria-invalid={badKeys.length > 0} />
+            <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="DATABASE_URL, STRIPE_KEY" className={`${field} font-mono`} aria-invalid={badKeys.length > 0} aria-describedby={badKeys.length > 0 ? `${errId}-keys` : undefined} />
           </label>
           <label>
             <span className={label}>Prefix at the target (optional)</span>
-            <input value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="APP_" className={`${field} font-mono`} aria-invalid={!prefixOk} />
+            <input value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="APP_" className={`${field} font-mono`} aria-invalid={!prefixOk} aria-describedby={prefixOk ? undefined : `${errId}-prefix`} />
+            {!prefixOk && <span id={`${errId}-prefix`} className="mt-1 block text-[11.5px] text-danger">Up to 64 letters, digits and _.</span>}
           </label>
           <label>
             <span className={label}>Name template (optional)</span>
-            <input value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="{{ENVIRONMENT}}__{{key}}" className={`${field} font-mono`} aria-invalid={!templateOk} />
+            <input value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="{{ENVIRONMENT}}__{{key}}" className={`${field} font-mono`} aria-invalid={!templateOk} aria-describedby={templateOk ? undefined : `${errId}-template`} />
+            {!templateOk && <span id={`${errId}-template`} className="mt-1 block text-[11.5px] text-danger">{"{{key}} once, in at most 128 characters."}</span>}
           </label>
           <label className="flex items-center gap-2 self-end pb-1.5 text-[12.5px]">
             <input type="checkbox" checked={keepRemoved} onChange={(e) => setKeepRemoved(e.target.checked)} />
@@ -452,8 +489,8 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
           You can&apos;t make a sync from {env} <span className="font-mono">{path}</span>: it takes {kindName === "search-inference" ? "reveal" : "admin"} in that folder.
         </p>
       )}
-      {badKeys.length > 0 && <p className="text-[11.5px] text-danger">Not a key: {badKeys.join(", ")}</p>}
-      {cert && badKeys.length === 0 && keyList.length > 1 && <p className="text-[11.5px] text-danger">One key only: a certificate sync pushes one certificate.</p>}
+      {badKeys.length > 0 && <p id={`${errId}-keys`} className="text-[11.5px] text-danger">Not a key: {badKeys.join(", ")}</p>}
+      {cert && badKeys.length === 0 && keyList.length > 1 && <p id={`${errId}-keys`} className="text-[11.5px] text-danger">One key only: a certificate sync pushes one certificate.</p>}
       {preview && (
         <div className="rounded-lg border border-line-2 bg-panel-2 px-3 py-2 text-[12px]" role="status">
           {typeof preview === "string" ? (
@@ -488,7 +525,7 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
           Cancel
         </button>
         <button type="submit" className={primary} disabled={!ok || busy}>
-          {busy ? "Creating…" : "Create sync"}
+          {editing ? (busy ? "Saving…" : "Save sync") : busy ? "Creating…" : "Create sync"}
         </button>
       </div>
     </form>

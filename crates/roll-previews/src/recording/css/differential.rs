@@ -27,12 +27,15 @@ enum Ctx {
 /// Functions whose result is other tokens (a string, perhaps) a browser puts in their place.
 const SUBSTITUTIONS: &[&str] = &["var", "env", "attr", "if", "inherit"];
 
+/// The preview's own host the cleaner keeps fonts from by URL: what's kept of a font must be on it.
+const OWN: &str = "https://own.example";
+
 /// A URL as a browser's URL parser has it: C0 controls and spaces trimmed, tabs and newlines gone.
 fn allowed(value: &str, font: bool) -> bool {
     let v: String = value.trim_matches(|c: char| c <= ' ').chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
     let v = v.to_ascii_lowercase();
     if font {
-        return v.starts_with("data:font/");
+        return v.starts_with("data:font/") || v.starts_with(&format!("{OWN}/"));
     }
     v.starts_with("https:") || v.starts_with("data:image/") || (v.starts_with('#') && v.len() > 1)
 }
@@ -156,6 +159,11 @@ const HAND: &[&str] = &[
     "@font-face/**/{src:url(https://evil.example/f.woff)}@font-face ({}) {src:url(https://evil.example/f.woff2)}",
     "@font-face (;) {src:url(https://evil.example/f.woff2)}@font-face [;] {src:url(https://evil.example/f.woff2)}",
     "@font-face{src:url(data:font/woff2;base64,AA);a{b:c}}@media x{@font-face{src:url(https://evil.example/f.woff2)}}",
+    // A font on the preview's own host, and what only looks like one.
+    "@font-face{src:url(https://own.example/f.woff2) format('woff2')}@font-face{src:url(\"https://own.example:443/a/../f.woff2\")}",
+    "@font-face{src:url(https://own.example.evil.example/f.woff2)}@font-face{src:url(https://own.example@evil.example/f.woff2)}",
+    "@font-face{src:url(https:\\\\own.example\\f.woff2)}@font-face{src:url(HTTPS://OWN.EXAMPLE/f.woff2)}@font-face{src:url(//own.example/f.woff2)}",
+    "@font-face{src:url(\"https://own.example/__roll/x\")}@font-face{src:url(http://own.example/f.woff2)}a{background:url(https://own.example/f.woff2)}",
     // `<!--` and `-->`, and what a browser does to `\0`, `\r` and `\f`.
     "<!--url(http://evil.example/x.png)--><!--@import 'x.css';-->",
     "a{background:<!--url(javascript:x)}a{b:--><!--expression(1)}",
@@ -232,7 +240,7 @@ fn cleaned_css_read_by_a_browsers_tokenizer_imports_loads_and_runs_nothing() {
     cases.extend(generated(0x05ee_dc55, 20_000));
     let mut failures = Vec::new();
     for case in &cases {
-        let out = super::sheet(case);
+        let out = super::sheet(case, &[OWN.to_string()]);
         let found = violations(&out);
         if !found.is_empty() {
             failures.push(format!("in:  {case:?}\nout: {out:?}\n{found:?}"));

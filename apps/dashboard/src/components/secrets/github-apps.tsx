@@ -2,6 +2,7 @@ import { GitBranch, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { GitHubApp } from "@/lib/secrets-api";
 import { parsePermissions } from "./link-dialog";
+import { ReplaceCredential } from "./replace-credential";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
 
@@ -141,6 +142,7 @@ export function GitHubApps() {
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(a.created_at)} · <ActorMark who={a.created_by} />
                 </span>
+                <ReplaceCredential what="private key" of={a.name} multiline placeholder="-----BEGIN RSA PRIVATE KEY-----" replace={(k) => api.replaceGitHubAppKey(a.id, k)} onReplaced={list.reload} />
                 {deleting === a.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} onClick={() => del(a)}>

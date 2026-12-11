@@ -90,7 +90,7 @@ describe("code token", () => {
 
   it("sends a 401 to sign-in only when nobody is signed in, and a person's sign-in drops the operator token", async () => {
     const assign = vi.fn();
-    Object.assign(window, { location: { pathname: "/app/projects", search: "?x=1", assign } });
+    Object.assign(window, { location: { pathname: "/dashboard/projects", search: "?x=1", assign } });
     const t = await import("./code-token");
     // A signed-in admin's background call refused (the tasks tenants): they stay where they are.
     t.setSignedInCheck(async () => true);
@@ -100,7 +100,7 @@ describe("code token", () => {
     t.setSignedInCheck(async () => false);
     t.requestSignIn();
     await new Promise((r) => setTimeout(r, 0));
-    expect(assign).toHaveBeenCalledWith("/signin?return_to=%2Fapp%2Fprojects%3Fx%3D1");
+    expect(assign).toHaveBeenCalledWith("/signin?return_to=%2Fdashboard%2Fprojects%3Fx%3D1");
 
     t.setToken("rlc_owner");
     t.forgetOperatorToken();

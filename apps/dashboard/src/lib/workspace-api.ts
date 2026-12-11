@@ -148,6 +148,20 @@ export interface WorkspaceEventPage {
   next: number;
 }
 
+/**
+ * A person's shortcut to something in one of their orgs (docs/workspace.md, "Shortcuts"): a
+ * project (`kind` `project`, `ref` its id) or a resource on one of the org's projects. Read back
+ * only while they reach it, with the org it lives in now.
+ */
+export interface Shortcut {
+  kind: "project" | ResourceKind;
+  ref: string;
+  /** The project it is, or the one the resource is on. */
+  project: string;
+  org: { id: string; name: string; display_name: string };
+  added_at: number;
+}
+
 export interface RoleRules {
   roles: { role: Role; rules: unknown[] }[];
   products: string[];
@@ -208,6 +222,10 @@ export const workspaceApi = {
   /** The signed-in person's own pending invites. */
   myInvites: () => call<Invite[]>("GET", "/v1/workspace/invites"),
   accept: (token: string) => call<Member>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/accept`),
+  /** The signed-in person's shortcuts to what's in their orgs, newest first. */
+  shortcuts: () => call<Shortcut[]>("GET", "/v1/workspace/shortcuts"),
+  pin: (kind: Shortcut["kind"], ref: string) => call<Shortcut>("PUT", `/v1/workspace/shortcuts/${kind}/${encodeURIComponent(ref)}`),
+  unpin: (kind: Shortcut["kind"], ref: string) => call<null>("DELETE", `/v1/workspace/shortcuts/${kind}/${encodeURIComponent(ref)}`),
   decline: (token: string) => call<null>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/decline`),
 };
 

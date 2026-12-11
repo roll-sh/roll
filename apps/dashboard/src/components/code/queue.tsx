@@ -22,19 +22,40 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
+    let sleeping = false;
     const load = async () => {
+      sleeping = false;
+      // A hidden tab reads nothing; shown again, it reads at once.
+      if (document.visibilityState === "hidden") {
+        if (alive) {
+          sleeping = true;
+          timer = setTimeout(load, POLL_MS);
+        }
+        return;
+      }
       try {
         const q = await codeApi.queue(repo.full_name);
         if (alive) (setQueue(q), setError(null));
       } catch (e) {
         if (alive) setError(e instanceof Error ? e.message : String(e));
       }
-      if (alive) timer = setTimeout(load, POLL_MS);
+      if (alive) {
+        sleeping = true;
+        timer = setTimeout(load, POLL_MS);
+      }
     };
     load();
+    const back = () => {
+      // Only a loop that's waiting: one mid-read goes on as it is.
+      if (document.visibilityState !== "visible" || !sleeping) return;
+      clearTimeout(timer);
+      void load();
+    };
+    document.addEventListener("visibilitychange", back);
     return () => {
       alive = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", back);
     };
   }, [repo.full_name, tick, version]);
 

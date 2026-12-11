@@ -248,7 +248,7 @@ const NO_KEYS: &str = "a token's backup carries no registration's key: back it u
 const NO_BYTES: &str = "a token's backup carries no encryption key's bytes: what it encrypted can't be decrypted after a restore from this backup; back it up signed in, or as the operator, to keep it";
 
 impl Secrets {
-    /// The project's archive sealed to `recipient` (an X25519 public key). Every value of the
+    /// The project's archive sealed to `recipient` (a seal key: X25519, or P-256 in `roll-seal-v2-p256`). Every value of the
     /// project leaves in it, and its registrations' keys, so it's for a caller who may manage and
     /// reveal all of it ([`need_whole`]), and audited.
     /// A token's carries the project's registrations by name only ([`carries_keys`]).
@@ -260,6 +260,8 @@ impl Secrets {
     /// [`Secrets::backup`], checked: `keys` says whether registrations leave with their keys. The
     /// audit row names the registrations that did (its `keys`), for reach and offboarding.
     pub(crate) fn backup_as(&self, project: &str, recipient: &str, caller: &Caller, keys: bool) -> Result<Backup> {
+        // Refused before anything is read (a FIPS build refuses an X25519 key).
+        roll_seal::check_public(recipient).map_err(|e| Error::BadRequest(format!("recipient: {e}")))?;
         let mut archive = self.archive(project)?;
         let mut warnings = vec![];
         if !keys && !(archive.registrations.is_empty() && archive.acme_accounts.is_empty()) {
@@ -435,7 +437,7 @@ impl Secrets {
         // admin's, as before.
         let decides = archive.environments.iter().any(|e| e.protected || !e.folder_policies.is_empty()) || archive.settings.as_ref().is_some_and(|s| !s.breakglass.is_empty());
         if decides {
-            self.decides_for_others(caller, &Scope::project(project), &format!("/app/projects/{project}/secrets"), "restoring a backup that sets who must approve or who may push past the leak hook")?;
+            self.decides_for_others(caller, &Scope::project(project), &format!("/dashboard/projects/{project}/secrets"), "restoring a backup that sets who must approve or who may push past the leak hook")?;
         }
         let dek = self.project(project)?;
         let marker = format!("{}@{}", archive.project.chars().take(64).collect::<String>(), archive.at);

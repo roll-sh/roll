@@ -1,0 +1,53 @@
+# The agent sandbox image (deploy/agent/Dockerfile): built for roll's machines (linux/amd64) and
+# pushed to the stack's public ECR repository (AgentImageRepo), which machines pull anonymously.
+# The run's summary names the image by digest; production uses it once the stack's MachinesImage
+# is set to it (deploy/cloud/README.md), so a push here changes nothing running.
+name: agent image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [deploy/agent/**, .github/workflows/agent-image.yml]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: agent-image
+  cancel-in-progress: false
+
+jobs:
+  push:
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    environment: production
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Registry
+        id: repo
+        run: |
+          uri=$(aws ecr-public describe-repositories --repository-names roll-agent --query 'repositories[0].repositoryUri' --output text)
+          echo "uri=$uri" >> "$GITHUB_OUTPUT"
+          aws ecr-public get-login-password | docker login --username AWS --password-stdin public.ecr.aws
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/agent/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.repo.outputs.uri }}:${{ github.sha }}
+          provenance: false
+          cache-from: type=gha,scope=agent-image
+          cache-to: type=gha,mode=max,scope=agent-image
+      - name: Summary
+        run: |
+          echo "MachinesImage=${{ steps.repo.outputs.uri }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"

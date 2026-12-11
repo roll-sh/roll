@@ -42,6 +42,8 @@ export interface WorkspaceState {
   kinds: Set<ResourceKind>;
   /** The kinds whose list this person was refused: their placed cards aren't missing. */
   refused?: Set<ResourceKind>;
+  /** The kinds whose list failed otherwise: their cards aren't missing, only not read. */
+  unread?: Set<ResourceKind>;
   /** USD this month per `kind:ref`; absent while loading, null when the product couldn't say. */
   spend: Map<string, number | null>;
   staged: Record<string, Staged[]>;
@@ -71,9 +73,23 @@ function saveStaged(staged: Record<string, Staged[]>) {
   }
 }
 
-let state: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), spend: new Map(), staged: savedStaged() };
+let state: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), unread: new Set(), spend: new Map(), staged: savedStaged() };
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
+/** Writes to the workspace in flight, and how many have started or ended: a background read that
+ * overlaps one would put back what it's changing (a card just moved jumps back), so it's dropped. */
+let pending = 0;
+let writes = 0;
+async function writing<T>(f: () => Promise<T>): Promise<T> {
+  pending++;
+  writes++;
+  try {
+    return await f();
+  } finally {
+    pending--;
+    writes++;
+  }
+}
 
 function set(next: Partial<WorkspaceState>) {
   if (next.staged && next.staged !== state.staged) saveStaged(next.staged);
@@ -111,12 +127,13 @@ function flushSpend() {
   set({ spend });
 }
 
-async function loadSpend() {
+/** `again`: every placed resource's, not only those not read yet (the month goes on). */
+async function loadSpend(again = false) {
   const month = monthOf(new Date());
-  const placed = state.projects.flatMap((p) => p.resources).filter((r) => !state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)));
+  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r))));
   await Promise.all(
     placed.map(async (r) => {
-      const v = await spentThisMonth(r.kind, r.ref, month).catch(() => null);
+      const v = await spentThisMonth(r.kind, r.ref, month, r.project).catch(() => null);
       arrivedSpend.set(resourceKey(r), v);
       spendFlush ??= setTimeout(flushSpend, 50);
     }),
@@ -127,10 +144,11 @@ async function loadSpend() {
 export function loadWorkspace(): Promise<void> {
   loading ??= (async () => {
     try {
+      lastRead = Date.now();
       const [projects, inv] = await Promise.all([workspaceApi.projects(), loadInventory()]);
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
-      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), staged });
+      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), staged });
       void loadSpend();
     } catch (e) {
       set({ status: "error", error: errorText(e) });
@@ -141,25 +159,91 @@ export function loadWorkspace(): Promise<void> {
   return loading;
 }
 
+// ── keeping up ──
+// What a teammate, the CLI or an agent makes, and every resource's state, change without this tab:
+// read again when the tab comes back and once a minute while it's visible (Vercel revalidates on
+// focus). A failed read keeps what's shown; the next one tries again.
+
+const KEEP_UP_MS = 60_000;
+/** Coming back to the tab sooner than this after the last read reads nothing. */
+const BACK_MS = 10_000;
+let lastRead = 0;
+const SPEND_MS = 5 * 60_000;
+let spendRead = Date.now();
+
+/** The same data as before keeps its object, so nothing that shows it renders again. */
+const same = <T,>(a: T, b: T) => JSON.stringify(a) === JSON.stringify(b);
+const sameViews = (a: ReadonlyMap<string, ResourceView>, b: ReadonlyMap<string, ResourceView>) => a.size === b.size && same([...a], [...b]);
+
+export async function keepUp(): Promise<void> {
+  if (state.status !== "ready" || loading || pending) return;
+  const seq = writes;
+  lastRead = Date.now();
+  try {
+    const [projects, read] = await Promise.all([workspaceApi.projects(), loadInventory()]);
+    if (pending || writes !== seq || state.status !== "ready" || loading) return;
+    const inv = keepUnread(read);
+    const ids = new Set(projects.map((p) => p.id));
+    const staged = Object.keys(state.staged).every((id) => ids.has(id)) ? state.staged : Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
+    set({
+      projects: same(state.projects, projects) ? state.projects : projects,
+      inventory: sameViews(state.inventory, inv.views) ? state.inventory : inv.views,
+      kinds: same([...state.kinds], [...inv.kinds]) ? state.kinds : inv.kinds,
+      refused: same([...(state.refused ?? [])], [...(inv.refused ?? [])]) ? state.refused : (inv.refused ?? new Set()),
+      unread: same([...(state.unread ?? [])], [...(inv.unread ?? [])]) ? state.unread : (inv.unread ?? new Set()),
+      staged,
+    });
+    // The month's spend moves slowly and is a read per resource: every few minutes.
+    if (Date.now() - spendRead >= SPEND_MS) {
+      spendRead = Date.now();
+      void loadSpend(true);
+    } else void loadSpend();
+  } catch {
+    // Kept as it was.
+  }
+}
+
+const tick = () => {
+  if (document.visibilityState === "visible" && Date.now() - lastRead >= KEEP_UP_MS) void keepUp();
+};
+const back = () => {
+  if (document.visibilityState === "visible" && Date.now() - lastRead >= BACK_MS) void keepUp();
+};
+let timer: ReturnType<typeof setInterval> | undefined;
+
+/** A kind whose list failed this time keeps what was read of it before (a blip isn't a deletion). */
+function keepUnread(inv: Awaited<ReturnType<typeof loadInventory>>) {
+  if (!inv.unread?.size) return inv;
+  const views = new Map(inv.views);
+  const unread = new Set(inv.unread);
+  for (const [k, v] of state.inventory) {
+    if (!inv.unread.has(v.kind)) continue;
+    views.set(k, v);
+    // Read before: known, only not fresh.
+    unread.delete(v.kind);
+  }
+  return { ...inv, views, unread };
+}
+
 export async function refreshInventory() {
-  const inv = await loadInventory();
-  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set() });
+  const inv = keepUnread(await loadInventory());
+  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set() });
 }
 
 export const workspace = {
   /** `org` (`org_…`): in the org's namespace (docs/orgs.md). */
   async createProject(name: string, look: { description?: string; icon?: WorkspaceIcon | null; org?: string } = {}) {
-    const p = await workspaceApi.create(name, look);
+    const p = await writing(() => workspaceApi.create(name, look));
     set({ projects: [...state.projects, p] });
     return p;
   },
   async update(id: string, patch: { name?: string; description?: string; icon?: WorkspaceIcon | null }) {
-    const p = await workspaceApi.update(id, patch);
+    const p = await writing(() => workspaceApi.update(id, patch));
     withProject(id, () => p);
   },
   /** `confirm` is the project's name, typed by the person deleting it. */
   async removeProject(id: string, confirm?: string) {
-    await workspaceApi.remove(id, confirm);
+    await writing(() => workspaceApi.remove(id, confirm));
     const { [id]: _, ...staged } = state.staged;
     set({ projects: state.projects.filter((p) => p.id !== id), staged });
   },
@@ -178,7 +262,7 @@ export const workspace = {
       }),
     });
     try {
-      await workspaceApi.place(projectId, kind, ref, x, y);
+      await writing(() => workspaceApi.place(projectId, kind, ref, x, y));
       if (!state.spend.has(k)) void loadSpend();
     } catch (e) {
       set({ projects: before });
@@ -190,7 +274,7 @@ export const workspace = {
     const before = state.projects;
     withProject(projectId, (p) => ({ ...p, resources: p.resources.filter((r) => resourceKey(r) !== k) }));
     try {
-      await workspaceApi.unplace(projectId, kind, ref);
+      await writing(() => workspaceApi.unplace(projectId, kind, ref));
     } catch (e) {
       set({ projects: before });
       throw e;
@@ -242,7 +326,7 @@ export const workspace = {
   async make(projectId: string, kind: ResourceKind, name: string, at: { x: number; y: number }, made?: string) {
     const ref = made ?? (await createResource(kind, name, projectId));
     try {
-      await workspaceApi.place(projectId, kind, ref, at.x, at.y);
+      await writing(() => workspaceApi.place(projectId, kind, ref, at.x, at.y));
     } catch (e) {
       throw new PlaceError(ref, e);
     }
@@ -281,7 +365,17 @@ export const workspaceState = () => state;
 
 const subscribe = (l: () => void) => {
   listeners.add(l);
-  return () => listeners.delete(l);
+  if (listeners.size === 1) {
+    timer = setInterval(tick, KEEP_UP_MS);
+    document.addEventListener("visibilitychange", back);
+  }
+  return () => {
+    listeners.delete(l);
+    if (!listeners.size) {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", back);
+    }
+  };
 };
 
 const serverState: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), spend: new Map(), staged: {} };
@@ -295,14 +389,17 @@ export function useWorkspace(): WorkspaceState {
   return s;
 }
 
-/** This month's spend for a set of resources: the sum, and whether every figure is in yet. */
+/** This month's spend for a set of resources: the sum, whether every figure is in yet, and
+ *  whether one couldn't be read (`null`: the sum is then a floor, never said as the whole). */
 export function spendOf(s: WorkspaceState, resources: { kind: ResourceKind; ref: string }[]) {
   let usd = 0;
   let pending = false;
+  let unread = false;
   for (const r of resources) {
     const v = s.spend.get(resourceKey(r));
     if (v === undefined) pending = true;
-    else if (v !== null) usd += v;
+    else if (v === null) unread = true;
+    else usd += v;
   }
-  return { usd, pending };
+  return { usd, pending, unread };
 }

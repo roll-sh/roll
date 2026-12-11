@@ -1,4 +1,4 @@
-import { GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
+import { Gauge, GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
@@ -9,7 +9,9 @@ import { Picker } from "../agents/ui/picker";
 import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
+import { confirmAction } from "../confirm-dialog";
 import { RepoRunnersSection } from "./ci-runners";
+import { CiUsagePanel } from "./ci-tab";
 import { ReviewSettingsPanel } from "./review-settings";
 import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
 import { RemoteSheet } from "./remote-panel";
@@ -30,6 +32,7 @@ const SECTIONS = [
   { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each pull request, and what it has learned here." },
   { id: "runners", label: "CI runners", icon: Server, about: "Which of the owner's own machines run this repository's checks, and when roll's runner steps in." },
   { id: "hooks", label: "Webhooks & CI", icon: Webhook, about: "The events this repository sends out, and the statuses CI sends in." },
+  { id: "usage", label: "CI usage", icon: Gauge, about: "What its CI runs cost each month, check by check." },
   { id: "audit", label: "Audit log", icon: ScrollText, about: "Bypasses, pauses, approvals and settings changes, newest first." },
 ] as const satisfies readonly { id: string; label: string; icon: LucideIcon; about: string }[];
 
@@ -57,7 +60,7 @@ export function SettingsTab({
 }) {
   // Settings are its managers': its owner, or an org's members with admin on its repos.
   const writer = canManageRepo(info, repo);
-  const sections = SECTIONS.filter((s) => s.id !== "audit" || writer);
+  const sections = SECTIONS.filter((s) => (s.id !== "audit" && s.id !== "usage") || writer);
   const [section, setSectionRaw] = useState<Section>("general");
   useEffect(() => {
     const h = window.location.hash.slice(1);
@@ -127,11 +130,18 @@ export function SettingsTab({
         </div>
         <div {...shown("runners")}>
           <RepoRunnersSection repo={repo} manage={writer} />
+          {writer && <CiResetSheet repo={repo} busy={busy} run={run} />}
         </div>
         <div {...shown("hooks")}>
           <WebhooksPanel repo={repo} writer={writer} busy={busy} run={run} />
           <CiStatusesPanel repo={repo} />
         </div>
+        {writer && (
+          <div {...shown("usage")}>
+            {/* Read only once it's open: a month's usage is a query the other sections don't need. */}
+            {open.id === "usage" && <CiUsagePanel owner={repo.owner} repo={repo.full_name} />}
+          </div>
+        )}
         {writer && (
           <div {...shown("audit")}>
             <AuditLog repo={repo} tick={tick} />
@@ -468,6 +478,33 @@ function TransferSheet({ repo, busy, run, onMoved }: { repo: Repo; busy: string 
             </button>
           </div>
         )}
+      </div>
+    </Sheet>
+  );
+}
+
+/**
+ * What roll CI carries between runs started again (docs/code/ci.md, "Reset it yourself"): every
+ * key of the repo begins from the default branch's tree on its next run. For when something it
+ * carries is wrong and no revert said so. Audited (`ci_reset`).
+ */
+function CiResetSheet({ repo, busy, run }: { repo: Repo; busy: string | null; run: Run }) {
+  const [done, setDone] = useState(false);
+  const reset = async () => {
+    const sure = await confirmAction(`Start ${repo.full_name}'s CI state again? Every key begins from ${repo.default_branch}'s tree on its next run, so the next runs take longer.`, { action: "Start it again" });
+    if (sure && (await run("ci-reset", () => codeApi.resetCi(repo.full_name)))) setDone(true);
+  };
+  return (
+    <Sheet title="CI's carried state">
+      <div className="flex flex-wrap items-center gap-3 px-5 py-4">
+        <p className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-muted">
+          {done
+            ? `Started again: each key's next run begins from ${repo.default_branch}'s tree.`
+            : "roll CI carries what each check built from one run to the next. When something it carries is wrong, start it again here (a revert does it by itself)."}
+        </p>
+        <button type="button" disabled={busy === "ci-reset"} onClick={() => void reset()} className={`${btn} shrink-0`}>
+          {busy === "ci-reset" ? "Starting it again…" : "Start it again…"}
+        </button>
       </div>
     </Sheet>
   );

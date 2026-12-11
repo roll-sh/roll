@@ -177,7 +177,7 @@ async fn device_login_hands_out_a_machine_token_once() {
     assert_eq!(s, StatusCode::OK, "{login}");
     let user_code = login["user_code"].as_str().unwrap().to_string();
     let device = json!({ "device_code": login["device_code"] });
-    assert_eq!(login["verification_uri"], format!("https://roll.sh/app/agents/connect?code={user_code}"));
+    assert_eq!(login["verification_uri"], format!("https://roll.sh/dashboard/agents/connect?code={user_code}"));
     assert_eq!((login["interval"].as_u64(), login["expires_in"].as_u64()), (Some(5), Some(900)));
 
     let (_, p) = w.a.req("POST", "/v1/code/agents/login/poll", Some(device.clone()), None).await;
@@ -230,6 +230,46 @@ async fn device_login_hands_out_a_machine_token_once() {
     assert_eq!(w.req("POST", "/v1/code/agents/acme/login/approve", Some(json!({})), &w.owner).await.0, StatusCode::BAD_REQUEST);
     let (_, list) = w.req("GET", "/v1/code/agents/acme/machines", None, &w.owner).await;
     assert_eq!(list.as_array().unwrap().len(), 1, "only the approved one: {list}");
+}
+
+/// "Connect your computer": the owner makes a one-use install code for a machine id chosen then;
+/// the machine exchanges it once (no caller) for that machine of that owner and its token, named as
+/// it says. A used, expired or unknown code is `expired`; only the owner makes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_code_is_exchanged_once_for_its_machine() {
+    let w = world().await;
+    for (who, want) in [(Some(w.agent.as_str()), StatusCode::FORBIDDEN), (Some(w.other.as_str()), StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
+        assert_eq!(w.a.req("POST", "/v1/code/agents/acme/install-codes", None, who).await.0, want);
+    }
+    let (s, made) = w.req("POST", "/v1/code/agents/acme/install-codes", None, &w.owner).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let code = made["code"].as_str().unwrap().to_string();
+    let machine = made["machine"].as_str().unwrap().to_string();
+    assert!(code.starts_with("rli_") && machine.starts_with("mch_"), "{made}");
+    assert_eq!(made["expires_in"].as_u64(), Some(900));
+    // Not a machine yet, and not a login anyone approves again.
+    let (_, list) = w.req("GET", "/v1/code/agents/acme/machines", None, &w.owner).await;
+    assert_eq!(list.as_array().unwrap().len(), 0, "{list}");
+
+    let exchange = json!({ "device_code": code, "name": "ada-mbp" });
+    let (s, p) = w.a.req("POST", "/v1/code/agents/login/poll", Some(exchange.clone()), None).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!((p["status"].as_str(), p["owner"].as_str(), p["machine"].as_str()), (Some("approved"), Some("acme"), Some(machine.as_str())), "{p}");
+    let token = p["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("rlm_"));
+    assert_eq!(w.a.req("POST", "/v1/code/agents/login/poll", Some(exchange), None).await.1["status"], "expired", "once");
+    let (_, list) = w.req("GET", "/v1/code/agents/acme/machines", None, &w.owner).await;
+    assert_eq!((list[0]["id"].as_str(), list[0]["name"].as_str()), (Some(machine.as_str()), Some("ada-mbp")), "{list}");
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    drop(d);
+
+    // Past its 15 minutes it's gone, approved or not.
+    let (_, made) = w.req("POST", "/v1/code/agents/acme/install-codes", None, &w.owner).await;
+    let db = w.a.code.db.sql();
+    db.execute("UPDATE agent_logins SET expires_at = ? WHERE machine_id = ?", code_sql::params![code_sql::now_ms() - 1, made["machine"].as_str().unwrap()]).unwrap();
+    assert_eq!(w.a.req("POST", "/v1/code/agents/login/poll", Some(json!({ "device_code": made["code"] })), None).await.1["status"], "expired");
+    let (_, list) = w.req("GET", "/v1/code/agents/acme/machines", None, &w.owner).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
 }
 
 /// `POST /v1/code/agents/login` from a client address (as `rolld` serves it, with ConnectInfo).
@@ -1294,6 +1334,7 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         allow_private: false,
         key_ref: Some(r.into()),
         disabled: false,
+        provider: None,
     };
     let configure = |cid: &str, r: &str| {
         let settings = agent_proto::GatewaySettings { upstreams: vec![upstream(r)], ..Default::default() };
@@ -1324,7 +1365,7 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         git_name: None,
         git_email: None,
     };
-    let gateway = agent_proto::GatewayInfo { settings: *settings, keys: vec![], clients: vec![], run: Default::default() };
+    let gateway = agent_proto::GatewayInfo { settings: *settings, keys: vec![], clients: vec![], run: Default::default(), signins: vec![], accounts: vec![] };
     let config = MachineConfig { set: Default::default(), base, providers: vec![], config_path: "/home/me/config.toml".into(), endpoints: vec![], gateway: Some(Box::new(gateway)), registry: None };
     let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: MachineInfo { settings: Some(Box::new(config)), seal_key: Some(seal.public()), ..info() } };
     d.send(&DaemonFrame::Reply { id: "g2".into(), result: Reply::Ok }).await;

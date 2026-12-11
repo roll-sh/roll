@@ -632,7 +632,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
-            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new() }),
+            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() }),
             notes: Vec::new(),
             issues: Vec::new(),
         }),

@@ -38,6 +38,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/login/poll", post(poll))
         .route("/v1/code/agents/connect", get(connect).delete(disconnect))
         .route("/v1/code/agents/shares/{id}", get(share::public))
+        .route("/v1/code/agents/{owner}/install-codes", post(install_code))
         .route("/v1/code/agents/{owner}/login/approve", post(approve))
         .route("/v1/code/agents/{owner}/login/deny", post(deny))
         .route("/v1/code/agents/{owner}/login/{user_code}", get(pending_login))
@@ -55,6 +56,15 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/gateway", get(super::gateway::get_plan).put(super::gateway::put_plan).delete(super::gateway::delete_plan))
         .route("/v1/code/agents/{owner}/gateway/members", post(super::gateway::join))
         .route("/v1/code/agents/{owner}/gateway/members/{machine}", delete(super::gateway::leave))
+        .route("/v1/code/agents/{owner}/gateway/move", post(super::gateway::move_gateway))
+        .route("/v1/code/agents/{owner}/gateway/public", put(super::gateway::set_public))
+        .route("/v1/code/agents/{owner}/gateway/keys", post(super::gateway::new_key))
+        .route("/v1/code/agents/{owner}/gateway/keys/{client}", delete(super::gateway::revoke_key))
+        .route("/v1/code/agents/{owner}/gateway/me", get(super::gateway_me::get_me))
+        .route("/v1/code/agents/{owner}/gateway/signins", post(super::gateway_me::signin_start))
+        .route("/v1/code/agents/{owner}/gateway/signins/{id}", get(super::gateway_me::signin_status).delete(super::gateway_me::signin_cancel))
+        .route("/v1/code/agents/{owner}/gateway/signins/{id}/finish", post(super::gateway_me::signin_finish))
+        .route("/v1/code/agents/{owner}/gateway/accounts/{account}", patch(super::gateway_me::account_set).delete(super::gateway_me::account_remove))
         .route("/v1/code/agents/{owner}/threads/{thread}/shares", post(share::create))
         .route("/v1/code/agents/{owner}/shares", get(share::list))
         .route("/v1/code/agents/{owner}/shares/{id}", delete(share::revoke))
@@ -129,7 +139,7 @@ fn machine_patch(b: &Value) -> Result<store::MachinePatch> {
     })
 }
 
-pub(super) fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     getrandom::fill(&mut b).expect("system randomness");
     hex::encode(b)
@@ -202,11 +212,14 @@ async fn login(State(code): S, parts: Parts, Body(b): Body) -> Result<Response> 
     Err(Error::Unavailable("couldn't pick a free login code; try again".into()))
 }
 
+/// `POST …/login/poll`: a device login's poll, or an install code's one exchange (the code as
+/// `device_code`, with the `name` the machine calls itself).
 async fn poll(State(code): S, Body(b): Body) -> Result<Json<LoginPoll>> {
     let device_code = b.get("device_code").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("device_code is required".into()))?;
+    let name = machine_name(b.get("name"), "machine")?;
     let minted = new_machine_token();
     let machine_id = crate::new_id("mch");
-    let (mut poll, added) = store::poll_login(code.db.sql(), &hash_token(device_code), &machine_id, &hash_token(&minted))?;
+    let (mut poll, added) = store::poll_login(code.db.sql(), &hash_token(device_code), &machine_id, &hash_token(&minted), &name)?;
     if let LoginPoll::Approved { token: t, .. } = &mut poll {
         *t = minted;
     }
@@ -216,6 +229,29 @@ async fn poll(State(code): S, Body(b): Body) -> Result<Json<LoginPoll>> {
         code.publish_machine(&m);
     }
     Ok(Json(poll))
+}
+
+/// An install code: `rli_` and 32 hex characters.
+fn new_install_code() -> String {
+    format!("rli_{}", random_hex(16))
+}
+
+/// `POST …/install-codes`: "Connect your computer" in the dashboard. A one-use code for the
+/// command it shows (`install.sh … rli_…`), good for [`store::LOGIN_TTL_S`]: a device login made
+/// already approved, which the machine exchanges once (`POST login/poll`) for its machine token.
+/// Its machine's id is chosen now, so the dashboard can watch for that machine. The code is the
+/// only thing shell history and `ps` see, never the long-lived `rlm_` token.
+async fn install_code(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<(StatusCode, Json<Value>)> {
+    let o = manageable(&code, &caller, &owner)?;
+    let machine = crate::new_id("mch");
+    for _ in 0..8 {
+        let install = new_install_code();
+        if store::create_install_code(code.db.sql(), &hash_token(&install), &new_user_code(), &o.id, &machine)? {
+            let expires_at = code_sql::now_ms() + store::LOGIN_TTL_S * 1000;
+            return Ok((StatusCode::CREATED, Json(json!({ "code": install, "machine": machine, "expires_at": expires_at, "expires_in": store::LOGIN_TTL_S }))));
+        }
+    }
+    Err(Error::Unavailable("couldn't pick a free code; try again".into()))
 }
 
 /// `GET …/login/{user_code}`: which machine a pending login is, before approving it.
@@ -616,7 +652,7 @@ async fn command(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
-    let req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
+    let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
     if req.id.trim().is_empty() || req.id.len() > 128 {
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));
     }
@@ -636,7 +672,7 @@ async fn command(
     }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).
-    match &req.command {
+    match &mut req.command {
         agent_proto::Command::MachineConfigure { settings } => {
             (**settings).clone().check().map_err(Error::Invalid)?;
         }
@@ -658,6 +694,12 @@ async fn command(
         agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
         // The org's pool is managed only through its routes (docs/code/bots.md §8.2).
         c if c.is_pool() => return Err(Error::Forbidden("the pool's commands come from roll's relay only".into())),
+        // A move seals the gateway's sign-ins to a machine's own seal key, never one a caller
+        // names: only the relay's move (`gateway::move_gateway`) sends these.
+        agent_proto::Command::GatewayExport { .. } | agent_proto::Command::GatewayImport { .. } => {
+            return Err(Error::Forbidden("moving the gateway comes from roll's relay only: POST …/gateway/move".into()));
+        }
+        c if c.is_relay_only() => return Err(Error::Forbidden("forwarded ports come from roll's relay only".into())),
         agent_proto::Command::GatewayUpstreamKey { .. } => return Err(Error::Forbidden("gateway.upstream_key comes from roll's relay only".into())),
         // The gateway's settings hold no secret; an upstream's key arrives sealed to the host, and
         // a client key leaves it sealed to the machine named by `seal_key` (docs/code/gateway.md).
@@ -669,6 +711,19 @@ async fn command(
         agent_proto::Command::GatewayKey { key: agent_proto::KeyChange::Set { sealed }, .. } => {
             sealed.check().map_err(Error::Invalid)?;
         }
+        // A subscription's sign-in runs on the host: the pasted address arrives sealed to it, and
+        // its tokens never leave it.
+        agent_proto::Command::GatewaySigninFinish { sealed, .. } => {
+            sealed.check().map_err(Error::Invalid)?;
+        }
+        // The account it makes is the asker's (docs/code/gateway.md, "Your model access"), never
+        // whoever a body names.
+        agent_proto::Command::GatewaySigninStart { added_by, .. } => {
+            *added_by = super::gateway_me::person(&code, &caller, &owner).ok().map(|(_, p)| p.id);
+        }
+        // A key for the public address is the relay's to make (`POST …/gateway/keys`): it keeps
+        // the key's hash, which the address checks.
+        agent_proto::Command::GatewayClientIssue { public: true, .. } => return Err(Error::Forbidden("a key for the gateway's public address comes from POST …/gateway/keys".into())),
         agent_proto::Command::GatewayClientIssue { seal_key, .. } => {
             check_seal_key(seal_key)?;
         }
@@ -692,18 +747,20 @@ async fn command(
     Ok(reply_response(reply))
 }
 
-/// A machine's seal key as `hello` says it: 32 bytes, base64url without padding.
-fn check_seal_key(key: &str) -> Result<()> {
+/// A machine's seal key as `hello` says it, base64url without padding: X25519's 32 bytes, or a
+/// P-256 point's 65 (roll-seal-v2-p256). Its shape only: a FIPS build refuses to seal to an X25519
+/// key when it comes to sealing, saying so.
+pub(super) fn check_seal_key(key: &str) -> Result<()> {
     use base64::Engine;
-    let ok = key.len() == 43 && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key).is_ok_and(|b| b.len() == 32);
+    let ok = matches!(key.len(), 43 | 87) && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key).is_ok_and(|b| matches!(b.len(), 32 | 65));
     if !ok {
-        return Err(Error::Invalid("seal_key is a machine's seal key (32 bytes, base64url)".into()));
+        return Err(Error::Invalid("seal_key is a machine's seal key (base64url: X25519's 32 bytes, or P-256's 65)".into()));
     }
     Ok(())
 }
 
 /// Who a command is from, for the daemon: the owner's name, `agent:<name>`, or `admin`.
-pub(super) fn sender(caller: &Caller) -> String {
+pub(crate) fn sender(caller: &Caller) -> String {
     match caller.agent() {
         Some(a) => format!("agent:{a}"),
         None => caller.identity().unwrap_or_else(|| "anonymous".into()),

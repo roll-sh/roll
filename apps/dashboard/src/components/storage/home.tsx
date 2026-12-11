@@ -15,7 +15,7 @@ import {
   type StorageUsageAll,
 } from "@/lib/storage-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
+import { AdminsOnly, btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
 import { ACCOUNTS_HREF, API_HREF, IAM_HREF, StorageIdentity, useConsoleSession, useScope } from "./console";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
@@ -60,7 +60,7 @@ function useMonthToDate(scope: string) {
 
 export function StorageHome() {
   const navigate = useNavigate();
-  const { info, buckets, offline, denied, refresh } = useStorage();
+  const { info, buckets, offline, denied, admins, refresh } = useStorage();
   const { busy, error, setError, run } = useAction(refresh);
   const [tabRaw, setTabRaw] = useHashTab<Tab>(TAB_VALUES, "buckets");
   const [creating, setCreating] = useState(false);
@@ -108,7 +108,9 @@ export function StorageHome() {
         </div>
       </div>
 
-      {offline && !buckets ? (
+      {admins ? (
+        <AdminsOnly what="Storage" />
+      ) : offline && !buckets ? (
         <Offline />
       ) : !info && denied ? (
         <ErrorNote error={denied} />
@@ -147,7 +149,7 @@ export function StorageHome() {
                       );
                       if (b) {
                         setCreating(false);
-                        navigate({ href: `/app/storage/${encodeURIComponent(b.name)}` });
+                        navigate({ href: `/dashboard/storage/${encodeURIComponent(b.name)}` });
                       }
                     }}
                   />
@@ -236,7 +238,7 @@ function BucketList({ buckets, info, mtd }: { buckets: Bucket[]; info: StorageIn
         {buckets.map((b) => (
           <li key={b.id} className="rise border-b border-line last:border-0">
             <Link
-              href={`/app/storage/${encodeURIComponent(b.name)}`}
+              href={`/dashboard/storage/${encodeURIComponent(b.name)}`}
               className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[minmax(0,1.6fr)_minmax(0,0.7fr)_minmax(0,0.7fr)_minmax(0,0.6fr)_auto]"
             >
               <div className="min-w-0">

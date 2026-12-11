@@ -43,6 +43,9 @@ pub struct Registration {
     pub url: String,
     /// Where it runs (an availability zone), recorded for placement hints.
     pub zone: Option<String>,
+    /// It joins marked draining: no node places a key on it until it's marked otherwise
+    /// ([`Backend::set_draining`]).
+    pub draining: bool,
 }
 
 /// The timings a backend needs (from [`crate::ClusterConfig`]).
@@ -103,8 +106,9 @@ pub trait Backend: Send + Sync + 'static {
     fn heartbeat(&self, draining: bool) -> Result<()>;
     /// The live members, this node included while its heartbeats go through.
     fn members(&self) -> Result<Vec<Member>>;
-    /// Mark this node draining (other nodes stop placing keys on it).
-    fn set_draining(&self) -> Result<()>;
+    /// Mark this node draining (other nodes stop placing keys on it), or no longer (a node that
+    /// joined held, now serving).
+    fn set_draining(&self, draining: bool) -> Result<()>;
     /// Renew every lease this node holds: every lease the backend says is this node's, so the
     /// caller adopts one whose acquisition answer was lost (or that it fenced while the backend
     /// was slow), and releases again one it meant to give up.

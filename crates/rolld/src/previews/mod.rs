@@ -344,6 +344,14 @@ impl roll_previews::ports::Sealer for VarsSealer {
     fn open(&self, aad: &str, sealed: &str) -> Option<String> {
         self.0.open(aad, sealed).ok()
     }
+
+    fn seal_bytes(&self, aad: &str, plain: &[u8]) -> String {
+        self.0.seal_bytes(aad, plain)
+    }
+
+    fn open_bytes(&self, aad: &str, sealed: &str) -> Option<Vec<u8>> {
+        self.0.open_bytes(aad, sealed).ok()
+    }
 }
 
 pub fn open_store(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<Store>> {

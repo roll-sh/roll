@@ -17,7 +17,7 @@ describe("the setup prompt", () => {
     expect(prompt).toContain("MCP server: https://api.roll.example/v1/mcp?tools=search\n");
     expect(prompt).toContain("https://roll.example/install.sh");
     expect(prompt).toContain("ROLL_API_URL=https://api.roll.example\n");
-    expect(prompt).toContain("https://roll.example/app/access/tokens/grt_1");
+    expect(prompt).toContain("https://roll.example/dashboard/access/tokens/grt_1");
     expect(prompt).toContain("stops working on 2026-12-30T00:00:00.000Z");
     // Once, on its own line: never in a URL, a command or the env file's example.
     expect(prompt.split(token)).toHaveLength(2);

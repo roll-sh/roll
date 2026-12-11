@@ -795,6 +795,8 @@ export interface Hsts {
 }
 
 export interface EnvironmentPut {
+  /** A pv- environment's code from outside the repo (roll previews', the operator's only): never sent by the dashboard. */
+  untrusted?: boolean | null;
   /** Attack mode by itself: once a minute's requests reach per_minute, a challenge for every visitor without a pass for minutes; null: never by itself. */
   attack_mode?: { per_minute: number; minutes?: number } | null;
   /** Attack mode on by hand until then (unix ms, within 24 hours); null ends it. */
@@ -2367,6 +2369,7 @@ export const appsApi = {
   removeHook: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/hook`),
   backUp: (id: string, e: string) => call<Backup>("POST", `${env(id, e)}/volume/backups`),
   /** `from`: a backup of another environment of the service (seeding staging from production). */
+  /** `b`: a backup's id, or `latest` (a preview's database seeded from its base's newest). */
   restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */
@@ -2589,7 +2592,7 @@ export function followChanges(service: string, opts: ChangeFollower): () => void
 
 export function followLog(
   kind:
-    | { runtime: { service: string; env: string; http?: boolean } }
+    | { runtime: { service: string; env: string; http?: boolean; narrow?: { instance?: string; deployment?: string; stream?: string; level?: string } } }
     | { build: { service: string; env: string; deployment: string } }
     | { job: { service: string; env: string; job: string } }
     | { run: { service: string; env: string; run: string } },
@@ -2604,7 +2607,10 @@ export function followLog(
           ? `${env(kind.run.service, kind.run.env)}/runs/${encodeURIComponent(kind.run.run)}/logs`
           : `${dep(kind.build.service, kind.build.env, kind.build.deployment)}/logs`;
   const http = "runtime" in kind && kind.runtime.http ? true : undefined;
-  const stop = streamSse(`${ROLL_API}${path}${qs({ follow: true, tail: opts.tail ?? 500, http })}`, {
+  // The environment's log narrowed on the server (followed too): the last 500 lines of what's asked
+  // for, not the last 500 lines thinned here.
+  const narrow = "runtime" in kind ? (kind.runtime.narrow ?? {}) : {};
+  const stop = streamSse(`${ROLL_API}${path}${qs({ follow: true, tail: opts.tail ?? 500, http, instance: narrow.instance || undefined, deployment: narrow.deployment || undefined, stream: narrow.stream || undefined, level: narrow.level || undefined })}`, {
     headers: operatorHeaders,
     onOpen: (open) => {
       if (open) opts.onReset();

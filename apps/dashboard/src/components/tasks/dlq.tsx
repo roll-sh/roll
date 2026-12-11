@@ -1,3 +1,4 @@
+import { usePaged } from "./use-paged";
 import { RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { tasks } from "@/lib/tasks-api";
@@ -8,10 +9,8 @@ import { confirmAction } from "@/components/confirm-dialog";
 export function DlqTab() {
   const { run, busy } = useActions();
   const [queue, setQueue] = useState("");
-  const [limit, setLimit] = useState(50);
-  const list = usePoll(() => tasks.dlq({ queue: queue || undefined, limit }), 4000, queue + limit);
+  const { list, items, cursor, loadMore, loading } = usePaged((q) => tasks.dlq({ queue: queue || undefined, ...q }), 4000, queue);
   const queues = usePoll(() => tasks.queues(), 15_000);
-  const items = list.data?.items ?? [];
 
   const act = async (key: string, fn: () => Promise<unknown>) => {
     if ((await run(key, fn)) !== undefined) list.reload();
@@ -20,7 +19,7 @@ export function DlqTab() {
   return (
     <Panel
       title="Dead letters"
-      meta={list.data ? `${items.length}${list.data.cursor ? "+" : ""}` : undefined}
+      meta={list.data ? `${items.length}${cursor ? "+" : ""}` : undefined}
       actions={
         <button
           disabled={busy !== null || items.length === 0}
@@ -80,7 +79,7 @@ export function DlqTab() {
           )}
         />
       )}
-      <LoadMore cursor={list.data?.cursor} onMore={() => setLimit((l) => l + 50)} loading={false} />
+      <LoadMore cursor={cursor} onMore={() => void loadMore()} loading={loading} />
     </Panel>
   );
 }

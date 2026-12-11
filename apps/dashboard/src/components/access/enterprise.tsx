@@ -17,6 +17,7 @@ import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
 import { btn, Confirm, CopyButton, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
 import { relative } from "./shell";
+import { confirmAction } from "@/components/confirm-dialog";
 
 /**
  * Enterprise sign-in (docs/permissions.md, "Enterprise identity providers"): the identity
@@ -117,7 +118,12 @@ function Providers({ idps, audience, save }: { idps: EnterpriseIdp[]; audience: 
               {i.jwks && <span className="text-subtle">keys pinned</span>}
               {i.express && <span className="text-subtle">added by Claude&apos;s express setup</span>}
               <span className="flex-1" />
-              <button onClick={() => void save(idps.filter((x) => x !== i))} className="text-muted hover:text-danger">
+              <button
+                onClick={async () => {
+                  if (await confirmAction(`Stop trusting ${i.name ?? i.issuer.replace(/^https:\/\//, "")}? Its people can't sign in through it any more.`, { action: "Stop trusting" })) void save(idps.filter((x) => x !== i));
+                }}
+                className="text-muted hover:text-danger"
+              >
                 Stop trusting
               </button>
             </li>

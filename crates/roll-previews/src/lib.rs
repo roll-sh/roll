@@ -1271,6 +1271,9 @@ pub struct PageCheck {
     /// first failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<crate::flows::FlowFailure>,
+    /// A flow's checkpoint whose replay failed at a page that asked to sign in, signed out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signin: bool,
     /// A page state's slowest click or typing, to the next paint (ms): Interaction to Next
     /// Paint in the lab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1293,6 +1296,10 @@ pub struct PageCheck {
     /// merge base): never under review for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_none: Option<String>,
+    /// A flow's checkpoint not replayed at the screenshot's head (docs/previews.md, "The flows a
+    /// change touches"): the head it was taken at, whose result it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
 }
 
 /// What a page's session found besides its picture: the first page's checks, for another page.
@@ -1327,6 +1334,11 @@ pub struct PageReport {
     /// second try would send them again, outside the copies, so the flows aren't tried twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent_elsewhere: Vec<String>,
+    /// A flow's checkpoint whose replay failed: the page it failed on asked to sign in (a password
+    /// field shown, or a 401 or 403 answered to the flow's page), as the browser saw it, on a run
+    /// that wasn't signed in (roll drops it from a signed-in run's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signin: bool,
     /// Its slowest step's time to the next paint (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<u32>,
@@ -1418,7 +1430,61 @@ pub struct VisualReview {
     /// checkpoint then under review, in `pages`), broken on main, or stopped by roll.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<crate::flows::FlowResult>,
+    /// The other engines the flows didn't replay in at this head, and why (Percy's "browser not
+    /// captured"): said, never held.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub engines_missed: Vec<EngineMissed>,
 }
+
+/// Another engine than Chromium the flows didn't replay in at a head (on some service, in some
+/// share), and why: best effort, so it holds nothing (docs/previews.md, "Best effort").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct EngineMissed {
+    /// `firefox`, `webkit` or `webkit-phone`.
+    pub engine: String,
+    pub why: MissedWhy,
+}
+
+/// Why another engine's flows' run didn't come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissedWhy {
+    /// A product couldn't make a copy of a branch for its run.
+    Copies,
+    /// Its browser's run broke (a crash, its time a run).
+    Broke,
+    /// The flows' stage of the screenshot run ran out of time before it ran or finished.
+    OutOfTime,
+    /// It came back with none of its checkpoints.
+    NothingBack,
+    /// The service's flows run on the preview's own data, which another engine would write into
+    /// once more.
+    OwnData,
+}
+
+impl MissedWhy {
+    /// Plain words for the sheet, the comment and the activity.
+    pub fn said(self) -> &'static str {
+        match self {
+            MissedWhy::Copies => "copies of the data couldn't be made for its run",
+            MissedWhy::Broke => "its run broke",
+            MissedWhy::OutOfTime => "the flows' 10 minutes ran out first",
+            MissedWhy::NothingBack => "its run brought back none of its checkpoints",
+            MissedWhy::OwnData => "the flows ran on the preview's own data, which another engine would write into again",
+        }
+    }
+}
+
+/// The runtime fact a screenshot run leaves: the other engines its flows didn't replay in, at its
+/// head ([`EngineMissed`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct FlowsMissed {
+    pub head: String,
+    pub missed: Vec<EngineMissed>,
+}
+
+/// [`FlowsMissed`]'s name among a preview's runtime facts.
+pub const FLOWS_MISSED: &str = "flows_missed";
 
 /// What a masked base's branch is named after (`pvbase-<rules>-<when>`): no preview's name starts so.
 pub const MASK_BASE_PREFIX: &str = "pvbase-";
@@ -2039,17 +2105,28 @@ pub struct Activity {
 /// migrated data; `replay-<change's preview>`: replayed writes; [`FLOWS_RUN`]: the project's
 /// flows), not an earlier push.
 pub fn on_a_copy(tag: &str) -> bool {
-    tag == "main" || tag == FLOWS_RUN || shut_in(tag)
+    tag == "main" || shut_in(tag)
 }
 
-/// The tag of the first service's run on a copy of the preview's data that a screenshot run's
-/// flows replay in (`web@flows`; docs/previews.md, "On a copy of its data").
+/// The tag of the run on a copy of the preview's data that a screenshot run's flows replay in
+/// (`web@flows`; docs/previews.md, "On a copy of its data"): its first share's.
 pub const FLOWS_RUN: &str = "flows";
+
+/// The tag of a preview's `n`th flows' run ([`crate::flows::run_index`]: 0 on, `flows`, then
+/// `flows-2` on), each on copies of its own, side by side.
+pub fn flows_run(n: usize) -> String {
+    if n == 0 { FLOWS_RUN.to_string() } else { format!("{FLOWS_RUN}-{}", n + 1) }
+}
+
+/// Whether `tag` is a flows' run's ([`flows_run`]).
+pub fn is_flows_run(tag: &str) -> bool {
+    tag == FLOWS_RUN || tag.strip_prefix("flows-").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (2..=crate::flows::RUN_TAGS).contains(&n) && tag == flows_run(n - 1))
+}
 
 /// Whether a run on a copy (`web@<tag>`) reaches nothing a write could act on outside its copy: a
 /// replay's and the flows' (no egress, no crons, mail caught, none of the services' URLs).
 pub fn shut_in(tag: &str) -> bool {
-    tag == FLOWS_RUN || tag.starts_with("replay-")
+    is_flows_run(tag) || tag.starts_with("replay-")
 }
 
 /// The name every branch of a preview has (on its parent): the idempotency key of branching.

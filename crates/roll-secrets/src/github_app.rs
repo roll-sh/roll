@@ -10,6 +10,7 @@
 //! Server through the guarded client).
 
 use crate::access::{Action, Caller, Scope};
+use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::{Error, Result, Secrets, Value, audit, names};
@@ -81,6 +82,20 @@ pub struct NewGitHubApp {
     pub permissions: BTreeMap<String, String>,
 }
 
+/// `PATCH …/github-apps/{id}`: a new private key for the App (PEM), sealed, never shown again.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubAppChange {
+    pub private_key: String,
+}
+
+/// Never the App's private key.
+impl std::fmt::Debug for GitHubAppChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubAppChange").field("private_key", &"<redacted>").finish()
+    }
+}
+
 /// Never the App's private key.
 impl std::fmt::Debug for NewGitHubApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -106,6 +121,22 @@ pub(crate) fn key_aad(project: &str, id: &str) -> String {
 
 pub(crate) fn token_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:github-app-token:{project}:{id}")
+}
+
+const APP_COLUMNS: &str = "id, name, app_id, installation_id, api_base, created_at, created_by, repositories, permissions";
+
+fn app_row(r: &code_sql::Row<'_>) -> code_sql::Result<GitHubApp> {
+    let (repositories, permissions) = ceiling_of(r.get(7)?, r.get(8)?);
+    Ok(GitHubApp { id: r.get(0)?, name: r.get(1)?, app_id: r.get::<_, i64>(2)? as u64, installation_id: r.get::<_, i64>(3)? as u64, api_base: r.get(4)?, repositories, permissions, created_at: r.get(5)?, created_by: r.get(6)? })
+}
+
+/// An App's private key as GitHub gave it (PEM), trimmed.
+fn private_key(key: &str) -> Result<Value> {
+    let key = key.trim();
+    if !key.starts_with("-----BEGIN") || key.len() > 16 * 1024 {
+        return Err(Error::BadRequest("private_key is the App's private key as GitHub gave it (PEM)".into()));
+    }
+    Ok(Value::new(key.to_string()))
 }
 
 pub(crate) fn check_repositories(repositories: &[String]) -> Result<()> {
@@ -268,12 +299,38 @@ impl Secrets {
     pub fn github_apps(&self, project: &str, caller: &Caller) -> Result<Vec<GitHubApp>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        self.db.read(|c| {
-            Ok(c.query("SELECT id, name, app_id, installation_id, api_base, created_at, created_by, repositories, permissions FROM github_apps WHERE project_id = ? ORDER BY name", [project], |r| {
-                let (repositories, permissions) = ceiling_of(r.get(7)?, r.get(8)?);
-                Ok(GitHubApp { id: r.get(0)?, name: r.get(1)?, app_id: r.get::<_, i64>(2)? as u64, installation_id: r.get::<_, i64>(3)? as u64, api_base: r.get(4)?, repositories, permissions, created_at: r.get(5)?, created_by: r.get(6)? })
-            })?)
-        })
+        self.db.read(|c| Ok(c.query(&format!("SELECT {APP_COLUMNS} FROM github_apps WHERE project_id = ? ORDER BY name"), [project], app_row)?))
+    }
+
+    fn github_app(&self, project: &str, id: &str) -> Result<GitHubApp> {
+        self.db.read(|c| c.query_row(&format!("SELECT {APP_COLUMNS} FROM github_apps WHERE id = ? AND project_id = ?"), [id, project], app_row).optional())?.ok_or_else(|| Error::NotFound(format!("no GitHub App {id}")))
+    }
+
+    /// Replace an App's private key (`PATCH …/github-apps/{id}`, project `admin`): proven first,
+    /// outside the write, as registering proves one (a token for the ceiling, revoked at once). The
+    /// App is then the caller's (its maker moves to them); a key GitHub refuses changes nothing.
+    /// Tokens already handed out keep working until they end, and are revoked as they were.
+    pub fn update_github_app(&self, project: &str, id: &str, ch: GitHubAppChange, caller: &Caller) -> Result<GitHubApp> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        let github = self.github.clone().ok_or_else(|| Error::BadRequest("GitHub App tokens aren't on this server".into()))?;
+        let dek = self.project(project)?;
+        let by = self.replacer(caller)?;
+        let app = self.github_app(project, id)?;
+        let key = private_key(&ch.private_key)?;
+        let (token, _) = github.token(&app.api_base, app.app_id, &key, app.installation_id, &app.repositories, &app.permissions).map_err(|why| Error::BadRequest(format!("GitHub didn't give App {} a token with the new key: {why}", app.app_id)))?;
+        let _ = github.revoke(&app.api_base, &token);
+        let sealed = dek.seal(&key_aad(project, id), &key);
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            // The key was proven for this App and installation: the row must still be the one checked.
+            let row: Option<(i64, i64, String)> = c.query_row("SELECT app_id, installation_id, api_base FROM github_apps WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if row != Some((app.app_id as i64, app.installation_id as i64, app.api_base.clone())) {
+                return Err(Error::Conflict("changed", format!("GitHub App {} changed meanwhile: try again", app.name)));
+            }
+            let moved = replace_registration_credential(c, Registration::GitHubAppKey, id, &sealed, &by)?;
+            audit::record(c, self.keys()?, project, caller, "github_app.update", None, None, &[], &format!("replaced GitHub App {}'s private key{moved}", app.name), now)
+        })?;
+        self.github_app(project, id)
     }
 
     /// Register an App, after proving its key gets a token for the installation (one that's
@@ -284,10 +341,7 @@ impl Secrets {
         if n.name.is_empty() || n.name.len() > 64 || !n.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
             return Err(Error::BadRequest("an App's name is letters, digits, - and _ (64 at most)".into()));
         }
-        let key = n.private_key.trim();
-        if !key.starts_with("-----BEGIN") || key.len() > 16 * 1024 {
-            return Err(Error::BadRequest("private_key is the App's private key as GitHub gave it (PEM)".into()));
-        }
+        let key = private_key(&n.private_key)?;
         let api_base = n.api_base.as_deref().map(|b| b.trim().trim_end_matches('/').to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| GITHUB.to_string());
         github.check(&api_base).map_err(Error::BadRequest)?;
         check_repositories(&n.repositories)?;
@@ -295,7 +349,6 @@ impl Secrets {
         if n.repositories.is_empty() || n.permissions.is_empty() {
             return Err(Error::BadRequest("repositories and permissions are the most a token may reach (a token for every repository with all the App's power is never handed out)".into()));
         }
-        let key = Value::new(key.to_string());
         // The ceiling's own token, at once revoked: GitHub refuses one wider than the installation.
         let (token, _) = github.token(&api_base, n.app_id, &key, n.installation_id, &n.repositories, &n.permissions).map_err(|why| Error::BadRequest(format!("GitHub didn't give App {} a token for installation {}: {why}", n.app_id, n.installation_id)))?;
         let _ = github.revoke(&api_base, &token);

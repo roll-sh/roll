@@ -175,9 +175,10 @@ pub enum BotCmd {
 pub enum PoolCmd {
     /// The pool and its accounts (an admin sees every account, a member their own).
     Status,
-    /// Set the pool up on one of the org's machines, whose config.toml names the proxy (its admins).
+    /// Set the pool up on one of the org's machines, whose config.toml names the proxy, or one of
+    /// its sandboxes, whose image carries it (its admins).
     Create {
-        /// The machine's id.
+        /// The machine's id (a sandbox's machine too).
         #[arg(long)]
         machine: String,
     },

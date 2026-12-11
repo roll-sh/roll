@@ -507,15 +507,17 @@ export interface PoolAccount {
   created_at: number;
 }
 /**
- * An org's pool: a proxy on one of its machines whose `config.toml` has `[pool]` (a sandbox can't
- * host one yet: 400 `pool_sandbox`).
+ * An org's pool: a proxy on one of its machines whose `config.toml` has `[pool]`, or on one of
+ * its sandboxes whose daemon carries the image's pinned proxy (otherwise 400 `pool_sandbox`). The
+ * org's other machines reach it through a port the relay forwards (docs/code/bots.md §6.3).
  */
 export interface Pool {
   state: "creating" | "ready" | "unreachable" | "removing";
-  host: { kind: "machine"; id: string; label: string };
+  /** `id`: the host's machine (a sandbox's too). */
+  host: { kind: "machine" | "sandbox"; id: string; label: string };
   proxy_version: string;
-  /** Only the org's bots: members' own agents on the pool aren't built (400 `pool_for`). */
-  pool_for: "bots";
+  /** `bots_and_members`: an admin can also put the org's machines on it (`machines`). */
+  pool_for: "bots" | "bots_and_members";
   join_policy: "own_choice" | "org_accounts";
   strategy: "round_robin" | "fill_first" | "weighted";
   when_limited: "hold" | "fallback";
@@ -530,14 +532,33 @@ export interface Pool {
   error: string | null;
   /** An admin sees all; a member only their own. */
   accounts: PoolAccount[];
+  /** The org's machines on it (an admin's: empty to others). */
+  machines: PoolMachine[];
   created_by: string;
   created_at: number;
   updated_at: number;
 }
+/** One of the org's machines on its pool: a forwarded port and the `roll-pool` endpoint at it. */
+export interface PoolMachine {
+  machine: string;
+  name: string;
+  /** The providers the endpoint serves. */
+  providers: string[];
+  joined_at: number;
+  /** The last join or leave that failed, and why. */
+  error: string | null;
+}
+/** `POST …/bots/pool/machines`: unset `providers` is its Claude Code and Codex. */
+export interface PoolJoin {
+  machine: string;
+  providers?: string[];
+}
 export interface PoolCreate {
-  host: { kind: "machine"; id: string };
+  /** A sandbox by its own id (`sbx_…`) or its machine's. */
+  host: { kind: "machine" | "sandbox"; id: string };
 }
 export interface PoolPatch {
+  pool_for?: Pool["pool_for"];
   join_policy?: Pool["join_policy"];
   strategy?: Pool["strategy"];
   when_limited?: Pool["when_limited"];
@@ -874,7 +895,7 @@ export interface ScheduledAskInput {
   enabled?: boolean;
 }
 
-/** A bot as `/app/bots` and its page read it. */
+/** A bot as `/dashboard/bots` and its page read it. */
 export type BotRow = Bot;
 
 // ── paths ──
@@ -934,6 +955,9 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     /** A pull request's conversation or an issue's comments; null where this roll has none. */
     comments: (s: { kind: "change" | "work"; id: string }) => list<Comment>(`${subjectBase(s)}/comments`),
     comment: (s: { kind: "change" | "work"; id: string }, body: string, key: string) => send<Comment>("POST", `${subjectBase(s)}/comments`, { body, key }),
+    /** A person's own comment, changed (its mentions aren't read again) or deleted (its author, or the repo's admins). */
+    editComment: (s: { kind: "change" | "work"; id: string }, comment: string, body: string) => send<Comment>("PATCH", `${subjectBase(s)}/comments/${e(comment)}`, { body }),
+    deleteComment: (s: { kind: "change" | "work"; id: string }, comment: string) => send<null>("DELETE", `${subjectBase(s)}/comments/${e(comment)}`),
     /** Every bot session on a subject, whole (turns, requests, the tracking comment's id). */
     sessions: (s: { kind: "change" | "work"; id: string }) => list<Session>(`${subjectBase(s)}/bot-sessions`),
     session: (owner: string, handle: string, id: string) => get<SessionView>(`${botBase(owner, handle)}/sessions/${e(id)}`),
@@ -949,6 +973,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     mentionable: (repo: string, q: string) => list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`),
     /** Set or clear an issue's delegate (a bot's id); the person stays its assignee. */
     delegate: (work: string, bot: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { delegate: bot }),
+    /** Set or clear the person who answers for an issue (a name that can read the repo); the delegate stays. */
+    assign: (work: string, person: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { assignee: person }),
 
     // ── the app (§8.1, §8.2, §8.4) ──
 
@@ -990,7 +1016,11 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */
-    botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
+    /** Its work, newest first, 50 a page: `before` is the last row's `updated_at`. */
+    botSessions: (owner: string, handle: string, open = false, before?: number) => {
+      const q = [open ? "open=1" : "", before != null ? `before=${before}` : ""].filter(Boolean).join("&");
+      return list<SessionSummary>(`${botBase(owner, handle)}/sessions${q ? `?${q}` : ""}`);
+    },
     /** A session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
     /** The caller's one chat with it: the newest `limit` turns before the turn `before` (its `seq`). */
@@ -1035,6 +1065,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     createPool: (org: string, body: PoolCreate) => send<Pool>("POST", `/v1/code/agents/${e(org)}/bots/pool`, body),
     patchPool: (org: string, body: PoolPatch) => send<Pool>("PATCH", `/v1/code/agents/${e(org)}/bots/pool`, body),
     removePool: (org: string) => send<null>("DELETE", `/v1/code/agents/${e(org)}/bots/pool`),
+    joinPool: (org: string, body: PoolJoin) => send<Pool>("POST", `/v1/code/agents/${e(org)}/bots/pool/machines`, body),
+    leavePool: (org: string, machine: string) => send<Pool>("DELETE", `/v1/code/agents/${e(org)}/bots/pool/machines/${e(machine)}`),
     startSignin: (org: string, provider: string) => send<PoolSignin>("POST", `/v1/code/agents/${e(org)}/bots/pool/signins`, { provider }),
     signin: (org: string, id: string) => get<PoolSignin>(`/v1/code/agents/${e(org)}/bots/pool/signins/${e(id)}`),
     finishSignin: (org: string, id: string, body: PoolSigninFinish) => send<PoolSignin>("POST", `/v1/code/agents/${e(org)}/bots/pool/signins/${e(id)}/finish`, body),

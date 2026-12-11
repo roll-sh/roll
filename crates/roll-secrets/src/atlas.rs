@@ -15,6 +15,7 @@
 //! works a minute or so after the call, which the managed grace covers.
 
 use crate::access::{Action, Caller, Scope};
+use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::{Deliver, Error, Result, Secrets, Value, audit, names};
@@ -103,6 +104,38 @@ pub struct NewAtlasProject {
     pub managed_users: Vec<String>,
     #[serde(default)]
     pub roles: Vec<String>,
+}
+
+/// `PATCH …/atlas-projects/{id}`: a new secret of the same service account (`mdb_sa_sk_…`),
+/// sealed, never shown again.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtlasProjectChange {
+    pub client_secret: Value,
+}
+
+const PROJECT_COLUMNS: &str = "id, name, group_id, client_id, managed_users, roles, created_at, created_by";
+
+fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<AtlasProject> {
+    Ok(AtlasProject {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        group_id: r.get(2)?,
+        client_id: r.get(3)?,
+        managed_users: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+        roles: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+        created_at: r.get(6)?,
+        created_by: r.get(7)?,
+    })
+}
+
+/// A service account secret as a registration takes it, trimmed.
+fn client_secret(secret: &Value) -> Result<Value> {
+    let secret = secret.expose().trim();
+    if secret.is_empty() || secret.len() > 512 || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::BadRequest("client_secret is the service account's secret (mdb_sa_sk_…)".into()));
+    }
+    Ok(Value::new(secret))
 }
 
 /// Its two managed users take turns (turns.rs), named `login` in a credential's handle.
@@ -587,20 +620,48 @@ impl Secrets {
     pub fn atlas_projects(&self, project: &str, caller: &Caller) -> Result<Vec<AtlasProject>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        self.db.read(|c| {
-            Ok(c.query("SELECT id, name, group_id, client_id, managed_users, roles, created_at, created_by FROM atlas_projects WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok(AtlasProject {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    group_id: r.get(2)?,
-                    client_id: r.get(3)?,
-                    managed_users: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-                    roles: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
-                    created_at: r.get(6)?,
-                    created_by: r.get(7)?,
-                })
-            })?)
-        })
+        self.db.read(|c| Ok(c.query(&format!("SELECT {PROJECT_COLUMNS} FROM atlas_projects WHERE project_id = ? ORDER BY name"), [project], project_row)?))
+    }
+
+    fn atlas_project(&self, project: &str, id: &str) -> Result<AtlasProject> {
+        self.db.read(|c| c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM atlas_projects WHERE id = ? AND project_id = ?"), [id, project], project_row).optional())?.ok_or_else(|| Error::NotFound(format!("no Atlas project {id}")))
+    }
+
+    /// Replace a registration's service account secret (`PATCH …/atlas-projects/{id}`, project
+    /// `admin`): roll takes a token with it first, outside the write, and finds the managed users
+    /// (or reads the project's users) as registering does. The registration is then the caller's
+    /// (its maker moves to them); a secret Atlas refuses changes nothing. Make the new secret on
+    /// the same service account, then revoke the old one at Atlas once this answers.
+    pub fn update_atlas_project(&self, project: &str, id: &str, ch: AtlasProjectChange, caller: &Caller) -> Result<AtlasProject> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        let deliver = self.deliver.clone().ok_or_else(|| Error::BadRequest("MongoDB Atlas projects aren't on this server".into()))?;
+        let dek = self.project(project)?;
+        let by = self.replacer(caller)?;
+        let a = self.atlas_project(project, id)?;
+        let secret = client_secret(&ch.client_secret)?;
+        let held = Tokens::default();
+        let client = Client { deliver: deliver.as_ref(), group: a.group_id.clone(), client_id: a.client_id.clone(), secret: secret.clone(), cache: (&held, String::new()) };
+        let refused = |e: Error| Error::BadRequest(format!("roll couldn't use the Atlas project with the new secret: {e}"));
+        for u in &a.managed_users {
+            if client.user(u).map_err(refused)?.is_none() {
+                return Err(Error::BadRequest(format!("roll couldn't use the Atlas project with the new secret: it has no database user {u} on admin (a password user)")));
+            }
+        }
+        if a.managed_users.is_empty() {
+            client.probe().map_err(refused)?;
+        }
+        let sealed = dek.seal(&aad(project, id), &secret);
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            // The secret was proven for this service account and project: the row must still be the one checked.
+            let row: Option<(String, String)> = c.query_row("SELECT group_id, client_id FROM atlas_projects WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if row != Some((a.group_id.clone(), a.client_id.clone())) {
+                return Err(Error::Conflict("changed", format!("Atlas project {} changed meanwhile: try again", a.name)));
+            }
+            let moved = replace_registration_credential(c, Registration::AtlasSecret, id, &sealed, &by)?;
+            audit::record(c, self.keys()?, project, caller, "atlas.update", None, None, &[], &format!("replaced Atlas project {}'s client secret ({}){moved}", a.name, a.client_id), now)
+        })?;
+        self.atlas_project(project, id)
     }
 
     /// Register an Atlas project, after taking a token as its service account and finding the
@@ -619,11 +680,7 @@ impl Secrets {
         if !check_client_id(&client_id) {
             return Err(Error::BadRequest("client_id is the service account's client id (mdb_sa_id_…)".into()));
         }
-        let secret = n.client_secret.expose().trim();
-        if secret.is_empty() || secret.len() > 512 || !secret.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Error::BadRequest("client_secret is the service account's secret (mdb_sa_sk_…)".into()));
-        }
-        let secret = Value::new(secret);
+        let secret = client_secret(&n.client_secret)?;
         let managed_users: Vec<String> = n.managed_users.iter().map(|u| u.trim().to_string()).collect();
         if !(managed_users.is_empty() || (managed_users.len() == 2 && managed_users[0] != managed_users[1])) {
             return Err(Error::BadRequest("managed_users is two database users that take turns (or none)".into()));
