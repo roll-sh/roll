@@ -128,28 +128,50 @@ fn passed(status: StatusCode, v: &Value) -> Error {
 
 // ── grants ──
 
-/// A grant's `via` when the operator's command asked for it.
-const VIA_OPERATOR: &str = "operator";
+/// A grant's `via` when the operator's command asked for it (an admin's session, the operator's
+/// token, an open daemon, or a bot's turn the operator started).
+pub(super) const VIA_OPERATOR: &str = "operator";
 
-/// The live grant a git password is, if it is one. One on a repo that isn't the machine's
-/// owner's is checked again here, on every use: the person it stands on still reaches the repo
-/// (reads it; writes it, for a push), and the repo's org still lets members' machines work on it.
+/// The live grant a git password is, if it is one, checked again here on every use:
+/// - a bot's turn asked for it: the bot as it is now (its access, its asker's and its person's
+///   rights, `BotCaller`) still reads the repo, and writes it for a push;
+/// - it's on a repo that isn't the machine's owner's: it stands on the machine's own person (or
+///   a bot's turn on their machine) or the operator, that person still reads the repo (writes
+///   it, for a push), and the repo's org still lets members' machines work on it. One that names
+///   nobody (a repo that moved away from the machine's owner since) is refused.
 pub(crate) fn grant(code: &Code, token: &str) -> Result<Option<store::GrantRow>> {
     let Some(g) = store::grant_by_token(code.db.sql(), &hash_token(token))? else { return Ok(None) };
-    if let Some(via) = &g.via {
-        let r = code.repo_by_id(&g.repo_id)?;
-        if via != VIA_OPERATOR {
-            let person = code.person_caller(via)?.ok_or(Error::Unauthorized)?;
-            if !Code::can_read(&person, &r) {
-                return Err(Error::NotFound(format!("repository {}", r.full_name())));
+    let r = code.repo_by_id(&g.repo_id)?;
+    let foreign = r.owner_id != g.owner_id;
+    let gone = || Error::NotFound(format!("repository {}", r.full_name()));
+    let operator = g.via.as_deref() == Some(VIA_OPERATOR);
+    let caller = match &g.bot_id {
+        Some(bot_id) => {
+            let bot = crate::bots::bot_by_id(code.db.sql(), bot_id)?.ok_or_else(crate::bots::bot_deleted)?;
+            if foreign && !operator && g.via.as_deref() != Some(g.owner_id.as_str()) && bot.owner_user.as_deref() != Some(g.owner_id.as_str()) {
+                return Err(gone());
             }
-            if g.push {
-                code.check_write(&person, &r)?;
-            }
+            let principal = if operator { Some(crate::bots::OPERATOR.to_string()) } else { g.via.clone() };
+            let (id, handle) = (bot.owner_id.clone(), bot.handle.clone());
+            let b = code.bot_caller_with(bot, None, principal)?;
+            Some(Caller::Owner { name: code.owner_name_of(&id), id, token: format!("agent:{handle}"), orgs: Default::default(), bot: Some(b) })
         }
-        if r.owner_id != g.owner_id {
-            members_machines(code, &g.owner_id, &g.machine_name, &r)?;
+        None if !foreign || operator => None,
+        None => match &g.via {
+            Some(via) if *via == g.owner_id => Some(code.person_caller(via)?.ok_or(Error::Unauthorized)?),
+            _ => return Err(gone()),
+        },
+    };
+    if let Some(c) = &caller {
+        if !Code::can_read(c, &r) {
+            return Err(gone());
         }
+        if g.push {
+            code.check_write(c, &r)?;
+        }
+    }
+    if foreign {
+        members_machines(code, &g.owner_id, &g.machine_name, &r)?;
     }
     Ok(Some(g))
 }
@@ -165,7 +187,8 @@ pub(super) fn repo_of(code: &Code, r: &RepoRef) -> Result<RepoRow> {
     }
 }
 
-/// A checked repo for a grant, and whose rights a grant on another owner's repo stands on.
+/// A checked repo for a grant, and whose rights the grant stands on (another owner's repo, or a
+/// bot's turn's asker).
 pub(super) struct Granted {
     pub repo: RepoRow,
     /// [`store::GrantRow::via`].
@@ -175,9 +198,12 @@ pub(super) struct Granted {
 /// The repo a command works on, checked against the command's sender, like a laptop cloning its
 /// person's org's repos: it reads it (a clone, a pull), and writes it for a publish. A bot's
 /// sender acts at the least of the bot's, its asker's and its person's rights (`BotCaller`). The
-/// machine's owner's own repos are as they were; another owner's need a person behind the command
-/// (a person, a bot's asker, or the operator), and its org's leave for members' machines
-/// ([`members_machines`]). Such a grant names who it stands on, checked again on every use.
+/// machine's owner's own repos are as they were. Another owner's open only on a person's own
+/// machine, for that person: sent by them, or by a bot's turn on their machine (its asker or its
+/// person is the machine's owner); or for the operator, on any machine. Never on an org's shared
+/// machine for one of its members (the org's other members would read it there), and never for an
+/// org's or a service's token. Its org may keep its repos to its own machines
+/// ([`members_machines`]). The grant names who it stands on, checked again on every use ([`grant`]).
 fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, push: bool) -> Result<Granted> {
     let r = repo_of(code, asked).map_err(|_| Error::NotFound(format!("repository {}/{}", asked.owner, asked.repo)))?;
     if !Code::can_read(caller, &r) {
@@ -186,18 +212,22 @@ fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, p
     if push {
         code.check_write(caller, &r)?;
     }
+    // A bot's turn stands on its asker (the operator's, on the operator), checked again on use.
+    let principal = caller.bot().and_then(|b| b.principal.as_deref()).map(|p| if p == crate::bots::OPERATOR { VIA_OPERATOR.to_string() } else { p.to_string() });
     if r.owner_id == m.owner_id {
-        return Ok(Granted { repo: r, via: None });
+        return Ok(Granted { repo: r, via: principal });
     }
+    let theirs = |who: Option<&str>| who == Some(m.owner_id.as_str());
     let via = match caller {
         Caller::Admin => Some(VIA_OPERATOR.to_string()),
-        Caller::Owner { bot: Some(b), .. } => b.principal.clone().or_else(|| b.owner_user.clone()),
-        Caller::Owner { id, bot: None, .. } => code.db.owner_by_id(id)?.filter(|o| o.kind == OwnerKind::User).map(|o| o.id),
+        Caller::Owner { bot: Some(_), .. } if principal.as_deref() == Some(VIA_OPERATOR) => principal,
+        Caller::Owner { bot: Some(b), .. } if b.turn.is_some() && (theirs(b.principal.as_deref()) || theirs(b.owner_user.as_deref())) => principal.or_else(|| b.owner_user.clone()),
+        Caller::Owner { id, bot: None, .. } if theirs(Some(id)) => code.db.owner_by_id(id)?.filter(|o| o.kind == OwnerKind::User).map(|o| o.id),
         _ => None,
     };
     let Some(via) = via else {
         return Err(Error::Invalid(format!(
-            "{} isn't {}'s: another owner's repo opens on a machine for a person, as far as they reach it, never for an org's or a service's token",
+            "{} isn't {}'s: another owner's repo opens on a person's own machine, for that person, never on a machine they share with others or for an org's or a service's token",
             r.full_name(),
             owner_name(code, &m.owner_id)
         )));
@@ -292,7 +322,9 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
                     } else {
                         r.default_branch.clone()
                     };
-                    return Ok(Some((mint(code, m, &g, &repo, Some(&branch), None)?, g.repo)));
+                    let grant = mint(code, m, &g, &repo, Some(&branch), None)?;
+                    record(code, m, &g, &repo)?;
+                    return Ok(Some((grant, g.repo)));
                 }
                 // The daemon refuses the rest: only a thread in its own worktree publishes.
                 None => return Ok(None),
@@ -318,7 +350,17 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
         return Err(Error::Coded(403, "bot_ref", crate::bots::authority::bot_ref_refusal(&b.bot.handle)));
     }
     let grant = mint(code, m, &g, &asked, push_ref.as_deref(), bot.map(|b| b.bot.id.as_str()))?;
+    record(code, m, &g, &asked)?;
     Ok(Some((grant, g.repo)))
+}
+
+/// A command someone sent granted another owner's repo on `m`: from now on the relay may pull it
+/// there on its own (`pull::pullable`), until the machine's last project naming it goes.
+fn record(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef) -> Result<()> {
+    if let (true, Some(via)) = (g.repo.owner_id != m.owner_id, &g.via) {
+        store::record_repo_grant(code.db.sql(), &m.id, &g.repo.id, asked, via)?;
+    }
+    Ok(())
 }
 
 // ── a thread's change ──

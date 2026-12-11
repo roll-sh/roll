@@ -955,17 +955,37 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   - A grant never exceeds the command's sender: a clone (or a pull) needs read access, a publish
     needs `check_write`, and nothing in it ever needs `manages`. A bot's turn acts at the least of
     its own, its asker's and its person's rights (`BotCaller`), never more.
-  - **Another owner's repos.** Like a laptop cloning its person's org's repos on GitHub, a machine
-    works on any repo the command's sender reaches, not only its owner's: ada's own machine clones
-    `roll/roll` (to `<clone dir>/roll/roll`) when she reads it, and publishes to it when she may
-    write it. Such a grant needs a person behind the command: a signed-in person (or their roll
-    token), a bot's turn (its asker, else its person), or the operator (an open daemon, the admin
-    token), which reaches what it always did. An org's own token, or an `rlc_` token of an owner
-    that is no person, gets the machine's owner's repos only (400). The grant records whose rights
-    it stands on (`agent_grants.via`: the person's `own_…`, or `operator`), and every git request
-    with it checks again that the person still reads the repo (and may write it, for a push), so a
-    member removed or a base permission lowered ends it at once, as revoking the machine does.
-    Auto-pull follows such a project on a person's own machine while they read the repo.
+  - **Another owner's repos.** Like a laptop cloning its person's org's repos on GitHub, a
+    person's own machine works on any repo that person reaches, not only its owner's: ada's own
+    machine clones `roll/roll` (to `<clone dir>/roll/roll`) when she reads it, and publishes to it
+    when she may write it. Only on the person's own machine, for that person: the command's sender
+    is the machine's owner, signed in (or their roll token), or a bot's turn on their machine (its
+    asker or its person is the machine's owner, as for `bots.md` §6.2). Never on a machine others
+    share: a member of acme driving one of acme's machines can't clone beta's repo onto it (acme's
+    other members would read it there), nor get a grant on it from Pull when that machine's daemon
+    says one of its projects is beta's repo (400). The operator (an admin's session, the admin
+    token, an open daemon, or a bot's turn the operator started) reaches what it always did, on
+    every machine. An org's own token, or an `rlc_` token of an owner that is no person, gets the
+    machine's owner's repos only (400).
+  - **Checked again on every use.** A grant records whose rights it stands on
+    (`agent_grants.via`: the person's `own_…`, a bot's turn's asker, or `operator`), and every git
+    request with it checks again, as minting did:
+    - on another owner's repo, that it stands on the machine's owner (or, for a bot's turn, the
+      machine's owner is its asker or its person) or the operator, that the person still reads
+      the repo (and may write it, for a push), and that the repo's org still lets members'
+      machines in. A member removed, a base permission lowered or the setting turned off ends it
+      at once, as revoking the machine does. One that names nobody is refused: the repo moved
+      away from the machine's owner since it was made.
+    - a bot's turn's grant, on any repo: the bot as it is now (`BotCaller`: its own access, its
+      asker's rights and a personal bot's person's) still reads it (writes it, for a push), so a
+      bot deleted, its access taken back or its person's access lost ends its grants at once.
+  - **Auto-pull of another owner's repo** follows only what a command someone sent granted on that
+    machine. Minting such a grant records (machine, repo, whose rights) durably
+    (`agent_repo_grants`), cleared when the machine's last project naming the repo is removed or
+    the machine is. Auto-pull asks for another owner's repo only where that record is, standing on
+    the machine's person (who reads the repo now) or on the operator when theirs was the command;
+    a project the daemon only says is that repo is never pulled, so a stolen machine token reaches
+    nothing the person didn't open there. The machine's owner's own repos auto-pull as before.
   - **An org can keep its repos to its own machines.** Its setting "Members' own machines"
     (`member_machines`, docs/orgs.md, default on) decides whether a machine that isn't the org's
     (a member's laptop or sandbox) gets grants for the org's repos. Off, only the org's own

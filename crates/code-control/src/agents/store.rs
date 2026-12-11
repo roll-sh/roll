@@ -84,6 +84,21 @@ CREATE TABLE IF NOT EXISTS agent_grants (
 );
 CREATE INDEX IF NOT EXISTS agent_grants_expiry ON agent_grants (expires_at);
 CREATE INDEX IF NOT EXISTS agent_grants_machine ON agent_grants (machine_id);
+CREATE TABLE IF NOT EXISTS agent_repo_grants (
+    -- Another owner's repo a command someone really sent granted on a machine (a clone, a pull,
+    -- a publish): what lets the relay auto-pull it there (agents::pull). Cleared when the last of
+    -- the machine's projects naming it is removed, or the machine is.
+    machine_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    -- The repo as the command named it (a project's RepoRef).
+    repo_owner TEXT NOT NULL,
+    repo_name TEXT NOT NULL,
+    -- Whose rights the command's grant stood on (agent_grants.via).
+    via TEXT NOT NULL,
+    -- Unix ms.
+    at INTEGER NOT NULL,
+    PRIMARY KEY (machine_id, repo_id)
+);
 CREATE TABLE IF NOT EXISTS agent_links (
     -- What roll code knows about a thread: the change it was published as and the work item it
     -- took. Merged into the thread's mirrored record (Thread.change, Thread.work).
@@ -274,6 +289,7 @@ pub fn revoke_machine(db: &code_sql::Db, owner_id: &str, id: &str) -> code_sql::
         c.execute("DELETE FROM agent_entities WHERE machine_id = ?", [id])?;
         c.execute("DELETE FROM agent_links WHERE machine_id = ?", [id])?;
         c.execute("DELETE FROM agent_grants WHERE machine_id = ?", [id])?;
+        c.execute("DELETE FROM agent_repo_grants WHERE machine_id = ?", [id])?;
         Ok(Some(cursor))
     })
 }
@@ -597,6 +613,11 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                 {
                     c.execute("DELETE FROM agent_links WHERE machine_id = ? AND thread = ?", [machine_id, r.id.as_str()])?;
                 }
+                // A removed project's repo stops auto-pulling there once no other project names it.
+                let removed_repo = match &entity {
+                    Entity::Removed(r) if r.entity == agent_proto::EntityKind::Project => project_repo(c, machine_id, r.id.as_str())?,
+                    _ => None,
+                };
                 let private_to = private_of(c, machine_id, &entity)?;
                 c.execute(
                     "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json, private_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -604,6 +625,11 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                      cursor = excluded.cursor, json = excluded.json, private_to = excluded.private_to",
                     params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to],
                 )?;
+                if let Some(gone) = removed_repo
+                    && !project_repos(c, machine_id)?.contains(&gone)
+                {
+                    c.execute("DELETE FROM agent_repo_grants WHERE machine_id = ? AND repo_owner = ? AND repo_name = ?", [machine_id, gone.owner.as_str(), gone.repo.as_str()])?;
+                }
                 changed.push(Mirrored { cursor, machine: MachineId(machine_id.into()), entity, private_to });
             }
         }
@@ -769,8 +795,9 @@ pub struct GrantRow {
     pub push_ref: Option<String>,
     /// The bot whose turn asked for it (docs/code/bots.md §4.3).
     pub bot_id: Option<String>,
-    /// A grant on a repo that isn't the machine's owner's: the person (`own_…`) whose rights it
-    /// stands on, or `operator`, checked again on every use (`agents::code::grant`).
+    /// Whose rights it stands on, checked again on every use (`agents::code::grant`): on a repo
+    /// that isn't the machine's owner's, the machine's person (`own_…`); for a bot's turn, its
+    /// asker; `operator` for the operator's command. `None`: the machine's owner's own repo.
     pub via: Option<String>,
 }
 
@@ -787,6 +814,46 @@ pub fn insert_grant(db: &code_sql::Db, hash: &str, machine_id: &str, repo_id: &s
         )?;
         Ok(())
     })
+}
+
+/// The repo a mirrored project names, if it's a project that names one.
+fn project_repo(c: &Conn<'_>, machine_id: &str, project: &str) -> code_sql::Result<Option<agent_proto::RepoRef>> {
+    let json: Option<String> = c.query_row("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'project' AND id = ?", [machine_id, project], |r| r.get(0)).optional()?;
+    Ok(match json.and_then(|j| serde_json::from_str(&j).ok()) {
+        Some(Entity::Project(p)) => p.repo,
+        _ => None,
+    })
+}
+
+/// The repos the machine's mirrored projects name.
+fn project_repos(c: &Conn<'_>, machine_id: &str) -> code_sql::Result<Vec<agent_proto::RepoRef>> {
+    let rows: Vec<String> = c.query("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'project'", [machine_id], |r| r.get(0))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|j| match serde_json::from_str(&j) {
+            Ok(Entity::Project(p)) => p.repo,
+            _ => None,
+        })
+        .collect())
+}
+
+/// Record that a command someone sent granted another owner's repo (`repo_id`, named `asked`) on
+/// a machine, standing on `via` (`agent_repo_grants`).
+pub fn record_repo_grant(db: &code_sql::Db, machine_id: &str, repo_id: &str, asked: &agent_proto::RepoRef, via: &str) -> code_sql::Result<()> {
+    let now = code_sql::now_ms();
+    db.write(|c| {
+        c.execute(
+            "INSERT INTO agent_repo_grants (machine_id, repo_id, repo_owner, repo_name, via, at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (machine_id, repo_id) DO UPDATE SET repo_owner = excluded.repo_owner, repo_name = excluded.repo_name, via = excluded.via, at = excluded.at",
+            params![machine_id, repo_id, asked.owner, asked.repo, via, now],
+        )?;
+        Ok(())
+    })
+}
+
+/// Whose rights the last command that granted another owner's repo on a machine stood on, if one did.
+pub fn repo_grant(db: &code_sql::Db, machine_id: &str, repo_id: &str) -> code_sql::Result<Option<String>> {
+    db.query_row("SELECT via FROM agent_repo_grants WHERE machine_id = ? AND repo_id = ?", [machine_id, repo_id], |r| r.get(0)).optional()
 }
 
 /// The grant a token is, while it hasn't expired and its machine isn't revoked.
