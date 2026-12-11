@@ -118,6 +118,7 @@ describe("model access on the canvas", () => {
       remove: vi.fn(),
       join: vi.fn(async (_o, j) => void (plan = { ...plan, members: [{ machine: j.machine, url: j.url ?? "", joined_at: 1, ...(j.providers ? { providers: j.providers } : {}) }] })),
       leave: vi.fn(),
+      move: vi.fn(),
     };
     const h = setup({ gateway, host });
     await userEvent.click(await screen.findByRole("button", { name: "Connect ada-mbp to Model gateway" }));

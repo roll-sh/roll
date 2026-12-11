@@ -348,6 +348,19 @@ export class DemoGateway {
       // roll's relay sends it from roll secrets; the demo has no relay.
       case "gateway.upstream_key":
         return bad("gateway.upstream_key comes from roll's relay only");
+      // A move's: the relay sends them in `POST …/gateway/move` (the demo's `api().move`).
+      case "gateway.export":
+      case "gateway.import":
+        return bad(`${c.type} comes from roll's relay only`);
+      case "gateway.restart": {
+        // Stopped and started again with what it had: open circuits close, counts start over.
+        await new Promise<void>((r) => this.h.after(600, r));
+        for (const u of this.settings.upstreams ?? []) this.health.set(u.id, { upstream: u.id, circuit: "closed", failures: 0, requests_hour: 0 });
+        this.since = now();
+        this.publish();
+        if (this.settings.enabled) this.tick();
+        return { type: "ok" };
+      }
       case "gateway.signin.start":
       case "gateway.signin.finish":
       case "gateway.signin.status":
@@ -465,7 +478,7 @@ export class DemoGateway {
       if (!this.plan) throw new ApiError("no gateway plan", 404, null);
       return this.plan;
     };
-    return {
+    const api: GatewayApi = {
       get: async () => (owner(), plan()),
       save: async (_o, next) => {
         owner();
@@ -520,7 +533,39 @@ export class DemoGateway {
         await this.h.command(machine, { type: "endpoint.remove", endpoint: GATEWAY_LIMITS.endpointId }).catch(() => {});
         if (member.client) await this.h.command(p.host, { type: "gateway.client.revoke", client: member.client }).catch(() => {});
       },
+      move: async (_o, to) => {
+        owner();
+        const p = need();
+        const m = this.h.machines().get(to);
+        if (!m) throw new ApiError(`no machine ${to}`, 404, null);
+        if (to === p.host) throw new ApiError(`the gateway runs on ${m.name} already`, 400, null);
+        if (!m.online || !m.info?.seal_key) throw new ApiError(`${m.name} isn't connected`, 503, null);
+        const from = p.host;
+        // The old machine seals its keys and sign-ins to the new one, which opens them and starts.
+        await new Promise<void>((r) => this.h.after(1400, r));
+        const left = (this.settings?.upstreams ?? [])
+          .filter((u) => u.key_ref?.startsWith("op://"))
+          .map((u) => ({ what: `${u.name}'s key`, why: `a 1Password reference: sign in to 1Password on ${m.name}` }));
+        this.h.setInfo(from, undefined);
+        this.host = to;
+        if (this.settings) this.settings = { ...this.settings, listen: [] };
+        this.clients = [];
+        // Its usage and log stay with the old machine's gateway, which forgets them.
+        this.log = [];
+        this.usage = [];
+        this.seen.clear();
+        for (const u of this.settings?.upstreams ?? []) this.health.set(u.id, { upstream: u.id, circuit: "closed", failures: 0, requests_hour: 0 });
+        this.since = now();
+        const members = [...(p.members ?? [])].sort((a, b) => Number(a.machine !== to) - Number(b.machine !== to));
+        this.plan = { ...p, host: to, urls: [], members: [], acknowledged_at: now(), updated_at: now() };
+        this.publish();
+        if (this.settings?.enabled) this.tick();
+        // Every member joins again: through roll, unless it's the gateway's own machine now.
+        for (const x of members) await api.join("demo", { machine: x.machine, ...(x.providers ? { providers: x.providers } : {}) });
+        return { plan: plan()!, ...(left.length ? { left } : {}), wiped: true };
+      },
     };
+    return api;
   }
 
   /** Start the ticking log once anyone reads the gateway. */
@@ -528,7 +573,7 @@ export class DemoGateway {
     if (this.settings?.enabled) this.tick();
   }
 
-  /** A new sandbox said hello: it joins, as the relay's `sandbox_hello` does with `new_sandboxes` on. */
+  /** A new sandbox said hello: it joins, as the relay's `member_hello` does with `new_sandboxes` on. */
   async joinNew(machine: MachineId) {
     if (!this.plan?.new_sandboxes || !this.settings?.enabled || machine === this.plan.host) return;
     if (this.plan.members?.some((m) => m.machine === machine)) return;

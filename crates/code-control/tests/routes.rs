@@ -1075,12 +1075,14 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     let base = "/v1/code/agents/acme/gateway";
     let plan = json!({ "host": host, "urls": [{ "label": "LAN", "url": "http://gw.lan:8790" }], "acknowledged_at": 1 });
     let join = json!({ "machine": host });
+    let to = json!({ "to": host });
     let routes = [
         ("GET", base.to_string(), None),
         ("PUT", base.to_string(), Some(&plan)),
         ("DELETE", base.to_string(), None),
         ("POST", format!("{base}/members"), Some(&join)),
         ("DELETE", format!("{base}/members/{host}"), None),
+        ("POST", format!("{base}/move"), Some(&to)),
     ];
     let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
     for (who, token, want) in [("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
@@ -1103,6 +1105,7 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     assert_eq!(call(a, "GET", base, None, acme).await, OK);
     assert_eq!(call(a, "POST", &format!("{base}/members"), Some(&join), acme).await, StatusCode::CONFLICT);
     assert_eq!(call(a, "DELETE", &format!("{base}/members/{host}"), None, acme).await, NOT_FOUND);
+    assert_eq!(call(a, "POST", &format!("{base}/move"), Some(&to), acme).await, StatusCode::BAD_REQUEST, "the gateway runs there already");
     assert_eq!(call(a, "DELETE", base, None, Some(ADMIN)).await, StatusCode::NO_CONTENT);
 }
 

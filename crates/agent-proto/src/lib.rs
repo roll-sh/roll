@@ -73,8 +73,9 @@ pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
 };
 pub use gateway::{
-    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayInfo, GatewayJoin, GatewayMember, GatewayPlan, GatewayRun, GatewaySettings,
-    GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, LogBody, LogEntry, ModelPrice, RouteSpec, RouteTarget, SigninFlow, SigninState,
+    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMember, GatewayMove, GatewayMoved,
+    GatewayPlan, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, LogBody, LogEntry, ModelPrice, MoveLeft,
+    RouteSpec, RouteTarget, SigninFlow, SigninState,
     SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
     gateway_limits,
 };
@@ -2564,6 +2565,25 @@ pub enum Command {
     /// Sign an account out of the gateway: its tokens are deleted on the host.
     #[serde(rename = "gateway.account.remove")]
     GatewayAccountRemove { account: String },
+    /// Stop the gateway and open it again from what's stored here: its listeners bound again, its
+    /// circuits, cool-downs and sign-ins in progress forgotten. Settings, keys, accounts, clients
+    /// and history stay.
+    #[serde(rename = "gateway.restart")]
+    GatewayRestart {},
+    /// Moving the gateway (docs/code/gateway.md, "Moving it"), on the machine it runs on: seal
+    /// everything of it that's secret (its upstreams' keys and its accounts' sign-ins) to
+    /// `seal_key` with [`gateway::move_context`]`(move_id)`, for that machine's `gateway.import`.
+    /// Answers only the box (`gateway_exported`); nothing changes here. Only roll's relay sends
+    /// it, with the seal key of the machine the owner moves the gateway to, never one a caller
+    /// names: the sign-ins never leave a daemon in the clear.
+    #[serde(rename = "gateway.export")]
+    GatewayExport { move_id: String, seal_key: String },
+    /// Moving the gateway, on the machine it moves to: run it here with `settings` and what an
+    /// export sealed to this daemon for `move_id` carries (keys kept as `gateway.key` keeps them,
+    /// accounts added as a sign-in adds them, beside any already here). Answers
+    /// `gateway_imported` once stored and applied. Only roll's relay sends it.
+    #[serde(rename = "gateway.import")]
+    GatewayImport { move_id: String, settings: Box<GatewaySettings>, sealed: SealedSecret },
 
     // The org's pool (docs/code/bots.md §6.3; `pool.rs`). Only roll's relay sends these (the
     // commands route refuses them): each maps onto one of the proxy's management endpoints.
@@ -2686,10 +2706,10 @@ impl Command {
         )
     }
 
-    /// Commands only roll's relay sends (the commands route refuses them): the pool's, and
-    /// forwarded ports.
+    /// Commands only roll's relay sends (the commands route refuses them): the pool's, forwarded
+    /// ports, and moving the gateway.
     pub fn is_relay_only(&self) -> bool {
-        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. })
+        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. } | Command::GatewayExport { .. } | Command::GatewayImport { .. })
     }
 
     /// Queries only answer; they never change state. The relay may retry them freely.
@@ -2757,6 +2777,10 @@ pub enum Reply {
     /// `gateway.signin.start`'s sign-in.
     GatewaySignin(GatewaySignin),
     GatewaySigninStatus(GatewaySigninStatus),
+    /// `gateway.export`'s box, sealed to the machine the gateway moves to: nothing else.
+    GatewayExported { sealed: SealedSecret },
+    /// What `gateway.import` took.
+    GatewayImported(GatewayImported),
     PoolStatus(PoolStatus),
     PoolSignin(PoolSigninStarted),
     PoolSigninStatus(PoolSigninStatus),

@@ -1446,6 +1446,13 @@ any endpoint). Everywhere a machine uses it, the dashboard says that its AI requ
 that computer (`GatewayNotice`). The gateway never holds a Claude.ai or ChatGPT login: those stay
 on each machine, as above.
 
+The gateway's card has a "…" (`components/agents/gateway/manage.tsx`, docs/code/gateway.md,
+"Managing it"): Move to… another machine or a new sandbox, Restart, Stop or Start, Settings, and
+Remove model access…, each one click. A move carries every account and key from one daemon to the
+other sealed to the new machine (`gateway.export`, `gateway.import`, which only roll's relay sends):
+the relay passes the box on without opening it, and the old machine forgets them once the new one
+took them in.
+
 ### On the canvas
 
 Model access is on the canvas too (`components/agents/access.tsx`, `lib/agents-access.ts`): a card

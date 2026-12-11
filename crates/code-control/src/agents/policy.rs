@@ -100,8 +100,11 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         // roll's relay sends it from roll secrets; the command route refuses it from anyone.
         Command::EndpointKey { .. } => Err("endpoint.key comes from roll's relay only".into()),
         Command::GatewayUpstreamKey { .. } => Err("gateway.upstream_key comes from roll's relay only".into()),
+        // Moving the gateway seals its sign-ins to a machine's own seal key: the relay's move only.
+        Command::GatewayExport { .. } | Command::GatewayImport { .. } => Err("moving the gateway comes from roll's relay only".into()),
         // Where the owner's AI requests go, its keys and its bill are the owner's.
         Command::GatewayConfigure { .. }
+        | Command::GatewayRestart {}
         | Command::GatewayKey { .. }
         | Command::GatewayClientIssue { .. }
         | Command::GatewayClientRevoke { .. }
@@ -214,6 +217,8 @@ mod tests {
             (json!({ "type": "gateway.signin.status", "id": "gws_1" }), None, false),
             (json!({ "type": "gateway.signin.cancel", "id": "gws_1" }), None, false),
             (json!({ "type": "gateway.account.remove", "account": "gwa_1" }), None, false),
+            (json!({ "type": "gateway.restart" }), None, false),
+            (json!({ "type": "gateway.export", "move_id": "gwm_1", "seal_key": "k" }), None, false),
             (json!({ "type": "registry.list" }), None, false),
             (json!({ "type": "registry.install", "agent": "goose" }), None, false),
             (json!({ "type": "registry.remove", "agent": "goose" }), None, false),

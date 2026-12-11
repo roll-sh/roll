@@ -356,3 +356,163 @@ async fn gateway_commands_are_checked_before_they_reach_the_host() {
     assert_eq!(pending.await.unwrap().0, StatusCode::OK);
     assert_eq!(files_holding(w.a.dir.path(), &format!("UPSTREAM{}", "C".repeat(48))), Vec::<std::path::PathBuf>::new());
 }
+
+/// A hello that reports a gateway running on the machine (listening on its tailnet too).
+fn hello_hosting(n: u8) -> MachineInfo {
+    let mut v = serde_json::to_value(hello(n)).unwrap();
+    v["settings"] = json!({
+        "set": {},
+        "base": { "worktree_dir": "/w", "branch_prefix": "roll", "pull_every": 60, "max_depth": 3, "max_children": 6 },
+        "providers": [],
+        "config_path": "/c/config.toml",
+        "gateway": {
+            "settings": { "enabled": true, "port": 8790, "listen": ["100.64.0.10"], "upstreams": [{ "id": "anthropic", "name": "Anthropic", "kind": "anthropic" }] },
+            "keys": [{ "upstream": "anthropic", "key": "sealed" }],
+            "run": { "state": "running", "addresses": ["127.0.0.1:8790"], "since": 1 }
+        }
+    });
+    serde_json::from_value(v).unwrap()
+}
+
+/// The next command a daemon gets, past any other frame.
+async fn next_command(d: &mut Daemon) -> (String, Command) {
+    loop {
+        match d.recv().await {
+            Some(RelayFrame::Command { id, command, .. }) => return (id, *command),
+            Some(_) => continue,
+            None => panic!("the link closed"),
+        }
+    }
+}
+
+/// Moving the gateway (`POST …/gateway/move`, docs/code/gateway.md "Moving it"): only the owner
+/// moves it, and `gateway.export`/`gateway.import` never go through `…/commands`. The old machine
+/// gets the new machine's seal key from the new machine's own hello; its box reaches the new
+/// machine unchanged, with the same settings minus the old machine's listen addresses. Until the
+/// new machine takes it in, a failure changes nothing (and the new machine drops what it took).
+/// Then the plan names the new machine without URLs, members join again through roll, and the old
+/// machine forgets the gateway, at its next hello when it can't now. No box is kept anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_passes_the_sealed_box_from_machine_to_machine() {
+    let w = Arc::new(world().await);
+    let base = "/v1/code/agents/acme/gateway";
+    let (old, old_token) = w.machine("studio").await;
+    let (new, new_token) = w.machine("box").await;
+    let (member, member_token) = w.machine("laptop").await;
+    let mut h = connect(&w.url, &old_token, hello_hosting(1)).await;
+    let mut n = connect(&w.url, &new_token, hello(2)).await;
+    let mut m = connect(&w.url, &member_token, hello(3)).await;
+    assert_eq!(w.req("PUT", base, Some(plan(&old, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let pending = {
+        let w = w.clone();
+        let body = json!({ "machine": member });
+        tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/members", Some(body), &w.owner).await })
+    };
+    let (id, _) = next_command(&mut h).await;
+    let first = IssuedClient { client: GatewayClient { id: "gwc_0000000000000001".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 1 }, sealed: sealed_box("OLD") };
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(first) }).await;
+    let (id, _) = next_command(&mut m).await;
+    m.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+
+    // Only the owner, only to another machine of theirs, and never through `…/commands`.
+    let to = json!({ "to": new });
+    let path = format!("{base}/move");
+    assert_eq!(w.req("POST", &path, Some(to.clone()), &w.agent).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.req("POST", &path, Some(json!({ "to": old })), &w.owner).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.req("POST", &path, Some(json!({ "to": "mch_nope" })), &w.owner).await.0, StatusCode::NOT_FOUND);
+    let commands = format!("/v1/code/agents/acme/machines/{old}/commands");
+    let export = json!({ "id": "x1", "command": { "type": "gateway.export", "move_id": "gwm_0000000000000001", "seal_key": seal_key(9) } });
+    assert_eq!(w.req("POST", &commands, Some(export), &w.owner).await.0, StatusCode::FORBIDDEN);
+    let import = json!({ "id": "x2", "command": { "type": "gateway.import", "move_id": "gwm_0000000000000001", "settings": { "enabled": true }, "sealed": sealed_box("X") } });
+    assert_eq!(w.req("POST", &format!("/v1/code/agents/acme/machines/{new}/commands"), Some(import), &w.owner).await.0, StatusCode::FORBIDDEN);
+
+    let start = |w: &Arc<World>| {
+        let (w, path, body) = (w.clone(), path.clone(), to.clone());
+        tokio::spawn(async move { w.req("POST", &path, Some(body), &w.owner).await })
+    };
+    let fail = |message: &str| Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Invalid, message: message.into() });
+
+    // The old machine can't export: nothing happened.
+    let pending = start(&w);
+    let (id, c) = next_command(&mut h).await;
+    let Command::GatewayExport { move_id, seal_key: sealed_to } = c else { panic!("not gateway.export: {c:?}") };
+    assert_eq!(sealed_to, seal_key(2), "sealed to the new machine's own key");
+    assert!(move_id.starts_with("gwm_"));
+    h.send(&DaemonFrame::Reply { id, result: fail("no") }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::BAD_REQUEST);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(200), n.recv()).await.is_err(), "the new machine got nothing");
+
+    // The new machine refuses the box: it drops what it took; the plan stays.
+    let pending = start(&w);
+    let (id, _) = next_command(&mut h).await;
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayExported { sealed: sealed_box("TRY") } }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert!(matches!(c, Command::GatewayImport { .. }), "{c:?}");
+    n.send(&DaemonFrame::Reply { id, result: fail("the gateway's box: not for this machine") }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert_eq!(c, Command::GatewayRemove {});
+    n.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let (s, v) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (_, p) = w.req("GET", base, None, &w.owner).await;
+    assert_eq!((p["host"].as_str(), p["members"][0]["client"].as_str()), (Some(old.as_str()), Some("gwc_0000000000000001")), "{p}");
+
+    // Moved.
+    let pending = start(&w);
+    let (id, c) = next_command(&mut h).await;
+    let Command::GatewayExport { move_id, .. } = c else { panic!("not gateway.export: {c:?}") };
+    let moving = sealed_box("MOVE");
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayExported { sealed: moving.clone() } }).await;
+    let (id, c) = next_command(&mut n).await;
+    let Command::GatewayImport { move_id: imported_id, settings, sealed } = c else { panic!("not gateway.import: {c:?}") };
+    assert_eq!((imported_id, sealed), (move_id, moving), "the box passes unchanged, for the same move");
+    assert_eq!((settings.port, settings.listen.len(), settings.upstreams.len()), (8790, 0, 1), "the same settings, not the old machine's addresses");
+    let left = vec![agent_proto::MoveLeft { what: "Claude (ada@example.com)".into(), why: "signed out: sign in again".into() }];
+    n.send(&DaemonFrame::Reply { id, result: Reply::GatewayImported(agent_proto::GatewayImported { accounts: 1, keys: 1, left: left.clone() }) }).await;
+    // The member joins again, through roll: its forwarded port, then its key from the new machine.
+    let (id, c) = next_command(&mut m).await;
+    assert!(matches!(c, Command::ForwardListen { target: TunnelTarget::Gateway, .. }), "{c:?}");
+    m.send(&DaemonFrame::Reply { id, result: Reply::Forward(ForwardInfo { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, port: 41875, endpoint: Some("roll-gateway".into()) }) }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert!(matches!(&c, Command::GatewayClientIssue { machine: Some(x), seal_key: k, .. } if x.0 == member && *k == seal_key(3)), "{c:?}");
+    let second = IssuedClient { client: GatewayClient { id: "gwc_0000000000000002".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 2 }, sealed: sealed_box("NEW") };
+    n.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(second) }).await;
+    let (id, c) = next_command(&mut m).await;
+    assert!(matches!(&c, Command::EndpointSet { endpoint, .. } if endpoint.base_url == "http://127.0.0.1:41875"), "{c:?}");
+    m.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    // The old machine doesn't answer its `gateway.remove`: it forgets the gateway at its next hello.
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayRemove {});
+    h.send(&DaemonFrame::Reply { id, result: Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Timeout, message: "busy".into() }) }).await;
+    let (s, v) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["plan"]["host"].as_str(), v["plan"]["urls"].as_array(), v["wiped"].as_bool()), (Some(new.as_str()), None, Some(false)), "{v}");
+    assert_eq!((v["plan"]["members"][0]["client"].as_str(), v["plan"]["members"][0]["relay"].as_bool()), (Some("gwc_0000000000000002"), Some(true)), "{v}");
+    assert_eq!(v["left"][0]["what"], "Claude (ada@example.com)");
+    assert_eq!(w.req("POST", &path, Some(to.clone()), &w.owner).await.0, StatusCode::BAD_REQUEST, "it's there already");
+
+    drop(h);
+    let mut h = connect(&w.url, &old_token, hello_hosting(1)).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayRemove {}, "forgotten as it connects");
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    // Once.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let n: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM agent_gateway_retired", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap();
+        if n == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "still to forget");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(h);
+    let mut h = connect(&w.url, &old_token, hello(1)).await;
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(300), h.recv()).await.is_err(), "forgotten once");
+
+    for tag in ["TRY", "MOVE", "NEW"] {
+        let ct = format!("{tag}{}", "C".repeat(48));
+        assert_eq!(files_holding(w.a.dir.path(), &ct), Vec::<std::path::PathBuf>::new(), "{tag}");
+    }
+}

@@ -56,6 +56,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/gateway", get(super::gateway::get_plan).put(super::gateway::put_plan).delete(super::gateway::delete_plan))
         .route("/v1/code/agents/{owner}/gateway/members", post(super::gateway::join))
         .route("/v1/code/agents/{owner}/gateway/members/{machine}", delete(super::gateway::leave))
+        .route("/v1/code/agents/{owner}/gateway/move", post(super::gateway::move_gateway))
         .route("/v1/code/agents/{owner}/threads/{thread}/shares", post(share::create))
         .route("/v1/code/agents/{owner}/shares", get(share::list))
         .route("/v1/code/agents/{owner}/shares/{id}", delete(share::revoke))
@@ -685,6 +686,11 @@ async fn command(
         agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
         // The org's pool is managed only through its routes (docs/code/bots.md §8.2).
         c if c.is_pool() => return Err(Error::Forbidden("the pool's commands come from roll's relay only".into())),
+        // A move seals the gateway's sign-ins to a machine's own seal key, never one a caller
+        // names: only the relay's move (`gateway::move_gateway`) sends these.
+        agent_proto::Command::GatewayExport { .. } | agent_proto::Command::GatewayImport { .. } => {
+            return Err(Error::Forbidden("moving the gateway comes from roll's relay only: POST …/gateway/move".into()));
+        }
         c if c.is_relay_only() => return Err(Error::Forbidden("forwarded ports come from roll's relay only".into())),
         agent_proto::Command::GatewayUpstreamKey { .. } => return Err(Error::Forbidden("gateway.upstream_key comes from roll's relay only".into())),
         // The gateway's settings hold no secret; an upstream's key arrives sealed to the host, and

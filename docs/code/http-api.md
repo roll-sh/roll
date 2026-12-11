@@ -1807,6 +1807,18 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+       Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
+       seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
+       settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
+       listen addresses, then the plan names `to` with no URLs and every member joins again (as
+       POST …/members with no `url`), and the old host gets `gateway.remove` (`wiped: false`: it
+       forgets the gateway at its next `hello`). `left`: what `to` couldn't take, by name. Until the
+       plan changes, a failure leaves it as it was and `to` drops what it took in. 400 `to` is the
+       host already; 404 no plan, or `to` isn't one of the owner's live machines; 409 the host is
+       gone or doesn't report its gateway, `to` never said a seal key, or the gateway moved
+       meanwhile; a daemon's failure is answered as for members (400, 409, 503, 422). The commands
+       route refuses `gateway.export` and `gateway.import` (403): only this route sends them.
        Every gateway route is Code::manages: 401 anonymous, 403 agent tokens, review apps and other
        owners; machine tokens are 401.
 

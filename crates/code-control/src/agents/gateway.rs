@@ -14,8 +14,13 @@
 //! - **Leave** (`DELETE …/gateway/members/{machine}`): `endpoint.remove` on the member (best effort:
 //!   it may be gone) and the client revoked on the host (that has to work, or the member stays
 //!   with the error, for the owner to try again).
-//! - **Sandboxes**: with `new_sandboxes`, a sandbox's first `hello` joins it ([`sandbox_hello`],
-//!   spawned from the link, which runs on the node holding the owner's `agents:` lease).
+//! - **Move** (`POST …/gateway/move`, [`move_gateway`]): the host seals its keys and sign-ins to
+//!   the new machine's seal key (`gateway.export`), the relay passes the box on unchanged
+//!   (`gateway.import`), then the plan names the new machine, members join again, and the old host
+//!   forgets it (`gateway.remove`, or at its next `hello`: `agent_gateway_retired`).
+//! - **Hello** ([`member_hello`], spawned from the link, which runs on the node holding the
+//!   owner's `agents:` lease): with `new_sandboxes`, a sandbox's first `hello` joins it; a member a
+//!   move left without a key joins again; a machine the gateway moved away from forgets it.
 //!
 //! Every route is the owner's (`Code::manages`): agent tokens get 403. Commands go through
 //! [`Code::machine_command`] (a sleeping sandbox is woken) as the owner, or as `roll` for a sandbox's
@@ -26,7 +31,7 @@ use super::store::{self, MachineRow};
 use crate::api::Body;
 use crate::{Caller, Code, Error, Result};
 use agent_proto::{
-    Command, EndpointKind, EndpointSpec, ErrorCode, GatewayJoin, GatewayMember, GatewayPlan, KeyChange, MachineId, ProviderId, Reply, TunnelTarget, gateway_limits,
+    Command, EndpointKind, EndpointSpec, ErrorCode, GatewayJoin, GatewayMember, GatewayMove, GatewayMoved, GatewayPlan, KeyChange, MachineId, ProviderId, Reply, TunnelTarget, gateway_limits,
     tunnel_limits,
 };
 use axum::extract::{Path, State};
@@ -41,6 +46,14 @@ CREATE TABLE IF NOT EXISTS agent_gateway_plans (
     json TEXT NOT NULL,
     -- Unix ms.
     updated_at INTEGER NOT NULL
+);
+-- Machines that still hold a gateway the owner moved or removed while they were away: each forgets
+-- it (`gateway.remove`) as it next connects, unless it's the plan's host again by then.
+CREATE TABLE IF NOT EXISTS agent_gateway_retired (
+    machine_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    -- Unix ms.
+    since INTEGER NOT NULL
 );
 "#;
 
@@ -103,13 +116,14 @@ pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path
             next.members = old.members;
         }
         save_on(c, &o.id, &next)?;
+        unretire_on(c, &next.host.0)?;
         Ok(next)
     })?;
     Ok(Json(saved))
 }
 
-/// `DELETE …/gateway`: forget the plan (the host's gateway is removed with `gateway.remove`).
-/// Refused while machines use it.
+/// `DELETE …/gateway`: forget the plan (the host's gateway is removed with `gateway.remove`; a
+/// host that still reports one forgets it as it next connects). Refused while machines use it.
 pub(super) async fn delete_plan(State(code): State<Arc<Code>>, caller: Caller, Path(owner): Path<String>) -> Result<axum::http::StatusCode> {
     let o = manageable(&code, &caller, &owner)?;
     code.db.sql().write(|c| -> Result<()> {
@@ -118,6 +132,7 @@ pub(super) async fn delete_plan(State(code): State<Arc<Code>>, caller: Caller, P
             return Err(Error::Conflict("machines still use the gateway: remove the machines first".into()));
         }
         c.execute("DELETE FROM agent_gateway_plans WHERE owner_id = ?", [&o.id])?;
+        retire_on(c, &o.id, &old.host.0)?;
         Ok(())
     })?;
     code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, None, "the gateway was removed");
@@ -371,33 +386,247 @@ pub(super) async fn leave(State(code): State<Arc<Code>>, caller: Caller, Path((o
     Ok(Json(saved))
 }
 
-/// A sandbox said `hello`: with `new_sandboxes`, it joins the owner's gateway (in the background;
-/// the link never waits on it). Machines that aren't sandboxes, the host itself and machines that
-/// joined are left alone; a join that failed is tried again at the sandbox's next `hello`.
-pub(crate) fn sandbox_hello(code: &Arc<Code>, machine: &MachineRow) {
-    if machine.sandbox.is_none() {
-        return;
-    }
-    let p = match plan(code.db.sql(), &machine.owner_id) {
-        Ok(Some(p)) => p,
-        Ok(None) => return,
+/// A machine connected (in the background; the link never waits on it):
+///
+/// - a gateway the owner moved away or removed while it was away is forgotten here
+///   (`gateway.remove`), unless it's the plan's host again;
+/// - a member without a key (a join that didn't finish: it was offline when the gateway moved, or
+///   joining failed) joins again, with the providers it had;
+/// - with `new_sandboxes`, a sandbox that isn't a member yet joins.
+///
+/// Every other machine, and members that have their key, are left alone.
+pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
+    let db = code.db.sql();
+    let p = match plan(db, &machine.owner_id) {
+        Ok(p) => p,
         Err(e) => return tracing::warn!(machine = %machine.id, error = %e, "reading the owner's gateway"),
     };
-    if !p.new_sandboxes || p.host.0 == machine.id || p.member(&MachineId(machine.id.clone())).is_some_and(|m| m.client.is_some()) {
+    let retired = match db.query_row("SELECT 1 FROM agent_gateway_retired WHERE machine_id = ?", [&machine.id], |r| r.get::<_, i64>(0)).optional() {
+        Ok(r) => r.is_some(),
+        Err(e) => return tracing::warn!(machine = %machine.id, error = %e, "reading the gateways to forget"),
+    };
+    let hosts = p.as_ref().is_some_and(|p| p.host.0 == machine.id);
+    let join = p.as_ref().and_then(|p| match p.member(&MachineId(machine.id.clone())) {
+        Some(m) if m.client.is_none() => Some(m.providers.clone()),
+        Some(_) => None,
+        None if machine.sandbox.is_some() && p.new_sandboxes && !hosts => Some(Vec::new()),
+        None => None,
+    });
+    if !retired && join.is_none() {
         return;
     }
     let (code, id, owner_id) = (code.clone(), machine.id.clone(), machine.owner_id.clone());
     tokio::spawn(async move {
-        // The row as this hello left it (its seal key and providers).
+        // The row as this hello left it (its seal key, providers and gateway).
         let m = match store::machine(code.db.sql(), &id) {
             Ok(Some(m)) if !m.revoked => m,
             _ => return,
         };
-        match join_machine(&code, &owner_id, &m, None, Vec::new(), RELAY).await {
-            Ok(_) => tracing::info!(machine = %id, "a new sandbox joined the gateway"),
-            Err(e) => tracing::info!(machine = %id, error = %e, "a new sandbox didn't join the gateway"),
+        if retired {
+            let holds = m.info.as_ref().and_then(|i| i.settings.as_ref()).is_some_and(|s| s.gateway.is_some());
+            let forgot = if hosts || !holds {
+                true
+            } else {
+                let remove = Command::GatewayRemove {};
+                match code.machine_command(&m, format!("gw-forget-{id}-{}", super::api::random_hex(6)), RELAY.into(), remove, None).await {
+                    Reply::Ok => {
+                        tracing::info!(machine = %id, "a machine forgot the gateway that moved away from it");
+                        true
+                    }
+                    other => {
+                        tracing::info!(machine = %id, reply = ?other, "a machine didn't forget its old gateway yet");
+                        false
+                    }
+                }
+            };
+            if forgot && let Err(e) = code.db.sql().write(|c| unretire_on(c, &id)) {
+                tracing::warn!(machine = %id, error = %e, "noting a gateway forgotten");
+            }
+        }
+        let Some(providers) = join else { return };
+        match join_machine(&code, &owner_id, &m, None, providers, RELAY).await {
+            Ok(_) => tracing::info!(machine = %id, "a machine joined the gateway as it connected"),
+            Err(e) => tracing::info!(machine = %id, error = %e, "a machine didn't join the gateway as it connected"),
         }
     });
+}
+
+/// `POST …/gateway/move GatewayMove` → [`GatewayMoved`]: the gateway runs on `to` from now on,
+/// with everything it held (docs/code/gateway.md, "Moving it"):
+///
+/// 1. `to`'s `roll://` upstream keys are bound to the caller, as `gateway.configure` binds them.
+/// 2. The gateway's machine seals its upstreams' keys and its accounts' sign-ins to `to`'s seal
+///    key, read from `to`'s own `hello` and never from the caller (`gateway.export`), and the
+///    relay passes the box on unchanged in `gateway.import`, the same settings with it (without
+///    the old machine's listen addresses). Only ciphertext crosses the relay, in memory.
+/// 3. Once `to` took it in, the plan names `to`, without URLs (they were the old machine's
+///    network), and every member joins again: through roll where it can't reach `to` otherwise,
+///    and `to` itself on loopback. One that can't now (offline) joins as it next connects.
+/// 4. The old machine forgets the gateway (`gateway.remove`), or as it next connects when it's
+///    away: two machines never keep using one sign-in.
+///
+/// Until 3, a failure leaves everything as it was: the old machine keeps serving, and `to` drops
+/// what it took in.
+pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, ext: axum::http::Extensions, Path(owner): Path<String>, Body(b): Body) -> Result<Json<GatewayMoved>> {
+    let o = manageable(&code, &caller, &owner)?;
+    let want: GatewayMove = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid move: {e}")))?;
+    let db = code.db.sql();
+    let p = plan(db, &o.id)?.ok_or_else(no_plan)?;
+    let to = live_machine(&code, &o, &want.to.0)?;
+    if p.host.0 == to.id {
+        return Err(Error::Invalid(format!("the gateway runs on {} already", to.name)));
+    }
+    let from = match store::machine(db, &p.host.0)? {
+        Some(h) if h.owner_id == o.id && !h.revoked => h,
+        _ => return Err(Error::Conflict("the gateway's machine is gone, and its accounts and keys with it: remove model access and set it up again".into())),
+    };
+    let Some(seal_key) = to.info.as_ref().and_then(|i| i.seal_key.clone()) else {
+        return Err(Error::Conflict(format!("{} hasn't connected with a roll that seals keys yet: update roll there and start it", to.name)));
+    };
+    let reported = |m: &MachineRow| m.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()).map(|g| g.settings.clone());
+    let Some(mut settings) = reported(&from) else {
+        return Err(Error::Conflict(format!("{} doesn't report its gateway: start roll there, then move it", from.name)));
+    };
+    // Listen addresses are the old machine's own (its tailnet, its LAN).
+    settings.listen.clear();
+    let settings = settings.check().map_err(Error::Invalid)?;
+    let had_gateway = reported(&to).is_some();
+    let by = sender(&caller);
+    let asker = crate::SecretsAsker::of(&ext);
+    let move_id = format!("gwm_{}", super::api::random_hex(8));
+
+    // 1. and 2.
+    super::endpoint_refs::bind_upstreams(&code, &o, &to, Some(&settings), &asker).await?;
+    let export = Command::GatewayExport { move_id: move_id.clone(), seal_key };
+    let sealed = match code.machine_command(&from, format!("{move_id}-export"), by.clone(), export, None).await {
+        Reply::GatewayExported { sealed } => sealed,
+        other => {
+            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, false).await;
+            return Err(command_error(&from.name, other));
+        }
+    };
+    let import = Command::GatewayImport { move_id: move_id.clone(), settings: Box::new(settings), sealed };
+    let imported = match code.machine_command(&to, format!("{move_id}-import"), by.clone(), import, None).await {
+        Reply::GatewayImported(i) => i,
+        other => {
+            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+            return Err(command_error(&to.name, other));
+        }
+    };
+
+    // 3.
+    let switched = db.write(|c| -> Result<GatewayPlan> {
+        let Some(mut p) = plan_on(c, &o.id)? else { return Err(no_plan()) };
+        if p.host.0 != from.id {
+            return Err(Error::Conflict("the gateway moved meanwhile".into()));
+        }
+        p.host = MachineId(to.id.clone());
+        p.urls.clear();
+        // The notice names the machine requests go out from: choosing it is reading it.
+        p.acknowledged_at = now();
+        p.updated_at = now();
+        let mut kept = Vec::with_capacity(p.members.len());
+        for mut m in std::mem::take(&mut p.members) {
+            let live: Option<String> = c.query_row("SELECT id FROM agent_machines WHERE id = ? AND owner_id = ? AND revoked_at IS NULL", params![m.machine.0, o.id], |r| r.get(0)).optional()?;
+            if live.is_some() {
+                // Its key was the old machine's.
+                m.client = None;
+                m.error = None;
+                kept.push(m);
+            }
+        }
+        p.members = kept;
+        save_on(c, &o.id, &p)?;
+        unretire_on(c, &to.id)?;
+        Ok(p)
+    });
+    let switched = match switched {
+        Ok(p) => p,
+        Err(e) => {
+            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+            return Err(e);
+        }
+    };
+    // Streams through roll went to the old machine; members open them again to the new one.
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, None, "the gateway moved to another machine");
+    // The gateway's own machine first (it reaches it on loopback), then the rest by name.
+    let mut members = switched.members.clone();
+    members.sort_by_key(|m| m.machine.0 != to.id);
+    for m in members {
+        let Some(row) = store::machine(db, &m.machine.0)?.filter(|r| r.owner_id == o.id && !r.revoked) else { continue };
+        if let Err(e) = join_machine(&code, &o.id, &row, None, m.providers.clone(), &by).await {
+            tracing::info!(machine = %row.id, error = %e, "a machine didn't join the moved gateway now: it joins as it next connects");
+        }
+        if m.relay && row.id == to.id {
+            // It reaches the gateway on loopback now.
+            close_forward(&code, &row, &by, &move_id).await;
+        }
+    }
+
+    // 4.
+    let wiped = match code.machine_command(&from, format!("{move_id}-retire"), by.clone(), Command::GatewayRemove {}, None).await {
+        Reply::Ok => true,
+        other => {
+            tracing::info!(machine = %from.id, reply = ?other, "the gateway's old machine forgets it as it next connects");
+            db.write(|c| retire_on(c, &o.id, &from.id))?;
+            false
+        }
+    };
+    if let Err(e) = super::endpoint_refs::bind_upstreams(&code, &o, &from, None, &asker).await {
+        tracing::warn!(machine = %from.id, error = %e, "unbinding the old gateway machine's roll:// keys");
+    }
+    let plan = plan(db, &o.id)?.unwrap_or(switched);
+    Ok(Json(GatewayMoved { plan, left: imported.left, wiped }))
+}
+
+/// A move that didn't happen: `to` drops what it took in when it had no gateway of its own before
+/// (as it next connects, when it doesn't answer now), and its `roll://` keys are unbound.
+#[allow(clippy::too_many_arguments)]
+async fn undo_import(code: &Code, o: &crate::model::Owner, to: &MachineRow, had_gateway: bool, by: &str, move_id: &str, asker: &crate::SecretsAsker, sent: bool) {
+    if sent && !had_gateway {
+        match code.machine_command(to, format!("{move_id}-undo"), by.to_string(), Command::GatewayRemove {}, None).await {
+            Reply::Ok => {}
+            other => {
+                tracing::info!(machine = %to.id, reply = ?other, "a machine a move didn't finish on forgets the gateway as it next connects");
+                if let Err(e) = code.db.sql().write(|c| retire_on(c, &o.id, &to.id)) {
+                    tracing::warn!(machine = %to.id, error = %e, "noting a gateway to forget");
+                }
+            }
+        }
+    }
+    if let Err(e) = super::endpoint_refs::bind_upstreams(code, o, to, None, asker).await {
+        tracing::warn!(machine = %to.id, error = %e, "unbinding a move's roll:// keys");
+    }
+}
+
+/// A daemon's refusal as the move's answer, naming the machine.
+fn command_error(who: &str, reply: Reply) -> Error {
+    match reply {
+        Reply::Error(e) => {
+            let why = format!("{who}: {}", e.message);
+            match e.code {
+                ErrorCode::Invalid => Error::Invalid(why),
+                ErrorCode::NotFound | ErrorCode::Conflict => Error::Conflict(why),
+                ErrorCode::MachineOffline | ErrorCode::Timeout => Error::Unavailable(why),
+                ErrorCode::Provider | ErrorCode::Internal => Error::Unprocessable(why),
+            }
+        }
+        other => Error::Unprocessable(format!("{who}: unexpected answer {}", serde_json::to_value(&other).map(|v| v["type"].to_string()).unwrap_or_default())),
+    }
+}
+
+/// `machine` forgets its gateway as it next connects ([`member_hello`]).
+fn retire_on(c: &code_sql::Conn<'_>, owner_id: &str, machine: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO agent_gateway_retired (machine_id, owner_id, since) VALUES (?, ?, ?) ON CONFLICT (machine_id) DO UPDATE SET owner_id = excluded.owner_id, since = excluded.since",
+        params![machine, owner_id, now() as i64],
+    )?;
+    Ok(())
+}
+
+fn unretire_on(c: &code_sql::Conn<'_>, machine: &str) -> Result<()> {
+    c.execute("DELETE FROM agent_gateway_retired WHERE machine_id = ?", [machine])?;
+    Ok(())
 }
 
 /// `http(s)://` to `localhost`, `127.x.x.x` or `[::1]`.

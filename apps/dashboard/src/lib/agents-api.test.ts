@@ -31,6 +31,8 @@ import {
   type StreamEvent,
   endpointProfileD,
   gatewayJoinD,
+  gatewayMoveD,
+  gatewayMovedD,
   gatewayPlanD,
 } from "./agents-api";
 import { httpTransport } from "./agents-client";
@@ -47,6 +49,8 @@ const decoders: Record<string, Decoder<unknown>> = {
   "device_logins.json": deviceLoginD,
   "endpoint_profiles.json": endpointProfileD,
   "gateway_joins.json": gatewayJoinD,
+  "gateway_moved.json": gatewayMovedD,
+  "gateway_moves.json": gatewayMoveD,
   "gateway_plans.json": gatewayPlanD,
   "entities.json": entityD,
   "login_polls.json": loginPollD,
@@ -155,6 +159,9 @@ describe("agent-proto fixtures", () => {
       "gateway.signin.status": true,
       "gateway.signin.cancel": true,
       "gateway.account.remove": true,
+      "gateway.restart": true,
+      "gateway.export": true,
+      "gateway.import": true,
       "pool.setup": true,
       "pool.settings": true,
       "pool.status": true,

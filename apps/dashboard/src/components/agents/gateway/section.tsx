@@ -8,10 +8,10 @@
  * daemon checks them; the host's `hello` (`MachineConfig.gateway`) is the truth shown.
  */
 
-import { ChevronRight, Network, Plus, RefreshCw, X } from "lucide-react";
+import { ArrowRightLeft, ChevronRight, Network, Plus, RefreshCw, RotateCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { GATEWAY_PORT, GATEWAY_RETENTION, reachable, type GatewaySettings, type GatewayStatus, type UpstreamCheck, type UpstreamSpec } from "@/lib/agents-api";
-import { checkSettings, gatewayOn, isIPv4, isIPv6, listNames, type GatewayCommands } from "@/lib/agents-gateway";
+import { checkSettings, gatewayOn, isIPv4, isIPv6, type GatewayCommands } from "@/lib/agents-gateway";
 import { setAgentsView } from "@/lib/agents-surface";
 import { MachineIcon } from "../identity";
 import { SettingRow, SettingsSection, TextField, type Setting } from "../settings-ui";
@@ -20,13 +20,14 @@ import { useAgents } from "../use-agents";
 import { RequestLog } from "./log";
 import { MembersList } from "./members";
 import { RoutesList } from "./routes";
-import { dangerBtn, iconBtn, message, Problem, RunState, smallBtn, useGatewayPlan, usePoll, useVisible } from "./shared";
+import { gatewayEntries, ManageLine, useGatewayManage } from "./manage";
+import { Menu } from "../menu";
+import { message, Problem, RunState, smallBtn, useGatewayPlan, usePoll, useVisible } from "./shared";
 import { UpstreamEditor, UpstreamItem } from "./upstreams";
 import { UsageCharts } from "./usage";
 import { Addresses, type Address } from "./addresses";
 import { OneClickLine, ProviderList, useOneClick } from "../model-access";
 import { ONE_CLICK_LINE } from "@/lib/model-access";
-import { useEscapeLayer } from "../escape-layers";
 import { Connecting } from "../../ui";
 
 const TERMS = ["gateway", "model gateway", "proxy", "cliproxy", "litellm", "upstream", "api key", "failover", "route", "alias", "usage", "cost", "log", "anthropic", "openai", "bedrock", "vertex", "azure", "openrouter"];
@@ -117,9 +118,14 @@ function GatewayRows({ g, onSetup }: { g: ReturnType<typeof useGatewayPlan>; onS
   const [checks, setChecks] = useState<Map<string, UpstreamCheck | "busy">>(new Map());
   const [editing, setEditing] = useState<{ at: number | "new"; key?: boolean } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const [asking, setAsking] = useState(false);
-  useEscapeLayer(asking, () => setAsking(false));
-  const [removing, setRemoving] = useState(false);
+  // Moving, restarting and removing: the card's menu's, run quietly with one line (`useGatewayManage`).
+  const manage = useGatewayManage();
+  const managing = manage.state.phase === "busy";
+  const wasManaging = useRef(managing);
+  useEffect(() => {
+    if (wasManaging.current && !managing) void g.reload();
+    wasManaging.current = managing;
+  }, [managing, g]);
   const box = useRef<HTMLDivElement>(null);
   const visible = useVisible(box);
   usePoll(visible && live, 15_000, async () => {
@@ -207,23 +213,6 @@ function GatewayRows({ g, onSetup }: { g: ReturnType<typeof useGatewayPlan>; onS
     if (refused) return setProblem(refused);
     await savePlan({ urls: next.map(({ label, url }) => ({ label, url })) });
   };
-  const removeAll = async () => {
-    if (!services?.gateway) return;
-    setRemoving(true);
-    setProblem(null);
-    try {
-      for (const m of plan.members ?? []) await services.gateway.leave(owner, m.machine);
-      if (gw && live) await gw.remove();
-      await services.gateway.remove(owner);
-      g.setPlan(null);
-    } catch (e) {
-      setProblem(message(e));
-      await g.reload();
-    } finally {
-      setRemoving(false);
-    }
-  };
-
   const offline = !host ? "The gateway's computer was removed from roll." : !reachable(host) ? `${host.name} is offline: the machines that use it can't reach their models${plan.fallback ? " and use their own logins or keys" : ""} until it's back.` : null;
   const port = settings?.port ?? GATEWAY_PORT;
 
@@ -236,6 +225,19 @@ function GatewayRows({ g, onSetup }: { g: ReturnType<typeof useGatewayPlan>; onS
           <>
             <button type="button" disabled={!live || [...checks.values()].includes("busy")} onClick={() => void checkOne()} className={smallBtn} title="Ask each upstream for its models now (never generates)">
               <RefreshCw className={cn("size-3.5", [...checks.values()].includes("busy") && "animate-spin motion-reduce:animate-none")} /> Check upstreams
+            </button>
+            <Menu
+              label="Move the gateway to…"
+              triggerClassName={smallBtn}
+              trigger={
+                <>
+                  <ArrowRightLeft className="size-3.5" /> Move to…
+                </>
+              }
+              items={gatewayEntries(manage, plan, host, g.machines, false)[0].items!.map((t) => ({ ...t, disabled: t.disabled || managing }))}
+            />
+            <button type="button" disabled={!live || managing} onClick={manage.restart} className={smallBtn} title="Stop it and start it again with its accounts, keys and machines">
+              <RotateCw className="size-3.5" /> Restart
             </button>
             <label className="flex items-center gap-2 text-[12px] text-muted">
               {settings?.enabled ? "Serving" : "Off"}
@@ -267,6 +269,7 @@ function GatewayRows({ g, onSetup }: { g: ReturnType<typeof useGatewayPlan>; onS
           </p>
         )}
         <OneClickLine className="mt-2" />
+        <ManageLine className="mt-2" />
       </SettingRow>
       {problem && (
         <div className="px-3.5 py-2">
@@ -369,23 +372,9 @@ function GatewayRows({ g, onSetup }: { g: ReturnType<typeof useGatewayPlan>; onS
             <p className="text-[11.5px] text-subtle">Fallback applies when a machine's agent starts; a running session keeps what it started with.</p>
           )}
           <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            {asking ? (
-              <>
-                <span className="min-w-0 flex-1 text-[12px] text-muted">
-                  Remove the gateway? {listNames((plan.members ?? []).map((m) => machineName(m.machine))) || "No machine"} stop{(plan.members ?? []).length === 1 ? "s" : ""} using it, their keys are revoked, and {host?.name ?? "its computer"} forgets its upstreams' keys, usage and log. A provider that was on another endpoint before goes back to it.
-                </span>
-                <button type="button" disabled={removing} onClick={() => void removeAll()} className={dangerBtn}>
-                  {removing ? <span className="shimmer">Removing…</span> : "Remove the gateway"}
-                </button>
-                <button type="button" onClick={() => setAsking(false)} className={iconBtn} aria-label="Keep it">
-                  <X className="size-3.5" />
-                </button>
-              </>
-            ) : (
-              <button type="button" onClick={() => setAsking(true)} className="h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted hover:text-danger">
-                Remove the gateway…
-              </button>
-            )}
+            <button type="button" disabled={managing} onClick={manage.remove} className="h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted hover:text-danger disabled:opacity-50">
+              Remove model access…
+            </button>
           </div>
         </div>
       </SettingRow>

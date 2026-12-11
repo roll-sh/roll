@@ -51,6 +51,11 @@ pub mod gateway_limits {
     pub const USAGE_ROWS: usize = 5000;
     /// The members' endpoint id (`EndpointSpec::id`) on every machine that uses the gateway.
     pub const ENDPOINT_ID: &str = "roll-gateway";
+    /// A move's box (`gateway.export` → `gateway.import`), base64url: every upstream key and
+    /// account sign-in at once.
+    pub const MOVE_SEALED: usize = 2 << 20;
+    /// A move's id (`gwm_` and hex).
+    pub const MOVE_ID: usize = 64;
 }
 
 /// The associated data an upstream's key is sealed with (`gateway.key`), so a box made for one
@@ -63,6 +68,27 @@ pub fn upstream_key_context(upstream: &str) -> String {
 /// (`gateway.upstream_key`): not [`upstream_key_context`], so one never opens as the other.
 pub fn upstream_ref_context(upstream: &str) -> String {
     format!("roll-gateway-upstream-ref:{upstream}")
+}
+
+/// The associated data a move's box is sealed with (`gateway.export` on the gateway's machine,
+/// `gateway.import` on the one it moves to): it opens only on the machine it was sealed to, and
+/// only for that move, never as any other key.
+pub fn move_context(move_id: &str) -> String {
+    format!("roll-gateway-move:{move_id}")
+}
+
+/// A move's id: 1 to [`gateway_limits::MOVE_ID`] of `a-z`, `0-9` and `_`.
+pub fn check_move_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > gateway_limits::MOVE_ID || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return Err(format!("a move's id is 1 to {} of a-z, 0-9 and _", gateway_limits::MOVE_ID));
+    }
+    Ok(())
+}
+
+/// A move's box: its shape, at most [`gateway_limits::MOVE_SEALED`] (only its recipient can tell
+/// whether it opens).
+pub fn check_move_box(sealed: &SealedSecret) -> Result<(), String> {
+    roll_seal::Sealed::from(sealed).check_shape(gateway_limits::MOVE_SEALED).map(|_| ()).map_err(|_| "a move's box isn't a roll-seal-v1 or roll-seal-v2-p256 box of at most 2 MiB".into())
 }
 
 /// An API a request or an upstream speaks.
@@ -1067,6 +1093,41 @@ pub struct GatewayJoin {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ProviderId>,
+}
+
+/// Something a move couldn't carry, and why (docs/code/gateway.md, "Moving it"): a signed-out
+/// account, a 1Password key the new machine can't read. Names and reasons only, never a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveLeft {
+    /// "Claude (ada@example.com)", "Amazon Bedrock's key".
+    pub what: String,
+    pub why: String,
+}
+
+/// `gateway.import`'s answer: how many accounts and upstream keys the new machine took, and what
+/// it couldn't (the old machine's `left` too).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayImported {
+    pub accounts: u32,
+    pub keys: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<MoveLeft>,
+}
+
+/// `POST …/gateway/move`: run the gateway on another of the owner's machines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMove {
+    pub to: MachineId,
+}
+
+/// The move's answer: the plan on its new machine, what couldn't move, and whether the old
+/// machine forgot its copy (`false`: it was away, and forgets it as it next connects).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMoved {
+    pub plan: GatewayPlan,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<MoveLeft>,
+    pub wiped: bool,
 }
 
 /// The gateway commands' key changes for upstreams reuse the endpoints' [`KeyChange`].

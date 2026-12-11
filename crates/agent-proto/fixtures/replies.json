@@ -356,6 +356,35 @@
     "truncated": true
   },
   {
+    "type": "gateway_exported",
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    }
+  },
+  {
+    "type": "gateway_imported",
+    "accounts": 2,
+    "keys": 1,
+    "left": [
+      {
+        "what": "Claude (ada@example.com)",
+        "why": "signed out: sign in again"
+      },
+      {
+        "what": "Amazon Bedrock's key",
+        "why": "a 1Password reference the new machine couldn't read: op isn't signed in"
+      }
+    ]
+  },
+  {
+    "type": "gateway_imported",
+    "accounts": 0,
+    "keys": 0
+  },
+  {
     "type": "pool_status",
     "running": true,
     "version": "v8.4.2",

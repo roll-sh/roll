@@ -118,8 +118,9 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
         _ => machine.seq,
     };
     let welcome = RelayFrame::Welcome { machine: MachineId(machine.id.clone()), owner: owner.name.clone(), resume_from };
-    // A new sandbox joins the owner's gateway when the owner said so (in the background).
-    super::gateway::sandbox_hello(&code, &machine);
+    // The owner's gateway: a new sandbox joins when the owner said so, a member a move left
+    // without a key joins again, an old gateway is forgotten (in the background).
+    super::gateway::member_hello(&code, &machine);
     // Endpoints with a `roll://` key get it sealed after each hello, while this link is up.
     let (hellos, heard_hello) = tokio::sync::watch::channel(Some(info));
     let ended = if socket.send(text(&welcome)).await.is_ok() {
