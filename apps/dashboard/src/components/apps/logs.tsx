@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { appsApi, followLog, type LogLine, atLeast, type LogLevel } from "@/lib/apps-api";
+import { noticeFailed, showNotice } from "@/lib/notice";
 import { matchesTerms, splitFilter, wordsMatch } from "@/lib/log-where";
 import { btn } from "../ui";
 import { LogBar, LogView } from "./shared";
@@ -333,13 +334,22 @@ export function RuntimeLogs({
         onContext={found && (found.q || found.where || found.by) ? (l) => void read({ before: l.t + 30_000 }) : undefined}
         onGroup={onGroup}
         onBlock={async (ip) => {
-          // First in the list (the first match decides), unless a rule denies it already.
-          const now = await appsApi.environment(service, env);
-          const rules = now.firewall ?? [];
-          // Addresses are kept as networks (`a.b.c.d/32`).
-          const as = [ip, `${ip}/32`, `${ip}/128`];
-          if (rules.some((r) => r.action === "deny" && r.ips?.some((n) => as.includes(n)) && !r.path && !r.methods?.length)) return;
-          await appsApi.putEnvironment(service, env, { firewall: [{ action: "deny", ips: [ip] }, ...rules] });
+          try {
+            // First in the list (the first match decides), unless a rule denies it already.
+            const now = await appsApi.environment(service, env);
+            const rules = now.firewall ?? [];
+            // Addresses are kept as networks (`a.b.c.d/32`).
+            const as = [ip, `${ip}/32`, `${ip}/128`];
+            if (rules.some((r) => r.action === "deny" && r.ips?.some((n) => as.includes(n)) && !r.path && !r.methods?.length)) return showNotice({ text: `${ip} is blocked in ${env} already.` });
+            await appsApi.putEnvironment(service, env, { firewall: [{ action: "deny", ips: [ip] }, ...rules] });
+            // A rule on production from one click: said, with a way back.
+            showNotice({
+              text: `${ip} is blocked in ${env}: the firewall's first rule now.`,
+              action: { label: "Undo", run: () => void appsApi.putEnvironment(service, env, { firewall: rules }).catch((e) => noticeFailed(`Couldn't unblock ${ip}`, e)) },
+            });
+          } catch (e) {
+            noticeFailed(`Couldn't block ${ip}`, e);
+          }
         }}
         className="h-[min(560px,65svh)]"
         empty={
