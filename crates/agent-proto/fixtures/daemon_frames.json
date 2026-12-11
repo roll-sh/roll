@@ -463,7 +463,8 @@
             "kimi",
             "kimi-ai",
             "xai",
-            "meta"
+            "meta",
+            "gemini-cli"
           ],
           "accounts": [
             {

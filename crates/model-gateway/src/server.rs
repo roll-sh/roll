@@ -654,6 +654,16 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     get("retry-after-ms").map(|ms| Duration::from_millis(ms as u64)).or_else(|| get("retry-after").map(|s| Duration::from_millis((s * 1000.0) as u64)))
 }
 
+/// The wait a Google error names in its body (`RetryInfo`'s `retryDelay`, `"30s"`), when no
+/// header did.
+fn retry_delay(body: &[u8]) -> Option<Duration> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let details = v.pointer("/error/details")?.as_array()?;
+    let delay = details.iter().find_map(|d| d.get("retryDelay").and_then(Value::as_str))?;
+    let secs: f64 = delay.trim().strip_suffix('s')?.parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_millis((secs * 1000.0) as u64))
+}
+
 /// The message of an error body in any of the three shapes.
 fn message_of(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -667,20 +677,23 @@ fn message_of(body: &[u8]) -> String {
 /// Drops reasoning another provider signed from a pass-through body: a thinking block whose
 /// `signature` [`crate::wire`] gave an Anthropic client for an OpenAI reasoning item
 /// (`roll-oai:`), or a reasoning item whose `encrypted_content` it gave a Responses client for
-/// an Anthropic thinking block (`roll-ant:`, `roll-ant-r:`). Either is only valid to the
-/// provider that made it, and a conversation may come back here after a failover.
+/// an Anthropic thinking block (`roll-ant:`, `roll-ant-r:`), or either for a Gemini signature
+/// (`roll-gem:`). Each is only valid to the provider that made it, and a conversation may come
+/// back here after a failover.
 fn drop_foreign_reasoning(format: WireFormat, body: &mut Value) {
     match format {
         WireFormat::Messages => {
             for m in body.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) {
-                    blocks.retain(|b| !(b["type"] == "thinking" && b["signature"].as_str().is_some_and(|s| s.starts_with("roll-oai:"))));
+                    blocks.retain(|b| !(b["type"] == "thinking" && b["signature"].as_str().is_some_and(|s| s.starts_with("roll-oai:") || s.starts_with("roll-gem:"))));
                 }
             }
         }
         WireFormat::Responses => {
             if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
-                items.retain(|i| !(i["type"] == "reasoning" && i["encrypted_content"].as_str().is_some_and(|s| s.starts_with("roll-ant:") || s.starts_with("roll-ant-r:"))));
+                items.retain(|i| {
+                    !(i["type"] == "reasoning" && i["encrypted_content"].as_str().is_some_and(|s| s.starts_with("roll-ant:") || s.starts_with("roll-ant-r:") || s.starts_with("roll-gem:")))
+                });
             }
         }
         WireFormat::Chat => {}
@@ -730,7 +743,7 @@ async fn subscription(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mu
 /// A whole answer from a stream the client didn't ask for (Codex's backend only streams): its
 /// last `response`. Err((rate limited, why)).
 async fn collect_response(resp: reqwest::Response, idle: Duration) -> Result<Vec<u8>, (bool, String)> {
-    let mut reader = Reader::new(resp, Framing::Http, idle);
+    let mut reader = Reader::new(resp, Framing::Http, idle, "");
     let mut read = 0usize;
     while let Some(ev) = reader.next().await.map_err(|e| (false, e))? {
         read += ev.raw.len();
@@ -769,13 +782,16 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     let mut tried = |req: &mut Req, status: u16, error: Option<String>| {
         req.attempts.push(Attempt { upstream: t.upstream.clone(), model: t.model.clone(), status, ms: started.elapsed().as_millis() as u32, error, account: account_id.clone() });
     };
-    let body = if pass {
+    // A Gemini upstream takes Gemini's own request, and answers as Messages (`Framing::Gemini`).
+    let gemini = up.spec.kind == UpstreamKind::Subscription && up.spec.provider.is_some_and(providers::speaks_gemini);
+    let body = if pass && !gemini {
         let mut b = req.body.clone();
         b["model"] = Value::from(t.model.as_str());
         drop_foreign_reasoning(req.format, &mut b);
         b
     } else {
-        match wire::translate_request(req.format, upfmt, req.body.clone(), &t.model) {
+        let translated = if gemini { wire::gemini_request(req.format, &req.body, &t.model) } else { wire::translate_request(req.format, upfmt, req.body.clone(), &t.model) };
+        match translated {
             Ok(b) => b,
             Err(wire::WireError::Invalid(e)) => {
                 tried(req, 0, Some(e.clone()));
@@ -833,8 +849,11 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     if !resp.status().is_success() {
         let wait = retry_after(resp.headers());
         let body = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
+        let wait = wait.or_else(|| retry_delay(&body));
         let why = format!("{}: {status}: {}", up.spec.name, message_of(&body));
-        let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body: Some((upfmt, body)) };
+        // Gemini's error isn't in the shape of the API its answers are read as.
+        let body = (framing != Framing::Gemini).then_some((upfmt, body));
+        let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body };
         if status == 429 {
             match account {
                 // The account cools; the next one may serve.
@@ -893,6 +912,15 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
             Err((false, e)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
         };
+        let body = if framing == Framing::Gemini {
+            let as_messages = serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()).and_then(|v| wire::gemini_to_messages(&v, &req.model).map_err(|e| e.to_string()));
+            match as_messages {
+                Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
+                Err(e) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}'s answer couldn't be read: {e}", up.spec.name)),
+            }
+        } else {
+            body
+        };
         gw.inner.health.success(&t.upstream, now_ms());
         gw.note_attempt(&t.upstream, at, Some(headers_ms));
         tried(req, status, None);
@@ -913,7 +941,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         return Step::Done((StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], out).into_response());
     }
     // A stream: read until its first event, which decides whether this upstream serves.
-    let mut reader = Reader::new(resp, framing, idle);
+    let mut reader = Reader::new(resp, framing, idle, &req.model);
     let mut mode = if pass { Mode::Pass(UsageTap::new(upfmt)) } else { Mode::Translate(Box::new(StreamTranslator::new(upfmt, req.format, &req.model).with_request(&req.body))) };
     let mut first: Vec<Bytes> = Vec::new();
     loop {
@@ -1022,15 +1050,34 @@ struct Reader {
 enum Frames {
     Sse(SseFrames),
     Bedrock(BedrockFrames),
+    /// Gemini's chunks, turned into Messages events as they come.
+    Gemini(SseFrames, Box<wire::GeminiStream>),
+}
+
+/// Messages events as the raw events a Messages upstream would have sent.
+fn as_raw(events: Vec<wire::sse::Event>) -> impl Iterator<Item = RawEvent> {
+    events.into_iter().map(|e| RawEvent { raw: Bytes::from(e.encode()), event: Some(e) })
 }
 
 impl Reader {
-    fn new(resp: reqwest::Response, framing: Framing, idle: Duration) -> Reader {
+    /// `model`: the name a translated stream (Gemini's) says back.
+    fn new(resp: reqwest::Response, framing: Framing, idle: Duration, model: &str) -> Reader {
         let frames = match framing {
             Framing::Http => Frames::Sse(SseFrames::new()),
             Framing::EventStream => Frames::Bedrock(BedrockFrames::new()),
+            Framing::Gemini => Frames::Gemini(SseFrames::new(), Box::new(wire::GeminiStream::new(model))),
         };
         Reader { resp, idle, frames, queue: Default::default(), done: false }
+    }
+
+    fn gemini(events: Vec<RawEvent>, g: &mut wire::GeminiStream) -> Result<Vec<RawEvent>, String> {
+        let mut out = Vec::new();
+        for e in events {
+            if let Some(ev) = &e.event {
+                out.extend(as_raw(g.push(ev).map_err(|e| e.to_string())?));
+            }
+        }
+        Ok(out)
     }
 
     /// The next event (`None`: the stream ended).
@@ -1046,15 +1093,22 @@ impl Reader {
             match chunk {
                 Ok(Some(c)) => {
                     let events = match &mut self.frames {
-                        Frames::Sse(f) => f.feed(&c),
-                        Frames::Bedrock(f) => f.feed(&c),
+                        Frames::Sse(f) => f.feed(&c).map_err(|e| e.to_string())?,
+                        Frames::Bedrock(f) => f.feed(&c).map_err(|e| e.to_string())?,
+                        Frames::Gemini(f, g) => Self::gemini(f.feed(&c).map_err(|e| e.to_string())?, g)?,
                     };
-                    self.queue.extend(events.map_err(|e| e.to_string())?);
+                    self.queue.extend(events);
                 }
                 Ok(None) => {
                     self.done = true;
-                    if let Frames::Sse(f) = &mut self.frames {
-                        self.queue.extend(f.finish());
+                    match &mut self.frames {
+                        Frames::Sse(f) => self.queue.extend(f.finish()),
+                        Frames::Gemini(f, g) => {
+                            let rest = Self::gemini(f.finish().into_iter().collect(), g)?;
+                            self.queue.extend(rest);
+                            self.queue.extend(as_raw(g.finish()));
+                        }
+                        Frames::Bedrock(_) => {}
                     }
                 }
                 Err(e) => return Err(format!("the stream broke: {}", error_chain(&e))),

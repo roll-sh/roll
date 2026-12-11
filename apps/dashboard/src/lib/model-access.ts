@@ -216,6 +216,7 @@ const SIGNIN_NAMES: Record<SubscriptionProvider, string> = {
   "kimi-ai": "Kimi (kimi.ai)",
   xai: "Grok",
   meta: "Meta AI",
+  "gemini-cli": "Gemini",
 };
 
 export const signinName = (provider: SubscriptionProvider) => SIGNIN_NAMES[provider] ?? provider;

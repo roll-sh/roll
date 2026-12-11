@@ -334,6 +334,170 @@ async fn meta_signs_in_by_device_and_mints_its_key() {
     assert!(sent.json().get("input").is_some(), "sent as Responses");
 }
 
+/// Gemini CLI's sign-in against one mock: Google's token endpoint (code `code-<n>` is account n,
+/// a refresh gives `ga-<n>-r`), its user, and Code Assist making the free tier's project.
+/// `answer` serves Code Assist's generate calls.
+fn google(answer: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> impl Fn(&Seen) -> Response + Send + Sync {
+    move |s| match path(s) {
+        "/token" => {
+            let f = form(s);
+            assert_eq!(f.get("client_secret").map(String::len), Some(35), "an installed app's secret goes with every call");
+            match f.get("grant_type").map(String::as_str) {
+                Some("authorization_code") => {
+                    assert!(f.contains_key("code_verifier"));
+                    let n = f["code"].trim_start_matches("code-").to_string();
+                    json(200, json!({ "access_token": format!("ga-{n}"), "refresh_token": format!("gr-{n}"), "expires_in": 3599 }))
+                }
+                Some("refresh_token") => json(200, json!({ "access_token": format!("{}-r", f["refresh_token"].replace("gr-", "ga-")), "expires_in": 3599 })),
+                _ => json(400, json!({ "error": "invalid_grant" })),
+            }
+        }
+        "/oauth2/v1/userinfo" => {
+            let n = bearer(s).trim_start_matches("ga-").to_string();
+            json(200, json!({ "id": format!("g-{n}"), "email": format!("ada{n}@example.com") }))
+        }
+        "/v1internal:loadCodeAssist" => json(200, json!({ "allowedTiers": [{ "id": "free-tier", "name": "Gemini Code Assist for individuals", "isDefault": true }] })),
+        "/v1internal:onboardUser" => {
+            assert!(s.json().get("cloudaicompanionProject").is_none(), "the free tier makes its own project");
+            json(200, json!({ "done": true, "response": { "cloudaicompanionProject": { "id": "proj-free" } } }))
+        }
+        _ => answer(s),
+    }
+}
+
+async fn sign_gemini(gw: &Gateway, code: &str) -> GatewaySigninStatus {
+    let s = gw.signin_start(P::GeminiCli, None).await.unwrap();
+    assert_eq!(s.flow, SigninFlow::Browser);
+    let u = url::Url::parse(&s.url).unwrap();
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    assert_eq!((q["access_type"].as_str(), q["code_challenge_method"].as_str()), ("offline", "S256"));
+    // What the browser lands on: Gemini CLI's loopback address, pasted back.
+    gw.signin_finish(&s.id, &Secret::new(format!("http://localhost:8085/oauth2callback?code={code}&state={}", q["state"]))).await.unwrap()
+}
+
+/// Gemini CLI: Google's browser sign-in, Code Assist's project, and requests in Gemini's own API
+/// inside Code Assist's envelope. A Messages client gets Gemini's answer (its thought signature
+/// kept, and handed back on the next turn); a Chat client's stream gets Gemini's function call;
+/// the sweep renews the token.
+#[tokio::test]
+async fn gemini_cli_signs_in_with_google_and_speaks_gemini_through_code_assist() {
+    let mock = Mock::start(google(|s| match path(s) {
+        "/v1internal:generateContent" => json(
+            200,
+            json!({ "response": {
+                "responseId": "r-1",
+                "candidates": [{ "content": { "role": "model", "parts": [{ "text": "thinking it over", "thought": true }, { "text": "hello", "thoughtSignature": "sig-1" }] }, "finishReason": "STOP" }],
+                "usageMetadata": { "promptTokenCount": 9, "cachedContentTokenCount": 2, "candidatesTokenCount": 3, "thoughtsTokenCount": 4 },
+            }}),
+        ),
+        "/v1internal:streamGenerateContent" => {
+            let chunk = |v: Value| format!("data: {}\n\n", json!({ "response": v }));
+            sse(&[
+                chunk(json!({ "candidates": [{ "content": { "role": "model", "parts": [{ "text": "Let me look." }] } }] })),
+                chunk(json!({
+                    "candidates": [{ "content": { "role": "model", "parts": [{ "functionCall": { "name": "read_file", "args": { "path": "a.rs" } }, "thoughtSignature": "sig-2" }] }, "finishReason": "STOP" }],
+                    "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 6 },
+                })),
+            ])
+        }
+        _ => status(404),
+    }))
+    .await;
+    let g = gateway(P::GeminiCli, &mock).await;
+    let done = sign_gemini(&g.gw, "code-1").await;
+    assert_eq!(done.state, SigninState::Done, "{done:?}");
+    let a = &g.gw.accounts()[0];
+    assert_eq!((a.email.as_deref(), a.label.as_deref()), (Some("ada1@example.com"), Some("Gemini Code Assist for individuals")));
+
+    // A Messages client, no stream: `generateContent` in the envelope; Gemini's answer as Messages.
+    let r = g.post("/v1/messages", &messages("gemini-3-pro-preview", false)).await;
+    assert_eq!(r.status(), 200);
+    let answer: Value = r.json().await.unwrap();
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1internal:generateContent").unwrap();
+    assert_eq!(bearer(&sent), "ga-1");
+    assert!(sent.header("user-agent").unwrap().starts_with("roll-gateway/"), "honest about who it is");
+    assert!(sent.header("x-goog-api-client").is_none(), "never presented as Gemini CLI's SDK");
+    let body = sent.json();
+    assert_eq!((body["model"].as_str(), body["project"].as_str()), (Some("gemini-3-pro-preview"), Some("proj-free")));
+    assert_eq!(body["request"]["contents"][0], json!({ "role": "user", "parts": [{ "text": "hi" }] }), "{body}");
+    assert!(body["request"].get("model").is_none());
+    let content = answer["content"].as_array().unwrap();
+    assert_eq!(content[0], json!({ "type": "thinking", "thinking": "thinking it over", "signature": "" }));
+    assert_eq!(content[1]["signature"], "roll-gem:sig-1", "the text's signature, kept for the client to hand back");
+    assert_eq!(content[2], json!({ "type": "text", "text": "hello" }));
+    let log = g.logged(1).await;
+    assert_eq!((log[0].input_tokens, log[0].output_tokens), (7, 7), "usage from usageMetadata");
+
+    // The next turn hands it back: the signature goes on its part again.
+    let next = json!({ "model": "gemini-3-pro-preview", "max_tokens": 100, "messages": [
+        { "role": "user", "content": "hi" },
+        { "role": "assistant", "content": content.clone() },
+        { "role": "user", "content": "and?" },
+    ]});
+    assert_eq!(g.post("/v1/messages", &next).await.status(), 200);
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1internal:generateContent").unwrap().json();
+    assert_eq!(sent["request"]["contents"][1]["parts"], json!([{ "text": "hello", "thoughtSignature": "sig-1" }]), "{sent}");
+
+    // A Chat client's stream with a tool: Gemini's function call reaches it as a tool call.
+    let chat = json!({ "model": "gemini-3-pro-preview", "stream": true, "messages": [{ "role": "user", "content": "read a.rs" }],
+        "tools": [{ "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "additionalProperties": false } } }] });
+    let r = g.post("/v1/chat/completions", &chat).await;
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("Let me look.") && text.contains("read_file") && text.contains(r#"\"path\":\"a.rs\""#), "{text}");
+    assert!(text.contains(r#""finish_reason":"tool_calls""#) && text.trim_end().ends_with("[DONE]"), "{text}");
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1internal:streamGenerateContent").unwrap();
+    assert!(sent.uri.ends_with("?alt=sse"));
+    let decl = &sent.json()["request"]["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["parametersJsonSchema"], json!({ "type": "object", "properties": { "path": { "type": "string" } } }), "a schema Gemini takes");
+
+    // Renewal: Google's refresh grant (no new refresh token: the old one stays).
+    g.gw.sweep_accounts_for_tests(Duration::from_secs(7200)).await;
+    assert_eq!(g.post("/v1/messages", &messages("gemini-3-pro-preview", false)).await.status(), 200);
+    assert_eq!(bearer(&mock.seen().into_iter().rfind(|s| path(s) == "/v1internal:generateContent").unwrap()), "ga-1-r");
+    g.gw.sweep_accounts_for_tests(Duration::from_secs(7200)).await;
+    assert_eq!(g.gw.accounts()[0].state, AccountState::Ready, "the kept refresh token renews again");
+
+    // The same Google account signed in again is the same account.
+    assert_eq!(sign_gemini(&g.gw, "code-1").await.state, SigninState::Done);
+    assert_eq!(g.gw.accounts().len(), 1);
+}
+
+/// Two Google accounts: Code Assist's 429 names its wait in the body (`RetryInfo`), that account
+/// cools for it and the request moves to the other; removing an account leaves the other serving.
+#[tokio::test]
+async fn a_gemini_429_cools_that_account_for_googles_wait_and_moves_on() {
+    let mock = Mock::start(google(|s| match (path(s), bearer(s).as_str()) {
+        ("/v1internal:generateContent", "ga-1") => json(
+            429,
+            json!({ "error": { "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "1800s" }] } }),
+        ),
+        ("/v1internal:generateContent", _) => json(200, json!({ "response": { "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }] } })),
+        _ => status(404),
+    }))
+    .await;
+    let g = gateway(P::GeminiCli, &mock).await;
+    assert_eq!(sign_gemini(&g.gw, "code-1").await.state, SigninState::Done);
+    assert_eq!(sign_gemini(&g.gw, "code-2").await.state, SigninState::Done);
+    assert_eq!(g.gw.accounts().len(), 2);
+
+    for _ in 0..2 {
+        let r = g.post("/v1/chat/completions", &json!({ "model": "gemini-2.5-pro", "messages": [{ "role": "user", "content": "hi" }] })).await;
+        assert_eq!(r.status(), 200);
+        let answer: Value = r.json().await.unwrap();
+        assert_eq!(answer["choices"][0]["message"]["content"], "ok");
+    }
+    let first = g.gw.accounts().into_iter().find(|a| a.email.as_deref() == Some("ada1@example.com")).unwrap();
+    assert_eq!(first.state, AccountState::Cooling);
+    let wait = first.cooling_until.unwrap().saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
+    assert!((1_700_000..=1_800_000).contains(&wait), "cools for Google's wait: {wait} ms");
+
+    let second = g.gw.accounts().into_iter().find(|a| a.email.as_deref() == Some("ada2@example.com")).unwrap();
+    assert!(g.gw.remove_account(&first.id).unwrap());
+    assert_eq!(g.gw.accounts().iter().map(|a| a.id.clone()).collect::<Vec<_>>(), vec![second.id]);
+    assert_eq!(g.post("/v1/chat/completions", &json!({ "model": "gemini-2.5-pro", "messages": [{ "role": "user", "content": "hi" }] })).await.status(), 200);
+}
+
 /// Two Claude accounts on one browser sign-in mock: `code-<n>` signs in account n.
 fn claude_accounts(limited: Arc<AtomicBool>) -> impl Fn(&Seen) -> Response + Send + Sync {
     move |s| match path(s) {
