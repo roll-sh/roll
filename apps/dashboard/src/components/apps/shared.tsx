@@ -152,6 +152,13 @@ export function clock(t: number, withDate = false) {
   return withDate ? `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${time}` : time;
 }
 
+/** A deployment as a person tells it apart (Vercel's rollback names its commit, message and age):
+ *  its short revision and message, else its id, and when it was deployed. */
+export function deployLabel(d: { id: string; revision: string | null; message: string; created_at: number }, now = Date.now()): string {
+  const what = [d.revision ? d.revision.slice(0, 7) : null, d.message ? `"${d.message}"` : null].filter(Boolean).join(" ") || d.id;
+  return `${what}, deployed ${since(d.created_at, now)}`;
+}
+
 /** A line's day, as a log view heads it: "Wed, Dec 10" (the year when it isn't this one's). */
 export function dayOf(t: number): string {
   const d = new Date(t);
