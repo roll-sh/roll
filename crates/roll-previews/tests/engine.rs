@@ -3789,7 +3789,7 @@ async fn a_change_replays_only_the_flows_its_push_could_change() {
 #[tokio::test]
 async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     use roll_previews::flows::{FlowStep::*, KeptWhy};
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     // A change to the repo of the service its flows are on (the first, api).
     e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_cov", 1) });
