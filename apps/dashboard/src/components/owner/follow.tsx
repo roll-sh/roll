@@ -29,8 +29,8 @@ export function PersonCard({ owner: p }: { owner: Owner }) {
   );
 }
 
-/** People, read when the card opens: who follows them, or who they follow. */
-function People({ load, count }: { load: () => Promise<{ items: Owner[] }>; count: number }) {
+/** People, read when the card opens: who follows them, who they follow, who starred a repo. */
+export function People({ load, count }: { load: () => Promise<{ items: Owner[] }>; count: number }) {
   const [items, setItems] = useState<Owner[] | null>();
   useEffect(() => {
     let live = true;
