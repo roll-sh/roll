@@ -35,6 +35,8 @@ export function RefPicker({
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [refs, setRefs] = useState<Ref[] | null>(null);
+  // A read that failed is said with a Retry, never "No branches yet".
+  const [refsError, setRefsError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [tab, setTab] = useState<Kind>("branches");
   const box = useRef<HTMLDivElement>(null);
@@ -43,9 +45,9 @@ export function RefPicker({
   const list = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
-    if (!open || refs) return;
-    codeApi.refs(repo).then(setRefs, () => setRefs([]));
-  }, [open, refs, repo]);
+    if (!open || refs || refsError) return;
+    codeApi.refs(repo).then(setRefs, (e: unknown) => setRefsError(e instanceof Error ? e.message : String(e)));
+  }, [open, refs, refsError, repo]);
   useDismiss(open, useCallback(() => setOpen(false), []), box, trigger);
 
   const toggle = () => {
@@ -187,8 +189,19 @@ export function RefPicker({
                     </li>
                   );
                 })}
-                {shown.length === 0 && (
-                  <li className="px-2 py-5 text-center text-[12.5px] text-subtle">{word ? `No ${tab === "tags" ? "tag" : "branch"} matches “${q.trim()}”.` : tab === "tags" ? "No tags yet." : "No branches yet."}</li>
+                {refsError ? (
+                  <li role="alert" className="px-2 py-4 text-center text-[12.5px] text-danger">
+                    Couldn&apos;t read its {tab}: {refsError}{" "}
+                    <button type="button" onClick={() => setRefsError(null)} className="text-accent hover:underline">
+                      Retry
+                    </button>
+                  </li>
+                ) : !refs ? (
+                  <li className="px-2 py-3">
+                    <Connecting shape="lines" rows={2} label={`Reading its ${tab}…`} />
+                  </li>
+                ) : (
+                  shown.length === 0 && <li className="px-2 py-5 text-center text-[12.5px] text-subtle">{word ? `No ${tab === "tags" ? "tag" : "branch"} matches “${q.trim()}”.` : tab === "tags" ? "No tags yet." : "No branches yet."}</li>
                 )}
               </ul>
               {elsewhere > 0 && (
