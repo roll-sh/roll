@@ -1948,7 +1948,7 @@ async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     let fresh = move || async move {
         let (s, made) = dd.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
         assert_eq!(s, StatusCode::CREATED, "{made}");
-        (made["token"].as_str().unwrap().to_string(), made["id"].as_str().unwrap().to_string())
+        (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string())
     };
     let asks = move |token: String, tool: &'static str| async move {
         let out = dd.rpc(&token, "/v1/mcp", "tools/call", json!({ "name": tool, "arguments": { "q": "the rows" } })).await;
