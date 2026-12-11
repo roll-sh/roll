@@ -7,7 +7,7 @@
  */
 
 import { reachable, type Machine, type MachineId, type Project, type Run, type Thread, type ThreadId } from "./agents-api";
-import type { AgentsData } from "./agents-store";
+import { stranded, type AgentsData } from "./agents-store";
 
 export type Shelf = "active" | "snoozed" | "settled" | "archived";
 
@@ -20,9 +20,10 @@ export function shelfOf(t: Thread, now: number): Shelf {
 }
 
 /** What a row says about its thread, most urgent first (T3's row status line). */
-export type RowStatus = "working" | "waiting" | "failed" | "woke" | "done";
+export type RowStatus = "offline" | "working" | "waiting" | "failed" | "woke" | "done";
 
 export const rowStatusLabel: Record<RowStatus, string> = {
+  offline: "Offline · was working",
   working: "Working",
   waiting: "Needs you",
   failed: "Failed",
@@ -30,8 +31,9 @@ export const rowStatusLabel: Record<RowStatus, string> = {
   done: "Done",
 };
 
-/** `lastEnded`: when its newest run ended. "Woke" and "Done" last until it's visited after. */
-export function rowStatus(t: Thread, lastEnded: number | null): RowStatus | null {
+/** `lastEnded`: when its newest run ended. "Woke" and "Done" last until it's visited after. `offline`: its machine went away mid-work (`stranded`). */
+export function rowStatus(t: Thread, lastEnded: number | null, offline = false): RowStatus | null {
+  if (offline) return "offline";
   if (t.status === "running" || t.status === "starting") return "working";
   if (t.status === "waiting" || t.pending_requests > 0) return "waiting";
   if (t.status === "error") return "failed";
@@ -91,7 +93,7 @@ export function inbox(data: AgentsData, now: number): ProjectInbox[] {
     const shelf = shelfOf(t, now);
     const at =
       shelf === "archived" ? t.archived_at! : shelf === "snoozed" ? t.inbox.snooze!.until : shelf === "settled" ? t.inbox.settle!.at : returnedAt(t, runs);
-    group[shelf].push({ thread: t, shelf, status: rowStatus(t, lastEnded), at });
+    group[shelf].push({ thread: t, shelf, status: rowStatus(t, lastEnded, stranded(data, t.id)), at });
   }
   const byId = (a: InboxRow, b: InboxRow) => a.thread.id.localeCompare(b.thread.id);
   for (const g of byProject.values()) {

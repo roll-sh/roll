@@ -118,6 +118,9 @@ export interface ThreadPill {
   pulse: boolean;
 }
 
+/** A thread whose machine went offline mid-work (`stranded`): said quietly, never counted as working. */
+export const OFFLINE: ThreadPill = { label: "Offline · was working", tone: "muted", pulse: false };
+
 /** A run that has ended (it can't change any more). */
 export function runEnded(run: Run | undefined): boolean {
   return !!run && ["completed", "interrupted", "failed", "cancelled", "rolled_back"].includes(run.status);
@@ -128,8 +131,10 @@ export function runEnded(run: Run | undefined): boolean {
  * working, then what failed, a plan ready to carry out, and a finished run you haven't looked at.
  * `null` when there's nothing to say (idle and seen). `planReady`: the newest run ended with a plan
  * in plan mode (`readyPlan` where the thread's nodes are loaded; `thread.plan_ready` elsewhere).
+ * `offline`: its machine went away mid-work (`stranded`), so it isn't working, whatever it says.
  */
-export function threadPill(thread: Thread, pending: readonly Request[], lastRun: Run | undefined, planReady = false): ThreadPill | null {
+export function threadPill(thread: Thread, pending: readonly Request[], lastRun: Run | undefined, planReady = false, offline = false): ThreadPill | null {
+  if (offline) return OFFLINE;
   const waiting = pending.filter((r) => r.status === "pending" && r.thread === thread.id);
   const approval = waiting.find((r) => r.body.type === "approval");
   if (approval && approval.body.type === "approval" && approval.body.action === "plan") return { label: "Plan ready", tone: "accent", pulse: false };
