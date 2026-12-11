@@ -4408,10 +4408,13 @@ impl Store {
         }
         let now = self.now_ms()?;
         self.db.write(|c| {
+            // Later than any of the project's, whatever the clock: the order they're dropped in.
+            let last: i64 = c.query_row("SELECT COALESCE(MAX(at), 0) FROM flow_coverage WHERE project_id = ?", [project], |r| r.get(0))?;
+            let at = now.max(last + 1);
             c.execute(
                 "INSERT INTO flow_coverage (project_id, flow, revision, service, steps, json, bytes, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (project_id, flow, revision) DO UPDATE SET service = excluded.service, steps = excluded.steps, json = excluded.json, bytes = excluded.bytes, at = excluded.at",
-                params![project, flow, revision, service, steps, json, json.len() as i64, now],
+                params![project, flow, revision, service, steps, json, json.len() as i64, at],
             )?;
             let old: Vec<String> = c.query("SELECT revision FROM flow_coverage WHERE project_id = ? AND flow = ? ORDER BY at DESC, revision DESC", [project, flow], |r| r.get(0))?;
             for rev in old.iter().skip(HEADS_KEPT) {
@@ -6769,4 +6772,26 @@ mod tests {
         assert_eq!(s.environment_of("postgres", "br_9").unwrap(), None);
     }
 
+    /// What a flow ran on main is kept for its newest revisions only, and a project's newest within
+    /// its bytes: the oldest go first.
+    #[test]
+    fn a_flows_coverage_keeps_its_newest_heads_within_the_projects_bytes() {
+        use crate::coverage::{Covered, HEADS_KEPT, PROJECT_BYTES};
+        let (_dir, s) = store();
+        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], unmapped: vec![] };
+        for n in 0..=HEADS_KEPT {
+            s.keep_flow_coverage("prj_1", "checkout", "web", &format!("cs_{n}"), "d", &one(n)).unwrap();
+        }
+        let at = |flow: &str, rev: &str| s.flow_coverage("prj_1", "web", rev).unwrap().into_iter().any(|(f, ..)| f == flow);
+        assert!(!at("checkout", "cs_0") && (1..=HEADS_KEPT).all(|n| at("checkout", &format!("cs_{n}"))), "the oldest head's went");
+        // Flows of about a MiB each at one head: past the project's bytes the oldest go.
+        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), unmapped: vec![] };
+        let n = PROJECT_BYTES / serde_json::to_string(&big).unwrap().len() + 2;
+        for f in 0..n {
+            s.keep_flow_coverage("prj_1", &format!("f{f}"), "web", "cs_big", "d", &big).unwrap();
+        }
+        assert!(!at("f0", "cs_big") && !at("checkout", "cs_5") && at(&format!("f{}", n - 1), "cs_big"), "the oldest went first");
+        let total: usize = s.flow_coverage("prj_1", "web", "cs_big").unwrap().iter().map(|(.., c)| serde_json::to_string(c).unwrap().len()).sum();
+        assert!(total <= PROJECT_BYTES, "{total}");
+    }
 }

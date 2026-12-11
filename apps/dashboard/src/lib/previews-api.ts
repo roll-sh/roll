@@ -709,7 +709,7 @@ export interface PreviewSettings {
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; /** The repo's paths only each service's browser runs, by the service (gitignore-style): a push touching only these, none of them a flows' run's code on main, keeps that run's results. */ browser_paths?: Record<string, string[]>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
   /** "link": a preview's URLs need its link (its access token once, then a cookie). "team": only people signed in to roll who may open the project (they sign in on the way; the link's token lets nobody in). */
   access: "link" | "team" | "public";
   /** Chromatic's UI Review: `check` posts `roll/visual`; `required` also keeps a change waiting for one from landing in roll. */
@@ -1071,7 +1071,12 @@ export interface FlowResult {
   steady_on_main?: number | null;
   /** Not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps. */
   kept_from?: string | null;
+  /** Why it wasn't replayed: nothing its run starts from changed, or its service was rebuilt but none of the files the push touches is one its run's flows ran on main. */
+  kept_why?: KeptWhy | null;
 }
+
+/** Why a change's push didn't replay a flow (docs/previews.md, "Flows picked by what a change's code reaches"). */
+export type KeptWhy = "unchanged" | "not_its_code";
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
  * session's or a note's replay, replayed in every screenshot run. `recorded`: what its recording
