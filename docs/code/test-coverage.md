@@ -2577,6 +2577,26 @@ holding a tiny ACP agent that answers `initialize`.
 | `roll gateway client add` / `list` / `revoke` (`--config` or `ROLL_GATEWAY_CONFIG`; the key printed once with the variables a client uses (Anthropic and OpenAI base URLs), never listed; checked against the server's lookup) | `roll-cli/tests/gateway.rs::client_keys_are_made_listed_and_revoked`, `roll-cli/tests/gateway.rs::the_client_commands_need_no_upstream_key_but_serve_checks_the_file` |
 | `roll gateway serve` refuses a file it can't use (an unset key variable, a pasted key) | `roll-cli/tests/gateway.rs::the_client_commands_need_no_upstream_key_but_serve_checks_the_file` |
 
+## Model gateway: subscriptions (`model-gateway/tests/subscriptions.rs`; docs/code/gateway.md, "Subscriptions")
+
+Every provider URL goes to one mock; no test reaches a real provider.
+
+| Feature | Tests |
+| --- | --- |
+| Claude's browser sign-in: PKCE (the verifier is the challenge's), the pasted `code#state`, the account's label and email, its request with the bearer token and the OAuth beta (no `x-api-key`, an honest user agent), the sweep renewing it, the same account signed in again kept as one, no token in `gateway.status` | `model-gateway/tests/subscriptions.rs::claude_signs_in_by_browser_and_is_renewed` |
+| Codex's device sign-in (pending until approved, its code exchanged, the ChatGPT account id from the id token); a Messages client's request translated to Responses, sent streamed with `store: false` and `chatgpt-account-id`, the completed response collected and translated back, usage counted; no `originator` the client didn't send | `model-gateway/tests/subscriptions.rs::codex_signs_in_by_device_and_a_messages_client_gets_its_collected_answer` |
+| Copilot: GitHub's device flow (its errors answered with a 200), the user, Copilot's token exchange and the API host it names; a Chat request passed through with no editor or integration ids; renewal by the exchange again | `model-gateway/tests/subscriptions.rs::copilot_signs_in_through_github_and_exchanges_for_its_token` |
+| Kimi's device flow with `X-Msh-Platform: roll-gateway` and one device id per account, a Messages request passed through, a refresh by form | `model-gateway/tests/subscriptions.rs::kimi_signs_in_by_device_with_its_own_headers_and_is_renewed` |
+| xAI's endpoints from its discovery document, then a device flow; a Responses request passed through | `model-gateway/tests/subscriptions.rs::xai_discovers_its_endpoints_then_signs_in_by_device` |
+| Meta's device flow ending in the key it mints, used at the base URL it names; a Chat client's request translated to Responses and back | `model-gateway/tests/subscriptions.rs::meta_signs_in_by_device_and_mints_its_key` |
+| Several accounts: a 429 cools that account and the request moves to the next (both in `attempts` with their accounts); a cooling account isn't tried; every account cooling is the client's 429 with `retry-after` | `model-gateway/tests/subscriptions.rs::a_429_moves_the_request_to_the_next_account` |
+| A renewal the provider refuses signs the account out (kept across a restart) and nothing is sent on the stale token (502); `remove_account` deletes it | `model-gateway/tests/subscriptions.rs::a_refused_renewal_signs_the_account_out` |
+| Pasted addresses and codes taken apart; only a provider's own `https` hosts trusted from its answers (the tests' mock aside); PKCE | `model-gateway/src/subscription/oauth.rs` tests |
+| A subscription upstream names a provider and has no base URL, key or private address; only it names a provider | `agent-proto/src/gateway.rs::subscription_upstreams_name_a_provider_and_nothing_else` |
+| On the host: `gateway.signin.*` needs a gateway there (404); a browser sign-in's pasted address opens only with `roll-gateway-signin:<id>`; finish and status answer `done` with the account; the account in `hello` and `gateway.status` (no token) and its provider's upstream added; an unknown sign-in or account is a 404; `gateway.account.remove` signs it out | `agent-host/tests/gateway.rs::the_host_signs_subscription_accounts_in` |
+| The relay: `gateway.signin.*` and `gateway.account.remove` are the owner's (agent tokens refused); a finish's sealed box checked for shape | `code-control/src/agents/policy.rs` tests |
+| The dashboard's wire: the sign-in commands and replies, `GatewayInfo.signins`/`accounts`, `GatewayStatus.accounts`, `Attempt.account`, the `subscription` kind decode strictly and serialize back exactly | `src/lib/agents-api.test.ts` |
+
 ## Apps (`apps-control/tests`, `roll-cli/tests/apps.rs`; docs/apps/README.md)
 
 `pnpm test:apps` runs these on the fake runtime (one test per flow, plus the invariants: immutable deployments, `switch_active`, sealed variables); `--docker` adds `docker.rs`. rolld's apps unit tests aren't in it (a rolld test build is about 15 GB). The dashboard's apps logic and components are `apps/dashboard/src/components/apps/*.test.ts(x)`.

@@ -203,10 +203,10 @@ export const hostAccounts = (host: Machine | undefined): GatewayAccount[] => hos
 
 /**
  * The gateway's sign-in commands (`gateway.signin.*`, `gateway.account.remove`) on its host. They
- * are sent only to a host that reports `signins`; the Command union gains them with agent-proto's.
+ * are sent only to a host that reports `signins`.
  */
 export function gatewaySigninsOn(client: AgentsClient, host: Machine) {
-  const run = <T extends Reply["type"]>(command: Record<string, unknown>, type: T) => client.run<Reply>(host.id, command as unknown as Command, type as Reply["type"]) as Promise<Extract<Reply, { type: T }>>;
+  const run = <T extends Reply["type"]>(command: Command, type: T) => client.run<Reply>(host.id, command, type as Reply["type"]) as Promise<Extract<Reply, { type: T }>>;
   return {
     start: async (provider: SubscriptionProvider, flow?: SigninFlow): Promise<GatewaySignin> => run({ type: "gateway.signin.start", provider, ...(flow ? { flow } : {}) }, "gateway_signin"),
     status: async (id: string): Promise<GatewaySigninStatus> => run({ type: "gateway.signin.status", id }, "gateway_signin_status"),

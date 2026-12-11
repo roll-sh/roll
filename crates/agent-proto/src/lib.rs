@@ -73,9 +73,10 @@ pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
 };
 pub use gateway::{
-    Attempt, CircuitState, ClientSeen, GatewayClient, GatewayInfo, GatewayJoin, GatewayMember, GatewayPlan, GatewayRun, GatewaySettings, GatewayStatus, GatewayUrl,
-    IssuedClient, LogBody, LogEntry, ModelPrice, RouteSpec, RouteTarget, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy,
-    UsageReport, UsageRow, WireFormat, gateway_limits,
+    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayInfo, GatewayJoin, GatewayMember, GatewayPlan, GatewayRun, GatewaySettings,
+    GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, LogBody, LogEntry, ModelPrice, RouteSpec, RouteTarget, SigninFlow, SigninState,
+    SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
+    gateway_limits,
 };
 pub use identity::{IdentityColor, MachineAppearance, MachineKind, ProjectIcon, ProjectLogo};
 pub use pool::{
@@ -2538,6 +2539,31 @@ pub enum Command {
     /// A logged request's bodies (kept only while `log_bodies` is on).
     #[serde(rename = "gateway.log.body")]
     GatewayLogBody { seq: u64 },
+    /// Start signing a subscription account in on the hosted gateway (docs/code/gateway.md,
+    /// "Subscriptions"): answers `gateway_signin`, a URL (and a device flow's code) for the
+    /// person. Unset `flow`: the provider's default. A device flow is polled by the host until
+    /// the provider says yes; a browser one waits for `gateway.signin.finish`. The tokens never
+    /// leave the host.
+    #[serde(rename = "gateway.signin.start")]
+    GatewaySigninStart {
+        provider: SubscriptionProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<SigninFlow>,
+    },
+    /// Finish a browser sign-in: `sealed` is the address the provider sent the browser to (or the
+    /// code its page showed), sealed to the host with [`gateway::signin_context`]`(id)`. Answers
+    /// `gateway_signin_status` once the account is stored (or why not).
+    #[serde(rename = "gateway.signin.finish")]
+    GatewaySigninFinish { id: String, sealed: SealedSecret },
+    /// Where a sign-in is (answers `gateway_signin_status`).
+    #[serde(rename = "gateway.signin.status")]
+    GatewaySigninStatus { id: String },
+    /// Stop waiting for a sign-in.
+    #[serde(rename = "gateway.signin.cancel")]
+    GatewaySigninCancel { id: String },
+    /// Sign an account out of the gateway: its tokens are deleted on the host.
+    #[serde(rename = "gateway.account.remove")]
+    GatewayAccountRemove { account: String },
 
     // The org's pool (docs/code/bots.md §6.3; `pool.rs`). Only roll's relay sends these (the
     // commands route refuses them): each maps onto one of the proxy's management endpoints.
@@ -2679,6 +2705,7 @@ impl Command {
                 | Command::GatewayUsage { .. }
                 | Command::GatewayLog { .. }
                 | Command::GatewayLogBody { .. }
+                | Command::GatewaySigninStatus { .. }
                 | Command::PoolSigninStatus { .. }
                 | Command::RegistryList {}
         )
@@ -2727,6 +2754,9 @@ pub enum Reply {
     GatewayUsage(UsageReport),
     GatewayLog { entries: Vec<LogEntry> },
     GatewayLogBody(LogBody),
+    /// `gateway.signin.start`'s sign-in.
+    GatewaySignin(GatewaySignin),
+    GatewaySigninStatus(GatewaySigninStatus),
     PoolStatus(PoolStatus),
     PoolSignin(PoolSigninStarted),
     PoolSigninStatus(PoolSigninStatus),

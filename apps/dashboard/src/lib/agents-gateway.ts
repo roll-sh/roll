@@ -30,6 +30,7 @@ import {
   type ProviderId,
   type Reply,
   type RouteSpec,
+  type SubscriptionProvider,
   type UpstreamKind,
   type UpstreamSpec,
   type UsageBucket,
@@ -109,14 +110,14 @@ export const KIND_PRESETS: Record<UpstreamKind, KindPreset> = {
     speaks: "Messages",
     url: null,
     needsUrl: false,
-    key: { label: "API key", placeholder: "sk-ant-…", hint: "An API key from console.anthropic.com. Never a Claude.ai login: subscriptions don't go through a gateway." },
+    key: { label: "API key", placeholder: "sk-ant-…", hint: "An API key from console.anthropic.com. A Claude plan signs in as a subscription upstream instead." },
   },
   openai: {
     label: "OpenAI",
     speaks: "Chat and Responses",
     url: null,
     needsUrl: false,
-    key: { label: "API key", placeholder: "sk-…", hint: "An API key from platform.openai.com. Never a ChatGPT login." },
+    key: { label: "API key", placeholder: "sk-…", hint: "An API key from platform.openai.com. A ChatGPT plan signs in (Codex) as a subscription upstream instead." },
   },
   azure_openai: {
     label: "Azure OpenAI",
@@ -164,6 +165,24 @@ export const KIND_PRESETS: Record<UpstreamKind, KindPreset> = {
     needsUrl: true,
     key: { label: "API key", placeholder: "Key (optional)", hint: "Sent as a bearer token. A local model server may need none.", optional: true },
   },
+  subscription: {
+    label: "Subscription",
+    speaks: "Its provider's APIs",
+    url: null,
+    needsUrl: false,
+    key: { label: "Sign-in", placeholder: "", hint: "Accounts sign in on the gateway's machine (gateway.signin.start); there's no key.", optional: true },
+  },
+};
+
+/** Where a subscription upstream's requests go (model-gateway `providers::api_host`). */
+export const SUBSCRIPTION_HOSTS: Record<SubscriptionProvider, string> = {
+  claude: "api.anthropic.com",
+  codex: "chatgpt.com",
+  copilot: "api.githubcopilot.com",
+  kimi: "api.kimi.com",
+  "kimi-ai": "api.kimi.ai",
+  xai: "api.x.ai",
+  meta: "api.meta.ai",
 };
 
 /** The base URL an upstream is reached at, for its row. */
@@ -174,6 +193,7 @@ export function upstreamUrl(u: UpstreamSpec): string {
   if (u.kind === "openrouter") return "https://openrouter.ai/api/v1";
   if (u.kind === "bedrock") return `bedrock-runtime.${u.region ?? "?"}.amazonaws.com`;
   if (u.kind === "vertex") return `${u.region ?? "?"}-aiplatform.googleapis.com · ${u.project ?? "?"}`;
+  if (u.kind === "subscription" && u.provider) return SUBSCRIPTION_HOSTS[u.provider];
   return "";
 }
 
@@ -278,6 +298,10 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (u.kind === "vertex" && !(region && PLAIN.test(region) && project && PLAIN.test(project))) return { error: "Google Vertex AI needs a project and a region (us-east5)" };
   if ((region && !PLAIN.test(region)) || (project && !PLAIN.test(project))) return { error: "a region or project is letters, digits, -, _ and ." };
   if (u.responses && u.kind !== "openai_compatible") return { error: "only an OpenAI-compatible upstream says whether it speaks Responses" };
+  if (u.kind === "subscription") {
+    if (!u.provider) return { error: "a subscription upstream names its provider (claude, codex, …)" };
+    if (base_url || key_ref || u.allow_private) return { error: "a subscription upstream has no base URL, key or private address: its provider's hosts are fixed" };
+  } else if (u.provider) return { error: "only a subscription upstream names a provider" };
   const models = (u.models ?? []).map((m) => m.trim()).filter(Boolean);
   if (models.length > GATEWAY_LIMITS.models) return { error: `at most ${GATEWAY_LIMITS.models} models per upstream` };
   for (const m of models) {
@@ -304,6 +328,7 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (u.allow_private) out.allow_private = true;
   if (key_ref) out.key_ref = key_ref;
   if (u.disabled) out.disabled = true;
+  if (u.provider) out.provider = u.provider;
   return { upstream: out };
 }
 

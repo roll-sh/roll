@@ -9,6 +9,8 @@
 //! - **Usage** (`usage.rs`): one row per (hour, client, machine, project, thread, model asked
 //!   for, upstream, upstream model), summed on insert (`ON CONFLICT … DO UPDATE`), so a busy
 //!   gateway writes a bounded number of rows. Days are sums of hours. Kept `retention_days`.
+//! - **Accounts** (`accounts.rs`): subscription sign-ins (their tokens as JSON). Only this host
+//!   reads them; the file's mode is what keeps them, like `agent.db`.
 //! - **Log** (`log.rs`): one row per request, the last 7 days and at most 100,000 rows; bodies
 //!   ([`BODY_CAP`] each) in their own table, kept a day.
 //!
@@ -19,6 +21,7 @@
 //! The store helper owns this module; the signatures below are the contract with `server` and
 //! the daemon.
 
+mod accounts;
 mod clients;
 mod log;
 mod usage;
@@ -31,6 +34,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+pub use accounts::StoredAccount;
 pub use log::{BODY_CAP, keep_body};
 
 const HOUR: u64 = 3_600_000;
@@ -104,6 +108,17 @@ const MIGRATIONS: &[&str] = &[r"
         truncated INTEGER NOT NULL
     );
     CREATE INDEX bodies_at ON bodies (at);
+", r"
+    CREATE TABLE accounts (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        label TEXT,
+        email TEXT,
+        key TEXT,
+        created_at INTEGER NOT NULL,
+        signed_out TEXT,
+        tokens TEXT NOT NULL
+    );
 "];
 
 pub struct Store {
@@ -177,6 +192,20 @@ impl Store {
     /// (client id, last used) for every client that has been used.
     pub fn last_used(&self) -> anyhow::Result<Vec<(String, u64)>> {
         clients::last_used(self)
+    }
+
+    /// Every subscription account, oldest first.
+    pub fn accounts(&self) -> anyhow::Result<Vec<StoredAccount>> {
+        accounts::list(self)
+    }
+
+    /// Stores an account (a new one, or new tokens or state for one already there).
+    pub fn account_put(&self, account: &StoredAccount) -> anyhow::Result<()> {
+        accounts::put(self, account)
+    }
+
+    pub fn account_delete(&self, id: &str) -> anyhow::Result<bool> {
+        accounts::delete(self, id)
     }
 
     /// Adds a finished request to the usage roll-ups and the log; its cost from `prices` (the

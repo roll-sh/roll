@@ -524,6 +524,15 @@
           ],
           "responses": true,
           "allow_private": true
+        },
+        {
+          "id": "claude-subscription",
+          "name": "Subscription",
+          "kind": "subscription",
+          "models": [
+            "claude-*"
+          ],
+          "provider": "claude"
         }
       ],
       "routes": [
@@ -635,6 +644,37 @@
   {
     "type": "gateway.log.body",
     "seq": 42
+  },
+  {
+    "type": "gateway.signin.start",
+    "provider": "claude"
+  },
+  {
+    "type": "gateway.signin.start",
+    "provider": "codex",
+    "flow": "device"
+  },
+  {
+    "type": "gateway.signin.finish",
+    "id": "gws_7a1c2e9f0b3d4c58",
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    }
+  },
+  {
+    "type": "gateway.signin.status",
+    "id": "gws_7a1c2e9f0b3d4c58"
+  },
+  {
+    "type": "gateway.signin.cancel",
+    "id": "gws_7a1c2e9f0b3d4c58"
+  },
+  {
+    "type": "gateway.account.remove",
+    "account": "gwa_3e8f1a2b9c0d7e64"
   },
   {
     "type": "pool.setup",
