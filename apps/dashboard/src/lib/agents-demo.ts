@@ -56,10 +56,10 @@ import type {
 import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { DemoAutomations } from "./automations-demo";
-import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice } from "./agents-services";
+import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice, type RepoGroup } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
 import { checkEndpoint, demoModels, incompatible, setEndpoint, withEndpoints } from "./agents-endpoints";
-import { DemoGateway } from "./agents-gateway-demo";
+import { DemoGateway, oldHost } from "./agents-gateway-demo";
 import { PLAN_IMPLEMENTATION_PREFIX, planTitle } from "./agents-plan";
 import { ApiError } from "./code-api";
 import { memoryLinear, type LinearStatus, type LinearTeam } from "./linear-api";
@@ -289,9 +289,23 @@ const DEMO_REPOS: RepoChoice[] = [
   { owner: "acme", name: "docs", full_name: "acme/docs", description: "Guides and the API reference", visibility: "public", updated_at: 1_761_700_000 },
 ];
 
-/** The demo owner's roll projects: the app's two repos in one, infra in another; docs in none. */
+/** The orgs the demo person is in: one whose repos their machines clone, one that keeps its repos to its own machines. */
+const DEMO_ORG_REPOS: RepoGroup[] = [
+  {
+    owner: "roll",
+    org: true,
+    repos: [
+      { owner: "roll", name: "roll", full_name: "roll/roll", description: "keep the code rolling", visibility: "private", updated_at: 1_762_100_000 },
+      { owner: "roll", name: "site", full_name: "roll/site", description: "roll.sh", visibility: "public", updated_at: 1_761_950_000 },
+    ],
+  },
+  { owner: "northwind", org: true, repos: [], closed: "northwind keeps its repos to its own machines." },
+];
+
+/** The demo owner's roll projects: the app's two repos in one, infra in another, an org's repo in a third; docs in none. */
 const DEMO_PROJECTS: ProjectChoice[] = [
   { id: "prj_demo_app", name: "Acme app", icon: { kind: "emoji", emoji: "🚀" }, repos: ["acme/web", "acme/roll"] },
+  { id: "prj_demo_roll", name: "roll", icon: null, repos: ["roll/roll"] },
   { id: "prj_demo_infra", name: "Infrastructure", icon: null, repos: ["acme/infra"] },
 ];
 
@@ -1265,6 +1279,9 @@ export class DemoOwner implements AgentsTransport {
       async repos() {
         return DEMO_REPOS;
       },
+      async repoGroups() {
+        return [{ owner: "acme", org: false, repos: DEMO_REPOS }, ...DEMO_ORG_REPOS];
+      },
       async projects() {
         return DEMO_PROJECTS;
       },
@@ -1433,6 +1450,11 @@ export class DemoOwner implements AgentsTransport {
       created_at: t0,
       last_seen: now(),
     });
+    // `&old-gateway`: the gateway's computer is a sandbox made before sign-ins (`=machine`: the person's own).
+    if (oldHost() && new URLSearchParams(location.search).get("old-gateway") !== "machine") {
+      this.machines.set(SRV, { ...this.machines.get(SRV)!, sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly } });
+      this.sandboxes.set("sbx_demo_srv", { ...this.sandboxes.get("sbx_demo_box")!, id: "sbx_demo_srv", name: "ai-server", machine: SRV, created_at: t0 - 30 * 86_400_000 });
+    }
     this.machines.set(DOCK, {
       id: DOCK,
       name: "ai-sandbox",
@@ -2582,12 +2604,22 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.key":
       case "gateway.client.issue":
       case "gateway.client.revoke":
+      case "gateway.client.limits":
       case "gateway.test":
       case "gateway.remove":
       case "gateway.status":
       case "gateway.usage":
       case "gateway.log":
       case "gateway.log.body":
+      case "gateway.signin.start":
+      case "gateway.signin.finish":
+      case "gateway.signin.status":
+      case "gateway.signin.cancel":
+      case "gateway.account.remove":
+      case "gateway.account.pause":
+      case "gateway.restart":
+      case "gateway.export":
+      case "gateway.import":
         // `command` hands these to the demo gateway before they get here.
         return { type: "error", code: "internal", message: "the demo's gateway answers gateway commands" };
       // roll's relay sends these from roll secrets; the demo has no relay.

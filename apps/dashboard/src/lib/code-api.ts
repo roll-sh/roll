@@ -1790,6 +1790,14 @@ export interface Usage {
 
 export type WorkState = "open" | "claimed" | "review" | "done" | "closed";
 
+/** Another issue, as a blocker names it. */
+export interface WorkRef {
+  id: string;
+  number: number;
+  title: string;
+  state: WorkState;
+}
+
 export interface WorkItem {
   id: string;
   repo_id: string;
@@ -2189,13 +2197,18 @@ export function createCodeApi(
       call<Billing>("PUT", `/v1/code/owners/${enc(owner)}/billing`, patch),
     usage: (owner: string, month?: string) => call<Usage>("GET", `/v1/code/owners/${enc(owner)}/usage${qs({ month })}`),
 
-    work: (repo: string, q: { state?: WorkState; label?: string } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs(q)}`),
+    /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
+    work: (repo: string, q: { state?: WorkState | string; label?: string; before?: number; q?: string; limit?: number } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
       call<WorkItem | null>("POST", `${rp(repo)}/work/claim`, { agent, ...opts }),
     workItem: (repo: string, number: number) => call<WorkItem>("GET", `${rp(repo)}/work/${number}`),
     updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState }) => call<WorkItem>("PATCH", wk(id), patch),
+    /** Every issue this one waits on, done or not (readers). */
+    blockers: (id: string) => call<{ blocked_by: WorkRef[] }>("GET", `${wk(id)}/blockers`),
+    /** Writers: the whole list (issues of the same repo by id or number, at most 30; 400 `cycle`). */
+    setBlockers: (id: string, blocked_by: (string | number)[]) => call<{ blocked_by: WorkRef[] }>("PUT", `${wk(id)}/blockers`, { blocked_by }),
     heartbeat: (id: string, agent?: string) => call<WorkItem>("POST", `${wk(id)}/heartbeat`, { agent }),
     release: (id: string, agent?: string) => call<WorkItem>("POST", `${wk(id)}/release`, { agent }),
     complete: (id: string, agent?: string) => call<WorkItem>("POST", `${wk(id)}/complete`, { agent }),

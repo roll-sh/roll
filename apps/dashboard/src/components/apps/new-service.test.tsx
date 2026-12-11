@@ -43,6 +43,28 @@ describe("NewServiceSheet", () => {
     expect(apps.create.mock.calls[0][0].run).toEqual({ health_path: "/up", pre_deploy: "npx prisma migrate deploy" });
   });
 
+  /** A sheet closed by accident (a click outside, Escape) loses nothing typed; the service made, the next starts fresh. */
+  it("keeps what was typed when it's closed, and starts fresh once the service is made", async () => {
+    code.repos.mockResolvedValue([{ id: "r1", full_name: "acme/shop" }]);
+    code.github.mockRejectedValue(new Error("no app"));
+    apps.plan.mockResolvedValue({ provider: "node", framework: null, language_version: null, install: null, build: null, start: "node server.js", port: 3000, dockerfile: "", notes: [], uses: [] });
+    apps.create.mockResolvedValue({ id: "svc_k" });
+    const keep = { ...project, id: "prj_keep" } as WorkspaceProject;
+    const sheet = () => <NewServiceSheet project={keep} spot={{ x: 0, y: 0 }} onClose={() => {}} onCreated={() => {}} onImported={() => {}} />;
+    const first = render(sheet());
+    await userEvent.click(await screen.findByRole("button", { name: /acme\/shop/ }));
+    await userEvent.type(await screen.findByRole("textbox", { name: "Repository branch" }), "develop");
+    first.unmount();
+    const again = render(sheet());
+    expect((await screen.findByRole("textbox", { name: "Repository branch" }) as HTMLInputElement).value).toBe("develop");
+    await userEvent.click(screen.getByRole("button", { name: "Deploy" }));
+    await waitFor(() => expect(apps.create).toHaveBeenLastCalledWith(expect.objectContaining({ project: "prj_keep", branch: "develop" })));
+    again.unmount();
+    render(sheet());
+    expect(await screen.findByRole("button", { name: /acme\/shop/ })).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Repository branch" })).toBeNull();
+  });
+
   it("starts a repo from a code starter and deploys the service following it", async () => {
     code.repos.mockResolvedValueOnce([]).mockResolvedValue([{ id: "r2", full_name: "acme/api" }]);
     code.github.mockRejectedValue(new Error("no app"));

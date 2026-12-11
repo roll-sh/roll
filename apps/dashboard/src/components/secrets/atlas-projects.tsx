@@ -1,6 +1,7 @@
 import { Leaf, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { AtlasProject } from "@/lib/secrets-api";
+import { ReplaceCredential } from "./replace-credential";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
 
@@ -157,6 +158,7 @@ export function AtlasProjects() {
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(a.created_at)} · <ActorMark who={a.created_by} />
                 </span>
+                <ReplaceCredential what="client secret" of={a.name} placeholder="mdb_sa_sk_…" replace={(s) => api.replaceAtlasSecret(a.id, s)} onReplaced={list.reload} />
                 {deleting === a.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} onClick={() => del(a)}>

@@ -9,6 +9,7 @@ import { KIND_LABEL } from "@/lib/workspace-resources";
 import { resourceKey } from "@/lib/resource-key";
 import { useWorkspace } from "@/lib/workspace-store";
 import { useSession } from "@/lib/accounts-session";
+import { noticeFailed } from "@/lib/notice";
 import { Portrait } from "../repo/avatar";
 import { KindTile } from "./kind";
 import { ProjectIcon } from "./project-icon";
@@ -42,6 +43,7 @@ export function PinButton({ kind, refId, compact = false }: { kind: Shortcut["ki
       await (on ? unpin(kind, refId) : pin(kind, refId));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      noticeFailed(on ? "Couldn't unpin it" : "Couldn't pin it", e);
     }
     setBusy(false);
   };
@@ -114,7 +116,7 @@ function ShortcutRow({ shortcut: x, project, pathname }: { shortcut: Shortcut; p
       </Link>
       <button
         type="button"
-        onClick={() => void unpin(x.kind, x.ref).catch(() => {})}
+        onClick={() => void unpin(x.kind, x.ref).catch((e) => noticeFailed(`Couldn't unpin ${name}`, e))}
         aria-label={`Unpin ${name}`}
         title="Unpin: it stays in the organisation"
         className="mr-1 grid size-6 shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-opacity group-hover/pin:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:opacity-100"

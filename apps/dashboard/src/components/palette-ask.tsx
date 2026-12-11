@@ -1,3 +1,5 @@
+import { useShownOwner } from "./agents/use-connection";
+import { composeGoal } from "@/lib/agents-compose";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/accounts-session";
@@ -5,7 +7,8 @@ import { showAgents } from "@/lib/agents-surface";
 import { askBot, usePaletteBots } from "@/lib/bots-palette";
 import { openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { useInbox } from "@/lib/bots-inbox";
-import { botJumps, findJumps, jumpTargets, type BotJump, type JumpAction } from "@/lib/jump";
+import { botJumps, findJumps, jumpTargets, orgJumps, type BotJump, type JumpAction } from "@/lib/jump";
+import { setScope, useOrgs } from "@/lib/org-scope";
 import { useKnownEnvs } from "@/lib/known-envs";
 import { recentJumps, useRecentPlaces } from "@/lib/recent-places";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -29,12 +32,14 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
   const bots = usePaletteBots(true);
   const inbox = useInbox(session.status === "signed_in");
   const waiting = inbox.items.length;
+  const orgs = useOrgs();
   const targets = useMemo(() => {
-    const all = jumpTargets(ws.projects, ws.inventory, ws.kinds, envs);
+    const all = [...jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), ...orgJumps(orgs.orgs, orgs.scope)];
     return bots.status === "ready" ? [...all, ...botJumps(bots.bots, waiting)] : all;
-  }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting]);
+  }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting, orgs.orgs, orgs.scope]);
   const places = useRecentPlaces();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
+  const owner = useShownOwner()?.owner ?? null;
   const [asking, setAsking] = useState<BotJump["bot"] | null>(null);
   // "@rev which one is right?": the bot named, then the words for it, carried into its ask line.
   const query = useRef("");
@@ -80,6 +85,13 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
         return q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here);
       }}
       onEscape={onClose}
+      // A question goes to the agents as a goal (Home's prompt), where the project and the model show before anything starts.
+      onAsk={(goal) => {
+        onClose();
+        if (!owner) return showAgents({ kind: "new" });
+        composeGoal(owner, goal);
+        showAgents({ kind: "canvas" });
+      }}
       icon={(j) => ("bot" in j ? <BotAvatar owner={j.bot.owner} handle={j.bot.handle} avatar={j.bot.avatar} size={16} state={j.bot.display === "done" ? undefined : j.bot.display} asleep={j.bot.estop || j.bot.state !== "active"} /> : null)}
       to={to}
       onJump={(j) => {
@@ -88,6 +100,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
           return setAsking(j.bot);
         }
         onClose();
+        if ("scope" in j) return setScope(j.scope);
         // Needs you (and anything else the teammate panel shows) opens beside the page.
         const panel = "href" in j ? panelViewOf(j.href) : null;
         if (panel) openTeammate(panel);

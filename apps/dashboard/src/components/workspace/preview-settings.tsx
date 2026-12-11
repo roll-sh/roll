@@ -27,6 +27,17 @@ function parseStates(text: string): PageState[] {
   }
 }
 
+/** Why a JSON field won't parse (the parser's words), or null when it does or is empty. */
+export function jsonProblem(text: string): string | null {
+  if (!text.trim()) return null;
+  try {
+    JSON.parse(text);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
 /** The flows' sign-ins field's JSON (empty: none): service → {page, steps}. Anything that isn't an
  * object goes to roll as one service with no steps, which roll refuses and says why. */
 export function parseLogins(text: string): Record<string, { page: string; steps: PageState["steps"] }> {
@@ -227,6 +238,14 @@ function Form({
     if (issuers.bad.length) {
       setError(`bypass_issuers: claims are name = pattern pairs separated by commas (repository_owner = acme); not ${issuers.bad.map((l) => `"${l}"`).join(", ")}`);
       return;
+    }
+    // A typo in the JSON fields says so here, not as roll's words about a service named "".
+    for (const [label, text] of [["Page states", states], ["Flows' sign-ins", logins]] as const) {
+      const bad = jsonProblem(text);
+      if (bad) {
+        setError(`${label} isn't valid JSON: ${bad}`);
+        return;
+      }
     }
     setBusy(true);
     setError(null);
@@ -769,7 +788,7 @@ function Form({
             <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
           </Field>
         )}
-        {s.github.screenshot && <Flows projectId={projectId} />}
+        {s.github.screenshot && <Flows projectId={projectId} signIns={saved.github} />}
         {s.github.screenshot && (
           <Field
             label="Flows' sign-ins"
@@ -1177,12 +1196,14 @@ function LinesArea({ lines, min, ...rest }: { lines: string; min: number } & Omi
  *  is taken in until every line reads. */
 function RelationsField({ label, relations, onChange }: { label: string; relations: Relation[] | undefined; onChange: (relations: Relation[]) => void }) {
   const [bad, setBad] = useState<string[]>([]);
+  const badId = useId();
   const lines = relationLines(relations);
   return (
     <>
       <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
+        aria-describedby={bad.length > 0 ? badId : undefined}
         key={lines}
         lines={lines}
         min={1}
@@ -1194,7 +1215,7 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
         }}
       />
       {bad.length > 0 && (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
           Not taken in: a line is schema.table(column, …) -&gt; schema.table(column, …); not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}
@@ -1206,12 +1227,14 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
  *  kept as typed: nothing is taken in until every line reads. */
 function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRule | undefined; onChange: (rule: SubsetRule | null) => void }) {
   const [bad, setBad] = useState<string[]>([]);
+  const badId = useId();
   const lines = subsetLines(rule);
   return (
     <>
       <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
+        aria-describedby={bad.length > 0 ? badId : undefined}
         key={lines}
         lines={lines}
         min={2}
@@ -1223,7 +1246,7 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
         }}
       />
       {bad.length > 0 && (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
           Not taken in: a line is schema.table = all, none, a share (5%), where &lt;condition&gt; or with &lt;parent&gt;; not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}

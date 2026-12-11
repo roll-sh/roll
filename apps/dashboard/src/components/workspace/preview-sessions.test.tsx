@@ -183,7 +183,11 @@ it("asks for a funnel's steps in order, adds its pages' counts, and applies, sav
   await waitFor(() => expect(previewsApi.projectSessions).toHaveBeenLastCalledWith("prj_1", expect.objectContaining({ did: "click:#pay", then: ["error"], why: "error" })));
   expect(screen.getByRole("combobox", { name: "Why it was kept" })).toHaveValue("error");
   expect(screen.getByRole("textbox", { name: "What they did: clicked" })).toHaveValue("#pay");
+  // It's the project's, gone for everyone: asked first.
+  const asked = vi.spyOn(window, "confirm").mockReturnValue(true);
   await userEvent.click(screen.getByRole("button", { name: "Delete this saved filter" }));
-  expect(previewsApi.deleteSessionFilter).toHaveBeenCalledWith("prj_1", "pvsf_1");
+  expect(asked).toHaveBeenCalledWith(expect.stringMatching(/^Delete the saved filter "Pay then error"\?/));
+  await waitFor(() => expect(previewsApi.deleteSessionFilter).toHaveBeenCalledWith("prj_1", "pvsf_1"));
+  asked.mockRestore();
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Saved filters" })).not.toHaveTextContent("Pay then error"));
 });

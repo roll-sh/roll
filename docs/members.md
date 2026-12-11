@@ -64,6 +64,12 @@ type Member = {
   its members have the org's base project role, and a person's session grant is the most each
   path gives them (their own role, their groups', their org's). An org membership is itself a
   rule on the org's id, so the gate decides `/v1/orgs/{org}` as it decides a project's routes.
+- A project's repos are the repo owner's to decide, never the project's: placing an org's repo
+  (`roll/roll`) on a project gives no member anything in it. What a member's own machines do with
+  it is the org's setting **Members' own machines** (`member_machines`, in the org's settings under
+  Base permissions, default on; docs/orgs.md): on, a member's laptop or sandbox clones the repo and
+  publishes to it as far as that member reaches it (docs/code/agents.md, "Agents in roll code");
+  off, only the org's own machines do.
 
 ### Built-in roles
 
@@ -523,7 +529,7 @@ Not yet:
 - one link that makes an account and accepts (D5's waiting invite: an address without an account
   waits until roll's operator or an admin makes it, then the same link works);
 - the namespace handle beside a shared project's name in the sidebar, the "not trusted here" mark
-  on the canvas, Home's invites badge;
+  on the canvas;
 - the two-node test (`crates/roll-secrets/tests/nodes.rs`): every check reads the shared databases
   on each request, so nothing is held per node.
 

@@ -37,16 +37,31 @@ pub fn secret_name(name: &str, product: &str) -> bool {
 /// of a key, swapped by roll's egress proxy), and workspace project invites (`rlv_`,
 /// docs/members.md), machines' bootstrap tokens (`rlbt_`) and machine credentials (`rlmc_`,
 /// roll-access's chains), and roll packages' registry tokens and upload capabilities (`rlpk_`,
-/// five minutes to an hour). (`rlh_` is roll code's automations' inbound webhook secrets: another
-/// shape, not ours.)
-pub const SECRET_PREFIXES: [&str; 15] = ["rlt_", "rlo_", "rlf_", "rlc_", "rlk_", "rlp_", "rlb_", "rpb_", "rlq_", "rlr_", "rlph_", "rlv_", "rlbt_", "rlmc_", "rlpk_"];
+/// five minutes to an hour), and roll gateway's client keys (`rgk_`: a model gateway's keys, the
+/// public ones too, docs/code/gateway.md "Keys"; 52 random characters, 260 bits). (`rlh_` is roll
+/// code's automations' inbound webhook secrets: another shape, not ours.)
+pub const SECRET_PREFIXES: [&str; 16] = ["rlt_", "rlo_", "rlf_", "rlc_", "rlk_", "rlp_", "rlb_", "rpb_", "rlq_", "rlr_", "rlph_", "rlv_", "rlbt_", "rlmc_", "rlpk_", GATEWAY_KEY_PREFIX];
 
-/// A secret: `prefix`, 34 random characters of lowercase base32 (170 bits) and 6 of checksum, so a
-/// scanner can tell a real roll token from look-alike text without asking roll ([`checksum_ok`],
-/// as GitHub's tokens carry a CRC32).
+/// roll gateway's client keys' prefix.
+pub const GATEWAY_KEY_PREFIX: &str = "rgk_";
+
+/// How many random characters a secret with `prefix` carries: 34 (170 bits), and 52 (260 bits) for
+/// a gateway key, which a stranger may try against a public address.
+fn random_len(prefix: &str) -> usize {
+    if prefix == GATEWAY_KEY_PREFIX { 52 } else { 34 }
+}
+
+/// How long a secret with `prefix` is after it: its random characters and the 6 of checksum.
+pub fn secret_len(prefix: &str) -> usize {
+    random_len(prefix) + 6
+}
+
+/// A secret: `prefix`, random characters of lowercase base32 ([`random_len`]) and 6 of checksum,
+/// so a scanner can tell a real roll token from look-alike text without asking roll
+/// ([`checksum_ok`], as GitHub's tokens carry a CRC32).
 pub fn new_secret(prefix: &str) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut b = [0u8; 34];
+    let mut b = vec![0u8; random_len(prefix)];
     getrandom::fill(&mut b).expect("system randomness");
     let body = format!("{prefix}{}", b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect::<String>());
     let sum = checksum(&body);
@@ -63,8 +78,8 @@ pub fn checksum(body: &str) -> String {
 /// Whether `s` is shaped like a roll secret ([`SECRET_PREFIXES`]) whose checksum holds: what
 /// scanners look for. Secrets made before checksums don't pass, but still work.
 pub fn checksum_ok(s: &str) -> bool {
-    let Some(rest) = SECRET_PREFIXES.iter().find_map(|p| s.strip_prefix(p)) else { return false };
-    rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)) && checksum(&s[..s.len() - 6]) == s[s.len() - 6..]
+    let Some((prefix, rest)) = SECRET_PREFIXES.iter().find_map(|p| s.strip_prefix(p).map(|r| (*p, r))) else { return false };
+    rest.len() == secret_len(prefix) && rest.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)) && checksum(&s[..s.len() - 6]) == s[s.len() - 6..]
 }
 
 /// Products whose writes people and other agents read, and `published`: what a tool puts on a public

@@ -1,6 +1,9 @@
 import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { showNotice } from "@/lib/notice";
+import { confirmAction } from "../confirm-dialog";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, offered, SECRET_KEY, TAG, type Action, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
@@ -11,6 +14,7 @@ import { misfit } from "@/lib/secrets-required";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "../agents/ui/menu";
 import { Segmented } from "../agents/ui/toggle-group";
 import { FolderCrumbs } from "./folders";
+import { TotpCheck } from "./totp-check";
 import { FolderPolicyChip } from "./folder-policy";
 import { useSlashFocus } from "./grid";
 import type { Drawer } from "./history";
@@ -55,6 +59,24 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   // Last changes and reads (from the audit log): one call per folder view.
   const insights = useLoad(() => api.insights(env.slug, path), [api, env.slug, path]);
   const insightOf = useMemo(() => new Map((insights.data?.keys ?? []).map((k) => [k.key, k])), [insights.data]);
+  // What a teammate, a sync or an approved request changed shows without a reload: read again,
+  // quietly, when the tab comes back and once a minute while it's visible (Vercel's refetch on focus).
+  const quiet = useRef<() => void>(() => {});
+  quiet.current = () => {
+    list.refresh();
+    folders.refresh();
+    open.refresh();
+    imports.refresh();
+  };
+  // The first pass is the loads above: only what follows reads again.
+  const first = useRef(true);
+  usePollLoop(
+    useCallback(async () => {
+      if (first.current) first.current = false;
+      else quiet.current();
+    }, []),
+    60_000,
+  );
   const [unread, setUnread] = useState(false);
   /** The imports panel, open with one import picked out (an imported key's source was clicked). */
   const [importsOpen, setImportsOpen] = useState<{ highlight: Import | null } | null>(null);
@@ -220,6 +242,24 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </button>
     </>
   );
+  // A folder and everything under it, as one change in its history (`DELETE …/folders`): its name
+  // typed first, as GitHub asks before a repository goes. Always: the list shown can be a moment
+  // old or not read, and other people's personal values under it go too without being listed.
+  const deletable = path !== "/" && can("delete");
+  const deleteFolder = async () => {
+    const sure = await confirmAction(`Delete ${path} in ${env.name}? Every key in it and in the folders under it goes, other people's personal values too, as one change in its history.`, {
+      word: folderName(path),
+    });
+    if (!sure) return;
+    try {
+      await api.deleteFolder(env.slug, path);
+      showNotice({ text: `Deleted ${path} in ${env.name}.` });
+      const parent = path.replace(/\/[^/]+\/?$/, "");
+      go({ env: env.slug, path: parent || undefined });
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
   const newFolder = can("write") && <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />;
   const unreadChip = insights.data && (unreadCount > 0 || unread) && (
     <Chip on={unread} onClick={() => setUnread((u) => !u)} title="Keys nobody revealed, exported, resolved or synced in 90 days: candidates to clean up">
@@ -317,6 +357,14 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       <ShieldAlert className="size-3.5" /> Add a decoy…
                     </MenuItem>
                   )}
+                  {deletable && (
+                    <>
+                      <MenuSeparator />
+                      <MenuItem variant="destructive" onClick={() => void deleteFolder()}>
+                        <Trash2 className="size-3.5" /> Delete this folder…
+                      </MenuItem>
+                    </>
+                  )}
                 </MenuPopup>
               </Menu>
               {can("write") && (
@@ -383,15 +431,23 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
             <button className={button} onClick={() => setDrawer({ kind: "changes" })} title="History (h)">
               <History className="size-3.5" /> History
             </button>
-            {canProject("admin") && (
+            {(canProject("admin") || deletable) && (
               <Menu>
                 <MenuTrigger className={iconButton} aria-label="More for this folder">
                   <MoreHorizontal className="size-3.5" />
                 </MenuTrigger>
                 <MenuPopup align="end" className="w-56">
-                  <MenuItem onClick={() => setDecoying(true)}>
-                    <ShieldAlert className="size-3.5" /> Add a decoy…
-                  </MenuItem>
+                  {canProject("admin") && (
+                    <MenuItem onClick={() => setDecoying(true)}>
+                      <ShieldAlert className="size-3.5" /> Add a decoy…
+                    </MenuItem>
+                  )}
+                  {canProject("admin") && deletable && <MenuSeparator />}
+                  {deletable && (
+                    <MenuItem variant="destructive" onClick={() => void deleteFolder()}>
+                      <Trash2 className="size-3.5" /> Delete this folder…
+                    </MenuItem>
+                  )}
                 </MenuPopup>
               </Menu>
             )}
@@ -863,7 +919,8 @@ function SecretRow({
   }, [focus]);
 
   const del = () =>
-    onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
+    // The version read here: a value someone changed since isn't deleted unseen (409 stale), as an edit isn't.
+    onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined, s.version), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined, if_version: s.version }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
   const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${credential.length > 1 ? credential.join(", ") : s.key}`).then(() => setRotating(false));
   const grace = Number(s.link?.options?.grace_minutes ?? 60);
   // Config, not a secret (the `plain` tag): never exposed or weak on Health, never a leak.
@@ -946,6 +1003,7 @@ function SecretRow({
               {/* The shared value under your override: its stored text (a reveal of the key would answer yours). */}
               <Reveal className="flex-1" may={can("reveal")} load={s.overridden ? () => api.versionValue(env.slug, s.key, s.version, path, "shared") : () => api.value(env.slug, s.key, path)} />
               {totp && can("reveal") && <TotpCode load={() => api.totp(env.slug, s.key, path)} />}
+              {totp && can("write") && <TotpCheck name={s.key} check={(code) => api.verifyTotp(env.slug, s.key, code, path)} />}
             </>
           )}
         </div>

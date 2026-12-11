@@ -1,5 +1,6 @@
 import { ChevronDown, GitPullRequest, Lock, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from "@/lib/code-api";
@@ -35,19 +36,8 @@ function useRepoList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
   return { info, repos, offline };
 }

@@ -1,13 +1,13 @@
+import { copyOrSay } from "@/lib/notice";
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 
 // A page's loading state lives with the skeletons it draws: route files import it from there,
 // without the rest of this module (its icons, `DotField`, the clipboard) on every page.
 export { Connecting } from "./loading";
-import { copyPlain } from "@/lib/clipboard";
 import { useUnreachableSince } from "@/lib/reach";
 import { useLeaveGuard } from "@/lib/drafts";
 
@@ -27,14 +27,19 @@ export function ago(ts: number) {
   return since(ts, Date.now() / 1000);
 }
 
+/** The one copy-with-a-tick: "Copied" only once it was (a roll over plain http copies through a
+ *  selection instead), and a copy that failed says so, which matters beside a secret shown once. */
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
-  // "Copied" only once it was: a roll served over plain http copies through a selection instead.
-  const copy = (key: string, text: string) =>
-    void copyPlain(text).then(() => {
-      setCopied(key);
-      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-    }, () => {});
+  const copy = useCallback(
+    (key: string, text: string) =>
+      void copyOrSay(text).then((ok) => {
+        if (!ok) return;
+        setCopied(key);
+        setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
+      }),
+    [],
+  );
   return { copied, copy };
 }
 
@@ -154,7 +159,10 @@ export function pressable(onPress: () => void) {
 export function ErrorNote({ error }: { error: string | null }) {
   if (!error) return null;
   return (
-    <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>
+    // An alert, as LoadError is: a failed action is said to a screen reader too, not only shown.
+    <p role="alert" className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
+      {error}
+    </p>
   );
 }
 

@@ -7,11 +7,14 @@
  *
  * - `panel`: setup (with `onAcknowledge`, a checkbox the owner ticks), the Gateway section's list
  *   of machines, the new-sandbox dialog, a member's endpoint;
- * - `inline`: under a provider that goes through the gateway ("via roll gateway on <host>").
+ * - `inline`: under a provider that goes through the gateway ("via roll gateway on <host>");
+ * - `brief`: on the canvas's gateway card, one line ("Requests go out from <host>") with the whole
+ *   notice in a hover card (`pop`), and on focus.
  */
 
 import { Globe } from "lucide-react";
 import { useId, type ReactNode } from "react";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui";
 import { hostNoticeText, noticeText, type NoticeWho } from "@/lib/agents-gateway";
 import { cn } from "../ui";
 
@@ -32,7 +35,7 @@ export function GatewayNotice({
   fallback: boolean;
   /** The machine is the gateway's computer itself. */
   self?: boolean;
-  variant?: "panel" | "inline";
+  variant?: "panel" | "inline" | "brief";
   /** Setup: the checkbox's state, and its change. */
   acknowledged?: boolean;
   onAcknowledge?: (on: boolean) => void;
@@ -41,6 +44,32 @@ export function GatewayNotice({
 }) {
   const id = useId();
   const text = self ? hostNoticeText(host) : noticeText(host, who, fallback);
+  if (variant === "brief") {
+    return (
+      <Popover>
+        <PopoverTrigger
+          openOnHover
+          delay={200}
+          closeDelay={150}
+          render={
+            <button
+              type="button"
+              data-nodrag
+              data-gateway-notice
+              aria-label={text}
+              className={cn("flex min-w-0 items-center gap-1.5 rounded text-left text-[11.5px] text-subtle outline-none hover:text-muted focus-visible:ring-1 focus-visible:ring-accent/50", className)}
+            />
+          }
+        >
+          <Globe className="size-3 shrink-0" strokeWidth={1.75} aria-hidden />
+          <span className="min-w-0 truncate">Requests go out from {host}</span>
+        </PopoverTrigger>
+        <PopoverPopup side="bottom" align="start" sideOffset={6} className="w-[280px] p-3 text-[12px] leading-snug text-muted">
+          {text}
+        </PopoverPopup>
+      </Popover>
+    );
+  }
   if (variant === "inline") {
     return (
       <p data-gateway-notice className={cn("flex items-start gap-1.5 text-[11.5px] leading-snug text-subtle", className)}>

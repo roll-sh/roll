@@ -714,7 +714,7 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 
 /// Keep `guard` for as long as the response body is being sent. An event stream also ends when
 /// the repo starts moving to another node (its client reconnects there).
-fn hold(resp: Response, guard: Guard) -> Response {
+pub(crate) fn hold(resp: Response, guard: Guard) -> Response {
     let stream = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
     let (parts, inner) = resp.into_parts();
     let end: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = if stream { Some(Box::pin(guard.ending())) } else { None };

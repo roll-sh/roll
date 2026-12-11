@@ -107,8 +107,9 @@ struct Args {
     merge_threads: Option<usize>,
     /// Serve this many clusters, `t1`…`tN`, each with the Basic user and password `t<i>` and a
     /// payer of its own, under rolld's node limits: `2 × cores` requests running node-wide (writes
-    /// on half of them), and each cluster's thread pools sized for one processor. 0: one cluster
-    /// (`--cluster`), no authentication, no node-wide cap.
+    /// on a quarter of them, two at least), each cluster's `write` pool running all but one of
+    /// those, and its pools sized as for one processor. 0: one cluster (`--cluster`), no
+    /// authentication, no node-wide cap.
     #[arg(long, default_value_t = 0)]
     tenants: usize,
     /// Append the node's merge budget, running slots and each cluster's metered CPU as a JSON
@@ -205,7 +206,7 @@ async fn run() -> anyhow::Result<()> {
         node_settings,
         test_features: args.test_features || args.yaml_test_cluster,
         // One tenant: the host's numbers are its own. Several: as on rolld, where a cluster's
-        // pools are sized for one processor.
+        // pools report one processor (`write` runs all but one of the node's write slots).
         host_metrics: tenants == 0,
         // As rolld does: stored secrets sealed under ROLL_SECRET_KEY when it's set.
         sealer: std::env::var("ROLL_SECRET_KEY").ok().and_then(|k| search_es::seal::Sealer::from_secret(&k)),

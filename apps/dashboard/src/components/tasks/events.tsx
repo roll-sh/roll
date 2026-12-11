@@ -1,3 +1,4 @@
+import { usePaged } from "./use-paged";
 import { Send } from "lucide-react";
 import { useState } from "react";
 import { formatTime, rel, tasks } from "@/lib/tasks-api";
@@ -26,14 +27,12 @@ import { pressable } from "@/components/ui";
 export function EventsTab() {
   const open = useOpenDetail();
   const [name, setName] = useState("");
-  const [limit, setLimit] = useState(50);
-  const list = usePoll(() => tasks.events({ name: name.trim() || undefined, limit }), 4000, `${name}|${limit}`);
+  const { list, items, cursor, loadMore, loading } = usePaged((q) => tasks.events({ name: name.trim() || undefined, ...q }), 4000, name);
   const now = useNow(5000);
-  const items = list.data?.items ?? [];
 
   return (
     <div className="grid gap-4 lg:grid-cols-5">
-      <Panel className="lg:col-span-3" title="Recent events" meta={list.data ? `${items.length}${list.data.cursor ? "+" : ""}` : undefined}>
+      <Panel className="lg:col-span-3" title="Recent events" meta={list.data ? `${items.length}${cursor ? "+" : ""}` : undefined}>
         <div className="border-b border-line px-5 py-3">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Filter by exact name, e.g. order.created" className={`${input} w-full font-mono text-[12px]`} />
         </div>
@@ -66,7 +65,7 @@ export function EventsTab() {
             ))}
           </ul>
         )}
-        <LoadMore cursor={list.data?.cursor} onMore={() => setLimit((l) => l + 50)} loading={false} />
+        <LoadMore cursor={cursor} onMore={() => void loadMore()} loading={loading} />
       </Panel>
       <SendEvent onSent={list.reload} />
     </div>

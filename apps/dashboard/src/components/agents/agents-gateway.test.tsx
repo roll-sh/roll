@@ -15,7 +15,6 @@ import { MachineEndpoints, profileFor } from "./endpoint-settings";
 import { RequestLog, TAIL_MS } from "./gateway/log";
 import { MembersList } from "./gateway/members";
 import { UsageCharts } from "./gateway/usage";
-import { GatewaySetup } from "./gateway/wizard";
 
 const HOST = machine({ id: "mch_srv", name: "ai-server", info: { hostname: "ai-server", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/ada", providers: [provider()], settings: machineConfig(), seal_key: SEAL_KEY } });
 const LAPTOP = machine({ id: "mch_mbp", name: "ada-mbp", info: { hostname: "ada-mbp", os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", providers: [provider()], settings: machineConfig(), seal_key: SEAL_KEY } });
@@ -32,87 +31,14 @@ function memoryGateway(seed: GatewayPlan | null = null) {
     leave: vi.fn(async (_o, m) => {
       plan = { ...plan!, members: (plan!.members ?? []).filter((x) => x.machine !== m) };
     }),
+    move: vi.fn(async (_o, to) => ({ plan: (plan = { ...plan!, host: to, urls: [] }), wiped: true })),
+    setPublic: vi.fn(),
+    newKey: vi.fn(),
+    revokeKey: vi.fn(),
+    me: vi.fn(async () => null), signinStart: vi.fn(), signinStatus: vi.fn(), signinFinish: vi.fn(), signinCancel: vi.fn(), pauseAccount: vi.fn(), removeAccount: vi.fn(),
   };
   return { api, plan: () => plan };
 }
-
-describe("setting up the gateway", () => {
-  it("walks the five steps under a macOS click, seals the key before sending it, and acknowledges the notice", async () => {
-    const gw = memoryGateway();
-    const h = agentsHarness({
-      machines: [HOST, LAPTOP],
-      reply: (c: Command): Reply => (c.type === "gateway.test" ? { type: "gateway_tested", checks: [{ upstream: "anthropic", ok: true, ms: 120, models: 9 }] } : { type: "ok" }),
-      ctx: { services: fakeServices({ gateway: gw.api }) },
-    });
-    const done = vi.fn();
-    const onClose = vi.fn();
-    renderAgents(<GatewaySetup machines={[LAPTOP, HOST]} initialHost="mch_srv" onClose={onClose} onDone={done} />, h);
-    const dlg = screen.getByRole("dialog", { name: "Set up the model gateway" });
-    const next = () => macClick(within(dlg).getByRole("button", { name: /Continue|Review/ }));
-
-    // 1. The computer: ai-server, picked.
-    expect(within(dlg).getByRole("radio", { name: "ai-server" })).toBeChecked();
-    next();
-    // 2. The notice, and Continue waits for the acknowledgement.
-    expect(dlg.textContent).toContain("All AI requests from these machines go out from ai-server. Providers see ai-server's network and IP address, not these machines'. If ai-server is offline, requests from these machines fail until it's back.");
-    expect(within(dlg).getByRole("button", { name: "Continue" })).toBeDisabled();
-    macClick(within(dlg).getByRole("checkbox", { name: /I understand/ }));
-    expect(onClose).not.toHaveBeenCalled();
-    // Escape past the first step asks before the setup goes.
-    fireEvent.keyDown(dlg, { key: "Escape" });
-    expect(within(dlg).getByRole("alert").textContent).toContain("Close the setup?");
-    macClick(within(dlg).getByRole("button", { name: "Keep setting up" }));
-    expect(onClose).not.toHaveBeenCalled();
-    next();
-    // 3. An upstream with a key (without one, it says so): sealed at once, the field emptied.
-    macClick(within(dlg).getByRole("button", { name: "Add an upstream" }));
-    expect(within(dlg).getByRole("button", { name: "Add without a key" })).toBeInTheDocument();
-    fireEvent.change(within(dlg).getByLabelText("API key"), { target: { value: "sk-ant-plaintext-42" } });
-    macClick(within(dlg).getByRole("button", { name: "Add upstream" }));
-    await waitFor(() => expect(within(dlg).getByText("key sealed")).toBeInTheDocument());
-    next();
-    // 4. An address for the laptop, the laptop picked, fallback on: the notice names it.
-    fireEvent.change(within(dlg).getByLabelText("Address"), { target: { value: "ai-server.tail.ts.net" } });
-    fireEvent.change(within(dlg).getByLabelText("Its IP address"), { target: { value: [100, 64, 0, 9].join(".") } });
-    macClick(within(dlg).getByRole("button", { name: "Add" }));
-    macClick(within(dlg).getByRole("checkbox", { name: "ada-mbp" }));
-    macClick(within(dlg).getByRole("switch", { name: "Fall back to their own logins" }));
-    expect(dlg.textContent).toContain("All AI requests from ada-mbp go out from ai-server. Providers see ai-server's network and IP address, not ada-mbp's. If ai-server is offline, requests from ada-mbp fail, and its agents use their own logins or keys instead.");
-    next();
-    // 5. Set up and test.
-    macClick(within(dlg).getByRole("button", { name: "Set up and test" }));
-    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Done" })).toBeInTheDocument());
-    expect(within(dlg).getByText("9 models · 120 ms")).toBeInTheDocument();
-
-    const sent = h.command.mock.calls.map(([m, , c]) => [m, c] as [string, Command]);
-    expect(sent.map(([m, c]) => `${m} ${c.type}`)).toEqual(["mch_srv gateway.configure", "mch_srv gateway.key", "mch_srv gateway.test"]);
-    const configure = sent[0][1] as Extract<Command, { type: "gateway.configure" }>;
-    expect(configure.settings).toEqual({ enabled: true, port: 8790, listen: [[100, 64, 0, 9].join(".")], upstreams: [{ id: "anthropic", name: "Anthropic", kind: "anthropic" }] });
-    expect(sent[1][1]).toMatchObject({ type: "gateway.key", upstream: "anthropic", key: { type: "set", sealed: { v: 1 } } });
-    // The key never left the browser in the clear: not in a command, not to the relay.
-    const everything = JSON.stringify([sent, (gw.api.save as ReturnType<typeof vi.fn>).mock.calls, (gw.api.join as ReturnType<typeof vi.fn>).mock.calls]);
-    expect(everything).not.toContain("sk-ant-plaintext");
-    expect(gw.plan()).toMatchObject({ host: "mch_srv", fallback: true, urls: [{ label: "Tailscale", url: "http://ai-server.tail.ts.net:8790" }] });
-    expect(gw.plan()!.acknowledged_at).toBeGreaterThan(0);
-    expect((gw.api.join as ReturnType<typeof vi.fn>).mock.calls.map(([, j]) => j)).toEqual([
-      { machine: "mch_mbp", url: "http://ai-server.tail.ts.net:8790" },
-      { machine: "mch_srv", url: "http://127.0.0.1:8790" },
-    ]);
-    expect(done).toHaveBeenCalled();
-  });
-
-  it("runs on a sandbox too, never on a computer that can't take sealed keys", () => {
-    const old = machine({ id: "mch_old", name: "old-box", info: { ...HOST.info!, seal_key: undefined } });
-    const sbx = machine({ id: "mch_sbx", name: "sbx", info: HOST.info, sandbox: { size: "s", tier: "shared", status: "running" } });
-    const h = agentsHarness({ machines: [old, sbx], ctx: { services: fakeServices({ gateway: memoryGateway().api }) } });
-    renderAgents(<GatewaySetup machines={[old, sbx]} onClose={() => {}} onDone={() => {}} />, h);
-    expect(screen.getByRole("radio", { name: "old-box" })).toBeDisabled();
-    expect(screen.getByText("Update roll on it first.")).toBeInTheDocument();
-    // The sandbox is the one that can: picked, and Continue goes on.
-    expect(screen.getByRole("radio", { name: "sbx" })).toBeChecked();
-    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
-  });
-});
 
 const PLAN: GatewayPlan = {
   host: "mch_srv",

@@ -49,6 +49,7 @@ pub(super) fn add(tx: &Transaction<'_>, r: &Record, cost: u64, log_bodies: bool)
             status: a.status,
             ms: a.ms,
             error: a.error.as_deref().map(|e| cut(e, ERROR).to_string()),
+            account: a.account.as_deref().map(|e| cut(e, gateway_limits::ID).to_string()),
         })
         .collect();
     let failed = is_error(r) || r.attempts.len() > 1;

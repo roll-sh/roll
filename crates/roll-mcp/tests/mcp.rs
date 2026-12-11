@@ -436,7 +436,11 @@ async fn a_connections_url_picks_its_tools() {
         };
         let listed = names(&rpc(at(""), "tools/list", json!({})).await);
         assert!(listed.contains(&"roll_find_tools".into()) && listed.contains(&"roll_run_read".into()) && !listed.iter().any(|n| n.starts_with("postgres_")), "{listed:?}");
-        assert!(!listed.contains(&"roll_run".into()) && !listed.contains(&"roll_run_destructive".into()), "a reader has nothing to run that changes things: {listed:?}");
+        // A reader writes nothing; what it may still change is access's (ending its person's
+        // elevations, `access_end`), found and run through roll_run_destructive.
+        assert!(!listed.contains(&"roll_run".into()), "a reader has nothing to run that writes: {listed:?}");
+        let ends = rpc(at(""), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "end an elevation" } })).await;
+        assert_eq!((&ends["structuredContent"]["tools"][0]["name"], &ends["structuredContent"]["tools"][0]["run_with"]), (&json!("access_end"), &json!("roll_run_destructive")), "{ends}");
         assert!(listed.contains(&"roll_find".into()), "finding a resource by name works in search mode too: {listed:?}");
         let found = rpc(at(""), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "list postgres projects" } })).await;
         assert_eq!(found["structuredContent"]["tools"][0]["name"], "postgres_list_projects", "{found}");
@@ -473,7 +477,9 @@ async fn a_connections_url_picks_its_tools() {
         let refused = rpc("/v1/mcp".into(), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "workflow": "try_migration_on_branch", "arguments": { "project": "pa" } } })).await;
         assert!(refused["isError"] == true && refused["content"][0]["text"].as_str().unwrap().starts_with("no such workflow"), "{refused}");
         let (_, _, ro) = d.http(OPERATOR, Method::POST, &at("&readonly=1"), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
-        assert!(!names(&ro["result"]).iter().any(|n| n == "roll_run" || n == "roll_run_destructive"), "{ro}");
+        // Read-only lists no roll_run; its roll_run_destructive runs only reads an admin makes
+        // (who can, what a change would do), as a credential's read would be.
+        assert!(!names(&ro["result"]).iter().any(|n| n == "roll_run"), "{ro}");
         let (s, _, _) = d.http(OPERATOR, Method::POST, "/v1/mcp?tools=some", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "a name no tool has: refused, not silently empty");
         // Single tools picked (GitHub's X-MCP-Tools list) or dropped (exclusion wins): what's shown and
@@ -1845,6 +1851,27 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert_eq!(asked["structuredContent"]["status"], "approval_pending", "{asked}");
     let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
     assert!(why.contains("postgres_query, data from the user's systems") && why.contains("sends data out"), "{asked}");
+}
+
+/// Search mode lists what an agent at work needs, small enough to load upfront: finding and
+/// running tools, finding a resource, who it is, what it may do and asking for more. Access's
+/// other tools (audit logs, who can, tokens) are found and run like any product's.
+#[tokio::test]
+async fn search_mode_lists_what_an_agent_needs() {
+    let d = Daemon::new();
+    let (_, _, out) = d.http(OPERATOR, Method::POST, "/v1/mcp?tools=search", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
+    let mut listed = names(&out["result"]);
+    listed.sort();
+    let want = ["access_check", "access_request_access", "access_wait_approval", "access_whoami", "roll_find", "roll_find_tools", "roll_run", "roll_run_destructive", "roll_run_read"];
+    assert_eq!(listed, want, "{out}");
+    let bytes = out["result"]["tools"].to_string().len();
+    assert!(bytes < 9 * 1024, "search mode's list is {bytes} bytes");
+    let rpc = |name: &str, args: Value| d.http(OPERATOR, Method::POST, "/v1/mcp?tools=search", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } })));
+    let (_, _, found) = rpc("roll_find_tools", json!({ "query": "who can read a postgres project" })).await;
+    let first = &found["result"]["structuredContent"]["tools"][0];
+    assert_eq!((&first["name"], &first["run_with"]), (&json!("access_who_can"), &json!("roll_run_destructive")), "{found}");
+    let (_, _, ran) = rpc("roll_run_destructive", json!({ "tool": "access_who_can", "arguments": { "product": "postgres", "action": "read" } })).await;
+    assert_eq!(ran["result"]["isError"], false, "{ran}");
 }
 
 /// In search mode the tool a run ran isn't listed, and a client sends no call of an unlisted tool:

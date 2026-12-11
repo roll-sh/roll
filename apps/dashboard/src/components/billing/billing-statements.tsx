@@ -6,6 +6,7 @@ import { Collapse } from "../agents/animated-height";
 import { btn } from "../ui";
 import { Card } from "./billing-month";
 import { Connecting } from "../ui";
+import { LoadFailed } from "../loading";
 
 const STATE: Record<Statement["state"], string> = { open: "open", settled: "settled" };
 const INVOICE: Record<string, string> = { pending: "invoice pending", sent: "invoiced", manual: "invoiced by roll" };
@@ -25,7 +26,7 @@ function download(s: Statement) {
  * resource, quantity, amount) and its totals exactly as the API sums them: amounts are read to the
  * cent here, and the CSV keeps every nano-dollar.
  */
-export function Statements({ statements }: { statements: Statement[] | null }) {
+export function Statements({ statements, failed = 0, onRetry }: { statements: Statement[] | null; failed?: number; onRetry?: () => void }) {
   const [open, setOpen] = useState<string | null>(null);
   return (
     <Card id="statements" title="Statements" aside={statements?.length ? "past months" : undefined}>
@@ -33,6 +34,8 @@ export function Statements({ statements }: { statements: Statement[] | null }) {
         <div className="px-4 pb-4">
           <Connecting shape="lines" rows={2} label="Reading past months…" />
         </div>
+      ) : failed > 0 && statements.length === 0 ? (
+        <LoadFailed what="Past months" error={`${failed} of the last months couldn't be read.`} onRetry={onRetry} className="mx-4 mb-4" />
       ) : statements.length === 0 ? (
         <p className="px-4 pb-4 text-[12.5px] text-subtle">No past months yet. A month&apos;s statement is settled an hour after it ends.</p>
       ) : (
@@ -67,6 +70,14 @@ export function Statements({ statements }: { statements: Statement[] | null }) {
             );
           })}
         </ul>
+      )}
+      {failed > 0 && !!statements?.length && (
+        <p role="alert" className="flex items-center gap-3 border-t border-line px-4 py-2.5 text-[12.5px] text-muted">
+          {failed === 1 ? "One month" : `${failed} months`} couldn&apos;t be read.
+          <button type="button" onClick={onRetry} className="text-accent hover:underline">
+            Try again
+          </button>
+        </p>
       )}
     </Card>
   );

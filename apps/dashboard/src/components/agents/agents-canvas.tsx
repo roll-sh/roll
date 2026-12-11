@@ -58,11 +58,13 @@ import { CanvasEngine, type SceneEdge, type SceneLink, type SceneMeta } from "./
 
 /**
  * A connection drawn on the canvas (`lib/agents-access.ts`): from a machine's card to an access
- * card, with what it carries (`label`, in the gap before the access column) and, when it can be
- * undone here, the question its Disconnect asks (`cut`).
+ * card. `label` (in the gap before the access column) only says what needs attention
+ * ("connecting…", "couldn't join"); what it carries is `detail`, shown on hover beside its
+ * Disconnect, the question that asks (`cut`).
  */
 export interface CanvasLink extends SceneLink {
   label?: string;
+  detail?: string;
   cut?: string;
 }
 import { AnimatePresence, motion, useMotionValue, type Transition } from "motion/react";
@@ -279,17 +281,17 @@ export const AgentsCanvas = memo(forwardRef<
     };
     const spacing = density === "compact" ? COMPACT_SPACING : SPACING;
     // A phone is one list of cards as wide as each other: no indents (the trunk runs beside them).
-    const shape: CanvasShape = { direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing };
+    // The access cards are a column of their own, left of the rest (`placeAccess`): the tree is
+    // laid out (and planned for the room it leaves) without them, its idle machines kept left.
+    const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
+    const shape: CanvasShape = { direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, left: access.length > 0 };
     // Planning lays the canvas out many ways (~100 ms at 1000 threads): only again when something it
     // reads changed (the tree, a card's size, what matters, the room), not for every streamed record.
-    // The access cards are a column of their own, right of the rest (`placeAccess`): the tree is
-    // laid out (and planned for the room it leaves) without them.
-    const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
     const tree = access.length ? { roots: arranged.roots.filter((k) => !access.includes(k)), nodes: arranged.nodes } : arranged;
     const room = screen.w - (access.length ? ACCESS_ROOM : 0);
     let wraps = NO_WRAPS;
     if (wrap) {
-      const parts = [direction, density ?? "", room, screen.h, overview, tree.roots.join(",")];
+      const parts = [direction, density ?? "", room, screen.h, overview, access.length > 0, tree.roots.join(",")];
       for (const [k, n] of tree.nodes) {
         const s = size(k);
         parts.push(`${k} ${s.w}x${s.h}${important(k) ? "!" : ""}>${n.children.join(",")}`);
@@ -334,13 +336,13 @@ export const AgentsCanvas = memo(forwardRef<
       const b = positions.get(l.to);
       if (!a || !b || !l.label) continue;
       const c = linkCurve(a, shownSize(l.from), b, shownSize(l.to));
-      const x = c[3].x - ACCESS_GAP / 2;
-      // The point of the curve at that x (it only runs left to right).
+      const x = c[3].x + ACCESS_GAP / 2;
+      // The point of the curve at that x (it only runs right to left: machine to access card).
       let lo = 0;
       let hi = 1;
       for (let i = 0; i < 20; i++) {
         const mid = (lo + hi) / 2;
-        if (bezierAt(c, mid).x < x) lo = mid;
+        if (bezierAt(c, mid).x > x) lo = mid;
         else hi = mid;
       }
       out.push({ key: l.key, text: l.label, state: l.state, x, y: bezierAt(c, lo).y });
@@ -1153,6 +1155,7 @@ export const AgentsCanvas = memo(forwardRef<
             at={hoverAt}
             k={hover.k}
             asking={hover.asking ? (links.find((l) => l.key === hover.key)?.cut ?? null) : null}
+            detail={links.find((l) => l.key === hover.key)?.detail}
             onAsk={() => setHover((h) => h && { ...h, asking: true })}
             onKeep={() => setHover(null)}
             onDisconnect={() => {
@@ -1322,7 +1325,7 @@ function WireGhost({ from, to, over, name }: { from: Point; to: Point; over: str
   return (
     <>
       <svg aria-hidden className="fade-in pointer-events-none absolute inset-0 z-20 h-full w-full">
-        <path d={`M ${from.x} ${from.y} C ${from.x + d} ${from.y}, ${to.x - d} ${to.y}, ${to.x} ${to.y}`} fill="none" stroke="var(--accent)" strokeOpacity={over ? 0.9 : 0.6} strokeWidth={1.5} strokeDasharray={over ? undefined : "4 4"} strokeLinecap="round" />
+        <path d={`M ${from.x} ${from.y} C ${from.x - d} ${from.y}, ${to.x + d} ${to.y}, ${to.x} ${to.y}`} fill="none" stroke="var(--accent)" strokeOpacity={over ? 0.9 : 0.6} strokeWidth={1.5} strokeDasharray={over ? undefined : "4 4"} strokeLinecap="round" />
         <circle cx={to.x} cy={to.y} r={4} fill="var(--accent)" fillOpacity={over ? 0.9 : 0.5} />
       </svg>
       <div role="status" className={`pointer-events-none absolute z-20 rounded-md border border-line-2 px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-fg" : "text-subtle"}`} style={{ left: to.x - 14, top: to.y + 12, transform: "translateX(-100%)" }}>
@@ -1336,7 +1339,7 @@ function WireGhost({ from, to, over, name }: { from: Point; to: Point; over: str
  * A hovered line's Disconnect, where the pointer met it (world px, kept a screen size), asking
  * once more before it goes (the machine's endpoint and its key go with it).
  */
-function LinkTools({ at, k, asking, onAsk, onKeep, onDisconnect }: { at: Point; k: number; asking: string | null; onAsk: () => void; onKeep: () => void; onDisconnect: () => void }) {
+function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at: Point; k: number; asking: string | null; detail?: string; onAsk: () => void; onKeep: () => void; onDisconnect: () => void }) {
   return (
     <div
       data-link-tools
@@ -1355,9 +1358,12 @@ function LinkTools({ at, k, asking, onAsk, onKeep, onDisconnect }: { at: Point; 
           </button>
         </>
       ) : (
-        <button type="button" onClick={onAsk} className="flex h-6 items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-fg/[0.06]">
-          <Unplug className="size-3.5 stroke-[1.75] text-muted" /> Disconnect
-        </button>
+        <>
+          {detail && <span className="px-1.5 text-muted">{detail}</span>}
+          <button type="button" onClick={onAsk} className="flex h-6 items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-fg/[0.06]">
+            <Unplug className="size-3.5 stroke-[1.75] text-muted" /> Disconnect
+          </button>
+        </>
       )}
     </div>
   );

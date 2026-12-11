@@ -1,6 +1,7 @@
 import { MoreHorizontal } from "lucide-react";
 import { KIND_LABEL, type ResourceView } from "@/lib/workspace-resources";
 import { useSession } from "@/lib/accounts-session";
+import { noticeFailed } from "@/lib/notice";
 import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
@@ -12,7 +13,7 @@ export const moreClass = "grid size-6 place-items-center rounded-md text-muted h
  * (project-page.tsx's `ON_DEMAND`): Base UI's menu isn't in the canvas's first load, and a sheet
  * only shows after a card is picked.
  */
-export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove: () => void }) {
+export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove?: () => void }) {
   const ws = useWorkspace();
   const session = useSession();
   const shortcuts = useShortcuts();
@@ -27,19 +28,21 @@ export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove:
       </MenuTrigger>
       <MenuPopup align="end" className="w-60">
         {pinnable && (
-          <MenuItem onClick={() => void (pinned ? unpin(view.kind, view.ref) : pin(view.kind, view.ref)).catch(() => {})}>
+          <MenuItem onClick={() => void (pinned ? unpin(view.kind, view.ref) : pin(view.kind, view.ref)).catch((e) => noticeFailed(`Couldn't ${pinned ? "unpin" : "pin"} ${view.name}`, e))}>
             <span className="leading-tight">
               {pinned ? "Unpin from your view" : "Pin to your view"}
               <span className="block text-[11px] text-subtle">{pinned ? "It stays on the organisation's canvas" : "A shortcut in your own; it stays the organisation's"}</span>
             </span>
           </MenuItem>
         )}
-        <MenuItem onClick={onRemove}>
-          <span className="leading-tight">
-            Remove from project
-            <span className="block text-[11px] text-subtle">The {KIND_LABEL[view.kind].toLowerCase()} itself stays</span>
-          </span>
-        </MenuItem>
+        {onRemove && (
+          <MenuItem onClick={onRemove}>
+            <span className="leading-tight">
+              Remove from project
+              <span className="block text-[11px] text-subtle">The {KIND_LABEL[view.kind].toLowerCase()} itself stays</span>
+            </span>
+          </MenuItem>
+        )}
       </MenuPopup>
     </Menu>
   );

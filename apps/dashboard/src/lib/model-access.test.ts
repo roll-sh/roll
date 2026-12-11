@@ -1,16 +1,17 @@
 /**
  * Model access in one click (docs/code/gateway.md, "One click"): the steps run in order against
  * fakes (rent, the sandbox's hello, the gateway started there, the plan saved with new sandboxes
- * on, every machine joined), and what a machine card offers.
+ * on, every machine joined), what a machine card offers, and the gateway's accounts per provider
+ * (what a machine that goes through it still needs).
  */
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import type { GatewayPlan, Machine } from "./agents-api";
+import type { GatewayInfo, GatewayPlan, Machine } from "./agents-api";
 import { AgentsClient } from "./agents-client";
 import { DemoOwner } from "./agents-demo";
 import { gatewayOn } from "./agents-gateway";
-import { accessOffer, gatewaySigninsOn, hostAccounts, hostProblem, hostSignins, setUpModelAccess, type AccessDeps, type AccessStep } from "./model-access";
+import { accessOffer, accountsNeeded, gatewayBehind, gatewayProviders, gatewaySigninsOn, HELLO_WAIT_MS, hostAccounts, hostProblem, hostSignins, MODEL_PROVIDERS, NEEDS_UPDATE, setUpModelAccess, signinBlocked, type AccessDeps, type AccessStep } from "./model-access";
 import type { SandboxList, SandboxOffer } from "./sandboxes-api";
-import { machine, machineConfig } from "@/test/agents";
+import { machine, machineConfig, provider } from "@/test/agents";
 
 const ready = (over: Partial<Machine>): Machine => {
   const m = machine(over);
@@ -79,6 +80,22 @@ describe("model access in one click", () => {
     expect(plan.members?.map((m) => m.machine)).toEqual(["mch_new", "mch_mbp"]);
   });
 
+  /** A sandbox that didn't start in time stays rented: Try again waits for that one, never renting a second. */
+  it("tries again on the sandbox it rented, never renting a second", async () => {
+    const { deps } = fakes([]);
+    let t = 0;
+    deps.now = () => t;
+    deps.sleep = async () => void (t += HELLO_WAIT_MS);
+    const steps: AccessStep[] = [];
+    await expect(setUpModelAccess(deps, {}, (s) => steps.push(s))).rejects.toThrow(/didn't connect/);
+    expect(steps.find((s) => s.step === "starting")).toMatchObject({ id: "mch_new" });
+    t = 0;
+    deps.sleep = async () => {};
+    const { host } = await setUpModelAccess(deps, { rented: "mch_new" }, () => {});
+    expect(host.id).toBe("mch_new");
+    expect(deps.create).toHaveBeenCalledTimes(1);
+  });
+
   it("runs on a machine the person picked instead, a sandbox too, and never renting", async () => {
     const box = ready({ id: "mch_box", name: "build-box", sandbox: { size: "small", tier: "shared", status: "running" } });
     expect(hostProblem(box)).toBeNull();
@@ -125,10 +142,59 @@ describe("model access in one click", () => {
     expect(started.code).toBeTruthy();
     await until("the account", () => hostAccounts(client.data.machines.get(host.id)?.value).length === 1);
 
+    // The account is the gateway's: the first sandbox's Codex is served, its Claude Code still needs one.
+    const after = client.data.machines.get(host.id)!.value;
+    expect(gatewayProviders(after).find((p) => p.provider.id === "codex")?.accounts).toHaveLength(1);
+    expect(accountsNeeded(client.data.machines.get(first.id)!.value, await gw.get("demo"), after).map((p) => p.id)).not.toContain("codex");
+
     // A sandbox rented later joins on its hello: its card never shows the sign-in wall.
     const { machine: later } = await services.sandboxes.create("demo", { name: "later", env: {} });
     await until("it to join", () => client.data.machines.get(later.id)?.value.info?.providers.every((p) => p.auth === "ready") === true);
     expect((await gw.get("demo"))?.members?.some((m) => m.machine === later.id && m.relay)).toBe(true);
+  });
+
+  it("groups the gateway's accounts by provider, and says what a machine on it still needs", () => {
+    const info = (over: Partial<GatewayInfo>): GatewayInfo => ({ settings: { enabled: true, port: 8790 }, keys: [], clients: [], run: { state: "running", addresses: [], since: 1 }, ...over });
+    const gw = (i: GatewayInfo) => ({ ...ready({ id: "mch_gw", name: "model-access" }), info: { ...ready({}).info!, settings: machineConfig({}, { gateway: i }) } });
+    const plan: GatewayPlan = { host: "mch_gw", members: [], acknowledged_at: 1, updated_at: 1 };
+    const laptop = (providers: string[]) => {
+      const m = ready({ id: "mch_mbp", name: "ada-mbp" });
+      return { ...m, info: { ...m.info!, providers: [provider({ id: "claude", name: "Claude Code" }), provider({ id: "codex", name: "Codex" })], settings: machineConfig({}, { endpoints: [{ id: "roll-gateway", name: "roll gateway on model-access", kind: "gateway", base_url: "http://127.0.0.1:8790", providers, key: "sealed", models: [] }] }) } } as Machine;
+    };
+
+    // An older host: every provider still listed, each needing a gateway update; the API keys stay.
+    const old = gw(info({}));
+    expect(gatewayProviders(old).map((p) => p.provider.id)).toEqual(MODEL_PROVIDERS.map((p) => p.id));
+    expect(gatewayProviders(old).every((p) => signinBlocked(old, p.provider) === NEEDS_UPDATE)).toBe(true);
+    expect(gatewayBehind(old)).toBe(true);
+    expect(accountsNeeded(laptop(["claude", "codex"]), plan, old).map((p) => p.id)).toEqual(["claude", "codex"]);
+
+    // Two Claude accounts take turns; a ChatGPT key; the rest listed, Copilot the only other it can sign in to.
+    const two = gw(
+      info({
+        signins: ["claude", "codex", "copilot"],
+        accounts: [
+          { id: "gwa_1", provider: "claude", email: "a@example.com", state: "ready", created_at: 1 },
+          { id: "gwa_2", provider: "claude", email: "b@example.com", state: "cooling", created_at: 2 },
+        ],
+        settings: { enabled: true, port: 8790, upstreams: [{ id: "openai", name: "OpenAI", kind: "openai" }] },
+        keys: [{ upstream: "openai", key: "sealed" }],
+      }),
+    );
+    const rows = gatewayProviders(two);
+    expect(rows.slice(0, 2).map((p) => [p.provider.id, p.accounts.length, p.key])).toEqual([
+      ["claude", 2, false],
+      ["codex", 0, true],
+    ]);
+    expect(rows.filter((p) => !signinBlocked(two, p.provider)).map((p) => p.provider.id)).toEqual(["claude", "codex", "copilot"]);
+    expect(gatewayBehind(two)).toBe(true);
+    expect(gatewayBehind(gw(info({ signins: MODEL_PROVIDERS.map((p) => p.id) })))).toBe(false);
+    expect(accountsNeeded(laptop(["claude", "codex"]), plan, two)).toEqual([]);
+
+    // Only what it sends through the gateway: a machine keeping Codex elsewhere doesn't need ChatGPT.
+    const claudeOnly = gw(info({ signins: ["claude"], accounts: [{ id: "gwa_1", provider: "claude", state: "signed_out", created_at: 1 }] }));
+    expect(accountsNeeded(laptop(["claude"]), plan, claudeOnly).map((p) => p.id)).toEqual(["claude"]);
+    expect(accountsNeeded(laptop(["claude"]), null, claudeOnly)).toEqual([]);
   });
 
   it("offers set up, use, or says a new sandbox is joining", () => {
