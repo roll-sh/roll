@@ -1,6 +1,7 @@
 import { Check, Rocket } from "lucide-react";
 import { useEffect, useState } from "react";
-import { appsApi, describePending } from "@/lib/apps-api";
+import { appsApi, describePending, PRODUCTION } from "@/lib/apps-api";
+import { Link } from "@/components/link";
 import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { refreshInventory, workspace, type WorkspaceState } from "@/lib/workspace-store";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -35,7 +36,9 @@ export function stagedChanges(ws: WorkspaceState, project: WorkspaceProject): Ch
 export function DeployChanges({ ws, project, open, onClose }: { ws: WorkspaceState; project: WorkspaceProject; open: boolean; onClose: () => void }) {
   const staged = (ws.staged[project.id] ?? []).filter((s) => s.phase !== "creating");
   const [changes, setChanges] = useState<Change[]>([]);
-  const [what, setWhat] = useState<Record<string, string | null>>({});
+  // What changed in each environment (`null`: nothing the server lists, so a link or the project's
+  // secrets; `false`: it couldn't be read, never a guess).
+  const [what, setWhat] = useState<Record<string, string | null | false>>({});
   const [skip, setSkip] = useState<Set<string>>(new Set());
   const [outcome, setOutcome] = useState<Record<string, Outcome>>({});
   const busy = Object.values(outcome).some((o) => o.state === "deploying");
@@ -52,7 +55,7 @@ export function DeployChanges({ ws, project, open, onClose }: { ws: WorkspaceSta
     for (const c of list)
       appsApi.pending(c.service, c.env).then(
         (p) => live && setWhat((w) => ({ ...w, [keyOf(c)]: describePending(p) })),
-        () => live && setWhat((w) => ({ ...w, [keyOf(c)]: null })),
+        () => live && setWhat((w) => ({ ...w, [keyOf(c)]: false })),
       );
     return () => {
       live = false;
@@ -142,7 +145,17 @@ export function DeployChanges({ ws, project, open, onClose }: { ws: WorkspaceSta
                   <span className="font-medium">{c.name}</span> <span className="text-subtle">· {c.env}</span>
                 </span>
                 <span className="block truncate font-mono text-[11px] text-muted">
-                  {o?.state === "failed" ? <span className="text-danger">{o.error}</span> : o?.state === "started" ? "redeploying" : (what[k] ?? (k in what ? "a link or the project's secrets changed" : "…"))}
+                  {o?.state === "failed" ? (
+                    <span className="text-danger">{o.error}</span>
+                  ) : o?.state === "started" ? (
+                    <Link href={`/dashboard/apps/${encodeURIComponent(c.service)}${c.env === PRODUCTION ? "" : `?env=${encodeURIComponent(c.env)}`}`} onClick={onClose} className="text-accent hover:underline">
+                      redeploying: follow it
+                    </Link>
+                  ) : what[k] === false ? (
+                    "what changed couldn't be read"
+                  ) : (
+                    (what[k] ?? (k in what ? "a link or the project's secrets changed" : "…"))
+                  )}
                 </span>
               </span>
             </li>
