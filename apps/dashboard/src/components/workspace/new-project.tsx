@@ -18,7 +18,7 @@ import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { KindTile } from "./kind";
 import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
-import { IconEditor } from "./project-icon";
+import { IconEditor } from "./project-icon-editor";
 import { RepoMark } from "../code/host-mark";
 import { OwnerField, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
 

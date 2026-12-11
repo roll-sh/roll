@@ -301,7 +301,14 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
         client,
         config,
         opts,
-        git: code_git::Client::new(code_git::Limits::default()),
+        git: code_git::Client::with_http(
+            reqwest::Client::builder()
+                .connect_timeout(crate::hosts::GIT_CONNECT_TIMEOUT)
+                .read_timeout(crate::hosts::GIT_IDLE_TIMEOUT)
+                .build()
+                .map_err(|e| Error::Internal(e.into()))?,
+            code_git::Limits::default(),
+        ),
         mirrors: Mutex::new(HashMap::new()),
         imports: Mutex::new(HashSet::new()),
         reconcilers: Mutex::new(HashSet::new()),
