@@ -1,3 +1,5 @@
+import { useShownOwner } from "./agents/use-connection";
+import { composeGoal } from "@/lib/agents-compose";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/accounts-session";
@@ -35,6 +37,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
   }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting]);
   const places = useRecentPlaces();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
+  const owner = useShownOwner()?.owner ?? null;
   const [asking, setAsking] = useState<BotJump["bot"] | null>(null);
   // "@rev which one is right?": the bot named, then the words for it, carried into its ask line.
   const query = useRef("");
@@ -80,6 +83,13 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
         return q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here);
       }}
       onEscape={onClose}
+      // A question goes to the agents as a goal (Home's prompt), where the project and the model show before anything starts.
+      onAsk={(goal) => {
+        onClose();
+        if (!owner) return showAgents({ kind: "new" });
+        composeGoal(owner, goal);
+        showAgents({ kind: "canvas" });
+      }}
       icon={(j) => ("bot" in j ? <BotAvatar owner={j.bot.owner} handle={j.bot.handle} avatar={j.bot.avatar} size={16} state={j.bot.display === "done" ? undefined : j.bot.display} asleep={j.bot.estop || j.bot.state !== "active"} /> : null)}
       to={to}
       onJump={(j) => {
