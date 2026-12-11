@@ -1171,6 +1171,16 @@ Upstash, Supabase, Confluent Cloud and CloudAMQP:
   kept is rewritten); Redis asks before FLUSHALL or FLUSHDB; a scan cut short says so (#2404).
 - Tasks' Dead letters and Events load more past the server's 1,000 by cursor (#2405).
 
+## Connect, consumer groups and key edits (#2408-#2410)
+
+The ninth review's last items. Postgres's Connect gives the lines for psql, Node.js, Python, Go and
+Prisma with the branch's URI (masked until revealed, copied whole) and Copy as .env (#2408, driven).
+A stream's consumer groups show their state, consumers and lag, a group's per-partition offsets,
+and reset (to the beginning, the end or a time) and delete, both asked first (#2409, driven: lag 6
+to 0). Redis's key browser adds a string key (never over one that's there), edits a string's value
+keeping its expiry, and sets or removes any key's expiry (#2410, driven; the drive caught a new key
+lost to the page's first scan finishing after it).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1179,21 +1189,20 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **Postgres's Connect** (Neon's dialog): one URI today; a pooled or direct choice, driver
-   snippets and a `.env` line, as Redis's and NoSQL's Connect have; rotating the password needs a
-   route pg-control doesn't have yet.
-3. **Streams' consumer groups and their lag** (Confluent Cloud's): the API lists groups
-   (`http/confluent.rs`); the dashboard shows none.
-4. **Redis's key browser edits** (Upstash's Data Browser): add a key, change a value or its TTL.
-5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **A tenth fresh review**: what nine haven't reached (the agents surface's own pages beyond
+   model access, bots' settings and profiles, the public repo pages a visitor sees, roll code's CI
+   pages), against Linear, GitHub and Vercel, and the other threads' work that lands meanwhile.
+3. Left from the ninth review: Postgres password rotation (pg-control has no route) and a pooled
+   connection choice (pooling is #2317, open).
+4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
