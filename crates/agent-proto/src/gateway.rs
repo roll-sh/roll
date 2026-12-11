@@ -72,6 +72,12 @@ pub fn upstream_ref_context(upstream: &str) -> String {
     format!("roll-gateway-upstream-ref:{upstream}")
 }
 
+/// Why a move from a gateway too old to export (a roll from before moves) left an upstream's key
+/// behind, word for word: the dashboard counts them ("2 API keys need adding again").
+pub const MOVE_OLD_KEY: &str = "the old machine's roll was too old to move it: add it again";
+/// The same for an account's sign-in.
+pub const MOVE_OLD_SIGNIN: &str = "the old machine's roll was too old to move it: sign in again";
+
 /// The associated data a move's box is sealed with (`gateway.export` on the gateway's machine,
 /// `gateway.import` on the one it moves to): it opens only on the machine it was sealed to, and
 /// only for that move, never as any other key.

@@ -13,10 +13,11 @@
  *   provider (`MODEL_PROVIDERS`): its subscription sign-ins (several take turns), its API key, or
  *   another upstream that serves it. `accountsNeeded` is what a machine's agents send through the
  *   gateway with nothing there to serve it.
- * - **Sign-ins** (`gatewaySigninsOn`): only what the host reports (`GatewayInfo.signins`; an older
- *   host reports none and takes an API key, `signinBlocked`). A pasted callback address carries the
- *   provider's one-time code, so it's sealed here to the host (`roll-gateway-signin:<id>`) before
- *   it goes anywhere.
+ * - **Sign-ins** (`gatewaySigninsOn`): only what the host reports (`GatewayInfo.signins`). Every
+ *   provider is listed whatever it reports; one an older host can't sign in to says it needs a
+ *   gateway update (`signinBlocked`, `gatewayBehind`), and its API key stays. A pasted callback
+ *   address carries the provider's one-time code, so it's sealed here to the host
+ *   (`roll-gateway-signin:<id>`) before it goes anywhere.
  * - **What a machine card offers** (`accessOffer`): set it up, use the owner's gateway, or say the
  *   sandbox is joining it.
  */
@@ -240,7 +241,7 @@ const SIGNIN_NAMES: Record<SubscriptionProvider, string> = {
 
 export const signinName = (provider: SubscriptionProvider) => SIGNIN_NAMES[provider] ?? provider;
 
-/** The subscriptions `host` can sign in to; `null`: a host that takes API keys only. */
+/** The subscriptions `host` can sign in to; `null`: a host that takes API keys only (a roll from before sign-ins). */
 export function hostSignins(host: Machine | undefined): SubscriptionProvider[] | null {
   const s = host?.info?.settings?.gateway?.signins;
   return s && s.length ? s : null;
@@ -293,17 +294,15 @@ export interface ProviderAccounts {
 export const served = (p: ProviderAccounts) => p.key || p.others.length > 0 || p.accounts.some((a) => a.state !== "signed_out");
 
 /**
- * The gateway's accounts per provider, as its host reports them: one with an API key always, the
- * others when the host can sign in to them or has an account of theirs. Never one the host didn't
- * report.
+ * The gateway's accounts per provider: every provider in `MODEL_PROVIDERS`, whatever the host
+ * reports (one it can't sign in to says so, `signinBlocked`), with the accounts and keys it reports.
  */
 export function gatewayProviders(host: Machine | undefined): ProviderAccounts[] {
   const info = host?.info?.settings?.gateway;
   const accounts = info?.accounts ?? [];
-  const signins = info?.signins ?? [];
   const ups = (info?.settings.upstreams ?? []).filter((u) => !u.disabled);
   const keyOf = (id: string) => info?.keys.find((k) => k.upstream === id)?.key ?? "none";
-  return MODEL_PROVIDERS.filter((p) => p.key || signins.includes(p.id) || accounts.some((a) => a.provider === p.id)).map((p) => ({
+  return MODEL_PROVIDERS.map((p) => ({
     provider: p,
     accounts: accounts.filter((a) => a.provider === p.id),
     key: !!p.key && ups.some((u) => u.kind === p.key && u.id === p.key && keyOf(u.id) !== "none"),
@@ -313,12 +312,19 @@ export function gatewayProviders(host: Machine | undefined): ProviderAccounts[] 
   }));
 }
 
-/** Why `provider` can't be signed in to on the gateway now, or `null`. The API key stays. */
+/** What a provider the gateway's roll can't sign in to says, on its tile and in its chooser. */
+export const NEEDS_UPDATE = "Needs a gateway update";
+
+/** Why `provider` can't be signed in to on the gateway now (`NEEDS_UPDATE`), or `null`. The API key stays. */
 export function signinBlocked(host: Machine | undefined, provider: ModelProvider): string | null {
+  return hostSignins(host)?.includes(provider.id) ? null : NEEDS_UPDATE;
+}
+
+/** The gateway's roll can't sign in to every provider: "Update the gateway" (`lib/gateway-move.ts`). */
+export function gatewayBehind(host: Machine | undefined): boolean {
+  if (!host?.info?.settings?.gateway) return false;
   const s = hostSignins(host);
-  if (!s) return "Your gateway runs a roll too old for subscription sign-in. A new sandbox has it: set model access up again on one.";
-  if (!s.includes(provider.id)) return `Your gateway can't sign in to ${provider.name} yet.`;
-  return null;
+  return MODEL_PROVIDERS.some((p) => !s?.includes(p.id));
 }
 
 /**

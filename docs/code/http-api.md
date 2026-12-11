@@ -1818,7 +1818,10 @@ POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {pla
        host already; 404 no plan, or `to` isn't one of the owner's live machines; 409 the host is
        gone or doesn't report its gateway, `to` never said a seal key, or the gateway moved
        meanwhile; a daemon's failure is answered as for members (400, 409, 503, 422). The commands
-       route refuses `gateway.export` and `gateway.import` (403): only this route sends them.
+       route refuses `gateway.export` and `gateway.import` (403): only this route sends them. A host
+       too old to export (it answers `gateway.export` with `UNKNOWN_COMMAND`) still moves: `to` gets
+       `gateway.configure` with the settings and nothing sealed, and `left` names each sealed key
+       (`why`: `MOVE_OLD_KEY`), each account (`MOVE_OLD_SIGNIN`) and the public address's keys.
 PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
        The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
        plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,

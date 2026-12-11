@@ -17,7 +17,7 @@ import { cn } from "../ui";
 import { Connecting } from "../../ui";
 import { DialogSheet, DialogTitle } from "../ui/dialog";
 import { useAgents } from "../use-agents";
-import { gatewayEntries, ManageLine, useGatewayManage } from "./manage";
+import { gatewayEntries, ManageLine, UpdateGatewayLine, useGatewayManage } from "./manage";
 import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
 import { ConnectPane } from "./keys";
@@ -190,6 +190,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
         <section id="gw-pane" role="tabpanel" aria-labelledby={`gw-tab-${tab}`} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           <div className="space-y-2 px-4 pt-4 sm:px-6 sm:pt-5 empty:hidden">
             <ManageLine />
+            {tab === "overview" && <UpdateGatewayLine host={host} />}
             {problem && <Problem>{problem}</Problem>}
             {g.error && <Problem>{g.error}</Problem>}
           </div>
