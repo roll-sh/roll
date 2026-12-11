@@ -17,7 +17,8 @@
 //!
 //! **What it never does** (docs/code/gateway.md, "Limits"): present one client as another
 //! (requests go out as the gateway, `roll-gateway/<version>` with the client's own user agent
-//! after it; no spoofed headers, user agents, device profiles or system prompts), or move
+//! after it; no spoofed headers, user agents, device profiles or system prompts; the one
+//! exception, at the owner's request, is Antigravity and Devin, `subscription::disguise`), or move
 //! between API keys of one provider to get around its rate limits (a 429 cools that upstream down
 //! and only an upstream of another provider may take over).
 //!

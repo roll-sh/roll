@@ -92,6 +92,11 @@ pub fn random_id(prefix: &str) -> String {
 pub fn random_uuid() -> String {
     let mut b = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut b);
+    uuid_of(b)
+}
+
+/// 16 bytes as a UUID (v4's layout).
+pub fn uuid_of(mut b: [u8; 16]) -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex::encode(b);
@@ -176,7 +181,11 @@ pub enum Body<'a> {
 /// follows a redirect.
 pub async fn call(net: &Net, hosts: &Hosts, method: reqwest::Method, url: &url::Url, headers: &[(&str, String)], body: Body<'_>) -> Result<(u16, Value), String> {
     let client = net.client(url, hosts.allow_private())?;
-    let mut req = client.request(method, url.clone()).timeout(AUTH_TIMEOUT).header("accept", "application/json").header("user-agent", crate::server::user_agent(None));
+    let mut req = client.request(method, url.clone()).timeout(AUTH_TIMEOUT).header("accept", "application/json");
+    // roll's own, unless the call names one (only `disguise`'s providers do).
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req = req.header("user-agent", crate::server::user_agent(None));
+    }
     for (k, v) in headers {
         req = req.header(*k, v);
     }

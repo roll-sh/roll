@@ -1,6 +1,8 @@
-//! The three APIs the gateway speaks and the translation between them (no I/O), plus Gemini's
-//! `generateContent`, which only an upstream speaks ([`gemini_request`], [`gemini_to_messages`],
-//! [`GeminiStream`]: its answers come back as Messages, then go on like any Messages upstream's).
+//! The three APIs the gateway speaks and the translation between them (no I/O), plus two only an
+//! upstream speaks: Gemini's `generateContent` ([`gemini_request`], [`gemini_to_messages`],
+//! [`GeminiStream`]) and Devin's protobuf `GetChatMessage` ([`devin_request`], [`devin_proto`],
+//! [`devin_to_messages`], [`DevinStream`]). Their answers come back as Messages, then go on like
+//! any Messages upstream's.
 //!
 //! Requests and responses in the same API as the upstream pass through untouched apart from
 //! the model name (byte-exact streams), and [`UsageTap`] reads their usage on the way. Between
@@ -17,6 +19,7 @@
 //! The wire helper owns this module; the signatures below are the contract with `server`.
 
 mod chat;
+mod devin;
 mod gemini;
 mod ir;
 mod messages;
@@ -105,6 +108,71 @@ pub fn gemini_request(from: WireFormat, body: &Value, model: &str) -> Result<Val
     let mut out = gemini::encode_request(&req, model);
     out["model"] = Value::from(model);
     Ok(out)
+}
+
+/// `body` (in `from`'s shape) as what Devin's request is made from for `model` (its id, with or
+/// without `devin/`): JSON with no credential in it, encoded by [`devin_proto`] once the account
+/// is chosen.
+pub fn devin_request(from: WireFormat, body: &Value, model: &str) -> Result<Value, WireError> {
+    let mut req = decode_request(from, body)?;
+    if req.tools.is_empty() && !req.hosted.is_empty() {
+        return Err(WireError::Unsupported(format!(
+            "the request's only tools ({}) are hosted by its own provider and can't run on this upstream",
+            req.hosted.join(", ")
+        )));
+    }
+    let map = ToolMap::build(&req);
+    ir::flatten_tools(&mut req, &map);
+    Ok(devin::plan(&req, model))
+}
+
+/// [`devin_request`]'s request as Devin's `GetChatMessageRequest` on the account's session `token`
+/// in the conversation `cascade`.
+pub fn devin_proto(plan: &Value, token: &str, cascade: &str) -> Result<Vec<u8>, WireError> {
+    devin::encode(plan, token, cascade)
+}
+
+/// One Connect-RPC frame around `message`.
+pub fn connect_frame(message: &[u8]) -> Vec<u8> {
+    devin::frame(message)
+}
+
+/// A whole Devin answer (its body's frames) as a Messages response naming `model`. An error it
+/// ended with is `Err((rate limited, why))`.
+pub fn devin_to_messages(body: &[u8], model: &str) -> Result<Value, (bool, String)> {
+    let mut dec = devin::Decoder::default();
+    let mut evs = dec.push(body).map_err(|e| (false, e.to_string()))?;
+    evs.extend(dec.finish());
+    Ok(messages::encode_response(&devin::collect(evs)?, model))
+}
+
+/// A Devin answer's frames as a Messages stream's events.
+pub struct DevinStream {
+    dec: devin::Decoder,
+    enc: messages::Encoder,
+}
+
+impl DevinStream {
+    pub fn new(model: &str) -> DevinStream {
+        DevinStream { dec: devin::Decoder::default(), enc: messages::Encoder::new(model) }
+    }
+
+    /// Bytes of the body as they arrive.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<sse::Event>, WireError> {
+        let mut out = Vec::new();
+        for ev in self.dec.push(chunk)? {
+            self.enc.push(ev, &mut out);
+        }
+        Ok(out)
+    }
+
+    pub fn finish(&mut self) -> Vec<sse::Event> {
+        let mut out = Vec::new();
+        for ev in self.dec.finish() {
+            self.enc.push(ev, &mut out);
+        }
+        out
+    }
 }
 
 /// A whole Gemini answer (inside Code Assist's `{"response": …}` or not) as a Messages response

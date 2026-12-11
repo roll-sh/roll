@@ -1,6 +1,8 @@
 //! Subscription upstreams (docs/code/gateway.md, "Subscriptions"): the owner's own plan
-//! sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, and Gemini through
-//! a Google account's Code Assist), held by the gateway on its host and used one per request.
+//! sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, Gemini through a
+//! Google account's Code Assist, Antigravity and Devin), held by the gateway on its host and used
+//! one per request. Antigravity and Devin go out as their own clients, at the owner's request
+//! ([`disguise`]); every other provider sees roll.
 //!
 //! - **Sign-ins** ([`signin`]): `gateway.signin.start` asks the provider for a device code (the
 //!   gateway then polls until the person says yes) or makes a browser sign-in's address (the
@@ -23,6 +25,7 @@
 //!   Only when every account is cooling does the upstream itself cool down, and then (as for a
 //!   key) no other upstream of its provider takes over.
 
+pub mod disguise;
 pub mod oauth;
 pub mod providers;
 mod signin;

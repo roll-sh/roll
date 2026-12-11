@@ -617,7 +617,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       `agent.db`), never in roll's control plane, relay, database, logs, errors or `Debug`. A
       sign-in's tokens never leave the host daemon.
     - **Never** a client presented as another: no spoofed headers, user agents, device profiles or
-      system prompts. A client's own identifying headers pass only when it sent them.
+      system prompts. A client's own identifying headers pass only when it sent them. The one
+      exception (the owner's request) is Antigravity and Devin, which work only as their own
+      clients: those two subscriptions go out as the Antigravity IDE and as `devin-cli`, every
+      faked value in `model-gateway/src/subscription/disguise.rs`. Nowhere else, no other provider.
     - **Never** another API key of the same provider after a 429. A subscription's own accounts,
       and an org's pool moving a request to another of its accounts, are routing the owner
       chose.

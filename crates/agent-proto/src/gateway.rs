@@ -109,8 +109,9 @@ pub enum UpstreamKind {
 }
 
 /// A provider whose subscription sign-ins the gateway holds (docs/code/gateway.md,
-/// "Subscriptions"): CLIProxyAPI's sign-ins (v8.1.20 and its own Gemini CLI plugin) that roll can
-/// use without presenting itself as another client.
+/// "Subscriptions"): CLIProxyAPI's sign-ins (v8.1.20 and its own Gemini CLI plugin). Every one
+/// goes out as roll except Antigravity and Devin, which work only as their own clients and
+/// present roll as them at the owner's request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SubscriptionProvider {
     /// Claude Pro/Max: Claude Code's OAuth (a browser sign-in, its code pasted back).
@@ -138,10 +139,18 @@ pub enum SubscriptionProvider {
     /// pasted back; requests to Code Assist's `v1internal` API).
     #[serde(rename = "gemini-cli")]
     GeminiCli,
+    /// A Google account's Antigravity (the Antigravity IDE's OAuth: a browser sign-in, the
+    /// address pasted back; requests to Code Assist's `v1internal` API as the IDE).
+    #[serde(rename = "antigravity")]
+    Antigravity,
+    /// Devin (Windsurf/Codeium) through `devin-cli`'s sign-in: a browser sign-in, its code pasted
+    /// back; requests to Codeium's Connect-RPC API as `devin-cli`.
+    #[serde(rename = "devin")]
+    Devin,
 }
 
 impl SubscriptionProvider {
-    pub const ALL: [SubscriptionProvider; 8] = [
+    pub const ALL: [SubscriptionProvider; 10] = [
         SubscriptionProvider::Claude,
         SubscriptionProvider::Codex,
         SubscriptionProvider::Copilot,
@@ -150,6 +159,8 @@ impl SubscriptionProvider {
         SubscriptionProvider::Xai,
         SubscriptionProvider::Meta,
         SubscriptionProvider::GeminiCli,
+        SubscriptionProvider::Antigravity,
+        SubscriptionProvider::Devin,
     ];
 
     /// Its id (`claude`, `kimi-ai`): what `gateway.signin.start` names.
@@ -163,6 +174,8 @@ impl SubscriptionProvider {
             SubscriptionProvider::Xai => "xai",
             SubscriptionProvider::Meta => "meta",
             SubscriptionProvider::GeminiCli => "gemini-cli",
+            SubscriptionProvider::Antigravity => "antigravity",
+            SubscriptionProvider::Devin => "devin",
         }
     }
 
@@ -176,13 +189,15 @@ impl SubscriptionProvider {
             SubscriptionProvider::Xai => "xAI Grok",
             SubscriptionProvider::Meta => "Meta Muse",
             SubscriptionProvider::GeminiCli => "Gemini (Google account)",
+            SubscriptionProvider::Antigravity => "Antigravity",
+            SubscriptionProvider::Devin => "Devin",
         }
     }
 
     /// The sign-in flows it has, the default first.
     pub fn flows(self) -> &'static [SigninFlow] {
         match self {
-            SubscriptionProvider::Claude | SubscriptionProvider::GeminiCli => &[SigninFlow::Browser],
+            SubscriptionProvider::Claude | SubscriptionProvider::GeminiCli | SubscriptionProvider::Antigravity | SubscriptionProvider::Devin => &[SigninFlow::Browser],
             SubscriptionProvider::Codex => &[SigninFlow::Device, SigninFlow::Browser],
             _ => &[SigninFlow::Device],
         }
@@ -198,6 +213,9 @@ impl SubscriptionProvider {
             SubscriptionProvider::Xai => &["grok-*"],
             SubscriptionProvider::Meta => &["muse-*"],
             SubscriptionProvider::GeminiCli => &["gemini-*"],
+            SubscriptionProvider::Antigravity => &["gemini-*", "claude-*"],
+            // Devin's own model ids (`swe-2-high`), or any of its ids behind `devin/`.
+            SubscriptionProvider::Devin => &["swe-*", "devin/*"],
         }
     }
 

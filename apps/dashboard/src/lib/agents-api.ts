@@ -838,8 +838,8 @@ export const UPSTREAM_KINDS: readonly UpstreamKind[] = [
 ];
 
 /** A plan the gateway signs into (docs/code/gateway.md, "Subscriptions"). */
-export type SubscriptionProvider = "claude" | "codex" | "copilot" | "kimi" | "kimi-ai" | "xai" | "meta" | "gemini-cli";
-export const SUBSCRIPTION_PROVIDERS: readonly SubscriptionProvider[] = ["claude", "codex", "copilot", "kimi", "kimi-ai", "xai", "meta", "gemini-cli"];
+export type SubscriptionProvider = "claude" | "codex" | "copilot" | "kimi" | "kimi-ai" | "xai" | "meta" | "gemini-cli" | "antigravity" | "devin";
+export const SUBSCRIPTION_PROVIDERS: readonly SubscriptionProvider[] = ["claude", "codex", "copilot", "kimi", "kimi-ai", "xai", "meta", "gemini-cli", "antigravity", "devin"];
 /** `device`: the person opens a URL and types a code; `browser`: they paste back where their browser was sent. */
 export type SigninFlow = "device" | "browser";
 

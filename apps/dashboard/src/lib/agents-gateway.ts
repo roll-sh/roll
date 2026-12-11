@@ -184,6 +184,8 @@ export const SUBSCRIPTION_HOSTS: Record<SubscriptionProvider, string> = {
   xai: "api.x.ai",
   meta: "api.meta.ai",
   "gemini-cli": "cloudcode-pa.googleapis.com",
+  antigravity: "daily-cloudcode-pa.googleapis.com",
+  devin: "server.codeium.com",
 };
 
 /** The base URL an upstream is reached at, for its row. */
