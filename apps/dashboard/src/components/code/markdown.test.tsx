@@ -210,3 +210,17 @@ describe("Markdown in the composer's preview", () => {
     expect(container).toHaveTextContent("<img src=x onerror=alert(1)> <svg onload=alert(1)>");
   });
 });
+
+/** `#N` in a repo's text links to its issue or pull request N (GitHub's references): never inside
+ *  a word, a link or code, and nowhere without a repo. */
+it("links a repo's #N references", () => {
+  const { container, rerender } = render(<Markdown repo="acme/web" source={"Fixes #12, see (#3). C#1 and a#2 aren't; `#4` neither; [#5](https://x.test) is a link already."} />);
+  const links = [...container.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")]);
+  expect(links).toEqual([
+    ["#12", "/acme/web/changes/12"],
+    ["#3", "/acme/web/changes/3"],
+    ["#5", "https://x.test"],
+  ]);
+  rerender(<Markdown source="Fixes #12" />);
+  expect(container.querySelector("a")).toBeNull();
+});

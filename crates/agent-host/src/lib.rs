@@ -4,7 +4,7 @@
 //! owns the files, keeps every record in an SQLite store stamped with a `seq`, and mirrors them
 //! to the relay over one outbound WebSocket.
 
-use agent_proto::{CodeGrant, Command, Delta, MachineInfo, Reply, Stamped};
+use agent_proto::{CodeGrant, Command, Delta, MachineInfo, Reply, Stamped, TunnelTarget};
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
@@ -23,6 +23,7 @@ pub mod registry;
 pub mod relay;
 pub mod store;
 pub mod terminal;
+pub mod tunnel;
 
 pub use orchestrator::Host;
 
@@ -66,5 +67,17 @@ pub trait Daemon: Send + Sync + 'static {
     async fn run_granted(&self, id: String, by: String, command: Command, grant: Option<CodeGrant>) -> Reply {
         let _ = grant;
         self.run(id, by, command).await
+    }
+
+    /// The forwarded ports whose connections the link carries (`tunnel.rs`). None: no forwards.
+    fn forwards(&self) -> Option<std::sync::Arc<tunnel::Forwards>> {
+        None
+    }
+
+    /// Where a stream the relay opens to this machine goes: a port on 127.0.0.1 (the pool's
+    /// front, while this machine hosts the pool), or why there's nothing there.
+    async fn tunnel_target(&self, target: TunnelTarget) -> Result<u16, String> {
+        let _ = target;
+        Err("this machine hosts no pool".into())
     }
 }

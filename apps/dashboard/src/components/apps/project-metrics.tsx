@@ -3,6 +3,7 @@ import { appsApi, formatMs, isOperatorOnly, PRODUCTION, type Metrics, type Servi
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { Connecting, input, LoadError, panel } from "../ui";
 import { message } from "./shared";
+import { usePageVisible } from "./live";
 import { Link } from "@/components/link";
 import { ProjectBoard } from "./project-board";
 import { NoServices } from "./project-logs";
@@ -10,7 +11,11 @@ import { NoServices } from "./project-logs";
 const RANGES = [
   { label: "Last hour", minutes: 60 },
   { label: "Last day", minutes: 1440 },
+  { label: "Last 7 days", minutes: 7 * 1440 },
 ];
+
+/** Read again this often while the page is shown, as a service's Metrics tab does. */
+const REFRESH_MS = 30_000;
 
 /** One service's row: what its own Metrics tab reads, summed over the range. */
 export interface Row {
@@ -60,6 +65,15 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
   const [envName, setEnvName] = useState(PRODUCTION);
   const [range, setRange] = useState(RANGES[0]);
   const [rows, setRows] = useState<Row[] | null>(null);
+  // Bumped every REFRESH_MS while the tab is shown: the rows read again, keeping the last on screen.
+  const [tick, setTick] = useState(0);
+  const visible = usePageVisible();
+  useEffect(() => {
+    if (!visible) return;
+    const t = setInterval(() => setTick((n) => n + 1), REFRESH_MS);
+    return () => clearInterval(t);
+  }, [visible]);
+  const [shownKey, setShownKey] = useState("");
 
   // A person who isn't roll's admin sees the project's empty state, as before; any other failure says so.
   const [servicesError, setServicesError] = useState<string | null>(null);
@@ -79,7 +93,10 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
 
   useEffect(() => {
     let live = true;
-    setRows(null);
+    // A new environment or range starts blank; a refresh keeps what's there until it's read.
+    const key = `${envName}:${range.minutes}:${shown.map((s) => s.id).join(",")}`;
+    if (key !== shownKey) setRows(null);
+    setShownKey(key);
     void Promise.all(
       shown.map(async (s) => {
         try {
@@ -100,7 +117,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     return () => {
       live = false;
     };
-  }, [shown, envName, range]);
+  }, [shown, envName, range, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="mx-auto max-w-5xl px-6 py-6" />;
   if (services?.length === 0) return <NoServices project={project} title="Metrics">When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;

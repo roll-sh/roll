@@ -392,6 +392,15 @@
                     ],
                     "responses": true,
                     "allow_private": true
+                  },
+                  {
+                    "id": "claude-subscription",
+                    "name": "Subscription",
+                    "kind": "subscription",
+                    "models": [
+                      "claude-*"
+                    ],
+                    "provider": "claude"
                   }
                 ],
                 "routes": [
@@ -450,7 +459,48 @@
                 "addresses": [
                   "127.0.0.1:8790"
                 ]
-              }
+              },
+              "signins": [
+                "claude",
+                "codex",
+                "copilot",
+                "kimi",
+                "kimi-ai",
+                "xai",
+                "meta",
+                "gemini-cli",
+                "antigravity",
+                "devin"
+              ],
+              "accounts": [
+                {
+                  "id": "gwa_3e8f1a2b9c0d7e64",
+                  "provider": "claude",
+                  "label": "Acme",
+                  "email": "ada@example.com",
+                  "state": "ready",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                },
+                {
+                  "id": "gwa_9b8a7c6d5e4f3a21",
+                  "provider": "copilot",
+                  "label": "ada-lovelace",
+                  "state": "cooling",
+                  "error": "429: rate limited",
+                  "cooling_until": 1762000060000,
+                  "created_at": 1762000000000
+                },
+                {
+                  "id": "gwa_1c2d3e4f5a6b7c8d",
+                  "provider": "codex",
+                  "label": "Plus",
+                  "email": "ada@example.com",
+                  "state": "paused",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                }
+              ]
             },
             "registry": [
               {
@@ -462,7 +512,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "2cpu-4gb",
@@ -874,6 +925,15 @@
                     ],
                     "responses": true,
                     "allow_private": true
+                  },
+                  {
+                    "id": "claude-subscription",
+                    "name": "Subscription",
+                    "kind": "subscription",
+                    "models": [
+                      "claude-*"
+                    ],
+                    "provider": "claude"
                   }
                 ],
                 "routes": [
@@ -932,7 +992,48 @@
                 "addresses": [
                   "127.0.0.1:8790"
                 ]
-              }
+              },
+              "signins": [
+                "claude",
+                "codex",
+                "copilot",
+                "kimi",
+                "kimi-ai",
+                "xai",
+                "meta",
+                "gemini-cli",
+                "antigravity",
+                "devin"
+              ],
+              "accounts": [
+                {
+                  "id": "gwa_3e8f1a2b9c0d7e64",
+                  "provider": "claude",
+                  "label": "Acme",
+                  "email": "ada@example.com",
+                  "state": "ready",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                },
+                {
+                  "id": "gwa_9b8a7c6d5e4f3a21",
+                  "provider": "copilot",
+                  "label": "ada-lovelace",
+                  "state": "cooling",
+                  "error": "429: rate limited",
+                  "cooling_until": 1762000060000,
+                  "created_at": 1762000000000
+                },
+                {
+                  "id": "gwa_1c2d3e4f5a6b7c8d",
+                  "provider": "codex",
+                  "label": "Plus",
+                  "email": "ada@example.com",
+                  "state": "paused",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                }
+              ]
             },
             "registry": [
               {
@@ -944,7 +1045,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "standard",
@@ -1357,6 +1459,15 @@
                     ],
                     "responses": true,
                     "allow_private": true
+                  },
+                  {
+                    "id": "claude-subscription",
+                    "name": "Subscription",
+                    "kind": "subscription",
+                    "models": [
+                      "claude-*"
+                    ],
+                    "provider": "claude"
                   }
                 ],
                 "routes": [
@@ -1415,7 +1526,48 @@
                 "addresses": [
                   "127.0.0.1:8790"
                 ]
-              }
+              },
+              "signins": [
+                "claude",
+                "codex",
+                "copilot",
+                "kimi",
+                "kimi-ai",
+                "xai",
+                "meta",
+                "gemini-cli",
+                "antigravity",
+                "devin"
+              ],
+              "accounts": [
+                {
+                  "id": "gwa_3e8f1a2b9c0d7e64",
+                  "provider": "claude",
+                  "label": "Acme",
+                  "email": "ada@example.com",
+                  "state": "ready",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                },
+                {
+                  "id": "gwa_9b8a7c6d5e4f3a21",
+                  "provider": "copilot",
+                  "label": "ada-lovelace",
+                  "state": "cooling",
+                  "error": "429: rate limited",
+                  "cooling_until": 1762000060000,
+                  "created_at": 1762000000000
+                },
+                {
+                  "id": "gwa_1c2d3e4f5a6b7c8d",
+                  "provider": "codex",
+                  "label": "Plus",
+                  "email": "ada@example.com",
+                  "state": "paused",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                }
+              ]
             },
             "registry": [
               {
@@ -1427,7 +1579,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "standard",
@@ -1840,6 +1993,15 @@
                     ],
                     "responses": true,
                     "allow_private": true
+                  },
+                  {
+                    "id": "claude-subscription",
+                    "name": "Subscription",
+                    "kind": "subscription",
+                    "models": [
+                      "claude-*"
+                    ],
+                    "provider": "claude"
                   }
                 ],
                 "routes": [
@@ -1898,7 +2060,48 @@
                 "addresses": [
                   "127.0.0.1:8790"
                 ]
-              }
+              },
+              "signins": [
+                "claude",
+                "codex",
+                "copilot",
+                "kimi",
+                "kimi-ai",
+                "xai",
+                "meta",
+                "gemini-cli",
+                "antigravity",
+                "devin"
+              ],
+              "accounts": [
+                {
+                  "id": "gwa_3e8f1a2b9c0d7e64",
+                  "provider": "claude",
+                  "label": "Acme",
+                  "email": "ada@example.com",
+                  "state": "ready",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                },
+                {
+                  "id": "gwa_9b8a7c6d5e4f3a21",
+                  "provider": "copilot",
+                  "label": "ada-lovelace",
+                  "state": "cooling",
+                  "error": "429: rate limited",
+                  "cooling_until": 1762000060000,
+                  "created_at": 1762000000000
+                },
+                {
+                  "id": "gwa_1c2d3e4f5a6b7c8d",
+                  "provider": "codex",
+                  "label": "Plus",
+                  "email": "ada@example.com",
+                  "state": "paused",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                }
+              ]
             },
             "registry": [
               {
@@ -1910,7 +2113,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "local": true,
@@ -2323,6 +2527,15 @@
                     ],
                     "responses": true,
                     "allow_private": true
+                  },
+                  {
+                    "id": "claude-subscription",
+                    "name": "Subscription",
+                    "kind": "subscription",
+                    "models": [
+                      "claude-*"
+                    ],
+                    "provider": "claude"
                   }
                 ],
                 "routes": [
@@ -2381,7 +2594,48 @@
                 "addresses": [
                   "127.0.0.1:8790"
                 ]
-              }
+              },
+              "signins": [
+                "claude",
+                "codex",
+                "copilot",
+                "kimi",
+                "kimi-ai",
+                "xai",
+                "meta",
+                "gemini-cli",
+                "antigravity",
+                "devin"
+              ],
+              "accounts": [
+                {
+                  "id": "gwa_3e8f1a2b9c0d7e64",
+                  "provider": "claude",
+                  "label": "Acme",
+                  "email": "ada@example.com",
+                  "state": "ready",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                },
+                {
+                  "id": "gwa_9b8a7c6d5e4f3a21",
+                  "provider": "copilot",
+                  "label": "ada-lovelace",
+                  "state": "cooling",
+                  "error": "429: rate limited",
+                  "cooling_until": 1762000060000,
+                  "created_at": 1762000000000
+                },
+                {
+                  "id": "gwa_1c2d3e4f5a6b7c8d",
+                  "provider": "codex",
+                  "label": "Plus",
+                  "email": "ada@example.com",
+                  "state": "paused",
+                  "created_at": 1762000000000,
+                  "added_by": "own_ada"
+                }
+              ]
             },
             "registry": [
               {
@@ -2393,7 +2647,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "vm",

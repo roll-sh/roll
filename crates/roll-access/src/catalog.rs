@@ -2589,6 +2589,13 @@ static ROWS: &[Row] = &[
     // grant that names some previews answers theirs and no others. The handler narrows by the same
     // decision before it pages them; this filters what it answers too.
     row("GET", "/v1/previews/projects/{project}/sessions", "previews", R, Tgt::List { items: Some("sessions"), id_field: "preview", kind: None }),
+    // A project's saved filters of its sessions (docs/previews.md, "Saved filters"): only a
+    // filter's own fields, read with the project's previews (one naming a preview the caller
+    // doesn't read isn't listed); made and deleted by whoever manages its previews' rules, as the
+    // rules are.
+    row("GET", "/v1/previews/projects/{project}/session-filters", "previews", R, one(&["project"], "project")),
+    row("POST", "/v1/previews/projects/{project}/session-filters", "previews", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/previews/projects/{project}/session-filters/{filter}", "previews", ADMIN, one(&["project"], "project")),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),
@@ -2691,6 +2698,8 @@ static ROWS: &[Row] = &[
     // Changes and work items across the caller's repos (the `search` tool): each result is its
     // repo's, so a token narrowed to some repos keeps only theirs.
     row("GET", "/v1/code/search", "code", R, Tgt::List { items: Some("results"), id_field: "repo", kind: None }),
+    // What waits on the caller's review: each row by its repo, as the grant reads it.
+    row("GET", "/v1/code/review-requests", "code", R, list("repo")),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
@@ -2733,6 +2742,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
     row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
+    // Importing a connected repo again after it failed: with the same connection, its manager's.
+    row("POST", "/v1/code/repos/{owner}/{repo}/import", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks/", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/reviewer", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),
@@ -2903,6 +2914,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}/finish", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/pool/accounts/{id}", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/machines", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/machines/{machine}", "agents", ADMIN, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,
@@ -3038,7 +3051,10 @@ mod tests {
     fn flow_routes_are_the_project_admins() {
         let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
+        assert_eq!(action("GET", "/v1/previews/projects/{project}/session-filters", "/v1/previews/projects/prj_a/session-filters"), Some(Action::Read), "saved filters too");
         for (m, route, path) in [
+            ("POST", "/v1/previews/projects/{project}/session-filters", "/v1/previews/projects/prj_a/session-filters"),
+            ("DELETE", "/v1/previews/projects/{project}/session-filters/{filter}", "/v1/previews/projects/prj_a/session-filters/pvsf_1"),
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
             ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),

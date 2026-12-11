@@ -1,3 +1,4 @@
+import { radioArrows } from "../menu-keys";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -210,7 +211,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
           <ColorRow value={color} onPick={setPicked} />
         </Field>
         <Field label="Role">
-          <div role="radiogroup" aria-label="Role" className="grid grid-cols-2 gap-1.5">
+          <div role="radiogroup" aria-label="Role" onKeyDown={(e) => radioArrows(e, TEMPLATES.map((t) => t.id), template, setTemplate)} className="grid grid-cols-2 gap-1.5">
             {TEMPLATES.map((t) => {
               const on = template === t.id;
               return (
@@ -219,6 +220,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
                   type="button"
                   role="radio"
                   aria-checked={on}
+                  tabIndex={on ? 0 : -1}
                   onClick={() => setTemplate(t.id)}
                   className={`rounded-xl border px-3 py-2 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "border-line-3 bg-fg/[0.06]" : "border-line hover:border-line-2 hover:bg-fg/[0.03]"}`}
                 >
@@ -231,7 +233,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
         </Field>
         {template !== "manager" && managers.length > 0 && (
           <Field label="Reports to">
-            <div role="radiogroup" aria-label="Reports to" className="flex flex-wrap gap-1.5">
+            <div role="radiogroup" aria-label="Reports to" onKeyDown={(e) => radioArrows(e, [null, ...managers.map((m) => m.handle)], reportsTo, setLead)} className="flex flex-wrap gap-1.5">
               {[null, ...managers].map((m) => {
                 const on = (m?.handle ?? null) === reportsTo;
                 return (
@@ -240,6 +242,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
                     type="button"
                     role="radio"
                     aria-checked={on}
+                    tabIndex={on ? 0 : -1}
                     onClick={() => setLead(m?.handle ?? null)}
                     className={`inline-flex h-7 items-center gap-1.5 rounded-full border pr-2.5 text-[12px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${m ? "pl-1" : "pl-2.5"} ${on ? "border-line-3 bg-fg/[0.06] text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
                   >

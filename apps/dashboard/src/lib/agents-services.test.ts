@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createAgentsApi } from "./agents-api";
 import { httpServices, parseWorkRef } from "./agents-services";
+import { repoGroups } from "./agents-repo-groups";
 import type { Repo } from "./code-api";
 import { createSandboxesApi } from "./sandboxes-api";
 
@@ -48,6 +49,21 @@ describe("agents services over HTTP", () => {
     const repo = (owner: string, name: string, updated_at: number) => ({ owner, name, full_name: `${owner}/${name}`, description: null, visibility: "public", updated_at }) as Repo;
     const s = httpServices(undefined, undefined, async () => [repo("acme", "old", 1), repo("other", "theirs", 9), repo("acme", "new", 5)]);
     expect((await s.repos("acme")).map((r) => r.full_name)).toEqual(["acme/new", "acme/old"]);
+  });
+
+  it("groups what a machine clones by owner: the owner's, then each of the viewer's orgs that lets members' machines in", async () => {
+    const repo = (owner: string, name: string, updated_at: number) => ({ owner, name, full_name: `${owner}/${name}`, description: null, visibility: "private", updated_at }) as Repo;
+    const listing: Record<string, Repo[]> = { ada: [repo("ada", "notes", 1)], roll: [repo("roll", "roll", 2), repo("roll", "site", 7)], empty: [], shut: [repo("shut", "x", 1)] };
+    const list = vi.fn(async (o: string) => listing[o] ?? []);
+    const orgs = async () => [{ name: "shut", member_machines: false }, { name: "roll", member_machines: true }, { name: "empty" }];
+    const groups = await repoGroups("ada", list, orgs);
+    expect(groups).toEqual([
+      { owner: "ada", org: false, repos: [listing.ada[0]] },
+      { owner: "roll", org: true, repos: [listing.roll[1], listing.roll[0]] },
+      { owner: "shut", org: true, repos: [], closed: "shut keeps its repos to its own machines." },
+    ]);
+    // A closed org's repos aren't even asked for.
+    expect(list).not.toHaveBeenCalledWith("shut");
   });
 
   it("reads what the work field accepts", () => {

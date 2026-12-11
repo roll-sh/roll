@@ -40,3 +40,17 @@ export function walkArrows(e: KeyboardEvent<HTMLElement>) {
   e.preventDefault();
   stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
 }
+
+/**
+ * A radio group's keys (WAI-ARIA's): the arrows choose the next or previous choice (wrapping) and
+ * move focus to it; with `tabIndex` 0 on the chosen one and -1 on the rest, Tab stops once.
+ */
+export function radioArrows<T>(e: { key: string; preventDefault: () => void; currentTarget: Element }, values: readonly T[], current: T, pick: (v: T) => void) {
+  const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+  if (!step || !values.length) return;
+  e.preventDefault();
+  const group = e.currentTarget;
+  const at = Math.max(0, values.indexOf(current));
+  pick(values[(at + step + values.length) % values.length]);
+  requestAnimationFrame(() => group.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]')?.focus());
+}

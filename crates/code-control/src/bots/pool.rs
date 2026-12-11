@@ -1,5 +1,7 @@
 //! An org's pool (docs/code/bots.md §6.3, §8.2): its members' subscriptions in one CLIProxyAPI
-//! on a machine the org names, run by that machine's daemon through the `pool.*` commands.
+//! on a machine or sandbox the org names, run by its daemon through the `pool.*` commands. A
+//! sandbox hosts one only when its daemon says it can (`MachineInfo::pool`: the image's pinned
+//! release), and stays awake while a pool turn runs (`hosts_live_pool`).
 //!
 //! - **Nothing here holds a sign-in or a key.** A member's pasted sign-in address arrives sealed
 //!   in the browser to the host's `seal_key` and goes to the host as it came; a bot home's client
@@ -10,19 +12,29 @@
 //!   the host's status (`pool.status` before every pool turn). A member taken out of the org has
 //!   their account deleted from the pool before the next pool turn runs.
 //! - **Who**: members manage their own accounts (on/off, label, cap); admins order and switch
-//!   accounts and set the pool up; bots manage nothing. Only the org's own bots run on it.
+//!   accounts and set the pool up; bots manage nothing. The org's own bots run on it, and with
+//!   `bots_and_members` the org's machines an admin puts on it.
+//! - **Machines on the pool** (§6.3): a machine of the org gets a forwarded port to the pool
+//!   (`forward.listen`, carried by the relay: `agents/tunnel.rs`), a client key of its own sealed
+//!   by the host straight to it, and the endpoint `roll-pool` at its forwarded port. `pool_machines`
+//!   holds who's on it and the client's id, never a key; a bot home a pool turn forwarded a port
+//!   for is there too (`home`).
 
 use super::api::{admin_owner, member_owner};
 use super::{audit, parse_json};
+use crate::agents::sandbox::store as sandboxes;
 use crate::agents::store::{self as machines, MachineRow};
 use crate::api::Body;
 use crate::db::now;
 use crate::model::{Owner, OwnerKind};
 use crate::{Caller, Code, Error, Result, new_id};
-use agent_proto::{BotPool, Command, ErrorCode, PoolAccountSettings, PoolAccountState, PoolSettings, PoolStatus, PoolStrategy, Reply, SealedSecret, pool_limits};
+use agent_proto::{
+    BotPool, Command, EndpointKind, EndpointSpec, ErrorCode, KeyChange, PoolAccountSettings, PoolAccountState, PoolSettings, PoolStatus, PoolStrategy, ProviderId, Reply, SealedSecret,
+    TunnelTarget, pool_limits, tunnel_limits,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use code_sql::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -74,6 +86,21 @@ CREATE TABLE IF NOT EXISTS pool_accounts (
     removed_at INTEGER,
     UNIQUE (owner_id, proxy_name)
 );
+-- The machines that reach the pool through the relay (§6.3, "Machines on the pool"): `member`, put
+-- on it by an admin; `home`, a bot home a pool turn forwarded a port for. `client` is the host's
+-- id for its key (never the key); NULL while joining failed (`error`).
+CREATE TABLE IF NOT EXISTS pool_machines (
+    owner_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    client TEXT,
+    providers TEXT NOT NULL DEFAULT '[]',
+    port INTEGER,
+    joined_by TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    error TEXT,
+    PRIMARY KEY (owner_id, machine_id, kind)
+);
 -- A member's sign-in in progress (5 minutes): the proxy's OAuth state, never a code.
 CREATE TABLE IF NOT EXISTS pool_signins (
     id TEXT PRIMARY KEY,
@@ -98,6 +125,8 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/bots/pool/signins/{id}", get(signin_show).delete(signin_cancel))
         .route("/v1/code/agents/{owner}/bots/pool/signins/{id}/finish", post(signin_finish))
         .route("/v1/code/agents/{owner}/bots/pool/accounts/{id}", patch(account_edit).delete(account_remove))
+        .route("/v1/code/agents/{owner}/bots/pool/machines", post(machine_join))
+        .route("/v1/code/agents/{owner}/bots/pool/machines/{machine}", delete(machine_leave))
 }
 
 // ── rows ──
@@ -383,6 +412,18 @@ fn live_turns(code: &Code, owner_id: &str, except: Option<&str>) -> Result<i64> 
     Ok(rows.iter().filter(|(id, c)| Some(id.as_str()) != except && parse_json(c.as_deref().unwrap_or("{}"), Value::Null)["mode"] == "pool").count() as i64)
 }
 
+/// Whether `machine` hosts a pool with a turn on it now: a sandbox host doesn't go to sleep under
+/// a pool turn running on another home (only commands and its own threads keep it up otherwise).
+pub(crate) fn hosts_live_pool(code: &Code, machine: &str) -> Result<bool> {
+    let pools: Vec<(String, String)> = code.db.sql().query("SELECT owner_id, host FROM bot_pools WHERE state != 'removing'", params![], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (owner_id, host) in pools {
+        if parse_json(&host, json!({}))["id"] == machine && live_turns(code, &owner_id, None)? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
     let admin = Code::manages(caller, &p.owner_id);
     let me = person(code, caller);
@@ -393,10 +434,25 @@ fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
         .collect();
     let host = host_of(code, p).ok();
     let (live, live_limit) = live_and_limit(code, p)?;
+    let machines: Vec<Value> = if admin {
+        members_of(code.db.sql(), &p.owner_id)?
+            .iter()
+            .map(|m| {
+                let name = machines::machine(code.db.sql(), &m.machine).ok().flatten().map(|r| r.name);
+                json!({ "machine": m.machine, "name": name, "providers": m.providers, "joined_at": m.joined_at, "error": m.error })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let seal_key = host.as_ref().and_then(|h| h.info.as_ref()).and_then(|i| i.seal_key.clone()).unwrap_or_default();
     Ok(json!({
         "state": p.state,
-        "host": { "kind": "machine", "id": p.host["id"], "label": host.as_ref().map_or_else(|| "a removed machine".to_string(), |h| h.name.clone()) },
+        "host": {
+            "kind": if p.host["kind"] == "sandbox" { "sandbox" } else { "machine" },
+            "id": p.host["id"],
+            "label": host.as_ref().map_or_else(|| "a removed machine".to_string(), |h| h.name.clone()),
+        },
         "proxy_version": p.proxy_version,
         "pool_for": p.pool_for,
         "join_policy": p.join_policy,
@@ -410,6 +466,7 @@ fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
         "seal_key": seal_key,
         "error": p.error,
         "accounts": accounts,
+        "machines": machines,
         "created_by": code.owner_name_of(&p.created_by),
         "created_at": p.created_at,
         "updated_at": p.updated_at,
@@ -418,11 +475,13 @@ fn pool_json(code: &Code, p: &PoolRow, caller: &Caller) -> Result<Value> {
 
 // ── the pool ──
 
-/// `GET …/bots/pool`: the pool, its health read from the host when it's there.
+/// `GET …/bots/pool`: the pool, its health read from the host when it's there. An asleep sandbox
+/// host is woken only to set the pool up again, never just to be looked at: a ready pool shows
+/// what it last said until a pool turn wakes it.
 async fn show(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = org_of(&code, &caller, &owner, false)?;
     let p = pool_or_404(&code, &o)?;
-    if p.state != "removing" && host_of(&code, &p).is_ok_and(|h| h.sandbox.is_some() || code.agents.online(&h.id)) {
+    if p.state != "removing" && host_of(&code, &p).is_ok_and(|h| code.agents.online(&h.id) || (h.sandbox.is_some() && p.state != "ready")) {
         let by = caller.identity().unwrap_or_default();
         if refresh(&code, &p, &by).await.is_ok() {
             let _ = drop_leavers(&code, &p).await;
@@ -437,26 +496,40 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     if o.kind != OwnerKind::Org {
         return Err(Error::Coded(400, "not_an_org", "A pool is an org's: a person's bots run on their own plan.".into()));
     }
+    let id = b["host"]["id"].as_str().unwrap_or_default();
     let host = match b["host"]["kind"].as_str() {
-        Some("machine") => {
-            let id = b["host"]["id"].as_str().unwrap_or_default();
-            match machines::machine(code.db.sql(), id)? {
+        Some("machine") => match machines::machine(code.db.sql(), id)? {
+            Some(m) if m.owner_id == o.id && !m.revoked => m,
+            _ => return Err(Error::Coded(400, "not_your_machine", format!("{id} isn't one of {}'s machines.", o.name))),
+        },
+        // A sandbox by its own id (`sbx_…`) or its machine's.
+        Some("sandbox") => {
+            let sandbox = if id.starts_with("sbx_") { sandboxes::sandbox(code.db.sql(), id)? } else { sandboxes::by_machine(code.db.sql(), id)? };
+            let machine = match sandbox.filter(|s| s.owner_id == o.id && s.deleted_at.is_none()) {
+                Some(s) => machines::machine(code.db.sql(), &s.machine_id)?,
+                None => None,
+            };
+            match machine {
                 Some(m) if m.owner_id == o.id && !m.revoked => m,
-                _ => return Err(Error::Coded(400, "not_your_machine", format!("{id} isn't one of {}'s machines.", o.name))),
+                _ => return Err(Error::Coded(400, "not_your_sandbox", format!("{id} isn't one of {}'s sandboxes.", o.name))),
             }
         }
-        Some("sandbox") => {
-            return Err(Error::Coded(
-                400,
-                "pool_sandbox",
-                "A pool sandbox needs an image with the proxy in it, which this server doesn't have yet: pick one of the org's machines with [pool] in its config.toml.".into(),
-            ));
-        }
-        _ => return Err(Error::Invalid("host is {kind: \"machine\", id} or {kind: \"sandbox\"}".into())),
+        _ => return Err(Error::Invalid("host is {kind: \"machine\" | \"sandbox\", id}".into())),
     };
+    // A sandbox hosts it only when its daemon said it can run the proxy (the image's pinned
+    // release, `[pool]`), not because roll expects the image to have it.
+    if host.sandbox.is_some() {
+        match host.info.as_ref().map(|i| i.pool.as_deref()) {
+            None => return Err(Error::Coded(400, "pool_sandbox", format!("{} hasn't connected yet: make the pool on it once it's up.", host.name))),
+            Some(None) => {
+                return Err(Error::Coded(400, "pool_sandbox", format!("{} runs an image without the pool's proxy: delete it and rent a new sandbox for the pool.", host.name)));
+            }
+            Some(Some(_)) => {}
+        }
+    }
     let by = code.bot_actor(&caller);
     let at = now();
-    let host_json = json!({ "kind": "machine", "id": host.id });
+    let host_json = json!({ "kind": if host.sandbox.is_some() { "sandbox" } else { "machine" }, "id": host.id });
     let made = code.db.sql().write(|c| -> code_sql::Result<bool> {
         if c.query_row("SELECT COUNT(*) FROM bot_pools WHERE owner_id = ?", [o.id.as_str()], |r| r.get::<_, i64>(0))? > 0 {
             return Ok(false);
@@ -496,8 +569,8 @@ async fn edit(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
     pick("join_policy", &["own_choice", "org_accounts"], &mut p.join_policy)?;
     pick("strategy", &["round_robin", "fill_first", "weighted"], &mut p.strategy)?;
     pick("when_limited", &["hold", "fallback"], &mut p.when_limited)?;
-    if p.pool_for == "bots_and_members" {
-        return Err(Error::Coded(400, "pool_for", "Members' own agents on the pool aren't built yet: it serves the org's bots.".into()));
+    if p.pool_for == "bots" && !members_of(code.db.sql(), &o.id)?.is_empty() {
+        return Err(Error::Coded(409, "machines_on_pool", "Machines are on the pool: disconnect them first, then it can serve the bots alone.".into()));
     }
     match b.get("fallback_endpoint") {
         None => {}
@@ -539,6 +612,14 @@ async fn remove(State(code): S, caller: Caller, Path(owner): Path<String>) -> Re
     let o = org_of(&code, &caller, &owner, true)?;
     let p = pool_or_404(&code, &o)?;
     code.db.sql().execute("UPDATE bot_pools SET state = 'removing', updated_at = ? WHERE owner_id = ?", params![now(), o.id])?;
+    // Its machines first: their endpoints and forwards go (best effort), their streams close.
+    let by_name = caller.identity().unwrap_or_default();
+    for m in members_of(code.db.sql(), &o.id)? {
+        if let Some(row) = machines::machine(code.db.sql(), &m.machine)?.filter(|r| r.owner_id == o.id && !r.revoked) {
+            take_off(&code, &row, &by_name).await;
+        }
+    }
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Pool, None, "the org's pool was removed");
     // A host that's gone took the sign-ins with it.
     if let Ok(host) = host_of(&code, &p) {
         host_command(&code, &host, &format!("remove_{}", o.id), &caller.identity().unwrap_or_default(), Command::PoolRemove {}).await?;
@@ -550,6 +631,7 @@ async fn remove(State(code): S, caller: Caller, Path(owner): Path<String>) -> Re
             c.query("SELECT DISTINCT member FROM pool_accounts WHERE owner_id = ? AND removed_at IS NULL AND member IS NOT NULL", [o.id.as_str()], |r| r.get(0))?;
         c.execute("UPDATE pool_accounts SET removed_at = ? WHERE owner_id = ? AND removed_at IS NULL", params![at, o.id])?;
         c.execute("DELETE FROM pool_signins WHERE owner_id = ?", [o.id.as_str()])?;
+        c.execute("DELETE FROM pool_machines WHERE owner_id = ?", [o.id.as_str()])?;
         c.execute("DELETE FROM bot_pools WHERE owner_id = ?", [o.id.as_str()])?;
         audit(c, &o.id, None, &by, "pool.remove", &json!({}))?;
         Ok(members)
@@ -892,6 +974,232 @@ async fn account_remove(State(code): S, caller: Caller, Path((owner, id)): Path<
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ── machines on the pool (§6.3) ──
+
+/// A machine that reaches the pool through the relay.
+pub(crate) struct MemberRow {
+    pub machine: String,
+    pub client: Option<String>,
+    pub providers: Vec<String>,
+    pub joined_at: i64,
+    pub error: Option<String>,
+}
+
+/// The machines an admin put on the pool (`member`), oldest first.
+pub(crate) fn members_of(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<MemberRow>> {
+    db.query(
+        "SELECT machine_id, client, providers, joined_at, error FROM pool_machines WHERE owner_id = ? AND kind = 'member' ORDER BY joined_at, machine_id",
+        [owner_id],
+        |r| Ok(MemberRow { machine: r.get(0)?, client: r.get(1)?, providers: super::json_list(&r.get::<_, String>(2)?), joined_at: r.get(3)?, error: r.get(4)? }),
+    )
+}
+
+fn member_of(db: &code_sql::Db, owner_id: &str, machine: &str) -> code_sql::Result<Option<MemberRow>> {
+    Ok(members_of(db, owner_id)?.into_iter().find(|m| m.machine == machine))
+}
+
+/// Whether `machine` holds a client key of the pool `p` now: an admin put it on the pool (and the
+/// pool takes machines), or a pool turn gave it one as a bot home. Read every time a stream opens.
+pub(crate) fn holds_client(code: &Code, p: &PoolRow, machine: &str) -> code_sql::Result<bool> {
+    let kinds: Vec<String> =
+        code.db.sql().query("SELECT kind FROM pool_machines WHERE owner_id = ? AND machine_id = ? AND client IS NOT NULL", params![p.owner_id, machine], |r| r.get(0))?;
+    Ok(kinds.iter().any(|k| k == "home" || (k == "member" && p.pool_for == "bots_and_members")))
+}
+
+/// The host's client id for a machine on the pool (a bot home's is its machine id).
+fn member_client(machine: &str) -> String {
+    format!("machine:{machine}")
+}
+
+/// A machine's row on the pool, as a join or a leave left it.
+struct Joined<'a> {
+    client: Option<&'a str>,
+    providers: &'a [String],
+    port: Option<u16>,
+    error: Option<&'a str>,
+}
+
+fn save_member(code: &Code, owner_id: &str, machine: &str, by: &str, j: Joined<'_>) -> Result<()> {
+    let Joined { client, providers, port, error } = j;
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        c.execute(
+            "INSERT INTO pool_machines (owner_id, machine_id, kind, client, providers, port, joined_by, joined_at, error) VALUES (?, ?, 'member', ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (owner_id, machine_id, kind) DO UPDATE SET client = excluded.client, providers = excluded.providers, port = excluded.port, \
+             joined_by = excluded.joined_by, joined_at = excluded.joined_at, error = excluded.error",
+            params![owner_id, machine, client, json!(providers).to_string(), port.map(i64::from), by, now(), error],
+        )?;
+        audit(c, owner_id, None, by, if error.is_some() { "pool.machine.failed" } else { "pool.machine.join" }, &json!({ "machine": machine }))
+    })?;
+    Ok(())
+}
+
+/// A machine's or the host's refusal, as an answer (`who` says which).
+fn refused(who: &str, reply: Reply) -> Error {
+    let (code_, message) = match reply {
+        Reply::Error(e) => (e.code, e.message),
+        _ => (ErrorCode::Internal, "it answered something else".into()),
+    };
+    let why = format!("{who}: {message}");
+    match code_ {
+        ErrorCode::Invalid => Error::Invalid(why),
+        ErrorCode::NotFound | ErrorCode::Conflict => Error::Conflict(why),
+        ErrorCode::MachineOffline | ErrorCode::Timeout => unreachable(why),
+        ErrorCode::Provider | ErrorCode::Internal => Error::Unprocessable(why),
+    }
+}
+
+/// Takes a machine off the pool on its side: the endpoint and the forward go. Best effort: a
+/// machine that's away keeps them, and its key is revoked on the host anyway.
+async fn take_off(code: &Code, m: &MachineRow, by: &str) {
+    let suffix = crate::agents::api::random_hex(6);
+    for (what, cmd) in [
+        ("endpoint", Command::EndpointRemove { endpoint: tunnel_limits::POOL_FORWARD.into() }),
+        ("forward", Command::ForwardClose { forward: tunnel_limits::POOL_FORWARD.into() }),
+    ] {
+        match code.machine_command(m, format!("pool_off_{what}_{}_{suffix}", m.id), by.to_string(), cmd, None).await {
+            Reply::Ok => {}
+            Reply::Error(e) if e.code == ErrorCode::NotFound => {}
+            other => tracing::info!(machine = %m.id, reply = ?other, "a machine leaving the pool didn't remove its {what}"),
+        }
+    }
+}
+
+/// `POST …/bots/pool/machines {machine, providers?}`: the machine on the pool (§6.3).
+async fn machine_join(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    let o = org_of(&code, &caller, &owner, true)?;
+    let p = pool_or_404(&code, &o)?;
+    if p.pool_for != "bots_and_members" {
+        return Err(Error::Coded(409, "pool_for", format!("{}'s pool serves its bots only: an admin lets machines use it in Settings → Bots → Pool.", o.name)));
+    }
+    if p.state == "removing" {
+        return Err(Error::Coded(409, "no_pool", "The org's pool is being removed.".into()));
+    }
+    let id = b["machine"].as_str().unwrap_or_default();
+    let m = match machines::machine(code.db.sql(), id)? {
+        Some(m) if m.owner_id == o.id && !m.revoked => m,
+        _ => return Err(Error::NotFound(format!("machine {id} of {} (the pool reaches only the org's own machines)", o.name))),
+    };
+    let host = host_of(&code, &p)?;
+    if m.id == host.id {
+        return Err(Error::Coded(400, "pool_host", format!("{} hosts the pool: its own bots reach it there.", m.name)));
+    }
+    let Some(seal_key) = m.info.as_ref().and_then(|i| i.seal_key.clone()) else {
+        return Err(Error::Conflict(format!("{} hasn't connected with a roll that seals keys yet: update roll there and start it", m.name)));
+    };
+    let has: Vec<String> = m.info.as_ref().map(|i| i.providers.iter().map(|p| p.id.0.clone()).collect()).unwrap_or_default();
+    let providers: Vec<String> = match b.get("providers") {
+        None | Some(Value::Null) => has.iter().filter(|p| ["claude", "codex"].contains(&p.as_str())).cloned().collect(),
+        Some(Value::Array(l)) => l.iter().map(|p| p.as_str().map(str::to_string).ok_or_else(|| Error::Invalid("providers is a list of provider ids".into()))).collect::<Result<_>>()?,
+        Some(_) => return Err(Error::Invalid("providers is a list of provider ids".into())),
+    };
+    if let Some(p) = providers.iter().find(|p| !has.contains(p)) {
+        return Err(Error::Invalid(format!("{} has no {p}", m.name)));
+    }
+    if providers.is_empty() {
+        return Err(Error::Conflict(format!("{} has neither Claude Code nor Codex to send through the pool", m.name)));
+    }
+    let by = crate::agents::api::sender(&caller);
+    let suffix = crate::agents::api::random_hex(6);
+    let earlier = member_of(code.db.sql(), &o.id, &m.id)?;
+    let fail = |e: Error| -> Error {
+        let text = e.to_string();
+        let kept = earlier.as_ref().and_then(|r| r.client.as_deref());
+        if let Err(w) = save_member(&code, &o.id, &m.id, &by, Joined { client: kept, providers: &providers, port: None, error: Some(&text) }) {
+            tracing::warn!(machine = %m.id, error = %w, "recording a failed join to the pool");
+        }
+        e
+    };
+    // 1. The machine's forwarded port.
+    let forward = Command::ForwardListen { forward: tunnel_limits::POOL_FORWARD.into(), target: TunnelTarget::Pool, endpoint: Some(tunnel_limits::POOL_FORWARD.into()) };
+    let port = match code.machine_command(&m, format!("pool_fwd_{}_{suffix}", m.id), by.clone(), forward, None).await {
+        Reply::Forward(f) => f.port,
+        other => return Err(fail(refused(&m.name, other))),
+    };
+    // 2. Its own client key, sealed by the host straight to it as the endpoint's key.
+    let client = member_client(&m.id);
+    let cmd = Command::PoolClient { client: client.clone(), seal_key, endpoint: Some(tunnel_limits::POOL_FORWARD.into()) };
+    let issued = match host_command(&code, &host, &format!("client_m_{}", m.id), &by, cmd).await {
+        Ok(Reply::PoolClient(k)) => k,
+        Ok(_) => return Err(fail(Error::Unprocessable("the pool's machine didn't hand out a key".into()))),
+        Err(e) => {
+            take_off(&code, &m, &by).await;
+            return Err(fail(e));
+        }
+    };
+    // 3. The endpoint at the forwarded port.
+    let spec = EndpointSpec {
+        id: tunnel_limits::POOL_FORWARD.into(),
+        name: format!("{}'s pool", o.name),
+        kind: EndpointKind::Cliproxy,
+        base_url: format!("http://127.0.0.1:{port}"),
+        providers: providers.iter().map(|p| ProviderId(p.clone())).collect(),
+        url_env: None,
+        key_env: None,
+        key_ref: None,
+        fallback: false,
+    };
+    let set = code.machine_command(&m, format!("pool_ep_{}_{suffix}", m.id), by.clone(), Command::EndpointSet { endpoint: spec, key: KeyChange::Set { sealed: issued.sealed } }, None).await;
+    if !matches!(set, Reply::Ok) {
+        // Nobody holds the key: take it back.
+        let _ = host_command(&code, &host, &format!("unclient_m_{}", m.id), &by, Command::PoolClientRevoke { client: client.clone() }).await;
+        take_off(&code, &m, &by).await;
+        return Err(fail(refused(&m.name, set)));
+    }
+    save_member(&code, &o.id, &m.id, &by, Joined { client: Some(&client), providers: &providers, port: Some(port), error: None })?;
+    Ok(Json(pool_json(&code, &pool_or_404(&code, &o)?, &caller)?))
+}
+
+/// `DELETE …/bots/pool/machines/{machine}`: off the pool; its key revoked on the host, its streams closed.
+async fn machine_leave(State(code): S, caller: Caller, Path((owner, machine)): Path<(String, String)>) -> Result<Json<Value>> {
+    let o = org_of(&code, &caller, &owner, true)?;
+    let p = pool_or_404(&code, &o)?;
+    let Some(row) = member_of(code.db.sql(), &o.id, &machine)? else { return Err(Error::NotFound(format!("machine {machine} on the pool"))) };
+    let by = crate::agents::api::sender(&caller);
+    if let Some(m) = machines::machine(code.db.sql(), &machine)?.filter(|m| m.owner_id == o.id && !m.revoked) {
+        take_off(&code, &m, &by).await;
+    }
+    // The key is revoked on the host: that has to happen (a key that still works is a key someone has).
+    if let Some(client) = &row.client
+        && let Ok(host) = host_of(&code, &p)
+    {
+        match host_command(&code, &host, &format!("unclient_m_{machine}"), &by, Command::PoolClientRevoke { client: client.clone() }).await {
+            Ok(_) | Err(Error::Coded(409, "pool_not_set_up", _)) => {}
+            Err(e) => {
+                let text = format!("revoking its key on the pool's machine: {e}");
+                save_member(&code, &o.id, &machine, &by, Joined { client: Some(client), providers: &row.providers, port: None, error: Some(&text) })?;
+                return Err(e);
+            }
+        }
+    }
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Pool, Some(&machine), "the machine left the pool");
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        c.execute("DELETE FROM pool_machines WHERE owner_id = ? AND machine_id = ? AND kind = 'member'", params![o.id, machine])?;
+        audit(c, &o.id, None, &by, "pool.machine.leave", &json!({ "machine": machine }))
+    })?;
+    Ok(Json(pool_json(&code, &pool_or_404(&code, &o)?, &caller)?))
+}
+
+/// A pool turn on a home that isn't the host of a sandbox's pool: the home forwards a port to it
+/// over the relay (kept as a `home` of the pool first, so its streams are let through), its
+/// address for the session.
+async fn forward_home(code: &Code, owner_id: &str, turn: &str, home: &MachineRow) -> std::result::Result<String, String> {
+    code.db
+        .sql()
+        .execute(
+            "INSERT INTO pool_machines (owner_id, machine_id, kind, client, joined_by, joined_at) VALUES (?, ?, 'home', ?, ?, ?) \
+             ON CONFLICT (owner_id, machine_id, kind) DO UPDATE SET client = excluded.client",
+            params![owner_id, home.id, home.id, super::OPERATOR, now()],
+        )
+        .map_err(|e| e.to_string())?;
+    let cmd = Command::ForwardListen { forward: tunnel_limits::POOL_FORWARD.into(), target: TunnelTarget::Pool, endpoint: None };
+    match code.machine_command(home, format!("pool_fwd_{turn}"), super::OPERATOR.into(), cmd, None).await {
+        Reply::Forward(f) => Ok(f.url()),
+        Reply::Error(e) if e.code == ErrorCode::Invalid => Err(format!("{} can't reach the org's pool on its sandbox: {} (update roll there)", home.name, e.message)),
+        Reply::Error(e) => Err(format!("{} couldn't forward a port to the org's pool: {}", home.name, e.message)),
+        _ => Err(format!("{} didn't say which port it forwards to the org's pool.", home.name)),
+    }
+}
+
 // ── a turn on the pool (§6.6, 10 to 12) ──
 
 /// What a pool turn does once its home is known.
@@ -955,13 +1263,20 @@ pub(crate) async fn dispatch(code: &Code, pool_owner: &str, turn: &str, home: &M
     } else {
         match status.url.clone() {
             Some(u) => u,
+            // A sandbox host never has one: sandboxes share no network, and the proxy is never
+            // put on a public address (a relay-forwarded port is §13's slice 9b).
+            // A sandbox's: the home reaches it through a port the relay forwards (§6.3).
+            None if host.sandbox.is_some() => match forward_home(code, p.owner_id.as_str(), turn, home).await {
+                Ok(url) => url,
+                Err(text) => return hold("pool_unreachable", text, retry),
+            },
             None => return hold("pool_unreachable", format!("The org's pool is reachable only on {} itself: its [pool] url isn't set.", host.name), Duration::from_secs(600)),
         }
     };
     let Some(seal_key) = home.info.as_ref().and_then(|i| i.seal_key.clone()) else {
         return hold("pool_unreachable", format!("{} hasn't connected with a roll that seals keys yet.", home.name), retry);
     };
-    let issued = match host_command(code, &host, &format!("client_{turn}"), super::OPERATOR, Command::PoolClient { client: home.id.clone(), seal_key }).await {
+    let issued = match host_command(code, &host, &format!("client_{turn}"), super::OPERATOR, Command::PoolClient { client: home.id.clone(), seal_key, endpoint: None }).await {
         Ok(Reply::PoolClient(k)) => k,
         Ok(_) => return hold("pool_unreachable", "The pool's machine didn't hand out a key.".into(), retry),
         Err(e) => return hold("pool_unreachable", e.to_string(), retry),

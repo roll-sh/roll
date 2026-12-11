@@ -27,8 +27,13 @@ token, through the same gate as any other request. So:
   removes or replaces something by other means (revoking a key, rotating a secret, arbitrary
   statements like `postgres_execute`). A tool that only removes what can be put back says so
   (`.undoable()`: a resource off a canvas, a deleted cluster restored); a test fails on a tool
-  whose name says it deletes, removes, revokes, rotates or restores and is neither.
-  `_meta["roll/actions"]` lists the actions.
+  whose name says it deletes, removes, revokes, rotates or restores and is neither. Nothing
+  destructive is read-only (ending an elevation is a `DELETE` the catalogue decides as `read`), and
+  an admin's question that changes nothing is (`.reads()`: `access_who_can`, `access_simulate`); a
+  test fails on a tool that is both. `_meta["roll/actions"]` lists the actions, and
+  `_meta["roll/then"]` the wait that follows what a tool starts (see [Search mode](#search-mode)),
+  read from the waits: a wait follows the tools that make what it reads (`POST …/deploys` for
+  `GET …/deploys/{deploy}`), that its id argument names, or that name it.
 - **`tools/list` shows only tools the connection can use.** A token without Postgres `delete` doesn't
   see `postgres_delete_project`. The list is a convenience: the gate decides every call anyway.
 - **Every call is in the audit log**, with the tool name and its arguments redacted
@@ -122,8 +127,14 @@ that use them.
 ### Search mode
 
 With every product on, a node lists 681 tools (~94k tokens; see [Toolsets](#toolsets)), past VS Code's
-and Cursor's limits. `/v1/mcp?tools=search` (or `X-MCP-Tools: search`) lists the access tools, `roll_find`
-(a resource by name or link, see [Finding a resource](#finding-a-resource)) and four tools instead, about 4k tokens whatever runs (the access tools ~3.3k, the four ~700, `roll_find` ~150). Search mode builds only what it lists: 25 ms at p50 end to end for the operator's connection and 35 ms for a token listing ten tools it used lately (82 ms and 167 ms before it stopped building the whole list first, twice for such a token; a debug rolld on 127.0.0.1, 2026-12-04, measured interleaved under the same load). This is the pattern of Cloudflare's code mode and
+and Cursor's limits. `/v1/mcp?tools=search` (or `X-MCP-Tools: search`) lists nine tools instead, about 8 KB
+(~2k tokens; a test keeps it under 9 KB) whatever runs: the four below, `roll_find` (a resource by name or link, see
+[Finding a resource](#finding-a-resource)), and four of access's an agent at work needs:
+`access_whoami` (who it is), `access_check` (what it may do), `access_request_access` (asking for
+more) and `access_wait_approval` (waiting on a person's answer). The rest of access's tools (audit
+logs, who can, simulate, tokens, checkups, tightening, suspending, networks) are for someone looking
+after access: `roll_find_tools` finds them and the run tools run them, as any product's (decided
+2026-12-07, gap review 10: they were 19.6 of search mode's 22.3 KB). Search mode builds only what it lists: 25 ms at p50 end to end for the operator's connection and 35 ms for a token listing ten tools it used lately (82 ms and 167 ms before it stopped building the whole list first, twice for such a token; a debug rolld on 127.0.0.1, 2026-12-04, measured interleaved under the same load). This is the pattern of Cloudflare's code mode and
 GitHub's dynamic toolsets, applied to a stateless server. Beside them it lists the tools this token
 ran in the last two weeks (the 12 it ran most, from the audit log; each only if it may still use
 it), so an agent's everyday calls take no search first, as Atlassian's Rovo server lists its
@@ -132,7 +143,7 @@ connection has no grant, so it lists none:
 
 | Tool | What it does |
 | --- | --- |
-| `roll_find_tools` | Searches roll's workflows and the tools this connection may use by what the agent wants to do (`query`, optional `product`, `limit` up to 25). Matching workflows come first (at most 3: name, title, one-line description, arguments; see [Prompts](#prompts)), then each matching tool's name, description, input schema and which run tool takes it (`run_with`). With `workflow` and `arguments`, it answers that workflow's text instead. With no query, it answers every workflow's and tool's name and title. Words count by how rare they are among the tools, more in a name than a title than a description, and of two names holding the query, the one it covers more of comes first (`apps_deploy` before `apps_cancel_deploy`); a title that holds every word of the query counts double ("run a function now" is `tasks_invoke`, not `tasks_cancel_function_runs`). Question words (why, are, does) and plurals (`queries` is `query`) don't change a match. `search::finds` holds 73 everyday queries, across every product, to their tool. |
+| `roll_find_tools` | Searches roll's workflows and the tools this connection may use by what the agent wants to do (`query`, optional `product`, `limit` up to 25). Matching workflows come first (at most 3: name, title, one-line description, arguments; see [Prompts](#prompts)), then each matching tool's name, description, input schema and which run tool takes it (`run_with`). A tool that starts work names the wait that follows it to its end (`then`: `apps_deploy`'s is `apps_wait_deploy`), and that wait comes right after it, within `limit`: "deploy my app" answers the deploy and its wait. With `workflow` and `arguments`, it answers that workflow's text instead. With no query, it answers every workflow's and tool's name and title. Words count by how rare they are among the tools, more in a name than a title than a description, and of two names holding the query, the one it covers more of comes first (`apps_deploy` before `apps_cancel_deploy`); a title that holds every word of the query counts double ("run a function now" is `tasks_invoke`, not `tasks_cancel_function_runs`). Question words (why, are, does) and plurals (`queries` is `query`) don't change a match. A query that names one product (its name, or `app`/`service` for apps, `kafka` for streams, `elasticsearch` for search…) searches only that product's tools, without that word, when one of them holds every other word of the query in its name or title: "service health" is apps' `apps_get_environment`, not `secrets_health`. Otherwise the word is a word like any other: "search logs for an error" is `apps_logs`, not roll search's audit log, and "pause a task queue" names tasks and queues in a task queue's words (decided 2026-12-07, gap review 10). `search::finds` holds 83 everyday queries, across every product, to their tool. |
 | `roll_run_read` | Runs a read-only tool: `{"tool": …, "arguments": {…}}`. |
 | `roll_run` | Runs a tool that changes things and isn't destructive, or a read-only one. |
 | `roll_run_destructive` | Runs a destructive, deploy, reveal or admin tool, or any other. |
@@ -157,8 +168,10 @@ one with what to run it with: "`<tool>` changes things: run it with roll_run", o
 deletes, deploys, reveals a secret or changes access or settings: run it with
 roll_run_destructive". `roll_run_read` is read-only, `roll_run` is `destructiveHint: false` and
 `roll_run_destructive` is `destructiveHint: true`. A run tool appears only when the connection has
-a tool of its level: a reader or a read-only connection has neither `roll_run` nor
-`roll_run_destructive`. Where roll writes Claude Code's settings (`roll mcp install`, and `adopt`
+a tool of its level: a reader or a read-only connection has no `roll_run`. A read-only
+connection's `roll_run_destructive` runs only reads that reveal a credential or need admin
+(`access_who_can`, `access_simulate`), and a reader's is for those and access's `access_end`
+(ending its person's elevations). Where roll writes Claude Code's settings (`roll mcp install`, and `adopt`
 through it, and `policy export`'s managed settings), it adds `mcp__roll__roll_run_destructive` to
 `permissions.ask`, merged with the person's own rules: an `ask` rule wins over an `allow` one, so
 even "always allow" for the whole server asks before a destructive run. `roll mcp config
@@ -172,7 +185,13 @@ a call by its name does, and answers the gate's refusal: what it needs and where
 for word what the direct call gets (decided 2026-12-05, gap review 8: "no tool on this connection"
 told the agent nothing it could act on, and the refusal tells it nothing a direct call wouldn't).
 A name roll has no tool by, or an upstream's tool the rules hide (its name is the operator's), is
-still "no tool on this connection". Search mode only changes what
+still "no tool on this connection". What an answer tells the agent to call next is a tool the
+connection lists, since a client sends no call of a tool it wasn't listed: an approval's retry is
+the run tool the call came through, with the same `tool` and `arguments` plus `approval`
+(`structuredContent.retry`, see [Approvals](#approvals)), and a refusal's way to ask for access
+names `access_request_access` while search mode lists it, else says to find it with
+`roll_find_tools` (decided 2026-12-07, gap review 10: "call postgres_delete_project again" named a
+tool the client would refuse to send). Search mode only changes what
 `tools/list` answers. Toolsets and read-only narrow what it searches. Prompts stay the same, and
 the instructions say to run named tools through the three run tools, by what each does. `GET
 /v1/mcp/toolsets` reports search mode's cost (`search`), and the connect panel has a checkbox for it.
@@ -2705,7 +2724,12 @@ Still waiting, the result is not an error:
 ```
 
 The agent tells the user, then calls the same tool again with the same arguments (`"approval":
-"apr_…"` too, though the same call finds its approval without it). That waits again and runs the
+"apr_…"` too, though the same call finds its approval without it). `structuredContent.retry` is
+that call, `{tool, arguments}` with `approval` in the arguments; in search mode it's the run tool
+the call came through, `{tool: "roll_run_destructive", arguments: {tool: "postgres_delete_project",
+arguments: {…, approval}}}`, and the text says to call that run tool (the tool itself isn't
+listed there). A tool of an upstream's with an `approval` argument of its own has no `retry`: the
+same call finds roll's approval. That waits again and runs the
 call once it's approved. Only a tool whose call can wait for a person takes the `approval`
 argument: one of its actions is `ask` in the token's rules, or the token asks for anything else
 and its rules don't allow all of them everywhere, or the policy's `agents_ask` covers one (it holds
@@ -3037,7 +3061,7 @@ project, is theirs to make).
     mode shows it to this caller: output schemas, `x-mcp-header` marks, and the table view for a
     host that renders it. Results come in the order asked, each once. A name the caller's list
     wouldn't show, or one that doesn't exist, resolves to nothing, and the two look the same. This
-    sits beside search mode: `roll_search_tools` finds names, and `tools/resolve` gives their
+    sits beside search mode: `roll_find_tools` finds names, and `tools/resolve` gives their
     schemas without a `tools/list` of everything.
   - **Decided 2026-12-04 (safest), with why:**
     - **Experimental and off by default.** The drafts can still change: no SEP exists yet for ETags
@@ -3678,7 +3702,7 @@ previews and packages are listed once those products are on.
 | `secrets_suggestions` | Links roll suggests for a project's resources. | `GET /v1/secrets/projects/{project}/suggestions` |
 | `secrets_versions` | A secret's history (fingerprints, never values). | `GET …/environments/{env}/secrets/{name}/versions` |
 | `secrets_compare` | Which keys differ between two environments (never values). | `GET /v1/secrets/projects/{project}/compare` |
-| `secrets_rotate` | A new value for a secret, switched to: a generated one, or a managed link's, made where it lives. | `POST …/environments/{env}/secrets/{name}/rotate` |
+| `secrets_rotate` | A new value for a secret, switched to: a generated one, or a managed link's, made where it lives. One that takes over a minute answers `pending` and goes on: `secrets_list_rotations` shows it once it's done. | `POST …/environments/{env}/secrets/{name}/rotate` |
 | `secrets_promote` | Copy another environment's secrets in (a change request into a protected one). | `POST …/environments/{env}/promote` |
 | `secrets_list_requests` | An environment's change requests. | `GET …/environments/{env}/requests` |
 | `secrets_request_value` | A link where a person pastes a value the agent doesn't have, sealed in their browser into the folder, never through the conversation (one answer and a day by default; it answers an `rlq_` token, and a link when roll knows the dashboard's address; either goes only to the person it's for). | `POST /v1/secrets/projects/{project}/environments/{env}/value-requests` |
@@ -3782,7 +3806,7 @@ previews and packages are listed once those products are on.
 | `apps_route_stats` | An environment's routes over the last minutes: requests, errors, p50/p95/max latency (apps-next). | `GET /v1/apps/services/{id}/environments/{env}/routes` |
 | `apps_import` | What a roll.toml, a docker-compose file or another platform's file (Render's render.yaml, fly.toml, railway.json, Heroku's app.json and Procfile) would make, without making anything; or a roll code repo's or a public Git repository's root roll.toml (`repo`, `git`). | `POST /v1/apps/import` |
 | `apps_export_project` | A project as a roll.toml, variables by name only (apps #26). | `POST /v1/apps/projects/{project}/export` |
-| `apps_get_environment` | One environment: its URL, state, live deploy, branch and size; `build_closed` and `base_updated`. | `GET /v1/apps/services/{id}/environments/{env}` |
+| `apps_get_environment` | One environment and its health: its URL, state, live deploy, branch and size, instances, uptime checks up or down and heartbeats missed; `build_closed` and `base_updated`. | `GET /v1/apps/services/{id}/environments/{env}` |
 | `apps_delete_environment` | Delete an environment with its deploys and domains. | `DELETE /v1/apps/services/{id}/environments/{env}` |
 | `apps_link` | Give a service a roll resource's connection variables (reveal on the resource). | `PUT /v1/apps/services/{id}/links/{kind}/{ref}` |
 | `apps_unlink` | Stop giving a service a linked resource's variables. | `DELETE /v1/apps/services/{id}/links/{kind}/{ref}` |
@@ -3856,7 +3880,7 @@ previews and packages are listed once those products are on.
 | `apps_unpin_deploy` | Let a pinned deployment be pruned again. | `DELETE /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin` |
 | `apps_rollback_previous` | Put back the deploy that was live before this one. | `POST /v1/apps/services/{service}/environments/{env}/rollback` |
 | `apps_data_rollback` | The environment's newest rollback with its data: its state, each database and what keeps what it held. | `GET /v1/apps/services/{service}/environments/{env}/data-rollback` |
-| `apps_logs` | Recent logs of a service's environment, or with `http` its requests (filter by `status`, `min_ms`). | `GET /v1/apps/services/{service}/environments/{env}/logs` |
+| `apps_logs` | Recent logs of a service's environment, searched for words with `q`, or with `http` its requests (filter by `status`, `min_ms`). | `GET /v1/apps/services/{service}/environments/{env}/logs` |
 | `apps_list_domains` | An environment's domains. | `GET /v1/apps/services/{service}/environments/{env}/domains` |
 | `apps_add_domain` | Point a domain at an environment. | `POST /v1/apps/services/{service}/environments/{env}/domains` |
 | `apps_remove_domain` | Remove a domain. | `DELETE /v1/apps/services/{service}/environments/{env}/domains/{host}` |
@@ -3910,7 +3934,7 @@ previews and packages are listed once those products are on.
 | `previews_read_mail` | One caught message as text (reveal). | `GET /v1/previews/{id}/mail/{mail}` |
 | `previews_list_notes` | Notes left on a preview's pages that nobody has resolved yet, each with its reviewer's own requests through roll before it (read). | `GET /v1/previews/{id}/notes` |
 | `previews_list_sessions` | Team members' visits to a preview's pages kept because something went wrong on them (an error, a failed request, a rage click) or as a sample: who, page, why, when, how long, and its link to the dashboard's player (read; watching one is the dashboard's). | `GET /v1/previews/{id}/sessions` |
-| `previews_project_sessions` | A project's kept sessions across its previews, newest first, a page at a time: who, page, why, when, the preview, its first error, how many errors, console lines and requests it holds, and its link (the dashboard's player at its first error, for whoever reads the preview's notes); filtered by person, page, why, preview, branch, time and what its person did (`did`, `then`: a click, a page, an error, a status, one after another), and searched in the page, errors and request paths. Only the previews the token reads (read; watching one is the dashboard's). | `GET /v1/previews/projects/{project}/sessions` |
+| `previews_project_sessions` | A project's kept sessions across its previews, newest first, a page at a time: who, page, why, when, the preview, its first error, how many errors, console lines and requests it holds, and its link (the dashboard's player at its first error, for whoever reads the preview's notes); filtered by person, page, why, preview, branch, time and what its person did (`did`, `then`: a click, a page, an error, a status, one after another; `then` a list of up to 4 is a funnel, and `funnel` says how many of the sessions read reached each step), and searched in the page, errors, request paths and console lines (masked as kept). Only the previews the token reads (read; watching one is the dashboard's). | `GET /v1/previews/projects/{project}/sessions` |
 | `previews_project_notes` | The open notes across a project's previews, newest first, a page at a time: each with its preview and change, and whether nobody has answered it. Only the previews the token reads (read). | `GET /v1/previews/projects/{project}/notes` |
 | `previews_note_crop` | The element a preview note is about, as roll's browser cropped it at the reviewer's viewport and steps (roll previews #879), as an image the agent looks at. | `GET /v1/previews/{id}/notes/{note}/crop` |
 | `previews_resolve_note` | A note from the preview page's feedback button marked dealt with (write). | `POST /v1/previews/{id}/notes/{note}/resolve` |

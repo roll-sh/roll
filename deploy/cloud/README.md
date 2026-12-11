@@ -68,6 +68,15 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **A build that hung after its push** (2026-12-10, ea4ccfec4, issue #2340). Its "Build and push"
+  step pushed the fetch image at 18:04 UTC, then logged nothing until the step's 75-minute limit
+  (19:17): the next call, making the build's release for swaps (`ensure_release`: export the
+  image through BuildKit, upload rolld and the dashboard to S3), stopped answering. No call there
+  had a limit of its own, and its output is kept quiet, so the log can't say which one; the next
+  builds (bc7424ca5: 2 minutes for the step) made theirs in seconds as usual, and the two runs
+  between were superseded. Now each of those calls, and the dashboard assets' export, has its own
+  limit (`bounded`: 2 to 10 minutes, then it's stopped and named in the log): a stuck release
+  costs minutes, and the push goes on, since the deploy makes a missing release itself (#2343).
 - **A deploy and a stack update at once** (2026-12-10, 31692c858, issue #2309). The stack update
   for #2302 (agent37 removed) ran while 31692c858 swapped: it took the agent37 secret out of the
   task execution role and began rolling `rolld` onto its new revision (08:38 UTC). The swap's watch
@@ -80,8 +89,12 @@
   were superseded), but 31692c858's deploy was already past its preflight. Now a rollback undoes only what its deploy
   put on the service (`$STATE.ours`), a deploy waits while the stack is `*_IN_PROGRESS`, and a
   deploy builds its revision from the family's newest one that differs from the tasks' in more
-  than the image (the stack's), replacing the tasks instead of swapping, so the next deploy moves
-  the fleet onto the stack's revision (#2312).
+  than the image (the stack's), replacing the tasks instead of swapping (#2312). With #2312 on
+  main and deploys back on (09:57 UTC), three merges in a row deployed on their own: 2e53c74a7
+  (11:24), bed4cd24f (11:36) and 7ebd270d6 (12:55) swapped, and c372a240e between them (docs
+  only, the same build) found it live. No swap found a newer revision of
+  another shape, so the tasks run the stack's own revision, or the update was rolled back (its
+  revision no longer ACTIVE): which one is for `deploy.sh status` with AWS credentials to say.
 - **Swaps failed on a node still starting** (2026-12-10, bd29e8400 and 6b39ac01d, issue #2266):
   after b1d81992d's swap let scaling go (01:35 UTC), the service scaled out, and its new task was
   still PROVISIONING (no instance yet) when the next deploys began their swaps (01:44, 01:46).

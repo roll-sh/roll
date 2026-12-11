@@ -462,6 +462,9 @@ impl Home {
                                 url: Some("http://10.0.0.5:8317".into()),
                                 local_url: "http://127.0.0.1:8317".into(),
                             }),
+                            Command::ForwardListen { forward, target, endpoint } => {
+                                Reply::Forward(agent_proto::ForwardInfo { forward: forward.clone(), target: *target, port: 41234, endpoint: endpoint.clone() })
+                            }
                             Command::PoolSigninStart { .. } => Reply::PoolSignin(agent_proto::PoolSigninStarted { url: "https://claude.ai/oauth/authorize?state=st-1".into(), state: "st-1".into() }),
                             Command::PoolSigninStatus { .. } => Reply::PoolSigninStatus(agent_proto::PoolSigninStatus { state: agent_proto::PoolSigninState::Ok, error: None, account: Some("claude-ana.json".into()) }),
                             _ => Reply::Ok,
@@ -1591,7 +1594,7 @@ async fn pool_turns_hold_when_every_account_is_limited() {
     let Command::BotStart { pool: Some(on), .. } = &start else { panic!("not on the pool: {start:?}") };
     assert_eq!((on.base_url.as_str(), on.client.as_str()), ("http://10.0.0.5:8317", home.machine.as_str()));
     let (_, client) = host.nth("pool.client", 1).await;
-    assert!(matches!(&client, Command::PoolClient { client, seal_key } if *client == home.machine && *seal_key == "A".repeat(43)));
+    assert!(matches!(&client, Command::PoolClient { client, seal_key, .. } if *client == home.machine && *seal_key == "A".repeat(43)));
     w.turn_until("ana", &turn, "running on the pool", |t| t["state"] == "running").await;
     assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/stop", None).await.0, StatusCode::OK);
     w.turn_until("ana", &turn, "stopped", |t| t["state"] == "stopped").await;
@@ -1629,6 +1632,54 @@ async fn pool_turns_hold_when_every_account_is_limited() {
     let (_, bos) = w.as_person("bo", "GET", "/v1/code/agents/bo/automations/notices", None).await;
     assert!(bos[0]["body"].as_str().is_some_and(|b| b.contains("your account's sign-in on it went with it")), "{bos}");
     assert_eq!(w.as_person("ana", "GET", "/v1/code/agents/ana/automations/notices", None).await.1, json!([]));
+}
+
+/// §6.3, "Machines on the pool": once an admin lets machines use the pool, an admin puts one of
+/// the org's machines on it: a forwarded port on the machine, its own client key sealed by the
+/// host to it, and the `roll-pool` endpoint at the port. Only the org's own machines, never the
+/// host; the pool can't go back to bots only while machines are on it; leaving revokes the key
+/// and takes the endpoint and the port off the machine.
+#[tokio::test]
+async fn machines_join_and_leave_the_pool() {
+    let w = world().await;
+    let url = w.a.serve().await;
+    let host = Home::connect(&w, &url, "acme").await;
+    let laptop = Home::connect(&w, &url, "acme").await;
+    *host.pool.lock().unwrap() = Some(pool_status(agent_proto::PoolAccountState::Ready));
+    let pool = "/v1/code/agents/acme/bots/pool";
+    let machines = format!("{pool}/machines");
+    assert_eq!(w.a.req("POST", pool, Some(json!({ "host": { "kind": "machine", "id": host.machine } })), A).await.0, StatusCode::CREATED);
+    let join = json!({ "machine": laptop.machine });
+    let (s, v) = w.a.req("POST", &machines, Some(join.clone()), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("pool_for")), "bots only, at first: {v}");
+    assert_eq!(w.as_person("ana", "PATCH", pool, Some(json!({ "pool_for": "bots_and_members" }))).await.0, StatusCode::FORBIDDEN, "an admin's");
+    assert_eq!(w.a.req("PATCH", pool, Some(json!({ "pool_for": "bots_and_members" })), A).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("ana", "POST", &machines, Some(join.clone())).await.0, StatusCode::FORBIDDEN, "the org's machines are its admins'");
+    let (s, v) = w.a.req("POST", &machines, Some(json!({ "machine": host.machine })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("pool_host")), "{v}");
+    let theirs = Home::connect(&w, &url, "bo").await;
+    assert_eq!(w.a.req("POST", &machines, Some(json!({ "machine": theirs.machine })), A).await.0, StatusCode::NOT_FOUND, "only the org's own");
+
+    let (s, v) = w.a.req("POST", &machines, Some(join), A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["machines"][0]["machine"].as_str(), v["machines"][0]["providers"].clone()), (Some(laptop.machine.as_str()), json!(["claude"])), "{v}");
+    let client = format!("machine:{}", laptop.machine);
+    let (_, issued) = host.nth("pool.client", 1).await;
+    assert!(matches!(&issued, Command::PoolClient { client: c, seal_key, endpoint: Some(e) } if *c == client && *seal_key == "A".repeat(43) && e == "roll-pool"), "{issued:?}");
+    assert!(matches!(laptop.nth("forward.listen", 1).await.1, Command::ForwardListen { endpoint: Some(e), .. } if e == "roll-pool"));
+    let (_, set) = laptop.nth("endpoint.set", 1).await;
+    let Command::EndpointSet { endpoint, key: agent_proto::KeyChange::Set { sealed } } = &set else { panic!("{set:?}") };
+    assert_eq!((endpoint.id.as_str(), endpoint.kind, endpoint.base_url.as_str()), ("roll-pool", agent_proto::EndpointKind::Cliproxy, "http://127.0.0.1:41234"));
+    assert_eq!(*sealed, a_box(), "the host's box, as it sealed it");
+    let (s, v) = w.a.req("PATCH", pool, Some(json!({ "pool_for": "bots" })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("machines_on_pool")), "{v}");
+
+    let (s, v) = w.a.req("DELETE", &format!("{machines}/{}", laptop.machine), None, A).await;
+    assert_eq!((s, v["machines"].clone()), (StatusCode::OK, json!([])), "{v}");
+    assert!(matches!(host.nth("pool.client.revoke", 1).await.1, Command::PoolClientRevoke { client: c } if c == client));
+    assert!(matches!(laptop.nth("endpoint.remove", 1).await.1, Command::EndpointRemove { endpoint } if endpoint == "roll-pool"));
+    assert!(matches!(laptop.nth("forward.close", 1).await.1, Command::ForwardClose { forward } if forward == "roll-pool"));
+    assert_eq!(w.a.req("PATCH", pool, Some(json!({ "pool_for": "bots" })), A).await.0, StatusCode::OK);
 }
 
 impl World {

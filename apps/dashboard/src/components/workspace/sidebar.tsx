@@ -89,7 +89,10 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
             <span>{month.label}</span>
             {ws.status === "ready" && billing.status !== "loading" ? (
               <span className="font-mono tabular-nums">
-                <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg">{usd(total.usd)}</b>
+                <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg" title={total.unread ? "Some resources' spend couldn't be read: at least this" : undefined}>
+                  {total.unread ? "≥ " : ""}
+                  {usd(total.usd)}
+                </b>
                 <span className="text-subtle"> · ≈ {usd(projectMonth(total.usd, month))}</span>
               </span>
             ) : ws.status === "loading" || billing.status === "loading" ? (
@@ -129,7 +132,7 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
       title={
         internal
           ? `${formatUsd(summary.usage_usd)} used on ${planLabel(summary)}, never charged · ≈ ${formatUsd(usdOf(v.projected))} by the month's end`
-          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`
+          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? (summary.plan === "free" ? " · free's included usage used up" : " · at the spend cap") : ""}`
       }
       className={MONTH_CARD}
     >
@@ -151,7 +154,9 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
           : failed
           ? "Payment failed: pay in billing"
           : summary.capped
-            ? "At the spend cap: machines asleep"
+            ? summary.plan === "free"
+              ? "Free's usage used up: machines asleep"
+              : "At the spend cap: machines asleep"
             : over
               ? `${formatUsd(summary.overage_usd)} past included`
               : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}
@@ -289,7 +294,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
                   <ProjectRowLine project={p} staged={staged.length} waits={waits} />
                 </span>
               </span>
-              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
+              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? `${spend.unread ? "≥ " : ""}${usd(spend.usd)}` : ""}</span>
             </Link>
           );
         })}
@@ -348,8 +353,22 @@ function ProjectRowLine({ project, staged, waits }: { project: WorkspaceProject;
         </span>
       </>
     );
-  if (waits.previews) return <span className="text-accent">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>;
-  if (staged) return <span className="text-accent">{staged} staged</span>;
+  // The accent as a dot, the words in the row's own colour: 10.5 px accent text over a selected
+  // row is under 4.5:1 in light (#2065df on #eaeaeb), as "agents working" already does it.
+  if (waits.previews)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-accent" />
+        <span className="text-fg/80">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>
+      </>
+    );
+  if (staged)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-accent" />
+        <span className="text-fg/80">{staged} staged</span>
+      </>
+    );
   const n = project.resources.length;
   return <>{n ? `${n} ${n === 1 ? "resource" : "resources"}` : "empty"}</>;
 }

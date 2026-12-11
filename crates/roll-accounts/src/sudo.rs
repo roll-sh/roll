@@ -95,7 +95,7 @@ impl Accounts {
     pub fn check_fresh_factor(&self, user: &str, binding: &str, proof: &roll_auth::FactorProof) -> Result<std::result::Result<roll_auth::Factor, String>> {
         let passkey = self.has_passkey(user)?;
         let said = |e: Error| match e {
-            Error::BadRequest(m, _) | Error::Forbidden(m, _) | Error::NotFound(m) | Error::Conflict(m) | Error::Unavailable(m, _) => Ok(Err(m)),
+            Error::BadRequest(m, _) | Error::Forbidden(m, _) | Error::NotFound(m) | Error::Conflict(m) | Error::ConflictCode(m, _) | Error::Unavailable(m, _) => Ok(Err(m)),
             other => Err(other),
         };
         match proof {

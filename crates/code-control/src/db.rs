@@ -485,6 +485,8 @@ pub struct NewChange<'a> {
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
 /// when missing; idempotent, so several nodes may start at once.
 const COLUMNS: &[(&str, &str, &str)] = &[
+    // Gateway keys from before a person's own keys (docs/code/gateway.md, "Your model access").
+    ("agent_gateway_keys", "created_by", "TEXT"),
     // CI records from before a log said why it stops short, and a run why it was free as a kind.
     ("ci_runs", "log_short_why", "TEXT"),
     ("ci_runs", "free_kind", "TEXT"),
@@ -544,6 +546,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_links", "claimant", "TEXT"),
     // Agents databases from before grants named the one ref they push.
     ("agent_grants", "push_ref", "TEXT"),
+    // Agents databases from before a machine worked on another owner's repos: whose rights such a
+    // grant stands on (docs/code/agents.md, "Agents in roll code").
+    ("agent_grants", "via", "TEXT"),
     // Agents databases from before logins were capped per client.
     ("agent_logins", "client", "TEXT"),
     ("agent_logins", "machine_id", "TEXT"),
@@ -652,6 +657,7 @@ impl Db {
             crate::agents::endpoints::SCHEMA,
             crate::agents::endpoint_refs::SCHEMA,
             crate::agents::gateway::SCHEMA,
+            crate::agents::gateway_people::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,
             crate::trackers::SCHEMA,
@@ -1213,6 +1219,31 @@ impl Db {
         rows.into_iter().map(|c| self.with_checks(c)).collect()
     }
 
+    /// A page of a repo's changes, newest first: in any of `states` (none: every state), numbered
+    /// below `before`, and whose title holds `q` (any case). What the changes list's route answers.
+    pub fn change_page(&self, repo_id: &str, states: &[ChangeState], before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<Change>> {
+        let mut sql = format!("SELECT {CHANGE_COLS} FROM changes WHERE repo_id = ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
+        if !states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
+            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        }
+        if let Some(before) = before {
+            sql.push_str(" AND number < ?");
+            args.push(code_sql::Value::Int(before));
+        }
+        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+            // The words as typed: `%` and `_` match themselves.
+            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+            args.push(code_sql::Value::Text(format!("%{escaped}%")));
+        }
+        sql.push_str(" ORDER BY number DESC LIMIT ?");
+        args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        let rows = self.sql.query(&sql, args, change_row)?;
+        rows.into_iter().map(|c| self.with_checks(c)).collect()
+    }
+
     /// Open changes in every repo, oldest first: what a restarted daemon resumes checks for.
     pub fn open_changes(&self, limit: usize) -> Result<Vec<Change>> {
         let rows = self.sql.query(
@@ -1622,6 +1653,46 @@ impl Db {
             params![repo_id, state.map(|s| s.as_str()), label, crate::db::limit(limit)],
             work_row,
         )?;
+        rows.into_iter().map(|w| self.with_changes(w)).collect()
+    }
+
+    /// A page of a repo's work items: in any of `states` (none: every state), with `label`,
+    /// numbered below `before`, whose title holds `q` (any case). Only finished items (done,
+    /// closed) come newest first; anything else in the board's order (claimed, open, review, the
+    /// rest; then priority and number). What the work list's route answers.
+    pub fn work_page(&self, repo_id: &str, states: &[WorkState], label: Option<&str>, before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<WorkItem>> {
+        self.expire_leases(Some(repo_id))?;
+        let mut sql = format!("SELECT {WORK_COLS} FROM work_items WHERE repo_id = ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
+        if !states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
+            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        }
+        if let Some(label) = label {
+            sql.push_str(match self.sql.backend() {
+                Backend::Sqlite => " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)",
+                Backend::Postgres => " AND EXISTS (SELECT 1 FROM json_array_elements_text(labels::json) AS l(value) WHERE l.value = ?)",
+            });
+            args.push(code_sql::Value::Text(label.to_string()));
+        }
+        if let Some(before) = before {
+            sql.push_str(" AND number < ?");
+            args.push(code_sql::Value::Int(before));
+        }
+        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+            args.push(code_sql::Value::Text(format!("%{escaped}%")));
+        }
+        let finished = !states.is_empty() && states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
+        sql.push_str(if finished {
+            " ORDER BY number DESC"
+        } else {
+            " ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"
+        });
+        sql.push_str(" LIMIT ?");
+        args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        let rows = self.sql.query(&sql, args, work_row)?;
         rows.into_iter().map(|w| self.with_changes(w)).collect()
     }
 

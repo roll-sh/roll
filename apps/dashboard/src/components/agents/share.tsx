@@ -8,7 +8,7 @@ import { ExternalLink, Link2, Share2, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentsApi, type ShareSummary, type Thread } from "@/lib/agents-api";
 import { codeApi } from "@/lib/code-api";
-import { btn, Connecting, CopyButton, ErrorNote, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, ErrorNote, LoadError, Panel, primary, useCopy } from "../ui";
 import { formatBytes } from "@/lib/roll-api";
 import { openSettings } from "./provider-setup";
 import { useAgents } from "./use-agents";
@@ -30,6 +30,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
   const [error, setError] = useState<string | null>(null);
   const { copied, copy } = useCopy();
   const box = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const delegated = [...client.data.threads.values()].some((r) => r.value.lineage?.parent === thread.id && r.value.lineage.relation === "subagent");
 
   useEffect(() => {
@@ -40,7 +41,10 @@ export function ShareButton({ thread }: { thread: Thread }) {
     const esc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        // Escape from inside gives the keyboard back to the Share button (the panel goes).
+        const inside = !!box.current?.contains(document.activeElement);
         setOpen(false);
+        if (inside) trigger.current?.focus();
       }
     };
     document.addEventListener("pointerdown", away);
@@ -87,6 +91,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
   return (
     <div ref={box} className="relative" data-nodrag>
       <button
+        ref={trigger}
         onClick={() => {
           setOpen((o) => !o);
           setMade(null);
@@ -248,7 +253,9 @@ export function ShareLinks({ owner, flush = false }: { owner: string; /** In a s
 
   return (
     <div>
-        {shares === null ? (
+        {shares === null && error ? (
+          <LoadError what="your shares" error={error} onRetry={() => (setError(null), void load())} className={`${pad} py-4`} />
+        ) : shares === null ? (
           <div className={`${pad} py-4`}>
             <Connecting shape="lines" rows={3} label="Loading shares…" />
           </div>

@@ -77,7 +77,7 @@ function Commits() {
                       {firstLine(c.message) || "(no message)"}
                     </Link>
                     <p className="mt-0.5 truncate text-[12px] text-subtle">
-                      <span className="text-muted">{c.author.name}</span> landed {ago(c.author.time, now)}
+                      <span className="text-muted">{c.author.name}</span> committed {ago(c.author.time, now)}
                       {c.parents.length > 1 && " · merge"} · {c.files_changed} file{c.files_changed === 1 ? "" : "s"}
                     </p>
                   </div>

@@ -8,7 +8,7 @@
 import { LogOut, Plus, X } from "lucide-react";
 import { useState } from "react";
 import { reachable, type ClientSeen, type GatewayPlan, type Machine } from "@/lib/agents-api";
-import { hostedSandbox, reachProblem, urlChoices } from "@/lib/agents-gateway";
+import { joinUrl, reachLine, throughRoll, urlChoices } from "@/lib/agents-gateway";
 import { MachineIcon } from "../identity";
 import { Note } from "../settings-ui";
 import { ago } from "../shared";
@@ -48,7 +48,8 @@ export function MembersList({
   useEscapeLayer(asking !== null, () => setAsking(null));
   const hostName = host?.name ?? "the gateway's computer";
   const picked = pick ? byId.get(pick) : undefined;
-  const choices = picked ? urlChoices(plan, port, picked.id) : [];
+  const relayed = picked ? throughRoll(picked, plan, host) : false;
+  const choices = picked && !relayed ? urlChoices(plan, port, picked.id) : [];
   const act = async (what: string, fn: () => Promise<void>) => {
     if (!api) return;
     setBusy(what);
@@ -101,7 +102,7 @@ export function MembersList({
                 <p className="mt-1 flex flex-wrap items-center gap-2 pl-7.5 text-[12px] text-danger">
                   {m.error}
                   {machine && (
-                    <button type="button" disabled={busy !== null || !reachable(machine)} onClick={() => void join(machine, m.url)} className="rounded px-1 text-[12px] text-muted hover:bg-fg/[0.06] hover:text-fg">
+                    <button type="button" disabled={busy !== null || !reachable(machine)} onClick={() => void join(machine, m.relay ? undefined : joinUrl(machine, plan, host, port, m.url))} className="rounded px-1 text-[12px] text-muted hover:bg-fg/[0.06] hover:text-fg">
                       Try again
                     </button>
                   )}
@@ -135,17 +136,17 @@ export function MembersList({
               setPick(v);
               setUrl(null);
             }}
-            options={candidates.map((m) => ({ value: m.id, label: m.name, disabled: !reachable(m) || hostedSandbox(m), hint: hostedSandbox(m) ? "Can't reach it" : undefined }))}
+            options={candidates.map((m) => ({ value: m.id, label: m.name, disabled: !reachable(m), hint: throughRoll(m, plan, host) ? "Through roll" : undefined }))}
           />
           {picked && choices.length > 0 && (
             <Select label="Reached at" className="w-48" value={url ?? choices[0].url} onChange={setUrl} options={choices.map((c) => ({ value: c.url, label: c.label, hint: c.url }))} />
           )}
-          <button type="button" disabled={!picked || busy !== null || !choices.length || !!reachProblem(picked, plan)} onClick={() => picked && void join(picked, url ?? choices[0]?.url).then(() => setPick(null))} className={smallBtn}>
+          <button type="button" disabled={!picked || busy !== null || (!relayed && !choices.length)} onClick={() => picked && void join(picked, joinUrl(picked, plan, host, port, url ?? undefined)).then(() => setPick(null))} className={smallBtn}>
             <Plus className="size-3.5" /> {busy?.startsWith("join:") ? <span className="shimmer">Joining…</span> : "Use the gateway"}
           </button>
         </div>
       )}
-      {picked && reachProblem(picked, plan) && <p className="text-[12px] text-subtle">{reachProblem(picked, plan)}</p>}
+      {picked && reachLine(picked, plan, host) && <p className="text-[12px] text-subtle">{reachLine(picked, plan, host)}</p>}
       {problem && <Problem>{problem}</Problem>}
     </div>
   );

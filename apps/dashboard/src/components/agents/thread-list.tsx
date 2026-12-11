@@ -16,7 +16,7 @@ import { firstDir, flatten, groupRows, idsOf, namesOf, orderOf, readyToLand, row
 import { shortAgo } from "@/lib/agents-inbox";
 import { projectColor } from "@/lib/agents-identity";
 import { selectFromClick, selection, useSelected, useSelection } from "@/lib/agents-selection";
-import type { AgentsData } from "@/lib/agents-store";
+import { stranded, type AgentsData } from "@/lib/agents-store";
 import { groupByOf, sortOf, subGroupByOf, type Display, type GroupBy, type Layout, type SortKey, type ViewFilter } from "@/lib/agents-views";
 import { tint } from "./identity";
 import { compact, providerName, ThreadChanges } from "./shared";
@@ -33,6 +33,8 @@ export interface Collection {
   names: Names;
   /** Pending requests by thread (the status pill). */
   pending: Map<ThreadId, Request[]>;
+  /** Threads whose machine went offline mid-work (`stranded`). */
+  offline: ReadonlySet<ThreadId>;
   collapsed: ReadonlySet<string>;
   toggleGroup: (key: string) => void;
   /** The open conversation's thread. */
@@ -96,6 +98,7 @@ export function useCollection({
     for (const r of live.requests.values()) if (r.value.status === "pending") out.set(r.value.thread, [...(out.get(r.value.thread) ?? []), r.value]);
     return out;
   }, [live.requests]);
+  const offline = useMemo(() => new Set(rows.filter((r) => stranded(live, r.id)).map((r) => r.id)), [rows, live]);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => loadCollapsed(storageKey));
   useEffect(() => setCollapsed(loadCollapsed(storageKey)), [storageKey]);
   const toggleGroup = useCallback(
@@ -122,7 +125,7 @@ export function useCollection({
     },
     [sort, display, setDisplay],
   );
-  return { rows, groups, names, pending, collapsed, toggleGroup, open, openThread, phone, editing, setEditing, sort, setSort, by, settle, now };
+  return { rows, groups, names, pending, offline, collapsed, toggleGroup, open, openThread, phone, editing, setEditing, sort, setSort, by, settle, now };
 }
 
 const COLLAPSED = (key: string) => `roll:agents:collapsed:${key}`;
@@ -188,8 +191,8 @@ function Nothing() {
 // ── shared bits ──
 
 /** A thread's status in the list and on a board card: T3's pill, or what it last did. */
-export function RowStatus({ row, c }: { row: ThreadRow; c: Pick<Collection, "pending"> }) {
-  const pill = threadPill(row.thread, c.pending.get(row.id) ?? [], row.last, row.thread.plan_ready);
+export function RowStatus({ row, c }: { row: ThreadRow; c: Pick<Collection, "pending" | "offline"> }) {
+  const pill = threadPill(row.thread, c.pending.get(row.id) ?? [], row.last, row.thread.plan_ready, c.offline.has(row.id));
   if (pill) return <StatusPill pill={pill} />;
   if (row.bucket === "queued") return <StatusPill pill={{ label: `${row.thread.queued.length} queued`, tone: "muted", pulse: false }} />;
   if (row.bucket === "done" && readyToLand(row.thread)) return <StatusPill pill={{ label: "Ready to land", tone: "ok", pulse: false }} />;

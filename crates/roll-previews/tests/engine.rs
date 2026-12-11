@@ -3634,6 +3634,7 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     assert_eq!(result(None).state, FlowState::Passed);
     assert_eq!((result(Some("firefox")).state, result(Some("firefox")).failed), (FlowState::Failed, Some(gone.clone())));
     assert!(v.pages.iter().any(|p| p.path == "flow:checkout.1@firefox" && p.failed.as_ref() == Some(&gone)) && v.state == VisualState::Changed, "{v:?}");
+    assert!(v.engines_missed.is_empty(), "every engine ran: {v:?}");
     let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((run.failed, run.engines), (None, vec![EngineRun { engine: "firefox".into(), failed: Some(gone), retried: None }]));
     // The next push's Firefox run breaks: Chromium's results stand, and the Firefox checkpoint
@@ -3644,6 +3645,8 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     assert!(!has(&id, "flow:checkout.1@firefox") && has(&id, "flow:checkout.1"), "{:?}", e.engine.store.page_checks(&id).unwrap());
     let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
     assert!(v.flows.iter().all(|f| f.engine.is_none() && f.state == FlowState::Passed) && v.state == VisualState::Unchanged, "{v:?}");
+    // Said on the change, which engine didn't run this push and why, holding nothing.
+    assert_eq!(v.engines_missed, vec![roll_previews::EngineMissed { engine: "firefox".into(), why: roll_previews::MissedWhy::Broke }], "{v:?}");
     let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
     let first = e.engine.store.services(&id).unwrap()[0].name.clone();
     assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} couldn't be replayed in Firefox:"))), "{said:?}");
@@ -3867,8 +3870,13 @@ async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edi
     let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
     let mut steps = flow.steps.clone();
     steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    let old = run();
     e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
     assert!(run().recent.len() <= 1 && run().recent_changes.is_empty(), "{:?}", run());
+    // A run of the old steps that ends after the edit records nothing toward the new.
+    let before = run();
+    e.engine.store.set_flow_run(&e.project, "checkout", &roll_previews::flows::LastRun { retried: Some(roll_previews::flows::FlowFailure { step: 1, why: "its 20 s were up".into() }), ..old }, true).unwrap();
+    assert_eq!(run().recent, before.recent, "{:?}", run());
 }
 
 /// A step that can't run (an element that isn't there on a page at rest) is never tried again:
@@ -4065,7 +4073,9 @@ async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     assert!(runs.iter().all(|(svc, names)| svc.starts_with(&format!("{web}@flows")) && names.len() * MAX_CHECKPOINTS <= RUN_PAGES), "{runs:?}");
     let peak = e.apps.flows_peak.load(Ordering::SeqCst);
     assert!((2..=MAX_FLOW_RUNS).contains(&peak), "side by side, {MAX_FLOW_RUNS} at most: {peak}");
-    assert!(!e.pg.branches.lock().iter().any(|b| b.split('~').nth(1).is_some_and(|n| n.contains("-f"))), "every run's copies are gone: {:?}", e.pg.branches.lock());
+    // A flows' run's copy is `<branch>-f` or `<branch>-f<n>` (a preview's own id may hold "-f").
+    let flows_copy = |b: &str| b.rsplit_once("-f").is_some_and(|(_, n)| n.chars().all(|c| c.is_ascii_digit()));
+    assert!(!e.pg.branches.lock().iter().any(|b| flows_copy(b)), "every run's copies are gone: {:?}", e.pg.branches.lock());
     let mut got = taken(&chg().id);
     got.sort();
     let mut want = every.clone();
@@ -4118,4 +4128,94 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     assert_eq!(page.report.text.as_deref(), Some("Thanks, ***"));
     let (_, lines) = e.engine.logs(&chg().id, None, 10).await.unwrap();
     assert_eq!(lines, ["signup for ***"]);
+}
+
+/// A flow on another service than the first runs signed out there until the project gives that
+/// service a sign-in for its flows (`github.logins`): one that stops at a sign-in the way main's
+/// does then says it needs one, and holds nothing, instead of reading as broken on main. Given
+/// one, that service's flows' runs sign in with it first (the first service's keep
+/// `github.login`), its typed value kept sealed, answered `***` and masked in what the preview
+/// keeps, as `github.login`'s.
+#[tokio::test]
+async fn a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_one() {
+    use roll_previews::flows::FlowState;
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_sgn").await;
+    let services: Vec<String> = e.engine.store.services(&id).unwrap().into_iter().map(|s| s.name).collect();
+    let admin = services[1].clone();
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    // Signed out, the admin page asks to sign in: main's replay stops there, and so does the change's.
+    let at_sign_in = roll_previews::PageReport { signin: true, ..failed_at_1("click #add: nothing matched", false) };
+    e.apps.page_report.lock().insert("flow:admin.1".into(), at_sign_in);
+    let session = keep_checkout_session_on(&e, &id, &admin);
+    e.engine.make_flow(&e.project, &id, "admin", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    passes_until(&e, "main's admin checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:admin.1" && p.step_at == Some(1))).await;
+    e.code.edit("chg_sgn", |c| c.head = "cs_sgn2".into());
+    let review = || e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    let result = |head: &str| e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.name == "admin"));
+    passes_until(&e, "the change's admin flow", || shot_at(&e, &id, "cs_sgn2") && result("cs_sgn2").is_some()).await;
+    let r = result("cs_sgn2").unwrap();
+    assert_eq!((r.state, r.sign_in.as_deref()), (FlowState::NeedsSignIn, Some(admin.as_str())), "{r:?}");
+    assert!(!review().pages.iter().any(|p| p.path == "flow:admin.1") && review().state == VisualState::Unchanged, "nothing holds it: {:?}", review());
+    // The project gives admin a sign-in for its flows, a typed value of its own in it.
+    let pw = "pasted-admin-pw-9931";
+    let login = json!({ "page": "/login", "steps": [{ "type": ["#pw", pw] }, { "click": "#go" }] });
+    let logins: serde_json::Map<String, serde_json::Value> = [(admin.clone(), login)].into_iter().collect();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "logins": logins } })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
+    let answered = serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["logins"][&admin]["steps"].clone();
+    assert_eq!(answered, json!([{ "type": ["#pw", "***"] }, { "click": "#go" }]), "answered masked");
+    assert!(!e.at_rest().contains(pw), "sealed at rest");
+    e.apps.page_report.lock().remove("flow:admin.1");
+    *e.apps.log.lock() = vec![format!("admin signed in with {pw}")];
+    let asked = e.apps.flow_logins.lock().len();
+    e.code.edit("chg_sgn", |c| c.head = "cs_sgn3".into());
+    passes_until(&e, "the change's flows signed in", || shot_at(&e, &id, "cs_sgn3") && result("cs_sgn3").is_some()).await;
+    let runs: Vec<(String, Option<roll_previews::ports::Login>)> = e.apps.flow_logins.lock()[asked..].iter().filter(|(p, ..)| *p == id).map(|(_, svc, l)| (svc.clone(), l.clone())).collect();
+    let signed = |svc: &str| runs.iter().find(|(s, _)| s.starts_with(&format!("{svc}@"))).unwrap_or_else(|| panic!("{svc}'s run: {runs:?}")).1.clone();
+    let l = signed(&admin).expect("admin's flows sign in first");
+    assert_eq!((l.page.as_str(), &l.steps[0]), ("/login", &roll_previews::settings::Step::Type("#pw".into(), pw.into())), "typed as written");
+    assert!(signed(&services[0]).is_none(), "the first service's flows keep github.login's (none here)");
+    assert_eq!(result("cs_sgn3").unwrap().state, FlowState::Passed);
+    let (_, lines) = e.engine.logs(&id, None, 10).await.unwrap();
+    assert_eq!(lines, ["admin signed in with ***"], "masked in what the preview keeps");
+}
+
+/// A flow flaky on main often enough lately (3 of its runs since its last clean streak) is set
+/// aside in that engine: a change's failure there still runs and reports, but holds nothing, and
+/// the result says it's in quarantine and why; its Chromium runs, steady, aren't. Five clean runs
+/// on main in a row take it out, and the change's failure there holds again.
+#[tokio::test]
+async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak() {
+    use roll_previews::flows::{EngineRun, FlowFailure, FlowState, QUARANTINE_CLEAN, QUARANTINE_FLAKES};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_qt", 1) }).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(&e, "main's checkpoint in Firefox", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1@firefox")).await;
+    let run = || e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    // Main's runs in Firefox needed a second try, again and again; Chromium's never did.
+    let slow = FlowFailure { step: 1, why: "its 20 s were up".into() };
+    let in_firefox = |retried: Option<FlowFailure>| roll_previews::flows::LastRun { engines: vec![EngineRun { engine: "firefox".into(), failed: None, retried }], ..run() };
+    for _ in 0..QUARANTINE_FLAKES {
+        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(Some(slow.clone())), true).unwrap();
+    }
+    // The change fails in Firefox where main passes.
+    e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
+    let result = |head: &str, engine: Option<&str>| e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == engine));
+    let review = || e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    e.code.edit("chg_qt", |c| c.head = "cs_qt2".into());
+    passes_until(&e, "the change's Firefox result", || shot_at(&e, &id, "cs_qt2") && result("cs_qt2", Some("firefox")).is_some()).await;
+    let r = result("cs_qt2", Some("firefox")).unwrap();
+    assert_eq!(r.state, FlowState::Failed, "it still runs and reports: {r:?}");
+    assert_eq!(r.quarantined.map(|q| q.flaky), Some(QUARANTINE_FLAKES as u32), "{r:?}");
+    assert_eq!(result("cs_qt2", None).unwrap().quarantined, None, "Chromium's history is its own");
+    assert!(!review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Unchanged, "it holds nothing: {:?}", review());
+    // A clean streak on main takes it out.
+    for _ in 0..QUARANTINE_CLEAN {
+        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(None), true).unwrap();
+    }
+    e.code.edit("chg_qt", |c| c.head = "cs_qt3".into());
+    passes_until(&e, "the change's next Firefox result", || shot_at(&e, &id, "cs_qt3") && result("cs_qt3", Some("firefox")).is_some()).await;
+    assert_eq!(result("cs_qt3", Some("firefox")).unwrap().quarantined, None);
+    assert!(review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Changed, "it holds again: {:?}", review());
 }

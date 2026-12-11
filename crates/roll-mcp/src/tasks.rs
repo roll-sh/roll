@@ -94,9 +94,10 @@ fn answered(job: Result<Option<Value>, tokio::task::JoinError>) -> Option<Value>
 
 /// Run a tool call, as a task if it outlasts [`AFTER`]: `Ok(result)` for a call that finished in
 /// time (or for which no task can be made), `Err(task)` for the `CreateTaskResult` to answer.
-pub(crate) async fn call_or_task(ctx: &Arc<Ctx>, name: &str, args: Value) -> Result<Option<Value>, Value> {
+/// `via`: the search-mode run tool it came through ([`call`]).
+pub(crate) async fn call_or_task(ctx: &Arc<Ctx>, name: &str, args: Value, via: Option<&'static str>) -> Result<Option<Value>, Value> {
     let (c, n, a) = (ctx.clone(), name.to_string(), args.clone());
-    let mut job = tokio::spawn(async move { call(&c, &n, a).await });
+    let mut job = tokio::spawn(async move { call(&c, &n, a, via).await });
     // The approval it already waits on, which the task's first answer names.
     let mut approval: Option<String> = None;
     tokio::select! {
@@ -130,7 +131,7 @@ pub(crate) async fn call_or_task(ctx: &Arc<Ctx>, name: &str, args: Value) -> Res
         // Over the cap, or the store failing: the call answers in place, as without tasks.
         _ => return Ok(answered(job.await)),
     };
-    tokio::spawn(run(ctx.clone(), access, hash, job, name.to_string(), args));
+    tokio::spawn(run(ctx.clone(), access, hash, job, name.to_string(), args, via));
     let mut v = view(&id, &task, None);
     v["resultType"] = json!("task");
     if let Some(a) = approval {
@@ -140,7 +141,7 @@ pub(crate) async fn call_or_task(ctx: &Arc<Ctx>, name: &str, args: Value) -> Res
 }
 
 /// The rest of a task's call, on the node that made it: until it ends, is cancelled or expires.
-async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut job: tokio::task::JoinHandle<Option<Value>>, name: String, args: Value) {
+async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut job: tokio::task::JoinHandle<Option<Value>>, name: String, args: Value, via: Option<&'static str>) {
     let save = |u: TaskUpdate<'_>| {
         let store_access = access.clone();
         let hash = hash.clone();
@@ -192,7 +193,7 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                     let mut again = args.clone();
                     again["approval"] = json!(approval);
                     let (c, n) = (ctx.clone(), name.clone());
-                    job = tokio::spawn(async move { call(&c, &n, again).await });
+                    job = tokio::spawn(async move { call(&c, &n, again, via).await });
                     continue;
                 }
                 // A tool that waits for something, answering before it's over (its own limit per
@@ -207,7 +208,7 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                     }
                     tokio::time::sleep(AGAIN).await;
                     let (c, n, a) = (ctx.clone(), name.clone(), args.clone());
-                    job = tokio::spawn(async move { call(&c, &n, a).await });
+                    job = tokio::spawn(async move { call(&c, &n, a, via).await });
                     continue;
                 }
                 // Decided: the call's own envelope (a denial's `unavailable`), as outside a task.

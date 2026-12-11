@@ -81,6 +81,7 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         | Command::PoolClientRevoke { .. }
         | Command::PoolCooldownReset {}
         | Command::PoolRemove {} => Err("the pool's commands come from roll's relay only".into()),
+        Command::ForwardListen { .. } | Command::ForwardClose { .. } => Err("forwarded ports come from roll's relay only".into()),
         Command::ProjectAdd { .. } => owner_only("add projects"),
         Command::ProjectRemove { .. } => owner_only("remove projects"),
         Command::ProjectUpdate { .. } => owner_only("change a project's settings"),
@@ -99,17 +100,27 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         // roll's relay sends it from roll secrets; the command route refuses it from anyone.
         Command::EndpointKey { .. } => Err("endpoint.key comes from roll's relay only".into()),
         Command::GatewayUpstreamKey { .. } => Err("gateway.upstream_key comes from roll's relay only".into()),
+        // Moving the gateway seals its sign-ins to a machine's own seal key: the relay's move only.
+        Command::GatewayExport { .. } | Command::GatewayImport { .. } => Err("moving the gateway comes from roll's relay only".into()),
         // Where the owner's AI requests go, its keys and its bill are the owner's.
         Command::GatewayConfigure { .. }
+        | Command::GatewayRestart {}
         | Command::GatewayKey { .. }
         | Command::GatewayClientIssue { .. }
         | Command::GatewayClientRevoke { .. }
+        | Command::GatewayClientLimits { .. }
         | Command::GatewayTest { .. }
         | Command::GatewayRemove {}
         | Command::GatewayStatus {}
         | Command::GatewayUsage { .. }
         | Command::GatewayLog { .. }
-        | Command::GatewayLogBody { .. } => owner_only("manage or read the model gateway"),
+        | Command::GatewayLogBody { .. }
+        | Command::GatewaySigninStart { .. }
+        | Command::GatewaySigninFinish { .. }
+        | Command::GatewaySigninStatus { .. }
+        | Command::GatewaySigninCancel { .. }
+        | Command::GatewayAccountRemove { .. }
+        | Command::GatewayAccountPause { .. } => owner_only("manage or read the model gateway"),
         Command::RegistryList {} | Command::RegistryInstall { .. } | Command::RegistryRemove { .. } => owner_only("list, install or remove a machine's agents"),
     }
 }
@@ -204,6 +215,13 @@ mod tests {
             (json!({ "type": "gateway.usage", "from": 0, "to": 1 }), None, false),
             (json!({ "type": "gateway.log", "limit": 10 }), None, false),
             (json!({ "type": "gateway.log.body", "seq": 1 }), None, false),
+            (json!({ "type": "gateway.signin.start", "provider": "claude" }), None, false),
+            (json!({ "type": "gateway.signin.status", "id": "gws_1" }), None, false),
+            (json!({ "type": "gateway.signin.cancel", "id": "gws_1" }), None, false),
+            (json!({ "type": "gateway.account.remove", "account": "gwa_1" }), None, false),
+            (json!({ "type": "gateway.account.pause", "account": "gwa_1", "paused": true }), None, false),
+            (json!({ "type": "gateway.restart" }), None, false),
+            (json!({ "type": "gateway.export", "move_id": "gwm_1", "seal_key": "k" }), None, false),
             (json!({ "type": "registry.list" }), None, false),
             (json!({ "type": "registry.install", "agent": "goose" }), None, false),
             (json!({ "type": "registry.remove", "agent": "goose" }), None, false),

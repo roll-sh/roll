@@ -507,6 +507,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     PRIMARY KEY (preview_id, id)
 );
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_id, at);
+-- A project's saved filters of its kept sessions (docs/previews.md, Saved filters): a name, once
+-- a project, and the filter's own fields (`filter`, JSON as the list's address gives them: never a
+-- session's data). `made_by`: who made it. Gone with the project's settings.
+CREATE TABLE IF NOT EXISTS session_filters (
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    filter TEXT NOT NULL,
+    made_by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, id),
+    UNIQUE (project_id, name)
+);
 -- A replay's pictures and fonts (docs/previews.md, Its pictures and fonts, from roll): what the
 -- preview's service answered for the ones a kept recording lists, read when it was kept, once a
 -- preview whatever how many recordings show it. `digest`: HMAC-SHA-256 of its bytes under the
@@ -1183,9 +1196,11 @@ pub struct NewSession<'a> {
 
 /// What a project's list of kept sessions asks for ([`Store::project_sessions`]): each filter
 /// unset when empty (`why`: `error`, `request`, `rage` or `sample`), kept after `since` and up to
-/// `until` (ms), past `after` (a page's last `(at, id)`). `did` and `then` (what its person did,
-/// and after it) are read from each session's sealed summary by the engine; here only their
-/// errors and statuses narrow the rows, by the plain `errors` and `top_status`.
+/// `until` (ms), past `after` (a page's last `(at, id)`). `steps` (what its person did, in order:
+/// `did`, then each `then`, a funnel) are read from each session's sealed summary by the engine;
+/// here only the first step narrows the rows when it's an error or a status, by the plain
+/// `errors` and `top_status`: every row read may have reached it, so a funnel counts each step of
+/// the same rows.
 #[derive(Clone, Debug, Default)]
 pub struct SessionFilter {
     pub by: String,
@@ -1194,19 +1209,35 @@ pub struct SessionFilter {
     pub since: i64,
     pub until: Option<i64>,
     pub after: Option<(i64, String)>,
-    pub did: Option<crate::recording::Step>,
-    pub then: Option<crate::recording::Step>,
+    pub steps: Vec<crate::recording::Step>,
 }
 
 impl SessionFilter {
-    /// What the steps ask of the plain columns: some error, and a status of at least so much.
+    /// What the first step asks of the plain columns: some error, and a status of at least so much.
     fn narrows(&self) -> (bool, u16) {
-        let steps = || self.did.iter().chain(self.then.iter());
-        let error = steps().any(|s| *s == crate::recording::Step::Error);
-        let status = steps().filter_map(|s| if let crate::recording::Step::Status(n) = s { Some(*n) } else { None }).max().unwrap_or(0);
-        (error, status)
+        match self.steps.first() {
+            Some(crate::recording::Step::Error) => (true, 0),
+            Some(crate::recording::Step::Status(n)) => (false, *n),
+            _ => (false, 0),
+        }
     }
 }
+
+/// A project's saved filter of its kept sessions (docs/previews.md, "Saved filters"): a name and
+/// the filter's own fields as the list's address gives them (`filter`, checked as the address is),
+/// never anything of a session.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SavedFilter {
+    pub id: String,
+    pub name: String,
+    pub filter: serde_json::Value,
+    /// Who made it (their handle).
+    pub by: String,
+    pub at: i64,
+}
+
+/// The most saved filters a project keeps.
+pub const SAVED_FILTERS: i64 = 50;
 
 /// A row of a project's kept sessions: its preview, the session, and its sealed timeline summary.
 pub struct ProjectSessionRow {
@@ -1708,17 +1739,20 @@ impl Store {
                 _ => {}
             }
         }
-        if let Some(login) = &mut s.github.login {
-            let aad = aad(crate::settings::GITHUB_LOGIN_SCOPE, "steps");
+        // The app's sign-in for the first service (`github.login`), and each service's for its
+        // flows (`github.logins`), each bound to its own name.
+        let logins = s.github.login.iter_mut().map(|l| (crate::settings::GITHUB_LOGIN_SCOPE.to_string(), l)).chain(s.github.logins.iter_mut().map(|(svc, l)| (crate::settings::logins_scope(svc), l)));
+        for (scope, login) in logins {
+            let aad = aad(&scope, "steps");
             match (open, login.steps.sealed(), self.sealer.get()) {
                 (true, Some(sealed), Some(sealer)) => {
                     let opened = sealer.open(&aad, sealed).and_then(|json| crate::settings::LoginSteps::from_json(&json));
-                    login.steps = opened.ok_or_else(|| Error::Internal(format!("{project}'s github.login doesn't open with this ROLL_SECRET_KEY")))?;
+                    login.steps = opened.ok_or_else(|| Error::Internal(format!("{project}'s {scope} doesn't open with this ROLL_SECRET_KEY")))?;
                 }
-                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s github.login is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
+                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s {scope} is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
                 (false, None, Some(sealer)) if !login.steps.literals().is_empty() => login.steps = crate::settings::LoginSteps::at_rest(sealer.seal(&aad, &login.steps.json())),
                 (false, None, None) if !login.steps.literals().is_empty() => {
-                    return Err(Error::BadRequest("github.login: steps: a typed value is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME)".into()));
+                    return Err(Error::BadRequest(format!("{scope}: steps: a typed value is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME)")));
                 }
                 _ => {}
             }
@@ -2070,6 +2104,7 @@ impl Store {
             c.execute("DELETE FROM hooks WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM session_filters WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM budget_alerts WHERE project_id = ?", [project])?;
@@ -3316,6 +3351,7 @@ impl Store {
                 step: report.step,
                 step_at: report.step_at,
                 retried: report.retried,
+                signin: report.signin,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
@@ -3471,18 +3507,30 @@ impl Store {
         // A flow that failed where main's same steps didn't: its checkpoint is under review for
         // that, whatever its picture (a failure on main too is main's, and holds nothing).
         let mut flows = crate::flows::results(pages);
-        // A flake here where main's runs of the same steps never were: said (never held).
-        if flows.iter().any(|f| f.state == crate::flows::FlowState::Flaky) {
+        if !flows.is_empty() {
+            use crate::flows::FlowState;
             let kept = self.flows(&r.project_id)?;
-            // Main's history is its Chromium runs': another engine's flake is only said flaky.
-            for f in flows.iter_mut().filter(|f| f.state == crate::flows::FlowState::Flaky && f.engine.is_none()) {
-                let main = kept.iter().find(|k| k.name == f.name).and_then(|k| k.last_run.as_ref()).map(|l| l.recent.as_slice()).unwrap_or_default();
-                if main.len() >= crate::flows::STEADY_RUNS && !main.contains(&crate::flows::FlowState::Flaky) {
+            let first = self.services(&r.id)?.into_iter().next().map(|s| s.name);
+            for f in flows.iter_mut() {
+                let flow = kept.iter().find(|k| k.name == f.name);
+                // Main's runs of its current steps in its engine, each engine's its own.
+                let main = flow.and_then(|k| k.last_run.as_ref().filter(|l| l.version == 0 || l.version == k.version)).map(|l| l.main_recent(f.engine.as_deref())).unwrap_or_default();
+                // A flake here where main's runs of the same steps never were: said (never held).
+                if f.state == FlowState::Flaky && main.len() >= crate::flows::STEADY_RUNS && !main.contains(&FlowState::Flaky) {
                     f.steady_on_main = Some(main.len() as u32);
                 }
+                // Flaky on main often enough lately: it runs and reports, and holds nothing.
+                f.quarantined = crate::flows::quarantine(main);
+                if f.state == FlowState::NeedsSignIn {
+                    f.sign_in = flow.and_then(|k| k.from.service.clone()).or_else(|| first.clone());
+                }
             }
+            // A flow in quarantine in an engine never holds the change there: none of its
+            // checkpoints are under review, whatever their pictures.
+            let quarantined: Vec<(&str, Option<&str>)> = flows.iter().filter(|f| f.quarantined.is_some()).map(|f| (f.name.as_str(), f.engine.as_deref())).collect();
+            reviews.retain(|p| !crate::flows::flow_key(&p.path).is_some_and(|k| quarantined.contains(&(k.name, k.engine))));
         }
-        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed) {
+        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed && f.quarantined.is_none()) {
             let Some(path) = &f.page else { continue };
             match reviews.iter_mut().find(|p| p.path == *path) {
                 Some(p) => p.failed = f.failed.clone(),
@@ -3518,7 +3566,12 @@ impl Store {
             None => (last.and_then(|p| p.by.clone()), last.and_then(|p| p.at)),
         };
         let reason = refused.map(|r| r.reason);
-        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows }))
+        // The other engines that didn't replay the flows at this head, and why: said, never held.
+        let engines_missed = match self.runtime_fact::<crate::FlowsMissed>(&r.id, crate::FLOWS_MISSED)? {
+            Some(m) if shot.as_deref() == Some(m.head.as_str()) => m.missed,
+            _ => Vec::new(),
+        };
+        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows, engines_missed }))
     }
 
     /// Another page's screenshot (`previous`: the one before it).
@@ -4246,7 +4299,8 @@ impl Store {
             if steps.is_some() {
                 let last: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| r.get(0)).optional()?.flatten();
                 if let Some(mut run) = last.and_then(|l| serde_json::from_str::<crate::flows::LastRun>(&l).ok()) {
-                    (run.recent, run.recent_changes) = (Vec::new(), Vec::new());
+                    (run.recent, run.recent_changes, run.engine_recent) = (Vec::new(), Vec::new(), Vec::new());
+                    run.version = at + 1;
                     c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND id = ?", params![json_of(&run)?, project, id])?;
                 }
             }
@@ -4276,21 +4330,45 @@ impl Store {
         })?)
     }
 
-    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome added
-    /// to the last [`crate::flows::RECENT_RUNS`] its runs before kept on main's previews (`main`:
-    /// `recent`) or on the others (`recent_changes`), since its steps last changed: how often
-    /// it's flaky.
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome in
+    /// each engine added to the last [`crate::flows::RECENT_RUNS`] its runs there before kept on
+    /// main's previews (`main`: `recent`) or on the others (`recent_changes`), of the flow's
+    /// version: how often it's flaky, engine by engine. A run of another version's steps
+    /// (`run.version`: one that ended after an edit) records nothing: its outcome says nothing of
+    /// the steps the flow has now.
     pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool) -> Result<()> {
+        use crate::flows::{EngineRecent, FlowState, RECENT_RUNS};
         self.db.write(|c| {
-            let before: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| r.get(0)).optional()?.flatten();
+            let Some((before, version)) = c.query_row("SELECT last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+                return Ok(());
+            };
+            if run.version != 0 && run.version != version {
+                return Ok(());
+            }
             let mut run = run.clone();
-            let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok());
-            (run.recent, run.recent_changes) = before.map(|b| (b.recent, b.recent_changes)).unwrap_or_default();
+            // Kept before versions were (0), or of this version: the history goes on.
+            let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).filter(|b| b.version == 0 || b.version == version);
+            (run.recent, run.recent_changes, run.engine_recent) = before.map(|b| (b.recent, b.recent_changes, b.engine_recent)).unwrap_or_default();
+            run.version = version;
+            let push = |recent: &mut Vec<FlowState>, outcome: FlowState| {
+                recent.push(outcome);
+                let over = recent.len().saturating_sub(RECENT_RUNS);
+                recent.drain(..over);
+            };
             let outcome = run.outcome();
-            let recent = if main { &mut run.recent } else { &mut run.recent_changes };
-            recent.push(outcome);
-            let over = recent.len().saturating_sub(crate::flows::RECENT_RUNS);
-            recent.drain(..over);
+            push(if main { &mut run.recent } else { &mut run.recent_changes }, outcome);
+            for e in run.engines.iter().map(|e| e.engine.clone()).collect::<Vec<_>>() {
+                let outcome = run.outcome_in(Some(&e));
+                let at = match run.engine_recent.iter().position(|x| x.engine == e) {
+                    Some(i) => i,
+                    None => {
+                        run.engine_recent.push(EngineRecent { engine: e.clone(), ..Default::default() });
+                        run.engine_recent.len() - 1
+                    }
+                };
+                let h = &mut run.engine_recent[at];
+                push(if main { &mut h.recent } else { &mut h.recent_changes }, outcome);
+            }
             let json = json_of(&run)?;
             Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
         })
@@ -5153,6 +5231,44 @@ impl Store {
     /// The people a project's sessions kept after `since` are of, by preview (`(preview, handle)`).
     pub fn session_people(&self, project: &str, since: i64) -> Result<Vec<(String, String)>> {
         Ok(self.db.read(|c| c.query("SELECT DISTINCT preview_id, handle FROM sessions WHERE project_id = ? AND at > ?", params![project, since], |r| Ok((r.get(0)?, r.get(1)?))))?)
+    }
+
+    /// A saved filter of `project`'s sessions (`filter`: its fields, checked by the caller), made by
+    /// `by`: a name once a project, at most [`SAVED_FILTERS`] of them (409 past either).
+    pub fn save_session_filter(&self, project: &str, name: &str, filter: &serde_json::Value, by: &str) -> Result<SavedFilter> {
+        let saved = SavedFilter { id: format!("pvsf_{}", new_token()), name: name.to_string(), filter: filter.clone(), by: by.to_string(), at: self.now_ms()? };
+        let json = json_of(filter)?;
+        self.db.write(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
+            if n >= SAVED_FILTERS {
+                return Err(Error::Conflict(format!("the project has {SAVED_FILTERS} saved filters: delete one first")));
+            }
+            if c.query_row("SELECT 1 FROM session_filters WHERE project_id = ? AND name = ?", [project, name], |_| Ok(())).optional()?.is_some() {
+                return Err(Error::Conflict(format!("the project has a filter named {name:?}")));
+            }
+            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, saved.at])?;
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+
+    /// `project`'s saved filters of its sessions, in the order they were made.
+    pub fn session_filters(&self, project: &str) -> Result<Vec<SavedFilter>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT id, name, filter, made_by, at FROM session_filters WHERE project_id = ? ORDER BY at, id", [project], |r| {
+                let filter: String = r.get(2)?;
+                Ok(SavedFilter { id: r.get(0)?, name: r.get(1)?, filter: serde_json::from_str(&filter).unwrap_or_default(), by: r.get(3)?, at: r.get(4)? })
+            })
+        })?)
+    }
+
+    /// A saved filter of `project`'s gone (404 when it has none of that id).
+    pub fn delete_session_filter(&self, project: &str, id: &str) -> Result<()> {
+        let n = self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM session_filters WHERE project_id = ? AND id = ?", [project, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound("no such saved filter".into()));
+        }
+        Ok(())
     }
 
     /// A row's timeline summary, opened: empty for one kept before sessions had one, or one that
@@ -6463,6 +6579,31 @@ mod tests {
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
         let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
         assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
+    }
+
+    /// A project's saved filters of its sessions: listed in the order they were made, each name
+    /// once, at most `SAVED_FILTERS` of them; deleted only through their own project, and gone
+    /// with its settings.
+    #[test]
+    fn saved_session_filters_are_their_projects() {
+        let (_dir, store) = store();
+        let f = |q: &str| serde_json::json!({ "did": "visit:/checkout", "then": ["error"], "q": q });
+        let first = store.save_session_filter("prj_1", "Checkout errors", &f("pay"), "ada").unwrap();
+        let second = store.save_session_filter("prj_1", "Slow carts", &f("cart"), "bob").unwrap();
+        store.save_session_filter("prj_2", "Checkout errors", &f("other"), "eve").unwrap();
+        assert!(matches!(store.save_session_filter("prj_1", "Checkout errors", &f("again"), "ada"), Err(Error::Conflict(_))), "a name once a project");
+        let listed = store.session_filters("prj_1").unwrap();
+        assert_eq!(listed, [first.clone(), second.clone()]);
+        assert_eq!(listed[0].filter, f("pay"));
+        assert!(matches!(store.delete_session_filter("prj_2", &first.id), Err(Error::NotFound(_))), "another project's is none of its");
+        store.delete_session_filter("prj_1", &first.id).unwrap();
+        assert_eq!(store.session_filters("prj_1").unwrap(), [second]);
+        for n in 1..SAVED_FILTERS {
+            store.save_session_filter("prj_1", &format!("f{n}"), &f(""), "ada").unwrap();
+        }
+        assert!(matches!(store.save_session_filter("prj_1", "one more", &f(""), "ada"), Err(Error::Conflict(_))), "at most {SAVED_FILTERS}");
+        store.delete_settings("prj_1").unwrap();
+        assert!(store.session_filters("prj_1").unwrap().is_empty() && store.session_filters("prj_2").unwrap().len() == 1);
     }
 
     /// A kept session's pictures and fonts count toward its project's `PROJECT_SESSION_BYTES`

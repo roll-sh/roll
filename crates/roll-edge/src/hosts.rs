@@ -25,6 +25,10 @@ pub enum Host {
     Api,
     /// `git.roll.sh`
     Git,
+    /// `gateway.roll.sh` (`roll connect`'s lookup) and `<slug>.gateway.roll.sh`: an owner's model
+    /// gateway from any computer (docs/code/gateway.md, "The public address"). Global and
+    /// DNS-only: streams and big bodies skip Cloudflare, and the API router decides by `Host`.
+    Gateway(Option<String>),
     /// `<id>.pg.<region>.roll.sh`
     Pg(String),
     /// `<id>.redis.<region>.roll.sh`
@@ -126,7 +130,11 @@ impl Hostnames {
                 "www" => return Host::Dashboard,
                 "api" => return Host::Api,
                 "git" => return Host::Git,
+                "gateway" => return Host::Gateway(None),
                 _ => {}
+            }
+            if let Some(slug) = sub.strip_suffix(".gateway") {
+                return label(slug).filter(|l| !l.contains('_')).map_or(Host::Unknown, |l| Host::Gateway(Some(l)));
             }
             let Some(sub) = region(sub) else { return Host::Unknown };
             return match sub.as_str() {
@@ -170,8 +178,14 @@ impl Hostnames {
         Host::Unknown
     }
 
+    /// `gateway.roll.sh`: model gateways' public addresses are `<slug>.<this>`.
+    pub fn gateway_domain(&self) -> String {
+        format!("gateway.{}", self.domain)
+    }
+
     /// The certificates the edge serves: one for the product's zone, one for the user-content
-    /// zone (so the two never share a certificate). They cover every name in the Hostnames table
+    /// zone (so the two never share a certificate), and one for model gateways' addresses (a
+    /// wildcard of its own, so its renewal never holds the product's up). They cover every name in the Hostnames table
     /// except bucket names with dots in them (as on S3, those use path style over HTTPS).
     pub fn cert_sets(&self) -> Vec<CertSet> {
         let d = &self.domain;
@@ -179,7 +193,12 @@ impl Hostnames {
         product.extend(TENANT_PRODUCTS.iter().map(|p| format!("*.{}", self.product_domain(p))));
         let s3 = self.s3_domain();
         let site = vec![format!("*.{}", self.site_domain), s3.clone(), format!("*.{s3}"), format!("*.up.{}", self.site_domain)];
-        vec![CertSet { name: "product".into(), names: product }, CertSet { name: "site".into(), names: site }]
+        let gateway = self.gateway_domain();
+        vec![
+            CertSet { name: "product".into(), names: product },
+            CertSet { name: "site".into(), names: site },
+            CertSet { name: "gateway".into(), names: vec![gateway.clone(), format!("*.{gateway}")] },
+        ]
     }
 
     /// Every name in [`Hostnames::cert_sets`].
@@ -214,6 +233,10 @@ mod tests {
             ("www.roll.sh", Host::Dashboard),
             ("api.roll.sh", Host::Api),
             ("git.roll.sh", Host::Git),
+            ("gateway.roll.sh", Host::Gateway(None)),
+            ("Acme-kqvz.gateway.roll.sh:443", Host::Gateway(Some("acme-kqvz".into()))),
+            ("a.b.gateway.roll.sh", Host::Unknown),
+            ("a_b.gateway.roll.sh", Host::Unknown),
             ("ep_1.pg.us-east-1.roll.sh", Host::Pg("ep_1".into())),
             ("db1.redis.us-east-1.roll.sh:6379", Host::Redis("db1".into())),
             ("k1.kafka.us-east-1.roll.sh", Host::Kafka("k1".into())),
@@ -245,7 +268,7 @@ mod tests {
             assert_eq!(h.classify(host), want, "{host}");
         }
         let names = h.all_cert_names();
-        for n in ["roll.sh", "api.roll.sh", "git.roll.sh", "tasks.us-east-1.roll.sh", "oci.us-east-1.roll.sh", "*.pg.us-east-1.roll.sh", "*.nosql.us-east-1.roll.sh", "*.mq.us-east-1.roll.sh", "*.search.us-east-1.roll.sh", "*.roll.site", "s3.us-east-1.roll.site", "*.s3.us-east-1.roll.site"] {
+        for n in ["roll.sh", "api.roll.sh", "git.roll.sh", "tasks.us-east-1.roll.sh", "oci.us-east-1.roll.sh", "*.pg.us-east-1.roll.sh", "*.nosql.us-east-1.roll.sh", "*.mq.us-east-1.roll.sh", "*.search.us-east-1.roll.sh", "*.roll.site", "s3.us-east-1.roll.site", "*.s3.us-east-1.roll.site", "gateway.roll.sh", "*.gateway.roll.sh"] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
         assert_eq!(h.tenant("kafka", "k1"), "k1.kafka.us-east-1.roll.sh");

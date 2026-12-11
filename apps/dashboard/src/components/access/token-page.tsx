@@ -5,6 +5,7 @@ import { useResourceNames } from "./use-names";
 import { btn, Connecting, EmptyPanel, ErrorNote, Panel, primary } from "../ui";
 import { ClientDiff } from "./client-change";
 import { GrantRow } from "./overview";
+import { TokenLimits } from "./token-limits";
 import { AccessShell, relative } from "./shell";
 import { usePoll } from "./use-access";
 
@@ -90,6 +91,7 @@ function Token({ id }: { id: string }) {
                 <p className="text-[12px] text-subtle">{g.ask_otherwise ? "Anything else waits for your approval." : "Anything else is refused."}</p>
               </div>
             </Panel>
+            {statusOf(g) === "active" && <TokenLimits g={g} refresh={refresh} />}
             {statusOf(g) === "active" && <Proposed g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
             {statusOf(g) === "active" && <Temporary g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
             {statusOf(g) === "active" && <Tighten g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}

@@ -290,6 +290,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
               <Composer
                 running={going}
                 label={`Message @${s.handle}`}
+                draft={s.id}
                 placeholder={going ? `Message @${s.handle}: it reads it at its next step` : `Ask @${s.handle} to do more here`}
                 disabled={!!bot && (bot.estop || bot.state !== "active")}
                 onSend={send}

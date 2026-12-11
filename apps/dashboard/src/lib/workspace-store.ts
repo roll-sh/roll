@@ -130,10 +130,10 @@ function flushSpend() {
 /** `again`: every placed resource's, not only those not read yet (the month goes on). */
 async function loadSpend(again = false) {
   const month = monthOf(new Date());
-  const placed = state.projects.flatMap((p) => p.resources).filter((r) => again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r))));
+  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r))));
   await Promise.all(
     placed.map(async (r) => {
-      const v = await spentThisMonth(r.kind, r.ref, month).catch(() => null);
+      const v = await spentThisMonth(r.kind, r.ref, month, r.project).catch(() => null);
       arrivedSpend.set(resourceKey(r), v);
       spendFlush ??= setTimeout(flushSpend, 50);
     }),
@@ -389,14 +389,17 @@ export function useWorkspace(): WorkspaceState {
   return s;
 }
 
-/** This month's spend for a set of resources: the sum, and whether every figure is in yet. */
+/** This month's spend for a set of resources: the sum, whether every figure is in yet, and
+ *  whether one couldn't be read (`null`: the sum is then a floor, never said as the whole). */
 export function spendOf(s: WorkspaceState, resources: { kind: ResourceKind; ref: string }[]) {
   let usd = 0;
   let pending = false;
+  let unread = false;
   for (const r of resources) {
     const v = s.spend.get(resourceKey(r));
     if (v === undefined) pending = true;
-    else if (v !== null) usd += v;
+    else if (v === null) unread = true;
+    else usd += v;
   }
-  return { usd, pending };
+  return { usd, pending, unread };
 }

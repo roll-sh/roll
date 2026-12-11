@@ -1,0 +1,9 @@
+[
+  {
+    "provider": "claude"
+  },
+  {
+    "provider": "codex",
+    "flow": "device"
+  }
+]
