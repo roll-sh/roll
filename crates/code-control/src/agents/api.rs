@@ -697,6 +697,11 @@ async fn command(
         agent_proto::Command::GatewayKey { key: agent_proto::KeyChange::Set { sealed }, .. } => {
             sealed.check().map_err(Error::Invalid)?;
         }
+        // A subscription's sign-in runs on the host: the pasted address arrives sealed to it, and
+        // its tokens never leave it.
+        agent_proto::Command::GatewaySigninFinish { sealed, .. } => {
+            sealed.check().map_err(Error::Invalid)?;
+        }
         agent_proto::Command::GatewayClientIssue { seal_key, .. } => {
             check_seal_key(seal_key)?;
         }

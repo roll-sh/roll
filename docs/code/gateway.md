@@ -8,12 +8,14 @@ Code: `crates/model-gateway` (the gateway), `agent-host/src/gateway.rs` (the dae
 `code-control/src/agents/gateway.rs` (the owner's plan on the relay), and
 `apps/dashboard/src/components/agents/gateway/` (the UI). Wire: `agent-proto/src/gateway.rs`.
 
-It does what CLIProxyAPI does for API keys and compatible upstreams, in Rust and inside roll:
+It does what CLIProxyAPI does for API keys, compatible upstreams and subscription sign-ins, in Rust
+and inside roll:
 
 - **Inbound APIs.** It speaks the three APIs coding agents use: Anthropic Messages (Claude Code),
   OpenAI Responses (Codex) and OpenAI Chat Completions (most ACP agents).
 - **Upstreams.** It sends requests to Anthropic, OpenAI, Azure OpenAI, Amazon Bedrock, Google Vertex
-  AI, OpenRouter, or any Anthropic- or OpenAI-compatible base URL.
+  AI, OpenRouter, or any Anthropic- or OpenAI-compatible base URL. It also uses the owner's own plan
+  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta; "Subscriptions").
 - **Translation.** Where an upstream speaks another API, it translates the request, the response and
   the stream.
 - **Routing.**
@@ -29,20 +31,24 @@ It does what CLIProxyAPI does for API keys and compatible upstreams, in Rust and
 
 These are the user's and roll's rules, not settings:
 
-- **No consumer subscriptions.** The gateway never stores, proxies or rotates consumer-subscription
-  logins (Claude.ai or ChatGPT sign-ins). Upstreams take API keys and cloud credentials only.
-  - Anthropic's Usage Policy prohibits services that "route requests through consumer
-    subscriptions".
-  - Claude Code's legal page says developers "may not collect, store, or intermediate Claude.ai
-    credentials".
-  - A machine whose agents should use a subscription logs that agent in on that machine itself
-    ("Logging providers in", agents.md).
+- **Subscriptions are the owner's call.** The gateway signs the owner's plans in and uses them
+  ("Subscriptions"). Several accounts per provider may be pooled and rotated after a 429. The gateway
+  adds no gate refusing that: whether a provider's terms allow it for the owner's plan is the
+  owner's decision.
+  - **Sign-ins stay on the host machine.** They live in its 0600 `gateway.db` (like `agent.db`),
+    never in roll's control plane, relay, database, logs, errors or `Debug`. Client keys are
+    sealed to each member as before.
+  - A machine may still log its agents in on that machine itself ("Logging providers in",
+    agents.md).
 - **No disguised clients.** Requests go out as `roll-gateway/<version>`, followed by the client's
   own user agent. The gateway never presents a request as Claude Code or Codex, the "cloaking"
   CLIProxyAPI does by default.
-- **No working around rate limits.** A 429 cools that upstream down for its `retry-after`, and only
-  an upstream of another provider may take over. The gateway never tries another key of the same
-  provider to get around that provider's limits (OpenAI's Terms: no circumventing rate limits).
+- **No working around rate limits with keys.** A 429 cools that upstream down for its
+  `retry-after`, and only an upstream of another provider may take over. The gateway never tries
+  another API key of the same provider to get around that provider's limits (OpenAI's Terms: no
+  circumventing rate limits). A subscription's accounts are the exception the owner chose: a 429
+  moves the request to the upstream's next account, and only when every account cools does the
+  provider's rule above apply.
   Failover between providers the owner pays for, on errors and outages, is what LiteLLM and
   OpenRouter do.
 - **No management API.** The gateway has no management HTTP API. It is managed through daemon
@@ -240,6 +246,8 @@ For a request asking for model `m`:
      of its provider is skipped. The named kinds are one provider each, whatever their host or
      key (two Anthropic keys, two Azure resources, two Bedrock regions); a compatible upstream is
      the provider at its host; two upstreams at one host are one provider.
+   - A subscription upstream tries its accounts first: a 429 or 401/403 moves to its next account
+     ("Subscriptions"), and only once all of them cool does the upstream.
    - Every upstream tried is in the log entry's `attempts`.
 
 **Which API goes upstream:**
@@ -262,6 +270,7 @@ For a request asking for model `m`:
 | `openrouter` | `https://openrouter.ai/api/v1` | bearer | Chat |
 | `anthropic_compatible` | `<base>/v1/messages` | `x-api-key` and bearer | Messages |
 | `openai_compatible` | `<base>/chat/completions` (and `/responses` with `responses`) | bearer | Chat (Responses) |
+| `subscription` | the `provider`'s own API ("Subscriptions") | an account's token, signed in on the host | per provider |
 
 - **Keys.** A key is sealed to the gateway's daemon in the browser (`roll-seal-v1`, associated data
   `roll-gateway-upstream:<id>`), or read from 1Password on that computer (`key_ref`).
@@ -295,6 +304,89 @@ For a request asking for model `m`:
   network). The client follows no redirects.
 - **Testing** (`gateway.test`). Asks each upstream for its model list (Bedrock: its foundation
   models; Vertex: a token). It never generates.
+
+## Subscriptions
+
+A subscription upstream (`kind: subscription`, `provider`) serves requests on the owner's own plan
+sign-ins, the way CLIProxyAPI's logins do. Pooling several of them is the owner's call. Code:
+`model-gateway/src/subscription/` (`providers.rs` names the CLIProxyAPI v8.1.4 file each provider
+is ported from, MIT).
+
+- **Signing in** runs on the gateway's machine:
+  - `gateway.signin.start {provider, flow?}` answers a URL, and a code for a device sign-in
+    (`GatewaySignin`).
+  - **Device.** The gateway polls the provider until the person approves (honouring its interval
+    and `slow_down`), then keeps the account. `gateway.signin.status {id}` says `waiting`, `done`,
+    `failed` or `expired`.
+  - **Browser** (Claude, and Codex's other flow). The person pastes back the address their browser
+    was sent to, or the `code#state` the page shows. It is sealed to the host with
+    `roll-gateway-signin:<id>` (`signin_context`, `gatewaySigninContext`). `gateway.signin.finish`
+    checks its state against the sign-in's and exchanges the PKCE code.
+  - **Limits.** At most 16 sign-ins wait at once. A device sign-in waits until its code expires (at
+    most 30 minutes) and a browser one 15 minutes. Answers are kept for 10 minutes.
+    `gateway.signin.cancel` stops one.
+  - **The first account of a provider** adds the upstream `<provider>-subscription` with the
+    provider's default models, unless the settings already have one of that provider.
+- **Where sign-ins live.** Accounts and their tokens live in the host's `gateway.db` (mode 0600,
+  like `agent.db`) and nowhere else:
+  - never in roll's control plane, relay or database;
+  - never in a reply, `hello`, a log line, an error or `Debug`.
+  - `hello` and `gateway.status` list accounts (`GatewayAccount`: provider, label, email, state,
+    cooling) without a token.
+  - `gateway.account.remove` deletes one. `gateway.remove` deletes them all with the database.
+- **Renewal.** A token due within 5 minutes is renewed before it's used, one renewal at a time per
+  account. A sweep every 5 minutes renews any token expiring within 15 minutes.
+  - A renewal the provider refuses (`invalid_grant`, 400/401/403) signs the account out
+    (`signed_out`, kept across restarts) until the person signs in again.
+  - A renewal that only failed leaves an unexpired token in use.
+- **Several accounts.** A session goes back to the account it started on; otherwise accounts take
+  turns.
+  - A 429 cools that account for its `retry-after` (60 s without one, at most 6 hours), and the
+    request moves to the next account.
+  - A 401/403 renews that account before its next use and moves on.
+  - An outage or 5xx goes to the next upstream, as for a key. Three in a row rest that account for
+    a minute.
+  - Only when every account cools does the upstream cool. Then, as for a key, no upstream of its
+    provider takes over (a Claude plan and an Anthropic key are one provider: the API's host).
+  - `attempts[].account` names the account tried. Usage is counted by upstream, as for a key.
+- **Hosts.** Every URL is a constant on the provider's own host. A provider's answer that names a
+  host (xAI's discovery, Copilot's API, Meta's base URL) is kept only when it's `https` on that
+  provider's hosts. Auth calls read at most 256 KiB, take at most 30 s and follow no redirect.
+  Tests point every provider at one mock (`set_provider_base_for_tests`), and only then may an
+  address be private.
+- **Honest identity** (see Limits). Requests go out as `roll-gateway/<version> (<client's user
+  agent>)`, with the provider's documented auth (bearer, Claude's `oauth-2025-04-20` beta, Codex's
+  `chatgpt-account-id`, Copilot's API version, Kimi's `X-Msh-Platform: roll-gateway` and a device
+  id roll made per account).
+  - A client's own identifying headers (Claude Code's `x-app`; Codex's `originator`, `version` and
+    `session_id`) go on only when that client sent them.
+  - Nothing CLIProxyAPI adds to present a request as another client is ported: user agents,
+    editor and integration ids, device profiles, system prompts.
+  - A provider that refuses an honest request refuses it.
+- **Testing** (`gateway.test`). A subscription is never asked to generate (that spends the plan).
+  It's ready when one of its accounts is.
+
+What CLIProxyAPI v8.1.4 signs into, and what roll built:
+
+| CLIProxyAPI login | Provider | Sign-in | Renewal | Requests go to | Speaks | Built |
+|---|---|---|---|---|---|---|
+| `claude` (`internal/auth/claude`) | `claude` | Browser, PKCE, the pasted `code#state` | Refresh token | `api.anthropic.com/v1/messages`, bearer and the OAuth beta | Messages | Yes |
+| `codex` (`internal/auth/codex`, `sdk/auth/codex_device.go`) | `codex` | Device (default) or browser, PKCE | Refresh token | `chatgpt.com/backend-api/codex/responses`, always streamed, `store: false` | Responses (a client that asked for no stream gets the completed response) | Yes |
+| `github-copilot` (`internal/auth/copilot`) | `copilot` | GitHub's device flow, then Copilot's token exchange | The exchange again | The API Copilot names (four `githubcopilot.com` hosts) | Chat, Responses; Messages for `claude-*` | Yes |
+| `kimi` (`internal/auth/kimi`) | `kimi`, `kimi-ai` (`kimi.com`, `kimi.ai`) | Device | Refresh token | `api.kimi.{com,ai}/coding` | Messages, Chat, Responses | Yes |
+| `xai` (`internal/auth/xai`) | `xai` | Discovery, then device | Refresh token at the discovered endpoint | `api.x.ai/v1` | Responses, Chat | Yes |
+| `meta` (`internal/auth/meta`) | `meta` | Device, then a key Meta mints | None (the key doesn't expire) | The base URL Meta names (under `meta.ai`) | Responses | Yes |
+| `devin` (`internal/auth/devin`) | n/a | n/a | n/a | n/a | n/a | No. Its upstream is a private Connect-RPC protobuf protocol (`server.codeium.com`, `exa.*`, about 8,000 lines in CLIProxyAPI) with a device fingerprint and a suppressed user agent. That is a protocol of its own, not a sign-in, and its client identity is the part roll doesn't copy. |
+| `antigravity` (`internal/auth/antigravity`) | n/a | n/a | n/a | n/a | n/a | No. It needs Gemini's wire format (the gateway speaks Messages, Chat and Responses) and Code Assist's `v1internal` envelope (`loadCodeAssist`, `onboardUser`). CLIProxyAPI presents its requests as the Antigravity IDE (its user agent, a `userAgent` body field), which roll won't do, and whether an honest client is served is unknown. |
+| `vertex` (a service account import) | n/a | n/a | n/a | n/a | n/a | Already built: the `vertex` kind is an API credential. |
+| AI Studio (a websocket relay) | n/a | n/a | n/a | n/a | n/a | No. It's a tunnel to a browser tab, not an account. |
+| Gemini API keys | n/a | n/a | n/a | n/a | n/a | An API key, not a subscription: an `openai_compatible` upstream. CLIProxyAPI v8.1.4 has no Gemini CLI sign-in. |
+
+**Translation.** The gateway translates where CLIProxyAPI does. Each request goes in the first API
+its provider speaks when the client's isn't one of them, and `wire` translates every pair. A
+Messages or Chat client reaches Codex and Meta (Responses), and a Responses client reaches a
+Copilot `claude-*` model (Messages). Codex's always-streamed answer is collected for a client that
+asked for no stream.
 
 ## Standalone
 
@@ -395,6 +487,11 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.usage {from, to, by, bucket}` | Usage (query) |
 | `gateway.log {after?, before?, limit, errors}` | The request log (query) |
 | `gateway.log.body {seq}` | A logged request's bodies (query) |
+| `gateway.signin.start {provider, flow?}` | Start signing a plan's account in on the host (`GatewaySignin`: URL, code) |
+| `gateway.signin.finish {id, sealed}` | A browser sign-in's pasted address, sealed with `roll-gateway-signin:<id>` (`GatewaySigninStatus`) |
+| `gateway.signin.status {id}` | Whether a sign-in finished (query) |
+| `gateway.signin.cancel {id}` | Stop waiting for a sign-in |
+| `gateway.account.remove {account}` | Sign an account out (its tokens are deleted) |
 
 The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway"):
 

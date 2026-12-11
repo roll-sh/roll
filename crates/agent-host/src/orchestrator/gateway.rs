@@ -4,6 +4,11 @@
 //! machine that will use it (as its `roll-gateway` endpoint's key) and dropped: it is never
 //! stored here, logged or put in a reply in the clear.
 //!
+//! Subscriptions (`gateway.signin.*`, `gateway.account.remove`): the gateway signs an account in
+//! on this machine and keeps its tokens in `gateway.db`; replies carry a sign-in's address and
+//! code, an account's id and health, never a token. The first account of a provider adds the
+//! upstream `<provider>-subscription` (its default models) unless one of that provider is there.
+//!
 //! Also the member side's hooks: whether a provider's gateway endpoint is used for its next
 //! process (the fallback) and the per-thread attribution variables.
 
@@ -11,8 +16,9 @@ use super::{Fail, Host, Res};
 use crate::endpoints::{self, Live};
 use crate::gateway::{self, Hosted, Stored};
 use agent_proto::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Weak;
+use std::time::Duration;
 
 /// The hosted gateway: commands change it one at a time, readers take a clone.
 #[derive(Default)]
@@ -41,6 +47,12 @@ impl Host {
             GatewayRun::Failed { error, .. } => Err(format!("the gateway isn't serving on its machine: {error}")),
             _ => Err("the gateway is turned off on its machine".into()),
         }
+    }
+
+    /// Tests only: the hosted gateway (to point its providers at a mock).
+    #[doc(hidden)]
+    pub fn hosted_gateway_for_tests(&self) -> Option<model_gateway::Gateway> {
+        self.hosted().map(|h| h.gateway)
     }
 
     /// What `hello` says about the hosted gateway.
@@ -232,6 +244,95 @@ impl Host {
         Ok(Reply::Ok)
     }
 
+    /// `gateway.signin.start`: asks the provider for a device code, or makes a browser
+    /// sign-in's address. The reply is what the person opens (and the code they type).
+    pub(crate) async fn gateway_signin_start(&self, provider: SubscriptionProvider, flow: Option<SigninFlow>) -> Res<Reply> {
+        let gw = self.hosted_or_404()?.gateway;
+        Ok(Reply::GatewaySignin(gw.signin_start(provider, flow).await.map_err(signin_fail)?))
+    }
+
+    /// `gateway.signin.finish`: a browser sign-in's pasted address (or code), sealed to this
+    /// daemon for this sign-in; the gateway exchanges it and keeps the account.
+    pub(crate) async fn gateway_signin_finish(&self, id: &str, sealed: &SealedSecret) -> Res<Reply> {
+        let gw = self.hosted_or_404()?.gateway;
+        let opened = self.seal.open_with(&gateway::signin_context(id), sealed).map_err(Fail::Invalid)?;
+        let pasted = model_gateway::Secret::new(opened.expose().to_string());
+        drop(opened);
+        let status = gw.signin_finish(id, &pasted).await.map_err(signin_fail)?;
+        Ok(Reply::GatewaySigninStatus(status))
+    }
+
+    pub(crate) async fn gateway_signin_status(&self, id: &str) -> Res<Reply> {
+        let gw = self.hosted_or_404()?.gateway;
+        gw.signin_status(id).map(Reply::GatewaySigninStatus).ok_or_else(|| Fail::NotFound(format!("sign-in {id}")))
+    }
+
+    pub(crate) async fn gateway_signin_cancel(&self, id: &str) -> Res<Reply> {
+        let gw = self.hosted_or_404()?.gateway;
+        if !gw.signin_cancel(id) {
+            return Err(Fail::NotFound(format!("sign-in {id}")));
+        }
+        Ok(Reply::Ok)
+    }
+
+    /// `gateway.account.remove`: signs an account out here (its tokens are deleted).
+    pub(crate) async fn gateway_account_remove(&self, account: &str) -> Res<Reply> {
+        let gw = self.hosted_or_404()?.gateway;
+        if !gw.remove_account(account)? {
+            return Err(Fail::NotFound(format!("account {account}")));
+        }
+        self.publish_info().await;
+        Ok(Reply::Ok)
+    }
+
+    /// The first account of a provider: its upstream, when the settings have none of that
+    /// provider (the owner may remove or change it after; it's only added again by a new
+    /// account).
+    async fn gateway_add_subscriptions(&self, providers: &[SubscriptionProvider]) {
+        let _guard = self.gateway.changing.lock().await;
+        let Some(hosted) = self.hosted() else { return };
+        let mut settings = hosted.stored.settings.clone();
+        let mut added = Vec::new();
+        for &p in providers {
+            let id = p.upstream_id();
+            if settings.upstreams.iter().any(|u| u.provider == Some(p) || u.id == id) || added.contains(&p) {
+                continue;
+            }
+            settings.upstreams.push(UpstreamSpec {
+                id,
+                name: format!("{} subscription", p.label()),
+                kind: UpstreamKind::Subscription,
+                base_url: None,
+                region: None,
+                project: None,
+                models: p.default_models().iter().map(|m| m.to_string()).collect(),
+                responses: false,
+                headers: vec![],
+                allow_private: false,
+                key_ref: None,
+                disabled: false,
+                provider: Some(p),
+            });
+            added.push(p);
+        }
+        if added.is_empty() {
+            return;
+        }
+        let settings = match settings.check() {
+            Ok(s) => s,
+            Err(e) => return tracing::warn!("adding a subscription upstream: {e}"),
+        };
+        let mut stored = hosted.stored.clone();
+        stored.settings = settings;
+        if let Err(e) = self.store.put_setting(gateway::SETTING, &stored) {
+            return tracing::warn!("storing the gateway's settings: {e:#}");
+        }
+        if let Err(e) = self.gateway_apply(stored).await {
+            tracing::warn!("applying the gateway's settings: {e:?}");
+        }
+        tracing::info!("the gateway serves {} through their subscriptions", added.iter().map(|p| p.label()).collect::<Vec<_>>().join(", "));
+    }
+
     pub(crate) async fn gateway_status(&self) -> Res<Reply> {
         Ok(Reply::GatewayStatus(self.hosted_or_404()?.gateway.status().await))
     }
@@ -311,16 +412,42 @@ impl Host {
 }
 
 /// Says `hello` again whenever the gateway's run state changes (a listener failing, a retry
-/// binding it).
+/// binding it) or its accounts do (at most twice a second); a new account of a provider the
+/// settings don't serve adds its upstream.
 fn spawn_watcher(me: Weak<Host>, gw: model_gateway::Gateway) -> tokio::task::AbortHandle {
-    let mut rx = gw.watch_run();
+    let mut run = gw.watch_run();
+    let mut accounts = gw.watch_accounts();
     tokio::spawn(async move {
-        while rx.changed().await.is_ok() {
+        let mut known: HashSet<String> = gw.accounts().into_iter().map(|a| a.id).collect();
+        loop {
+            tokio::select! {
+                r = run.changed() => if r.is_err() { return },
+                r = accounts.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    accounts.borrow_and_update();
+                    let now = gw.accounts();
+                    let new: Vec<SubscriptionProvider> = now.iter().filter(|a| !known.contains(&a.id)).map(|a| a.provider).collect();
+                    known = now.into_iter().map(|a| a.id).collect();
+                    if !new.is_empty() && let Some(host) = me.upgrade() {
+                        host.gateway_add_subscriptions(&new).await;
+                    }
+                }
+            }
             let Some(host) = me.upgrade() else { return };
             host.publish_info().await;
         }
     })
     .abort_handle()
+}
+
+fn signin_fail(e: model_gateway::subscription::SigninError) -> Fail {
+    match e {
+        model_gateway::subscription::SigninError::NotFound => Fail::NotFound("no such sign-in (it may have expired)".into()),
+        model_gateway::subscription::SigninError::Invalid(why) => Fail::Invalid(why),
+    }
 }
 
 fn describe(run: &GatewayRun) -> String {

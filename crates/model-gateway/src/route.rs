@@ -19,7 +19,8 @@
 //! - **Providers** ([`same_provider`]): the named kinds are one provider each whatever their
 //!   host or key (two Anthropic keys, two Azure resources, two Bedrock regions are one
 //!   provider); a compatible upstream is the provider at its host; two upstreams at one host
-//!   are one provider whatever their kinds.
+//!   are one provider whatever their kinds. A subscription upstream is the provider at its API's
+//!   host (a Claude plan and an Anthropic key are one provider).
 //! - **Affinity** ([`session_id`]): explicit session ids only, ported from CLIProxyAPI's
 //!   `sdk/cliproxy/auth/selector.go` `extractSessionIDs` / `sdk/cliproxy/session/info.go`
 //!   (MIT) without its message hashing: Claude Code's `X-Claude-Code-Session-Id`, Codex's
@@ -103,13 +104,20 @@ pub fn host_of(spec: &UpstreamSpec) -> String {
         UpstreamKind::Bedrock => format!("bedrock-runtime.{region}.amazonaws.com"),
         UpstreamKind::Vertex if region == "global" => "aiplatform.googleapis.com".into(),
         UpstreamKind::Vertex => format!("{region}-aiplatform.googleapis.com"),
+        UpstreamKind::Subscription => spec.provider.map(crate::subscription::providers::api_host).unwrap_or_default().to_string(),
         k => k.default_base_url().and_then(|b| url::Url::parse(b).ok()).and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
     }
 }
 
 /// Whether two upstreams are one provider (a 429 from one never fails over to the other).
 pub fn same_provider(a: &UpstreamSpec, b: &UpstreamSpec) -> bool {
-    let named = |k: UpstreamKind| !matches!(k, UpstreamKind::AnthropicCompatible | UpstreamKind::OpenaiCompatible);
+    if a.kind == UpstreamKind::Subscription && b.kind == UpstreamKind::Subscription {
+        return a.provider == b.provider;
+    }
+    // A subscription is its provider's API host: a Claude plan and an Anthropic key are one
+    // provider, and a plan's limits are never got around with the owner's key of it (or the
+    // other way).
+    let named = |k: UpstreamKind| !matches!(k, UpstreamKind::AnthropicCompatible | UpstreamKind::OpenaiCompatible | UpstreamKind::Subscription);
     (named(a.kind) && a.kind == b.kind) || host_of(a) == host_of(b)
 }
 

@@ -2,11 +2,12 @@
 //! `crates/model-gateway` inside its daemon, and the owner's other machines send their providers'
 //! model requests to it with a client key of their own.
 //!
-//! The gateway is for API keys and compatible upstreams the owner pays for. It never stores,
-//! proxies or rotates consumer-subscription logins (Claude.ai or ChatGPT sign-ins), never presents
-//! one client as another, and never moves between keys of one provider to get around that
-//! provider's rate limits: it fails over between upstreams on errors and outages, by the owner's
-//! priority.
+//! Its upstreams are API keys and compatible base URLs the owner pays for, and the owner's own
+//! subscription sign-ins (`subscription` upstreams, [`SubscriptionProvider`]): signed in on the
+//! host (`gateway.signin.*`), kept only there, and taken in turn, the next after a 429 (the
+//! owner's choice). It never presents one client as another, and never moves between API keys of
+//! one provider to get around that provider's rate limits: it fails over between upstreams on
+//! errors and outages, by the owner's priority.
 //!
 //! - **Settings** ([`GatewaySettings`]) hold no secret: upstream keys arrive sealed to the gateway
 //!   daemon (`gateway.key`, the endpoints' `roll-seal-v1` box with the context
@@ -101,6 +102,195 @@ pub enum UpstreamKind {
     /// Any base URL that speaks Chat (`<base>/chat/completions`, `base_url` includes `/v1`), and
     /// Responses too when `responses` is set.
     OpenaiCompatible,
+    /// The owner's subscription sign-ins of `provider` (docs/code/gateway.md, "Subscriptions"):
+    /// the accounts signed in on this gateway (`gateway.signin.*`), one per request, moving to
+    /// the next after a 429. No key and no base URL: each provider's hosts are fixed.
+    Subscription,
+}
+
+/// A provider whose subscription sign-ins the gateway holds (docs/code/gateway.md,
+/// "Subscriptions"), as CLIProxyAPI v8.1.4 supports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SubscriptionProvider {
+    /// Claude Pro/Max: Claude Code's OAuth (a browser sign-in, its code pasted back).
+    #[serde(rename = "claude")]
+    Claude,
+    /// ChatGPT plans through Codex's OAuth (a device code, or a browser sign-in).
+    #[serde(rename = "codex")]
+    Codex,
+    /// GitHub Copilot: GitHub's device flow, then Copilot's own token.
+    #[serde(rename = "copilot")]
+    Copilot,
+    /// Kimi Code on kimi.com (a device code).
+    #[serde(rename = "kimi")]
+    Kimi,
+    /// Kimi Code on kimi.ai (a device code).
+    #[serde(rename = "kimi-ai")]
+    KimiAi,
+    /// xAI's Grok CLI sign-in (a device code).
+    #[serde(rename = "xai")]
+    Xai,
+    /// Meta's Muse Code sign-in (a device code; the key it mints).
+    #[serde(rename = "meta")]
+    Meta,
+}
+
+impl SubscriptionProvider {
+    pub const ALL: [SubscriptionProvider; 7] = [
+        SubscriptionProvider::Claude,
+        SubscriptionProvider::Codex,
+        SubscriptionProvider::Copilot,
+        SubscriptionProvider::Kimi,
+        SubscriptionProvider::KimiAi,
+        SubscriptionProvider::Xai,
+        SubscriptionProvider::Meta,
+    ];
+
+    /// Its id (`claude`, `kimi-ai`): what `gateway.signin.start` names.
+    pub fn id(self) -> &'static str {
+        match self {
+            SubscriptionProvider::Claude => "claude",
+            SubscriptionProvider::Codex => "codex",
+            SubscriptionProvider::Copilot => "copilot",
+            SubscriptionProvider::Kimi => "kimi",
+            SubscriptionProvider::KimiAi => "kimi-ai",
+            SubscriptionProvider::Xai => "xai",
+            SubscriptionProvider::Meta => "meta",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubscriptionProvider::Claude => "Claude",
+            SubscriptionProvider::Codex => "ChatGPT (Codex)",
+            SubscriptionProvider::Copilot => "GitHub Copilot",
+            SubscriptionProvider::Kimi => "Kimi (kimi.com)",
+            SubscriptionProvider::KimiAi => "Kimi (kimi.ai)",
+            SubscriptionProvider::Xai => "xAI Grok",
+            SubscriptionProvider::Meta => "Meta Muse",
+        }
+    }
+
+    /// The sign-in flows it has, the default first.
+    pub fn flows(self) -> &'static [SigninFlow] {
+        match self {
+            SubscriptionProvider::Claude => &[SigninFlow::Browser],
+            SubscriptionProvider::Codex => &[SigninFlow::Device, SigninFlow::Browser],
+            _ => &[SigninFlow::Device],
+        }
+    }
+
+    /// The models an upstream of it serves when its settings name none.
+    pub fn default_models(self) -> &'static [&'static str] {
+        match self {
+            SubscriptionProvider::Claude => &["claude-*"],
+            SubscriptionProvider::Codex => &["gpt-*", "codex-*"],
+            SubscriptionProvider::Copilot => &["gpt-*", "claude-*", "gemini-*", "grok-*"],
+            SubscriptionProvider::Kimi | SubscriptionProvider::KimiAi => &["kimi-*"],
+            SubscriptionProvider::Xai => &["grok-*"],
+            SubscriptionProvider::Meta => &["muse-*"],
+        }
+    }
+
+    /// The upstream id a first sign-in adds for it (`claude-subscription`).
+    pub fn upstream_id(self) -> String {
+        format!("{}-subscription", self.id())
+    }
+
+    pub fn parse(id: &str) -> Option<SubscriptionProvider> {
+        SubscriptionProvider::ALL.into_iter().find(|p| p.id() == id)
+    }
+}
+
+/// How a person signs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninFlow {
+    /// They open `url`, enter `code` there, and the gateway polls until the provider says yes.
+    Device,
+    /// They open `url` and sign in; the provider sends their browser to a `localhost` address
+    /// that doesn't load, and they paste that address (or the code the page shows) back
+    /// (`gateway.signin.finish`).
+    Browser,
+}
+
+/// The associated data the pasted address (or code) of a browser sign-in is sealed with
+/// (`gateway.signin.finish`), so it opens only on the gateway's host, for that sign-in.
+pub fn signin_context(signin: &str) -> String {
+    format!("roll-gateway-signin:{signin}")
+}
+
+/// `gateway.signin.start`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySignin {
+    /// `gws_…`: what `finish`, `status` and `cancel` name.
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    pub flow: SigninFlow,
+    /// Where the person goes: the provider's sign-in page, or its device page.
+    pub url: String,
+    /// A device flow's code, to type in at `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// When the sign-in stops waiting.
+    pub expires_at: Millis,
+}
+
+/// Where a sign-in is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninState {
+    Waiting,
+    Done,
+    Failed,
+    Expired,
+}
+
+/// `gateway.signin.status`'s (and `finish`'s) answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySigninStatus {
+    pub id: String,
+    pub state: SigninState,
+    /// The account it made (or signed in again), once `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// An account's health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    /// In use.
+    Ready,
+    /// Its token is being renewed.
+    Refreshing,
+    /// The provider asked to wait (a 429), until `cooling_until`.
+    Cooling,
+    /// Its last requests failed; it's tried again shortly.
+    Failed,
+    /// The provider no longer takes its sign-in (its refresh was refused): sign in again.
+    SignedOut,
+}
+
+/// A subscription account signed in on the gateway (never a token).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayAccount {
+    /// `gwa_…`.
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    /// What the provider calls it (a GitHub login, an organisation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub state: AccountState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_until: Option<Millis>,
+    pub created_at: Millis,
 }
 
 impl UpstreamKind {
@@ -114,6 +304,7 @@ impl UpstreamKind {
             UpstreamKind::Openrouter => "OpenRouter",
             UpstreamKind::AnthropicCompatible => "Anthropic-compatible",
             UpstreamKind::OpenaiCompatible => "OpenAI-compatible",
+            UpstreamKind::Subscription => "Subscription",
         }
     }
 
@@ -126,6 +317,8 @@ impl UpstreamKind {
             // Built from `region` (and `project`).
             UpstreamKind::Bedrock | UpstreamKind::Vertex => None,
             UpstreamKind::AzureOpenai | UpstreamKind::AnthropicCompatible | UpstreamKind::OpenaiCompatible => None,
+            // Each provider's own hosts (`model-gateway/src/subscription`).
+            UpstreamKind::Subscription => None,
         }
     }
 
@@ -174,6 +367,9 @@ pub struct UpstreamSpec {
     /// Kept but not used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// `subscription`: whose sign-ins it uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<SubscriptionProvider>,
 }
 
 /// One step of a route: an upstream, and the model name to ask it for (unset: the client's).
@@ -397,6 +593,17 @@ impl UpstreamSpec {
         if self.responses && self.kind != UpstreamKind::OpenaiCompatible {
             return Err("only an OpenAI-compatible upstream says whether it speaks Responses".into());
         }
+        match (self.kind, self.provider) {
+            (UpstreamKind::Subscription, None) => return Err("a subscription upstream names its provider (claude, codex, …)".into()),
+            (UpstreamKind::Subscription, Some(_)) => {
+                // Its hosts are the provider's own, and its sign-ins are kept on the host.
+                if self.base_url.is_some() || self.key_ref.is_some() || self.allow_private {
+                    return Err("a subscription upstream has no base URL, key or private address: its provider's hosts are fixed".into());
+                }
+            }
+            (_, Some(_)) => return Err("only a subscription upstream names a provider".into()),
+            (_, None) => {}
+        }
         if self.models.len() > l::MODELS {
             return Err(format!("at most {} models per upstream", l::MODELS));
         }
@@ -529,6 +736,12 @@ pub struct GatewayInfo {
     pub clients: Vec<GatewayClient>,
     #[serde(default)]
     pub run: GatewayRun,
+    /// The providers this host can sign into (unset: an older host, API keys only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signins: Vec<SubscriptionProvider>,
+    /// The subscription accounts signed in here (never a token).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GatewayAccount>,
 }
 
 /// An upstream's circuit (closed: in use).
@@ -579,6 +792,9 @@ pub struct GatewayStatus {
     /// list, at most 500.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// Every subscription account and its health.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GatewayAccount>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,6 +882,9 @@ pub struct Attempt {
     pub ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A subscription upstream's account (`gwa_…`) it went to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// A request in the log (the last 7 days; bodies only when `log_bodies` is on).
@@ -844,6 +1063,21 @@ mod tests {
             allow_private: false,
             key_ref: None,
             disabled: false,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn subscription_upstreams_name_a_provider_and_nothing_else() {
+        let sub = UpstreamSpec { kind: UpstreamKind::Subscription, ..upstream(UpstreamKind::Subscription) };
+        assert!(sub.clone().check().unwrap_err().contains("provider"));
+        let claude = UpstreamSpec { provider: Some(SubscriptionProvider::Claude), ..sub.clone() };
+        assert!(claude.clone().check().is_ok());
+        assert!(UpstreamSpec { base_url: Some("https://x.example".into()), ..claude.clone() }.check().unwrap_err().contains("fixed"));
+        assert!(UpstreamSpec { provider: Some(SubscriptionProvider::Codex), ..upstream(UpstreamKind::Anthropic) }.check().unwrap_err().contains("only a subscription"));
+        for p in SubscriptionProvider::ALL {
+            assert_eq!(SubscriptionProvider::parse(p.id()), Some(p));
+            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::Value::from(p.id()));
         }
     }
 

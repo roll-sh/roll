@@ -9,7 +9,11 @@
 //!   for a `roll://` `key_ref` is sent by roll's relay from roll secrets, sealed with
 //!   `upstream_ref_context` (`gateway.upstream_key`, memory only; never read here). A refusal
 //!   leaves the upstream with no key and bars its provider (`Gateway::refuse_keys`).
-//!   The gateway's own data (client key hashes, usage, the request log) is `<home>/gateway/gateway.db`.
+//!   The gateway's own data (client key hashes, subscription sign-ins, usage, the request log) is
+//!   `<home>/gateway/gateway.db` (mode 0600). A subscription sign-in (`gateway.signin.*`) runs
+//!   here: the gateway asks the provider and keeps the tokens in that file, and nothing of them
+//!   ever leaves this daemon (`hello` and `gateway.status` list accounts, never a token). A
+//!   pasted browser address arrives sealed to this daemon with [`signin_context`].
 //!   Management is daemon commands only (`orchestrator/gateway.rs`): the gateway has no management
 //!   HTTP API, so nothing can download a key.
 //! - **Using it** (a member: any machine whose `roll-gateway` endpoint points at a gateway). Its
@@ -26,7 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub use agent_proto::gateway::{upstream_key_context, upstream_ref_context};
+pub use agent_proto::gateway::{signin_context, upstream_key_context, upstream_ref_context};
 
 /// A `roll://` key's state until roll's relay sends it.
 pub const WAITING: &str = "waiting for roll's relay to send this key from roll secrets";
@@ -122,7 +126,14 @@ impl Hosted {
                 },
             })
             .collect();
-        GatewayInfo { settings: self.stored.settings.clone(), keys, clients: self.gateway.clients(), run: self.gateway.run_state() }
+        GatewayInfo {
+            settings: self.stored.settings.clone(),
+            keys,
+            clients: self.gateway.clients(),
+            run: self.gateway.run_state(),
+            signins: self.gateway.signin_providers(),
+            accounts: self.gateway.accounts(),
+        }
     }
 }
 

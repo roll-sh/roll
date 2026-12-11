@@ -33,13 +33,12 @@ describe("signing in on the gateway", () => {
   });
 
   it("shows the subscriptions the host reports, and seals the pasted address before finishing", async () => {
-    const sent: Record<string, unknown>[] = [];
+    const sent: Command[] = [];
     const gw = host(gateway({ signins: ["claude", "codex"] }));
     const reply = (c: Command): Reply => {
-      const x = c as unknown as Record<string, unknown>;
-      sent.push(x);
-      if (x.type === "gateway.signin.start") return { type: "gateway_signin", id: "gsi_1", provider: "claude", flow: "browser", url: "https://example.com/sign-in", expires_at: Date.now() + 60_000 } as Reply;
-      if (x.type === "gateway.signin.finish") return { type: "gateway_signin_status", id: "gsi_1", state: "done" } as Reply;
+      sent.push(c);
+      if (c.type === "gateway.signin.start") return { type: "gateway_signin", id: "gsi_1", provider: "claude", flow: "browser", url: "https://example.com/sign-in", expires_at: Date.now() + 60_000 };
+      if (c.type === "gateway.signin.finish") return { type: "gateway_signin_status", id: "gsi_1", state: "done" };
       return { type: "ok" };
     };
     const h = agentsHarness({ machines: [gw], reply, ctx: { services: fakeServices() } });
