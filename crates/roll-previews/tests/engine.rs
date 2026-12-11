@@ -1463,9 +1463,16 @@ async fn the_seed_runs_once_on_fresh_data_before_services_deploy() {
     e.code.edit("chg_s", |c| c.head = "cs_9b".into());
     e.engine.pass().await.unwrap();
     assert_eq!(e.apps.seeds.lock().len(), 2);
+    // One resource reset: the backend's own data (roll apps' template previews) stays.
+    e.engine.reset(&p.id, vec!["postgres:prj_db".into()]).unwrap();
+    e.engine.pass().await.unwrap();
+    assert!(e.apps.data_reset.lock().is_empty(), "{:?}", e.apps.data_reset.lock());
+    let seeded = e.apps.seeds.lock().len();
+    // The whole preview's data: its services' own data is emptied too, and it's seeded again.
     e.engine.reset(&p.id, Vec::new()).unwrap();
     e.engine.pass().await.unwrap();
-    assert_eq!(e.apps.seeds.lock().len(), 3, "reset data is seeded again");
+    assert!(!e.apps.data_reset.lock().is_empty() && e.apps.data_reset.lock().iter().all(|(id, _)| *id == p.id), "{:?}", e.apps.data_reset.lock());
+    assert_eq!(e.apps.seeds.lock().len(), seeded + 1, "reset data is seeded again");
 }
 
 #[tokio::test]

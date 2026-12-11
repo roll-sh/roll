@@ -35,6 +35,7 @@ type Org = {
   code_owner: string | null;   // its roll code owner (own_…, kind org); null where roll code doesn't run
   base_repo_permission: "none" | "read" | "write" | "admin";  // default read
   base_project_role: "none" | "viewer" | "developer" | "admin"; // default viewer
+  member_machines: boolean;    // members' own machines work on its repos; default true
   created_by: string;          // usr_… or "operator"
   created_at: number;          // unix ms
   role?: "owner" | "admin" | "member"; // the caller's, when they're a member
@@ -92,6 +93,12 @@ the org. An agent token (`agent:<name>`) never manages, as before.
 
 `base_project_role` is the role every member has on each of the org's projects (`none` gives
 nothing); owners and admins are owners and admins there.
+
+`member_machines` ("Members' own machines", default on) lets a member's own machines (their agents'
+laptops and sandboxes, docs/code/agents.md "Agents in roll code") clone the org's repos and publish
+to them, as far as that member reaches them, like a laptop cloning its person's org's repos. Off,
+only the org's own machines and sandboxes get its repos, and a member's machine is refused saying
+so (403 `member_machines`). Read on every grant and every git request one makes.
 
 ### Public and private repos
 
@@ -291,7 +298,7 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs` | workspace `read`, list | `Org[]`: the caller's (the operator: every org) |
 | `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 400 invalid or reserved |
 | `GET /v1/orgs/{org}` | `read` `{org}` | `Org`; 404 to non-members; an old name 301 `{redirect}` |
-| `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?}` | `admin` | `Org` |
+| `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?, member_machines?}` | `admin` | `Org` |
 | `DELETE /v1/orgs/{org}` | `delete` | 204; 409 `not_empty` |
 | `GET /v1/orgs/{org}/members` | `read` | `OrgMember[]` |
 | `PATCH /v1/orgs/{org}/members/{user} {role}` | `admin` | `OrgMember`: their own role, a linked group may keep them higher; 403 past your role; 409 `last_owner` |
@@ -320,7 +327,7 @@ for its members, with their role there.
 
 ```
 roll org list | create NAME [--display-name N] | show ORG
-roll org set ORG [--name NEW] [--base-repo read] [--base-project viewer] [--display-name N]
+roll org set ORG [--name NEW] [--base-repo read] [--base-project viewer] [--member-machines on|off] [--display-name N]
 roll org delete ORG
 roll org members ORG | invite ORG (HANDLE | EMAIL) [--role member] | set-role ORG USER --role ROLE
 roll org remove ORG USER | leave ORG | invites ORG | revoke-invite ORG INVITE
@@ -342,7 +349,7 @@ In the workspace database:
 ```sql
 orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
      code_owner TEXT, base_repo TEXT NOT NULL DEFAULT 'read', base_project TEXT NOT NULL DEFAULT 'viewer',
-     created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+     created_by TEXT NOT NULL, created_at INTEGER NOT NULL, member_machines INTEGER NOT NULL DEFAULT 1);
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
 org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL DEFAULT 0, direct,
             PRIMARY KEY (org_id, user_id));
@@ -378,7 +385,7 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   has no Remove), Invitations (by handle or email; resend, revoke), Groups from your identity
   provider (owners link a SCIM group they're in as member or admin, change its role, unlink it;
   admins see the list), Base
-  permissions, Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
+  permissions (with Members' own machines), Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
   while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
   says what a person reaches of each org's owner, so repo pages show their actions too.
 - **Making one**: `/dashboard/orgs/new`, from the account menu and the app's context switcher; the name

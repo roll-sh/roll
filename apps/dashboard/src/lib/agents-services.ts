@@ -45,13 +45,28 @@ import { sandboxesApi, type Sandbox, type SandboxesApi } from "./sandboxes-api";
 /** A repo to clone onto a machine (only what the picker shows). */
 export type RepoChoice = Pick<Repo, "owner" | "name" | "full_name" | "description" | "visibility" | "updated_at">;
 
-/** One of the person's roll projects (the workspace's, with its own page) that holds repos of the owner's, as the add-project dialog lists it. */
+/** One of the person's roll projects (the workspace's, with its own page) that holds repos, as the add-project dialog lists it. */
 export interface ProjectChoice {
   id: string;
   name: string;
   icon: WorkspaceIcon | null;
-  /** The owner's repos placed in it (`owner/name`), in the order they were added. */
+  /** The repos placed in it (`owner/name`), in the order they were added; the dialog keeps those the viewer reaches. */
   repos: string[];
+}
+
+/**
+ * One owner's repos a machine can clone, as the add-project dialog groups them: the machine's
+ * owner's own, then each org the viewer is in (every org, for the operator). A person's machine
+ * works on any repo the person reaches, unless its org keeps its repos to its own machines
+ * (docs/code/agents.md, "Agents in roll code").
+ */
+export interface RepoGroup {
+  owner: string;
+  org: boolean;
+  /** Most recently updated first; empty when `closed`. */
+  repos: RepoChoice[];
+  /** Why its repos don't open on this owner's machines (the org's setting), said quietly in place of them. */
+  closed?: string;
 }
 
 /**
@@ -95,7 +110,9 @@ export interface AgentsServices {
   };
   /** The owner's roll code repos, most recently updated first. */
   repos(owner: string): Promise<RepoChoice[]>;
-  /** The roll projects holding the owner's repos; unset where there are none to read. */
+  /** The repos `owner`'s machines can clone, by owner: theirs, then the viewer's orgs'. Unset: `repos` alone. */
+  repoGroups?(owner: string): Promise<RepoGroup[]>;
+  /** The roll projects holding repos; unset where there are none to read. */
   projects?(owner: string): Promise<ProjectChoice[]>;
   /** The person's GitHub repos; unset where there's no GitHub (the demo). */
   github?: GithubServices;
@@ -261,6 +278,7 @@ const code = () => import("./code-api").then((m) => m.codeApi);
 // The same for the bots client (the pool).
 const bots = () => import("./bots-api").then((m) => m.viewerBots);
 
+
 /** `repo` once its history is in (a clone before that would be of an empty repo); `progress` hears the import. */
 async function imported(repo: Repo, progress?: (p: RepoImport) => void): Promise<Repo> {
   const codeApi = await code();
@@ -285,12 +303,15 @@ export function httpServices(
         // The list is everything the caller can see; only the owner's own repos can be cloned.
         .filter((r) => r.owner === owner)
         .sort((a, b) => b.updated_at - a.updated_at),
-    projects: async (owner) => {
+    // Loaded with the add-project dialog's list, not with every page.
+    repoGroups: (owner) => import("./agents-repo-groups").then((m) => m.repoGroups(owner, repos)),
+    // Every project holding a repo: the dialog keeps the repos the viewer reaches (`repoGroups`).
+    projects: async () => {
       const ws = await import("./workspace-store");
       if (ws.workspaceState().status !== "ready") await ws.loadWorkspace();
       return ws
         .workspaceState()
-        .projects.map((p) => ({ id: p.id, name: p.name, icon: p.icon, repos: p.resources.filter((r) => r.kind === "repo" && r.ref.startsWith(`${owner}/`)).map((r) => r.ref) }))
+        .projects.map((p) => ({ id: p.id, name: p.name, icon: p.icon, repos: p.resources.filter((r) => r.kind === "repo").map((r) => r.ref) }))
         .filter((p) => p.repos.length > 0);
     },
     createProject: api.createProject,

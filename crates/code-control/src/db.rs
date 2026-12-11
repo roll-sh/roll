@@ -546,6 +546,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_links", "claimant", "TEXT"),
     // Agents databases from before grants named the one ref they push.
     ("agent_grants", "push_ref", "TEXT"),
+    // Agents databases from before a machine worked on another owner's repos: whose rights such a
+    // grant stands on (docs/code/agents.md, "Agents in roll code").
+    ("agent_grants", "via", "TEXT"),
     // Agents databases from before logins were capped per client.
     ("agent_logins", "client", "TEXT"),
     ("agent_logins", "machine_id", "TEXT"),
