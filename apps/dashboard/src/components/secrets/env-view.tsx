@@ -1,5 +1,7 @@
 import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
+import { showNotice } from "@/lib/notice";
+import { confirmAction } from "../confirm-dialog";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
@@ -239,6 +241,26 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </button>
     </>
   );
+  // A folder and everything under it, as one change in its history (`DELETE …/folders`). Typing its
+  // name first when it holds anything, as GitHub asks before a repository goes.
+  const deletable = path !== "/" && can("delete");
+  const deleteFolder = async () => {
+    const name = folderName(path);
+    const holds = secrets.length > 0 || childFolders.length > 0;
+    const sure = await confirmAction(
+      holds ? `Delete ${path} in ${env.name}? Every key in it and in the folders under it goes, as one change in its history.` : `Delete ${path} in ${env.name}? It's empty.`,
+      holds ? { word: name } : {},
+    );
+    if (!sure) return;
+    try {
+      await api.deleteFolder(env.slug, path);
+      showNotice({ text: `Deleted ${path} in ${env.name}.` });
+      const parent = path.replace(/\/[^/]+\/?$/, "");
+      go({ env: env.slug, path: parent || undefined });
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
   const newFolder = can("write") && <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />;
   const unreadChip = insights.data && (unreadCount > 0 || unread) && (
     <Chip on={unread} onClick={() => setUnread((u) => !u)} title="Keys nobody revealed, exported, resolved or synced in 90 days: candidates to clean up">
@@ -336,6 +358,14 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       <ShieldAlert className="size-3.5" /> Add a decoy…
                     </MenuItem>
                   )}
+                  {deletable && (
+                    <>
+                      <MenuSeparator />
+                      <MenuItem variant="destructive" onClick={() => void deleteFolder()}>
+                        <Trash2 className="size-3.5" /> Delete this folder…
+                      </MenuItem>
+                    </>
+                  )}
                 </MenuPopup>
               </Menu>
               {can("write") && (
@@ -402,15 +432,23 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
             <button className={button} onClick={() => setDrawer({ kind: "changes" })} title="History (h)">
               <History className="size-3.5" /> History
             </button>
-            {canProject("admin") && (
+            {(canProject("admin") || deletable) && (
               <Menu>
                 <MenuTrigger className={iconButton} aria-label="More for this folder">
                   <MoreHorizontal className="size-3.5" />
                 </MenuTrigger>
                 <MenuPopup align="end" className="w-56">
-                  <MenuItem onClick={() => setDecoying(true)}>
-                    <ShieldAlert className="size-3.5" /> Add a decoy…
-                  </MenuItem>
+                  {canProject("admin") && (
+                    <MenuItem onClick={() => setDecoying(true)}>
+                      <ShieldAlert className="size-3.5" /> Add a decoy…
+                    </MenuItem>
+                  )}
+                  {canProject("admin") && deletable && <MenuSeparator />}
+                  {deletable && (
+                    <MenuItem variant="destructive" onClick={() => void deleteFolder()}>
+                      <Trash2 className="size-3.5" /> Delete this folder…
+                    </MenuItem>
+                  )}
                 </MenuPopup>
               </Menu>
             )}
