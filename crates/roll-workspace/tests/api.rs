@@ -814,6 +814,15 @@ async fn an_org_is_made_joined_and_left_and_always_keeps_an_owner() {
     assert_eq!(s, StatusCode::OK);
     let (s, _) = api.call_as(cat, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_repo_permission": "write" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a member changes nothing");
+    // Members' own machines work on its repos until an admin keeps them to the org's own machines
+    // (docs/code/agents.md): roll code reads it on every grant.
+    let code_owner = org["code_owner"].as_str().unwrap().to_string();
+    assert_eq!((org["member_machines"].as_bool(), api.ws.member_machines(&code_owner).unwrap()), (Some(true), Some(true)));
+    let (s, _) = api.call_as(cat, Method::PATCH, "/v1/orgs/acme", Some(json!({ "member_machines": false }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, o) = api.call_as(bob, Method::PATCH, "/v1/orgs/acme", Some(json!({ "member_machines": false }))).await;
+    assert_eq!((s, o["member_machines"].as_bool()), (StatusCode::OK, Some(false)), "{o}");
+    assert_eq!(api.ws.member_machines(&code_owner).unwrap(), Some(false));
     let (s, _) = api.call_as(bob, Method::PATCH, "/v1/orgs/acme/members/usr_ann", Some(json!({ "role": "member" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "an admin can't demote an owner");
     let (s, _) = api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/usr_ann", None).await;

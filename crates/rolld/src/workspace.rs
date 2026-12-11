@@ -131,6 +131,10 @@ impl code_control::OrgReach for OrgReach {
         }
         Ok(code_control::OrgPeople { count, members })
     }
+
+    fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {
+        self.workspace.member_machines(code_owner).map_err(|e| e.to_string())
+    }
 }
 
 /// Whose namespace a roll code owner or a workspace project is, for the account its sandboxes on
