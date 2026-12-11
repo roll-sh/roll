@@ -156,11 +156,16 @@ export function PolicyPanel({ bucket, info, onChanged }: { bucket: Bucket; info:
           placeholder={'{\n  "Version": "2012-10-17",\n  "Statement": [ … ]\n}'}
           aria-label="Bucket policy JSON"
           aria-invalid={!!(localError || serverError)}
+          aria-describedby={localError || serverError ? "bucket-policy-error" : undefined}
           className={`${input} block w-full resize-y font-mono text-[12px] leading-relaxed ${
             localError || serverError ? "border-danger/50 focus:border-danger/70" : ""
           }`}
         />
-        {(localError || serverError) && <p className="rise text-[12px] text-danger">{localError ?? serverError}</p>}
+        {(localError || serverError) && (
+          <p id="bucket-policy-error" className="rise text-[12px] text-danger">
+            {localError ?? serverError}
+          </p>
+        )}
         {!text.trim() && !bucket.policy && (
           <button type="button" onClick={() => setText(pretty(publicReadPolicy(bucket.name)))} className={btn}>
             Start from public read
