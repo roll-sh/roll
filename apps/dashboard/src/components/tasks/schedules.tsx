@@ -243,9 +243,12 @@ function NewSchedule({ busy, editing, onCreate, onSave, onCancel }: { busy: bool
         const u: ScheduleUpdate = { cron: cron.trim(), tz: tz.trim() || null };
         const moved = kind !== first.kind || url !== first.url || eventName !== first.eventName || data !== first.data;
         if (!fixed && moved) {
-          const body = parseJsonInput(data, kind === "publish" ? "body" : "data");
-          if (kind === "publish") u.publish = { ...(was?.type === "publish" ? was.request : {}), url: url.trim(), body, body_base64: undefined };
-          else u.event = { name: eventName.trim(), data: body ?? {} };
+          // The body as it was (a binary `body_base64` too, which the form can't show) unless it was edited.
+          const edited = data !== first.data || kind !== first.kind;
+          const body = edited ? parseJsonInput(data, kind === "publish" ? "body" : "data") : undefined;
+          const before = was?.type === "publish" ? was.request : {};
+          if (kind === "publish") u.publish = edited ? { ...before, url: url.trim(), body, body_base64: undefined } : { ...before, url: url.trim() };
+          else u.event = { name: eventName.trim(), data: edited ? (body ?? {}) : was?.type === "event" ? was.data : {} };
         }
         return onSave?.(u);
       }

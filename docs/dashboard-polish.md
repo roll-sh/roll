@@ -1239,6 +1239,48 @@ client's methods against every other file). The ones a person reaches for first:
   and chain installed and checked), and a root is renewed, with a new key or the same (#2437,
   tested).
 
+## The rest of the scan (#2439-#2445)
+
+- An SSH CA signs a key someone already has: a person's for the logins it allows, a server's host
+  key for its names, the certificate and known_hosts line to copy. A private key pasted by mistake
+  is refused in the browser before it's sent (#2439, tested).
+- A transit key's rotation schedule is chosen per key; a period set from the CLI stays its own
+  option (#2440).
+- A repo's settings have its CI usage for its managers (an org repo's admins who don't manage the
+  org saw none), read once the section opens (#2441), and start roll CI's carried state again
+  (#2442).
+- A TOTP key checks a code from an authenticator app against its seed, yes or no, for whoever may
+  write it (#2444, tested).
+- A protected environment's All change requests page back with Older: they stopped at the newest
+  200 (#2445, tested).
+
+## Routes no client had (#2447)
+
+The second scan read every route in the products' contracts (docs/code/http-api.md,
+docs/apps/http-api.md, docs/packages/http-api.md, docs/queues/http-api.md, docs/secrets.md,
+docs/workspace.md, docs/members.md, docs/billing.md) against every dashboard client. One a person
+reaches for had none: an issue's blockers. An issue's sidebar says what it's blocked by, each with
+its state; writers add one by number and take one off, a refused cycle said (#2447, tested). The
+rest are wire protocols (OCI's `/v2`, ACME, OCSP, the queues' consumer API, the platforms secrets
+syncs call), webhooks and runners' calls, the operator's quotas and an email's unsubscribe link.
+
+## The thirteenth review: today's work read again, and reviewing a long pull request (#2449-#2451)
+
+An independent read of #2423-#2447 for bugs, contract mismatches and races (no credential leak
+found; the replace, SSH and TOTP flows were checked for one), fixed in #2450:
+- A secrets folder's delete judged "empty" from the list on screen, which can be the previous
+  folder's while it reloads, unread, and never shows other people's personal values: it always
+  asks the folder's name now.
+- Editing a schedule's URL dropped a binary body (`body_base64`, set from the API or CLI): kept
+  unless the body was edited (tested).
+- The sync edit offered on an internal kind the server won't edit; a late Older page of change
+  requests could land in another tab or environment; member history's Older could double a page.
+- TOTP's Check says five wrong codes lock that key's checks for 15 minutes, a service's too.
+
+Against GitHub's pull request review: a file is marked Viewed, folds, is counted and remembered
+per pull request in this browser, and says when a newer revision changed it (#2449, tested); a
+diff of three files or more lists them under Files, each a jump (#2451, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1247,29 +1289,33 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **Left from the tenth review:** an issue names no author and its comments aren't in the served
+2. **Your work across repos** (GitHub's Pull requests and Issues pages, Linear's My issues):
+   every change and work list is per repo, so "my open pull requests" and "issues assigned to me"
+   need a route that reads across the repos a person reads (server). An issue list's "blocked"
+   mark needs `blocked_by` on `WorkItem` (server).
+3. **Left from the tenth review:** an issue names no author and its comments aren't in the served
    page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
    request shows changeset ids, not branch names (the change carries none); no preview image for a
    repo, profile, pull request or issue link (GitHub makes a card); no archive download or
    releases.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
-3. **Calls still without a button** (the scan above): signing an SSH host or user key
-   (`signHostKey`, `signUserKey`), a transit key's automatic rotation (`setTransitAutoRotate`),
-   checking a TOTP code (`verifyTotp`), a repo's CI usage and reset (`repoCiUsage`, `resetCi`).
-   Apps' data copy (`dataCopy*`) is the apps thread's; billing's `setTerms` and
-   `accountStatement` are the operator's.
-4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+4. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+   agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
+   operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
+   or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
+   route a person reaches for has a client now (#2447).
+5. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

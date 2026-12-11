@@ -113,7 +113,7 @@ function ChangeView() {
           )}
           <RepoConversation repo={repoRecord} kind="change" id={c.id} />
           {diff ? (
-            <DiffViewer files={diff.files} review={threads ? { threads } : undefined} />
+            <DiffViewer files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} />
           ) : (
             <p className="text-[13px] text-subtle">The diff isn&apos;t available.</p>
           )}

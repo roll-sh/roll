@@ -14,6 +14,7 @@ import { misfit } from "@/lib/secrets-required";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "../agents/ui/menu";
 import { Segmented } from "../agents/ui/toggle-group";
 import { FolderCrumbs } from "./folders";
+import { TotpCheck } from "./totp-check";
 import { FolderPolicyChip } from "./folder-policy";
 import { useSlashFocus } from "./grid";
 import type { Drawer } from "./history";
@@ -241,16 +242,14 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </button>
     </>
   );
-  // A folder and everything under it, as one change in its history (`DELETE …/folders`). Typing its
-  // name first when it holds anything, as GitHub asks before a repository goes.
+  // A folder and everything under it, as one change in its history (`DELETE …/folders`): its name
+  // typed first, as GitHub asks before a repository goes. Always: the list shown can be a moment
+  // old or not read, and other people's personal values under it go too without being listed.
   const deletable = path !== "/" && can("delete");
   const deleteFolder = async () => {
-    const name = folderName(path);
-    const holds = secrets.length > 0 || childFolders.length > 0;
-    const sure = await confirmAction(
-      holds ? `Delete ${path} in ${env.name}? Every key in it and in the folders under it goes, as one change in its history.` : `Delete ${path} in ${env.name}? It's empty.`,
-      holds ? { word: name } : {},
-    );
+    const sure = await confirmAction(`Delete ${path} in ${env.name}? Every key in it and in the folders under it goes, other people's personal values too, as one change in its history.`, {
+      word: folderName(path),
+    });
     if (!sure) return;
     try {
       await api.deleteFolder(env.slug, path);
@@ -1004,6 +1003,7 @@ function SecretRow({
               {/* The shared value under your override: its stored text (a reveal of the key would answer yours). */}
               <Reveal className="flex-1" may={can("reveal")} load={s.overridden ? () => api.versionValue(env.slug, s.key, s.version, path, "shared") : () => api.value(env.slug, s.key, path)} />
               {totp && can("reveal") && <TotpCode load={() => api.totp(env.slug, s.key, path)} />}
+              {totp && can("write") && <TotpCheck name={s.key} check={(code) => api.verifyTotp(env.slug, s.key, code, path)} />}
             </>
           )}
         </div>

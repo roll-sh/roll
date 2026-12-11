@@ -253,7 +253,7 @@ function SyncRow({ sync: s, kind, can, onEdit, onChanged, onError }: { sync: Syn
             <RefreshCw className={`size-3.5 ${running ? "animate-spin motion-reduce:animate-none" : ""}`} /> Run now
           </button>
         )}
-        {manages(s.kind, can) && !sure && (
+        {kind && manages(s.kind, can) && !sure && (
           <button className={ghost} onClick={onEdit} aria-label={`Edit the sync to ${targetSummary(s)}`} title="Change its target, keys or names">
             <Pencil className="size-3.5" />
           </button>
