@@ -22,6 +22,8 @@ import { formatTime, fromLocalInput, toLocalInput } from "./redis/shared";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 import { usePollLoop } from "@/lib/use-poll-loop";
+import { useDraft } from "@/lib/drafts";
+import { destructive, redactSql, toCsv } from "@/lib/sql-console";
 
 const POLL_MS = 2500;
 
@@ -745,9 +747,30 @@ const EXAMPLES = [
   "select pg_size_pretty(pg_database_size(current_database()));",
 ];
 
+const HISTORY_MAX = 20;
+const historyKey = (project: string) => `roll.sql.history.${project}`;
+
 function SqlConsole({ branch }: { branch: Branch }) {
   const { setState, play } = useMarkActions();
-  const [sql, setSql] = useState(EXAMPLES[0]);
+  // What's typed outlives a visit elsewhere and a branch switch (lib/drafts.ts), per project.
+  const [sql, setSql] = useDraft(`sql:${branch.project_id}`, () => EXAMPLES[0]);
+  // What ran here before, newest first, per project in this browser: never a password (redactSql).
+  const [history, setHistory] = useState<string[]>([]);
+  useEffect(() => {
+    try {
+      const h = JSON.parse(localStorage.getItem(historyKey(branch.project_id)) ?? "[]");
+      if (Array.isArray(h)) setHistory(h.filter((x): x is string => typeof x === "string").slice(0, HISTORY_MAX));
+    } catch {}
+  }, [branch.project_id]);
+  const remember = (text: string) =>
+    setHistory((h) => {
+      const t = redactSql(text.trim());
+      const next = [t, ...h.filter((x) => x !== t)].slice(0, HISTORY_MAX);
+      try {
+        localStorage.setItem(historyKey(branch.project_id), JSON.stringify(next));
+      } catch {}
+      return next;
+    });
   const [running, setRunning] = useState(false);
   const [out, setOut] = useState<QueryOutput | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -756,6 +779,11 @@ function SqlConsole({ branch }: { branch: Branch }) {
 
   const exec = async () => {
     if (!ep || running || !sql.trim()) return;
+    // What can't be taken back asks first (Supabase's SQL editor): a drop, a truncate, a delete or
+    // update of every row.
+    const harm = destructive(sql);
+    if (harm.length && !(await confirmAction(`Run it? This query ${harm.join(", ")} on ${branch.name}, and it can't be undone (a restore point can bring the branch back).`, { action: "Run", danger: true }))) return;
+    remember(sql);
     setRunning(true);
     setErr(null);
     setState("thinking");
@@ -777,7 +805,25 @@ function SqlConsole({ branch }: { branch: Branch }) {
     <section className="flex min-w-0 flex-col rounded-2xl border border-line bg-panel lg:col-span-3">
       <div className="flex items-center justify-between border-b border-line px-5 py-4">
         <h2 className="text-[15px] font-medium">SQL</h2>
-        <div className="flex gap-1">
+        <div className="flex items-center gap-1">
+          {history.length > 0 && (
+            <select
+              aria-label="Run before"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) setSql(e.target.value);
+                ref.current?.focus();
+              }}
+              className="h-6 max-w-40 rounded border border-line bg-panel px-1 font-mono text-[11px] text-subtle outline-none hover:text-fg"
+            >
+              <option value="">History</option>
+              {history.map((h) => (
+                <option key={h} value={h}>
+                  {h.replace(/\s+/g, " ").slice(0, 80)}
+                </option>
+              ))}
+            </select>
+          )}
           {EXAMPLES.slice(1).map((e, i) => (
             <button key={e} onClick={() => setSql(e)} className="inline-flex min-h-6 items-center rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
               {["tables", "size"][i]}
@@ -853,6 +899,25 @@ function SqlConsole({ branch }: { branch: Branch }) {
                 </table>
               </div>
             ) : null}
+            {last && last.rows.length > 0 && (
+              <div className="flex items-center justify-end border-t border-line px-5 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Every row the query answered, not only those shown.
+                    const url = URL.createObjectURL(new Blob([toCsv(last.columns, last.rows)], { type: "text/csv" }));
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `${branch.name}-query.csv`;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                  className="text-[11.5px] text-subtle hover:text-fg"
+                >
+                  Download {last.rows.length.toLocaleString()} {last.rows.length === 1 ? "row" : "rows"} as CSV
+                </button>
+              </div>
+            )}
             {last && last.rows.length > SHOWN_ROWS && (
               <p className="border-t border-line px-5 py-2 text-[11px] text-muted">
                 Showing the first {SHOWN_ROWS} of {last.rows.length.toLocaleString()} rows: add a <span className="font-mono">limit</span> or a <span className="font-mono">where</span> to see others.
