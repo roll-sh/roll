@@ -80,7 +80,17 @@ function TasksConsole() {
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
+    let sleeping = false;
     const loop = async () => {
+      sleeping = false;
+      // A hidden tab reads nothing; shown again, it reads at once.
+      if (document.visibilityState === "hidden") {
+        if (alive) {
+          sleeping = true;
+          timer = setTimeout(loop, HEALTH_MS);
+        }
+        return;
+      }
       try {
         const h = await tasks.health();
         // /health is open; probe an authenticated route when the server wants a token.
@@ -92,12 +102,23 @@ function TasksConsole() {
         if (!alive) return;
         setConn(e instanceof TasksApiError && e.status === 401 ? "unauthorized" : e instanceof TasksApiError && e.status === 403 ? "admins" : "offline");
       }
-      if (alive) timer = setTimeout(loop, HEALTH_MS);
+      if (alive) {
+        sleeping = true;
+        timer = setTimeout(loop, HEALTH_MS);
+      }
     };
     loop();
+    const back = () => {
+      // Only a loop that's waiting: one mid-read goes on as it is.
+      if (document.visibilityState !== "visible" || !sleeping) return;
+      clearTimeout(timer);
+      void loop();
+    };
+    document.addEventListener("visibilitychange", back);
     return () => {
       alive = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", back);
     };
   }, []);
 

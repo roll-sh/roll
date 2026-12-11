@@ -1,5 +1,6 @@
 import { ArrowLeft, ArrowRight, X } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { shown } from "@/lib/shown";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
 import { codeApi, type CiUsage, type Run, type RunList, type UsageAmounts } from "@/lib/code-api";
@@ -83,6 +84,7 @@ export function RunsTab({ repo, list, checks, filter, now }: { repo: string; lis
     if (!live || filter.before) return;
     let alive = true;
     const t = setInterval(() => {
+      if (!shown()) return;
       codeApi
         .ciRuns(repo, { check: filter.check, status: filter.status as Run["status"], stage: filter.stage as Run["stage"], change: filter.change, limit: 50 })
         .then((r) => alive && setRuns(r), () => {});

@@ -1,5 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft } from "lucide-react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type CodeInfo, type Repo } from "@/lib/code-api";
@@ -33,19 +34,8 @@ export function useRepo(fullName: string) {
     } else setMissing(true);
   }, [fullName]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
   return { repo, info, offline, missing, refresh };
 }

@@ -1,5 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ProjectCrumb } from "@/components/workspace/project-crumb";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, GitBranch, Moon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
@@ -40,19 +41,8 @@ function useDatabase(id: string) {
     }
   }, [id]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
   const db = all?.find((d) => d.id === id || d.name === id) ?? null;
   return { info, all, db, offline, refresh };

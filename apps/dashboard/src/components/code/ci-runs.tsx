@@ -1,5 +1,6 @@
 import { ArrowRight, ExternalLink, Flame, RotateCw, ShieldAlert, Snowflake, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { shown } from "@/lib/shown";
 import { Link } from "@/components/link";
 import { changeHref, changesetHref, runHref } from "@/components/repo/paths";
 import { codeApi, type Change, type Run } from "@/lib/code-api";
@@ -137,7 +138,7 @@ function useChangeRuns(change: Change) {
   const live = runs?.some(isLive) ?? false;
   useEffect(() => {
     if (!live) return;
-    const t = setInterval(() => setTick((n) => n + 1), 4000);
+    const t = setInterval(() => shown() && setTick((n) => n + 1), 4000);
     return () => clearInterval(t);
   }, [live]);
   const reload = useCallback(() => setTick((n) => n + 1), []);
@@ -437,6 +438,7 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
     if (!live) return;
     let alive = true;
     const t = setInterval(() => {
+      if (!shown()) return;
       codeApi.ciRun(run.repo, run.number).then(
         (r) => alive && setRun(r),
         () => {},

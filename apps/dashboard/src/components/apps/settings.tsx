@@ -1,5 +1,6 @@
 import { Trash2 } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
+import { shown } from "@/lib/shown";
 import { confirmAction } from "../confirm-dialog";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { appsApi, SERVICE_NAME, type Build, type Environment, type MetricAlert, type RouteAlert, type RouteSlo, type Prices, type PushState, type Reset, type Run, type Service, type ServicePatch, type Source } from "@/lib/apps-api";
@@ -1684,7 +1685,7 @@ function PushStatus({ service, envs }: { service: string; envs: string[] }) {
         (e: unknown) => live && setFailed(message(e)),
       );
     void load();
-    const t = setInterval(load, 15000);
+    const t = setInterval(() => shown() && load(), 15000);
     return () => {
       live = false;
       clearInterval(t);
