@@ -27,6 +27,17 @@ function parseStates(text: string): PageState[] {
   }
 }
 
+/** Why a JSON field won't parse (the parser's words), or null when it does or is empty. */
+export function jsonProblem(text: string): string | null {
+  if (!text.trim()) return null;
+  try {
+    JSON.parse(text);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
 /** The flows' sign-ins field's JSON (empty: none): service → {page, steps}. Anything that isn't an
  * object goes to roll as one service with no steps, which roll refuses and says why. */
 export function parseLogins(text: string): Record<string, { page: string; steps: PageState["steps"] }> {
@@ -227,6 +238,14 @@ function Form({
     if (issuers.bad.length) {
       setError(`bypass_issuers: claims are name = pattern pairs separated by commas (repository_owner = acme); not ${issuers.bad.map((l) => `"${l}"`).join(", ")}`);
       return;
+    }
+    // A typo in the JSON fields says so here, not as roll's words about a service named "".
+    for (const [label, text] of [["Page states", states], ["Flows' sign-ins", logins]] as const) {
+      const bad = jsonProblem(text);
+      if (bad) {
+        setError(`${label} isn't valid JSON: ${bad}`);
+        return;
+      }
     }
     setBusy(true);
     setError(null);

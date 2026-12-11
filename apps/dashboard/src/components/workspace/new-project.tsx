@@ -1,6 +1,7 @@
 import { Building2, Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
+import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { hostLabel } from "@/lib/hosts";
 import { useSiteHost } from "@/lib/site";
 import { addRepo, needsOwner, pickKey, pickName, type RepoPick } from "@/lib/project-repos";
@@ -60,15 +61,18 @@ const slug = (s: string) =>
     .replace(/^-+/, "")
     .slice(0, 48);
 
+const FORM_DRAFT = "new-project:";
+
 function Form({ onDone }: { onDone: () => void }) {
   const ws = useWorkspace();
   const navigate = useNavigate();
   const [kept] = useState(() => (resuming() ? draft() : {}));
-  const [name, setName] = useState(typeof kept.name === "string" ? slug(kept.name) : "");
-  const [description, setDescription] = useState(typeof kept.description === "string" ? kept.description.slice(0, DESCRIPTION_MAX) : "");
-  const [icon, setIcon] = useState<WorkspaceIcon | null>(null);
-  const [kinds, setKinds] = useState<Set<ResourceKind>>(new Set());
-  const [picks, setPicks] = useState<RepoPick[]>([]);
+  // What's typed outlives a close (Escape, a click outside) for the tab's life; a made project forgets it.
+  const [name, setName] = useDraft(FORM_DRAFT + "name", () => (typeof kept.name === "string" ? slug(kept.name) : ""));
+  const [description, setDescription] = useDraft(FORM_DRAFT + "description", () => (typeof kept.description === "string" ? kept.description.slice(0, DESCRIPTION_MAX) : ""));
+  const [icon, setIcon] = useDraft<WorkspaceIcon | null>(FORM_DRAFT + "icon", () => null);
+  const [kinds, setKinds] = useDraft<Set<ResourceKind>>(FORM_DRAFT + "kinds", () => new Set());
+  const [picks, setPicks] = useDraft<RepoPick[]>(FORM_DRAFT + "picks", () => []);
   const [picking, setPicking] = useState(resumed);
   const at = useRepoOwner();
   // Whose it is (docs/orgs.md): the person's own namespace, an org they own or administer, or a
@@ -77,10 +81,10 @@ function Form({ onDone }: { onDone: () => void }) {
   const orgs = useOrgs();
   const session = useSession();
   const mine = orgs.orgs.filter((o) => managesOrg(o.role));
-  const [space, setSpace] = useState<Space>(() => (mine.some((o) => o.id === orgs.scope) ? orgs.scope : "personal"));
-  // The org made for it, kept for a retry after a later step fails.
-  const [madeOrg, setMadeOrg] = useState<Org | null>(null);
-  const [orgName, setOrgName] = useState("");
+  const [space, setSpace] = useDraft<Space>(FORM_DRAFT + "space", () => (mine.some((o) => o.id === orgs.scope) ? orgs.scope : "personal"));
+  // The org made for it, kept for a retry after a later step fails (a close and reopen too).
+  const [madeOrg, setMadeOrg] = useDraft<Org | null>(FORM_DRAFT + "madeOrg", () => null);
+  const [orgName, setOrgName] = useDraft(FORM_DRAFT + "orgName", () => "");
   const orgStatus = useOwnerName(space === NEW_ORG && !madeOrg ? orgName : "");
   const spaceOrg = madeOrg ?? mine.find((o) => o.id === space) ?? null;
   const pickSpace = (s: Space) => {
@@ -91,7 +95,7 @@ function Form({ onDone }: { onDone: () => void }) {
   };
   const newOrg = space === NEW_ORG && !madeOrg;
   // The project, once it's made: a repository that failed after it is tried again, not the project.
-  const [made, setMade] = useState<WorkspaceProject | null>(null);
+  const [made, setMade] = useDraft<WorkspaceProject | null>(FORM_DRAFT + "made", () => null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -131,6 +135,7 @@ function Form({ onDone }: { onDone: () => void }) {
       for (const k of offered.filter((k) => kinds.has(k))) names.add(workspace.stage(p.id, k, suggestName(k, p.name, names)).name);
       // Where it lives is the context it opens in: the org's sidebar, Home and bill.
       setScope(org ? (org.id as Scope) : "personal");
+      forgetDrafts(FORM_DRAFT);
       onDone();
       navigate({ href: `/dashboard/projects/${p.id}` });
     } catch (e) {

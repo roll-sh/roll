@@ -100,11 +100,12 @@ export const isPoolEndpoint = (e: Pick<EndpointInfo, "id">) => e.id === POOL_END
  * What a machine on the pool is told, wherever it uses it (`PoolNotice`): whose accounts its
  * requests run on and where they go out from. `who`: the machine itself, or the machines named.
  */
-export function poolNoticeText(host: string | null, who: "this" | readonly string[], sandbox: boolean): string {
+export function poolNoticeText(host: string | null, who: "this" | readonly string[], sandbox: boolean | null): string {
   const at = host ?? "the pool's machine";
   const subject = who === "this" ? "This machine's" : who.length ? `${who.join(", ").replace(/, ([^,]*)$/, " and $1")}'s` : "Machines'";
-  const away = sandbox ? `${at} wakes for them when it's asleep.` : `While ${at} is offline, they fail.`;
-  return `${subject} Claude Code and Codex requests go through the org's pool on ${at}: they run on the accounts the org's members added to it, and go out from ${at}'s network. ${away}`;
+  // Unknown here (`null`: the pool's machine isn't read on this page): nothing said about it being away.
+  const away = sandbox === null ? "" : sandbox ? ` ${at} wakes for them when it's asleep.` : ` While ${at} is offline, they fail.`;
+  return `${subject} Claude Code and Codex requests go through the org's pool on ${at}: they run on the accounts the org's members added to it, and go out from ${at}'s network.${away}`;
 }
 
 /** The spec part of a machine's endpoint (never its key state, models or check). */

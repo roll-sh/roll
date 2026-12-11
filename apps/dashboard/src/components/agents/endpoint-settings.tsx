@@ -611,7 +611,7 @@ function PoolEndpointItem({ endpoint: e, providerName }: { endpoint: EndpointInf
       </p>
       <p className="mt-0.5 text-[12px] text-subtle">{[users.length ? users.join(", ") : "No provider uses it", "a port roll's relay carries to the pool"].join(" · ")}</p>
       {e.error && <p className="mt-1.5 text-[12px] text-danger">{e.error}</p>}
-      <PoolNotice className="mt-2.5" host={null} who="this" sandbox={false} />
+      <PoolNotice className="mt-2.5" host={null} who="this" sandbox={null} />
     </div>
   );
 }
