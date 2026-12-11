@@ -1850,6 +1850,113 @@ fn text_min_max_in_batches_body() {
     assert_eq!(batched[0], out(&mut s, "SELECT (SELECT few FROM m ORDER BY few COLLATE \"C\" DESC LIMIT 1), (SELECT few FROM m ORDER BY few COLLATE \"C\" LIMIT 1)"));
 }
 
+/// A serial scan of a table past the model's size, rows of it updated and deleted since (its
+/// rows no longer in key order: `sizing::EstOrder::Placed`), keeps its parts for a min / max
+/// with no groups over a type whose equal values are identical (`AggNode::parts_unordered`),
+/// as for a count: whole batches. A float's or a numeric's min / max, which shows which of two equal values
+/// came later, is still read in the heap's order, a row at a time. Each gives what the
+/// serial path gives.
+#[test]
+fn min_max_keeps_its_parts_after_updates() {
+    on_session_thread(|| pg_engine::exec::sizing::with_max_versions(10_000, min_max_after_updates_body));
+}
+
+fn min_max_after_updates_body() {
+    use pg_engine::exec::parscan::{RUN_ROWS, without_vectors};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE u (id int, n int, big int8, d date, ts timestamp, ok bool, t text, v varchar(12), f float8, x numeric, c bpchar)").unwrap();
+    s.query(
+        "INSERT INTO u SELECT i, i % 1000, i::int8 * 1000003, date '2024-01-01' + i % 400, timestamp '2024-01-01' + (i % 5000) * interval '1 minute', \
+         i % 3 = 0, 'k' || (i * 7919 % 9973), 'v' || (i % 50), CASE WHEN i % 500 = 0 THEN float8 '-0' WHEN i % 499 = 0 THEN float8 '0' ELSE i / 7.0 END, \
+         CASE i % 4 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE (i % 90)::numeric END, CASE i % 3 WHEN 0 THEN 'ab' WHEN 1 THEN 'ab  ' ELSE 'zz' END \
+         FROM generate_series(1, 30000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("UPDATE u SET n = n + 5000, t = 'zzz' || id WHERE id % 3001 = 0").unwrap();
+    // (The last of the equal floats and numerics by the heap's order is an updated row's, an
+    // odd one's 0 and 1.000; by the keys' it is row 30,000's -0 and 1.0. And the first of the
+    // bpchars equal to 'ab' is row 3's once row 1 has moved.)
+    s.query("UPDATE u SET f = CASE WHEN id % 2 = 0 THEN float8 '-0' ELSE float8 '0' END, x = 1.000 WHERE id % 2003 = 0 AND id < 28000").unwrap();
+    s.query("UPDATE u SET n = n WHERE id = 1").unwrap();
+    s.query("DELETE FROM u WHERE id % 997 = 0").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    // (Identical-equal types: whole batches still.)
+    for q in [
+        "SELECT max(n), min(n) FROM u",
+        "SELECT max(t), min(t), max(v), min(v) FROM u",
+        "SELECT max(d), min(d), max(big), min(big) FROM u",
+        "SELECT sum(n), count(t), max(t), min(n) FROM u",
+        "SELECT max(n), min(t), count(*) FROM u WHERE n < 100",
+    ] {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let batched = out(&mut s, q);
+        assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(batched, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(batched, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (A timestamp's and a boolean's too, though no batch kernel takes them: in parts by the
+    // row path. And equal values that differ: in the heap's order, as before; with an
+    // identical-equal one beside it too, one such aggregate keeps the whole scan ordered.)
+    for q in [
+        "SELECT max(ts), min(ts), max(d), bool_and(ok), min(ok::int) FROM u",
+        "SELECT max(f), min(f) FROM u WHERE f BETWEEN -1 AND 1",
+        "SELECT min(x), max(x) FROM u WHERE x <= 1",
+        "SELECT max(c), min(c), octet_length(max(c)), octet_length(min(c)) FROM u",
+        "SELECT max(n), min(f) FROM u WHERE f BETWEEN -1 AND 1",
+        "SELECT ok, max(n), min(t), max(d) FROM u GROUP BY ok ORDER BY ok",
+        "SELECT v, max(n), min(t) FROM u GROUP BY v ORDER BY v",
+    ] {
+        let a = out(&mut s, q);
+        assert_eq!(a, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(a, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (With groups a min / max stays a row at a time, even under a plan that groups sorted in
+    // memory, where a count's parts may come in any order: such a plan is one of many groups,
+    // where the parts cost more than the rows and a worker held `HELD_GROUPS` groups. The
+    // counter is every test's: another's batches can only add to it, so one quiet run in
+    // fifty shows it.)
+    s.query("SET enable_hashagg = off").unwrap();
+    s.query("SET work_mem = '64MB'").unwrap();
+    let q = "SELECT n, count(*), sum(id) FROM u GROUP BY n ORDER BY n";
+    let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let counted = out(&mut s, q);
+    assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+    assert_eq!(counted, without_vectors(|| out(&mut s, q)), "{q}");
+    let q = "SELECT n, max(id), min(d) FROM u GROUP BY n ORDER BY n";
+    let rows = out(&mut s, q);
+    let quiet = (0..50).any(|_| {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(out(&mut s, q), rows, "{q}");
+        RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) == before
+    });
+    assert!(quiet, "{q}: a row at a time");
+    assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
+    assert_eq!(rows, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    s.query("RESET enable_hashagg").unwrap();
+    s.query("RESET work_mem").unwrap();
+    // (No UPDATE at all: rows of two widths loaded by four INSERTs, later ones put in earlier
+    // pages' free space, are out of key order too.)
+    s.query("CREATE TABLE w (id int, n int, t text, pad text)").unwrap();
+    for part in 0..4 {
+        s.query(&format!(
+            "INSERT INTO w SELECT i, i % 1000, 'k' || (i * 7919 % 9973), (ARRAY['zz', 'zz ', 'ab', 'ab  '])[1 + (i - 1) % 4] FROM generate_series({}, {}) i",
+            part * 10_000 + 1,
+            (part + 1) * 10_000
+        ))
+        .unwrap();
+    }
+    last_level_only(&s);
+    for q in ["SELECT max(n), min(n) FROM w", "SELECT max(t), min(t), count(*) FROM w", "SELECT max(pad), min(pad), sum(n) FROM w"] {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let batched = out(&mut s, q);
+        assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(batched, without_vectors(|| out(&mut s, q)), "{q}");
+    }
+}
+
 fn vector_batches_match_rows_inner() {
     pg_engine::exec::sizing::with_max_versions(10_000, vector_batches_body)
 }

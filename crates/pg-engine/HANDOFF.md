@@ -10811,6 +10811,41 @@ clearing it, `count_read` not asking it; and one in `Lookup::flush` fails
   `8738418113` (2026-10-27);
 - HANDOFF: two lines of mine from cand/a351-41b (`c89ab1e66b`), which get notes appended.
 
+## Tables past the model: rows inserted after new versions on the page being filled (agent 351)
+
+`cand/a351-44`: one code commit and this section, on origin's `668449dcb8`. Found narrowing agent 362's
+float-sum difference (below).
+
+**The bug: two rows with one ctid.** Past the model (≈400,000 versions) a run's rows are placed
+by counting: `placed` began a run only when an appended row went onto a new page, and
+`rowid_tid` (`rank` for a key-ordered table) numbered a row as the run's first line pointer plus
+the rows between them. When an UPDATE's new versions went onto the page being filled after the
+run's first rows, a later INSERT's rows on that page were still counted on from the run, over the
+line pointers the new versions took. 362's repro (420,000 rows; an UPDATE, a DELETE, an INSERT of
+1,000 and two UPDATEs after it) had 56 ctids held by two rows each, on origin too: `(2675,27)` both
+row 420002 and row 12012's new version. A scan in heap order interleaved the inserted rows with
+the new versions, where 18.6 has them after.
+
+**The fix** (`exec/sizing.rs`): `EstHeap::run_next` is where the last run's next row goes.
+An appended row that goes in anywhere else begins a run of its own. It is in memory only: after a
+restart the first appended row begins a run, which places it the same. Runs are capped as `moved`
+is (`moved_max`): past it the rows come as stored.
+
+**Tests** (PostgreSQL 18.6):
+- `big_tables::rows_inserted_after_new_versions_on_the_fill_page`: 3,000 rows, an UPDATE of three,
+  an INSERT of ten; a table keyed by row ids and one with a primary key, modelled and past the
+  model. After each step no two rows share a ctid (`GROUP BY ctid HAVING count(*) > 1`); then
+  18.6's ctids (`(13,63)=5 (13,66)=3001`, roll gave `(13,63)` to both) and scan order. A mutant
+  that drops `run_next` fails it.
+- Golden `a351_fill_ctids` (modelled): two rounds of UPDATE and INSERT on the page being filled,
+  the duplicate check after each, the ctids and the scan's order.
+
+**362's sum needs a second fix as well**: past the model the pages record didn't know a DELETE's
+dead tuple, so an update on that page went to the end where 18.6 prunes and stays (cand/a351-45).
+
+**Lines replaced** (for the push guard): in `exec/sizing.rs`, `placed`'s appended branch, three
+lines from `3028e9f42f` (2026-11-15).
+
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
 `cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
@@ -27092,6 +27127,81 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers (agent 361)
+
+The Left item "CREATE TABLE AS ... runs its query without the Gather's bookkeeping" of the sections below:
+cand/a361-26. With it, one commit to `tools/ref-containers.sh` at the coordinator's request (below).
+
+**What it was.** PostgreSQL runs the query of CREATE TABLE AS, SELECT INTO, CREATE MATERIALIZED VIEW and
+REFRESH MATERIALIZED VIEW through the executor like any other: under a Gather of two workers a Parallel Seq
+Scan is three scans of its table in pg_stat_user_tables (the leader's and each worker's), the workers are
+rows of pg_stat_activity while it runs, and pg_stat_database counts them launched. roll ran those statements'
+plans with `exec::collect` alone, without `parallel_part::start`, which a SELECT's run has around it
+(`session/mod.rs`): one scan counted, no workers seen. All seven forms probed against 18.6 differed the same
+way: CREATE TABLE AS of an aggregate and of rows, SELECT INTO, CREATE MATERIALIZED VIEW, REFRESH, EXPLAIN
+ANALYZE CREATE TABLE AS (which showed `Workers Launched: 2` and counted one scan), and CREATE TABLE AS
+EXECUTE.
+
+**What changed.** `session/ddl/table.rs` (its recent commits are agent 351's, who had nothing open there and
+no objection): `Ddl::run_query` holds `parallel_part::start` around the query's `collect`, as a SELECT's run
+does, and `create_table_as` uses it at its two runs (a materialized view's creation, inside its restricted
+search path, and the plain one); `session/ddl/objects.rs` `refresh_fill` at its one. EXPLAIN ANALYZE CREATE
+TABLE AS and CREATE TABLE AS EXECUTE go through `create_table_as` and follow. pg_stat_statements counts no
+workers for a utility statement, as before.
+
+Only the bookkeeping changes: the workers as other backends see them, what they count, and the Gathers'
+startup state attached to the run (`parallel_part::prepare`: the parts only the workers run, the parallel
+hashes), which a SELECT's run has. The rows are computed as before, by `collect` over the same plan: the
+workers launched here are what other backends and the statistics see, not more scanning; the server runs the
+same count of instructions for the statement before and after (below), and the tables made are the same (the
+golden checks their contents).
+
+**Measured.** No dist pair, on the coordinator's word: no query, point select or TPC-H statement runs through
+`create_table_as` or `refresh_fill`. On the verify builds before and after (the same tree with the three
+calls undone, and with them), M user instructions of the server a statement, a figure a server start:
+
+- CREATE TABLE AS of 25,000 of 1,000,000 rows under a Gather of two workers (`SELECT id, k ... WHERE k = 3`):
+  646.3, 646.8 -> 647.4, 646.9.
+- CREATE TABLE AS of an aggregate over the 1,000,000 rows (Finalize GroupAggregate over a Gather Merge):
+  635.8, 635.5 -> 635.9, 636.1.
+- CREATE TABLE AS of one row (`SELECT 1`, no Gather): 19.70, 19.83 -> 19.74, 19.77.
+- CREATE TABLE AS of all 1,000,000 rows (a Seq Scan, no Gather; the new table's flush and compaction run in
+  and past the window): 9,551, 9,493 -> 9,384, 9,379.
+
+Level: starting the Gathers costs nothing that shows, and the query's work is the same count of
+instructions.
+
+**Tests.** `tests/sql/a361_ctas_gather.sql`, recorded from PostgreSQL 18.6: the scans counted after each of
+the seven forms, WITH NO DATA (nothing runs), and the same CREATE TABLE AS without workers (one scan), with
+the tables' contents. Three mutants, one a call site, each failing it on its own statement: the plain run in
+`create_table_as` back to `collect` (the first CREATE TABLE AS: 1 scan for 3), the materialized view's run
+(CREATE MATERIALIZED VIEW: 7 for 9), `refresh_fill`'s (REFRESH: 10 for 12); and with all three undone, the
+code before, it fails at the first.
+
+**Gates.** Quick-check and `crash-binary` were not run: left to the train, as agreed with the coordinator for
+this change. Run, on the tree of 96393a50f0 (the two commits on origin 668449dcb8): golden a361_ctas_gather
+recorded from PostgreSQL 18.6 and equal on the first build; the whole golden suite (3 passed, 0 failed); the
+three mutants and the code before; the timing above. Rebased onto origin b41ad797f2 (agents 360's, 362's and
+351's executor changes landed meanwhile; no conflict, the same two patches) as 3f10a6ba0b and 4b3fce0e98:
+nothing run again there.
+
+**`tools/ref-containers.sh`: the psql and pg_dump helpers get an init process.** Their PID 1 was `sleep`,
+which reaps nothing, so every `docker exec ... timeout ... psql` of quick-check and the reference suites left
+a zombie in the helper: 10,603 in `a361-psql` after five days, about 92,000 on the server over the agents'
+helpers. `docker run --init` gives them tini as PID 1, and a helper found without one is removed by its exact
+name and made again, as one with another directory's mount already was. Checked on agent 361's own: the
+recreated `a361-psql` kept, the old `a361-dclient` replaced, no zombie after a `timeout` under either.
+
+**Left.**
+
+- pg_stat_statements' parallel_workers_to_launch / _launched for these statements were not compared with
+  PostgreSQL's (the reference container has no pg_stat_statements loaded); roll counts none for a utility
+  statement.
+- From agent 360: PostgreSQL's planner probes an index for a column's actual end (get_actual_variable_range,
+  when a bound falls in the histogram's first or last bin), and each probe is an index scan in
+  pg_stat_user_tables: `WHERE a.id BETWEEN 100 AND 400` over 30,000 rows counts idx_scan 3 where roll counts
+  1. Not looked into.
+
 ## The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and where it leaves work_mem (agent 361)
 
 The Left item "a Sort's `Memory:` under a GroupAggregate with a computed key" of the sections below (1935 kB
@@ -27916,7 +28026,8 @@ Commit 1's golden at commit 1 and commit 2's two at commit 2, each alone. The pl
   row (`actual rows=0.33 loops=3`) and `Memory Usage: 8kB`; PostgreSQL shows `(never executed)` and `0kB`
   (ExecHashJoin makes no first-outer-row read for a shared hash table). In `exec/nodes.rs`'s join node
   (`reads_outer_first`): agent 360's.
-- CREATE TABLE AS (and SELECT INTO, a materialized view's refresh) runs its query without the Gather's
+- (Done: "CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers", above.)
+  CREATE TABLE AS (and SELECT INTO, a materialized view's refresh) runs its query without the Gather's
   bookkeeping: pg_stat_user_tables counts 1 scan of a table PostgreSQL's workers scan 3 times. Measured with
   `a361_writes_serial`'s table; `session/ddl/table.rs` `create_table_as` runs the plan with `collect`, not
   through `parallel_part::start`.
@@ -30813,6 +30924,92 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (agent 360)
+
+BENCH "Joins under count(*), stage 2A" has the tables. Measured on origin `c89ab1e66b` (`cand/a360-18` landed),
+handed in as `cand/a360-19` on `668449dcb8`. Between them landed agent 352's modelled serial index-only scan
+(`exec/scan.rs`), agent 356's aggregating scan's row path under format 5 (`exec/parscan.rs`), agent 361's Sort
+below a GroupAggregate (`sort_all`, `sort_counted`) and agent 351's index-only scan after a VACUUM of a table past
+the model (`exec/scan.rs`, `lookup.rs`, `sizing.rs`); none of them changes `HashJoinNode` or `ProjectNode`. It is stage 2A of the Stage 2 plan the coordinator approved ("2A first, then 2C; 2B and Stage 3 parked, with the measured shares here").
+
+**The cost.** After stage 1 (`cand/a360-18`) the top join under a count made rows of no columns, but each still went
+up through the nodes above one at a time: on agent 361's chain of twelve joins, `AggNode::run` + `agg::feed` 41.0% of
+the statement's instructions (the count adds 1 a row, and an ungrouped aggregate hashes and finds its one group of an
+empty key for every row), `ProjectNode::next` 6.8%, the top join's `Item` returned 3.9%; on the chain of nine 27.0%,
+5.6%. The cost was the per-row path, not the rows' width.
+
+**What changed** (`exec/nodes.rs`: `HashJoinNode::count_rest`, `ProjectNode::count_rest`).
+
+- `AggNode::run` already asks its input's `count_rest` for a lone `count(*)` of no groups and makes no rows when it
+  answers (before this, only `VecNode`, `SharedRowsNode`, `LazyRowsNode` and `ScanNode` did).
+- `ProjectNode::count_rest` is its input's when every expression is a plain column, or there are none (a360-17's
+  narrowed count). An expression that isn't one is evaluated for each row (an unread `nextval`), so a projection with
+  one answers None and the count reads its rows.
+- `HashJoinNode::count_rest` runs the join's own `step` to its end and counts the `Item::Row`s, instead of handing
+  each up. Every join kind, the merge path, a probe in the scan's workers, a multi-batch table, an outer join's
+  unmatched rows (both sides) and the empty-table exits are `step`'s, unchanged.
+- Both answer None under EXPLAIN ANALYZE (each node's rows counted there) and once the node has started (`tried`, a
+  built table, a current outer row, a first row held): the count then reads rows as before.
+
+**The coordinator's conditions.**
+
+1. *Every non-hash join qual and filter applied per candidate pair; only the output row skipped.* The count is
+   `step`'s rows, so the condition, the key-equality check and the join kind's rules run as for `next`. A filter
+   is either the join's own condition or a `FilterNode` above it, which has no `count_rest`, so the count reads its
+   rows.
+2. *Anything observable identical.* The scans, batches, temp files, counters and plans are `step`'s, so nothing changes
+   but who takes the rows. The golden reads `pg_stat_user_tables` deltas (`seq_scan`, `seq_tup_read`, `idx_scan`,
+   `idx_tup_fetch`) around the counts, forces batches (`work_mem = 64kB`, with its EXPLAIN), and prints EXPLAIN with
+   costs; all of it matches PostgreSQL 18.6, and the same file through psql gives the base and this build
+   byte-identical output.
+3. *Golden.* `a360_join_count`, recorded from PostgreSQL 18.6: count(*) over inner, left, semi, anti, right and full
+   joins; keys with NULLs and duplicates on both sides; two join quals that reject some hash matches (`a.v < b.w`,
+   `(a.v + b.w) % 5 <> 0`); a chain with a qual on the top join; a filter above the join; a non-column output
+   (`nextval`, then `currval`); an index scan below the join; the counters; a multi-batch join (inner, left and
+   full); EXPLAIN with costs; counts under a Gather (forced parallel).
+4. *Mutant.* The join qual dropped on the count's path (`self.cond.take()` before the loop, local only) fails the
+   golden: nine counts differ, each one with a qual beyond the keys over both sides (the two inner quals, the left
+   join's, the chain's, the WHERE over both sides, the index scan's 577 -> 1,549, the multi-batch inner and full
+   joins, the Gather's); the counts without one are unchanged (the semi- and anti-joins' `b.w > 9` reads the inner
+   side alone).
+
+**Found on the way (agent 361's, told).** PostgreSQL 18.6 counts its planner's index probes
+(`get_actual_variable_range`, a range bound in the first or last histogram bin) in `idx_scan`, one a planning; roll
+doesn't. `a.id BETWEEN 100 AND 400` over a 30,000-row key: 18.6 3 scans for an EXPLAIN and its query, roll 1. The
+golden uses a mid-histogram range.
+
+**Measured** (plain dist builds, alternated in both orders; hashes equal in every pass):
+
+- **Agent 361's probes:** the chain of nine 317.5 -> 193.3 M a statement (-39.1%; 1.39x -> 0.84x PostgreSQL 18.6), of
+  twelve 1,359.7 -> 546.9 M (-59.8%; 1.13x -> 0.45x), a snowflake of seven -3.1% (2.78x -> 2.70x), the stars level.
+  Since round "Joins under count(*)" (a360-17's base) the chain of nine is 1,332.9 -> 193.3 M (5.8x -> 0.84x), of
+  twelve 9,672.6 -> 546.9 M (8.0x -> 0.45x).
+- **The 22:** +0.01% serial, -0.01% on the parallel tree. Over +0.2%: q13 serial +0.37% and q11 parallel +0.46%;
+  neither is an ungrouped count(*) (`count_rest` isn't asked), and six more alternated 5-run windows each give q13
+  +0.05%, q11 +0.01%.
+- **5-run windows:** every cell within +0.10% on both trees.
+- **TPC-B** (T8): the second pair level (-0.1%); the first c26n run is in the plan mix's other mode.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c26n: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head: see the hand-in report.
+
+**What is left in the chains** (c26n, by symbol): `HashJoinNode::step` 33.7% / 55.4% (nine / twelve), `count_rest`
+(the top join's loop) 4.2% / 9.6%, `HashJoinNode::build` 2.3% / 6.8%, the leaf scans' rows 11.2% / 4.2%,
+`pipe::joined` 6.5% / 3.2%.
+
+**Left.**
+
+- **2C, next (mine):** two cuts in `HashJoinNode::step`: `self.matched[j] = true` for every candidate (0.8% of the
+  chain of twelve before 2A), needed only by right and full joins; `match self.build(ctx)` on every step (1.2%).
+- **2B, parked:** joined rows of only their kept columns at every join level (`HashJoinNode::project_columns` down
+  the outer side, on `ProjectNode`'s protocol with `NestLoopNode` and `ScanNode`): `pipe::joined` and the drops were
+  7.4% of the chain of nine and 2.3% of twelve after stage 1, a large change for that.
+- **Stage 3, parked (agent 356's `scan.rs`):** compact sequential scans (`ScanNode::project_columns` takes only
+  secondary index scans today): the leaf scans' rows 7.5% / 1.8% after stage 1, the width part of it an estimated
+  <= 3% / <= 1%.
+- **Agent 362's (`exec/agg.rs`, relayed by the coordinator):** an ungrouped aggregate goes through the hashed grouping
+  path with one group of an empty key, hashing and finding it for each row (`KeyIndex::find` 5.8%, `index.hash`
+  1.8%, `find_group` 1.4% of the chain of twelve before 2A): every ungrouped sum / avg over a join still pays it.
+
 ## Joins under count(*), stage 1: a hash join whose rows nothing above reads makes them of no columns (agent 360)
 
 BENCH "Joins under count(*), stage 1" has the tables. Measured on origin `717eedf7dc`, handed in as `cand/a360-18` on
@@ -32031,6 +32228,134 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 40: a serial scan's min / max keeps its parts after an UPDATE (`cand/a362-33`, agent 362)
+
+`cand/a362-33`: one code commit (`exec/agg.rs`, `parts_unordered`), its tests, and this section;
+BENCH "Sorts and groupings, round 40" has the tables. Round 39 found it: with workers off, a
+min / max over a table past the model's size went a row at a time once the table had seen an
+UPDATE or a DELETE, 53 ms before and 683 after over a million rows, where a count kept its 48.
+
+**What was there.** `ScanNode::start_parallel` refuses a serial aggregating scan its parts
+when the table is past the model's size, its rows are out of key order with every one placed
+(`sizing::EstOrder::Placed`: one UPDATE does it) and the aggregation's spec isn't unordered:
+the rows then come through `next` in the heap's order, so that a float sum adds them as
+PostgreSQL's serial scan does. `AggNode::parts_unordered` decides the spec: counts and
+integer and numeric sums and averages were exact whatever the rows' order, and no min / max
+was ("which keep one of equal values"). That is true of a float's 0 and -0, a numeric's 1.0
+and 1.00 and a bpchar's trailing spaces. It is not true of an integer, a date, a timestamp,
+an oid, a boolean, or a string by its bytes: two equal values are the same value, and which
+row gave it can't be seen.
+
+**What changed** (`AggNode::parts_unordered` alone; nothing in `scan.rs`, `sizing.rs`,
+`partial.rs` or `parscan.rs`; agents 352 and 351 were told before it, the gate and the order
+being theirs). A min / max (`Partial::Best`) is exact when the aggregation has no groups, the
+state keeps neither the first of equal values nor a trimmed bpchar (`!keep_old && !bpchar`),
+and its argument is an int2, int4, int8, date, timestamp, timestamptz, oid, bool, text or
+varchar. A `Best` over a string exists only for a min / max by the values' own byte order: a
+string under a collation that doesn't sort by bytes has an ordering operator and is not
+aggregated in parts at all (round 39). One aggregate that isn't exact (a float's min beside an
+integer's max) keeps the whole scan ordered, as before.
+
+**Without groups only: the grouped half, measured and dropped.** The first build took a
+grouped min / max too, under the rule a grouped count has (keys of identical-equal types, the
+groups put out sorted on all their keys: a GroupAggregate whose sort fits work_mem, which
+the executor runs hashed and puts out sorted). That plan is one of many groups; PostgreSQL
+hashes few. Over 600,000 rows of 300,000 keys (`max(a), min(a)`, int) the parts cost 15.7% more
+than the rows through `next` had (2.889 -> 3.343 G): at two rows a group a part makes a
+group a row and the node merges each. And each worker of the parallel plan, never refused,
+held `HELD_GROUPS` (131,072) groups before sending a part where it had sent one every
+`PART_ROWS` (65,536) rows: the server's peak 552 -> 668 MB with two workers. No cell won:
+under 4 MB of work_mem the sort is external and the grouping is streamed over it, and a
+grouping with a string's min is pre-sorted whole (Left, 2). So a grouped min / max is as on
+origin, its cost and its memory, and a test holds it there. A grouped count has taken its
+parts this way since round 28; the same shape of count reads 2.248 G in both builds.
+
+**Tables that were never updated.** Rows of different widths loaded by several INSERTs are
+out of key order too (later rows go into earlier pages' free space). The test has such a
+table, of 40,000 rows; the measured one (`bulki`, 1M rows by four INSERTs, every other
+string 40 bytes longer) had its parts in both builds and reads level.
+
+**Checks.** `tests/parallel_scan.rs::min_max_keeps_its_parts_after_updates`, the table past
+the model's size, rows updated and deleted, workers off: whole batches asserted (`RUN_ROWS`)
+for `max(n), min(n)`, a text's and a varchar's, a date's and an int8's, beside a sum and a
+count, filtered; every result against the row path (`without_vectors`) and the serial plan
+(`without_serial_inline`). Results alone, against the serial plan, for a timestamp's and a
+boolean's (in parts by the row path: no batch kernel takes them) and for the three that stay
+ordered, made to show the order they are read in: a float's max among 0 and -0, a numeric's
+max among 1.0, 1.00 and 1.000, a bpchar's min among `ab` and `ab  `, each with a later row by
+the heap's order holding another spelling than the last by the keys'. Under `enable_hashagg =
+off` and 64 MB of work_mem a grouped count takes batches and a grouped `max(id), min(d)` takes
+none (the counter is every test's and others can only add to it, so one quiet run in fifty
+shows it). An insert-only table of rows of two widths: batches. Golden
+`a362_minmax_updated`, recorded from PostgreSQL 18.6: 29 result lines over the same shapes,
+before and after the UPDATEs and the DELETE, after a VACUUM and more INSERTs, grouped hashed
+and sorted, workers off and on.
+
+**Not quick-checked, and no mutant run yet.** What was left needed about three hours of one
+build slot (the quick-check, seven mutant builds); from 23:50 UTC on 2026-12-09 the disk
+was under the builds' floor or a train was running but for two windows, of 20 and 60
+minutes. Run: on `ad990793bd` (this code and its tests over origin `c89ab1e66b`) both
+batch tests of `parallel_scan` and the golden's recording; on `0a99d418c7` (over origin
+`5fc5e821c1`) the batch test and the golden again (verify profile; `cargo check` clean). The
+commits here are those replayed onto origin `7f4085a617` (agent 356's change to
+`parscan.rs`, its test beside this one in `parallel_scan.rs`): clean, the three files
+unchanged, nothing run on them. The quick-check is the train's, by the coordinator's word.
+Mutants owed, to run in the first window and reported to the coordinator, a survivor
+pulling the candidate: a float's min / max called exact, a numeric's, a bpchar's, and a
+grouped one called exact; each must fail the batch test (the first three through the
+controls' results against the serial plan, the last through the grouped statement taking
+batches). Three more were dropped: no min / max exact, a string's not, a date's and an
+int8's not. Each only loses the speed-up, which the batch assertions watch.
+
+**Measured** (BENCH; plain dist b47 = `cand/a362-32`'s tip against n48, the code on it; the
+1M-row table with one row in 100,000 updated, workers off). `max(a), min(a)` 2.920 -> 0.354 G
+(-87.9%), `max(b), min(b)` over text 3.134 -> 0.533 (-83.0%), `sum(a), count(c), max(b)`
+3.232 -> 0.525 (-83.8%), filtered 2.731 -> 0.772 (-71.8%). Level: `count(*), sum(a)` (in
+parts before too), the float's min / max (2.900, still a row at a time: its order is
+PostgreSQL's), the parallel plan, the insert-only and loaded-once tables, the 100,000
+groups, the three grouped cells and their peak memory. TPC-H SF1's 22 65.128 -> 65.151 G
+(+0.04%) with every hash equal; none of the 22 runs with workers off, and q13 read -0.81% and
++0.26% in two holds of code it doesn't run.
+
+**Left.**
+1. **A HashAggregate over a table past the model's size loses its parts for every aggregate
+   once a row is updated**, counts too. Its groups come out in the hash table's order, which
+   follows the order the groups were first met in, the heap's; the spec is in sequence
+   (`seq`), never unordered, and the scan is refused its parts as above. It is the common
+   grouped plan. 1.2M rows of 1,000 groups, workers off, wall time before one UPDATE and
+   after: `count(*), sum(a)` 138-163 ms and 370-381; `max(a), min(b)` 316-318 and 521-793.
+   In exact counts (BENCH): `count(*), sum(a)` 1.304 G loaded once and 3.846 with one row in
+   100,000 updated (x2.95), `max(a), min(id)` 1.632 and 4.113, `max(a), min(b)` 2.081 and
+   4.675; with workers on 1.134 and 1.133, never refused. The profile of the updated count
+   (3.92 G): the scan's `next` 63.5%, of it rows made one at a time (`emit`, `full_row`,
+   `decode_row_need_spare`) 37.6% and their heap order (`next_heap_ordered`: a pass that
+   ranks every row by the estimate, then the merge) 25.2%; the aggregation's turn a row
+   about 17%. So a quarter is the order and the rest is that ordered rows take the row
+   path. Two ways were sent to the coordinator, both in `scan.rs` / `heaporder.rs` (agent
+   352) and `sizing.rs` (agent 351): (A) a fill that streams the heap-ordered rows into the
+   inline parts, both passes kept (estimated 3.85 -> 2.2 G); (B) no ranking pass, chunks as
+   stored with each key probed in `EstHeap::moved` and the moved rows put back at their
+   TIDs' places, as `DisplacedFill` does for a modelled heap from `sizing::
+   displaced_inserts` (estimated 1.5 G; the estimate keeps the moved versions' TIDs by a
+   hash of their keys, not the keys). Neither changes the rows' order. The coordinator
+   took (A) first, agent 362's to build with agent 352's word on its lines (given), and it
+   came out smaller: the gate hands `est_displaced`'s list (the rows outside the longest
+   run of rising places, from one pass of `sizing::estimated_rank`, with their anchors'
+   keys from a second) to the `DisplacedFill` route as it is; nothing in `heaporder.rs`,
+   `parscan.rs` or `sizing.rs`. Written, not yet built. (B) after it, the probe through
+   agent 351.
+2. **A GroupAggregate with a min / max over a string is pre-sorted whole.**
+   `agg::order_insensitive` has an integer's, a date's, a timestamp's, an oid's and a
+   boolean's min / max, and no string's: the same grouping takes 769-1,052 ms where
+   `count(*), sum(a)` takes 110-115 (same table, before any update, `enable_hashagg = off`).
+   A string in its bytes' order (the C collation, bytea) belongs there; a collated text
+   column doesn't. Third in the coordinator's order, after the ungrouped direct path.
+3. A grouped min / max in parts where its groups are few, should a plan ever give that
+   shape (see above): by rows a group met, not by the plan.
+4. From round 39: bpchar's min / max in batches, a min / max over a column added after the
+   rows, a grouping by a computed key with a min / max; `Partials::row` in one pass, q1's
+   `pack_bytes1`, the walk in `Pre::decode`.
+
 ## Sorts and groupings, round 39: min / max over a string in the batch path; a serial scan's min / max after an UPDATE (`cand/a362-32`, agent 362)
 
 `cand/a362-32`: one code commit and this section; BENCH "Sorts and groupings, round 39" has
@@ -32507,7 +32832,8 @@ golden; the base build gives the same output; both reported).
    the executor). The golden has no ORDER BY over a grouping for this reason.
 2. EXPLAIN ANALYZE of a HashAggregate with `string_agg`: `Memory Usage: 393kB` on 18.6, 57kB
    here (the aggregates' growing states aren't counted); and where the pre-sort runs, the
-   Sort's `Memory: 1935kB` against 1641kB. Agent 362's next item.
+   Sort's `Memory: 1935kB` against 1641kB. (The Memory Usage: round 37, `cand/a362-30`.
+   The Sort's `Memory:` figure: agent 361's, `cand/a361-25`.)
 
 **Measured** (BENCH; plain dist b36 = origin `782bf8095c`, n36 = the change on it): the
 100,000 groups 2.105 -> 1.431 G (-32.0%; PostgreSQL 1.410, pgrust 0.604: 2.37x, 3.49x after
