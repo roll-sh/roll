@@ -612,7 +612,9 @@ export const ThreadCard = memo(function ThreadCard({
   // A fork or subagent of it failed: so did this card's work, whatever its own run says.
   const childFailed = inside?.find((r) => r.status === "error");
   // The card doesn't load runs: the thread record says whether its newest run left a plan (T3's sidebar "Plan ready").
-  let pill = threadPill(thread, pending, lastRun, thread.plan_ready && thread.interaction_mode === "plan");
+  // Its machine went away mid-work: nothing moves until it's back, so it isn't framed as working.
+  const offline = isBusy(thread.status) && thread.archived_at === null && !!machine && !reachable(machine);
+  let pill = threadPill(thread, pending, lastRun, thread.plan_ready && thread.interaction_mode === "plan", offline);
   if (childFailed && (!pill || pill.tone === "ok")) pill = { label: `${childFailed.kind === "fork" ? "Fork" : "Subagent"} failed`, tone: "danger", pulse: false };
   // In a Done section the header says it: the cards show when instead of a green each.
   if (section === "done" && pill?.tone === "ok") pill = null;
@@ -622,7 +624,7 @@ export const ThreadCard = memo(function ThreadCard({
   const origin = useThreadOrigin(thread.id);
   // Its frame says what needs you, works or failed (and keeps saying it at any zoom); done is the
   // pill's alone (a green frame and a green "Completed" said it twice).
-  const tone = thread.status === "error" || childFailed ? "error" : pending.length ? "waiting" : isBusy(thread.status) ? "busy" : thread.archived_at ? "muted" : undefined;
+  const tone = thread.status === "error" || childFailed ? "error" : offline ? "muted" : pending.length ? "waiting" : isBusy(thread.status) ? "busy" : thread.archived_at ? "muted" : undefined;
   // A fork on its own card (what it came from isn't on the canvas): it says so first.
   const forkOf = thread.lineage?.relation === "fork" ? (client.data.threads.get(thread.lineage.parent)?.value.title ?? "a settled thread") : null;
   // Waiting on you: what it asks (the pill says that it waits). Failed: why, unless that only says

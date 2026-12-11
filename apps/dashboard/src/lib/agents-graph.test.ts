@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { collapseUnused, deriveGraph, foldQuiet, groupByStatus, keyOf, rolling, SHOWN_THREADS } from "./agents-graph";
 import { arrange, bounds, dropIndex, fitPlan, fitView, fitZoom, layoutCanvas, mergeOrder, moveTo, nextCard, NO_WRAPS, planWraps, roomFor, ROOTS, withOrder, zoomAt, type Level, type Point, type Rect, type Room, type Size, type Wraps } from "./agents-layout";
-import { applyEvents, emptyData, follow } from "./agents-store";
+import { applyEvents, emptyData, follow, stranded } from "./agents-store";
+import { inbox } from "./agents-inbox";
+import { threadPill } from "@/components/agents/thread-status";
 import { approval, ev, machine, node, project, run, terminal, thread } from "@/test/agents";
 import { EMPTY_INBOX, type Thread } from "./agents-api";
 
@@ -100,6 +102,16 @@ describe("agents graph", () => {
     const r = rolling(sample());
     expect(r.busy.map((t) => t.id)).toEqual(["thr_1"]);
     expect(r.requests.map((q) => q.id)).toEqual(["req_1"]);
+  });
+
+  /** A machine that goes away mid-run leaves its thread saying "running" until it's back: it isn't
+   *  counted as working or waiting on you, and every place that says a thread's state says offline. */
+  it("doesn't count a thread whose machine went offline mid-work", () => {
+    const d = applyEvents(sample(), [{ type: "machine", cursor: 15, machine: machine({ online: false }) }]);
+    expect(rolling(d)).toEqual({ busy: [], requests: [] });
+    const t = d.threads.get("thr_1")!.value;
+    expect(threadPill(t, [...d.requests.values()].map((r) => r.value), undefined, false, stranded(d, t.id))?.label).toBe("Offline · was working");
+    expect(inbox(d, 100).flatMap((g) => g.active).find((r) => r.thread.id === "thr_1")?.status).toBe("offline");
   });
 });
 
