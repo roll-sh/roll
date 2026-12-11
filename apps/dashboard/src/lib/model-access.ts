@@ -24,6 +24,7 @@
 
 import { GATEWAY_LIMITS, GATEWAY_PORT, reachable, type Command, type GatewayAccount, type GatewayPlan, type GatewaySettings, type GatewaySignin, type GatewaySigninStatus, type Machine, type MachineId, type ProviderId, type Reply, type SigninFlow, type SubscriptionProvider, type UpstreamKind } from "./agents-api";
 import type { AgentsClient } from "./agents-client";
+import type { GatewayApi } from "./agents-gateway-api";
 import { joinProviders } from "./agents-gateway";
 import { sealGatewaySignin } from "./agents-seal";
 import { smallestSize } from "./pool-host";
@@ -290,8 +291,8 @@ export interface ProviderAccounts {
   others: string[];
 }
 
-/** The gateway has something that serves it now (a signed-out account doesn't). */
-export const served = (p: ProviderAccounts) => p.key || p.others.length > 0 || p.accounts.some((a) => a.state !== "signed_out");
+/** The gateway has something that serves it now (a signed-out or paused account doesn't). */
+export const served = (p: ProviderAccounts) => p.key || p.others.length > 0 || p.accounts.some((a) => a.state !== "signed_out" && a.state !== "paused");
 
 /**
  * The gateway's accounts per provider: every provider in `MODEL_PROVIDERS`, whatever the host
@@ -364,3 +365,22 @@ export function gatewaySigninsOn(client: AgentsClient, host: Machine) {
 }
 
 export type GatewaySignins = ReturnType<typeof gatewaySigninsOn>;
+
+/** What a subscription's sign-in needs: the host's commands (`gatewaySigninsOn`), or the relay's routes (`gatewaySigninsAt`). */
+export type SigninDriver = Pick<GatewaySignins, "start" | "status" | "finish" | "cancel">;
+
+/**
+ * A person's own sign-ins on `owner`'s gateway, through the relay's routes ("Your model access"):
+ * the account is theirs. The pasted address is sealed here to the gateway's machine (`sealKey`).
+ */
+export function gatewaySigninsAt(api: GatewayApi, owner: string, sealKey: string | undefined, host: string): SigninDriver {
+  return {
+    start: (provider, flow) => api.signinStart(owner, provider, flow),
+    status: (id) => api.signinStatus(owner, id),
+    finish: async (id, pasted) => {
+      if (!sealKey) throw new Error(`${host} can't open sealed sign-ins: update roll there.`);
+      return api.signinFinish(owner, id, await sealGatewaySignin(sealKey, id, pasted));
+    },
+    cancel: async (id) => void (await api.signinCancel(owner, id)),
+  };
+}

@@ -2219,7 +2219,8 @@ export function createCodeApi(
       call<Billing>("PUT", `/v1/code/owners/${enc(owner)}/billing`, patch),
     usage: (owner: string, month?: string) => call<Usage>("GET", `/v1/code/owners/${enc(owner)}/usage${qs({ month })}`),
 
-    work: (repo: string, q: { state?: WorkState; label?: string } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs(q)}`),
+    /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
+    work: (repo: string, q: { state?: WorkState | string; label?: string; before?: number; q?: string; limit?: number } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>

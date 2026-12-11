@@ -84,6 +84,33 @@ describe("adding a project (one dialog)", () => {
     await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "web" } }));
   });
 
+  it("lists a roll project holding an org's repo and the org's repos under its name, cloning them as the org's", async () => {
+    const org = { owner: "roll", name: "roll", full_name: "roll/roll", description: null, visibility: "private" as const, updated_at: 3 };
+    const repoGroups = vi.fn(async () => [
+      { owner: "acme", org: false, repos },
+      { owner: "roll", org: true, repos: [org, { ...org, name: "site", full_name: "roll/site" }] },
+      { owner: "shut", org: true, repos: [], closed: "shut keeps its repos to its own machines." },
+    ]);
+    const projects = vi.fn(async () => [
+      { id: "prj_roll", name: "roll", icon: null, repos: ["roll/roll"] },
+      // A project of repos the viewer doesn't reach here isn't listed.
+      { id: "prj_theirs", name: "Theirs", icon: null, repos: ["someone/else"] },
+    ]);
+    const { h } = dialog({ services: { repos: vi.fn(async () => repos), repoGroups, projects } });
+    const list = within(sheet()).getByRole("list", { name: "Repos" });
+    await within(list).findByRole("button", { name: /^site/ });
+    expect(within(list).queryByRole("button", { name: /Theirs/ })).not.toBeInTheDocument();
+    expect(within(list).getByText("shut keeps its repos to its own machines.")).toBeInTheDocument();
+    // Searching an org's name finds its repos.
+    await userEvent.type(within(sheet()).getByRole("textbox", { name: "Find a repo" }), "roll/");
+    expect(within(list).getByRole("button", { name: /^site/ })).toBeInTheDocument();
+    expect(within(list).queryByRole("button", { name: /^web/ })).not.toBeInTheDocument();
+    await userEvent.clear(within(sheet()).getByRole("textbox", { name: "Find a repo" }));
+    // The project comes first; with one repo, picking it clones that repo.
+    await userEvent.click(within(list).getAllByRole("button", { name: /^roll/ })[0]);
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "roll", repo: "roll" } }));
+  });
+
   it("clones one of the owner's repos with its steps shown, retrying with the same command id", async () => {
     let attempts = 0;
     const { h } = dialog({

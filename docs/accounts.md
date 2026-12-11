@@ -52,7 +52,8 @@ invites(id TEXT PRIMARY KEY,             -- inv_…
         token_hash TEXT NOT NULL UNIQUE, -- sha256 of the token
         email TEXT NOT NULL, admin INTEGER NOT NULL, handle TEXT,
         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-        used_at INTEGER, used_by TEXT)
+        used_at INTEGER, used_by TEXT,
+        claim_owner_id TEXT)             -- the roll code owner its account holds ("Claiming an owner")
 sessions(token_hash TEXT PRIMARY KEY,    -- sha256 of the cookie's token
          id TEXT NOT NULL UNIQUE,        -- ses_…, what the API shows
          user_id TEXT NOT NULL,
@@ -232,6 +233,8 @@ Every user gets a roll code owner of kind `user` named after their handle, creat
 account is (or on the next sign-in if roll code was off on that node). The handle is the invite's
 `handle`, else the GitHub login, else the email's local part, made a valid owner name and made
 unique with `-2`, `-3`, … against users and roll code's owners. Handles don't change in phase 1.
+The one exception to a new owner is an invite that claims one ("Claiming an owner"): the account
+holds that existing owner instead. `users.code_owner_id` is unique: one account per owner.
 
 Workspace projects have an owner: the user who made them, or empty for those made with the
 operator token. A user who isn't an admin lists, reads and changes only their own; admins and the
@@ -288,6 +291,41 @@ parallel (to any node) can't get past a limit.
    (`Accounts::invite_for`). With the link, the dashboard passes its token as `invite`, which
    also fills in the address.
 3. The invite is used up in the same write that creates the user.
+
+### Claiming an owner
+
+The operator's token can make roll code owners and work in them (machines, sandboxes, the
+gateway, projects) with no account behind them. Bots, a chat with one and a person's own settings
+are a person's, and the token isn't one. An invite can make the person who signs in hold such an
+owner, so the operator becomes that person without losing what they made:
+
+1. An admin or the operator's token invites with `handle` naming an existing roll code owner of
+   kind `user` that no account holds (`roll accounts invite <email> --admin --handle <owner>`;
+   "Sign in as yourself" on the dashboard, below). The invite says `claims: true` and keeps the
+   owner's id (`invites.claim_owner_id`). A handle that names no owner is a new owner's name, as
+   before. Refused with 409 when the name is an org's (`owner_org`), an account holds it
+   (`owner_held`), or the account holding it is turned off or deleted (`owner_suspended`). A
+   session making one needs sudo mode, as making an admin does, and every other admin gets an
+   alert ("an invite that claims the roll code owner …").
+2. When a sign-in proves the invite's email (any way an invite is used), the account is created
+   with that owner as its `code_owner_id` and its handle as the account's, in the write that uses
+   the invite up, which checks again that no account holds it (409 `owner_held`; and
+   `owner_changed` when roll code's owner by that name is no longer the one the invite named).
+   No new owner is made. The audit log's `user.create` says `via: "invite"` and `owner: {id, name}`.
+3. From then on the owner is that person's like any account's: sessions, `SignedIn.code_owner`,
+   roll code's caller, offboarding (turning the account off cuts the owner off: its tokens and
+   machine links end, the ones the operator made too) and deletion all go by `code_owner_id`.
+   Handles don't change in phase 1, so there's no rename to follow.
+
+Only the admin routes make an invite, and only an invite claims: SSO's provisioning, SCIM and
+joining by domain always make a new owner.
+
+The dashboard: while the browser holds the operator's token and nobody is signed in, the
+sidebar's Bots spot says "Bots are a person's. Sign in as yourself, you stay admin.", and the
+account menu has "Sign in as yourself". Both open `/dashboard/people?yourself=1`: an email, the
+handle of the owner being worked as (offered while no account holds it), admin as now; it makes
+the claiming invite, drops the operator's token from the browser and signs in with GitHub (or the
+invite's sign-in page when GitHub isn't set up).
 
 ### Email link or code
 
@@ -374,6 +412,7 @@ While roll is tested inside one company, only its addresses have accounts that w
 | `email_first` | the address's domain is open to join, but this provider doesn't prove the address is theirs today: sign in by email first |
 | `invite_email` | the invite is for another email address |
 | `invite_invalid` | the invite is used, revoked or expired |
+| `owner_held`, `owner_changed` | the invite claims a roll code owner an account holds now, or one that changed ("Claiming an owner") |
 | `link_required` | an account has this email: sign in another way, then link the provider in settings |
 | `linked_elsewhere` | (linking) this identity belongs to another account |
 | `disabled` | the account is disabled |
@@ -828,7 +867,7 @@ log and People. The admin who made it isn't mailed. A stolen admin session that 
 account an admin, or quietly turns enforcement off, is seen at once.
 
 - Someone made an admin, or no longer one; an admin's account turned off; an invite that makes an
-  admin.
+  admin or claims a roll code owner.
 - The sign-in policy (`PUT /policy`: second factor, idle timeout, passkeys), allowed networks,
   hardware keys only, who can sign in (`PUT /domain-policy`).
 - An SSO connection added, removed or changed (enforcement, provisioning, domains, its client
@@ -995,7 +1034,7 @@ type Session = { id: string; created_at: number; seen_at: number; expires_at: nu
                  user_agent: string; current: boolean };
 type Invite = { id: string; email: string; admin: boolean; handle: string | null;
                 created_by: string; created_at: number; expires_at: number;
-                used_at: number | null; used_by: string | null };
+                used_at: number | null; used_by: string | null; claims: boolean };
 type SignedIn = { status: "signed_in"; user: User; session: Session; csrf: string };
 type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; csrf: string };
 ```
@@ -1009,7 +1048,7 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 | `POST /v1/accounts/invites/peek` | `{token}` | `{email, expires_at}`; 404 for a used, revoked, expired or unknown invite |
 | `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
 | `POST /v1/accounts/email/link` | `{link, confirm?}` | 200 `SignedIn & {return_to}` or `MfaRequired`, with `Set-Cookie`; 200 `{status: "confirm", email}` in a browser that didn't ask for the mail, until `confirm: true`; 400 `{code: "bad_link"}`; 403 `{code: "disabled"}` |
-| `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}` |
+| `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}`; 409 `{code: "owner_held"}` or `owner_changed` (an invite that claims an owner, "Claiming an owner") |
 | `POST /v1/accounts/oauth/{provider}/start` | `{intent?: "signin" \| "link", invite?, return_to?}` | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "invite_invalid"}`; 404 provider not configured; `link` needs a session (401) |
 | `GET /v1/accounts/oauth/{provider}/callback` | query `code`, `state` (or `error`) | 303 to the dashboard, see above |
 | `GET /v1/accounts/oauth/{provider}/visit` | query `r` (a product's request), `orgs=1`? | 303 to the provider, with the browser-binding cookie; see "Visitors" |
@@ -1075,7 +1114,7 @@ same callback; on success it redirects to `return_to` (default `/dashboard/accou
 | `GET /v1/accounts/reset-requests` | | `ResetRequest[]`: `{id, user, email, handle, reason, ip, user_agent, created_at, state, decided_by, decided_at}`, pending first |
 | `POST /v1/accounts/reset-requests/{id}/approve` | | `ResetRequest`: TOTP and recovery codes gone (sudo mode; 403 `own_request` for your own; 409 decided) |
 | `POST /v1/accounts/reset-requests/{id}/deny` | | `ResetRequest` (sudo mode) |
-| `POST /v1/accounts/invites` | `{email, admin?, handle?}` | 201 `Invite & {token, url}` (the token is shown once, and mailed when mail is on); 403 `{code: "domain_not_allowed"}`; 409 an account has the email |
+| `POST /v1/accounts/invites` | `{email, admin?, handle?}` | 201 `Invite & {token, url}` (the token is shown once, and mailed when mail is on; `claims` when `handle` names a person's roll code owner no account holds, "Claiming an owner": sudo mode, as `admin` is); 403 `{code: "domain_not_allowed"}`; 409 an account has the email, or `{code}` `owner_org`, `owner_held`, `owner_suspended` |
 | `GET /v1/accounts/invites` | | `Invite[]`, newest first |
 | `DELETE /v1/accounts/invites/{id}` | | 204 (unused invites only; 409 once used) |
 | `POST /v1/accounts/invites/{id}/resend` | | `Invite` with a fresh `token` and `url`, valid another 7 days, mailed again; the old link stops at once, and so do sign-ins already begun with it (sudo mode for an invite that makes an admin); 409 used, or the address has an account now |

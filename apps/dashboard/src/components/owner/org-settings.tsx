@@ -470,8 +470,9 @@ const REPO_ABOUT: Record<BaseRepoPermission, string> = {
 function BasePermissions({ org, onChanged }: { org: Org; onChanged: () => void }) {
   const [repo, setRepo] = useState<BaseRepoPermission>(org.base_repo_permission);
   const [project, setProject] = useState<BaseProjectRole>(org.base_project_role);
+  const [machines, setMachines] = useState<"on" | "off">(org.member_machines === false ? "off" : "on");
   const { busy, error, run } = useAction(async () => onChanged());
-  const changed = repo !== org.base_repo_permission || project !== org.base_project_role;
+  const changed = repo !== org.base_repo_permission || project !== org.base_project_role || (machines === "on") !== (org.member_machines !== false);
   return (
     <Section id="base" title="Base permissions" lead="What every member can do, read on every request: a change counts at once.">
       <div className="space-y-4 rounded-xl border border-line bg-panel p-5">
@@ -481,8 +482,25 @@ function BasePermissions({ org, onChanged }: { org: Org; onChanged: () => void }
         <Field label="Projects" hint={project === "none" ? "Members see only projects they're added to." : `Members are ${project === "admin" ? "an admin" : `a ${project}`} on every project.`}>
           <Segmented value={project} options={BASE_PROJECT_ROLES.map((v) => ({ label: v, value: v }))} onChange={setProject} />
         </Field>
+        <Field
+          label="Members' own machines"
+          hint={
+            machines === "on"
+              ? "Members' own laptops and sandboxes can clone the org's repositories and publish to them, as far as each member reaches them."
+              : `Only ${org.name}'s own machines and sandboxes work on its repositories.`
+          }
+        >
+          <Segmented
+            value={machines}
+            options={[
+              { label: "allowed", value: "on" },
+              { label: "org's machines only", value: "off" },
+            ]}
+            onChange={setMachines}
+          />
+        </Field>
         <div className="flex justify-end">
-          <button type="button" className={primary} disabled={!changed || busy !== null} onClick={() => void run("base", () => orgsApi.update(org.id, { base_repo_permission: repo, base_project_role: project }))}>
+          <button type="button" className={primary} disabled={!changed || busy !== null} onClick={() => void run("base", () => orgsApi.update(org.id, { base_repo_permission: repo, base_project_role: project, member_machines: machines === "on" }))}>
             {busy ? "Saving…" : "Save permissions"}
           </button>
         </div>

@@ -5,7 +5,7 @@
 //! code) is memory only and wiped when it ends.
 
 use super::providers::{self, Polled, Started};
-use super::{Accounts, oauth};
+use super::oauth;
 use crate::{Gateway, Secret, now_ms};
 use agent_proto::{GatewaySignin, GatewaySigninStatus, SigninFlow, SigninState, SubscriptionProvider as P};
 use std::collections::HashMap;
@@ -31,6 +31,8 @@ pub enum SigninError {
 
 struct Session {
     provider: P,
+    /// Who it's for (a roll user id): the account it makes is theirs.
+    added_by: Option<String>,
     expires_at: u64,
     state: SigninState,
     account: Option<String>,
@@ -44,7 +46,7 @@ struct Session {
 
 impl Session {
     fn status(&self, id: &str) -> GatewaySigninStatus {
-        GatewaySigninStatus { id: id.to_string(), state: self.state, account: self.account.clone(), error: self.error.clone() }
+        GatewaySigninStatus { id: id.to_string(), state: self.state, account: self.account.clone(), error: self.error.clone(), added_by: self.added_by.clone() }
     }
 
     fn end(&mut self, state: SigninState, account: Option<String>, error: Option<String>, now: u64) {
@@ -87,8 +89,9 @@ impl Signins {
 }
 
 impl Gateway {
-    /// Starts signing an account of `provider` in (`flow`: its default when unset).
-    pub async fn signin_start(&self, provider: P, flow: Option<SigninFlow>) -> Result<GatewaySignin, SigninError> {
+    /// Starts signing an account of `provider` in (`flow`: its default when unset), for `added_by`
+    /// (a roll user id).
+    pub async fn signin_start(&self, provider: P, flow: Option<SigninFlow>, added_by: Option<String>) -> Result<GatewaySignin, SigninError> {
         let flow = flow.unwrap_or(provider.flows()[0]);
         if !provider.flows().contains(&flow) {
             return Err(SigninError::Invalid(format!("{} signs in with a {}", provider.label(), if provider.flows()[0] == SigninFlow::Device { "device code" } else { "browser" })));
@@ -108,13 +111,13 @@ impl Gateway {
             Started::Browser { url, verifier, state } => {
                 let expires_at = now + BROWSER_WAIT;
                 let answer = GatewaySignin { id: id.clone(), provider, flow, url, code: None, expires_at };
-                (answer, Session { provider, expires_at, state: SigninState::Waiting, account: None, error: None, browser: Some((verifier, state)), task: None, finished_at: None })
+                (answer, Session { provider, added_by, expires_at, state: SigninState::Waiting, account: None, error: None, browser: Some((verifier, state)), task: None, finished_at: None })
             }
             Started::Device { url, code, poll, expires_in, interval } => {
                 let expires_at = now + expires_in * 1000;
                 let answer = GatewaySignin { id: id.clone(), provider, flow, url, code: Some(code), expires_at };
-                let task = spawn_poll(Arc::downgrade(&self.inner), id.clone(), provider, poll, interval, expires_at);
-                (answer, Session { provider, expires_at, state: SigninState::Waiting, account: None, error: None, browser: None, task: Some(task), finished_at: None })
+                let task = spawn_poll(Arc::downgrade(&self.inner), id.clone(), provider, added_by.clone(), poll, interval, expires_at);
+                (answer, Session { provider, added_by, expires_at, state: SigninState::Waiting, account: None, error: None, browser: None, task: Some(task), finished_at: None })
             }
         };
         self.inner.signins.map.lock().unwrap().insert(id, session);
@@ -124,7 +127,7 @@ impl Gateway {
     /// Finishes a browser sign-in with what the person pasted (opened from its sealed box by the
     /// daemon): exchanges the code and stores the account.
     pub async fn signin_finish(&self, id: &str, pasted: &Secret) -> Result<GatewaySigninStatus, SigninError> {
-        let (provider, verifier, state) = {
+        let (provider, verifier, state, added_by) = {
             let mut map = self.inner.signins.map.lock().unwrap();
             Signins::tidy(&mut map, now_ms());
             let s = map.get_mut(id).ok_or(SigninError::NotFound)?;
@@ -134,7 +137,7 @@ impl Gateway {
             let Some((verifier, state)) = s.browser.clone() else {
                 return Err(SigninError::Invalid("a device sign-in finishes on its own: ask its status".into()));
             };
-            (s.provider, verifier, state)
+            (s.provider, verifier, state, s.added_by.clone())
         };
         let (code, pasted_state) = oauth::parse_pasted(pasted.expose()).map_err(SigninError::Invalid)?;
         if pasted_state.as_deref().is_some_and(|s| s != state) {
@@ -143,7 +146,7 @@ impl Gateway {
         let result = providers::finish_browser(&self.inner.net, &self.hosts(), provider, &code, &state, &verifier).await;
         let now = now_ms();
         let outcome = match result {
-            Ok(signed) => self.inner.accounts.add(provider, signed, now).map_err(|e| format!("{e:#}")),
+            Ok(signed) => self.inner.accounts.add(provider, signed, now, added_by).map_err(|e| format!("{e:#}")),
             Err(e) => Err(e),
         };
         let mut map = self.inner.signins.map.lock().unwrap();
@@ -177,7 +180,7 @@ impl Gateway {
     }
 }
 
-fn spawn_poll(inner: Weak<crate::Inner>, id: String, provider: P, poll: providers::Poll, interval: u64, expires_at: u64) -> tokio::task::AbortHandle {
+fn spawn_poll(inner: Weak<crate::Inner>, id: String, provider: P, added_by: Option<String>, poll: providers::Poll, interval: u64, expires_at: u64) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let mut wait = Duration::from_secs(interval.max(1));
         loop {
@@ -192,7 +195,7 @@ fn spawn_poll(inner: Weak<crate::Inner>, id: String, provider: P, poll: provider
                 Polled::Pending => {}
                 Polled::SlowDown => wait += Duration::from_secs(5),
                 Polled::Done(signed) => {
-                    let done = add(&inner.accounts, provider, *signed);
+                    let done = inner.accounts.add(provider, *signed, now_ms(), added_by).map_err(|e| format!("{e:#}"));
                     match done {
                         Ok(account) => finish(&inner.signins, &id, SigninState::Done, Some(account), None),
                         Err(e) => finish(&inner.signins, &id, SigninState::Failed, None, Some(e)),
@@ -207,10 +210,6 @@ fn spawn_poll(inner: Weak<crate::Inner>, id: String, provider: P, poll: provider
         }
     })
     .abort_handle()
-}
-
-fn add(accounts: &Accounts, provider: P, signed: providers::Signed) -> Result<String, String> {
-    accounts.add(provider, signed, now_ms()).map_err(|e| format!("{e:#}"))
 }
 
 fn finish(signins: &Signins, id: &str, state: SigninState, account: Option<String>, error: Option<String>) {

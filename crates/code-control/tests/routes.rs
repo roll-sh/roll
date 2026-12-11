@@ -1082,6 +1082,9 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     let to = json!({ "to": host });
     let public = json!({ "on": true });
     let key = json!({ "name": "laptop", "seal_key": "A".repeat(43) });
+    let signin = json!({ "provider": "claude" });
+    let paste = json!({ "sealed": { "v": 1, "epk": "E".repeat(43), "nonce": "N".repeat(16), "ct": "C".repeat(48) } });
+    let pause = json!({ "paused": true });
     let routes = [
         ("GET", base.to_string(), None),
         ("PUT", base.to_string(), Some(&plan)),
@@ -1092,10 +1095,20 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
         ("PUT", format!("{base}/public"), Some(&public)),
         ("POST", format!("{base}/keys"), Some(&key)),
         ("DELETE", format!("{base}/keys/gwc_0000000000000001"), None),
+        ("GET", format!("{base}/me"), None),
+        ("POST", format!("{base}/signins"), Some(&signin)),
+        ("GET", format!("{base}/signins/gws_1"), None),
+        ("DELETE", format!("{base}/signins/gws_1"), None),
+        ("POST", format!("{base}/signins/gws_1/finish"), Some(&paste)),
+        ("PATCH", format!("{base}/accounts/gwa_1"), Some(&pause)),
+        ("DELETE", format!("{base}/accounts/gwa_1"), None),
     ];
     let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
     for (who, token, want) in [("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
         for (m, p, body) in &routes {
+            // Someone who left the org still acts on an account they connected: to anyone signed
+            // in outside it, an account they didn't connect is a 404.
+            let want = if who == "another owner" && p.contains("/accounts/") { NOT_FOUND } else { want };
             assert_eq!(call(a, m, p, *body, token).await, want, "{who}: {m} {p}");
         }
     }
@@ -1107,12 +1120,14 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     // The owner: nothing set up reads as null and is a 404 to change; then the plan, a join (the
     // host has no link: 409, it never said its seal key), a member that isn't one, and the plan removed.
     assert_eq!(a.req("GET", base, None, acme).await, (OK, serde_json::Value::Null));
+    assert_eq!(call(a, "GET", &format!("{base}/me"), None, acme).await, NOT_FOUND, "no gateway: no page");
     // (A roll that serves no public addresses says so first: 409 below.)
     for (m, p, body) in routes.iter().filter(|(m, p, _)| *m != "PUT" && *m != "GET" && !p.ends_with("/keys")) {
         assert_eq!(call(a, m, p, *body, acme).await, NOT_FOUND, "owner: {m} {p}");
     }
     assert_eq!(call(a, "PUT", base, Some(&plan), acme).await, OK);
     assert_eq!(call(a, "GET", base, None, acme).await, OK);
+    assert_eq!(call(a, "GET", &format!("{base}/me"), None, acme).await, OK, "its host away: the page, not live");
     assert_eq!(call(a, "POST", &format!("{base}/members"), Some(&join), acme).await, StatusCode::CONFLICT);
     assert_eq!(call(a, "DELETE", &format!("{base}/members/{host}"), None, acme).await, NOT_FOUND);
     assert_eq!(call(a, "POST", &format!("{base}/move"), Some(&to), acme).await, StatusCode::BAD_REQUEST, "the gateway runs there already");
@@ -1304,7 +1319,7 @@ async fn agent_grants_follow_the_auth_matrix() {
     let priv_id = a.req("GET", "/v1/code/repos/acme/priv", None, Some(ADMIN)).await.1["id"].as_str().unwrap().to_string();
     let expired = "rlg_0000000000000000000000000000000000000000000000ff";
     let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(expired.as_bytes()));
-    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None).unwrap();
+    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None, None).unwrap();
     for t in [expired, "rlg_nope"] {
         assert_eq!(git_refs(a, "priv", "git-upload-pack", t).await, UNAUTHORIZED, "{t}");
     }

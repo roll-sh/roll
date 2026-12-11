@@ -77,7 +77,7 @@ export function EditableTitle({ value, canEdit, onSave, children }: { value: str
 }
 
 /** A description in Markdown, with an Edit for its writers: the text as typed while editing. */
-export function EditableBody({ value, canEdit, onSave, className = "" }: { value: string; canEdit: boolean; onSave: (body: string) => Promise<unknown>; className?: string }) {
+export function EditableBody({ value, canEdit, onSave, className = "", repo }: { value: string; canEdit: boolean; onSave: (body: string) => Promise<unknown>; className?: string; /** Links `#N` in it to the repo's issue or pull request. */ repo?: string }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(value);
   const [busy, setBusy] = useState(false);
@@ -85,7 +85,7 @@ export function EditableBody({ value, canEdit, onSave, className = "" }: { value
   if (!editing)
     return (
       <div className="group/body relative">
-        {value.trim() ? <Markdown source={value} className={className} /> : <p className="text-[13px] text-subtle">No description.</p>}
+        {value.trim() ? <Markdown source={value} className={className} repo={repo} /> : <p className="text-[13px] text-subtle">No description.</p>}
         {canEdit && (
           <button type="button" aria-label="Edit the description" title="Edit the description" className={`${editBtn} absolute -top-1 -right-2`} onClick={() => (setText(value), setError(null), setEditing(true))}>
             <Pencil className="size-3.5" strokeWidth={1.5} />

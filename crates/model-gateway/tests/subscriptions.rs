@@ -91,7 +91,7 @@ async fn claude_signs_in_by_browser_and_is_renewed() {
     })
     .await;
     let g = gateway(P::Claude, &mock).await;
-    let started = g.gw.signin_start(P::Claude, None).await.unwrap();
+    let started = g.gw.signin_start(P::Claude, None, None).await.unwrap();
     assert_eq!(started.flow, SigninFlow::Browser);
     let url = url::Url::parse(&started.url).unwrap();
     let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
@@ -123,7 +123,7 @@ async fn claude_signs_in_by_browser_and_is_renewed() {
         assert!(!shown.contains(secret), "status shows {secret}");
     }
     // Signing the same account in again is the same account.
-    let again = g.gw.signin_start(P::Claude, None).await.unwrap();
+    let again = g.gw.signin_start(P::Claude, None, None).await.unwrap();
     let state = url::Url::parse(&again.url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
     assert_eq!(g.gw.signin_finish(&again.id, &Secret::new(format!("the-code#{state}"))).await.unwrap().state, SigninState::Done);
     assert_eq!(g.gw.accounts().len(), 1);
@@ -161,7 +161,7 @@ async fn codex_signs_in_by_device_and_a_messages_client_gets_its_collected_answe
     })
     .await;
     let g = gateway(P::Codex, &mock).await;
-    let started = g.gw.signin_start(P::Codex, None).await.unwrap();
+    let started = g.gw.signin_start(P::Codex, None, None).await.unwrap();
     assert_eq!((started.flow, started.code.as_deref()), (SigninFlow::Device, Some("ABCD-EFGH")));
     let done = finished(&g.gw, &started.id).await;
     assert_eq!(done.state, SigninState::Done, "{done:?}");
@@ -207,7 +207,7 @@ async fn copilot_signs_in_through_github_and_exchanges_for_its_token() {
     .await;
     *api.lock().unwrap() = mock.url("");
     let g = gateway(P::Copilot, &mock).await;
-    let started = g.gw.signin_start(P::Copilot, None).await.unwrap();
+    let started = g.gw.signin_start(P::Copilot, None, None).await.unwrap();
     assert_eq!(started.code.as_deref(), Some("WXYZ-1234"));
     assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
     assert_eq!(g.gw.accounts()[0].label.as_deref(), Some("ada"));
@@ -250,7 +250,7 @@ async fn kimi_signs_in_by_device_with_its_own_headers_and_is_renewed() {
     .await;
     *base.lock().unwrap() = mock.url("");
     let g = gateway(P::Kimi, &mock).await;
-    let started = g.gw.signin_start(P::Kimi, None).await.unwrap();
+    let started = g.gw.signin_start(P::Kimi, None, None).await.unwrap();
     assert!(started.url.ends_with("/device?code=KIMI-1"));
     assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
 
@@ -291,7 +291,7 @@ async fn xai_discovers_its_endpoints_then_signs_in_by_device() {
     .await;
     *base.lock().unwrap() = mock.url("");
     let g = gateway(P::Xai, &mock).await;
-    let started = g.gw.signin_start(P::Xai, None).await.unwrap();
+    let started = g.gw.signin_start(P::Xai, None, None).await.unwrap();
     assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
     assert_eq!(g.gw.accounts()[0].email.as_deref(), Some("ada@example.com"));
     let r = g.post("/v1/responses", &json!({ "model": "grok-4", "input": "hi" })).await;
@@ -321,7 +321,7 @@ async fn meta_signs_in_by_device_and_mints_its_key() {
     .await;
     *base.lock().unwrap() = mock.url("");
     let g = gateway(P::Meta, &mock).await;
-    let started = g.gw.signin_start(P::Meta, None).await.unwrap();
+    let started = g.gw.signin_start(P::Meta, None, None).await.unwrap();
     assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
     let mint = mock.seen().into_iter().find(|s| path(s) == "/muse-code/key").unwrap();
     assert_eq!(bearer(&mint), "dca-1");
@@ -366,7 +366,7 @@ fn google(answer: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> impl Fn
 }
 
 async fn sign_gemini(gw: &Gateway, code: &str) -> GatewaySigninStatus {
-    let s = gw.signin_start(P::GeminiCli, None).await.unwrap();
+    let s = gw.signin_start(P::GeminiCli, None, None).await.unwrap();
     assert_eq!(s.flow, SigninFlow::Browser);
     let u = url::Url::parse(&s.url).unwrap();
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
@@ -519,7 +519,7 @@ fn claude_accounts(limited: Arc<AtomicBool>) -> impl Fn(&Seen) -> Response + Sen
 }
 
 async fn sign_claude(gw: &Gateway, code: &str) {
-    let s = gw.signin_start(P::Claude, Some(SigninFlow::Browser)).await.unwrap();
+    let s = gw.signin_start(P::Claude, Some(SigninFlow::Browser), None).await.unwrap();
     let state = url::Url::parse(&s.url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
     assert_eq!(gw.signin_finish(&s.id, &Secret::new(format!("{code}#{state}"))).await.unwrap().state, SigninState::Done);
 }
@@ -554,6 +554,28 @@ async fn a_429_moves_the_request_to_the_next_account() {
     assert_eq!(r.status(), 429, "every account is rate limited");
     assert!(r.headers().get("retry-after").is_some());
     assert!(g.gw.accounts().iter().all(|a| a.state == AccountState::Cooling));
+}
+
+/// A paused account (its person's, "Your model access") takes no request and stays signed in;
+/// resumed, it's in the turn again.
+#[tokio::test]
+async fn a_paused_account_takes_no_requests() {
+    let mock = Mock::start(claude_accounts(Arc::new(AtomicBool::new(false)))).await;
+    let g = gateway(P::Claude, &mock).await;
+    sign_claude(&g.gw, "2").await;
+    sign_claude(&g.gw, "3").await;
+    let paused = g.gw.accounts()[0].id.clone();
+    assert!(g.gw.pause_account(&paused, true).await.unwrap());
+    for _ in 0..3 {
+        assert_eq!(g.post("/v1/messages", &messages("claude-sonnet-4-5", false)).await.status(), 200);
+    }
+    let used: Vec<Option<String>> = g.logged(3).await.iter().flat_map(|l| l.attempts.iter().map(|a| a.account.clone())).collect();
+    assert!(used.iter().all(|a| a.as_deref().is_some_and(|a| a != paused)), "{used:?}");
+    let state = |gw: &Gateway| gw.accounts().into_iter().find(|a| a.id == paused).unwrap().state;
+    assert_eq!(state(&g.gw), AccountState::Paused);
+    assert!(g.gw.pause_account(&paused, false).await.unwrap());
+    assert_eq!(state(&g.gw), AccountState::Ready);
+    assert!(!g.gw.pause_account("gwa_nope", true).await.unwrap());
 }
 
 /// A renewal the provider refuses signs the account out (kept across a restart), and the
@@ -623,7 +645,7 @@ fn antigravity(answer: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> im
 }
 
 async fn sign_antigravity(gw: &Gateway, code: &str) -> GatewaySigninStatus {
-    let s = gw.signin_start(P::Antigravity, None).await.unwrap();
+    let s = gw.signin_start(P::Antigravity, None, None).await.unwrap();
     assert_eq!(s.flow, SigninFlow::Browser);
     let q: HashMap<String, String> = url::Url::parse(&s.url).unwrap().query_pairs().into_owned().collect();
     assert!(q["client_id"].starts_with("1071006060591-") && q["scope"].contains("auth/aicode"), "the IDE's sign-in");
@@ -738,7 +760,7 @@ async fn devin_signs_in_as_devin_cli_and_a_rate_limit_moves_on() {
     .await;
     let g = gateway(P::Devin, &mock).await;
     for n in ["1", "2"] {
-        let s = g.gw.signin_start(P::Devin, None).await.unwrap();
+        let s = g.gw.signin_start(P::Devin, None, None).await.unwrap();
         let q: HashMap<String, String> = url::Url::parse(&s.url).unwrap().query_pairs().into_owned().collect();
         assert_eq!((q["cli_pkce_marker"].as_str(), q["code_challenge_method"].as_str()), ("1", "S256"));
         // The page shows a code; it's pasted back as it is.

@@ -467,7 +467,7 @@ async fn usage_and_cost_are_recorded_per_request() {
     assert!(whole.has_body);
     let body = g.gw.log_body(whole.seq).unwrap().unwrap();
     assert!(body.request.contains("\"hi\"") && body.response.contains("hello"));
-    let usage = g.gw.usage(0, u64::MAX / 2, UsageBy::Model, UsageBucket::Day).unwrap();
+    let usage = g.gw.usage(0, u64::MAX / 2, UsageBy::Model, UsageBucket::Day, &[]).unwrap();
     assert_eq!(usage.rows.iter().map(|r| r.requests).sum::<u64>(), 2);
     assert_eq!(usage.rows.iter().map(|r| r.input_tokens).sum::<u64>(), 1012);
 }
@@ -617,7 +617,7 @@ async fn a_keys_limits_hold_and_its_usage_is_its_own() {
     let mut a = upstream("a", UpstreamKind::Anthropic, &mock.url(""));
     a.models = vec!["claude-*".into(), "gpt-x".into()];
     let g = Gw::start(vec![a], vec![], &[("a", "sk-a")]).await;
-    let limits = agent_proto::KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(1000) };
+    let limits = agent_proto::KeyLimits { models: vec!["claude-*".into()], daily_tokens: Some(1000), ..Default::default() };
     let new = model_gateway::store::NewClient { name: "Ada's laptop".into(), public: true, limits, created_by: Some("usr_ada".into()), ..Default::default() };
     let (client, key, hash) = g.gw.issue_client_with(&new).unwrap();
     assert_eq!(hash, model_gateway::store::key_hash(key.expose()));
@@ -639,7 +639,7 @@ async fn a_keys_limits_hold_and_its_usage_is_its_own() {
     assert!(r.headers().get("retry-after").is_some());
     assert_eq!(mock.seen().iter().filter(|s| s.uri.ends_with("/messages")).count(), 1);
 
-    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day).unwrap();
+    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day, &[]).unwrap();
     assert!(report.rows.iter().any(|r| r.key == client.id && r.input_tokens == 600), "{:?}", report.rows);
     let seen = g.gw.clients().into_iter().find(|c| c.id == client.id).unwrap();
     assert_eq!(seen.tools, ["Claude Code"]);
@@ -707,8 +707,31 @@ async fn a_keys_daily_tokens_hold_in_parallel_and_for_streams_left_early() {
     assert!(left.error.as_deref().is_some_and(|e| e.contains("closed")), "{left:?}");
     assert_eq!(left.input_tokens, body.to_string().len() as u64 / 4);
     assert!(left.output_tokens >= 1, "{left:?}");
-    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day).unwrap();
+    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day, &[]).unwrap();
     assert!(report.rows.iter().any(|r| r.key == client.id && r.input_tokens > 0), "{:?}", report.rows);
+}
+
+/// A daily budget that's a person's (a member's keys) counts every key they made: a key revoked
+/// and made again doesn't start a fresh day, while a key of their own budget does.
+#[tokio::test]
+async fn a_persons_daily_tokens_outlive_their_revoked_key() {
+    let mock = Mock::start(|_| json(200, messages_answer("claude-x", 900, 0))).await;
+    let g = Gw::start(vec![upstream("a", UpstreamKind::Anthropic, &mock.url(""))], vec![], &[("a", "k")]).await;
+    let theirs = agent_proto::KeyLimits { daily_tokens: Some(1000), per_person: true, ..Default::default() };
+    let new = |limits: &agent_proto::KeyLimits| model_gateway::store::NewClient { name: "laptop".into(), public: true, limits: limits.clone(), created_by: Some("own_ada".into()), ..Default::default() };
+    let mut body = messages("claude-x", false);
+    body["max_tokens"] = json!(200);
+    let send = |key: String| g.http.post(g.url("/v1/messages")).bearer_auth(key).json(&body).send();
+    let (first, key, _) = g.gw.issue_client_with(&new(&theirs)).unwrap();
+    assert_eq!(send(key.expose().to_string()).await.unwrap().status(), 200);
+    g.logged(1).await;
+    g.gw.revoke_client(&first.id).unwrap();
+
+    let (_, again, _) = g.gw.issue_client_with(&new(&theirs)).unwrap();
+    assert_eq!(send(again.expose().to_string()).await.unwrap().status(), 429, "900 of the person's 1,000 are used");
+    let own = agent_proto::KeyLimits { per_person: false, ..theirs };
+    let (_, other, _) = g.gw.issue_client_with(&new(&own)).unwrap();
+    assert_eq!(send(other.expose().to_string()).await.unwrap().status(), 200, "a key's own budget is its own");
 }
 
 /// A route's targets may name other models (a wildcard's, an alias's): a key limited to some

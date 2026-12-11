@@ -824,12 +824,6 @@ async fn land(
 // ── changes ──
 
 #[derive(Deserialize)]
-struct StateQuery {
-    state: Option<String>,
-    label: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct ChangesQuery {
     /// One state or several, comma-separated (`open,queued,conflict`: what's in flight).
     state: Option<String>,
@@ -990,18 +984,43 @@ async fn delete_preview(State(code): S, caller: Caller, Path(id): Path<String>) 
 
 // ── work ──
 
+#[derive(Deserialize)]
+struct WorkQuery {
+    /// One state or several, comma-separated (`done,closed`: finished, newest first).
+    state: Option<String>,
+    label: Option<String>,
+    /// Only items numbered below this: the next page after one ending at it.
+    before: Option<i64>,
+    /// Only items whose title holds these words (any case).
+    q: Option<String>,
+    /// 1–500 (default 500).
+    limit: Option<usize>,
+}
+
 async fn list_work(
     State(code): S,
     caller: Caller,
     Path((owner, repo)): Path<(String, String)>,
-    Q(q): Q<StateQuery>,
+    Q(q): Q<WorkQuery>,
 ) -> Result<Json<Vec<WorkItem>>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let state = match q.state.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(WorkState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}")))?),
-        None => None,
-    };
-    let list = code.db.work_items(&r.id, state, q.label.as_deref().filter(|l| !l.is_empty()), 500)?;
+    let states = q
+        .state
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| WorkState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}"))))
+        .collect::<Result<Vec<_>>>()?;
+    if q.q.as_deref().is_some_and(|t| t.len() > 200) {
+        return Err(Error::Invalid("q is at most 200 bytes".into()));
+    }
+    let limit = q.limit.unwrap_or(500);
+    if !(1..=500).contains(&limit) {
+        return Err(Error::Invalid("limit is 1–500".into()));
+    }
+    let list = code.db.work_page(&r.id, &states, q.label.as_deref().filter(|l| !l.is_empty()), q.before, q.q.as_deref(), limit)?;
     Ok(Json(list.into_iter().map(|mut w| {
         w.repo = r.full_name();
         w

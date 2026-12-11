@@ -98,7 +98,7 @@ impl From<Error> for ScimError {
     fn from(e: Error) -> ScimError {
         match e {
             Error::NotFound(m) => ScimError(StatusCode::NOT_FOUND, None, m),
-            Error::Conflict(m) => ScimError(StatusCode::CONFLICT, Some("uniqueness"), m),
+            Error::Conflict(m) | Error::ConflictCode(m, _) => ScimError(StatusCode::CONFLICT, Some("uniqueness"), m),
             Error::BadRequest(m, _) => ScimError(StatusCode::BAD_REQUEST, Some("invalidValue"), m),
             Error::Forbidden(m, _) => ScimError(StatusCode::FORBIDDEN, None, m),
             Error::Unauthorized(m) => ScimError(StatusCode::UNAUTHORIZED, None, m),

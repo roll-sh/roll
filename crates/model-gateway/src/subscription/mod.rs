@@ -75,6 +75,8 @@ struct Health {
     refreshing: bool,
     /// A 401/403: renew before the next use.
     stale: bool,
+    /// Paused by whoever connected it (or someone who manages the gateway): never picked.
+    paused: bool,
 }
 
 /// One signed-in account.
@@ -85,6 +87,8 @@ pub(crate) struct Account {
     pub email: Option<String>,
     key: Option<String>,
     pub created_at: u64,
+    /// Who connected it (a roll user id).
+    pub added_by: Option<String>,
     tokens: tokio::sync::Mutex<Tokens>,
     health: Mutex<Health>,
 }
@@ -98,7 +102,7 @@ impl std::fmt::Debug for Account {
 impl Account {
     fn available(&self, now: u64) -> bool {
         let h = self.health.lock().unwrap();
-        h.signed_out.is_none() && h.cooling_until.is_none_or(|t| now >= t) && h.failed_until.is_none_or(|t| now >= t)
+        !h.paused && h.signed_out.is_none() && h.cooling_until.is_none_or(|t| now >= t) && h.failed_until.is_none_or(|t| now >= t)
     }
 
     fn info(&self, now: u64) -> GatewayAccount {
@@ -106,6 +110,8 @@ impl Account {
         let cooling = h.cooling_until.filter(|t| now < *t);
         let state = if h.signed_out.is_some() {
             AccountState::SignedOut
+        } else if h.paused {
+            AccountState::Paused
         } else if h.refreshing {
             AccountState::Refreshing
         } else if cooling.is_some() {
@@ -115,8 +121,18 @@ impl Account {
         } else {
             AccountState::Ready
         };
-        let error = h.signed_out.clone().or_else(|| if state == AccountState::Ready { None } else { h.last_error.clone() });
-        GatewayAccount { id: self.id.clone(), provider: self.provider, label: self.label.clone(), email: self.email.clone(), state, error, cooling_until: cooling, created_at: self.created_at }
+        let error = h.signed_out.clone().or_else(|| if matches!(state, AccountState::Ready | AccountState::Paused) { None } else { h.last_error.clone() });
+        GatewayAccount {
+            id: self.id.clone(),
+            provider: self.provider,
+            label: self.label.clone(),
+            email: self.email.clone(),
+            state,
+            error,
+            cooling_until: cooling,
+            created_at: self.created_at,
+            added_by: self.added_by.clone(),
+        }
     }
 }
 
@@ -130,6 +146,7 @@ pub(crate) struct Accounts {
 }
 
 fn stored(a: &Account, tokens: &Tokens, signed_out: Option<&str>) -> anyhow::Result<StoredAccount> {
+    let paused = a.health.lock().unwrap().paused;
     Ok(StoredAccount {
         id: a.id.clone(),
         provider: a.provider.id().to_string(),
@@ -139,6 +156,8 @@ fn stored(a: &Account, tokens: &Tokens, signed_out: Option<&str>) -> anyhow::Res
         created_at: a.created_at,
         signed_out: signed_out.map(str::to_string),
         tokens: Zeroizing::new(serde_json::to_string(tokens)?),
+        added_by: a.added_by.clone(),
+        paused,
     })
 }
 
@@ -164,8 +183,9 @@ impl Accounts {
                 email: s.email,
                 key: s.key,
                 created_at: s.created_at,
+                added_by: s.added_by,
                 tokens: tokio::sync::Mutex::new(tokens),
-                health: Mutex::new(Health { signed_out: s.signed_out, ..Default::default() }),
+                health: Mutex::new(Health { signed_out: s.signed_out, paused: s.paused, ..Default::default() }),
             }));
         }
         Ok(Accounts { store, list: RwLock::new(list), turn: Mutex::new(HashMap::new()), sessions: Mutex::new(HashMap::new()), changed: tokio::sync::watch::channel(0).0 })
@@ -183,9 +203,12 @@ impl Accounts {
         self.list.read().unwrap().iter().map(|a| a.info(now)).collect()
     }
 
-    /// Whether `p` has an account that isn't signed out.
+    /// Whether `p` has an account that isn't signed out or paused.
     pub fn signed_in(&self, p: P) -> bool {
-        self.list.read().unwrap().iter().any(|a| a.provider == p && a.health.lock().unwrap().signed_out.is_none())
+        self.list.read().unwrap().iter().any(|a| a.provider == p && {
+            let h = a.health.lock().unwrap();
+            h.signed_out.is_none() && !h.paused
+        })
     }
 
     /// `p`'s accounts a request may try now, in order: the session's own first, then by turns.
@@ -226,7 +249,7 @@ impl Accounts {
             .filter(|a| a.provider == p)
             .filter_map(|a| {
                 let h = a.health.lock().unwrap();
-                if h.signed_out.is_some() {
+                if h.signed_out.is_some() || h.paused {
                     return None;
                 }
                 [h.cooling_until, h.failed_until].into_iter().flatten().filter(|t| now < *t).max()
@@ -246,8 +269,9 @@ impl Accounts {
     }
 
     /// A finished sign-in: a new account, or an account signed in again (same provider and the
-    /// provider's own id for it). Its id.
-    pub fn add(&self, p: P, signed: Signed, now: u64) -> anyhow::Result<String> {
+    /// provider's own id for it: it stays whoever's it was, paused or not). Its id. `added_by`:
+    /// who it's for (a roll user id).
+    pub fn add(&self, p: P, signed: Signed, now: u64, added_by: Option<String>) -> anyhow::Result<String> {
         let Signed { tokens, who } = signed;
         let existing = who.key.as_ref().and_then(|k| self.list.read().unwrap().iter().find(|a| a.provider == p && a.key.as_ref() == Some(k)).cloned());
         let account = match existing {
@@ -258,8 +282,9 @@ impl Accounts {
                 email: who.email.or_else(|| old.email.clone()),
                 key: old.key.clone(),
                 created_at: old.created_at,
+                added_by: old.added_by.clone().or(added_by),
                 tokens: tokio::sync::Mutex::new(tokens),
-                health: Mutex::new(Health::default()),
+                health: Mutex::new(Health { paused: old.health.lock().unwrap().paused, ..Health::default() }),
             },
             None => {
                 if self.list.read().unwrap().len() >= MAX_ACCOUNTS {
@@ -272,6 +297,7 @@ impl Accounts {
                     email: who.email,
                     key: who.key,
                     created_at: now,
+                    added_by,
                     tokens: tokio::sync::Mutex::new(tokens),
                     health: Mutex::new(Health::default()),
                 }
@@ -292,6 +318,25 @@ impl Accounts {
         }
         self.bump();
         Ok(id)
+    }
+
+    /// Pauses an account (no request is sent to it; it stays signed in) or resumes it, kept across
+    /// restarts. `false`: no such account.
+    pub async fn pause(&self, id: &str, paused: bool) -> anyhow::Result<bool> {
+        let Some(a) = self.list.read().unwrap().iter().find(|a| a.id == id).cloned() else { return Ok(false) };
+        let tokens = a.tokens.lock().await;
+        let signed_out = {
+            let mut h = a.health.lock().unwrap();
+            h.paused = paused;
+            h.signed_out.clone()
+        };
+        self.store.account_put(&stored(&a, &tokens, signed_out.as_deref())?)?;
+        drop(tokens);
+        if paused {
+            self.sessions.lock().unwrap().retain(|_, (acc, _)| acc != id);
+        }
+        self.bump();
+        Ok(true)
     }
 
     pub fn remove(&self, id: &str) -> anyhow::Result<bool> {
@@ -425,6 +470,11 @@ impl Gateway {
     /// Signs an account out: its tokens are deleted. `false`: no such account.
     pub fn remove_account(&self, id: &str) -> anyhow::Result<bool> {
         self.inner.accounts.remove(id)
+    }
+
+    /// Pauses an account or resumes it. `false`: no such account.
+    pub async fn pause_account(&self, id: &str, paused: bool) -> anyhow::Result<bool> {
+        self.inner.accounts.pause(id, paused).await
     }
 
     /// Whether `p` has an account that isn't signed out.

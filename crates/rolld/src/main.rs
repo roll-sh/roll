@@ -887,10 +887,20 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
         c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone(), orgs: billing_orgs.clone() }), billing.clone());
-        let code = c.code.clone();
+        let (code, ws, accounts) = (c.code.clone(), workspace.clone(), people.accounts.clone());
         workspace.on_event(Box::new(move |e| {
             if e.action == "project.transfer" {
                 code.sandbox_project_moved(&e.project);
+            }
+            // Someone out of an org (removed, gone, or the org deleted): its model gateway stops
+            // taking their keys and pauses the accounts they connected (docs/code/gateway.md,
+            // "Leaving"). roll code asks whether they're still in it, so a demotion does nothing.
+            if let ("org.lost" | "org.remove" | "org.leave", Some(user)) = (e.action.as_str(), &e.subject)
+                && let Ok(org) = ws.org(roll_workspace::Scope::All, &e.project)
+                && let Some(org_owner) = org.code_owner
+                && let Some(person) = accounts.code_owner_id(user).map_err(|e| e.to_string())?
+            {
+                code.gateway_person_left(&org_owner, &person).map_err(|e| e.to_string())?;
             }
             Ok(())
         }));

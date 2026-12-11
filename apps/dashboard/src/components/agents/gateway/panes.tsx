@@ -52,7 +52,7 @@ const sumBy = (rows: readonly UsageRow[]) => {
 };
 
 /** A big number, its label over it and a line under it. */
-function Big({ label, value, line, mono = true, dot }: { label: string; value: string; line?: string; mono?: boolean; dot?: string }) {
+export function Big({ label, value, line, mono = true, dot }: { label: string; value: string; line?: string; mono?: boolean; dot?: string }) {
   return (
     <div className="min-w-0">
       <dt className="text-[12px] text-subtle">{label}</dt>
@@ -65,7 +65,7 @@ function Big({ label, value, line, mono = true, dot }: { label: string; value: s
   );
 }
 
-function Panel({ title, action, children, className }: { title?: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
+export function Panel({ title, action, children, className }: { title?: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
     <section aria-label={title} className={cn("rounded-xl border border-line-2 bg-panel inset-shadow-highlight", className)}>
       {title && (
@@ -80,7 +80,7 @@ function Panel({ title, action, children, className }: { title?: string; action?
 }
 
 /** A thin bar: `share` of it filled. */
-function Bar({ share, className, style }: { share: number; className?: string; style?: React.CSSProperties }) {
+export function Bar({ share, className, style }: { share: number; className?: string; style?: React.CSSProperties }) {
   return (
     <span className="relative block h-1 w-full overflow-hidden rounded-full bg-fg/[0.08]" aria-hidden>
       <span className={cn("absolute inset-y-0 left-0 rounded-full", className ?? "bg-muted")} style={{ width: `${Math.max(0, Math.min(1, share)) * 100}%`, ...style }} />
@@ -95,7 +95,7 @@ const days = (ms: number) => {
   return h >= 1 ? `${h} hour${h === 1 ? "" : "s"}` : "a few minutes";
 };
 
-const pct = (part: number, all: number) => (all > 0 && part > 0 ? `${((part / all) * 100).toFixed(part / all < 0.1 ? 1 : 0)}%` : "0%");
+export const pct = (part: number, all: number) => (all > 0 && part > 0 ? `${((part / all) * 100).toFixed(part / all < 0.1 ? 1 : 0)}%` : "0%");
 
 // ── Overview ──
 
@@ -339,7 +339,7 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
 }
 
 /** A model's maker's mark, when its name says who (`claude-*`, `gpt-*`, `gemini-*`); nothing otherwise. */
-function ModelMark({ model, className }: { model: string; className?: string }) {
+export function ModelMark({ model, className }: { model: string; className?: string }) {
   const Logo = modelLogo(model);
   return Logo ? <Logo className={cn("shrink-0", className)} aria-hidden /> : null;
 }
