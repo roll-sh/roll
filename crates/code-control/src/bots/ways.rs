@@ -213,7 +213,7 @@ impl Code {
                 && w.assignee_id.as_deref() != Some(to.as_str())
                 && to != by
             {
-                crate::inbox::put(c, to, "assigned", "work", &w.id, &r.id, by, None, t)?;
+                crate::inbox::put(c, to, "assigned", "work", &w.id, &r.id, by, None)?;
             }
             let Some(d) = &delegate else { return Ok((None, None, stop_kept)) };
             let new_id = d.as_ref().map(|b| b.id.clone());

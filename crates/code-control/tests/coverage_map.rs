@@ -66,6 +66,7 @@ const ROUTERS: [&str; 21] = [
     "crates/code-control/src/agents/linear/api.rs",
     "crates/code-control/src/agents/lookup/mod.rs",
     "crates/code-control/src/mcp.rs",
+    "crates/code-control/src/inbox.rs",
     "crates/code-git/src/server.rs",
 ];
 

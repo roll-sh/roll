@@ -50,7 +50,7 @@ export function CodeInbox() {
     const last = items?.[items.length - 1];
     if (!last) return;
     try {
-      const list = await codeApi.inbox({ all: done, before: last.updated_at, limit: PAGE });
+      const list = await codeApi.inbox({ all: done, before: last.cursor, limit: PAGE });
       setItems((cur) => [...(cur ?? []), ...(done ? list.filter((i) => i.done) : list)]);
       setMore(list.length === PAGE);
     } catch (e) {

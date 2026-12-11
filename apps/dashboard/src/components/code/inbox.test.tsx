@@ -17,6 +17,7 @@ const row = (id: string, over: Partial<InboxItem>): InboxItem => ({
   read: false,
   done: false,
   updated_at: 100,
+  cursor: 100_000,
   repo: "acme/web",
   subject: { kind: "change", id: "chg_2", number: 12, title: "Fix the login", state: "open" },
   actor: { kind: "person", user: "ana", name: "Ana" },

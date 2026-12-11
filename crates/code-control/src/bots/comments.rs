@@ -347,7 +347,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
         )?;
         let comment = comment_value(&comment_id, kind, &sid, &repo, author_v.clone(), &text, false, shown(&stored_acks, &acks), t, None);
         promised.promise(c, &r.id, "comment", &comment_id, Some(&event("created", &comment)))?;
-        crate::inbox::comment(c, kind, &sid, &r.id, &author_id, &comment_id, &mentioned, t)?;
+        crate::inbox::comment(c, kind, &sid, &r.id, &author_id, &comment_id, &mentioned)?;
         for (tid, bot) in &tracking {
             let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
             promised.promise(c, &r.id, "comment", tid, Some(&event("created", &tc)))?;

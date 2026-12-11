@@ -1306,6 +1306,8 @@ export interface InboxItem {
   read: boolean;
   done: boolean;
   updated_at: number;
+  /** The next page's `before`, from the last row. */
+  cursor: number;
   repo: string;
   subject: { kind: "change" | "work"; id: string; number: number; title: string; state: string };
   actor: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
@@ -2154,7 +2156,7 @@ export function createCodeApi(
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
     applySuggestion: (thread: string, comment?: string) =>
       call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
-    /** The caller's inbox, newest first; `all`: done rows too; `before`: the next page (unix seconds). */
+    /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
     inbox: (q: { all?: boolean; before?: number; limit?: number } = {}) => call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, before: q.before, limit: q.limit })}`),
     /** Marks the caller's rows read (all of them without `ids`). */
     inboxRead: (ids?: string[]) => call<null>("POST", "/v1/code/inbox/read", ids ? { ids } : {}),

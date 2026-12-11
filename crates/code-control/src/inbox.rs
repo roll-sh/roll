@@ -26,7 +26,9 @@ type S = State<Arc<Code>>;
 pub(crate) const SCHEMA: &str = r#"
 -- A person's inbox: one row per person (`owner_id`, a user owner) per pull request or issue
 -- (`subject_kind` 'change' or 'work'). `reason`: mention | reply | assigned. `actor`: the owner or
--- bot whose act wrote it; `comment_id` the comment it was, if one. Times in unix seconds.
+-- bot whose act wrote it; `comment_id` the comment it was, if one. `updated_at` in unix
+-- milliseconds (rows a second apart in the order they came, and an exact page cursor); `read_at` and
+-- `done_at` in unix seconds.
 CREATE TABLE IF NOT EXISTS inbox (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL,
@@ -55,7 +57,8 @@ const IDS_MAX: usize = 200;
 
 /// Writes (or brings back as unread) `to`'s row for a subject, inside the write that caused it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn put(c: &Conn<'_>, to: &str, reason: &str, kind: &str, subject: &str, repo: &str, actor: &str, comment: Option<&str>, t: i64) -> code_sql::Result<()> {
+pub(crate) fn put(c: &Conn<'_>, to: &str, reason: &str, kind: &str, subject: &str, repo: &str, actor: &str, comment: Option<&str>) -> code_sql::Result<()> {
+    let t = code_store::now_ms();
     c.execute(
         "INSERT INTO inbox (id, owner_id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (owner_id, subject_kind, subject_id) DO UPDATE SET reason = excluded.reason, actor = excluded.actor, \
@@ -88,11 +91,11 @@ pub(crate) fn mentioned(code: &Code, r: &RepoRow, text: &str) -> Result<Vec<Stri
 /// everyone else in the conversation (the people who commented, an issue's assignee). Never its
 /// author.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, author: &str, comment: &str, mentioned: &[String], t: i64) -> code_sql::Result<()> {
+pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, author: &str, comment: &str, mentioned: &[String]) -> code_sql::Result<()> {
     let mut told: HashSet<&str> = HashSet::from([author]);
     for to in mentioned {
         if told.insert(to.as_str()) {
-            put(c, to, "mention", kind, subject, repo, author, Some(comment), t)?;
+            put(c, to, "mention", kind, subject, repo, author, Some(comment))?;
         }
     }
     let mut people: Vec<String> = c.query(
@@ -110,7 +113,7 @@ pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, autho
             break;
         }
         if told.insert(to.as_str()) {
-            put(c, to, "reply", kind, subject, repo, author, Some(comment), t)?;
+            put(c, to, "reply", kind, subject, repo, author, Some(comment))?;
             n += 1;
         }
     }
@@ -154,7 +157,7 @@ fn readable(code: &Code, caller: &Caller, ids: impl IntoIterator<Item = String>)
 struct ListQuery {
     /// Done rows too.
     all: Option<bool>,
-    /// Rows updated before this (unix seconds): the next page.
+    /// Rows updated before this `cursor` (the last row's on the page before): the next page.
     before: Option<i64>,
     limit: Option<usize>,
 }
@@ -219,7 +222,8 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
             "reason": row.reason,
             "read": row.read,
             "done": row.done,
-            "updated_at": row.at,
+            "updated_at": row.at / 1000,
+            "cursor": row.at,
             "repo": r.full_name(),
             "subject": { "kind": row.kind, "id": row.subject, "number": number, "title": title, "state": state },
             "actor": crate::bots::comments::author_json(&code, &row.actor),
