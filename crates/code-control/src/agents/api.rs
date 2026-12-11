@@ -60,6 +60,11 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/gateway/public", put(super::gateway::set_public))
         .route("/v1/code/agents/{owner}/gateway/keys", post(super::gateway::new_key))
         .route("/v1/code/agents/{owner}/gateway/keys/{client}", delete(super::gateway::revoke_key))
+        .route("/v1/code/agents/{owner}/gateway/me", get(super::gateway_me::get_me))
+        .route("/v1/code/agents/{owner}/gateway/signins", post(super::gateway_me::signin_start))
+        .route("/v1/code/agents/{owner}/gateway/signins/{id}", get(super::gateway_me::signin_status).delete(super::gateway_me::signin_cancel))
+        .route("/v1/code/agents/{owner}/gateway/signins/{id}/finish", post(super::gateway_me::signin_finish))
+        .route("/v1/code/agents/{owner}/gateway/accounts/{account}", patch(super::gateway_me::account_set).delete(super::gateway_me::account_remove))
         .route("/v1/code/agents/{owner}/threads/{thread}/shares", post(share::create))
         .route("/v1/code/agents/{owner}/shares", get(share::list))
         .route("/v1/code/agents/{owner}/shares/{id}", delete(share::revoke))
@@ -647,7 +652,7 @@ async fn command(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
-    let req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
+    let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
     if req.id.trim().is_empty() || req.id.len() > 128 {
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));
     }
@@ -667,7 +672,7 @@ async fn command(
     }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).
-    match &req.command {
+    match &mut req.command {
         agent_proto::Command::MachineConfigure { settings } => {
             (**settings).clone().check().map_err(Error::Invalid)?;
         }
@@ -710,6 +715,11 @@ async fn command(
         // its tokens never leave it.
         agent_proto::Command::GatewaySigninFinish { sealed, .. } => {
             sealed.check().map_err(Error::Invalid)?;
+        }
+        // The account it makes is the asker's (docs/code/gateway.md, "Your model access"), never
+        // whoever a body names.
+        agent_proto::Command::GatewaySigninStart { added_by, .. } => {
+            *added_by = super::gateway_me::person(&code, &caller, &owner).ok().map(|(_, p)| p.id);
         }
         // A key for the public address is the relay's to make (`POST …/gateway/keys`): it keeps
         // the key's hash, which the address checks.

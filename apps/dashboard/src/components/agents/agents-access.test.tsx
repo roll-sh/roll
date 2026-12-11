@@ -122,6 +122,7 @@ describe("model access on the canvas", () => {
       setPublic: vi.fn(),
       newKey: vi.fn(),
       revokeKey: vi.fn(),
+      me: vi.fn(async () => null), signinStart: vi.fn(), signinStatus: vi.fn(), signinFinish: vi.fn(), signinCancel: vi.fn(), pauseAccount: vi.fn(), removeAccount: vi.fn(),
     };
     const h = setup({ gateway, host });
     await userEvent.click(await screen.findByRole("button", { name: "Connect ada-mbp to Model gateway" }));

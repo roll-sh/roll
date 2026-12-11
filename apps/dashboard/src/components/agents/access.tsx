@@ -13,7 +13,7 @@
  * dashed line until it is.
  */
 
-import { ArrowLeftRight, Cable, Cloud, Laptop, Link2, Network, Plus, Settings2, Sparkles, UsersRound, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Cable, Cloud, Laptop, Link2, Network, Plus, Settings2, Sparkles, UserRound, UsersRound, type LucideIcon } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { GATEWAY_PORT, reachable, type EndpointProfile, type GatewayPlan, type Machine, type MachineId, type ProviderId } from "@/lib/agents-api";
@@ -36,7 +36,7 @@ import { accountsNeeded, ONE_CLICK_LINE } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayMenu, ManageLine } from "./gateway/manage";
-import { openGatewayPopup } from "./gateway/popup";
+import { openGatewayMe, openGatewayPopup } from "./gateway/popup";
 import { GatewayNotice } from "./gateway/notice";
 import { OneClickLine, ProviderList, ProviderMarks, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
@@ -375,6 +375,18 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
               {c.name}
             </p>
           </div>
+          {c.kind === "gateway" && a.plan && (
+            <button
+              data-nodrag
+              type="button"
+              onClick={() => openGatewayMe(owner)}
+              aria-label="Your model access"
+              title="Your model access: your accounts, keys and usage"
+              className="grid size-6 shrink-0 place-items-center rounded-md text-subtle outline-none transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-1 focus-visible:ring-accent/50"
+            >
+              <UserRound className="size-3.5" strokeWidth={1.75} />
+            </button>
+          )}
         </div>
         {c.kind !== "gateway" && (
           <p data-line className="truncate font-mono text-[11px] text-subtle" title={c.detail}>

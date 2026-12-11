@@ -119,7 +119,8 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         | Command::GatewaySigninFinish { .. }
         | Command::GatewaySigninStatus { .. }
         | Command::GatewaySigninCancel { .. }
-        | Command::GatewayAccountRemove { .. } => owner_only("manage or read the model gateway"),
+        | Command::GatewayAccountRemove { .. }
+        | Command::GatewayAccountPause { .. } => owner_only("manage or read the model gateway"),
         Command::RegistryList {} | Command::RegistryInstall { .. } | Command::RegistryRemove { .. } => owner_only("list, install or remove a machine's agents"),
     }
 }
@@ -218,6 +219,7 @@ mod tests {
             (json!({ "type": "gateway.signin.status", "id": "gws_1" }), None, false),
             (json!({ "type": "gateway.signin.cancel", "id": "gws_1" }), None, false),
             (json!({ "type": "gateway.account.remove", "account": "gwa_1" }), None, false),
+            (json!({ "type": "gateway.account.pause", "account": "gwa_1", "paused": true }), None, false),
             (json!({ "type": "gateway.restart" }), None, false),
             (json!({ "type": "gateway.export", "move_id": "gwm_1", "seal_key": "k" }), None, false),
             (json!({ "type": "registry.list" }), None, false),

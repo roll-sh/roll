@@ -44,6 +44,7 @@ import {
   type AccessStep,
   type ModelProvider,
   type ProviderAccounts,
+  type SigninDriver,
 } from "@/lib/model-access";
 import { copyPlain } from "@/lib/clipboard";
 import { setAgentsView } from "@/lib/agents-surface";
@@ -307,7 +308,7 @@ export function MachineModelAccess({ machine, uses }: { machine: Machine; uses: 
 
 // ── your accounts ──
 
-const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out" };
+export const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out", paused: "paused" };
 
 /** A provider's state in a few words: "2 accounts", "API key", "Not connected". */
 export function accountsWords(p: ProviderAccounts): string {
@@ -356,7 +357,7 @@ export function ProviderMarks({ providers = MODEL_PROVIDERS, className, max = 8 
 }
 
 /** A provider's mark on a small raised tile (a tile, a chooser's row). */
-function MarkChip({ provider, className }: { provider: ModelProvider["id"]; className?: string }) {
+export function MarkChip({ provider, className }: { provider: ModelProvider["id"]; className?: string }) {
   return (
     <span aria-hidden className={cn("grid size-8 shrink-0 place-items-center rounded-lg border border-line-2 bg-panel-2 text-fg inset-shadow-highlight", className)}>
       <AccountLogo provider={provider} className="size-4" />
@@ -364,7 +365,7 @@ function MarkChip({ provider, className }: { provider: ModelProvider["id"]; clas
   );
 }
 
-const tileClass =
+export const tileClass =
   "flex w-full min-w-0 items-center gap-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 text-left outline-none inset-shadow-highlight transition-colors duration-150 hover:border-line-3 hover:bg-fg/[0.03] focus-visible:ring-1 focus-visible:ring-accent/50 data-popup-open:border-line-3 data-popup-open:bg-fg/[0.05] disabled:cursor-default";
 
 /** A provider's tile: its mark, its name, and its accounts or how it connects. */
@@ -640,7 +641,7 @@ export function ProviderPanel({ host, provider, onClose, onBack }: { host: Machi
       ) : stage === "update" ? (
         <UpdateGateway host={live} provider={provider.name} onStarted={onClose} />
       ) : stage === "signin" ? (
-        <SubscriptionSignIn host={live} provider={provider} onAgain={() => setStage("choose")} />
+        <SubscriptionSignIn signins={gatewaySigninsOn(client, live)} provider={provider} onAgain={() => setStage("choose")} />
       ) : (
         <ApiKey host={live} kind={provider.key!} />
       )}
@@ -731,11 +732,10 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
 
 /**
  * A subscription's sign-in, started as it shows: a device flow shows its code and waits; a browser
- * flow takes the address the browser lands on, sealed here to the gateway.
+ * flow takes the address the browser lands on, sealed here to the gateway. `signins`: the host's
+ * commands (the gateway's settings) or the relay's routes (a person's own, "Your model access").
  */
-function SubscriptionSignIn({ host, provider, onAgain }: { host: Machine; provider: ModelProvider; onAgain: () => void }) {
-  const { client } = useAgents();
-  const s = gatewaySigninsOn(client, host);
+export function SubscriptionSignIn({ signins: s, provider, onAgain, who = "Every machine on your gateway uses it from its next session." }: { signins: SigninDriver; provider: ModelProvider; onAgain: () => void; who?: string }) {
   const [started, setStarted] = useState<GatewaySignin | null>(null);
   const [phase, setPhase] = useState<"starting" | "open" | "sending" | "waiting" | "done" | "failed">("starting");
   const [error, setError] = useState<string | null>(null);
@@ -826,7 +826,7 @@ function SubscriptionSignIn({ host, provider, onAgain }: { host: Machine; provid
           <p className="flex items-center gap-1.5">
             <Check className="size-3.5 text-ok" /> {provider.name} account added.
           </p>
-          <p className="text-[11.5px] text-subtle">Every machine on your gateway uses it from its next session.</p>
+          <p className="text-[11.5px] text-subtle">{who}</p>
           <button type="button" onClick={onAgain} className="text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline">
             Add another
           </button>

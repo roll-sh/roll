@@ -456,9 +456,20 @@ async fn within_limits(gw: &Gateway, client: &ClientRef, model: &str, format: Wi
         return Err(Box::new(not_allowed(format, model)));
     }
     let Some(budget) = client.limits.daily_tokens else { return Ok(None) };
-    let (store, budgets, id, now) = (gw.inner.store.clone(), gw.inner.budgets.clone(), client.id.clone(), now_ms());
+    let (store, budgets, now) = (gw.inner.store.clone(), gw.inner.budgets.clone(), now_ms());
     let day = now - now % (24 * 3_600_000);
-    match tokio::task::spawn_blocking(move || budgets.reserve(&id, wants, budget, || store.tokens_since(&id, day))).await {
+    // A person's budget is held under their name, across every key they made.
+    let person = client.created_by.clone().filter(|_| client.limits.per_person);
+    let held = match &person {
+        Some(p) => format!("person:{p}"),
+        None => client.id.clone(),
+    };
+    let id = client.id.clone();
+    let used = move || match &person {
+        Some(p) => store.person_tokens_since(p, day),
+        None => store.tokens_since(&id, day),
+    };
+    match tokio::task::spawn_blocking(move || budgets.reserve(&held, wants, budget, used)).await {
         Ok(Ok(Ok(held))) => Ok(Some(held)),
         Ok(Ok(Err(over))) => {
             let secs = (day + 24 * 3_600_000).saturating_sub(now).div_ceil(1000).max(1);

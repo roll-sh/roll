@@ -28,7 +28,7 @@ describe("model access in one click, quietly", () => {
     const laptop = machine({ id: "mch_mbp", name: "ada-mbp" });
     let fail: (e: Error) => void = () => {};
     const create = vi.fn(() => new Promise<never>((_, reject) => (fail = reject)));
-    const gw: GatewayApi = { get: vi.fn(async () => null), save: vi.fn(), remove: vi.fn(), join: vi.fn(), leave: vi.fn(), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn() };
+    const gw: GatewayApi = { get: vi.fn(async () => null), save: vi.fn(), remove: vi.fn(), join: vi.fn(), leave: vi.fn(), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn(), me: vi.fn(async () => null), signinStart: vi.fn(), signinStatus: vi.fn(), signinFinish: vi.fn(), signinCancel: vi.fn(), pauseAccount: vi.fn(), removeAccount: vi.fn() };
     const h = agentsHarness({ machines: [laptop], ctx: { services: fakeServices({ sandboxes: { create }, gateway: gw }) } });
     renderAgents(<MachineModelAccess machine={laptop} uses={false} />, h);
     // THE NOTICE is the button's own line: pressing it is the acknowledgement.
