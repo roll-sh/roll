@@ -15,6 +15,7 @@ import { useMarkActions } from "../mark-state";
 import { btn, Connecting, input, Panel, primary } from "../ui";
 import type { SchemaState } from "./database";
 import { CqlValue } from "./data";
+import { useDraft } from "@/lib/drafts";
 
 interface Trace {
   state: "loading" | "done" | "none" | "error";
@@ -64,7 +65,8 @@ const EXCEPTION: Record<string, string> = {
 
 export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: SchemaState; prefill: { text: string; n: number } | null }) {
   const { setState, play } = useMarkActions();
-  const [text, setText] = useState("");
+  // What's typed outlives a tab switch (lib/drafts.ts), per database.
+  const [text, setText] = useDraft(`cql:${db.id}`, () => "");
   const [keyspace, setKeyspace] = useState<string | null>(null);
   const [trace, setTrace] = useState(false);
   const [entries, setEntries] = useState<Entry[]>([]);
