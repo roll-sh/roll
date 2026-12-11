@@ -603,3 +603,53 @@ async fn reasoning_another_provider_signed_never_passes_through() {
     assert!(blocks.iter().all(|b| !b["signature"].as_str().unwrap_or_default().starts_with("roll-oai:")), "{blocks:?}");
     assert_eq!(blocks.len(), 2);
 }
+
+/// A public key's limits hold on every request: its models (and `/v1/models` lists only those),
+/// its daily tokens, its expiry; its usage is counted under it, and the tools it was used from
+/// are noted.
+#[tokio::test]
+async fn a_keys_limits_hold_and_its_usage_is_its_own() {
+    let mock = Mock::start(|s| match s.uri.contains("/models") {
+        true => json(200, json!({ "data": [{ "id": "claude-x" }, { "id": "gpt-x" }] })),
+        false => json(200, messages_answer(s.json()["model"].as_str().unwrap_or("x"), 600, 500)),
+    })
+    .await;
+    let mut a = upstream("a", UpstreamKind::Anthropic, &mock.url(""));
+    a.models = vec!["claude-*".into(), "gpt-x".into()];
+    let g = Gw::start(vec![a], vec![], &[("a", "sk-a")]).await;
+    let limits = agent_proto::KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(1000) };
+    let new = model_gateway::store::NewClient { name: "Ada's laptop".into(), public: true, limits, created_by: Some("usr_ada".into()), ..Default::default() };
+    let (client, key, hash) = g.gw.issue_client_with(&new).unwrap();
+    assert_eq!(hash, model_gateway::store::key_hash(key.expose()));
+    assert!(client.public && client.last4.as_deref() == Some(&key.expose()[key.expose().len() - 4..]));
+    let send = |model: &str| {
+        let r = g.http.post(g.url("/v1/messages")).bearer_auth(key.expose()).header("user-agent", "claude-cli/2.1.0 (external, cli)").json(&messages(model, false)).send();
+        async move { r.await.unwrap() }
+    };
+
+    let r = send("gpt-x").await;
+    assert_eq!(r.status(), 403, "not one of its models");
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["error"]["type"], "permission_error");
+    let listed: serde_json::Value = g.http.get(g.url("/v1/models")).bearer_auth(key.expose()).send().await.unwrap().json().await.unwrap();
+    assert!(listed["data"].as_array().unwrap().iter().all(|m| m["id"].as_str().unwrap().starts_with("claude-")), "{listed}");
+    assert_eq!(send("claude-x").await.status(), 200);
+    // 1,100 tokens of its 1,000 for today: the next request waits for tomorrow.
+    let r = send("claude-x").await;
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().get("retry-after").is_some());
+    assert_eq!(mock.seen().iter().filter(|s| s.uri.ends_with("/messages")).count(), 1);
+
+    let report = g.gw.usage(0, u64::MAX / 2, UsageBy::Client, UsageBucket::Day).unwrap();
+    assert!(report.rows.iter().any(|r| r.key == client.id && r.input_tokens == 600), "{:?}", report.rows);
+    let seen = g.gw.clients().into_iter().find(|c| c.id == client.id).unwrap();
+    assert_eq!(seen.tools, ["Claude Code"]);
+
+    // Lifted, then expired.
+    assert!(g.gw.set_client_limits(&client.id, None, agent_proto::KeyLimits::default()).unwrap());
+    assert_eq!(send("gpt-x").await.status(), 200);
+    let past = agent_proto::KeyLimits { expires_at: Some(1), ..Default::default() };
+    assert!(g.gw.set_client_limits(&client.id, Some("Ada's old laptop"), past).unwrap());
+    let r = send("claude-x").await;
+    assert_eq!(r.status(), 401);
+    assert!(r.text().await.unwrap().contains("expired"));
+}

@@ -33,6 +33,11 @@
       "new_sandboxes": true,
       "fallback": true,
       "acknowledged_at": 1762000000000,
+      "public": {
+        "slug": "acme-kqvz",
+        "on": true,
+        "url": "https://acme-kqvz.gateway.roll.sh"
+      },
       "updated_at": 1762000000000
     },
     "left": [
@@ -81,6 +86,11 @@
       "new_sandboxes": true,
       "fallback": true,
       "acknowledged_at": 1762000000000,
+      "public": {
+        "slug": "acme-kqvz",
+        "on": true,
+        "url": "https://acme-kqvz.gateway.roll.sh"
+      },
       "updated_at": 1762000000000
     },
     "wiped": false

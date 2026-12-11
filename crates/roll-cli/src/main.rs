@@ -9,6 +9,7 @@ mod mcp_upstream;
 mod agent;
 mod automation;
 mod code;
+mod connect;
 mod gateway;
 mod stream;
 mod tasks;
@@ -119,6 +120,9 @@ enum Cmd {
     /// roll's model gateway from a config file, on a machine without `roll agent up` (`serve`,
     /// `client add|list|revoke`).
     Gateway(gateway::Gateway),
+    /// Point this computer's coding tools (Claude Code, Codex, opencode) at an owner's model
+    /// gateway with the key its Connect made: `roll connect rgk_…`; `--undo` puts it all back.
+    Connect(connect::Connect),
     /// Serverless Postgres.
     #[command(subcommand, alias = "pg")]
     Db(Db),
@@ -848,7 +852,7 @@ async fn main() -> anyhow::Result<()> {
     let admin = cli.roll_token.clone().filter(|t| !t.trim().is_empty()).or(cli.admin_token.clone().filter(|t| !t.trim().is_empty()));
     let base = match &cli.cmd {
         Cmd::Login(login::Login { url: Some(url), .. }) => url.clone(),
-        Cmd::Completions { .. } | Cmd::Gateway(_) => cli.api,
+        Cmd::Completions { .. } | Cmd::Gateway(_) | Cmd::Connect(_) => cli.api,
         _ if api_named => cli.api,
         _ => login::chosen()?.unwrap_or(cli.api),
     };
@@ -882,6 +886,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Db(cmd) => cmd,
         Cmd::Agent(cmd) => return agent::run(&api.base, cli.json, cmd).await,
         Cmd::Gateway(cmd) => return gateway::run(cli.json, cmd).await,
+        Cmd::Connect(cmd) => return connect::run(cli.json, cmd).await,
         Cmd::Ci(cmd) => {
             // As `roll code ci`.
             let token = if token_flag { cli.token } else { std::env::var("ROLL_CODE_TOKEN").ok() };

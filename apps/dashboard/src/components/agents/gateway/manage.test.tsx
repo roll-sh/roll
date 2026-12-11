@@ -23,7 +23,7 @@ const PLAN: GatewayPlan = { host: HOST.id, members: [{ machine: LAPTOP.id, url: 
 
 function setup(gw: Partial<GatewayApi>, over: NonNullable<Parameters<typeof fakeServices>[0]> = {}) {
   const sent: Command[] = [];
-  const api: GatewayApi = { get: vi.fn(async () => PLAN), save: vi.fn(), remove: vi.fn(async () => {}), join: vi.fn(), leave: vi.fn(async () => {}), move: vi.fn(), ...gw };
+  const api: GatewayApi = { get: vi.fn(async () => PLAN), save: vi.fn(), remove: vi.fn(async () => {}), join: vi.fn(), leave: vi.fn(async () => {}), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn(), ...gw } as GatewayApi;
   const h = agentsHarness({ machines: [HOST, LAPTOP, OLD], reply: (c) => (sent.push(c), { type: "ok" }), ctx: { services: fakeServices({ gateway: api, ...over }) } });
   renderAgents(
     <>

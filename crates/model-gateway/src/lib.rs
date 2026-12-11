@@ -271,6 +271,26 @@ impl Gateway {
         self.inner.store.issue(name, machine, now_ms())
     }
 
+    /// Mints a client key as `new` says (a public one, limits, who asked), with its SHA-256.
+    pub fn issue_client_with(&self, new: &store::NewClient) -> anyhow::Result<(GatewayClient, Secret, String)> {
+        self.inner.store.issue_with(new, now_ms())
+    }
+
+    /// Changes a client's name or limits, from its next request. `false`: no such client.
+    pub fn set_client_limits(&self, id: &str, name: Option<&str>, limits: agent_proto::KeyLimits) -> anyhow::Result<bool> {
+        self.inner.store.set_limits(id, name, limits)
+    }
+
+    /// The public clients with their hashes, for a move ([`moving`]).
+    pub fn export_clients(&self) -> anyhow::Result<Vec<store::MovingClient>> {
+        self.inner.store.public_clients()
+    }
+
+    /// Takes a move's public clients in; how many.
+    pub fn import_clients(&self, moving: &[store::MovingClient]) -> anyhow::Result<u32> {
+        self.inner.store.take_clients(moving)
+    }
+
     /// Revokes a client: its next request is refused. `false`: no such client.
     pub fn revoke_client(&self, id: &str) -> anyhow::Result<bool> {
         self.inner.store.revoke(id)

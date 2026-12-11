@@ -37,7 +37,8 @@ struct Bad {
     text: Option<Utf8Bytes>,
 }
 
-/// What came from the daemon.
+/// What came from the daemon (one at a time, moved straight into its handler: not worth a box).
+#[allow(clippy::large_enum_variant)]
 enum Got {
     Frame(DaemonFrame),
     /// A forwarded stream's frame (`tunnel.rs`).

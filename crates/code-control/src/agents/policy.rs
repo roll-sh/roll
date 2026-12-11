@@ -108,6 +108,7 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         | Command::GatewayKey { .. }
         | Command::GatewayClientIssue { .. }
         | Command::GatewayClientRevoke { .. }
+        | Command::GatewayClientLimits { .. }
         | Command::GatewayTest { .. }
         | Command::GatewayRemove {}
         | Command::GatewayStatus {}

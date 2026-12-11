@@ -57,6 +57,9 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/gateway/members", post(super::gateway::join))
         .route("/v1/code/agents/{owner}/gateway/members/{machine}", delete(super::gateway::leave))
         .route("/v1/code/agents/{owner}/gateway/move", post(super::gateway::move_gateway))
+        .route("/v1/code/agents/{owner}/gateway/public", put(super::gateway::set_public))
+        .route("/v1/code/agents/{owner}/gateway/keys", post(super::gateway::new_key))
+        .route("/v1/code/agents/{owner}/gateway/keys/{client}", delete(super::gateway::revoke_key))
         .route("/v1/code/agents/{owner}/threads/{thread}/shares", post(share::create))
         .route("/v1/code/agents/{owner}/shares", get(share::list))
         .route("/v1/code/agents/{owner}/shares/{id}", delete(share::revoke))
@@ -708,6 +711,9 @@ async fn command(
         agent_proto::Command::GatewaySigninFinish { sealed, .. } => {
             sealed.check().map_err(Error::Invalid)?;
         }
+        // A key for the public address is the relay's to make (`POST …/gateway/keys`): it keeps
+        // the key's hash, which the address checks.
+        agent_proto::Command::GatewayClientIssue { public: true, .. } => return Err(Error::Forbidden("a key for the gateway's public address comes from POST …/gateway/keys".into())),
         agent_proto::Command::GatewayClientIssue { seal_key, .. } => {
             check_seal_key(seal_key)?;
         }
@@ -734,7 +740,7 @@ async fn command(
 /// A machine's seal key as `hello` says it, base64url without padding: X25519's 32 bytes, or a
 /// P-256 point's 65 (roll-seal-v2-p256). Its shape only: a FIPS build refuses to seal to an X25519
 /// key when it comes to sealing, saying so.
-fn check_seal_key(key: &str) -> Result<()> {
+pub(super) fn check_seal_key(key: &str) -> Result<()> {
     use base64::Engine;
     let ok = matches!(key.len(), 43 | 87) && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key).is_ok_and(|b| matches!(b.len(), 32 | 65));
     if !ok {

@@ -63,6 +63,7 @@ import { OwnerSwitcher } from "./owner-switcher";
 import { NoOwner } from "./no-owner";
 import { PinButtons, pinEntries, PinTools, useCanvasViews, ViewsBar, type CanvasViews } from "./views";
 import { ThreadMenuHost } from "./thread-menu";
+import { GatewayPopupHost } from "./gateway/popup";
 import { BulkBar, SelectionHost, useBulk, type Bulk } from "./bulk-bar";
 import { ThreadCollection, useCollection } from "./thread-list";
 import { needsMe, nextOf, rowsOf } from "@/lib/agents-collection";
@@ -822,6 +823,7 @@ export function AgentsSurface({
         )}
         <CommandPalette host={host} />
         <ThreadMenuHost />
+        <GatewayPopupHost container={rootEl} />
       </div>
     </AgentsContext.Provider></AgentsLayer>
   );

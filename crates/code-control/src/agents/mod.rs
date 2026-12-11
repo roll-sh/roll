@@ -15,6 +15,7 @@ pub mod lookup;
 pub mod docs;
 pub mod endpoints;
 pub mod gateway;
+pub mod public;
 mod code;
 pub mod endpoint_refs;
 mod link;
@@ -86,6 +87,8 @@ pub struct Agents {
     pub(crate) lookups: lookup::Cache,
     /// Relay-forwarded streams (`tunnel.rs`).
     pub tunnels: tunnel::Tunnels,
+    /// Sources slowed down at the gateways' public addresses after failed keys (`public.rs`).
+    pub(crate) public_failures: public::Failures,
 }
 
 struct LinkHandle {

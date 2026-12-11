@@ -9,11 +9,11 @@ mod common;
 
 use agent_proto::{
     Capabilities, Command, DaemonFrame, ForwardInfo, GatewayClient, IssuedClient, KeyChange, MachineId, MachineInfo, ProviderId, ProviderInfo, RelayFrame, Reply, SealedSecret,
-    TunnelTarget,
+    TunnelFrame, TunnelTarget,
 };
 use axum::http::StatusCode;
 use common::daemon::{Daemon, dial, info};
-use common::{App, app};
+use common::App;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -26,8 +26,16 @@ struct World {
     agent: String,
 }
 
+/// Gateways' public addresses are `<slug>.gateway.localhost` here, served on the test server's port
+/// through the layer rolld puts in front of its gate.
+const PUBLIC: &str = "http://gateway.localhost";
+
 async fn world() -> World {
-    let a = app(Some(ADMIN));
+    let mut a = common::app_with(|c| {
+        c.admin_token = Some(ADMIN.into());
+        c.gateway_public_url = Some(PUBLIC.into());
+    });
+    a.router = a.router.clone().layer(axum::middleware::from_fn_with_state(a.code.clone(), code_control::agents::public::route));
     let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let mint = |owner: &'static str, name: &'static str| {
@@ -156,9 +164,9 @@ async fn joining_passes_the_sealed_box_through_and_leaving_revokes_it() {
         tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/members", Some(body), &w.owner).await })
     };
     let (id, c) = command(&mut h).await;
-    let Command::GatewayClientIssue { name, machine, seal_key: to } = c else { panic!("not gateway.client.issue: {c:?}") };
+    let Command::GatewayClientIssue { name, machine, seal_key: to, .. } = c else { panic!("not gateway.client.issue: {c:?}") };
     assert_eq!((name.as_str(), machine, to), ("laptop", Some(MachineId(member.clone())), seal_key(2)));
-    let issued = IssuedClient { client: GatewayClient { id: "gwc_0000000000000001".into(), name, machine: Some(MachineId(member.clone())), created_at: 1 }, sealed: sealed_box("ONE") };
+    let issued = IssuedClient { client: GatewayClient { id: "gwc_0000000000000001".into(), name, machine: Some(MachineId(member.clone())), created_at: 1, ..Default::default() }, sealed: sealed_box("ONE"), key_hash: None };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(issued.clone()) }).await;
     let (id, c) = command(&mut m).await;
     let Command::EndpointSet { endpoint, key } = c else { panic!("not endpoint.set: {c:?}") };
@@ -197,7 +205,7 @@ async fn joining_passes_the_sealed_box_through_and_leaving_revokes_it() {
         tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/members", Some(body), &w.owner).await })
     };
     let (id, _) = command(&mut h).await;
-    let second = IssuedClient { client: GatewayClient { id: "gwc_0000000000000002".into(), name: "flaky".into(), machine: Some(MachineId(flaky.clone())), created_at: 2 }, sealed: sealed_box("TWO") };
+    let second = IssuedClient { client: GatewayClient { id: "gwc_0000000000000002".into(), name: "flaky".into(), machine: Some(MachineId(flaky.clone())), created_at: 2, ..Default::default() }, sealed: sealed_box("TWO"), key_hash: None };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(second) }).await;
     let (id, _) = command(&mut o).await;
     o.send(&DaemonFrame::Reply { id, result: agent_proto::Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Invalid, message: "no provider claude on this machine".into() }) }).await;
@@ -217,7 +225,7 @@ async fn joining_passes_the_sealed_box_through_and_leaving_revokes_it() {
         tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/members", Some(body), &w.owner).await })
     };
     let (id, _) = command(&mut h).await;
-    let third = IssuedClient { client: GatewayClient { id: "gwc_0000000000000003".into(), name: "studio".into(), machine: Some(MachineId(host.clone())), created_at: 3 }, sealed: sealed_box("THREE") };
+    let third = IssuedClient { client: GatewayClient { id: "gwc_0000000000000003".into(), name: "studio".into(), machine: Some(MachineId(host.clone())), created_at: 3, ..Default::default() }, sealed: sealed_box("THREE"), key_hash: None };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(third) }).await;
     let (id, c) = command(&mut h).await;
     let Command::EndpointSet { endpoint, .. } = c else { panic!("not endpoint.set: {c:?}") };
@@ -277,7 +285,7 @@ async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     let (id, c) = command(&mut h).await;
     let Command::GatewayClientIssue { machine, seal_key: to, .. } = c else { panic!("not gateway.client.issue: {c:?}") };
     assert_eq!((machine, to), (Some(MachineId(sandbox.clone())), seal_key(3)), "the sandbox, not {laptop} or {hosted}");
-    let issued = IssuedClient { client: GatewayClient { id: "gwc_00000000000000aa".into(), name: "sandbox-1".into(), machine: Some(MachineId(sandbox.clone())), created_at: 1 }, sealed: sealed_box("SBX") };
+    let issued = IssuedClient { client: GatewayClient { id: "gwc_00000000000000aa".into(), name: "sandbox-1".into(), machine: Some(MachineId(sandbox.clone())), created_at: 1, ..Default::default() }, sealed: sealed_box("SBX"), key_hash: None };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(issued.clone()) }).await;
     let (id, c) = command(&mut s).await;
     assert!(matches!(&c, Command::EndpointSet { key, .. } if *key == KeyChange::Set { sealed: issued.sealed.clone() }), "{c:?}");
@@ -304,7 +312,7 @@ async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     hb.send(&DaemonFrame::Reply { id, result: Reply::Forward(ForwardInfo { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, port, endpoint: Some("roll-gateway".into()) }) }).await;
     let (id, c) = command(&mut h).await;
     assert!(matches!(&c, Command::GatewayClientIssue { machine: Some(m), .. } if m.0 == hosted), "{c:?}");
-    let issued = IssuedClient { client: GatewayClient { id: "gwc_00000000000000bb".into(), name: "build-box".into(), machine: Some(MachineId(hosted.clone())), created_at: 1 }, sealed: sealed_box("HOSTED") };
+    let issued = IssuedClient { client: GatewayClient { id: "gwc_00000000000000bb".into(), name: "build-box".into(), machine: Some(MachineId(hosted.clone())), created_at: 1, ..Default::default() }, sealed: sealed_box("HOSTED"), key_hash: None };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(issued.clone()) }).await;
     let (id, c) = command(&mut hb).await;
     let Command::EndpointSet { endpoint, key } = c else { panic!("not endpoint.set: {c:?}") };
@@ -409,7 +417,7 @@ async fn moving_passes_the_sealed_box_from_machine_to_machine() {
         tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/members", Some(body), &w.owner).await })
     };
     let (id, _) = next_command(&mut h).await;
-    let first = IssuedClient { client: GatewayClient { id: "gwc_0000000000000001".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 1 }, sealed: sealed_box("OLD") };
+    let first = IssuedClient { client: GatewayClient { id: "gwc_0000000000000001".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 1, ..Default::default() }, sealed: sealed_box("OLD"), key_hash: None };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(first) }).await;
     let (id, _) = next_command(&mut m).await;
     m.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
@@ -476,7 +484,7 @@ async fn moving_passes_the_sealed_box_from_machine_to_machine() {
     m.send(&DaemonFrame::Reply { id, result: Reply::Forward(ForwardInfo { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, port: 41875, endpoint: Some("roll-gateway".into()) }) }).await;
     let (id, c) = next_command(&mut n).await;
     assert!(matches!(&c, Command::GatewayClientIssue { machine: Some(x), seal_key: k, .. } if x.0 == member && *k == seal_key(3)), "{c:?}");
-    let second = IssuedClient { client: GatewayClient { id: "gwc_0000000000000002".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 2 }, sealed: sealed_box("NEW") };
+    let second = IssuedClient { client: GatewayClient { id: "gwc_0000000000000002".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 2, ..Default::default() }, sealed: sealed_box("NEW"), key_hash: None };
     n.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(second) }).await;
     let (id, c) = next_command(&mut m).await;
     assert!(matches!(&c, Command::EndpointSet { endpoint, .. } if endpoint.base_url == "http://127.0.0.1:41875"), "{c:?}");
@@ -514,5 +522,182 @@ async fn moving_passes_the_sealed_box_from_machine_to_machine() {
     for tag in ["TRY", "MOVE", "NEW"] {
         let ct = format!("{tag}{}", "C".repeat(48));
         assert_eq!(files_holding(w.a.dir.path(), &ct), Vec::<std::path::PathBuf>::new(), "{tag}");
+    }
+}
+
+/// A public key's request as the host's gateway would get it: the whole request (head and body)
+/// read from the stream's data frames, answering the window as it goes.
+async fn read_request(h: &mut Daemon, stream: u32) -> String {
+    let mut got = Vec::new();
+    loop {
+        match h.recv_any().await {
+            Err(TunnelFrame::Data { bytes, .. }) => {
+                h.send_tunnel(&TunnelFrame::Window { stream, bytes: bytes.len() as u32 }).await;
+                got.extend_from_slice(&bytes);
+            }
+            other => panic!("expected the request's bytes, got {other:?}"),
+        }
+        let text = String::from_utf8_lossy(&got).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|n| n.trim().parse::<usize>().unwrap())).unwrap_or(0);
+            if body.len() >= len {
+                return text;
+            }
+        }
+    }
+}
+
+/// The public address (`src/agents/public.rs`, docs/code/gateway.md "The public address"): turned
+/// on, the owner's gateway has one address (`<owner>-<four letters>`); a new key is minted by the
+/// host, sealed to the asker, and only its hash stays on the relay. A request with the key goes to
+/// the host over its link (the host opens no port) with roll's, the client's cookies and proxies'
+/// headers dropped, and its answer streams back as it comes. Refused at the relay, never reaching
+/// the host: no key, an unknown one, a route the gateway doesn't serve, the address turned off, a
+/// revoked key and a leaked one. `roll connect`'s lookup answers a live key's address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoked() {
+    let w = Arc::new(world().await);
+    let base = "/v1/code/agents/acme/gateway";
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello(1)).await;
+    assert_eq!(w.req("PUT", base, Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+
+    // On: a manager's call, and the address is the owner's name and four letters.
+    assert_eq!(w.req("PUT", &format!("{base}/public"), Some(json!({ "on": true })), &w.agent).await.0, StatusCode::FORBIDDEN);
+    let (s, v) = w.req("PUT", &format!("{base}/public"), Some(json!({ "on": true })), &w.owner).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let slug = v["public"]["slug"].as_str().unwrap().to_string();
+    assert!(slug.len() == 9 && slug.starts_with("acme-") && slug[5..].bytes().all(|b| b.is_ascii_lowercase()), "{slug}");
+    assert_eq!(v["public"]["url"], format!("http://{slug}.gateway.localhost"));
+    // Off and on again keeps it.
+    assert_eq!(w.req("PUT", &format!("{base}/public"), Some(json!({ "on": true })), &w.owner).await.1["public"]["slug"], slug.as_str());
+
+    // A key: minted on the host for no machine, sealed to the asker's seal key, its hash kept.
+    let mint = |name: &'static str| {
+        let w = w.clone();
+        tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/keys", Some(json!({ "name": name, "seal_key": seal_key(9), "limits": { "daily_tokens": 1000 } })), &w.owner).await })
+    };
+    let issue = async |h: &mut Daemon, id_suffix: &str, tag: &str| -> String {
+        let (id, c) = command(h).await;
+        let Command::GatewayClientIssue { name, machine, seal_key: to, public, limits, by } = c else { panic!("not gateway.client.issue: {c:?}") };
+        assert_eq!((machine, to, public, limits.daily_tokens, by.is_some()), (None, seal_key(9), true, Some(1000), true));
+        let key = roll_auth::credentials::new_secret("rgk_");
+        let hash = { use sha2::Digest; hex::encode(sha2::Sha256::digest(key.as_bytes())) };
+        let client = GatewayClient { id: format!("gwc_{id_suffix}"), name, public: true, last4: Some(key[key.len() - 4..].into()), ..Default::default() };
+        h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box(tag), key_hash: Some(hash) }) }).await;
+        key
+    };
+    let pending = mint("Ada's laptop");
+    let key = issue(&mut h, "00000000000000a1", "PUB").await;
+    let (s, made) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{made}");
+    assert_eq!((made["client"]["id"].as_str(), made["sealed"]["ct"].as_str(), made["url"].as_str()), (Some("gwc_00000000000000a1"), Some(sealed_box("PUB").ct.as_str()), Some(format!("http://{slug}.gateway.localhost").as_str())));
+
+    let port = w.url.rsplit(':').next().unwrap().to_string();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let at = format!("http://{slug}.gateway.localhost:{port}");
+    let http = reqwest::Client::builder().resolve(&format!("{slug}.gateway.localhost"), addr).resolve("gateway.localhost", addr).resolve("nobody-abcd.gateway.localhost", addr).build().unwrap();
+    let ask = |key: Option<&str>, path: &str| {
+        let mut r = http.post(format!("{at}{path}")).header("content-type", "application/json").body(r#"{"model":"claude-haiku-4-5","stream":true}"#);
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        r.send()
+    };
+
+    // Refused at the relay: nothing reaches the host (its next frame is the good request's open).
+    assert_eq!(ask(None, "/v1/messages").await.unwrap().status(), 401);
+    assert_eq!(ask(Some(&roll_auth::credentials::new_secret("rgk_")), "/v1/messages").await.unwrap().status(), 401);
+    assert_eq!(ask(Some(&key), "/v1/other").await.unwrap().status(), 404);
+    assert_eq!(http.post(format!("http://nobody-abcd.gateway.localhost:{port}/v1/messages")).bearer_auth(&key).send().await.unwrap().status(), 404);
+
+    // `roll connect`'s lookup, on the bare domain.
+    let c = http.get(format!("http://gateway.localhost:{port}/v1/connect")).bearer_auth(&key).send().await.unwrap();
+    assert_eq!(c.status(), 200);
+    assert_eq!(c.json::<Value>().await.unwrap(), json!({ "url": format!("http://{slug}.gateway.localhost"), "name": "Ada's laptop" }));
+    assert_eq!(http.get(format!("http://gateway.localhost:{port}/v1/connect")).bearer_auth("rgk_nope").send().await.unwrap().status(), 401);
+
+    // Through: the host gets the request over its link, without roll's, cookies' or proxies' headers.
+    let call = {
+        let req = http
+            .post(format!("{at}/v1/messages"))
+            .bearer_auth(&key)
+            .header("cookie", "session=s3cret")
+            .header("x-roll-gateway-slug", "someone-else")
+            .header("x-forwarded-for", "203.0.113.7")
+            .header("anthropic-version", "2023-06-01")
+            .body(r#"{"model":"claude-haiku-4-5","stream":true}"#);
+        tokio::spawn(async move {
+            let r = req.send().await.unwrap();
+            let (status, kind) = (r.status().as_u16(), r.headers()["content-type"].to_str().unwrap().to_string());
+            let mut r = r;
+            let first = r.chunk().await.unwrap().unwrap();
+            let mut rest = Vec::new();
+            while let Some(c) = r.chunk().await.unwrap() {
+                rest.extend_from_slice(&c);
+            }
+            (status, kind, String::from_utf8(first.to_vec()).unwrap(), String::from_utf8(rest).unwrap())
+        })
+    };
+    let stream = match h.recv_any().await {
+        Err(TunnelFrame::Open { stream, open }) => {
+            assert_eq!((open.target, open.from), (TunnelTarget::Gateway, None));
+            stream
+        }
+        other => panic!("expected the stream's open, got {other:?}"),
+    };
+    h.send_tunnel(&TunnelFrame::Opened { stream }).await;
+    let request = read_request(&mut h, stream).await;
+    let lower = request.to_ascii_lowercase();
+    assert!(request.starts_with("POST /v1/messages HTTP/1.1\r\n"), "{request}");
+    assert!(lower.contains(&format!("authorization: bearer {}", key.to_ascii_lowercase())) && lower.contains("anthropic-version: 2023-06-01"), "{request}");
+    assert!(!lower.contains("cookie") && !lower.contains("x-roll-") && !lower.contains("x-forwarded-for") && !lower.contains(&slug), "{request}");
+    assert!(request.ends_with(r#"{"model":"claude-haiku-4-5","stream":true}"#), "{request}");
+    // The answer streams: the first event reaches the client before the rest is sent.
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+    h.send_tunnel(&TunnelFrame::Data { stream, bytes: format!("{head}b\r\ndata: one\n\n\r\n").into_bytes() }).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!call.is_finished(), "still streaming");
+    h.send_tunnel(&TunnelFrame::Data { stream, bytes: b"a\r\ndata: two\n\r\n0\r\n\r\n".to_vec() }).await;
+    h.send_tunnel(&TunnelFrame::End { stream }).await;
+    assert_eq!(call.await.unwrap(), (200, "text/event-stream".into(), "data: one\n\n".into(), "data: two\n".into()));
+
+    // Off: refused at once; on again.
+    assert_eq!(w.req("PUT", &format!("{base}/public"), Some(json!({ "on": false })), &w.owner).await.0, StatusCode::OK);
+    assert_eq!(ask(Some(&key), "/v1/messages").await.unwrap().status(), 403);
+    assert_eq!(w.req("PUT", &format!("{base}/public"), Some(json!({ "on": true })), &w.owner).await.0, StatusCode::OK);
+
+    // Leaked: refused at once, and the host revokes it.
+    let pending = mint("CI");
+    let leaked = issue(&mut h, "00000000000000a2", "LEAK").await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+    assert_eq!(w.a.code.revoke_leaked_gateway_key(&leaked).as_deref(), Some("a roll gateway key (CI) of acme"));
+    assert_eq!(ask(Some(&leaked), "/v1/messages").await.unwrap().status(), 401);
+    loop {
+        match h.recv_any().await {
+            Ok(RelayFrame::Command { id, command, .. }) => {
+                assert_eq!(*command, Command::GatewayClientRevoke { client: "gwc_00000000000000a2".into() });
+                h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+                break;
+            }
+            Err(TunnelFrame::Window { .. } | TunnelFrame::End { .. } | TunnelFrame::Close { .. }) => continue,
+            other => panic!("expected the leaked key's revoke, got {other:?}"),
+        }
+    }
+
+    // Revoked by the owner: the host is told, and the next request is refused.
+    let revoking = {
+        let w = w.clone();
+        tokio::spawn(async move { w.req("DELETE", "/v1/code/agents/acme/gateway/keys/gwc_00000000000000a1", None, &w.owner).await.0 })
+    };
+    let (id, c) = command(&mut h).await;
+    assert_eq!(c, Command::GatewayClientRevoke { client: "gwc_00000000000000a1".into() });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(revoking.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(ask(Some(&key), "/v1/messages").await.unwrap().status(), 401);
+
+    // The relay never wrote a key down.
+    for k in [&key, &leaked] {
+        assert_eq!(files_holding(w.a.dir.path(), k), Vec::<std::path::PathBuf>::new());
     }
 }

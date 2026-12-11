@@ -142,7 +142,7 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", random(16))
 }
 
-pub use roll_auth::credentials::{SECRET_PREFIXES, checksum_ok, new_secret};
+pub use roll_auth::credentials::{SECRET_PREFIXES, checksum_ok, new_secret, secret_len};
 
 /// Every roll grant secret in `text` whose checksum holds (in a pushed file, a paste, a log).
 pub fn find_secrets(text: &str) -> Vec<String> {
@@ -151,7 +151,7 @@ pub fn find_secrets(text: &str) -> Vec<String> {
         let mut from = 0;
         while let Some(i) = text[from..].find(p) {
             let start = from + i;
-            let end = start + p.len() + 40;
+            let end = start + p.len() + secret_len(p);
             if let Some(candidate) = text.get(start..end)
                 && checksum_ok(candidate)
                 && text[end..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
@@ -1208,6 +1208,7 @@ impl Access {
                             "rlp_" => Some("accounts".to_string()),
                             "rlq_" => Some("secrets".to_string()),
                             "rlph" => Some("secrets".to_string()),
+                            "rgk_" => Some("agents".to_string()),
                             _ => None,
                         }),
                         action: Some("admin".into()),

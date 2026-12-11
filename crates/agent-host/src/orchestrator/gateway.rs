@@ -181,30 +181,51 @@ impl Host {
         Ok(Reply::Ok)
     }
 
-    /// `gateway.client.issue`: a new client key, sealed to `seal_key` as the `roll-gateway`
-    /// endpoint's key (the member's own `endpoint.set` opens it), and dropped.
-    pub(crate) async fn gateway_client_issue(&self, name: &str, machine: Option<MachineId>, seal_key: &str) -> Res<Reply> {
-        let name = name.trim();
+    /// `gateway.client.issue`: a new client key, sealed to `seal_key` and dropped: a machine's as
+    /// its `roll-gateway` endpoint's key (the member's own `endpoint.set` opens it), a public
+    /// one with [`agent_proto::gateway::PUBLIC_KEY_CONTEXT`] for the browser that asked. The reply
+    /// carries the key's hash (the relay keeps it to refuse unknown keys and revoke leaked ones).
+    pub(crate) async fn gateway_client_issue(&self, new: model_gateway::store::NewClient, seal_key: &str) -> Res<Reply> {
+        let name = new.name.trim();
         if name.is_empty() || name.len() > gateway_limits::NAME || name.chars().any(char::is_control) {
             return Err(Fail::Invalid(format!("a client's name is one line of 1 to {} bytes", gateway_limits::NAME)));
         }
+        if new.public && new.machine.is_some() {
+            return Err(Fail::Invalid("a key for the public address is a person's or a computer's, not a machine's".into()));
+        }
+        new.limits.clone().check().map_err(Fail::Invalid)?;
         let _guard = self.gateway.changing.lock().await;
         let hosted = self.hosted_or_404()?;
-        let (client, key) = hosted.gateway.issue_client(name, machine)?;
-        let sealed = match endpoints::seal(seal_key, gateway_limits::ENDPOINT_ID, key.expose()) {
+        let (client, key, hash) = hosted.gateway.issue_client_with(&new)?;
+        let sealed = match new.public {
+            true => endpoints::seal_with(seal_key, agent_proto::gateway::PUBLIC_KEY_CONTEXT, key.expose()),
+            false => endpoints::seal(seal_key, gateway_limits::ENDPOINT_ID, key.expose()),
+        };
+        drop(key);
+        let sealed = match sealed {
             Ok(s) => s,
             Err(e) => {
-                drop(key);
                 // Nobody can ever use it: take it back.
                 if let Err(e) = hosted.gateway.revoke_client(&client.id) {
                     tracing::warn!(client = %client.id, "revoking a client key nobody got: {e:#}");
                 }
-                return Err(Fail::Invalid(format!("the machine's seal key isn't one: {e}")));
+                return Err(Fail::Invalid(format!("the seal key isn't one: {e}")));
             }
         };
-        drop(key);
         self.publish_info().await;
-        Ok(Reply::GatewayClient(IssuedClient { client, sealed }))
+        Ok(Reply::GatewayClient(IssuedClient { client, sealed, key_hash: Some(hash) }))
+    }
+
+    /// `gateway.client.limits`: a client's name or limits, from its next request.
+    pub(crate) async fn gateway_client_limits(&self, client: &str, name: Option<&str>, limits: KeyLimits) -> Res<Reply> {
+        let limits = limits.check().map_err(Fail::Invalid)?;
+        let _guard = self.gateway.changing.lock().await;
+        let hosted = self.hosted_or_404()?;
+        if !hosted.gateway.set_client_limits(client, name, limits).map_err(|e| Fail::Invalid(format!("{e:#}")))? {
+            return Err(Fail::NotFound(format!("client {client}")));
+        }
+        self.publish_info().await;
+        Ok(Reply::Ok)
     }
 
     pub(crate) async fn gateway_client_revoke(&self, client: &str) -> Res<Reply> {
@@ -329,7 +350,8 @@ impl Host {
         let _guard = self.gateway.changing.lock().await;
         let hosted = self.hosted_or_404()?;
         let (accounts, left) = hosted.gateway.export_accounts()?;
-        let moving = gateway::Moving { keys: hosted.stored.keys.clone(), accounts, left };
+        let clients = hosted.gateway.export_clients()?;
+        let moving = gateway::Moving { keys: hosted.stored.keys.clone(), accounts, left, clients };
         let plain = zeroize::Zeroizing::new(serde_json::to_string(&moving).map_err(|e| Fail::Internal(e.into()))?);
         drop(moving);
         let sealed = endpoints::seal_with(seal_key, &gateway::move_context(move_id), &plain).map_err(|e| Fail::Invalid(format!("the machine's seal key isn't one: {e}")))?;
@@ -349,7 +371,7 @@ impl Host {
         drop(plain);
         let _guard = self.gateway.changing.lock().await;
         let mut stored = self.hosted().map(|h| h.stored).unwrap_or_default();
-        let gateway::Moving { keys, accounts, left: carried } = moving;
+        let gateway::Moving { keys, accounts, left: carried, clients } = moving;
         let mut taken = 0;
         for (id, key) in keys {
             if settings.upstream(&id).is_some_and(|u| u.key_ref.is_none()) {
@@ -363,6 +385,9 @@ impl Host {
         let hosted = self.gateway_apply(stored).await?;
         let (took, mut left) = hosted.gateway.import_accounts(accounts);
         left.splice(0..0, carried);
+        if let Err(e) = hosted.gateway.import_clients(&clients) {
+            left.push(MoveLeft { what: "the public address's keys".into(), why: format!("they couldn't be kept here ({e:#}): make new ones") });
+        }
         // A 1Password key is read where the gateway runs: here, now.
         for u in &hosted.stored.settings.upstreams {
             if u.key_ref.is_some()

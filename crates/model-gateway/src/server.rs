@@ -401,7 +401,18 @@ async fn authenticate(gw: &Gateway, headers: &HeaderMap, format: WireFormat) -> 
     let refused = || error(format, 401, "a roll gateway client key is needed (Authorization: Bearer rgk_…, or x-api-key)");
     let Some(key) = client_key(headers) else { return Err(Box::new(refused())) };
     let store = gw.inner.store.clone();
-    match tokio::task::spawn_blocking(move || store.verify(&key, now_ms())).await {
+    let tool = tool_of(headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default());
+    let now = now_ms();
+    let checked = tokio::task::spawn_blocking(move || {
+        let client = store.verify(&key, now)?;
+        if let (Some(c), Some(t)) = (&client, tool) {
+            store.saw_tool(&c.id, t)?;
+        }
+        anyhow::Ok(client)
+    })
+    .await;
+    match checked {
+        Ok(Ok(Some(client))) if client.limits.expires_at.is_some_and(|t| t <= now) => Err(Box::new(error(format, 401, "this roll gateway key expired: ask for a new one"))),
         Ok(Ok(Some(client))) => Ok(client),
         Ok(Ok(None)) => Err(Box::new(refused())),
         Ok(Err(e)) => {
@@ -409,6 +420,47 @@ async fn authenticate(gw: &Gateway, headers: &HeaderMap, format: WireFormat) -> 
             Err(Box::new(error(format, 500, "the gateway couldn't check the key")))
         }
         Err(_) => Err(Box::new(error(format, 500, "the gateway couldn't check the key"))),
+    }
+}
+
+/// The tool a request came from, by its user agent: a key's list says where it's used.
+fn tool_of(ua: &str) -> Option<&'static str> {
+    let ua = ua.to_ascii_lowercase();
+    [
+        ("claude-cli", "Claude Code"),
+        ("claude-code", "Claude Code"),
+        ("codex", "Codex"),
+        ("opencode", "opencode"),
+        ("cursor", "Cursor"),
+        ("aider", "Aider"),
+        ("zed", "Zed"),
+        ("cline", "Cline"),
+        ("anthropic/", "Anthropic SDK"),
+        ("openai/", "OpenAI SDK"),
+    ]
+    .iter()
+    .find(|(needle, _)| ua.contains(needle))
+    .map(|(_, name)| *name)
+}
+
+/// Whether `client` may ask for `model` now: its models, and its daily tokens (input, output and
+/// cache, as usage counts them, in this UTC day). Why not, as the client's API's error.
+async fn within_limits(gw: &Gateway, client: &ClientRef, model: &str, format: WireFormat) -> Result<(), Box<Response>> {
+    if !client.limits.allows(model) {
+        return Err(Box::new(error(format, 403, &format!("this roll gateway key can't use {model}"))));
+    }
+    let Some(budget) = client.limits.daily_tokens else { return Ok(()) };
+    let (store, id, now) = (gw.inner.store.clone(), client.id.clone(), now_ms());
+    let day = now - now % (24 * 3_600_000);
+    match tokio::task::spawn_blocking(move || store.tokens_since(&id, day)).await {
+        Ok(Ok(used)) if used < budget => Ok(()),
+        Ok(Ok(_)) => {
+            let secs = (day + 24 * 3_600_000).saturating_sub(now).div_ceil(1000).max(1);
+            let mut r = error(format, 429, "this roll gateway key used its tokens for today; it works again tomorrow (UTC)");
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            Err(Box::new(r))
+        }
+        _ => Err(Box::new(error(format, 500, "the gateway couldn't check the key's budget"))),
     }
 }
 
@@ -538,6 +590,9 @@ async fn generate(gw: Gateway, format: WireFormat, headers: HeaderMap, body: Bod
     let Some(model) = wire::request_model(&body).map(str::to_string).filter(|m| !m.is_empty() && m.len() <= agent_proto::gateway_limits::MODEL) else {
         return error(format, 400, "the request names no model");
     };
+    if let Err(r) = within_limits(&gw, &client, &model, format).await {
+        return *r;
+    }
     let live = gw.live();
     let session = if live.settings.affinity { route::session_id(&headers, &body).map(|s| format!("{}/{s}", client.id)) } else { None };
     let req = Req {
@@ -1251,14 +1306,18 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
     let Ok(_permit) = gw.inner.inflight.clone().try_acquire_owned() else {
         return error(format, 503, "the gateway is serving as many requests as it takes; try again shortly");
     };
-    if let Err(r) = authenticate(&gw, &headers, format).await {
-        return *r;
-    }
+    let client = match authenticate(&gw, &headers, format).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
     let (raw, body) = match read_body(body, format).await {
         Ok(b) => b,
         Err(r) => return *r,
     };
     let model = wire::request_model(&body).unwrap_or_default().to_string();
+    if !client.limits.allows(&model) {
+        return error(format, 403, &format!("this roll gateway key can't use {model}"));
+    }
     let live = gw.live();
     gw.ensure_lists(&live, false).await;
     let targets = route::targets(&live.settings, &model, |u, m| gw.lists(u, m));
@@ -1283,14 +1342,16 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
 
 async fn models(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
     let format = if headers.contains_key("anthropic-version") { WireFormat::Messages } else { WireFormat::Chat };
-    if let Err(r) = authenticate(&gw, &headers, format).await {
-        return *r;
-    }
+    let client = match authenticate(&gw, &headers, format).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
     let live = gw.live();
     gw.ensure_lists(&live, true).await;
     let data: Vec<Value> = gw
         .offered(&live)
         .into_iter()
+        .filter(|m| client.limits.allows(m))
         .map(|id| json!({ "id": id, "object": "model", "type": "model", "created": 0, "created_at": "1970-01-01T00:00:00Z", "owned_by": "roll-gateway", "display_name": id }))
         .collect();
     let first = data.first().and_then(|m| m.get("id")).cloned().unwrap_or(Value::Null);

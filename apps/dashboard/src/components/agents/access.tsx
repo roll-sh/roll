@@ -36,6 +36,7 @@ import { accountsNeeded, ONE_CLICK_LINE } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayMenu, ManageLine } from "./gateway/manage";
+import { openGatewayPopup } from "./gateway/popup";
 import { GatewayNotice } from "./gateway/notice";
 import { OneClickLine, ProviderList, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
@@ -351,8 +352,17 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
   const users = a.links.filter((l) => l.card === c.key && l.kind === "uses" && l.state === "on");
   const host = c.host ? name(c.host) : null;
   const open = settingsOf(c);
+  // The gateway's card opens its popup; its own buttons, links and menus keep their clicks.
+  const popup =
+    c.kind === "gateway" && a.plan && a.editable
+      ? (e: React.MouseEvent<HTMLDivElement>) => {
+          const t = e.target as HTMLElement;
+          if (!t.closest("[data-card-open]") && t.closest("button, a, input, [role=menu], [role=menuitem], [data-nodrag]")) return;
+          openGatewayPopup();
+        }
+      : undefined;
   return (
-    <Card width={272} label={`${c.label} ${c.name}`} className={c.readOnly ? "" : "[[data-connecting]_&]:border-accent/45 [[data-connecting]_&]:shadow-card-hover"}>
+    <Card width={272} label={`${c.label} ${c.name}`} onClick={popup} className={c.readOnly ? "" : "[[data-connecting]_&]:border-accent/45 [[data-connecting]_&]:shadow-card-hover"}>
       <span aria-hidden data-port className={cn("absolute top-[24.5px] -right-[3.5px] size-[7px] rounded-full border transition-colors duration-150 [[data-greek]_&]:hidden", users.length ? "border-subtle bg-subtle" : "border-line-3 bg-panel")} />
       <div className="space-y-2 px-3 pt-2.5 pb-3">
         <div className="flex items-center gap-2.5">

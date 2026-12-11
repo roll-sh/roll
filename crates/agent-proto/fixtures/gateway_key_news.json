@@ -1,0 +1,16 @@
+[
+  {
+    "name": "Ada's laptop",
+    "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+  },
+  {
+    "name": "CI",
+    "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+    "limits": {
+      "models": [
+        "claude-sonnet-4-5"
+      ],
+      "expires_at": 1762000000000
+    }
+  }
+]
