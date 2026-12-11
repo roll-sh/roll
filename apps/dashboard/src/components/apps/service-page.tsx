@@ -288,7 +288,7 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
       action: (
         <>
           <button type="button" className={btn} onClick={() => go({ tab })}>
-            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : "See its events"}
+            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : tab === "deployments" ? "See its build log" : "See its events"}
           </button>
           {!a.acked && (
             <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && (setAcked((n) => n + 1), void refreshNeedsYou()))}>
@@ -453,6 +453,8 @@ function alertAbout(a: OpenAlert, service: string, env: string) {
 /** The tab that shows why an alert fired. */
 function alertTab(kind: string): ServiceTab {
   if (kind === "alert.log") return "logs";
+  // A failed deploy's why is its build log, on Deployments.
+  if (kind === "deploy.failed") return "deployments";
   if (["alert.errors", "alert.latency", "alert.memory", "alert.cpu", "alert.capacity", "alert.metric", "alert.route", "alert.anomaly", "alert.slo"].includes(kind)) return "metrics";
   return "events";
 }
