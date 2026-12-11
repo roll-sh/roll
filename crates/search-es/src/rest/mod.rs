@@ -350,13 +350,18 @@ pub async fn handle_admitted(cluster: &Cluster, mut req: EsRequest, admitted: Op
             *v = a;
         }
     }
-    let handled = crate::thread_pool::holding(node, async {
-        match cluster.dialect {
-            Dialect::Elasticsearch => handle_inner(cluster, &req, admitted).await,
-            // Parsers whose grammar differs between the dialects read `opensearch::active()`.
-            Dialect::OpenSearch => crate::opensearch::Scoped::new(handle_inner(cluster, &req, admitted)).await,
-        }
-    });
+    // Boxed: `holding` moves it into the request's slot scope, and a debug build copies a moved
+    // future on the stack in each frame it passes, once more for every internal call.
+    let handled = crate::thread_pool::holding(
+        node,
+        Box::pin(async {
+            match cluster.dialect {
+                Dialect::Elasticsearch => handle_inner(cluster, &req, admitted).await,
+                // Parsers whose grammar differs between the dialects read `opensearch::active()`.
+                Dialect::OpenSearch => crate::opensearch::Scoped::new(handle_inner(cluster, &req, admitted)).await,
+            }
+        }),
+    );
     // A branch's write that may leave a field unembedded (roll previews' masking).
     let mut resp = crate::xpack::inference::semantic::honour_unembedded(cluster, &req, handled).await;
     finish_headers(&mut resp, &req, cluster.dialect);

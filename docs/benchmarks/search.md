@@ -1008,8 +1008,9 @@ back around every call to an inference endpoint (and a JWT realm's key fetch, a 
 `fairness.rs`'s `writes_waiting_on_endpoints_hold_no_slot`: two tenants send as many
 `semantic_text` bulks each as the node has write slots, all held at their own endpoints; every
 one of them reaches its endpoint (so none waits in its own pool), none holds a write slot or a
-running slot, and a third tenant's writes are served meanwhile. On 4 running slots and on 16; at
-`864cc1e50d` the third tenant's write timed out on both. Not measured for throughput: a bulk's
+running slot, and a third tenant's writes are served meanwhile. On 4 running slots and on 16; with
+`864cc1e50d`'s code the third tenant's write timed out after 10 s on 4 (the first case: the test
+stops there). Not measured for throughput: a bulk's
 embeddings now pay a queue's turn after the wait, which on a node with free slots is one
 uncontended acquire each (pool, share, running), and the flood harness above calls no endpoint.
 
