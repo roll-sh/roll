@@ -125,7 +125,7 @@ export function ProjectCard({ project: p, ws, lives }: { project: WorkspaceProje
         )}
         {staged > 0 && <span className="text-accent">{staged} staged</span>}
         <span className="ml-auto shrink-0 font-mono text-[11px] text-subtle">
-          <b className="font-medium text-fg">{s.pending && !s.usd ? "…" : usd(s.usd)}</b> · ≈ {usd(projectMonth(s.usd, month))}
+          <b className="font-medium text-fg" title={s.unread ? "Some of its resources' spend couldn't be read: at least this" : undefined}>{s.pending && !s.usd ? "…" : `${s.unread ? "≥ " : ""}${usd(s.usd)}`}</b> · ≈ {usd(projectMonth(s.usd, month))}
         </span>
       </div>
     </Link>
@@ -236,7 +236,7 @@ function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceStat
     <Panel id="usage" title={month.label} aside={`day ${month.elapsed} of ${month.days}`}>
       <div className="px-3.5 pb-3.5">
         <div className="flex h-8 items-baseline gap-2.5 font-mono">
-          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{figure(usd(total.usd))}</span>
+          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{figure(`${total.unread ? "≥ " : ""}${usd(total.usd)}`)}</span>
           {known && (
             <span className="text-[11.5px] text-subtle">
               ≈ {usd(projectMonth(total.usd, month))} by {month.end}
@@ -264,7 +264,8 @@ function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceStat
           </>
         )}
 
-        {known && !total.pending && cents(total.usd) === 0 && (
+        {known && total.unread && <p className="mt-4 text-[11.5px] leading-relaxed text-subtle">Some resources' spend couldn&apos;t be read just now: the figure is what was. It reads again in a few minutes.</p>}
+        {known && !total.pending && !total.unread && cents(total.usd) === 0 && (
           <p className="mt-4 text-[11.5px] leading-relaxed text-subtle">Nothing metered yet. A resource that has scaled to zero costs $0.00 until something uses it.</p>
         )}
       </div>

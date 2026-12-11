@@ -89,7 +89,10 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
             <span>{month.label}</span>
             {ws.status === "ready" && billing.status !== "loading" ? (
               <span className="font-mono tabular-nums">
-                <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg">{usd(total.usd)}</b>
+                <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg" title={total.unread ? "Some resources' spend couldn't be read: at least this" : undefined}>
+                  {total.unread ? "≥ " : ""}
+                  {usd(total.usd)}
+                </b>
                 <span className="text-subtle"> · ≈ {usd(projectMonth(total.usd, month))}</span>
               </span>
             ) : ws.status === "loading" || billing.status === "loading" ? (
@@ -291,7 +294,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
                   <ProjectRowLine project={p} staged={staged.length} waits={waits} />
                 </span>
               </span>
-              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
+              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? `${spend.unread ? "≥ " : ""}${usd(spend.usd)}` : ""}</span>
             </Link>
           );
         })}

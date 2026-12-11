@@ -389,14 +389,17 @@ export function useWorkspace(): WorkspaceState {
   return s;
 }
 
-/** This month's spend for a set of resources: the sum, and whether every figure is in yet. */
+/** This month's spend for a set of resources: the sum, whether every figure is in yet, and
+ *  whether one couldn't be read (`null`: the sum is then a floor, never said as the whole). */
 export function spendOf(s: WorkspaceState, resources: { kind: ResourceKind; ref: string }[]) {
   let usd = 0;
   let pending = false;
+  let unread = false;
   for (const r of resources) {
     const v = s.spend.get(resourceKey(r));
     if (v === undefined) pending = true;
-    else if (v !== null) usd += v;
+    else if (v === null) unread = true;
+    else usd += v;
   }
-  return { usd, pending };
+  return { usd, pending, unread };
 }
