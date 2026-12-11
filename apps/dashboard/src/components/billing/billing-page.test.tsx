@@ -212,4 +212,19 @@ describe("an org's billing page", () => {
     expect(total("Total due")).toHaveAttribute("title", "$127.330000000");
     expect(total("Total due")).toHaveTextContent("$127.33");
   });
+
+  it("says a statement it couldn't read, never an empty month, and reads it again", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team"));
+    const ok = billing.statement.getMockImplementation()!;
+    billing.statement.mockRejectedValue(new Error("Can't reach roll"));
+    show();
+    expect(await screen.findByText("This month's spend didn't load")).toBeInTheDocument();
+    expect(await screen.findByText("Past months didn't load")).toBeInTheDocument();
+    expect(screen.queryByText(/No past months yet/)).not.toBeInTheDocument();
+    billing.statement.mockImplementation(ok);
+    await userEvent.click(screen.getAllByRole("button", { name: "Try again" })[0]);
+    expect(await screen.findByRole("button", { name: /November 2026/ })).toBeInTheDocument();
+    expect(screen.queryByText("This month's spend didn't load")).not.toBeInTheDocument();
+  });
 });
