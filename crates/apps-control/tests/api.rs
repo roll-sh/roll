@@ -7654,7 +7654,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     };
     let ready = |name: &'static str| {
         let path = format!("{base}/views/{name}");
-        let get = operator.clone();
+        let get = operator;
         async move {
             for _ in 0..3000 {
                 let (_, v) = get("GET", &path, None).await;
