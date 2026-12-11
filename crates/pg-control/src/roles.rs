@@ -697,14 +697,14 @@ pub fn app_verifier(role: &str, password: &str, secret: &str) -> String {
 /// other.
 fn salted_verifier(password: &str, salt: &[u8; 16]) -> Option<String> {
     use base64::Engine as _;
-    use hmac::Mac;
-    use sha2::Digest;
+    use roll_crypto::hmac::Mac;
+    use roll_crypto::sha2::Digest;
     const ITERATIONS: u32 = 4096;
     if !password.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return None;
     }
     let hmac = |key: &[u8], data: &[u8]| -> [u8; 32] {
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
         m.update(data);
         m.finalize().into_bytes().into()
     };
@@ -715,7 +715,7 @@ fn salted_verifier(password: &str, salt: &[u8; 16]) -> Option<String> {
         u = hmac(password.as_bytes(), &u);
         salted = std::array::from_fn(|i| salted[i] ^ u[i]);
     }
-    let stored: [u8; 32] = sha2::Sha256::digest(hmac(&salted, b"Client Key")).into();
+    let stored: [u8; 32] = roll_crypto::sha2::Sha256::digest(hmac(&salted, b"Client Key")).into();
     let server = hmac(&salted, b"Server Key");
     let b64 = base64::engine::general_purpose::STANDARD;
     Some(format!("SCRAM-SHA-256${ITERATIONS}:{}${}:{}", b64.encode(salt), b64.encode(stored), b64.encode(server)))
@@ -756,9 +756,9 @@ mod tests {
     #[test]
     fn a_salted_verifier_is_what_postgres_would_store() {
         use base64::Engine as _;
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let b64 = base64::engine::general_purpose::STANDARD;
         let v = super::salted_verifier("s3cret-Pass_1", &[7; 16]).unwrap();
         assert_eq!(super::salted_verifier("s3cret-Pass_1", &[7; 16]).as_ref(), Some(&v));
@@ -775,10 +775,10 @@ mod tests {
         let last = String::from_utf8(client.message().to_vec()).unwrap();
         let (without_proof, proof) = last.rsplit_once(",p=").unwrap();
         let auth = format!("{first_bare},{server_first},{without_proof}");
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&stored).unwrap();
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&stored).unwrap();
         m.update(auth.as_bytes());
         let signature = m.finalize().into_bytes();
         let key: Vec<u8> = b64.decode(proof).unwrap().iter().zip(signature).map(|(p, s)| p ^ s).collect();
-        assert_eq!(sha2::Sha256::digest(&key).to_vec(), stored);
+        assert_eq!(roll_crypto::sha2::Sha256::digest(&key).to_vec(), stored);
     }
 }
