@@ -36,7 +36,6 @@ import { hostAccounts } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayNotice } from "./gateway/notice";
-import { GatewaySetup } from "./gateway/wizard";
 import { GatewaySignIn, ModelAccessSetup } from "./model-access";
 import { PoolNotice } from "./pool-notice";
 import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
@@ -124,12 +123,10 @@ export interface AccessState {
   onDisconnect: (link: string) => void;
   /** The popover and the dialogs it opens, to render beside the canvas. */
   layer: ReactNode;
-  /** "+ Add" (Gateway on a machine): the gateway's setup, or its settings once there's one. */
-  addGateway: () => void;
-  /** "+ Add" (CLIProxyAPI on a sandbox): the pool made on a new sandbox, or its settings once there's one. */
+  /** "+ Add" (CLIProxyAPI pool): the pool made on a new sandbox, or its settings once there's one. */
   addPool: () => void;
   hasPool: boolean;
-  /** "+ Add" (Model access, one click): the gateway on a new sandbox, every machine on it. */
+  /** "+ Add" (Model access): one click (the gateway on a new sandbox, every machine on it), or its settings once there's one. */
   addModelAccess: () => void;
 }
 
@@ -279,9 +276,6 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
   const shown = kept.value;
   const card = shown ? cards.get(shown.card) : undefined;
   const machine = shown ? byId.get(shown.machine) : undefined;
-  const [setup, setSetup] = useState(false);
-  const wizard = useKept(setup);
-  const addGateway = useCallback(() => (plan ? openSettings("owner", "Gateway") : setSetup(true)), [plan]);
   const [rent, setRent] = useState(false);
   const renting = useKept(rent);
   const addPool = useCallback(() => (pool ? window.location.assign(poolSettingsHref(owner)) : setRent(true)), [pool, owner]);
@@ -308,7 +302,6 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
           />
         )}
       </Popover>
-      {wizard.value && <GatewaySetup key={wizard.key} open={wizard.open} onExited={wizard.onExited} machines={[...machines].sort((a, b) => a.name.localeCompare(b.name))} onClose={() => (setSetup(false), void reload())} onDone={() => void reload()} />}
       {renting.value && <PoolOnSandbox key={renting.key} open={renting.open} onExited={renting.onExited} onClose={() => (setRent(false), void reload())} />}
       {oneClickKept.value && (
         <ModelAccessSetup key={oneClickKept.key} open={oneClickKept.open} onExited={oneClickKept.onExited} host={oneClickKept.value.host} onClose={() => (setOneClick(null), void reload())} />
@@ -317,7 +310,7 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
   );
   // With a gateway already, "one click" is joining the machines that aren't on it: its settings.
   const addModelAccess = useCallback(() => (plan ? openSettings("owner", "Gateway") : setUpAccess()), [plan, setUpAccess]);
-  return { ctx, cards: access.cards, links, onDisconnect, layer, addGateway, addPool, hasPool: !!pool, addModelAccess };
+  return { ctx, cards: access.cards, links, onDisconnect, layer, addPool, hasPool: !!pool, addModelAccess };
 }
 
 const KIND_ICON: Record<AccessCard["kind"], LucideIcon> = { cliproxy: ArrowLeftRight, endpoint: Link2, gateway: Network, pool: UsersRound };
@@ -672,19 +665,18 @@ function AddRow({ icon, title, line, onClick }: { icon: ReactNode; title: string
 /** The canvas toolbar's "+ Add": a machine (a sandbox or your computer), or a way to reach models. */
 export function AddMenu({
   onMachine,
-  onGateway,
   hasGateway,
   onPool,
   hasPool,
   onModelAccess,
 }: {
   onMachine: (way: "sandbox" | "computer") => void;
-  onGateway: () => void;
   hasGateway: boolean;
+  /** CLIProxyAPI on a sandbox for an org (after model access, which is the way in), or its settings. */
   onPool: () => void;
   hasPool: boolean;
-  /** "Model access (one click)": the gateway on a new sandbox, every machine on it. Unset: not offered. */
-  onModelAccess?: () => void;
+  /** Model access in one click (the gateway on a new sandbox, every machine on it), or its settings once set up. */
+  onModelAccess: () => void;
 }) {
   return (
     <Menu>
@@ -700,10 +692,13 @@ export function AddMenu({
         <MenuSeparator />
         <MenuGroup>
           <MenuGroupLabel>Model access</MenuGroupLabel>
-          {onModelAccess && !hasGateway && <AddRow icon={<Sparkles />} title="Model access (one click)" line="Rents a small sandbox (by the hour) for your own gateway" onClick={onModelAccess} />}
-          <AddRow icon={<UsersRound />} title={hasPool ? "Pool settings" : "CLIProxyAPI on a sandbox"} line="Your org's subscriptions, shared by its machines" onClick={onPool} />
-          <AddRow icon={<Network />} title={hasGateway ? "Gateway settings" : "Gateway on a machine"} line="Your API keys, with failover and usage" onClick={onGateway} />
-          <AddRow icon={<Link2 />} title="Endpoint" line="Any URL and key: OpenRouter, a proxy…" onClick={addEndpoint} />
+          {hasGateway ? (
+            <AddRow icon={<Network />} title="Settings" line="Sign-ins, keys, machines and usage" onClick={onModelAccess} />
+          ) : (
+            <AddRow icon={<Sparkles />} title="Set up in one click" line="Sign in once, and every machine uses it" onClick={onModelAccess} />
+          )}
+          <AddRow icon={<Link2 />} title="Custom endpoint" line="Any URL and key: OpenRouter, a proxy…" onClick={addEndpoint} />
+          <AddRow icon={<UsersRound />} title={hasPool ? "Pool settings" : "CLIProxyAPI pool"} line="An org's subscriptions on a sandbox of its own" onClick={onPool} />
         </MenuGroup>
       </MenuPopup>
     </Menu>
