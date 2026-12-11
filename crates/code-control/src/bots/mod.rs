@@ -14,6 +14,7 @@ pub(crate) mod comments;
 pub(crate) mod credential;
 pub mod events;
 pub(crate) mod exchanges;
+pub(crate) mod gateway;
 pub(crate) mod goals;
 pub(crate) mod inbox;
 pub(crate) mod limits;

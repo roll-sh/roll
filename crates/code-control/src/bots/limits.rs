@@ -1,8 +1,9 @@
 //! What holds or refuses a turn once its credential is decided (docs/code/bots.md §6.6, 8 to 18):
 //! two live sessions per plan account (`plan_busy`), unattended work pausing at 80% of a plan's
-//! window until it resets (`plan_paced`, §5.8), money reserved before a turn on a key is
-//! dispatched (`budget`, §7.4), and the turns-per-session-per-day cap (`cap`, §7.5). Each reads
-//! now; the reservation is made in the same write that checks the budget.
+//! window until it resets (`plan_paced`, §5.8), money reserved before a turn on a key or the
+//! owner's model gateway is dispatched (`budget`, §7.4), and the turns-per-session-per-day cap
+//! (`cap`, §7.5). Each reads now; the reservation is made in the same write that checks the
+//! budget.
 
 use super::turn::TurnRow;
 use super::{BotRow, parse_json};
@@ -171,23 +172,31 @@ pub(crate) fn limited(bot: &BotRow, credential: &Value, run: &agent_proto::Run, 
     Some(Limited { reason: if pool { "pool_limited" } else { "plan_limit" }, ended, waiting, resume_at: resets.unwrap_or_else(|| now() + LIMIT_UNKNOWN_S) })
 }
 
-/// A turn's real cost, its usage's `usd` (keys only).
+/// Whether a turn costs money per turn, which its budgets count: on a key, or on the owner's model
+/// gateway (whose accounts and keys are the owner's to pay for).
+fn costs_money(credential: &Value) -> bool {
+    matches!(credential["mode"].as_str(), Some("endpoint" | "gateway"))
+}
+
+/// A turn's real cost, its usage's `usd` (keys and the gateway only).
 pub(crate) fn usd_of(usage: &str) -> f64 {
     parse_json(usage, json!({}))["usd"].as_f64().unwrap_or(0.0)
 }
 
-/// §7.4: before a turn on a key is dispatched, its estimate (the bot's last 10 turns' median, at
-/// least [`MIN_ESTIMATE_USD`]) is reserved in the same write that checks the session's, the bot's
-/// month's and the owner's month's budgets. `Some(words)` holds the turn (`budget`). A turn
-/// already holding a reservation keeps it.
-pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value) -> Result<Option<String>> {
-    if credential["mode"] != "endpoint" {
+/// §7.4: before a turn on a key or the owner's model gateway is dispatched, its estimate (the
+/// bot's last 10 turns' median, at least [`MIN_ESTIMATE_USD`]) is reserved in the same write that
+/// checks the session's, the bot's month's and the owner's month's budgets. On the gateway the
+/// bot's month is the more of roll's count and the gateway's own (`gateway_month`: every key the
+/// bot made, its agents' requests too). `Some(words)` holds the turn (`budget`). A turn already
+/// holding a reservation keeps it.
+pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value, gateway_month: Option<f64>) -> Result<Option<String>> {
+    if !costs_money(credential) {
         return Ok(None);
     }
     let budget = parse_json(&bot.budget, json!({}));
     let monthly = budget["monthly_usd"].as_f64().unwrap_or(KEY_MONTHLY_USD);
     let session_cap = budget["session_usd"].as_f64();
-    let minutes = budget["turn_minutes"].as_i64().unwrap_or(TURN_MINUTES);
+    let minutes = turn_minutes(bot);
     let (_, month_start, month, month_name) = today_and_month();
     let owner_name = code.owner_name_of(&bot.owner_id);
     let fixer = code.fixer(&bot.owner_id, true);
@@ -248,7 +257,7 @@ pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value
         {
             return Ok(Some(wont_fit(&me, (cap, format!("this session's ${cap:.2}")), used, raise)));
         }
-        let used = spent(c, "b.id", &bot.id)?;
+        let used = spent(c, "b.id", &bot.id)?.max(gateway_month.unwrap_or(0.0));
         if used + estimate > monthly {
             return Ok(Some(wont_fit(&me, (monthly, format!("its ${monthly:.2} for {month_name}")), used, raise)));
         }
@@ -298,10 +307,11 @@ pub(crate) fn renew(code: &Code, turn: &str, minutes: i64) -> Result<()> {
 }
 
 /// A turn's usage as `bot_turns.usage` keeps it (§10.6 `TurnUsage`): tokens and minutes from the
-/// run, and dollars only on a key (a plan's turns cost no money per turn). Written when it changed.
+/// run, and dollars only on a key or the gateway (a plan's turns cost no money per turn). Written
+/// when it changed.
 pub(crate) fn record_usage(code: &Code, t: &TurnRow, run: &agent_proto::Run, credential: &Value) -> Result<()> {
     let started = t.started_at.unwrap_or(t.created_at);
-    let usd = if credential["mode"] == "endpoint" { run.usage.cost_usd } else { None };
+    let usd = if costs_money(credential) { run.usage.cost_usd } else { None };
     let u = &run.usage;
     let usage = json!({
         "tokens": u.input_tokens + u.output_tokens,

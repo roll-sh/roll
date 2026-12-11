@@ -996,6 +996,8 @@ export interface KeyLimits {
   daily_tokens?: number;
   /** `daily_tokens` is its maker's, across every key they made (a member's keys). */
   per_person?: boolean;
+  /** With `per_person`, whose day `daily_tokens` counts in when not the maker's (a bot's key for a member's turns). */
+  person?: string;
 }
 
 /** What a public key is sealed with for the browser that asked for it. */
@@ -1465,6 +1467,12 @@ export interface BotPool {
   client: string;
   sealed: SealedSecret;
 }
+/** `bot.start`'s model gateway: the bot's own client key on this home (its box only when first issued). */
+export interface BotGateway {
+  base_url: string;
+  client: string;
+  sealed?: SealedSecret;
+}
 
 export interface SettingsBase {
   worktree_dir: string;
@@ -1706,6 +1714,8 @@ export type Command =
       isolated?: boolean;
       /** The org's pool for this turn (docs/code/bots.md §6.3). */
       pool?: BotPool;
+      /** The owner's model gateway for this turn (docs/code/bots.md §6.1). */
+      gateway?: BotGateway;
       /** A lead's turn (§7.5): no checkout, an empty directory of its own. */
       lead?: boolean;
       /** How many agents the turn may run at once (§5.13); none when absent. */
@@ -1867,7 +1877,7 @@ export interface CommandRequest {
 
 // ── replies ──
 
-export type ErrorCode = "not_found" | "invalid" | "conflict" | "provider" | "machine_offline" | "timeout" | "internal";
+export type ErrorCode = "not_found" | "invalid" | "conflict" | "provider" | "machine_offline" | "timeout" | "internal" | "key_gone";
 
 export interface Diff {
   stat: DiffStat;
@@ -1912,6 +1922,8 @@ export interface Landing {
 export type Reply =
   | { type: "ok" }
   | { type: "created"; id: string }
+  /** `bot.start`'s thread, and the bots' gateway keys the machine dropped to make room (the relay revokes them). */
+  | { type: "bot_started"; id: string; dropped?: string[] }
   | ({ type: "diff" } & Diff)
   | { type: "entries"; entries: FsEntry[] }
   | ({ type: "file" } & FileContent)
@@ -2704,7 +2716,7 @@ const gatewayRunD: Decoder<GatewayRun> = withDefault(
   () => ({ state: "stopped" as const }),
 );
 const keyStateD = literal("none", "sealed", "reference");
-const keyLimitsD = obj<KeyLimits>({ models: optional(array(str)), expires_at: optional(int), daily_tokens: optional(int), per_person: optional(bool) });
+const keyLimitsD = obj<KeyLimits>({ models: optional(array(str)), expires_at: optional(int), daily_tokens: optional(int), per_person: optional(bool), person: optional(str) });
 const gatewayClientD = obj<GatewayClient>({
   id: str,
   name: str,
@@ -2936,6 +2948,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       mcp: obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }),
       isolated: optional(bool),
       pool: optional(obj<BotPool>({ base_url: str, client: str, sealed: sealedSecretD })),
+      gateway: optional(obj<BotGateway>({ base_url: str, client: str, sealed: optional(sealedSecretD) })),
       lead: optional(bool),
       agents: optional(int),
       private_to: optional(str),
@@ -3042,6 +3055,7 @@ const diffFields = { stat: diffStatD, files: array(fileChangeD), truncated: with
 export const replyD: Decoder<Reply> = tagged("type", {
   ok: obj<object>({}),
   created: obj<{ id: string }>({ id: str }),
+  bot_started: obj<{ id: string; dropped?: string[] }>({ id: str, dropped: optional(array(str)) }),
   diff: obj<Diff>(diffFields),
   entries: obj<{ entries: FsEntry[] }>({
     entries: array(obj<FsEntry>({ name: str, dir: bool, size: withDefault(int, () => 0) })),
@@ -3079,7 +3093,7 @@ export const replyD: Decoder<Reply> = tagged("type", {
   pulled: pullResultD,
   cleaned: obj<CleanupReport>({ removed: array(str), kept: array(obj<{ thread: string; reason: KeptReason }>({ thread: str, reason: keptReasonD })) }),
   error: obj<{ code: ErrorCode; message: string }>({
-    code: literal("not_found", "invalid", "conflict", "provider", "machine_offline", "timeout", "internal"),
+    code: literal("not_found", "invalid", "conflict", "provider", "machine_offline", "timeout", "internal", "key_gone"),
     message: str,
   }),
 } satisfies Record<Reply["type"], Decoder<object>>);

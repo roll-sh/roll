@@ -822,7 +822,7 @@ async fn drop_work(State(code): S, caller: Caller, Path((owner, thread)): Path<(
 pub(crate) fn reply_status(reply: &Reply) -> StatusCode {
     match reply {
         Reply::Error(e) => match e.code {
-            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::NotFound | ErrorCode::KeyGone => StatusCode::NOT_FOUND,
             ErrorCode::Invalid => StatusCode::BAD_REQUEST,
             ErrorCode::Conflict => StatusCode::CONFLICT,
             ErrorCode::Provider => StatusCode::UNPROCESSABLE_ENTITY,

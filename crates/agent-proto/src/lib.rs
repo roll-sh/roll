@@ -77,7 +77,7 @@ pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
 };
 pub use gateway::{
-    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayAccountSet, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMe, GatewayMeUsage,
+    AccountState, Attempt, BotGateway, CircuitState, ClientSeen, GatewayAccount, GatewayAccountSet, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMe, GatewayMeUsage,
     GatewayMember, GatewayMove, GatewayMoved, GatewayRole, GatewaySigninNew, GatewaySigninPaste, SharedAccount, UsageShare, GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
     RouteSpec, RouteTarget, SigninFlow, SigninState,
     SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
@@ -2266,6 +2266,10 @@ pub enum Command {
         /// home. Unset: the provider runs as the credential the relay decided.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<BotPool>,
+        /// The owner's model gateway (docs/code/bots.md §6.1): the turn's provider goes through
+        /// it with the bot's own client key on this home. Unset: as `pool` says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway: Option<Box<BotGateway>>,
         /// A lead's turn (docs/code/bots.md §7.5): it writes no code, so it gets no checkout. It
         /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
         #[serde(default, skip_serializing_if = "is_false")]
@@ -2781,6 +2785,13 @@ pub enum Reply {
     Ok,
     /// The command made a record (a project, thread, run or terminal).
     Created { id: String },
+    /// `bot.start`'s thread, and the bots' keys on the model gateway this machine stopped keeping
+    /// to make room for the turn's (it keeps at most 64): the relay revokes those.
+    BotStarted {
+        id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
+    },
     Diff(Diff),
     Entries { entries: Vec<FsEntry> },
     File(FileContent),
@@ -2877,6 +2888,9 @@ pub enum ErrorCode {
     /// The daemon didn't answer in time (from the relay).
     Timeout,
     Internal,
+    /// `bot.start`: the bot's key on the model gateway isn't kept on this machine, or can't be
+    /// opened here (sealed to a key it no longer has). The relay revokes it and issues another.
+    KeyGone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

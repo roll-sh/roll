@@ -126,6 +126,18 @@ impl Host {
         if let Some(pool) = &bot.pool {
             self.pool_use(&spec.provider, pool)?;
         }
+        let mut dropped = Vec::new();
+        if let Some(gw) = bot.gateway.take() {
+            let gw = match self.keep_bot_gateway_key(gw)? {
+                Ok((gw, d)) => {
+                    dropped = d;
+                    gw
+                }
+                Err(message) => return Ok(Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::KeyGone, message })),
+            };
+            self.bot_gateway_use(&spec.provider, &gw)?;
+            bot.gateway = Some(gw);
+        }
         if let Some(id) = thread.filter(|id| self.store.thread_state::<Private>(id).ok().flatten().is_some_and(|p| p.bot.is_some())) {
             let mut rt = self.lock(&id).await?;
             if rt.active.is_some() {
@@ -139,7 +151,7 @@ impl Host {
             self.save_private(&rt)?;
             self.close_session(&mut rt).await;
             self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await?;
-            return Ok(Reply::Created { id: id.0 });
+            return Ok(Reply::BotStarted { id: id.0, dropped });
         }
         self.offered(&spec.provider)?;
         let id = ThreadId::from_suffix(&suffix());
@@ -213,7 +225,7 @@ impl Host {
         if let Err(Fail::Internal(e)) = self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await {
             return Err(Fail::Internal(e));
         }
-        Ok(Reply::Created { id: id.0 })
+        Ok(Reply::BotStarted { id: id.0, dropped })
     }
 
     /// The project leads' turns run under: `<home>/leads`, made the first time, never a

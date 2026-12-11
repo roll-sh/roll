@@ -18,7 +18,7 @@ import { ROLL_API } from "./roll-api";
 
 // ── §10.6 ──
 
-export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
+export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint" | "gateway";
 export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
 /** `stopped`: its last turn was stopped. */
@@ -314,7 +314,7 @@ export interface TurnCredential {
   /** null: nothing is set for work no one waits for (the turn holds `no_unattended`). */
   mode: CredentialMode | null;
   decided_by: DecidedBy;
-  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool". */
+  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool", "the model gateway". */
   label: string;
   provider: string;
   endpoint_id: string | null;
@@ -443,7 +443,7 @@ export interface RequestAnswer {
 export interface OwnerBotSettings {
   default_credential: "auto" | CredentialMode;
   default_endpoint: string | null;
-  unattended: "auto" | "pool" | "endpoint";
+  unattended: "auto" | "pool" | "gateway" | "endpoint";
   unattended_endpoint: string | null;
   asker_fallback: string | null;
   personal_bots: boolean;
