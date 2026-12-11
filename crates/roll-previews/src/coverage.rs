@@ -75,7 +75,7 @@ pub fn from_browser(line: &str) -> Vec<Ran> {
                         sources.insert(t);
                     }
                     Ok(None) => {}
-                    Err(()) => whole = false,
+                    Err(Unreadable) => whole = false,
                 }
             }
             let unmapped: Vec<String> = s.unmapped.iter().filter(|u| crate::settings::page_path_ok(u)).take(MAX_UNMAPPED).cloned().collect();
@@ -89,18 +89,22 @@ pub fn from_browser(line: &str) -> Vec<Ran> {
         .collect()
 }
 
+/// A source map's name for a file roll can't read ([`tail`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unreadable;
+
 /// A source map's name for a file as a path's tail, matched against a repo's paths by
 /// [`same_file`]: its scheme and bundler namespace (`webpack://app/`), query, leading `./`, `../`
 /// and `/` gone. `Ok(None)`: not a file of the repo's (a bundler's runtime, a virtual module, a
 /// dependency under `node_modules`); `Err`: one roll can't read (too long, control characters),
 /// which makes the flow's coverage say nothing.
-pub fn tail(source: &str) -> Result<Option<String>, ()> {
+pub fn tail(source: &str) -> Result<Option<String>, Unreadable> {
     // Rollup's virtual modules start with a NUL.
     if source.starts_with('\0') || source.is_empty() {
         return Ok(None);
     }
     if source.len() > MAX_PATH * 2 || source.chars().any(char::is_control) {
-        return Err(());
+        return Err(Unreadable);
     }
     let s = source.split(['?', '#']).next().unwrap_or("").replace('\\', "/");
     let s = match s.find("://") {
@@ -126,7 +130,7 @@ pub fn tail(source: &str) -> Result<Option<String>, ()> {
         return Ok(None);
     }
     if t.len() > MAX_PATH {
-        return Err(());
+        return Err(Unreadable);
     }
     Ok(Some(t))
 }
