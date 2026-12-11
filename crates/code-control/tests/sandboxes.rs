@@ -1,6 +1,5 @@
 //! roll-hosted sandboxes (`src/agents/sandbox/`, docs/code/agents.md "Sandboxes"): the API, the
-//! owner's reconciler and metering against a mock agent37 Sandbox API and a mock of roll's
-//! machines service (no real account), the
+//! owner's reconciler and metering against a mock of roll's machines service (no real account), the
 //! machine a sandbox gets (its token really opens the relay link), and the docker backend against
 //! real Docker (skipped without it).
 
@@ -12,7 +11,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use code_control::agents::sandbox::agent37::Agent37Config;
 use code_control::agents::sandbox::docker::{Docker, DockerConfig, Runtime};
 use code_control::agents::sandbox::machines::{Machines, MachinesConfig, list_price};
 use code_control::agents::sandbox::{BackendConfig, BackendError, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, Tier, default_sizes, machines_sizes};
@@ -25,156 +23,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ADMIN: &str = "admin-secret";
-const KEY: &str = "sk_live_test_key_never_shown";
 const SECRET_KEY: &str = "0123456789abcdef0123456789abcdef";
-
-// ── a mock agent37 ──
-
-/// What the mock does on the next create.
-#[derive(Clone, Copy, PartialEq)]
-enum OnCreate {
-    Ok,
-    /// 503 no_capacity (worth retrying).
-    NoCapacity,
-    /// 402 insufficient_balance (won't work).
-    Broke,
-    /// Make the instance, then answer 500 as if the answer was lost.
-    LoseAnswer,
-}
-
-#[derive(Default)]
-struct Mock {
-    instances: BTreeMap<String, Value>,
-    /// Each instance's env (write-only: never in an answer), as created and edited.
-    envs: BTreeMap<String, serde_json::Map<String, Value>>,
-    /// Create bodies received, in order.
-    creates: Vec<Value>,
-    /// `METHOD /path` of every call.
-    calls: Vec<String>,
-    on_create: Vec<OnCreate>,
-    next: u32,
-    /// Deletes answer 500 (a sandbox stays `deleting`).
-    fail_deletes: bool,
-    /// New instances stay `provisioning` until the test says they run.
-    hold_provisioning: bool,
-}
-
-type M = Arc<Mutex<Mock>>;
 
 fn err(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({ "error": { "code": code, "message": format!("mock {code}") } }))).into_response()
-}
-
-fn authed(h: &HeaderMap) -> bool {
-    h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {KEY}"))
-}
-
-async fn create(State(m): State<M>, h: HeaderMap, Json(body): Json<Value>) -> Response {
-    if !authed(&h) {
-        return err(StatusCode::UNAUTHORIZED, "invalid_api_key");
-    }
-    let mut m = m.lock();
-    m.calls.push("POST /v1/instances".into());
-    m.creates.push(body.clone());
-    let what = if m.on_create.is_empty() { OnCreate::Ok } else { m.on_create.remove(0) };
-    match what {
-        OnCreate::NoCapacity => return err(StatusCode::SERVICE_UNAVAILABLE, "no_capacity"),
-        OnCreate::Broke => return err(StatusCode::PAYMENT_REQUIRED, "insufficient_balance"),
-        OnCreate::Ok | OnCreate::LoseAnswer => {}
-    }
-    m.next += 1;
-    let id = format!("inst{:06}", m.next);
-    let status = if m.hold_provisioning { "provisioning" } else { "running" };
-    let inst = json!({ "id": id, "status": status, "metadata": body["metadata"], "resources": body["resources"], "template": body["template"] });
-    m.envs.insert(id.clone(), body["env"].as_object().cloned().unwrap_or_default());
-    m.instances.insert(id, inst.clone());
-    if what == OnCreate::LoseAnswer {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-    }
-    (StatusCode::CREATED, Json(inst)).into_response()
-}
-
-async fn list(State(m): State<M>, h: HeaderMap) -> Response {
-    if !authed(&h) {
-        return err(StatusCode::UNAUTHORIZED, "invalid_api_key");
-    }
-    let mut m = m.lock();
-    m.calls.push("GET /v1/instances".into());
-    Json(json!({ "data": m.instances.values().rev().cloned().collect::<Vec<_>>() })).into_response()
-}
-
-async fn one(State(m): State<M>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    if !authed(&h) {
-        return err(StatusCode::UNAUTHORIZED, "invalid_api_key");
-    }
-    let mut m = m.lock();
-    m.calls.push(format!("GET /v1/instances/{id}"));
-    match m.instances.get(&id) {
-        Some(i) => Json(i.clone()).into_response(),
-        None => err(StatusCode::NOT_FOUND, "not_found"),
-    }
-}
-
-/// `PATCH /v1/instances/{id} {env}`: merged into its env, a `null` unsetting one variable.
-async fn edit(State(m): State<M>, h: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
-    if !authed(&h) {
-        return err(StatusCode::UNAUTHORIZED, "invalid_api_key");
-    }
-    let mut m = m.lock();
-    m.calls.push(format!("PATCH /v1/instances/{id}"));
-    let Some(env) = m.envs.get_mut(&id) else { return err(StatusCode::NOT_FOUND, "not_found") };
-    for (k, v) in body["env"].as_object().cloned().unwrap_or_default() {
-        if v.is_null() {
-            env.remove(&k);
-        } else {
-            env.insert(k, v);
-        }
-    }
-    Json(m.instances[&id].clone()).into_response()
-}
-
-async fn remove(State(m): State<M>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    if !authed(&h) {
-        return err(StatusCode::UNAUTHORIZED, "invalid_api_key");
-    }
-    let mut m = m.lock();
-    m.calls.push(format!("DELETE /v1/instances/{id}"));
-    if m.fail_deletes {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-    }
-    match m.instances.remove(&id) {
-        Some(_) => Json(json!({ "id": id, "deleted": true })).into_response(),
-        None => err(StatusCode::NOT_FOUND, "not_found"),
-    }
-}
-
-async fn action(State(m): State<M>, h: HeaderMap, Path((id, action)): Path<(String, String)>) -> Response {
-    if !authed(&h) {
-        return err(StatusCode::UNAUTHORIZED, "invalid_api_key");
-    }
-    let mut m = m.lock();
-    m.calls.push(format!("POST /v1/instances/{id}/{action}"));
-    let Some(i) = m.instances.get_mut(&id) else { return err(StatusCode::NOT_FOUND, "not_found") };
-    i["status"] = json!(match action.as_str() {
-        "start" | "restart" => "running",
-        "stop" => "stopped",
-        _ => return err(StatusCode::NOT_FOUND, "not_found"),
-    });
-    Json(json!({ "id": id, "status": i["status"] })).into_response()
-}
-
-/// The mock on a free port: its URL and state.
-async fn agent37() -> (String, M) {
-    let m: M = Arc::default();
-    let router = Router::new()
-        .route("/v1/instances", get(list).post(create))
-        .route("/v1/instances/{id}", get(one).delete(remove).patch(edit))
-        .route("/v1/instances/{id}/{action}", post(action))
-        .with_state(m.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (url, m)
 }
 
 // ── roll with sandboxes on ──
@@ -182,23 +34,18 @@ async fn agent37() -> (String, M) {
 struct World {
     a: App,
     url: String,
-    mock: M,
+    /// The mock machines service the sandboxes are on (unused when the test brings a backend).
+    mock: F,
+    mock_url: String,
     owner: String,
     /// The sandbox config the app has (a second relay on the same database gets it too).
     config: SandboxConfig,
 }
 
+/// roll with sandboxes on a mock machines service (`f` may put in another backend).
 async fn world(f: impl FnOnce(&mut SandboxConfig)) -> World {
-    let (mock_url, mock) = agent37().await;
-    let mut a37 = Agent37Config::new(KEY.into());
-    a37.url = mock_url;
-    a37.template = "roll-agent-sandbox@3".into();
-    world_on(BackendConfig::Agent37(a37), mock, f).await
-}
-
-/// roll with sandboxes on `backend` (`mock` is agent37's, whether or not it's the backend).
-async fn world_on(backend: BackendConfig, mock: M, f: impl FnOnce(&mut SandboxConfig)) -> World {
-    let mut sc = SandboxConfig { backend: Some(backend), reconcile_every: Duration::from_millis(100), ..Default::default() };
+    let (mock_url, mock) = fleet().await;
+    let mut sc = SandboxConfig { backend: Some(BackendConfig::Machines(machines_config(&mock_url))), reconcile_every: Duration::from_millis(100), ..Default::default() };
     f(&mut sc);
     let config = sc.clone();
     let a = app_with(|c| {
@@ -213,7 +60,7 @@ async fn world_on(backend: BackendConfig, mock: M, f: impl FnOnce(&mut SandboxCo
     let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "me" })), Some(ADMIN)).await;
     let url = a.serve().await;
     a.code.start_sandboxes();
-    World { a, url, mock, owner: t["token"].as_str().unwrap().to_string(), config }
+    World { a, url, mock, mock_url, owner: t["token"].as_str().unwrap().to_string(), config }
 }
 
 impl World {
@@ -272,7 +119,7 @@ impl World {
         v.as_array().unwrap().iter().find(|m| m["id"] == id).cloned()
     }
 
-    /// A new sandbox, running: its id, its machine, and the machine token agent37 got.
+    /// A new sandbox, running: its id, its machine, and the machine token the service got.
     async fn running(&self) -> (String, String, String) {
         let made = self.create(json!({ "name": "box" })).await;
         let (id, machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
@@ -281,18 +128,16 @@ impl World {
         (id, machine, token)
     }
 
-    /// What agent37 says the sandbox's instance is doing.
+    /// What the service says the sandbox's machine is doing (its `state`).
     fn instance(&self, sandbox: &str) -> String {
-        let m = self.mock.lock();
-        let i = m.instances.values().find(|i| i["metadata"]["roll_sandbox"] == sandbox).expect("an instance");
-        i["status"].as_str().unwrap().to_string()
+        self.mock.lock().of(sandbox).1["state"].as_str().unwrap().to_string()
     }
 
-    /// Wait until the instance is `status`.
+    /// Wait until its machine is `status`.
     async fn instance_is(&self, sandbox: &str, status: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.instance(sandbox) != status {
-            assert!(Instant::now() < deadline, "the instance never became {status}");
+            assert!(Instant::now() < deadline, "its machine never became {status}");
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
@@ -317,11 +162,11 @@ fn status_is(want: &'static str) -> impl Fn(&Value) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
+async fn a_sandbox_runs_from_create_to_delete() {
     let w = world(|_| {}).await;
     let (s, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!((list["backend"].as_str(), list["max"].as_u64(), list["sizes"][0]["name"].as_str(), list["markup_percent"].as_u64()), (Some("agent37"), Some(5), Some("standard"), Some(20)));
+    assert_eq!((list["enabled"].as_bool(), list["local"].as_bool(), list["max"].as_u64(), list["sizes"][0]["name"].as_str()), (Some(true), Some(false), Some(5), Some("standard")));
     // A bot's sandbox home offers the CLIs the image carries, not signed in, and takes the
     // server's sizes (the first when none is named).
     let (_, opts) = w.req("GET", "/v1/code/agents/acme/bots/options", None).await;
@@ -332,14 +177,12 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("no_home")), "{v}");
     let (s, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" } }))).await;
     assert_eq!((s, v["home"]["size"].as_str()), (StatusCode::CREATED, Some("standard")), "{v}");
-    // A size's hour: what agent37 charges for 2 vCPU, 4 GB and 8 GB of disk ($5.12 a 730-hour
-    // month; its disk alone, $0.72, asleep), plus roll's 20%.
-    let standard = json!({
-        "markup_percent": 20,
-        "running": { "cost_usd": 0.007014, "price_usd": 0.008416 },
-        "stopped": { "cost_usd": 0.000986, "price_usd": 0.001184 },
-    });
+    // A size's hour, running and asleep: the price only.
+    let standard = json!({ "running": { "price_usd": 0.006849 }, "stopped": { "price_usd": 0.000986 } });
     assert_eq!(list["sizes"][0]["hourly"], standard);
+    // Never where it runs, what it costs roll or a markup (the person's request).
+    let leaks = |v: &Value| ["machines.roll.sh", "markup", "cost_usd", "backend"].into_iter().filter(|w| v.to_string().contains(w)).collect::<Vec<_>>();
+    assert_eq!(leaks(&list), Vec::<&str>::new(), "{list}");
 
     let made = w.create(json!({ "name": "box", "size": "standard", "env": { "ANTHROPIC_API_KEY": "sk-ant-owner-key" } })).await;
     let text = made.to_string();
@@ -347,15 +190,16 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let id = made["sandbox"]["id"].as_str().unwrap().to_string();
     let machine = made["machine"]["id"].as_str().unwrap().to_string();
     assert_eq!((made["sandbox"]["status"].as_str(), made["sandbox"]["machine"].as_str()), (Some("creating"), Some(machine.as_str())));
-    assert_eq!(made["machine"]["sandbox"], json!({ "backend": "agent37", "size": "standard", "tier": "shared", "status": "creating", "hourly": standard }));
+    assert_eq!(made["machine"]["sandbox"], json!({ "size": "standard", "tier": "shared", "status": "creating", "hourly": standard }));
+    assert_eq!(leaks(&made), Vec::<&str>::new(), "{made}");
 
-    // The reconciler creates the instance from roll's template, with the machine's token.
+    // The reconciler makes its machine from roll's image, with the machine's token.
     let running = w.until(&id, "running", status_is("running")).await;
     assert_eq!(running["error"], Value::Null);
     let body = w.mock.lock().creates[0].clone();
-    assert_eq!(body["template"], "roll-agent-sandbox@3");
-    assert_eq!(body["resources"], json!({ "cpu": 2, "memory": 4, "disk": 8 }));
-    assert_eq!((body["metadata"]["roll_sandbox"].as_str(), body["auto_sleep"].as_bool()), (Some(id.as_str()), Some(false)));
+    assert_eq!(body["image"], IMAGE);
+    assert_eq!(body["size"], json!({ "vcpus": 2, "memory_mb": 4096, "disk_gb": 8 }));
+    assert_eq!(body["metadata"]["roll_sandbox"].as_str(), Some(id.as_str()));
     let env = &body["env"];
     assert_eq!(env["ANTHROPIC_API_KEY"], "sk-ant-owner-key");
     assert_eq!((env["ROLL_API_URL"].as_str(), env["ROLL_AGENT_MACHINE"].as_str(), env["ROLL_AGENT_OWNER"].as_str()), (Some("https://api.roll.sh"), Some(machine.as_str()), Some("acme")));
@@ -373,10 +217,10 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let (_daemon, _) = Daemon::connect(&w.url, &token).await;
     assert_eq!(w.machine(&machine).await.unwrap()["online"], true);
 
-    // Stop and start go to agent37 at once.
+    // Stop and start go to the service at once.
     let (s, stopped) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/stop"), None).await;
     assert_eq!((s, stopped["status"].as_str(), stopped["desired"].as_str()), (StatusCode::OK, Some("stopped"), Some("stopped")), "{stopped}");
-    assert_eq!(w.mock.lock().instances.values().next().unwrap()["status"], "stopped");
+    assert_eq!(w.instance(&id), "stopped");
     assert_eq!(w.machine(&machine).await.unwrap()["sandbox"]["status"], "stopped");
     let (s, started) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/start"), None).await;
     assert_eq!((s, started["status"].as_str()), (StatusCode::OK, Some("running")), "{started}");
@@ -397,17 +241,17 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let row = &usage["sandboxes"][0];
     assert_eq!((row["sandbox"].as_str(), row["size"].as_str()), (Some(id.as_str()), Some("standard")), "{usage}");
     assert_eq!(usage["totals"]["running_ms"], row["running_ms"]);
-    let (cost, markup, price) = (row["cost_usd"].as_f64().unwrap(), row["markup_usd"].as_f64().unwrap(), row["price_usd"].as_f64().unwrap());
-    assert!(price > 0.0 && (cost + markup - price).abs() < 2e-6, "{usage}");
+    assert!(row["price_usd"].as_f64().unwrap() > 0.0, "{usage}");
+    assert_eq!(leaks(&usage), Vec::<&str>::new(), "{usage}");
     let (s, _) = w.req("GET", "/v1/code/agents/acme/sandboxes/usage?month=1999-01", None).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = w.req("GET", "/v1/code/agents/acme/sandboxes/usage?month=January", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // Delete: the instance, the machine (its link closes) and the sandbox are gone.
+    // Delete: its machine at the service, its machine here (its link closes) and the sandbox are gone.
     let (s, _) = w.req("DELETE", &format!("/v1/code/agents/acme/sandboxes/{id}"), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert!(w.mock.lock().instances.is_empty());
+    assert!(w.mock.lock().machines.is_empty());
     assert!(w.machine(&machine).await.is_none());
     assert!(w.sandbox(&id).await.is_none());
     for (m, p) in [("DELETE", format!("/v1/code/agents/acme/sandboxes/{id}")), ("POST", format!("/v1/code/agents/acme/sandboxes/{id}/start"))] {
@@ -416,8 +260,8 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     // Its running time stays on the bill.
     let (_, usage) = w.req("GET", "/v1/code/agents/acme/sandboxes/usage", None).await;
     assert!(usage["totals"]["running_ms"].as_i64().unwrap() >= 200);
-    // agent37 never saw anything but its own key on its own API.
-    assert!(w.mock.lock().calls.iter().all(|c| c.contains("/v1/instances")));
+    // The service never saw anything but its own key on its own API.
+    assert!(w.mock.lock().calls.iter().all(|(c, _)| c.contains("/v1/machines")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -430,24 +274,25 @@ async fn creates_are_retried_adopted_or_failed_and_limits_hold() {
     }
 
     // No capacity, then capacity: created on a later look, the error cleared.
-    w.mock.lock().on_create = vec![OnCreate::NoCapacity, OnCreate::NoCapacity];
+    w.mock.lock().on_create = vec![no_capacity(), no_capacity()];
     let a = w.create(json!({ "name": "a" })).await["sandbox"]["id"].as_str().unwrap().to_string();
     let seen = w.until(&a, "a retried create", |s| s["status"] == "running").await;
     assert_eq!(seen["error"], Value::Null);
     assert!(w.mock.lock().creates.len() >= 3);
 
     // The answer of a create was lost: the instance is found by roll's id, not made twice.
-    w.mock.lock().on_create = vec![OnCreate::LoseAnswer];
+    w.mock.lock().lose_answers = 1;
     let b = w.create(json!({ "name": "b" })).await["sandbox"]["id"].as_str().unwrap().to_string();
-    w.until(&b, "an adopted instance", status_is("running")).await;
-    let n = w.mock.lock().instances.values().filter(|i| i["metadata"]["roll_sandbox"] == b.as_str()).count();
+    w.until(&b, "an adopted machine", status_is("running")).await;
+    let n = w.mock.lock().machines.values().filter(|m| m["metadata"]["roll_sandbox"] == b.as_str()).count();
     assert_eq!(n, 1);
 
-    // A create agent37 refuses fails with its reason, and isn't tried again.
-    w.mock.lock().on_create = vec![OnCreate::Broke];
+    // A create the service refuses fails, and isn't tried again; its owner reads roll's words,
+    // never the service's (they go to the log).
+    w.mock.lock().on_create = vec![refused()];
     let c = w.create(json!({ "name": "c" })).await["sandbox"]["id"].as_str().unwrap().to_string();
     let failed = w.until(&c, "a failed create", status_is("failed")).await;
-    assert_eq!(failed["error"], "agent37: insufficient_balance: mock insufficient_balance");
+    assert_eq!(failed["error"], "Its host refused that. Try again later, or delete it and make another.");
     let creates = w.mock.lock().creates.len();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(w.mock.lock().creates.len(), creates);
@@ -455,36 +300,36 @@ async fn creates_are_retried_adopted_or_failed_and_limits_hold() {
     // At the limit (3, failed ones count until deleted).
     let (s, v) = w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({}))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    // Deleting the failed one (agent37 never had it) frees a place.
+    // Deleting the failed one (the service never had it) frees a place.
     assert_eq!(w.req("DELETE", &format!("/v1/code/agents/acme/sandboxes/{c}"), None).await.0, StatusCode::NO_CONTENT);
     let d = w.create(json!({ "name": "d" })).await["sandbox"]["id"].as_str().unwrap().to_string();
     w.until(&d, "d running", status_is("running")).await;
 
-    // Always on: an instance that stopped on its own is started again.
-    let inst_a = w.mock.lock().instances.iter().find(|(_, i)| i["metadata"]["roll_sandbox"] == a.as_str()).map(|(k, _)| k.clone()).unwrap();
-    w.mock.lock().instances.get_mut(&inst_a).unwrap()["status"] = json!("stopped");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while w.mock.lock().instances[&inst_a]["status"] != "running" {
-        assert!(Instant::now() < deadline, "never started again");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    // Always on: a machine that stopped on its own is started again.
+    let (m_a, _) = w.mock.lock().of(&a);
+    {
+        let mut f = w.mock.lock();
+        let m = f.machines.get_mut(&m_a).unwrap();
+        (m["state"], m["desired"]) = (json!("stopped"), json!("stopped"));
     }
-    // agent37 losing an instance fails the sandbox.
-    w.mock.lock().instances.remove(&inst_a);
+    w.instance_is(&a, "running").await;
+    // The service losing its machine fails the sandbox.
+    w.mock.lock().machines.remove(&m_a);
     let lost = w.until(&a, "a lost instance", status_is("failed")).await;
-    assert_eq!(lost["error"], "agent37 no longer has this sandbox");
+    assert_eq!(lost["error"], "It stopped working on its host. Delete it and make another.");
 
     // Removing a sandbox's machine (from the machines list) deletes the sandbox.
     let bm = w.sandbox(&b).await.unwrap()["machine"].as_str().unwrap().to_string();
     assert_eq!(w.req("DELETE", &format!("/v1/code/agents/acme/machines/{bm}"), None).await.0, StatusCode::NO_CONTENT);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while w.sandbox(&b).await.is_some() || w.mock.lock().instances.values().any(|i| i["metadata"]["roll_sandbox"] == b.as_str()) {
+    while w.sandbox(&b).await.is_some() || w.mock.lock().machines.values().any(|m| m["metadata"]["roll_sandbox"] == b.as_str()) {
         assert!(Instant::now() < deadline, "the sandbox outlived its machine");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
 
 /// A create whose answer was lost never leaves a paid instance behind: the sweep deletes what
-/// agent37 holds for a sandbox that was deleted meanwhile (its machine already revoked), one that
+/// the service holds for a sandbox that was deleted meanwhile (its machine already revoked), one that
 /// failed before it was made, and a second instance of a sandbox that has one. Instances roll
 /// didn't make, or tagged with a sandbox this server doesn't know, are left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -493,41 +338,60 @@ async fn the_sweep_deletes_instances_no_sandbox_stands_for() {
     let stray = |w: &World, id: &str, sandbox: Option<&str>| {
         let mut m = w.mock.lock();
         let metadata = sandbox.map_or(json!({}), |s| json!({ "roll_sandbox": s }));
-        m.instances.insert(id.into(), json!({ "id": id, "status": "running", "metadata": metadata }));
+        m.machines.insert(id.into(), json!({ "id": id, "state": "running", "desired": "running", "metadata": metadata }));
     };
-    let held = |w: &World, id: &str| w.mock.lock().instances.contains_key(id);
+    let held = |w: &World, id: &str| w.mock.lock().machines.contains_key(id);
 
-    // Deleted before agent37 had made it (no capacity all along), then its create shows up.
-    w.mock.lock().on_create = vec![OnCreate::NoCapacity; 1000];
+    // Deleted before the service had made it (no capacity all along), then its create shows up.
+    w.mock.lock().on_create = vec![no_capacity(); 1000];
     let gone = w.create(json!({ "name": "gone" })).await;
     let (gone_id, gone_machine) = (gone["sandbox"]["id"].as_str().unwrap().to_string(), gone["machine"]["id"].as_str().unwrap().to_string());
     assert_eq!(w.req("DELETE", &format!("/v1/code/agents/acme/sandboxes/{gone_id}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(w.machine(&gone_machine).await.is_none(), "its machine (and token) went with it");
-    stray(&w, "late000001", Some(&gone_id));
+    stray(&w, "m_late1", Some(&gone_id));
     // Failed before it was made, then its create shows up.
-    w.mock.lock().on_create = vec![OnCreate::Broke];
+    w.mock.lock().on_create = vec![refused()];
     let failed = w.create(json!({ "name": "failed" })).await["sandbox"]["id"].as_str().unwrap().to_string();
     w.until(&failed, "a failed create", status_is("failed")).await;
-    stray(&w, "late000002", Some(&failed));
+    stray(&w, "m_late2", Some(&failed));
     // Running, plus a second instance of it.
     w.mock.lock().on_create = vec![];
     let ok = w.create(json!({ "name": "ok" })).await["sandbox"]["id"].as_str().unwrap().to_string();
     w.until(&ok, "running", status_is("running")).await;
-    let real = w.mock.lock().instances.iter().find(|(_, i)| i["metadata"]["roll_sandbox"] == ok.as_str()).map(|(k, _)| k.clone()).unwrap();
-    stray(&w, "twin000001", Some(&ok));
+    let (real, _) = w.mock.lock().of(&ok);
+    stray(&w, "m_twin", Some(&ok));
     // Not roll's, and not this server's.
-    stray(&w, "mine000001", None);
-    stray(&w, "else000001", Some("sbx_from_another_deployment"));
+    stray(&w, "m_mine", None);
+    stray(&w, "m_else", Some("sbx_from_another_deployment"));
 
     assert_eq!(w.a.code.sweep_sandboxes().await, 3);
-    for id in ["late000001", "late000002", "twin000001"] {
+    for id in ["m_late1", "m_late2", "m_twin"] {
         assert!(!held(&w, id), "{id} outlived the sweep");
     }
-    for id in [real.as_str(), "mine000001", "else000001"] {
+    for id in [real.as_str(), "m_mine", "m_else"] {
         assert!(held(&w, id), "{id} was swept");
     }
     assert_eq!(w.a.code.sweep_sandboxes().await, 0, "nothing more to do");
     assert_eq!(w.sandbox(&ok).await.unwrap()["status"], "running");
+}
+
+/// A sandbox made on a backend this server no longer runs (agent37's, before roll's machines) is
+/// never sent to the one it runs now: it's failed in roll's words, and deleting it forgets it
+/// without asking the service to delete what isn't its.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_from_a_backend_no_longer_run_fails_and_can_be_deleted() {
+    let w = world(|_| {}).await;
+    let (id, machine, _) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    w.a.code.db.sql().execute("UPDATE agent_sandboxes SET backend = 'agent37' WHERE id = ?", [&id]).unwrap();
+    let calls = w.mock.lock().calls.len();
+    let failed = w.until(&id, "failed", status_is("failed")).await;
+    assert_eq!(failed["error"], "It stopped working on its host. Delete it and make another.");
+    assert!(!failed.to_string().contains("agent37"), "{failed}");
+    assert_eq!(w.req("DELETE", &format!("/v1/code/agents/acme/sandboxes/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert!(w.sandbox(&id).await.is_none() && w.machine(&machine).await.is_none());
+    let asked: Vec<String> = w.mock.lock().calls[calls..].iter().map(|(c, _)| c.clone()).filter(|c| c.contains(&mid)).collect();
+    assert_eq!(asked, Vec::<String>::new(), "the service was asked about a sandbox it isn't running");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -536,16 +400,14 @@ async fn sandboxes_need_a_backend_and_a_server_secret() {
     let a = app_with(|c| c.admin_token = Some(ADMIN.into()));
     a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), Some(ADMIN)).await;
     let (s, v) = a.req("GET", "/v1/code/agents/acme/sandboxes", None, Some(ADMIN)).await;
-    assert_eq!((s, &v["sandboxes"], &v["backend"]), (StatusCode::OK, &json!([]), &Value::Null));
+    assert_eq!((s, &v["sandboxes"], &v["enabled"]), (StatusCode::OK, &json!([]), &json!(false)));
     assert_eq!(a.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({})), Some(ADMIN)).await.0, StatusCode::SERVICE_UNAVAILABLE);
     // On without ROLL_SECRET_KEY: nothing to seal the token with.
-    let (url, _mock) = agent37().await;
-    let mut cfg = Agent37Config::new(KEY.into());
-    cfg.url = url;
+    let (url, _fleet) = fleet().await;
     let a = app_with(|c| {
         c.admin_token = Some(ADMIN.into());
         c.review.secret_key = None;
-        c.sandboxes.backend = Some(BackendConfig::Agent37(cfg));
+        c.sandboxes.backend = Some(BackendConfig::Machines(machines_config(&url)));
     });
     a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), Some(ADMIN)).await;
     let (s, v) = a.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({})), Some(ADMIN)).await;
@@ -658,34 +520,6 @@ async fn a_sandbox_gets_secrets_only_from_someone_who_may_reveal_them() {
     assert_eq!(w.mock.lock().creates[0]["env"]["DATABASE_URL"], "postgres://dev-only");
 }
 
-/// The agent37 client on its own: a wrong key is a clear, key-free error; huge answers are
-/// refused rather than read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_agent37_client_is_bounded_and_keeps_its_key() {
-    let (url, _m) = agent37().await;
-    let mut cfg = Agent37Config::new("sk_live_wrong_key".into());
-    cfg.url = url;
-    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg, code_control::agents::sandbox::ResourceRates::AGENT37).unwrap();
-    let e = b.status("inst000001").await.unwrap_err().to_string();
-    assert!(e.contains("ROLL_AGENT37_API_KEY") && !e.contains("sk_live"), "{e}");
-
-    // An endless answer.
-    let router = Router::new().route("/v1/instances", get(|| async { "x".repeat(17 << 20) }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let big = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut cfg = Agent37Config::new(KEY.into());
-    cfg.url = big;
-    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg, code_control::agents::sandbox::ResourceRates::AGENT37).unwrap();
-    let e = b.find("sbx_x").await.unwrap_err().to_string();
-    assert!(e.contains("more than"), "{e}");
-    // Nothing listening: worth retrying.
-    let mut cfg = Agent37Config::new(KEY.into());
-    cfg.url = "http://127.0.0.1:1".into();
-    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg, code_control::agents::sandbox::ResourceRates::AGENT37).unwrap();
-    assert!(matches!(b.status("inst000001").await, Err(code_control::agents::sandbox::BackendError::Transient(_))));
-}
-
 // ── sleep and wake ──
 
 /// The idle window in these tests.
@@ -707,14 +541,14 @@ fn message(id: &str) -> Value {
 }
 
 /// A sandbox stays up while a thread on it runs, sleeps a window after it only waits on its
-/// user (stopped at agent37, metering ended, its records still there), and a command wakes it:
+/// user (asleep at the service, metering ended, its records still there), and a command wakes it:
 /// held until the daemon connects again, then delivered once. Terminal traffic keeps it up too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
     let w = world(|c| c.idle_stop = IDLE).await;
-    // Its daemon reports the running thread while the instance is still provisioning, so the
+    // Its daemon reports the running thread while its machine is still being made, so the
     // window can't run out during the test's own setup.
-    w.mock.lock().hold_provisioning = true;
+    w.mock.lock().hold_creating = true;
     let made = w.create(json!({ "name": "box" })).await;
     let (id, machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -723,13 +557,13 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
         if let Some(t) = t {
             break t;
         }
-        assert!(Instant::now() < deadline, "agent37 never got the create");
+        assert!(Instant::now() < deadline, "the service never got the create");
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     let (mut d, _) = Daemon::connect(&w.url, &token).await;
     d.upsert(vec![Stamped { seq: 1, entity: thread_record("thr_1", "running") }]).await;
-    for i in w.mock.lock().instances.values_mut().filter(|i| i["metadata"]["roll_sandbox"] == id.as_str()) {
-        i["status"] = json!("running");
+    for m in w.mock.lock().machines.values_mut().filter(|m| m["metadata"]["roll_sandbox"] == id.as_str()) {
+        m["state"] = json!("running");
     }
     w.until(&id, "running", status_is("running")).await;
     tokio::time::sleep(IDLE * 3).await;
@@ -742,9 +576,9 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
     let asleep = w.until(&id, "asleep", status_is("stopped")).await;
     assert!(waited.elapsed() >= IDLE / 2, "slept {:?} after the thread stopped running", waited.elapsed());
     assert_eq!((asleep["desired"].as_str(), asleep["stopped_reason"].as_str()), (Some("asleep"), Some("idle")), "{asleep}");
-    assert_eq!(w.instance(&id), "stopped");
+    assert_eq!(w.instance(&id), "sleeping");
     assert_eq!(w.machine(&machine).await.unwrap()["sandbox"]["stopped_reason"], "idle");
-    // agent37 stopped its container: the daemon goes away.
+    // The service checkpointed it: the daemon goes away.
     drop(d);
     w.wait_online(&machine, false).await;
     // Metering ended at the stop.
@@ -845,15 +679,15 @@ async fn waking_times_out_clearly_and_deleted_sandboxes_never_wake() {
     drop(d);
     w.wait_online(&machine, false).await;
 
-    // Being deleted (agent37 is slow to): never woken.
+    // Being deleted (the service is slow to): never woken.
     w.mock.lock().fail_deletes = true;
     let (s, _) = w.req("DELETE", &format!("/v1/code/agents/acme/sandboxes/{id}"), None).await;
     assert_eq!(s, StatusCode::ACCEPTED);
-    let starts = w.mock.lock().calls.iter().filter(|c| c.ends_with("/start")).count();
+    let starts = w.mock.lock().calls.iter().filter(|(c, _)| c.ends_with("/start")).count();
     let (s, r) = w.req("POST", &path, Some(message("w2"))).await;
     assert_eq!((s, r["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("machine_offline")), "{r}");
     assert!(r["error"].as_str().unwrap().contains("being deleted"), "{r}");
-    assert_eq!(w.mock.lock().calls.iter().filter(|c| c.ends_with("/start")).count(), starts);
+    assert_eq!(w.mock.lock().calls.iter().filter(|(c, _)| c.ends_with("/start")).count(), starts);
     // Deleted: its machine is gone.
     w.mock.lock().fail_deletes = false;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -862,6 +696,39 @@ async fn waking_times_out_clearly_and_deleted_sandboxes_never_wake() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert_eq!(w.req("POST", &path, Some(message("w3"))).await.0, StatusCode::NOT_FOUND);
+}
+
+/// An org's pool on one of its sandboxes (docs/code/bots.md §6.3): refused while the sandbox's
+/// daemon doesn't say it can run the proxy (an image without it), whatever roll expects of the
+/// image; taken once it does, `pool.setup` going to that sandbox, and shown as a sandbox host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_hosts_the_pool_only_when_its_daemon_can_run_the_proxy() {
+    let w = Arc::new(world(|_| {}).await);
+    let (id, machine, token) = w.running().await;
+    let pool = "/v1/code/agents/acme/bots/pool";
+    let on = json!({ "host": { "kind": "sandbox", "id": id } });
+    let (s, v) = w.req("POST", pool, Some(on.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("pool_sandbox")), "not connected yet: {v}");
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    let (s, v) = w.req("POST", pool, Some(on.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("pool_sandbox")), "an image without the proxy: {v}");
+    assert!(v["error"].as_str().unwrap().contains("without the pool's proxy"), "{v}");
+    assert_eq!(w.req("POST", pool, Some(json!({ "host": { "kind": "sandbox", "id": "sbx_nope" } }))).await.1["code"], "not_your_sandbox");
+    drop(d);
+    w.wait_online(&machine, false).await;
+
+    let (mut d, _) = Daemon::connect_with(&w.url, &token, agent_proto::MachineInfo { pool: Some("v8.1.4".into()), ..common::daemon::info() }).await;
+    let made = {
+        let w = w.clone();
+        tokio::spawn(async move { w.req("POST", pool, Some(json!({ "host": { "kind": "sandbox", "id": id } }))).await })
+    };
+    let Some(RelayFrame::Command { id: cmd, command, .. }) = d.recv().await else { panic!("no command came") };
+    assert!(matches!(*command, agent_proto::Command::PoolSetup { .. }), "{command:?}");
+    let status = agent_proto::PoolStatus { running: true, version: "v8.1.4".into(), url: None, local_url: "http://127.0.0.1:8317".into(), accounts: vec![], clients: vec![], error: None };
+    d.send(&DaemonFrame::Reply { id: cmd, result: Reply::PoolStatus(status) }).await;
+    let (s, p) = made.await.unwrap();
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    assert_eq!((p["state"].as_str(), p["host"]["kind"].as_str(), p["host"]["id"].as_str(), p["proxy_version"].as_str()), (Some("ready"), Some("sandbox"), Some(machine.as_str()), Some("v8.1.4")), "{p}");
 }
 
 // ── docker ──
@@ -989,6 +856,7 @@ async fn the_sandbox_image_comes_online_with_its_token() {
     };
     let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
     assert_eq!((online["info"]["home"].as_str(), online["info"]["hostname"].is_string()), (Some("/home/roll"), true), "{online}");
+    assert!(online["info"]["pool"].as_str().is_some_and(|v| v.starts_with('v')), "it carries the pool's proxy: {online}");
     let providers = online["info"]["providers"].as_array().unwrap();
     for p in ["codex", "claude"] {
         let info = providers.iter().find(|x| x["id"] == p).unwrap_or_else(|| panic!("{p}: {online}"));
@@ -1164,36 +1032,6 @@ async fn a_removed_copiers_sandbox_starts_without_the_values() {
     assert!(env("ROLL_AGENT_TOKEN").is_some_and(|t| t.starts_with("rlm_")), "it keeps its machine token");
 }
 
-/// A value rotated in roll secrets after a sandbox was made reaches it at its next start, read
-/// again as whoever copied it: agent37 has the instance's env edited, then starts it (its disk
-/// kept). Once they may no longer reveal it, the next start unsets it there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rotated_value_reaches_the_sandbox_at_its_next_start() {
-    let w = world(|_| {}).await;
-    let secrets = Arc::new(Reveals::default());
-    w.a.code.set_secret_env(secrets.clone());
-    let id = w.create_as("usr_ada", json!({ "name": "box", "env": { "ANTHROPIC_API_KEY": "sk-ant-owner-key" }, "secrets": { "project": "acme", "environment": "development" } })).await;
-    w.until(&id, "running", status_is("running")).await;
-    let instance = w.mock.lock().instances.values().find(|i| i["metadata"]["roll_sandbox"] == id.as_str()).unwrap()["id"].as_str().unwrap().to_string();
-    let env = |k: &str| w.mock.lock().envs[&instance].get(k).and_then(Value::as_str).map(str::to_string);
-    assert_eq!(env("DATABASE_URL").as_deref(), Some("postgres://dev-only"));
-
-    *secrets.rotated.lock() = Some("postgres://rotated".into());
-    let s = w.restart(&id).await;
-    assert_eq!(env("DATABASE_URL").as_deref(), Some("postgres://rotated"));
-    assert!(s["secrets_dropped"].is_null() && !s.to_string().contains("postgres://"), "{s}");
-    let calls = w.mock.lock().calls.clone();
-    let (edit, start) = (calls.iter().rposition(|c| c.starts_with("PATCH")).unwrap(), calls.iter().rposition(|c| c.ends_with("/start")).unwrap());
-    assert!(edit < start, "the env is edited before the start: {calls:?}");
-
-    secrets.removed.store(true, std::sync::atomic::Ordering::SeqCst);
-    let s = w.restart(&id).await;
-    assert!(s["secrets_dropped"].as_str().unwrap().contains("usr_ada may no longer reveal development"), "{s}");
-    assert_eq!(env("DATABASE_URL"), None);
-    assert_eq!(env("ANTHROPIC_API_KEY").as_deref(), Some("sk-ant-owner-key"), "the owner's own env stays");
-    assert!(env("ROLL_AGENT_TOKEN").is_some_and(|t| t.starts_with("rlm_")), "it keeps its machine token");
-}
-
 /// A key of the copied folder that doesn't resolve for the copier (a reference to production,
 /// which is protected) stops nothing it didn't copy: the sandbox starts with what it copied and
 /// doesn't name the other key. Once a key it copied doesn't resolve, it starts without that one
@@ -1240,6 +1078,12 @@ struct Fleet {
     /// What the next creates answer instead of making a machine: a status, its `error` and its
     /// `Retry-After`.
     on_create: Vec<(StatusCode, Value, Option<u64>)>,
+    /// The next creates make the machine, then answer 500 as if the answer was lost.
+    lose_answers: usize,
+    /// New machines stay `creating` until the test says they run.
+    hold_creating: bool,
+    /// Deletes answer 500 (a sandbox stays `deleting`).
+    fail_deletes: bool,
 }
 
 type F = Arc<Mutex<Fleet>>;
@@ -1278,14 +1122,19 @@ async fn m_create(State(f): State<F>, h: HeaderMap, Json(body): Json<Value>) -> 
     }
     f.next += 1;
     let id = format!("m_{:026}", f.next);
+    let state = if f.hold_creating { "creating" } else { "running" };
     let m = json!({
-        "id": id, "state": "running", "desired": "running", "tier": body["tier"], "image": body["image"], "size": body["size"],
+        "id": id, "state": state, "desired": "running", "tier": body["tier"], "image": body["image"], "size": body["size"],
         "home": body["home"], "metadata": body["metadata"], "network": body["network"], "account": body["account"], "host_id": "h_1",
         "last_wake": null, "disk_used_bytes": 0, "error": null, "usage": null, "created_at": 1, "updated_at": 1,
     });
     let env = body["env"].as_object().map(|e| e.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     f.envs.insert(id.clone(), env);
     f.machines.insert(id, m.clone());
+    if f.lose_answers > 0 {
+        f.lose_answers -= 1;
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    }
     (StatusCode::CREATED, Json(m)).into_response()
 }
 
@@ -1318,6 +1167,9 @@ async fn m_delete(State(f): State<F>, h: HeaderMap, Path(id): Path<String>) -> R
     }
     let mut f = f.lock();
     f.calls.push((format!("DELETE /v1/machines/{id}"), Value::Null));
+    if f.fail_deletes {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    }
     match f.machines.remove(&id) {
         Some(mut m) => {
             (m["state"], m["desired"]) = (json!("deleting"), json!("deleted"));
@@ -1394,6 +1246,16 @@ async fn fleet() -> (String, F) {
     (url, f)
 }
 
+/// A create machines can't place now (worth trying again).
+fn no_capacity() -> (StatusCode, Value, Option<u64>) {
+    (StatusCode::SERVICE_UNAVAILABLE, json!({ "code": "no_capacity", "message": "no host has room" }), None)
+}
+
+/// A create machines refuses (trying again won't help).
+fn refused() -> (StatusCode, Value, Option<u64>) {
+    (StatusCode::BAD_REQUEST, json!({ "code": "invalid_spec", "message": "image not allowed for this account" }), None)
+}
+
 fn machines_config(url: &str) -> MachinesConfig {
     let mut c = MachinesConfig::new(MK.into(), IMAGE.into()).unwrap();
     c.url = url.into();
@@ -1407,9 +1269,9 @@ fn machines_client(url: &str) -> Machines {
 
 /// roll with sandboxes on a mock machines service: the world, the mock's URL and its state.
 async fn machines_world(f: impl FnOnce(&mut SandboxConfig)) -> (World, String, F) {
-    let (url, fleet) = fleet().await;
-    let (_, unused) = agent37().await;
-    (world_on(BackendConfig::Machines(machines_config(&url)), unused, f).await, url, fleet)
+    let w = world(f).await;
+    let (url, fleet) = (w.mock_url.clone(), w.mock.clone());
+    (w, url, fleet)
 }
 
 /// A sandbox on roll's machines: created from the pinned image with its home, tier and roll's id,
@@ -1419,7 +1281,7 @@ async fn machines_world(f: impl FnOnce(&mut SandboxConfig)) -> (World, String, F
 async fn a_sandbox_on_roll_machines_sleeps_and_a_command_wakes_it() {
     let (w, _, fleet) = machines_world(|c| c.idle_stop = IDLE).await;
     let (_, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
-    assert_eq!((list["backend"].as_str(), list["markup_percent"].as_u64()), (Some("machines"), Some(0)));
+    assert_eq!(list["enabled"], true);
     let sizes: Vec<(&str, &str)> = list["sizes"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s["tier"].as_str().unwrap())).collect();
     assert_eq!(sizes, [("standard", "shared"), ("large", "shared"), ("xlarge", "shared"), ("vm", "vm"), ("vm-large", "vm")]);
 
@@ -1585,18 +1447,18 @@ async fn machines_prices_are_their_list_prices() {
     let (w, _, _fleet) = machines_world(|_| {}).await;
     let (_, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
     let hourly = |name: &str| list["sizes"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["hourly"].clone();
-    assert_eq!(hourly("standard"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.006849, "price_usd": 0.006849 }, "stopped": { "cost_usd": 0.000986, "price_usd": 0.000986 } }));
-    assert_eq!(hourly("vm"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.016438, "price_usd": 0.016438 }, "stopped": { "cost_usd": 0.000986, "price_usd": 0.000986 } }));
+    assert_eq!(hourly("standard"), json!({ "running": { "price_usd": 0.006849 }, "stopped": { "price_usd": 0.000986 } }));
+    assert_eq!(hourly("vm"), json!({ "running": { "price_usd": 0.016438 }, "stopped": { "price_usd": 0.000986 } }));
 }
 
-/// `ROLL_MACHINES_API_KEY` makes the machines backend the default (ahead of agent37), with its
+/// `ROLL_MACHINES_API_KEY` makes the machines backend the default, with its
 /// sizes and no money of its own (no markup, rates or size costs: roll billing's prices); no
 /// region (there are none); its image must be pinned by digest; a `vm` size runs only there, and
 /// there a size's disk is at most what machines allows its memory (64 GB up to 4 GB of memory).
 #[test]
 fn machines_config_from_the_environment() {
     let env = |pairs: Vec<(&'static str, String)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
-    let both = vec![("ROLL_MACHINES_API_KEY", MK.to_string()), ("ROLL_AGENT37_API_KEY", KEY.to_string()), ("ROLL_MACHINES_IMAGE", IMAGE.to_string())];
+    let both = vec![("ROLL_MACHINES_API_KEY", MK.to_string()), ("ROLL_MACHINES_IMAGE", IMAGE.to_string())];
     let c = SandboxConfig::from_lookup(env(both.clone())).unwrap();
     let Some(BackendConfig::Machines(m)) = &c.backend else { panic!("{:?}", c.backend) };
     assert_eq!((m.url.as_str(), m.image.as_str()), ("https://machines.roll.sh", IMAGE));
@@ -1626,7 +1488,6 @@ fn machines_config_from_the_environment() {
     let sizes = ("ROLL_SANDBOX_SIZES", "small=2:4:8, box=2:4:8@vm".to_string());
     let err = SandboxConfig::from_lookup(env(vec![("ROLL_SANDBOX_BACKEND", "docker".into()), sizes.clone()])).unwrap_err().to_string();
     assert!(err.contains("vm") && err.contains("docker"), "{err}");
-    assert!(SandboxConfig::from_lookup(env(vec![("ROLL_AGENT37_API_KEY", KEY.into()), sizes.clone()])).is_err());
     let mut on_machines = both;
     on_machines.push(sizes);
     let c = SandboxConfig::from_lookup(env(on_machines.clone())).unwrap();
@@ -1648,6 +1509,8 @@ fn machines_config_from_the_environment() {
 struct Spaces {
     owners: Mutex<BTreeMap<String, String>>,
     projects: Mutex<BTreeMap<String, String>>,
+    /// Accounts the directory calls roll's own (asked when roll billing is off).
+    roll_own: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl code_control::agents::sandbox::Namespaces for Spaces {
@@ -1656,6 +1519,9 @@ impl code_control::agents::sandbox::Namespaces for Spaces {
     }
     fn project(&self, project: &str) -> Result<Option<String>, String> {
         Ok(self.projects.lock().get(project).cloned())
+    }
+    fn roll_own(&self, account: &str) -> Result<bool, String> {
+        Ok(self.roll_own.lock().contains(account))
     }
 }
 
@@ -1684,6 +1550,11 @@ impl roll_billing::Directory for NoOrgs {
     fn org_id(&self, _: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    /// roll's own org, as rolld's directory says it (the org holding roll's own names).
+    fn internal(&self, account: &str) -> Result<Option<roll_billing::Internal>, String> {
+        Ok((account == "org_roll").then_some(roll_billing::Internal::Roll))
+    }
 }
 
 /// roll with sandboxes on the mock machines service and roll billing (its quotas go to the same
@@ -1697,7 +1568,11 @@ struct Billed {
 }
 
 async fn billed(namespace: &str) -> Billed {
-    let (w, url, fleet) = machines_world(|_| {}).await;
+    billed_with(namespace, |_| {}).await
+}
+
+async fn billed_with(namespace: &str, f: impl FnOnce(&mut SandboxConfig)) -> Billed {
+    let (w, url, fleet) = machines_world(f).await;
     let dir = tempfile::tempdir().unwrap();
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("billing.db")), "billing").unwrap();
     let api = roll_billing::machines::Http::new(roll_billing::machines::MachinesConfig { url, api_key: MK.into(), timeout: Duration::from_secs(5) }).unwrap();
@@ -1752,6 +1627,54 @@ async fn a_reached_spend_cap_refuses_a_sandbox_with_402() {
     assert_eq!((v["code"].as_str(), v["plan_limit"]["limit"].as_str(), v["plan_limit"]["account"].as_str()), (Some("spend_cap_reached"), Some("spend_cap"), Some("org_acme")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("spend cap"), "{v}");
     assert!(b.fleet.lock().creates.is_empty());
+}
+
+/// roll's own account (billing's `internal` plan) has no per-owner limit on sandboxes past what an
+/// owner may have of machines, and no spend cap; a customer's account keeps the server's limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_account_is_held_to_no_sandbox_limit() {
+    let b = billed_with("org_roll", |c| c.max_per_owner = 1).await;
+    let spent = roll_billing::Usage {
+        key: "machines:test:roll".into(),
+        account: "org_roll".into(),
+        product: "machines".into(),
+        resource: "m_before".into(),
+        description: "a month of machines".into(),
+        quantity: 1.0,
+        unit: "month".into(),
+        amount_nanos: 1_000_000_000_000,
+        at_ms: b.billing.now(),
+        floor: None,
+    };
+    b.billing.record(&[spent]).await.unwrap();
+    b.w.create(json!({ "name": "one" })).await;
+    b.w.create(json!({ "name": "two" })).await;
+    let (_, v) = b.w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!((v["max"].as_u64(), v["sandboxes"].as_array().map(Vec::len)), (Some(code_control::agents::store::MAX_MACHINES as u64), Some(2)), "{v}");
+    // The owner is a customer's now: the server's limit holds again.
+    let acme = b.w.a.code.owner_or_404("acme").unwrap().id;
+    b.spaces.owners.lock().insert(acme, "org_acme".into());
+    let (status, v) = b.w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "three" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+/// Without roll billing (no Stripe) roll's own account still has no sandbox limit: the directory
+/// says who it is (an admin's own, roll's org), asked on every read; a customer's keeps the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_account_has_no_sandbox_limit_without_billing() {
+    let (w, _, _) = machines_world(|c| c.max_per_owner = 1).await;
+    let spaces = Arc::new(Spaces::default());
+    spaces.owners.lock().insert(w.a.code.owner_or_404("acme").unwrap().id, "usr_admin".into());
+    spaces.roll_own.lock().insert("usr_admin".into());
+    w.a.code.set_sandbox_billing(spaces.clone(), None);
+    w.create(json!({ "name": "one" })).await;
+    w.create(json!({ "name": "two" })).await;
+    let (_, v) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!((v["max"].as_u64(), v["unlimited"].as_bool()), (Some(code_control::agents::store::MAX_MACHINES as u64), Some(true)), "{v}");
+    // No longer an admin: the server's limit holds at once.
+    spaces.roll_own.lock().clear();
+    let (status, v) = w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "three" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 }
 
 /// Machines' 429 `limit_reached` keeps the sandbox creating with the plan limit named (which,

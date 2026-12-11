@@ -17,7 +17,7 @@ describe("reserved names", () => {
     const routes = readdirSync(dir)
       .map((name) => (statSync(join(dir, name)).isDirectory() ? name : name.split(".")[0]))
       .filter((top) => !/^[$(_\-[]/.test(top) && top !== "index" && top !== "route");
-    expect(routes).toContain("app");
+    expect(routes).toContain("dashboard");
     for (const r of routes) expect(RESERVED_NAMES, r).toContain(r);
   });
 

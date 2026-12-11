@@ -9,6 +9,7 @@ import {
   followChanges,
   hostOf,
   isOperatorOnly,
+  isPending,
   mainEnvironment,
   PRODUCTION,
   SERVICE_NAME,
@@ -22,7 +23,9 @@ import {
   type Silence,
 } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
+import { confirmAction } from "../confirm-dialog";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
+import { refreshNeedsYou } from "@/lib/home-waiting";
 import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, input, LoadError, Offline, primary } from "../ui";
 import { Deployments } from "./deployments";
@@ -31,7 +34,7 @@ import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark
 import { MetricsTab } from "./metrics";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
-import { absent, clock, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
@@ -210,6 +213,33 @@ function NewEnvironment({
  * project's spending limit, in maintenance, private, waiting for a commit's checks, a domain or
  * its certificate failing (Render's and Railway's banners on the service itself).
  */
+/**
+ * The newest deployment, from any tab (Vercel's and Railway's deploy toast): on its way, its step
+ * and since when; failed while another stays live, why. Its build log is a click away. The
+ * Deployments tab lists it itself.
+ */
+function DeployStrip({ latest: d, live, onOpen }: { latest: Deployment | null; live: string | null; onOpen: () => void }) {
+  if (!d) return null;
+  const going = isPending(d.status);
+  const failed = d.status === "failed" && d.id !== live;
+  if (!going && !failed) return null;
+  const what = d.revision ? d.revision.slice(0, 7) : d.message || d.id;
+  return (
+    <div role="status" className={`rise mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border px-4 py-2.5 text-[13px] ${failed ? "border-danger/40 bg-danger/[0.06]" : "border-line bg-panel"}`}>
+      <DeployBadge status={d.status} />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-mono text-[12px] text-muted">{what}</span>
+        <span className="text-subtle">
+          {failed ? ` · ${d.error ?? "failed"}${live ? ": the live deployment keeps serving" : ""}` : ` · started ${since(d.started_at ?? d.created_at)}`}
+        </span>
+      </span>
+      <button type="button" onClick={onOpen} className="shrink-0 text-[12.5px] text-accent hover:underline">
+        {failed ? "See why" : "View the build log"}
+      </button>
+    </div>
+  );
+}
+
 function Conditions({ service, env, runner, go }: { service: Service; env: Environment; runner: Runner; go: (next: { env?: string; tab?: ServiceTab }) => void }) {
   const [capped, setCapped] = useState(false);
   useEffect(() => {
@@ -259,10 +289,10 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
       action: (
         <>
           <button type="button" className={btn} onClick={() => go({ tab })}>
-            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : "See its events"}
+            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : tab === "deployments" ? "See its build log" : "See its events"}
           </button>
           {!a.acked && (
-            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && setAcked((n) => n + 1))}>
+            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && (setAcked((n) => n + 1), void refreshNeedsYou()))}>
               Acknowledge
             </button>
           )}
@@ -424,11 +454,13 @@ function alertAbout(a: OpenAlert, service: string, env: string) {
 /** The tab that shows why an alert fired. */
 function alertTab(kind: string): ServiceTab {
   if (kind === "alert.log") return "logs";
+  // A failed deploy's why is its build log, on Deployments.
+  if (kind === "deploy.failed") return "deployments";
   if (["alert.errors", "alert.latency", "alert.memory", "alert.cpu", "alert.capacity", "alert.metric", "alert.route", "alert.anomaly", "alert.slo"].includes(kind)) return "metrics";
   return "events";
 }
 
-/** `/app/apps/$id`: a service, one environment at a time. */
+/** `/dashboard/apps/$id`: a service, one environment at a time. */
 // The tabs past Deployments, Metrics, Variables and Domains: most of the page's code.
 const JobsTab = onDemand(() => import("./jobs").then((m) => m.JobsTab));
 const ShellTab = onDemand(() => import("./shell").then((m) => m.ShellTab));
@@ -472,7 +504,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     if (t !== "deployments") q.set("tab", t);
     const s = q.toString();
     runner.setError(null);
-    void navigate({ href: `/app/apps/${encodeURIComponent(id)}${s ? `?${s}` : ""}`, replace: true });
+    void navigate({ href: `/dashboard/apps/${encodeURIComponent(id)}${s ? `?${s}` : ""}`, replace: true });
   };
   // A Logs search in the URL (`?tab=logs&q=…&back=30`), so a teammate opens the same one.
   const logUrl = (q: string, days: number) => {
@@ -481,7 +513,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     p.set("tab", "logs");
     if (q.trim()) p.set("q", q.trim());
     if (days !== 7) p.set("back", String(days));
-    void navigate({ href: `/app/apps/${encodeURIComponent(id)}?${p.toString()}`, replace: true });
+    void navigate({ href: `/dashboard/apps/${encodeURIComponent(id)}?${p.toString()}`, replace: true });
   };
 
   const service = data?.service;
@@ -489,7 +521,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
   const crumb = (
     <>
       {project ? (
-        <Link href={`/app/projects/${encodeURIComponent(project.id)}`} className="text-muted hover:text-fg">
+        <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}`} className="text-muted hover:text-fg">
           {project.name}
         </Link>
       ) : (
@@ -506,7 +538,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">Only roll's admins manage services for now</h2>
           <p className="max-w-md text-[13px] text-muted">Its deploys, settings and logs open for them: ask one for what needs changing here.</p>
-          <Link href="/app" className={btn}>
+          <Link href="/dashboard" className={btn}>
             <ArrowLeft className="size-3.5" /> Projects
           </Link>
         </EmptyPanel>
@@ -525,7 +557,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No service {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted, or the link is wrong.</p>
-          <Link href="/app" className={btn}>
+          <Link href="/dashboard" className={btn}>
             <ArrowLeft className="size-3.5" /> Projects
           </Link>
         </EmptyPanel>
@@ -744,7 +776,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
 
       <RunnerError runner={runner} project={service.project} />
       {env && <Conditions service={service} env={env} runner={runner} go={go} />}
-      {env && <RedeployBanner service={service.id} env={env} runner={runner} onRedeploy={redeploy} />}
+      {env && <RedeployBanner service={service.id} env={env} runner={runner} onRedeploy={redeploy} deploying={!!data.deploys?.[0] && isPending(data.deploys[0].status)} />}
       {env?.notices?.length ? (
         <div role="status" className="rise mt-4 flex flex-wrap items-start gap-x-3 gap-y-1 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
           <span className="font-medium">Re-save these references</span>
@@ -775,7 +807,11 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
               className={btn}
               disabled={busy}
               title="Run the deployment live before this one again (its image: no build, its variables)"
-              onClick={() => runner.run("rollback", () => appsApi.rollbackPrevious(service.id, envName))}
+              onClick={async () => {
+                // What it goes back to, by its commit and message, asked first: its variables come back too.
+                if (await confirmAction(`Roll ${envName} back to ${deployLabel(previous)}? Its image runs again with its variables as they were.`, { action: "Roll back" }))
+                  void runner.run("rollback", () => appsApi.rollbackPrevious(service.id, envName));
+              }}
             >
               <RotateCw className="size-3.5" /> Roll back
             </button>
@@ -818,6 +854,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </button>
         </div>
       )}
+
+      {tab !== "deployments" && <DeployStrip latest={data.deploys?.[0] ?? null} live={env?.active?.id ?? null} onOpen={() => go({ tab: "deployments" })} />}
 
       <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
         {SERVICE_TABS.map((t) => (
@@ -881,7 +919,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
               runner={runner}
               onDeleted={() => {
                 workspace.forget("service", service.id);
-                void navigate({ href: project ? `/app/projects/${encodeURIComponent(project.id)}` : "/app" });
+                void navigate({ href: project ? `/dashboard/projects/${encodeURIComponent(project.id)}` : "/dashboard" });
               }}
             />
           )}

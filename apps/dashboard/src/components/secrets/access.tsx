@@ -1,4 +1,5 @@
 import { Check, Copy, KeyRound, Plus, Send } from "lucide-react";
+import { showNotice } from "@/lib/notice";
 import { copySecret } from "@/lib/clipboard";
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
@@ -111,7 +112,7 @@ function Tokens() {
                   <KeyRound className="size-3.5 text-muted" />
                   <span className="min-w-0 leading-tight">
                     <span className="block text-[12.5px] font-medium">{t.name}</span>
-                    <Link to="/app/access/tokens/$id" params={{ id: t.id }} className="block font-mono text-[10.5px] text-subtle hover:text-fg">
+                    <Link to="/dashboard/access/tokens/$id" params={{ id: t.id }} className="block font-mono text-[10.5px] text-subtle hover:text-fg">
                       {t.id}
                     </Link>
                   </span>
@@ -331,6 +332,21 @@ function Leases() {
                 <span className="ml-auto text-[11px] text-subtle">
                   issued {ago(l.issued_at)} · {l.revoked_at ? `revoked ${ago(l.revoked_at)}` : `ends ${until(l.expires_at)}`}
                 </span>
+                {!ended && l.kind === "dynamic" && (
+                  <button
+                    className={ghost}
+                    title="Push its end out by the link's lease time, at most 30 days from when it was issued (what roll run --watch does)"
+                    aria-label={`Renew the lease on ${l.key}`}
+                    onClick={() =>
+                      api.renewLease(l.id).then(
+                        (r) => (showNotice({ text: `${l.key}'s lease ends ${until(r.expires_at)} now.` }), leases.reload()),
+                        (e) => setError(errorText(e)),
+                      )
+                    }
+                  >
+                    Renew
+                  </button>
+                )}
                 {!ended && <Revoke onRevoke={() => api.revokeLease(l.id).then(leases.reload, (e) => setError(errorText(e)))} />}
               </div>
             );

@@ -31,6 +31,9 @@ import { NoOwner } from "./no-owner";
 import { SignIn } from "../code/sign-in";
 import { useAgentsSnapshot, useHold, useMarkDriver } from "./use-agents";
 import { useAgentsConnection, useDemoParam } from "./use-connection";
+import { GatewayMeHost } from "./gateway/me-host";
+
+const loadMe = () => import("./gateway/me");
 
 /**
  * The agents in the header of every dashboard page: how many are running and waiting, and "New
@@ -42,7 +45,7 @@ import { useAgentsConnection, useDemoParam } from "./use-connection";
 export function AgentsControl({ pill = true }: { pill?: boolean } = {}) {
   const demo = useDemoParam();
   const conn = useAgentsConnection({ demo });
-  // The page's own surface (`/app/agents`) may show another owner: follow it.
+  // The page's own surface (`/dashboard/agents`) may show another owner: follow it.
   const active = useSyncExternalStore(activeClient.subscribe, activeClient.get, () => null);
   const client = active ?? conn.client;
 
@@ -103,6 +106,8 @@ export function AgentsControl({ pill = true }: { pill?: boolean } = {}) {
       {/* Without the pill (the dashboard's sidebar shows the agents), Counts still drives the logo and the notifications. */}
       {client ? <Counts client={client} services={conn.services ?? undefined} pill={pill} /> : pill && <Pill count={0} waiting={0} />}
       <Popup client={conn.client} services={conn.services} error={conn.error} need={conn.need} admin={conn.admin} retry={conn.retry} demo={demo} />
+      {/* "Your model access" (the account menu's), for everyone who uses a gateway: its code loads when it opens. */}
+      <GatewayMeHost api={conn.services?.gateway} agentsOwner={client?.owner ?? null} load={loadMe} />
     </>
   );
 }

@@ -50,6 +50,12 @@ export function parseEnvironments(text: string): string[] | null {
   return list.length ? list : null;
 }
 
+/** The comma list with `slug` added, or taken out when it's named exactly (a pattern stays as typed). */
+export function toggleEnvironment(text: string, slug: string): string {
+  const list = parseEnvironments(text) ?? [];
+  return (list.includes(slug) ? list.filter((e) => e !== slug) : [...list, slug]).join(", ");
+}
+
 /** How a member's environments read: their list, or what the default is. */
 export function describeEnvironments(m: Pick<Member, "role" | "environments">, def: "unprotected" | "all" | "none" = "unprotected"): string {
   if (m.role !== "developer") return "all";

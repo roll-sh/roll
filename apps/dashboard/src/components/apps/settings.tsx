@@ -1,5 +1,7 @@
 import { Trash2 } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
+import { shown } from "@/lib/shown";
+import { confirmAction } from "../confirm-dialog";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { appsApi, SERVICE_NAME, type Build, type Environment, type MetricAlert, type RouteAlert, type RouteSlo, type Prices, type PushState, type Reset, type Run, type Service, type ServicePatch, type Source } from "@/lib/apps-api";
 import { Field, Segmented } from "../redis/shared";
@@ -18,6 +20,7 @@ import { HeartbeatsPanel } from "./heartbeats";
 import { PrivateNetworkPanel } from "./private-network";
 import { SplitPanel } from "./split";
 import { Silences } from "./silences";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 
 
 /** The queues a worker can follow in a roll Redis, as `run.scale` names them. */
@@ -571,8 +574,11 @@ export function SettingsTab({
   onDeleted: () => void;
   onEnvDeleted: () => void;
 }) {
-  const [form, setForm] = useState<Form>(() => formOf(service));
-  const base = useRef<Form>(form);
+  // Unsaved settings outlive a tab switch (lib/drafts.ts), with what rolld had when they were
+  // made, so a remount rebases them as an open page does.
+  const [form, setForm] = useDraft<Form>(`service-settings:${service.id}:form`, () => formOf(service));
+  const [baseDraft, setBaseDraft] = useDraft<Form>(`service-settings:${service.id}:base`, () => formOf(service));
+  const base = useRef<Form>(baseDraft);
   const [deleting, setDeleting] = useState(false);
   const [moveTo, setMoveTo] = useState("");
   // A save (or someone else's, or a panel's beside it) brings what wasn't edited to what rolld
@@ -582,9 +588,11 @@ export function SettingsTab({
     const next = formOf(service);
     setForm((f) => rebase(f, base.current, next));
     base.current = next;
+    setBaseDraft(next);
   }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const patch = useMemo(() => patchOf(service, form), [service, form]);
   const dirty = Object.keys(patch).length > 0;
+  useLeaveGuard(dirty);
   // A push rule needs all of it before it's saved.
   const pushIncomplete = !!form.pushStream && (!form.pushTopic.trim() || !form.pushGroup.trim() || !form.pushPath.trim().startsWith("/"));
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: NUMERIC.includes(k) && typeof v === "string" ? v.replace(/[^\d.]/g, "") : v }));
@@ -1310,7 +1318,7 @@ export function SettingsTab({
         <Anchor id="project">
           <section className={`${panel} flex flex-wrap items-center justify-between gap-3 px-5 py-4`}>
             <p className="text-[13px] text-muted">Notifications, log drains, spend limits and the image signing rule are {projectName}'s, shared by its services.</p>
-            <Link href={`/app/projects/${service.project}?settings=services`} className={btn}>
+            <Link href={`/dashboard/projects/${service.project}?settings=services`} className={btn}>
               {projectName}'s settings
             </Link>
           </section>
@@ -1337,7 +1345,15 @@ export function SettingsTab({
                   </option>
                 ))}
               </select>
-              <button className={btn} disabled={!moveTo || runner.busy !== null} onClick={() => void runner.run("move", () => appsApi.move(service.id, moveTo))}>
+              <button
+                className={btn}
+                disabled={!moveTo || runner.busy !== null}
+                onClick={async () => {
+                  const to = ws.projects.find((p) => p.id === moveTo)?.name ?? moveTo;
+                  if (await confirmAction(`Move ${service.name} to ${to}? It leaves this project's canvas for ${to}'s, and ${to}'s members reach it from then on.`, { action: "Move", danger: false }))
+                    void runner.run("move", () => appsApi.move(service.id, moveTo));
+                }}
+              >
                 Move
               </button>
             </span>
@@ -1528,7 +1544,14 @@ function GitLogin({ service, runner }: { service: Service; runner: Runner }) {
               </>
             )}
           </span>
-          <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => void runner.run("git-login", () => appsApi.deleteGitLogin(service.id))}>
+          <button
+            type="button"
+            className={btn}
+            disabled={runner.busy !== null}
+            onClick={async () => {
+              if (await confirmAction(`Remove the Git login? The next build can't clone a private repository until another is set.`, { action: "Remove" })) void runner.run("git-login", () => appsApi.deleteGitLogin(service.id));
+            }}
+          >
             Remove
           </button>
         </div>
@@ -1608,7 +1631,14 @@ function RegistryLogin({ service, runner }: { service: Service; runner: Runner }
           <span>
             Pulls as <span className="font-mono text-fg">{r.username}</span> at <span className="font-mono text-fg">{r.server}</span>
           </span>
-          <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => void runner.run("registry", () => appsApi.deleteRegistry(service.id))}>
+          <button
+            type="button"
+            className={btn}
+            disabled={runner.busy !== null}
+            onClick={async () => {
+              if (await confirmAction(`Remove the registry login for ${r.server}? A deploy or a new instance can't pull a private image from it until another is set.`, { action: "Remove" })) void runner.run("registry", () => appsApi.deleteRegistry(service.id));
+            }}
+          >
             Remove
           </button>
         </div>
@@ -1655,7 +1685,7 @@ function PushStatus({ service, envs }: { service: string; envs: string[] }) {
         (e: unknown) => live && setFailed(message(e)),
       );
     void load();
-    const t = setInterval(load, 15000);
+    const t = setInterval(() => shown() && load(), 15000);
     return () => {
       live = false;
       clearInterval(t);

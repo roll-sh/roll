@@ -1,5 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft } from "lucide-react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type CodeInfo, type Repo } from "@/lib/code-api";
@@ -33,19 +34,8 @@ export function useRepo(fullName: string) {
     } else setMissing(true);
   }, [fullName]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
   return { repo, info, offline, missing, refresh };
 }
@@ -91,7 +81,7 @@ export function RepoGate({
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No repository {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted, or the link is wrong.</p>
-          <Link href="/app/code" className={btn}>
+          <Link href="/dashboard/code" className={btn}>
             <ArrowLeft className="size-3.5" /> All repositories
           </Link>
         </EmptyPanel>
@@ -126,7 +116,7 @@ function RepoCrumb({ fullName, rest }: { fullName: string; rest?: ReactNode }) {
     <>
       {project ? (
         <>
-          <Link href={`/app/projects/${project.id}`} className="inline-flex items-center gap-1.5 align-bottom text-muted hover:text-fg">
+          <Link href={`/dashboard/projects/${project.id}`} className="inline-flex items-center gap-1.5 align-bottom text-muted hover:text-fg">
             <ProjectIcon project={project} className="size-4" />
             {project.name}
           </Link>{" "}
@@ -134,7 +124,7 @@ function RepoCrumb({ fullName, rest }: { fullName: string; rest?: ReactNode }) {
         </>
       ) : (
         <>
-          <Link href="/app/code" className="text-muted hover:text-fg">
+          <Link href="/dashboard/code" className="text-muted hover:text-fg">
             Repositories
           </Link>{" "}
           <span className="text-subtle">/</span> <OwnerCrumb owner={owner} />

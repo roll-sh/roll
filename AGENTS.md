@@ -49,7 +49,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   highlight and a soft deep shadow, arriving from its trigger with `pop-in`. Never a floating panel
   in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
   with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
-- **Exception: the agents surface and the dashboard's frame** (popup, `/app/agents`, desktop
+- **Exception: the agents surface and the dashboard's frame** (popup, `/dashboard/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
   Linear-style weights. Their rules are in `docs/code/agents-design.md`. Everything else above still
@@ -143,7 +143,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - compaction: `tests/compaction.rs`
     - the fleet (ownership, takeover, handoff, fencing): `tests/cluster.rs`
   - Set `ROLL_E2E_S3_BUCKET` (plus `ROLL_E2E_S3_ENDPOINT` and AWS credentials) to run the broker tests against S3.
-  - `roll stream …` in `crates/roll-cli` and `/app/streams` both use the HTTP API.
+  - `roll stream …` in `crates/roll-cli` and `/dashboard/streams` both use the HTTP API.
 - **Code (source control, "keep the code rolling"):**
   - `crates/code-store` is storage. It holds Bonsai-style changesets (the files changed relative to
     the first parent), the per-ref lander with 3-way merges, git derivation, and blobs in
@@ -229,7 +229,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
     (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
-    `/app/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
+    `/dashboard/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
     user's request): a messenger. The panel is one ongoing chat per person per bot (no chat list
     or history; Start fresh is a marker), the sidebar's rows are a roster (each chat's last line,
     its time and unread count), and everything else is behind the header's "…" and the profile
@@ -398,7 +398,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   product resource sits on its canvas (docs/workspace.md); the resources themselves stay in their
   products. The dashboard reads it through `lib/workspace-api.ts` (change both together), joins it
   with every product's own API in `lib/workspace-resources.ts`, and holds it in `lib/workspace-store.ts`
-  for the sidebar, Home and `/app/projects/$id`. A new resource kind needs its row in all three.
+  for the sidebar, Home and `/dashboard/projects/$id`. A new resource kind needs its row in all three.
 - **Apps (roll apps: hosting the user's own code; docs/apps/README.md):**
   - `crates/apps-build` detects how to build a tree and writes the Dockerfile (reads files only);
     `crates/apps-control` is the store, the deploy queue, the runtimes (`runtime/`: Docker, a fake
@@ -552,7 +552,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `crates/code-control/src/agents/` is the relay and `/v1/code/agents` (machines, device login,
     the mirror, SSE, commands, grants, sandboxes, shares). `apps/dashboard` has them as a
     row in the sidebar's nav on every page, opening as a popup (canvas, conversations, new agent;
-    no page of their own in the shell), and filling the window at `/app/agents`; `apps/desktop` is the Electron shell (roll in its
+    no page of their own in the shell), and filling the window at `/dashboard/agents`; `apps/desktop` is the Electron shell (roll in its
     main window, the agents in an Agents window).
   - The daemon owns the truth for its machine; the relay only mirrors full records (upserts keyed
     by id, newest `seq` wins) and forwards commands. Never make the relay decide thread state.
@@ -567,8 +567,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy
     or relay in the clear a provider credential. The one exception to "no pooling" (at the user's
     request) is an org's own pool (docs/code/bots.md, "The org's pool"): a CLIProxyAPI instance on
-    the org's pool host (a machine it named, with `[pool]` in its config.toml; roll never downloads
-    or builds the proxy). Its sign-ins live only there; its daemon reaches the proxy's management
+    the org's pool host (a machine it named, with `[pool]` in its config.toml, or one of its
+    sandboxes, whose daemon says it can: roll's sandbox image carries a pinned release, checked
+    against its digests when the image is built and before every start; roll never downloads or
+    builds the proxy at runtime). Its sign-ins live only there; its daemon reaches the proxy's management
     API only through the fixed `pool.*` commands (the relay's commands route refuses them) and
     never downloads, uploads or logs a sign-in; its cloaking is off; a member's pasted sign-in and
     the pool's client keys are sealed to the daemon that opens them, like endpoint keys. Absolute,
@@ -600,16 +602,41 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       Code's chat (popups scale from their trigger, disclosures animate their height, sheets
       slide in, 150–300 ms, reduced motion honoured); its components name the T3 files they
       follow.
-  - The gateway (docs/code/gateway.md): `crates/model-gateway` is roll's model gateway (Messages,
-    Chat and Responses in; the owner's API-key upstreams out; translation, failover, client keys,
-    usage). One machine's daemon runs it in-process (`agent-host/src/gateway.rs`), managed only by
-    `gateway.*` commands (no management HTTP API); members join through the relay
-    (`code-control/src/agents/gateway.rs`) with a client key sealed straight to them. Never: a
-    consumer-subscription login as an upstream (the gateway is API keys only; an org's
-    subscriptions go through its pool, never the gateway), a client presented as another, or
-    another key of the same provider after a 429 (an org's pool moving a request to another of its
-    accounts is the pool's own routing, which the org chose). Every place a machine uses it shows `GatewayNotice` (its
-    requests go out from the gateway's computer).
+  - The gateway (docs/code/gateway.md): `crates/model-gateway` is roll's model gateway.
+    - **In and out.** Messages, Chat and Responses come in. Out go the owner's API-key upstreams,
+      and the owner's subscription sign-ins for every provider CLIProxyAPI signs into that roll
+      built (`subscription/`, gateway.md "Subscriptions"). It does translation, failover, client
+      keys and usage.
+    - **Where it runs.** One machine's daemon runs it in-process (`agent-host/src/gateway.rs`),
+      managed only by `gateway.*` commands (no management HTTP API). Sign-ins are
+      `gateway.signin.*`. Members join through the relay (`code-control/src/agents/gateway.rs`)
+      with a client key sealed straight to them.
+    - **Pooling subscriptions is the owner's call.** Several accounts per provider take turns, and
+      a 429 moves the request to the next account. Add no gate refusing it.
+    - **Sign-ins live only on the host machine.** They stay in its 0600 `gateway.db` (like
+      `agent.db`), never in roll's control plane, relay, database, logs, errors or `Debug`. A
+      sign-in's tokens never leave the host daemon in the clear. The one way they leave is a move
+      (gateway.md "Moving it"): `gateway.export` seals them, with the upstream keys, to the new
+      host's `seal_key` from its own `hello` (`roll-gateway-move:<move_id>`), the relay passes the
+      box to `gateway.import` in memory without opening, storing or logging it, and the old host
+      forgets them once the new one took them in. Both commands come from the relay only (the
+      commands route refuses them): never seal a host's sign-ins to a key a caller chose.
+    - **Never** a client presented as another: no spoofed headers, user agents, device profiles or
+      system prompts. A client's own identifying headers pass only when it sent them. The one
+      exception (the owner's request) is Antigravity and Devin, which work only as their own
+      clients: those two subscriptions go out as the Antigravity IDE and as `devin-cli`, every
+      faked value in `model-gateway/src/subscription/disguise.rs`. Nowhere else, no other provider.
+    - **Never** another API key of the same provider after a 429. A subscription's own accounts,
+      and an org's pool moving a request to another of its accounts, are routing the owner
+      chose.
+    - **Its people** (`code-control/src/agents/gateway_people.rs`, gateway.md "Members' limits",
+      "Leaving"): a key of someone who doesn't manage the gateway has the plan's members' limits
+      (a daily budget per person, on the host), never limits they chose; a public key works only
+      while its maker is in the org, asked on every request; leaving pauses the accounts they
+      connected (durable until the host is back), which stay theirs to remove. A person's caps
+      count places held in the same write. "Your model access" never wakes the host.
+    - **`GatewayNotice`.** Every place a machine uses the gateway shows it (its requests go out
+      from the gateway's computer).
   - Chat ops (docs/code/chatops.md): `crates/code-chat` is the Slack and Discord wire (no roll
     types); `crates/code-control/src/chatops/` holds installs, the action queue, bindings, and the
     `slack`/`discord`/`github` triggers and steps. A platform's request is verified (signature and
@@ -630,7 +657,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
 - **Storage (S3-compatible):**
   - `crates/s3-proto` is the wire protocol with no I/O: SigV4, SigV4a and SigV2 (headers, presigned, aws-chunked with trailers, POST policies), SSE headers, XML, checksums, ranges and conditionals, S3 error codes.
   - `crates/s3-store` is the metadata (SQLite plus a durable log in object storage), branching, refcounts, trash, lifecycle, keys, metering, the blob backend (`aws-sdk-s3` or a local directory) and the GC/scrub jobs. It has no HTTP.
-  - `crates/s3-server` is the S3 HTTP API. `crates/s3-control` is `/v1/storage`, used by `roll storage …` and `/app/storage`. `crates/s3-select` is S3 Select's SQL and CSV/JSON engine (no I/O, bounded memory).
+  - `crates/s3-server` is the S3 HTTP API. `crates/s3-control` is `/v1/storage`, used by `roll storage …` and `/dashboard/storage`. `crates/s3-select` is S3 Select's SQL and CSV/JSON engine (no I/O, bounded memory).
   - Directory buckets (S3 Express) are ordinary roll buckets named `<base>--<zone>--x-s3`; appends write a new blob (old bytes copied server-side, then the new ones) and commit it only if the object didn't move. Renames move a blob's reference in one transaction.
   - The design is in `docs/storage/architecture.md`. Reliability comes first; keep these invariants:
     - One customer object is one backend blob. Never pack objects together, and never compact or rewrite a blob.

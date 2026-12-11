@@ -35,9 +35,13 @@
 //
 // Styles go in the recording itself, so a replay needs nothing from the preview (asleep, deleted,
 // private) and loads no stylesheet or font: every stylesheet is its rules as text (another host's
-// fetched where it allows it), with its imports in place, its relative URLs made whole, and its
-// fonts as data: URLs. The budgets, inside the recording's 2 MiB: CSS 256 KiB a stylesheet and
-// 384 KiB a snapshot, fonts 96 KiB each and 256 KiB in all (as base64, about a third more), a
+// fetched where it allows it), with its imports in place and its relative URLs made whole. A font
+// of a family the page loaded stays a URL, made whole, when it's this page's own origin's (roll
+// reads and keeps those itself, once a preview) or another host's the recorder can't read (roll
+// keeps it when that host is one of the preview's; otherwise its text plays in a fallback font);
+// another host's it can read is a data: URL. The budgets, inside the recording's 2 MiB: CSS
+// 256 KiB a stylesheet and 384 KiB a snapshot, data: fonts 96 KiB each and 256 KiB in all (as
+// base64, about a third more), a
 // snapshot with all of it 1.25 MiB, and 640 KiB of events a segment. A sheet whose rules change
 // through the CSS object model (a styled-components or Emotion app's `insertRule`) is sent again,
 // whole, half a second after at most (at once when a note takes the recording), and so is one
@@ -204,9 +208,12 @@
     }
   };
 
-  // Fonts, fetched once each: url → a data: URL, or null when it isn't kept (not a font, refused,
-  // past its budget, or still on its way).
+  // Other hosts' fonts, fetched once each: url → a data: URL, or null when it isn't one (not a
+  // font, refused, past its budget, or still on its way). `families`: those the page has loaded a
+  // face of, as the last prefetch found them.
   const fonts = new Map();
+  let families = new Set();
+  const own = (url) => { try { return new URL(url).origin === location.origin; } catch { return false; } };
   let fontBytes = 0;
   const FONT_EXT = { woff2: "font/woff2", woff: "font/woff", ttf: "font/ttf", otf: "font/otf" };
   const fontType = (url, type) => {
@@ -260,8 +267,8 @@
       const m = /^\s*u\+([0-9a-f?]+)(?:-([0-9a-f]+))?\s*$/i.exec(r);
       return !!m && parseInt(m[1].replace(/\?/g, "0"), 16) <= 0x41 && 0x41 <= parseInt(m[2] || m[1].replace(/\?/g, "f"), 16);
     });
-  // Fetches what the next snapshot inlines: other hosts' stylesheets, then the fonts of the
-  // families the page has loaded a face of, Latin faces first, while the budget lasts.
+  // Fetches what the next snapshot inlines: other hosts' stylesheets, then other hosts' fonts of
+  // the families the page has loaded a face of, Latin faces first, while the budget lasts.
   const prefetch = async () => {
     // What the page has loaded is known once it has.
     if (document.readyState !== "complete") await new Promise((ok) => addEventListener("load", ok, { once: true }));
@@ -275,30 +282,34 @@
     const unq = (f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
     const used = new Set();
     for (const root of [document, ...adopted.keys()]) if (root.nodeType === 9) for (const f of root.fonts || []) if (f.status === "loaded") used.add(unq(f.family));
+    families = used;
     const wanted = [];
     for (const s of all)
       eachSheet(s, null, (r, base) => {
         const url = used.has(unq(r.style.getPropertyValue("font-family"))) && firstFont(r, base);
-        if (url && !/^data:/i.test(url) && !fonts.has(url)) wanted.push([latin(r.style.getPropertyValue("unicode-range")) ? 0 : 1, url]);
+        if (url && !/^data:/i.test(url) && !own(url) && !fonts.has(url)) wanted.push([latin(r.style.getPropertyValue("unicode-range")) ? 0 : 1, url]);
       });
     wanted.sort((a, b) => a[0] - b[0]);
     for (const [, url] of wanted) await fetchFont(url);
   };
   const prefetched = () => Promise.race([prefetch().catch(() => {}), new Promise((ok) => setTimeout(ok, FONT_WAIT))]);
 
-  // A @font-face rule with its font as a data: URL (and its local() ones), or "" when its font
-  // isn't kept: the page's text then falls back to a system font. `withFonts`: off for a
-  // snapshot too big with them.
+  // A @font-face rule with its font as a data: URL or by its whole URL (and its local() ones), or
+  // "" when its font isn't kept: the page's text then falls back to a system font. `withFonts`:
+  // data: ones off for a snapshot too big with them. A face of a family the page hasn't loaded
+  // keeps only its local() ones: nothing shows in it.
   let withFonts = true;
   const face = (r, base, got) => {
     const url = firstFont(r, base);
     const data = withFonts && url && (/^data:font\//i.test(url) ? url : fonts.get(url));
     const src = split(r.style.getPropertyValue("src")).filter((p) => /^local\(/i.test(p));
+    const part = () => split(r.style.getPropertyValue("src")).find((p) => URL_IN.test(p));
+    const shown = families.has(r.style.getPropertyValue("font-family").trim().replace(/^["']|["']$/g, "").toLowerCase());
     if (data) {
-      const part = split(r.style.getPropertyValue("src")).find((p) => URL_IN.test(p));
-      src.unshift(part.replace(URL_IN, `url("${data}")`));
+      src.unshift(part().replace(URL_IN, `url("${data}")`));
       got.fonts += data.length;
-    } else if (url) got.dropped++;
+    } else if (url && /^https?:/i.test(url) && shown) src.unshift(part().replace(URL_IN, `url("${url}")`));
+    else if (url && shown) got.dropped++;
     if (!src.length) return "";
     const decls = [];
     for (let i = 0; i < r.style.length; i++) {

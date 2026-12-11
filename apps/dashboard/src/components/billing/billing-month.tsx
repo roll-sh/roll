@@ -1,7 +1,7 @@
 import { Moon } from "lucide-react";
 import { useState } from "react";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type Statement } from "@/lib/billing-api";
-import { monthName, monthView, nanos, productLabel, ratio, spendBy, usdOf, type MonthView } from "@/lib/billing-view";
+import { isInternal, monthName, monthView, nanos, productLabel, ratio, spendBy, usdOf, type MonthView } from "@/lib/billing-view";
 import { useAction } from "../use-action";
 import { btn, ErrorNote, input, primary } from "../ui";
 
@@ -28,6 +28,7 @@ const dayOf = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: 
 export function ThisMonth({ summary, now }: { summary: BillingSummary; now: number }) {
   const v = monthView(summary, now);
   const free = summary.plan === "free";
+  if (isInternal(summary)) return <InternalMonth summary={summary} v={v} />;
   return (
     <Card id="month" title={monthName(summary.period)} aside={`${Math.round(v.through * 100)}% through · ends ${dayOf(v.ends)}`}>
       <div className="px-4 pb-4">
@@ -47,6 +48,24 @@ export function ThisMonth({ summary, now }: { summary: BillingSummary; now: numb
             value={summary.capped ? "At the cap" : v.capAt ? `Cap on ${dayOf(v.capAt)}` : "Under the cap"}
             hint={summary.capped ? "machines asleep" : v.capAt ? "machines sleep there" : free ? "free stops at included" : "all month"}
           />
+        </dl>
+      </div>
+    </Card>
+  );
+}
+
+/** roll's own month: what it used at list price, and $0 due. No meter: there's nothing to fill. */
+function InternalMonth({ summary, v }: { summary: BillingSummary; v: MonthView }) {
+  return (
+    <Card id="month" title={monthName(summary.period)} aside={`${Math.round(v.through * 100)}% through · ends ${dayOf(v.ends)}`}>
+      <div className="px-4 pb-4">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+          <span className="font-mono text-[28px] leading-9 font-semibold tracking-[-0.05em] tabular-nums">{formatUsd(summary.usage_usd)}</span>
+          <span className="text-[12.5px] text-muted">used at list price, none of it charged</span>
+        </div>
+        <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+          <Figure label="Due" value={formatUsd("0")} hint="never charged" />
+          <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint="at list price" />
         </dl>
       </div>
     </Card>

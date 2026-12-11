@@ -295,7 +295,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         }
     }
     // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
-    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
+    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| n == search::FIND || search::is_run(n))).collect();
     meta.push(find::definition());
     let search = json!({
         "tools": meta.len(),
@@ -773,7 +773,7 @@ impl Wants {
         match m["method"].as_str() {
             Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => Wants::All,
             Some("tools/call") => match m["params"]["name"].as_str() {
-                Some(n) if [search::FIND, search::RUN, search::RUN_READ].contains(&n) => Wants::All,
+                Some(n) if n == search::FIND || search::is_run(n) => Wants::All,
                 n => named(n),
             },
             Some("prompts/get") => named(m["params"]["name"].as_str()),
@@ -1093,6 +1093,17 @@ impl Ctx {
         out
     }
 
+    /// Whether `tools/list` lists `name` on this connection (search mode's own list, without the
+    /// tools used lately): a refusal's next step names only a tool a client will call. Outside
+    /// search mode, a tool search finds only listed tools, so it isn't counted.
+    fn lists(&self, name: &str) -> bool {
+        if self.search {
+            search::listed(self.usable_tools().iter().map(|t| t.as_ref())).iter().any(|t| t["name"] == name)
+        } else {
+            tool_names(self).iter().any(|n| n == name)
+        }
+    }
+
     /// Only a tool whose calls can wait for a person takes the approval argument: a model reads
     /// every schema, and on all 500-odd tools it was ~13k tokens a listing. A fronted set's tool
     /// (roll code's) takes it wherever any of the connection's could.
@@ -1212,10 +1223,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 // Search mode's run tools are the tool they name from here on: every check below,
                 // the gate and the audit log see that tool.
                 let mut unwrapped = None;
-                if ctx.search && args.is_object() && (name == search::RUN || name == search::RUN_READ) {
+                // The run tool it came through: what the answer tells the agent to call again.
+                let mut via = None;
+                if ctx.search && args.is_object() && let Some(through) = search::RUNS.into_iter().find(|r| *r == name) {
                     // A tool of roll's own the rules hide goes on to the gate, as a call by name does.
                     match search::unwrap(&ctx.usable_tools(), |n| tools::by_name(n).map(tools::Tool::definition_ref), &name, &args) {
-                        Ok((n, a)) => (name, args) = (n, a),
+                        Ok((n, a)) => (name, args, via) = (n, a, Some(through)),
                         Err(r) => unwrapped = Some(r),
                     }
                 }
@@ -1241,7 +1254,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                         None => {
                             let found = find::run(&args, &ctx.m.config.web_url, has, |tool, a, quiet| {
                                 let ctx = ctx.clone();
-                                async move { call_as(&ctx, tool, a, quiet.then_some(find::NAME)).await }
+                                async move { call_as(&ctx, tool, a, quiet.then_some(find::NAME), None).await }
                             });
                             finish_result(ctx, find::NAME, found.await).await
                         }
@@ -1261,7 +1274,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 } else {
                     // A client that takes tasks gets one for a call that runs long (or waits for
                     // a person); everyone else waits for the answer.
-                    let answered = if tasks::on(ctx) { tasks::call_or_task(ctx, &name, args).await } else { Ok(call(ctx, &name, args).await) };
+                    let answered = if tasks::on(ctx) { tasks::call_or_task(ctx, &name, args, via).await } else { Ok(call(ctx, &name, args, via).await) };
                     match answered {
                         Err(task) => rpc_result(id, task),
                         Ok(Some(r)) if ctx.url_elicitation && waiting_approval(&r["structuredContent"]).is_some() && r["structuredContent"]["url"].as_str().is_some_and(|u| !u.is_empty()) => {
@@ -1335,7 +1348,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 // A roll code file, read through the tool as the caller (the gate decides, the audit log has it).
                 Some(uri) if resources::code_file_of(uri).is_some() && tool_names(ctx).iter().any(|t| t == "code_read_file") => {
                     let (repo, path) = resources::code_file_of(uri).unwrap_or_default();
-                    match call_as(ctx, "code_read_file", json!({ "repo": repo, "path": path }), None).await {
+                    match call_as(ctx, "code_read_file", json!({ "repo": repo, "path": path }), None, None).await {
                         Some(r) if r["isError"] != true => rpc_result(id, resources::code_file(uri, &r["structuredContent"])),
                         Some(r) => {
                             let code = if r["structuredContent"]["http_status"] == 404 { -32002 } else { -32603 };
@@ -1417,7 +1430,7 @@ fn envelope_call(msg: &Value) -> (String, Value) {
     let p = &msg["params"];
     let name = p["name"].as_str().unwrap_or_default();
     let (name, args) = match p["arguments"]["tool"].as_str() {
-        Some(t) if name == search::RUN || name == search::RUN_READ => (t, &p["arguments"]["arguments"]),
+        Some(t) if search::is_run(name) => (t, &p["arguments"]["arguments"]),
         _ => (name, &p["arguments"]),
     };
     (name.to_string(), roll_access::redact::value(args, tool_product(name)))
@@ -1521,7 +1534,7 @@ async fn complete(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, String> {
         return empty;
     }
     let others = params["context"]["arguments"].clone();
-    let Some(answer) = call_as(ctx, src.tool, (src.args)(&others), Some("completion/complete")).await else { return empty };
+    let Some(answer) = call_as(ctx, src.tool, (src.args)(&others), Some("completion/complete"), None).await else { return empty };
     if answer["isError"] == true {
         return empty;
     }
@@ -1567,7 +1580,7 @@ async fn ask_for_missing_id(ctx: &Arc<Ctx>, def: &Value, title: &str, args: &Val
         return None;
     }
     // The choices, read through the gate with the caller's token (never asking a person).
-    let answer = call_as(ctx, src.tool, (src.args)(args), Some("completion/complete")).await?;
+    let answer = call_as(ctx, src.tool, (src.args)(args), Some("completion/complete"), None).await?;
     if answer["isError"] == true {
         return None;
     }
@@ -1834,7 +1847,7 @@ Read the resource roll://access/me for what this connection may do, in words, an
         } else {
             String::new()
         },
-        if ctx.search { format!(" This connection lists tools by search: call {} with what you want to do to get the matching tools and their input schemas, then run one with {} (a read-only tool) or {} (any other), passing {{\"tool\": its name, \"arguments\": {{…}}}}. Wherever this says to call a tool, run it that way. The tools this token used lately are listed too: call those directly.", search::FIND, search::RUN_READ, search::RUN) } else { String::new() }
+        if ctx.search { format!(" This connection lists tools by search: call {} with what you want to do to get the matching tools and their input schemas, then run one with the run tool its run_with names: {} (a read-only tool), {} (one that changes things) or {} (one that deletes, deploys, reveals or administers), passing {{\"tool\": its name, \"arguments\": {{…}}}}. Wherever this says to call a tool, run it that way. The tools this token used lately are listed too: call those directly.", search::FIND, search::RUN_READ, search::RUN, search::RUN_DESTRUCTIVE) } else { String::new() }
     )))
 }
 
@@ -1863,9 +1876,10 @@ async fn used_lately(ctx: &Ctx) -> Vec<String> {
     tokio::task::spawn_blocking(move || a.store.tools_used(&id, code_sql_now() - USED_LATELY_MS, USED_LATELY).unwrap_or_default()).await.unwrap_or_default()
 }
 
-/// Run a tool: one of ours, or a fronted set's.
-async fn call(ctx: &Arc<Ctx>, name: &str, args: Value) -> Option<Value> {
-    call_as(ctx, name, args, None).await
+/// Run a tool: one of ours, or a fronted set's. `via`: the search-mode run tool the agent called
+/// it through, which its answer names for a retry ([`Called`]).
+async fn call(ctx: &Arc<Ctx>, name: &str, args: Value, via: Option<&'static str>) -> Option<Value> {
+    call_as(ctx, name, args, None, via).await
 }
 
 /// The operator's inspector on a call before it runs: `Some` is the refusal to answer instead.
@@ -1935,7 +1949,7 @@ fn on_connection(ctx: &Ctx, ext: &mut Extensions, mut call: McpCall) {
 
 /// [`call`], quiet for what looks something up on its own (a completion, `roll_find`'s lists,
 /// audited as `<quiet>:<tool>`): an `ask` is refused, never put to a person.
-async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -> Option<Value> {
+async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
     let label = quiet;
     let quiet = label.is_some();
     let redacted = roll_access::redact::value(&args, tool_product(name));
@@ -1988,10 +2002,10 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         outside = t.outside;
         narrowing = t.narrowing();
         from = AnswerFrom::Roll(t);
-        (run(ctx, t, &args, ext).await, format!("{} {}", t.method, t.path))
+        (run(ctx, t, &args, ext, via).await, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
         from = AnswerFrom::Upstream(o);
-        (run_upstream(ctx, o, &args, ext).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
+        (run_upstream(ctx, o, &args, ext, via).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
         let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
         let headers = forward_headers(&ctx.headers, &args);
@@ -2024,7 +2038,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     // Before lockdown takes outside text out: what reaches the model is what marks the grant.
     mark_flow(ctx, name, &result, outside, from).await;
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
-        let mut text = text::fit(text::render(&result["structuredContent"]), narrowing.as_deref());
+        let mut text = text::answer(name, result["structuredContent"].clone(), narrowing.as_deref()).0;
         if tools::answers_data(name) {
             text = text::fence(name, &text);
         }
@@ -2041,6 +2055,18 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         && let Some(content) = result["content"].as_array_mut()
     {
         content.push(link);
+    }
+    // A missing id: roll_find finds it by name (not for a lookup of its own, nor an upstream's tool,
+    // whose 404 is about the upstream).
+    if !quiet && !matches!(from, AnswerFrom::Upstream(_)) && result["isError"] == true && result["structuredContent"]["http_status"] == 404 && ctx.pick.keeps(find::NAME)
+        && let Some(line) = find_hint(tools::all().iter().find(|t| t.name == name), tool_product(name), &args)
+    {
+        if let Some(text) = result["content"][0]["text"].as_str() {
+            result["content"][0]["text"] = json!(format!("{text}\n{line}"));
+        }
+        if let Some(e) = result["structuredContent"]["error"].as_str() {
+            result["structuredContent"]["error"] = json!(format!("{e}\n{line}"));
+        }
     }
     if !quiet {
         result = finish_result(ctx, name, result).await;
@@ -2408,6 +2434,21 @@ fn unknown_tool(ctx: &Ctx, name: &str) -> Value {
     tool_error(format!("unknown tool {name:?}{near}"), json!({ "code": "unknown_tool" }))
 }
 
+/// The line a 404 gets when its tool took an id (a path parameter, or an argument named `*_id`):
+/// `roll_find` with that id as the query, unless it's named like a secret. `None` when it took none.
+fn find_hint(roll: Option<&tools::Tool>, product: &str, args: &Value) -> Option<String> {
+    let path = roll.into_iter().flat_map(|t| t.params.iter()).filter(|p| p.at == tools::At::Path && !matches!(p.ty, tools::Ty::Choice(_))).map(|p| p.name);
+    let given = args.as_object().into_iter().flat_map(|o| o.keys()).map(String::as_str).filter(|k| k.ends_with("_id"));
+    let id = path.chain(given).find_map(|k| match &args[k] {
+        Value::String(s) if !s.trim().is_empty() => Some((k, s.trim().to_string())),
+        Value::Number(n) => Some((k, n.to_string())),
+        _ => None,
+    });
+    let (k, v) = id?;
+    let query = if roll_auth::credentials::secret_name(k, product) || v.len() > 200 { String::new() } else { format!(" (query: {})", json!(v)) };
+    Some(visible(&format!("Find it by name with roll_find{query}: it takes a name, part of an id or a pasted dashboard link.")))
+}
+
 fn tool_error(text: String, data: Value) -> Value {
     let mut d = if data.is_object() { data } else { json!({}) };
     d["error"] = json!(text);
@@ -2416,7 +2457,7 @@ fn tool_error(text: String, data: Value) -> Value {
 
 use roll_auth::lockdown::{cut, visible};
 
-async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions) -> Value {
+async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions, via: Option<&'static str>) -> Value {
     let built = match t.request(args) {
         Ok(b) => b,
         Err(e) => return tool_error(e, json!({ "code": "invalid_arguments" })),
@@ -2443,13 +2484,13 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions) -> 
         Ok(r) => r,
         Err(e) => match e {},
     };
-    outcome(t.name, t.narrowing().as_deref(), resp).await
+    outcome(&Called { tool: t.name, args: Some(args), via, lists: &|n| ctx.lists(n) }, t.narrowing().as_deref(), resp).await
 }
 
 /// A call of an upstream MCP server's tool ([`gateway`]): its route through the gated router, as
 /// the caller, and the upstream's answer as the MCP result. A refusal (the gate's, or the
 /// route's own: held, unreachable) is roll's answer, read as any route's is.
-async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: Extensions) -> Value {
+async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: Extensions, via: Option<&'static str>) -> Value {
     // roll's `approval` argument is roll's (the gate reads it from the header); a tool with an
     // `approval` of its own keeps it, and its calls find their approval without one.
     let mut arguments = args.clone();
@@ -2471,7 +2512,9 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
         Err(e) => match e {},
     };
     if !resp.status().is_success() {
-        let mut r = outcome(&o.name, None, resp).await;
+        // A tool with an `approval` of its own finds roll's without one: its retry is the same call.
+        let called = Called { tool: &o.name, args: o.roll_approval.then_some(args), via, lists: &|n| ctx.lists(n) };
+        let mut r = outcome(&called, None, resp).await;
         hook_reason(&mut r, ctx.lockdown);
         return r;
     }
@@ -2564,7 +2607,7 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     let status = resp.status();
     operator_audit(ctx, row, label, route, status.as_u16(), redacted, started).await;
     if !status.is_success() {
-        let mut r = outcome(label, None, resp).await;
+        let mut r = outcome(&Called { tool: label, args: None, via: None, lists: &|n| ctx.lists(n) }, None, resp).await;
         hook_reason(&mut r, ctx.lockdown);
         let mut data = r["structuredContent"].clone();
         if ctx.lockdown {
@@ -2616,8 +2659,35 @@ pub(crate) fn waiting_approval(s: &Value) -> Option<&str> {
     (s["status"] == "approval_pending" && s["http_status"].is_u64()).then(|| s["approval"].as_str()).flatten()
 }
 
+/// A call as the agent made it, for what its answer tells the agent to call next.
+struct Called<'a> {
+    tool: &'a str,
+    /// Its arguments, when calling it again with roll's `approval` among them is the retry.
+    args: Option<&'a Value>,
+    /// The search-mode run tool it came through (docs/mcp.md, "Search mode"): such a connection
+    /// doesn't list `tool`, and a client sends no call of a tool it wasn't listed.
+    via: Option<&'static str>,
+    /// Whether the connection lists a tool (a refusal's next step names only those).
+    lists: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+impl Called<'_> {
+    /// The call that waits for `approval` and runs once a person allows it (`structuredContent.retry`):
+    /// the tool with `approval` added, through the run tool it came through. `None` for a call
+    /// that finds its approval on its own.
+    fn retry(&self, approval: &str) -> Option<Value> {
+        let mut args = self.args.filter(|a| a.is_object())?.clone();
+        args["approval"] = json!(approval);
+        Some(match self.via {
+            Some(run) => json!({ "tool": run, "arguments": { "tool": self.tool, "arguments": args } }),
+            None => json!({ "tool": self.tool, "arguments": args }),
+        })
+    }
+}
+
 /// A tool's MCP result from its route's answer.
-async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Value {
+async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response) -> Value {
+    let tool = called.tool;
     let status = resp.status();
     let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     // A picture of an outside record (a fork's page): lockdown withholds it as it does text.
@@ -2643,11 +2713,19 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
             data["status"] = json!("approval_pending");
             // The flow guard asked (docs/mcp.md, "Flow guard"): the agent says why to its person.
             let why = body["flow"].as_str().map(|w| format!(" roll's flow guard asks because {w}.")).unwrap_or_default();
+            let approval = body["approval"].as_str().unwrap_or("");
+            // Through a run tool, the retry is that run tool's call: the tool itself isn't listed.
+            let again = match called.via {
+                Some(run) => format!("call {run} again with \"tool\": \"{tool}\" and the same \"arguments\" plus \"approval\": \"{approval}\""),
+                None => format!("call {tool} again with the same arguments and \"approval\": \"{approval}\""),
+            };
             let text = format!(
-                "This needs the user's approval ({}).{why} Tell them, then call {tool} again with the same arguments and \"approval\": \"{}\" to wait for the decision (without it, the same call still finds its approval and runs once approved).",
+                "This needs the user's approval ({}).{why} Tell them, then {again} to wait for the decision (structuredContent.retry is that call; without the approval, the same call still finds it and runs once approved).",
                 body["url"].as_str().unwrap_or("the roll dashboard"),
-                body["approval"].as_str().unwrap_or("")
             );
+            if let Some(retry) = called.retry(approval) {
+                data["retry"] = retry;
+            }
             return json!({ "content": [{ "type": "text", "text": text }], "structuredContent": data, "isError": false });
         }
         let text = match status {
@@ -2663,8 +2741,15 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
             // And what the agent can ask for itself, for a while (an access request).
             StatusCode::FORBIDDEN => match body.get("widen").and_then(Value::as_str) {
                 Some(w) => match body.get("request").filter(|r| r.is_object()) {
-                    Some(ask) => format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: call access_request_access with {ask}, then access_wait_approval."),
-                    None => format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}"),
+                    // Only a tool the connection lists: a client sends no call of any other.
+                    Some(ask) if (called.lists)("access_request_access") && (called.lists)("access_wait_approval") => {
+                        format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: call access_request_access with {ask}, then access_wait_approval.")
+                    }
+                    Some(ask) if (called.lists)(search::FIND) => format!(
+                        "not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: find access_request_access and access_wait_approval with {}, then run access_request_access with {ask}, then access_wait_approval.",
+                        search::FIND
+                    ),
+                    _ => format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}"),
                 },
                 None => format!("not allowed: {msg}"),
             },
@@ -2679,8 +2764,11 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
     let (text, structured) = match json {
         // Compact: a model reads JSON without its indentation, which is about a third of a
         // pretty-printed answer's tokens (and leaves more under the cut); a list of objects as a
-        // table, which names its columns once.
-        Some(v) => (fenced(text::fit(text::render(&v), narrowing)), if v.is_object() { v } else { json!({ "items": v }) }),
+        // table, which names its columns once (an SQL answer's text and structure within a row budget).
+        Some(v) => {
+            let (text, structured) = text::answer(tool, v, narrowing);
+            (fenced(text), structured)
+        }
         None if bytes.is_empty() => ("done".to_string(), json!({ "ok": true })),
         None => match std::str::from_utf8(&bytes) {
             Ok(s) => {
@@ -2801,7 +2889,8 @@ mod refusal_tests {
     use serde_json::json;
 
     async fn refused(status: StatusCode, body: serde_json::Value) -> (String, serde_json::Value) {
-        let r = super::outcome("t", None, (status, axum::Json(body)).into_response()).await;
+        let called = super::Called { tool: "t", args: None, via: None, lists: &|_| true };
+        let r = super::outcome(&called, None, (status, axum::Json(body)).into_response()).await;
         assert_eq!(r["isError"], true);
         (r["content"][0]["text"].as_str().unwrap().to_string(), r["structuredContent"].clone())
     }
@@ -2832,6 +2921,26 @@ mod refusal_tests {
         assert_eq!(text, "400 Bad Request");
         let (text, _) = refused(StatusCode::CONFLICT, json!({ "error": "bucket b isn't empty at line 3 column 4" })).await;
         assert_eq!(text, "bucket b isn't empty at line 3 column 4");
+    }
+
+    /// A refusal's way to ask for access names only tools the connection lists: unlisted, the
+    /// access request is found with roll_find_tools, and without that either it isn't offered.
+    #[tokio::test]
+    async fn a_refusals_access_request_names_only_listed_tools() {
+        let body = json!({ "error": "no rule for postgres read", "widen": "https://roll.sh/t", "request": { "product": "postgres", "action": "read" } });
+        let text = |lists: &'static (dyn Fn(&str) -> bool + Sync)| {
+            let body = body.clone();
+            async move {
+                let called = super::Called { tool: "postgres_list_projects", args: None, via: Some("roll_run_read"), lists };
+                let r = super::outcome(&called, None, (StatusCode::FORBIDDEN, axum::Json(body)).into_response()).await;
+                r["content"][0]["text"].as_str().unwrap().to_string()
+            }
+        };
+        assert!(text(&|_| true).await.contains("call access_request_access with"));
+        let found = text(&|n| n == "roll_find_tools").await;
+        assert!(found.contains("with roll_find_tools, then run access_request_access"), "{found}");
+        let neither = text(&|_| false).await;
+        assert!(neither.contains("allow it here") && !neither.contains("access_request_access"), "{neither}");
     }
 }
 

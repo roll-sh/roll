@@ -5,13 +5,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const navigate = vi.hoisted(() => vi.fn());
 const bots = vi.hoisted(() => ({ bots: vi.fn(), say: vi.fn(), inbox: vi.fn() }));
 
-vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate, useLocation: () => "/app" }));
+vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate, useLocation: () => "/dashboard" }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => ({ status: "signed_in", handle: "ada" }) }));
 vi.mock("@/lib/org-scope", async (orig) => ({ ...(await orig()), useOrgs: () => ({ orgs: [{ name: "acme", display_name: "Acme" }], status: "ready" }) }));
 vi.mock("@/lib/accounts-session", async (orig) => ({ ...(await orig()), useSession: () => ({ status: "signed_in" }) }));
 vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig()), useWorkspace: () => ({ projects: [], inventory: new Map(), kinds: new Set() }) }));
 vi.mock("@/lib/known-envs", () => ({ useKnownEnvs: () => ({}) }));
+const compose = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/agents-compose", async (orig) => ({ ...(await orig()), composeGoal: compose }));
+vi.mock("./agents/use-connection", async (orig) => ({ ...(await orig()), useShownOwner: () => ({ owner: "ada" }) }));
 
 const { PaletteAsk } = await import("./palette-ask");
 const { resetTeammatePanel, teammatePanel } = await import("@/lib/bots-panel");
@@ -26,6 +29,21 @@ beforeEach(() => {
   bots.inbox.mockReset().mockResolvedValue([]);
   bots.bots.mockReset().mockImplementation(async (owner: string) => (owner === "acme" ? [row("rev", "acme")] : [row("tidy", "ada")]));
   bots.say.mockReset().mockResolvedValue({ id: "btn_1", session: "bss_9", state: "queued" });
+});
+
+/** What matches no place is said so, and Enter sends it to the agents as a goal (Home's prompt):
+ *  never a scripted answer (the palette's "Ask roll" had answered from the landing page's demo). */
+it("says no place matches and sends the line to the agents", async () => {
+  const onClose = vi.fn();
+  show(onClose);
+  const box = screen.getByRole("combobox", { name: "Go to or ask" });
+  await userEvent.type(box, "why is checkout slow");
+  expect(await screen.findByText(/No place matches/)).toBeInTheDocument();
+  expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("Ask the agents")]);
+  await userEvent.keyboard("{Enter}");
+  expect(compose).toHaveBeenCalledWith("ada", "why is checkout slow");
+  expect(onClose).toHaveBeenCalled();
+  expect(screen.queryByText(/on track for/)).toBeNull();
 });
 
 describe("⌘K asks a bot", () => {

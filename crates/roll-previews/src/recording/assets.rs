@@ -1,0 +1,196 @@
+//! A replay's pictures and fonts as roll keeps them (docs/previews.md, "Its pictures and fonts,
+//! from roll"): what a preview's service answered, read as untrusted bytes. Nothing here decodes
+//! one: a picture or a font is told by its own header and checked whole by the lengths it states
+//! (a PNG's last chunk, a WebP's RIFF size, a WOFF's length, an SFNT's tables), so a page that
+//! isn't one, or one cut short, is never kept or served.
+
+/// The most bytes of one picture kept: 99.4% of 644 measured on 34 real sites' home pages
+/// (2026-12-09, `~/.cache/rpv/replay-assets`: median 23 KiB, 95th percentile 410 KiB, 99th
+/// 715 KiB; 12% were past the 256 KiB a picture was read live at before).
+pub const PICTURE_MAX: usize = 1 << 20;
+/// The most bytes of one font, the most fonts a recording lists, and the most bytes of its fonts:
+/// every one of 228 measured on the same pages fits (median 28 KiB, 90th percentile 72 KiB,
+/// largest 379 KiB), and a page that declares the most declares 32 faces, of which a recording
+/// keeps only the families the page loaded.
+pub const FONT_MAX: usize = 384 << 10;
+pub const MAX_FONTS: usize = 24;
+pub const FONT_BYTES: usize = 1 << 20;
+
+/// The pictures a replay's player is served: the images it makes `data:` URLs of, and nothing a
+/// browser would run or read as a document.
+pub const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
+
+/// Which of a recording's lists an asset is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Picture,
+    Font,
+}
+
+impl Kind {
+    /// The most bytes of one.
+    pub fn max(self) -> usize {
+        match self {
+            Kind::Picture => PICTURE_MAX,
+            Kind::Font => FONT_MAX,
+        }
+    }
+
+    /// Its place in a recording, as kept: `p3` is `pictures[3]`, `f0` is `fonts[0]`.
+    pub fn slot(self, n: usize) -> String {
+        match self {
+            Kind::Picture => format!("p{n}"),
+            Kind::Font => format!("f{n}"),
+        }
+    }
+}
+
+/// The type a picture or a font is served as, when `body` is one, whole: a picture only when its
+/// service said it's an image of a type the player shows (`declared`, its `Content-Type`), served
+/// as what its bytes are; a font by its bytes alone (servers call fonts anything, from
+/// `application/octet-stream` to `font/ttf`). `None` for anything else.
+pub fn served_as(kind: Kind, declared: &str, body: &[u8]) -> Option<&'static str> {
+    if body.is_empty() || body.len() > kind.max() {
+        return None;
+    }
+    match kind {
+        Kind::Picture => {
+            let declared = declared.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if !PICTURE_TYPES.contains(&declared.as_str()) {
+                return None;
+            }
+            picture(body)
+        }
+        Kind::Font => font(body),
+    }
+}
+
+fn be32(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
+}
+
+fn le32(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+}
+
+fn be16(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as usize)
+}
+
+/// A whole PNG, JPEG, GIF, WebP, AVIF or SVG: its type.
+fn picture(b: &[u8]) -> Option<&'static str> {
+    const IEND: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return b.ends_with(IEND).then_some("image/png");
+    }
+    if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        return b.ends_with(&[0xff, 0xd9]).then_some("image/jpeg");
+    }
+    if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        return b.ends_with(b";").then_some("image/gif");
+    }
+    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        return (le32(b, 4)? + 8 == b.len()).then_some("image/webp");
+    }
+    if b.get(4..8) == Some(b"ftyp") {
+        return avif(b).then_some("image/avif");
+    }
+    svg(b).then_some("image/svg+xml")
+}
+
+/// An AVIF: ISO boxes from its first byte to its last, the first an `ftyp` naming AVIF.
+fn avif(b: &[u8]) -> bool {
+    let Some(ftyp) = be32(b, 0) else { return false };
+    let brands = b.get(8..ftyp.min(b.len())).unwrap_or_default();
+    if !brands.chunks(4).any(|c| c == b"avif" || c == b"avis") {
+        return false;
+    }
+    let mut at = 0;
+    while at < b.len() {
+        let size = match be32(b, at) {
+            Some(1) => b.get(at + 8..at + 16).map(|s| u64::from_be_bytes(s.try_into().unwrap_or_default()) as usize),
+            Some(0) => Some(b.len() - at),
+            n => n,
+        };
+        match size {
+            Some(n) if n >= 8 && at + n <= b.len() => at += n,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// An SVG: UTF-8 text with an `<svg` near its start, ending where its root element ends.
+fn svg(b: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(b) else { return false };
+    let start: String = text.chars().take(4096).collect::<String>().to_ascii_lowercase();
+    let end = text.trim_end().to_ascii_lowercase();
+    start.trim_start_matches('\u{feff}').trim_start().starts_with('<') && start.contains("<svg") && end.ends_with("</svg>")
+}
+
+/// A whole WOFF2, WOFF, TrueType, OpenType or collection: its type.
+fn font(b: &[u8]) -> Option<&'static str> {
+    match b.get(..4)? {
+        // WOFF and WOFF2 say their own length.
+        b"wOF2" => (be32(b, 8)? == b.len()).then_some("font/woff2"),
+        b"wOFF" => (be32(b, 8)? == b.len()).then_some("font/woff"),
+        b"ttcf" => {
+            let fonts = be32(b, 8)?;
+            (1..=64).contains(&fonts).then_some(())?;
+            (0..fonts).all(|i| be32(b, 12 + 4 * i).is_some_and(|at| sfnt_at(b, at))).then_some("font/collection")
+        }
+        b"OTTO" => sfnt_at(b, 0).then_some("font/otf"),
+        [0, 1, 0, 0] | b"true" => sfnt_at(b, 0).then_some("font/ttf"),
+        _ => None,
+    }
+}
+
+/// An SFNT's table directory at `at`: every table it lists inside the file.
+fn sfnt_at(b: &[u8], at: usize) -> bool {
+    let Some(tables) = be16(b, at + 4) else { return false };
+    (1..=512).contains(&tables)
+        && (0..tables).all(|i| {
+            let rec = at + 12 + 16 * i;
+            matches!((be32(b, rec + 8), be32(b, rec + 12)), (Some(off), Some(len)) if off.checked_add(len).is_some_and(|end| end <= b.len()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture or a font is kept only whole and as what its bytes are: a page labelled as a
+    /// picture, a picture cut short (its last chunk missing, its RIFF size or WOFF length not
+    /// the body's), a picture its service didn't call an image, or one past the cap, never.
+    #[test]
+    fn an_asset_is_kept_only_whole_and_as_what_its_bytes_are() {
+        let png = {
+            let mut out = Vec::new();
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+            out
+        };
+        assert_eq!(served_as(Kind::Picture, "image/png", &png), Some("image/png"));
+        // Called a JPEG by its service, played as the PNG it is.
+        assert_eq!(served_as(Kind::Picture, "image/jpeg; q=1", &png), Some("image/png"));
+        assert_eq!(served_as(Kind::Picture, "image/png", &png[..png.len() - 1]), None, "cut short");
+        assert_eq!(served_as(Kind::Picture, "text/html", &png), None, "not called an image");
+        assert_eq!(served_as(Kind::Picture, "image/png", b"<html><script>steal()</script></html>"), None);
+        let webp = |size: u32, len: usize| [b"RIFF".as_slice(), &size.to_le_bytes(), b"WEBPVP8L", &vec![0; len - 16]].concat();
+        assert_eq!(served_as(Kind::Picture, "image/webp", &webp(24, 32)), Some("image/webp"));
+        assert_eq!(served_as(Kind::Picture, "image/webp", &webp(4000, 32)), None, "its RIFF says it's longer");
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>"#;
+        assert_eq!(served_as(Kind::Picture, "image/svg+xml", svg), Some("image/svg+xml"));
+        assert_eq!(served_as(Kind::Picture, "image/svg+xml", &svg[..40]), None, "an SVG cut short");
+        let mut big = png.clone();
+        big.splice(8..8, vec![0; PICTURE_MAX]);
+        assert_eq!(served_as(Kind::Picture, "image/png", &big), None, "past the cap");
+        // Fonts by their bytes, whatever they're called.
+        let woff2 = |len: u32, body: usize| [b"wOF2\0\x01\0\0".as_slice(), &len.to_be_bytes(), &vec![0; body - 12]].concat();
+        assert_eq!(served_as(Kind::Font, "application/octet-stream", &woff2(64, 64)), Some("font/woff2"));
+        assert_eq!(served_as(Kind::Font, "font/woff2", &woff2(64, 40)), None, "a WOFF2 cut short");
+        let ttf = include_bytes!("../../../../apps/dashboard/src/assets/Geist-Regular.ttf");
+        assert_eq!(served_as(Kind::Font, "font/ttf", ttf), Some("font/ttf"));
+        assert_eq!(served_as(Kind::Font, "font/ttf", &ttf[..ttf.len() / 2]), None, "its tables past its end");
+        assert_eq!(served_as(Kind::Font, "font/woff2", &png), None, "a picture isn't a font");
+    }
+}

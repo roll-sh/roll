@@ -884,7 +884,7 @@ impl Access {
     /// who asked, what it reaches, and where to decide. Never its secret.
     pub(crate) fn tell_admins_waiting(self: &Arc<Self>, g: &crate::store::Grant, handle: &str) {
         let (name, handle) = (crate::mail_name(&g.name), crate::mail_name(handle));
-        let text = format!("{handle} made the token \"{name}\", which waits for an admin's approval. It may:\n{}\n\nApprove or deny it: {}/app/access/tokens/{}\n", may(g), self.web_url(), g.id);
+        let text = format!("{handle} made the token \"{name}\", which waits for an admin's approval. It may:\n{}\n\nApprove or deny it: {}/dashboard/access/tokens/{}\n", may(g), self.web_url(), g.id);
         self.tell_admins(&format!("pending:{}", g.id), format!("A roll token waits for your approval: \"{name}\" ({handle})"), text);
     }
 
@@ -913,7 +913,7 @@ impl Access {
                 ("A device was signed in to your roll account".to_string(), format!("A device was signed in to your roll account with a code: {client}{asked}{allowed}, as \"{name}\" ({})", g.id))
             }
         };
-        let text = format!("{what}. It may:\n{}\n\nNot you? Revoke it: {}/app/access/tokens/{}\n", may(g), self.web_url(), g.id);
+        let text = format!("{what}. It may:\n{}\n\nNot you? Revoke it: {}/dashboard/access/tokens/{}\n", may(g), self.web_url(), g.id);
         self.tell(Some(user), None, subject, text);
     }
 }

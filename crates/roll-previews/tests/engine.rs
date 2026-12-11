@@ -2929,7 +2929,7 @@ async fn a_branch_previews_notes_are_its_own() {
     assert_eq!(status, 201, "a branch's preview takes its team's notes too: {kept}");
     let draft = serde_json::from_str::<serde_json::Value>(&kept).unwrap()["draft"].as_str().unwrap().to_string();
     let (_, script) = on_page("GET", "/__roll/feedback.js", true, "").await;
-    assert!(script.contains(&format!("https://roll.test/app/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
+    assert!(script.contains(&format!("https://roll.test/dashboard/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
     // roll's window reads the draft and posts the note on the preview itself.
     let (status, seen) = api("GET", format!("/v1/previews/{}/drafts/{draft}", p.id), json!(null), None).await;
     assert!(status == 200 && seen["note"] == "The total is cut off", "{seen}");
@@ -3276,7 +3276,7 @@ fn keep_checkout_session(e: &Env, preview: &str) -> String {
 /// [`keep_checkout_session`] on `service`'s page.
 fn keep_checkout_session_on(e: &Env, preview: &str, service: &str) -> String {
     let row = e.engine.store.row(preview).unwrap();
-    let json = roll_previews::recording::clean(&checkout_recording(), None, false).unwrap();
+    let json = roll_previews::recording::clean(&checkout_recording(), None, &[], false).unwrap();
     let k = roll_previews::store::NewSession { preview, project: &row.project_id, user: "usr_ada", handle: "ada", service, path: "/checkout", why: &["error"], ms: 5000, log: &Default::default() };
     e.engine.store.keep_session(&k, &json).unwrap().expect("kept")
 }
@@ -3534,8 +3534,15 @@ async fn a_forks_preview_runs_no_flow_before_approval() {
 /// run on a copy starts with what the engine gives it), and its Postgres branch holding `seed`.
 /// Each screenshot run's page writes `order` where it runs, as a flow's "Place order" does.
 async fn flow_on_runtime(e: &Env, change_id: &str) -> (String, String, Arc<parking_lot::Mutex<Vec<Vec<String>>>>) {
+    flow_on_runtime_of(e, change(change_id, 1)).await
+}
+
+/// [`flow_on_runtime`] for change `c`.
+async fn flow_on_runtime_of(e: &Env, c: ChangeInfo) -> (String, String, Arc<parking_lot::Mutex<Vec<Vec<String>>>>) {
+    let change_id = c.id.clone();
+    let change_id = change_id.as_str();
     *e.apps.shot.lock() = Some(grey(0));
-    e.code.open(change(change_id, 1));
+    e.code.open(c);
     passes_until(e, "the change's preview", || e.engine.store.row_by_change(change_id).unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
     let id = e.engine.store.row_by_change(change_id).unwrap().unwrap().id;
     e.apps.runtime.store(true, Ordering::SeqCst);
@@ -3571,7 +3578,8 @@ fn shot_at(e: &Env, id: &str, head: &str) -> bool {
 #[tokio::test]
 async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
     let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
-    let (id, live, found) = flow_on_runtime(&e, "chg_wr").await;
+    // A change to the repo of the service its flow is on (the first, api): replayed at each push.
+    let (id, live, found) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_wr", 1) }).await;
     for head in ["cs_wr2", "cs_wr3"] {
         e.code.edit("chg_wr", |c| c.head = head.into());
         passes_until(&e, "the flow replayed at the new head", || shot_at(&e, &id, head)).await;
@@ -3603,14 +3611,19 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     e.engine.store.put_settings(&e.project, &s).unwrap();
     e.engine.reconverge(&e.project).unwrap();
     passes_until(&e, "main's checkpoint in Firefox", || has(&base.id, "flow:checkout.1@firefox")).await;
-    // The change's next push: Chromium's and Firefox's runs, each on fresh copies of its own.
+    // The change's next push: Chromium's and Firefox's runs side by side, each on fresh copies of
+    // its own.
     found.lock().clear();
     e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
+    e.apps.flows_peak.store(0, Ordering::SeqCst);
+    e.apps.flow_ms.store(50, Ordering::SeqCst);
     e.code.edit("chg_eng", |c| c.head = "cs_eng2".into());
     passes_until(&e, "the change's flows replayed", || shot_at(&e, &id, "cs_eng2")).await;
-    let run = format!("{}@flows", e.engine.store.services(&id).unwrap()[0].name);
+    e.apps.flow_ms.store(0, Ordering::SeqCst);
+    assert_eq!(e.apps.flows_peak.load(Ordering::SeqCst), 2, "Firefox's run beside Chromium's, not after it");
+    let web = e.engine.store.services(&id).unwrap()[0].name.clone();
     let runs: Vec<(String, Option<String>)> = e.apps.flow_runs.lock().iter().filter(|(p, ..)| *p == id).map(|(_, svc, eng, _)| (svc.clone(), eng.clone())).collect();
-    assert!(runs.contains(&(run.clone(), None)) && runs.contains(&(run, Some("firefox".into()))), "{runs:?}");
+    assert!(runs.contains(&(format!("{web}@flows"), None)) && runs.contains(&(format!("{web}@flows-2"), Some("firefox".into()))), "a run of its own each: {runs:?}");
     assert_eq!(*found.lock(), vec![vec!["seed".to_string()]; 2], "each engine's run starts from fresh copies, never from what the other wrote");
     assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "nothing reached what the preview serves");
     let page = e.engine.store.page_checks(&id).unwrap().into_iter().find(|p| p.path == "flow:checkout.1@firefox").expect("its Firefox checkpoint");
@@ -3621,8 +3634,89 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     assert_eq!(result(None).state, FlowState::Passed);
     assert_eq!((result(Some("firefox")).state, result(Some("firefox")).failed), (FlowState::Failed, Some(gone.clone())));
     assert!(v.pages.iter().any(|p| p.path == "flow:checkout.1@firefox" && p.failed.as_ref() == Some(&gone)) && v.state == VisualState::Changed, "{v:?}");
+    assert!(v.engines_missed.is_empty(), "every engine ran: {v:?}");
     let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((run.failed, run.engines), (None, vec![EngineRun { engine: "firefox".into(), failed: Some(gone), retried: None }]));
+    // The next push's Firefox run breaks: Chromium's results stand, and the Firefox checkpoint
+    // the push before took isn't kept, compared or held as this one's.
+    e.apps.fail_engine.lock().insert("firefox".into(), 1);
+    e.code.edit("chg_eng", |c| c.head = "cs_eng3".into());
+    passes_until(&e, "the change's next flows", || shot_at(&e, &id, "cs_eng3")).await;
+    assert!(!has(&id, "flow:checkout.1@firefox") && has(&id, "flow:checkout.1"), "{:?}", e.engine.store.page_checks(&id).unwrap());
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(v.flows.iter().all(|f| f.engine.is_none() && f.state == FlowState::Passed) && v.state == VisualState::Unchanged, "{v:?}");
+    // Said on the change, which engine didn't run this push and why, holding nothing.
+    assert_eq!(v.engines_missed, vec![roll_previews::EngineMissed { engine: "firefox".into(), why: roll_previews::MissedWhy::Broke }], "{v:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    let first = e.engine.store.services(&id).unwrap()[0].name.clone();
+    assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} couldn't be replayed in Firefox:"))), "{said:?}");
+}
+
+/// Main's flows' run in another engine that broke (a timeout, a crash) is asked once more at the
+/// same head, as a failed screenshot run is: main then has its checkpoint there, so a change that
+/// fails there the same way is broken on main and held by nothing.
+#[tokio::test]
+async fn mains_run_in_another_engine_that_broke_is_asked_once_more() {
+    use roll_previews::flows::FlowState;
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_ffm").await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    let has = |pv: &str, page: &str| e.engine.store.page_checks(pv).unwrap().iter().any(|p| p.path == page);
+    passes_until(&e, "main's checkpoint", || has(&base.id, "flow:checkout.1")).await;
+    // The flow fails at its first step in Firefox, on main and the change alike; main's first run
+    // there breaks.
+    e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
+    e.apps.fail_engine.lock().insert("firefox".into(), 1);
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "flow_browsers": ["firefox"] } })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
+    e.engine.reconverge(&e.project).unwrap();
+    passes_until(&e, "main's checkpoint in Firefox at the same head", || has(&base.id, "flow:checkout.1@firefox")).await;
+    let in_firefox = e.apps.flow_runs.lock().iter().filter(|(p, _, engine, _)| *p == base.id && engine.as_deref() == Some("firefox")).count();
+    assert_eq!((in_firefox, e.engine.store.row(&base.id).unwrap().head), (2, base.head.clone()), "asked once more, at the same head");
+    // The change fails there the same way: main's failure, not its own.
+    e.code.edit("chg_ffm", |c| c.head = "cs_ffm2".into());
+    let result = || e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == "cs_ffm2").and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == Some("firefox")));
+    passes_until(&e, "the change's Firefox result", || shot_at(&e, &id, "cs_ffm2") && result().is_some()).await;
+    assert_eq!(result().unwrap().state, FlowState::BrokenOnMain);
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
+}
+
+/// A flow that fails on timing in Firefox is replayed once more there, on fresh copies, as
+/// Chromium's is: passing then, its Firefox result is flaky and holds nothing. One whose first try
+/// there sent a write outside the copies isn't replayed: it fails there, and the activity says why.
+#[tokio::test]
+async fn a_timing_failure_in_another_engine_is_retried_there_unless_it_wrote_elsewhere() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    // A change to the repo of the service its flow is on (the first, api): replayed at each push.
+    let (id, _, _) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_ffr", 1) }).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(&e, "main's checkpoint in Firefox", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1@firefox")).await;
+    let firefox = "flow:checkout.1@firefox".to_string();
+    let slow = failed_at_1("its 20 s were up", true);
+    let first = FlowFailure { step: 1, why: "its 20 s were up".into() };
+    let runs = || e.apps.flow_runs.lock().iter().filter(|(p, _, engine, _)| *p == id && engine.as_deref() == Some("firefox")).count();
+    // `head`'s push, its flows' runs saying `tries` in turn (Chromium's first): Firefox's result,
+    // and how many Firefox runs it took.
+    let (env, at) = (&e, id.as_str());
+    let push = move |head: &'static str, tries: Vec<std::collections::HashMap<String, roll_previews::PageReport>>| async move {
+        let before = runs();
+        env.apps.flow_reports.lock().insert(at.to_string(), tries.into());
+        env.code.edit("chg_ffr", |c| c.head = head.into());
+        let result = || env.engine.store.preview(at).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == Some("firefox")));
+        passes_until(env, "the change's Firefox result", || shot_at(env, at, head) && result().is_some()).await;
+        (result().unwrap(), runs() - before)
+    };
+    let (result, took) = push("cs_ffr2", vec![std::collections::HashMap::new(), [(firefox.clone(), slow.clone())].into(), std::collections::HashMap::new()]).await;
+    assert_eq!(took, 2, "replayed once more in Firefox");
+    assert_eq!((result.state, result.retried.as_ref(), result.failed.as_ref()), (FlowState::Flaky, Some(&first), None), "{result:?}");
+    let elsewhere = roll_previews::PageReport { sent_elsewhere: vec!["api.example".into()], ..slow };
+    let (result, took) = push("cs_ffr3", vec![std::collections::HashMap::new(), [(firefox.clone(), elsewhere)].into(), std::collections::HashMap::new()]).await;
+    assert_eq!(took, 1, "never replayed: its write would be sent again");
+    assert_eq!((result.state, result.failed.as_ref(), result.retried.as_ref()), (FlowState::Failed, Some(&first), None), "{result:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("failed on timing in Firefox and weren't tried again") && m.contains("api.example")), "{said:?}");
 }
 
 /// A flow recorded on another service than the first replays on that service, on a copy of the
@@ -3640,13 +3734,51 @@ async fn a_flow_recorded_on_another_service_replays_there_on_a_copy() {
     e.code.edit("chg_svc", |c| c.head = "cs_svc2".into());
     passes_until(&e, "both services' flows replayed", || shot_at(&e, &id, "cs_svc2")).await;
     let runs: Vec<(String, Vec<String>)> = e.apps.flow_runs.lock().iter().filter(|(p, ..)| *p == id).map(|(_, svc, _, names)| (svc.clone(), names.clone())).collect();
-    let last: Vec<_> = runs[runs.len().saturating_sub(2)..].to_vec();
-    assert_eq!(last, vec![(format!("{}@flows", services[0]), vec!["checkout".to_string()]), (format!("{}@flows", services[1]), vec!["admin".to_string()])], "{runs:?}");
+    // Side by side: in either order.
+    let mut last: Vec<_> = runs[runs.len().saturating_sub(2)..].to_vec();
+    let mut want = vec![(format!("{}@flows", services[0]), vec!["checkout".to_string()]), (format!("{}@flows", services[1]), vec!["admin".to_string()])];
+    last.sort();
+    want.sort();
+    assert_eq!(last, want, "{runs:?}");
     assert_eq!(*found.lock(), vec![vec!["seed".to_string()]; 2], "each service's run on fresh copies");
     assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "nothing reached what the preview serves");
     assert!(e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "flow:admin.1"), "its checkpoint is a page of the review");
     let admin = e.engine.store.flows(&e.project).unwrap().into_iter().find(|f| f.name == "admin").unwrap().last_run.unwrap();
     assert!(admin.on_copy && admin.failed.is_none(), "{admin:?}");
+}
+
+/// A change's push replays only the flows it could change: one on a service of another repo, whose
+/// build didn't move (nor the release, the data's branches, the flows' steps or the rules), isn't
+/// replayed, and keeps the checkpoint and result it passed with at the push before, said in the
+/// activity; the flow on the change's own service, rebuilt at the push, is replayed.
+#[tokio::test]
+async fn a_change_replays_only_the_flows_its_push_could_change() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_tch", 1) });
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_tch").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let id = e.engine.store.row_by_change("chg_tch").unwrap().unwrap().id;
+    e.apps.runtime.store(true, Ordering::SeqCst);
+    let source: Arc<dyn roll_previews::ports::EnvSource> = e.engine.clone();
+    *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
+    let services = e.engine.store.services(&id).unwrap();
+    let on = |repo: &str| services.iter().find(|s| s.repo == repo).unwrap().name.clone();
+    for (name, svc) in [("checkout", on("acme/web")), ("admin", on("acme/api"))] {
+        let session = keep_checkout_session_on(&e, &id, &svc);
+        e.engine.make_flow(&e.project, &id, name, roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    }
+    e.code.edit("chg_tch", |c| c.head = "cs_tch2".into());
+    passes_until(&e, "both flows replayed", || shot_at(&e, &id, "cs_tch2")).await;
+    let asked = e.apps.flow_runs.lock().len();
+    e.code.edit("chg_tch", |c| c.head = "cs_tch3".into());
+    passes_until(&e, "the next push's run", || shot_at(&e, &id, "cs_tch3")).await;
+    let runs: Vec<Vec<String>> = e.apps.flow_runs.lock()[asked..].iter().filter(|(p, ..)| *p == id).map(|(.., names)| names.clone()).collect();
+    assert_eq!(runs, vec![vec!["admin".to_string()]], "only the flow on what the push rebuilt");
+    let pages = e.engine.store.page_checks(&id).unwrap();
+    let kept = |page: &str| pages.iter().find(|p| p.path == page).unwrap_or_else(|| panic!("{page}: {pages:?}")).kept_from.clone();
+    assert_eq!((kept("flow:checkout.1").as_deref(), kept("flow:admin.1")), (Some("cs_tch2"), None), "the push before's checkpoint kept, said so");
+    let said = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>();
+    assert!(said.iter().any(|m| m.contains("its flows checkout on") && m.contains("weren't replayed at this head")), "{said:?}");
 }
 
 /// A change's flow (on copies, under a required visual review) whose first `tries` flows' runs at
@@ -3738,8 +3870,13 @@ async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edi
     let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
     let mut steps = flow.steps.clone();
     steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    let old = run();
     e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
     assert!(run().recent.len() <= 1 && run().recent_changes.is_empty(), "{:?}", run());
+    // A run of the old steps that ends after the edit records nothing toward the new.
+    let before = run();
+    e.engine.store.set_flow_run(&e.project, "checkout", &roll_previews::flows::LastRun { retried: Some(roll_previews::flows::FlowFailure { step: 1, why: "its 20 s were up".into() }), ..old }, true).unwrap();
+    assert_eq!(run().recent, before.recent, "{:?}", run());
 }
 
 /// A step that can't run (an element that isn't there on a page at rest) is never tried again:
@@ -3807,10 +3944,10 @@ async fn data_a_person_wrote_isnt_lost_to_a_flows_run() {
 
 /// Where a branch can't be copied (search here), the flows run on the preview's own service and
 /// data, never on some copies and some real branches, and every place says so: the activity and
-/// each flow's last run. Nothing is left copied.
+/// each flow's last run. No other engine replays them there. Nothing is left copied.
 #[tokio::test]
 async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so() {
-    let e = env_with_search(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env_with_search(json!({ "enabled": true, "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, found) = flow_on_runtime(&e, "chg_nc").await;
     e.code.edit("chg_nc", |c| c.head = "cs_nc2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_nc2")).await;
@@ -3821,6 +3958,10 @@ async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_sa
     assert!(!flows_ran_on.is_empty() && flows_ran_on.iter().all(|s| !s.contains('@')), "the preview's own service: {flows_ran_on:?}");
     let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.iter().any(|m| m == "its flows ran on the preview's own data, and what they wrote stays: search:srch_logs can't be copied"), "{said:?}");
+    // Nor in another engine: it would write into what people use once more.
+    assert!(!e.apps.flow_runs.lock().iter().any(|(p, _, engine, _)| *p == id && engine.is_some()), "never in Firefox");
+    let first = e.engine.store.services(&id).unwrap()[0].name.clone();
+    assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} weren't replayed in Firefox: they ran on the preview's own data"))), "{said:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "the Postgres copy made first is gone: {:?}", e.pg.branches.lock());
 }
 
@@ -3872,19 +4013,25 @@ async fn a_leftover_flows_copy_is_found_where_its_product_made_it() {
     assert!(left.is_empty(), "the copy and the preview's bucket are gone: {left:?}");
 }
 
-/// A project at its checkpoint budget (8 flows of 5 checkpoints: the 40 a flows' run takes, past a
-/// screenshot run's 10) has every checkpoint taken, and each flow passes whole; a flow or a
-/// checkpoint more is refused, saying why. A checkpoint its run brings nothing back of is no
-/// pass: its flow fails there, and the change waits for someone.
+/// A project at its checkpoint budget (40 flows of 5 checkpoints: 200, five flows' runs of the 40
+/// each takes, past a screenshot run's 10) has every checkpoint taken, in runs side by side, each
+/// on copies of its own (all gone after), and each flow passes whole; a flow or a checkpoint more
+/// is refused, saying why. A checkpoint its run brings nothing back of is no pass: its flow fails
+/// there, and the change waits for someone.
 #[tokio::test]
 async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
-    use roll_previews::flows::{FlowState, FlowStep::*, MAX_CHECKPOINTS, MAX_FLOW_PAGES};
+    use roll_previews::flows::{FlowState, FlowStep::*, MAX_CHECKPOINTS, MAX_FLOW_PAGES, MAX_FLOW_RUNS, RUN_PAGES};
     let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
-    e.code.open(change("chg_lim", 1));
+    // A change to the repo of the service its flows are on (the first, api), on copies: replayed
+    // at each push, side by side.
+    e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_lim", 1) });
     let chg = || e.engine.store.row_by_change("chg_lim").unwrap().unwrap();
     let review = || e.engine.store.preview(&chg().id).unwrap().visual_review;
     passes_until(&e, "the change's first review", || e.engine.store.row_by_change("chg_lim").unwrap().is_some() && review().is_some()).await;
+    e.apps.runtime.store(true, Ordering::SeqCst);
+    let source: Arc<dyn roll_previews::ports::EnvSource> = e.engine.clone();
+    *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     let email = "input[name=\"email\"]".to_string();
     let steps = vec![Click("#add".into()), Shot, Scroll(420), Shot, Click(email.clone()), Shot, Type(email.clone(), Some("ada@example.com".into())), Shot, Press(email, "Enter".into()), Shot];
@@ -3911,8 +4058,24 @@ async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     let every: Vec<String> = names.iter().flat_map(|n| (1..=MAX_CHECKPOINTS).map(move |k| format!("flow:{n}.{k}"))).collect();
     let taken = |id: &str| e.engine.store.page_checks(id).unwrap().into_iter().filter(|p| p.path.starts_with("flow:")).map(|p| p.path).collect::<Vec<_>>();
     passes_until(&e, "main's checkpoints", || taken(&base.id).len() == every.len()).await;
+    // Each run takes a moment, so the runs side by side are seen.
+    let asked = e.apps.flow_runs.lock().len();
+    e.apps.flows_peak.store(0, Ordering::SeqCst);
+    e.apps.flow_ms.store(50, Ordering::SeqCst);
     e.code.edit("chg_lim", |c| c.head = "cs_lim2".into());
     passes_until(&e, "the change's checkpoints", || shot_at(&e, &chg().id, "cs_lim2")).await;
+    e.apps.flow_ms.store(0, Ordering::SeqCst);
+    let web = e.engine.store.services(&chg().id).unwrap()[0].name.clone();
+    let mut runs: Vec<(String, Vec<String>)> = e.apps.flow_runs.lock()[asked..].iter().filter(|(p, ..)| *p == chg().id).map(|(_, svc, _, names)| (svc.clone(), names.clone())).collect();
+    runs.sort();
+    runs.dedup_by(|a, b| a.0 == b.0);
+    assert_eq!(runs.len(), MAX_FLOW_PAGES / RUN_PAGES, "five runs, a tag each: {runs:?}");
+    assert!(runs.iter().all(|(svc, names)| svc.starts_with(&format!("{web}@flows")) && names.len() * MAX_CHECKPOINTS <= RUN_PAGES), "{runs:?}");
+    let peak = e.apps.flows_peak.load(Ordering::SeqCst);
+    assert!((2..=MAX_FLOW_RUNS).contains(&peak), "side by side, {MAX_FLOW_RUNS} at most: {peak}");
+    // A flows' run's copy is `<branch>-f` or `<branch>-f<n>` (a preview's own id may hold "-f").
+    let flows_copy = |b: &str| b.rsplit_once("-f").is_some_and(|(_, n)| n.chars().all(|c| c.is_ascii_digit()));
+    assert!(!e.pg.branches.lock().iter().any(|b| flows_copy(b)), "every run's copies are gone: {:?}", e.pg.branches.lock());
     let mut got = taken(&chg().id);
     got.sort();
     let mut want = every.clone();
@@ -3965,4 +4128,94 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     assert_eq!(page.report.text.as_deref(), Some("Thanks, ***"));
     let (_, lines) = e.engine.logs(&chg().id, None, 10).await.unwrap();
     assert_eq!(lines, ["signup for ***"]);
+}
+
+/// A flow on another service than the first runs signed out there until the project gives that
+/// service a sign-in for its flows (`github.logins`): one that stops at a sign-in the way main's
+/// does then says it needs one, and holds nothing, instead of reading as broken on main. Given
+/// one, that service's flows' runs sign in with it first (the first service's keep
+/// `github.login`), its typed value kept sealed, answered `***` and masked in what the preview
+/// keeps, as `github.login`'s.
+#[tokio::test]
+async fn a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_one() {
+    use roll_previews::flows::FlowState;
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_sgn").await;
+    let services: Vec<String> = e.engine.store.services(&id).unwrap().into_iter().map(|s| s.name).collect();
+    let admin = services[1].clone();
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    // Signed out, the admin page asks to sign in: main's replay stops there, and so does the change's.
+    let at_sign_in = roll_previews::PageReport { signin: true, ..failed_at_1("click #add: nothing matched", false) };
+    e.apps.page_report.lock().insert("flow:admin.1".into(), at_sign_in);
+    let session = keep_checkout_session_on(&e, &id, &admin);
+    e.engine.make_flow(&e.project, &id, "admin", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    passes_until(&e, "main's admin checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:admin.1" && p.step_at == Some(1))).await;
+    e.code.edit("chg_sgn", |c| c.head = "cs_sgn2".into());
+    let review = || e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    let result = |head: &str| e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.name == "admin"));
+    passes_until(&e, "the change's admin flow", || shot_at(&e, &id, "cs_sgn2") && result("cs_sgn2").is_some()).await;
+    let r = result("cs_sgn2").unwrap();
+    assert_eq!((r.state, r.sign_in.as_deref()), (FlowState::NeedsSignIn, Some(admin.as_str())), "{r:?}");
+    assert!(!review().pages.iter().any(|p| p.path == "flow:admin.1") && review().state == VisualState::Unchanged, "nothing holds it: {:?}", review());
+    // The project gives admin a sign-in for its flows, a typed value of its own in it.
+    let pw = "pasted-admin-pw-9931";
+    let login = json!({ "page": "/login", "steps": [{ "type": ["#pw", pw] }, { "click": "#go" }] });
+    let logins: serde_json::Map<String, serde_json::Value> = [(admin.clone(), login)].into_iter().collect();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "logins": logins } })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
+    let answered = serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["logins"][&admin]["steps"].clone();
+    assert_eq!(answered, json!([{ "type": ["#pw", "***"] }, { "click": "#go" }]), "answered masked");
+    assert!(!e.at_rest().contains(pw), "sealed at rest");
+    e.apps.page_report.lock().remove("flow:admin.1");
+    *e.apps.log.lock() = vec![format!("admin signed in with {pw}")];
+    let asked = e.apps.flow_logins.lock().len();
+    e.code.edit("chg_sgn", |c| c.head = "cs_sgn3".into());
+    passes_until(&e, "the change's flows signed in", || shot_at(&e, &id, "cs_sgn3") && result("cs_sgn3").is_some()).await;
+    let runs: Vec<(String, Option<roll_previews::ports::Login>)> = e.apps.flow_logins.lock()[asked..].iter().filter(|(p, ..)| *p == id).map(|(_, svc, l)| (svc.clone(), l.clone())).collect();
+    let signed = |svc: &str| runs.iter().find(|(s, _)| s.starts_with(&format!("{svc}@"))).unwrap_or_else(|| panic!("{svc}'s run: {runs:?}")).1.clone();
+    let l = signed(&admin).expect("admin's flows sign in first");
+    assert_eq!((l.page.as_str(), &l.steps[0]), ("/login", &roll_previews::settings::Step::Type("#pw".into(), pw.into())), "typed as written");
+    assert!(signed(&services[0]).is_none(), "the first service's flows keep github.login's (none here)");
+    assert_eq!(result("cs_sgn3").unwrap().state, FlowState::Passed);
+    let (_, lines) = e.engine.logs(&id, None, 10).await.unwrap();
+    assert_eq!(lines, ["admin signed in with ***"], "masked in what the preview keeps");
+}
+
+/// A flow flaky on main often enough lately (3 of its runs since its last clean streak) is set
+/// aside in that engine: a change's failure there still runs and reports, but holds nothing, and
+/// the result says it's in quarantine and why; its Chromium runs, steady, aren't. Five clean runs
+/// on main in a row take it out, and the change's failure there holds again.
+#[tokio::test]
+async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak() {
+    use roll_previews::flows::{EngineRun, FlowFailure, FlowState, QUARANTINE_CLEAN, QUARANTINE_FLAKES};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_qt", 1) }).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(&e, "main's checkpoint in Firefox", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1@firefox")).await;
+    let run = || e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    // Main's runs in Firefox needed a second try, again and again; Chromium's never did.
+    let slow = FlowFailure { step: 1, why: "its 20 s were up".into() };
+    let in_firefox = |retried: Option<FlowFailure>| roll_previews::flows::LastRun { engines: vec![EngineRun { engine: "firefox".into(), failed: None, retried }], ..run() };
+    for _ in 0..QUARANTINE_FLAKES {
+        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(Some(slow.clone())), true).unwrap();
+    }
+    // The change fails in Firefox where main passes.
+    e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
+    let result = |head: &str, engine: Option<&str>| e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == engine));
+    let review = || e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    e.code.edit("chg_qt", |c| c.head = "cs_qt2".into());
+    passes_until(&e, "the change's Firefox result", || shot_at(&e, &id, "cs_qt2") && result("cs_qt2", Some("firefox")).is_some()).await;
+    let r = result("cs_qt2", Some("firefox")).unwrap();
+    assert_eq!(r.state, FlowState::Failed, "it still runs and reports: {r:?}");
+    assert_eq!(r.quarantined.map(|q| q.flaky), Some(QUARANTINE_FLAKES as u32), "{r:?}");
+    assert_eq!(result("cs_qt2", None).unwrap().quarantined, None, "Chromium's history is its own");
+    assert!(!review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Unchanged, "it holds nothing: {:?}", review());
+    // A clean streak on main takes it out.
+    for _ in 0..QUARANTINE_CLEAN {
+        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(None), true).unwrap();
+    }
+    e.code.edit("chg_qt", |c| c.head = "cs_qt3".into());
+    passes_until(&e, "the change's next Firefox result", || shot_at(&e, &id, "cs_qt3") && result("cs_qt3", Some("firefox")).is_some()).await;
+    assert_eq!(result("cs_qt3", Some("firefox")).unwrap().quarantined, None);
+    assert!(review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Changed, "it holds again: {:?}", review());
 }

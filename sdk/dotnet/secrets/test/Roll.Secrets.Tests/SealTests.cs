@@ -48,6 +48,34 @@ public class SealTests
         Assert.Throws<ObjectDisposedException>(() => k.Open(VectorBox, VectorContext));
     }
 
+    /// <summary>roll-seal-v2-p256: the vector @roll/secrets sealed (sdk/testdata/seal-v2-p256.json) to the P-256 key whose secret is the bytes 1..32.</summary>
+    [Fact]
+    public void AP256BoxOpensOnlyForItsContextAndKey()
+    {
+        using var f = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(Here(), "..", "..", "..", "..", "testdata", "seal-v2-p256.json")));
+        var v = f.RootElement;
+        var sealedBox = v.GetProperty("sealed");
+        var box = new Sealed(sealedBox.GetProperty("v").GetInt32(), sealedBox.GetProperty("epk").GetString()!, sealedBox.GetProperty("nonce").GetString()!, sealedBox.GetProperty("ct").GetString()!);
+        var raw = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+        string pub = v.GetProperty("public_key").GetString()!;
+        using var k = SealKey.FromP256(raw, pub);
+        Assert.Equal(pub, k.PublicKey);
+        string context = RollSecretsClient.SealContext("prj_fzuo337olof3", "sdk-vector", "/api", "app:web");
+        Assert.Equal("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", Encoding.UTF8.GetString(k.Open(box, context)));
+        Assert.Throws<CryptographicException>(() => k.Open(box, RollSecretsClient.SealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")));
+        // v is the curve: the box called v1, or an X25519 key, opens nothing.
+        Assert.Throws<CryptographicException>(() => k.Open(box with { V = 1 }, context));
+        using var x = Vector();
+        Assert.Throws<CryptographicException>(() => x.Open(box, context));
+        using var mine = SealKey.Generate(p256: true);
+        Assert.Equal(87, mine.PublicKey.Length);
+        Assert.Throws<CryptographicException>(() => mine.Open(box, context));
+        Assert.Throws<ArgumentException>(() => SealKey.FromP256(raw, mine.PublicKey));
+        Assert.DoesNotContain(Convert.ToHexString(raw), k.ToString());
+    }
+
+    private static string Here([System.Runtime.CompilerServices.CallerFilePath] string path = "") => Path.GetDirectoryName(path)!;
+
     // RFC 7748, section 5.2: two single multiplications, and the iterated vector's first step (its
     // 1,000 steps took 7 s of this suite; the DH vectors and the sealed box cover the rest).
     [Theory]

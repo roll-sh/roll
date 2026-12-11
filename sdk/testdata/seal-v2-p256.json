@@ -1,0 +1,14 @@
+{
+  "about": "A roll-seal-v2-p256 box sealed by @roll/secrets (packages/secrets, sealTo) to the P-256 key whose secret is the bytes 1..32 (big-endian): every client opens it (docs/secrets.md, \"Sealed boxes\").",
+  "public_key": "BFFcPW6545a5BNP-yn9U_c0MwemXvzddylFa0KbDtANfRTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q",
+  "context": "roll-secrets:v2:prj_fzuo337olof3:sdk-vector:/api:app:web",
+  "values": {
+    "DATABASE_URL": "postgres://app:hunter2@db/main"
+  },
+  "sealed": {
+    "v": 2,
+    "epk": "BPNfFDwlaj4I6DeuL_sHQZJEvzwXfdNzX-BXqf_hL-AL6Yg0r41oRgRRwNWNsKGq2kfUlfp0eqOBN480KgzHMhs",
+    "nonce": "QaXApqUTK3WC4Lek",
+    "ct": "4VfvcyHt7yd189vcq-RYFBtNLiPcI1sYbv-xC0Yi2OGMyR7DtHtTaMU4Ej8Wc1H-SQSt1Izw5N-LG9Wh0OHVdSs"
+  }
+}

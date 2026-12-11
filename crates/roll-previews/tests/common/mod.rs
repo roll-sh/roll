@@ -558,6 +558,12 @@ pub struct FakeApps {
     /// Each flows' run: its preview, the service it ran as (`web@flows` on copies), its engine
     /// (`None`: Chromium) and its flows' names.
     pub flow_runs: Mutex<Vec<FlowRunAsked>>,
+    /// The sign-in each flows' run was asked to take first: its preview, its service and the sign-in.
+    pub flow_logins: Mutex<Vec<(String, String, Option<roll_previews::ports::Login>)>>,
+    /// How long each flows' run takes (ms; 0: at once), and the most that ran side by side.
+    pub flow_ms: std::sync::atomic::AtomicU64,
+    pub flows_now: AtomicUsize,
+    pub flows_peak: AtomicUsize,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
     /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
@@ -570,6 +576,8 @@ pub struct FakeApps {
     pub flow_reports: Mutex<HashMap<String, std::collections::VecDeque<HashMap<String, roll_previews::PageReport>>>>,
     /// How many screenshot runs fail next (after saying what they were asked).
     pub fail_shots: AtomicUsize,
+    /// How many flows' runs in another engine (`firefox`) fail next, by engine.
+    pub fail_engine: Mutex<HashMap<String, usize>>,
     /// Runs as each screenshot run takes its pages, with the run's preview, service and (on roll's
     /// runtime) the variables it started with: where a test's page writes.
     pub on_shot: Mutex<Option<OnShot>>,
@@ -617,7 +625,7 @@ impl Apps for FakeApps {
     async fn can_swap(&self, _: &str, _: &str) -> anyhow::Result<bool> {
         Ok(self.runtime.load(Ordering::SeqCst))
     }
-    async fn fetch(&self, preview: &str, service: &str, url: &str, _: Option<&str>, path: &str, _: bool) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+    async fn fetch(&self, preview: &str, service: &str, url: &str, _: Option<&str>, path: &str, _: bool, _: usize) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
         // A runtime service that isn't up starts first, with what the engine gives it.
         if self.runtime.load(Ordering::SeqCst) {
             let source = self.env_source.lock().as_ref().and_then(|w| w.upgrade());
@@ -784,6 +792,14 @@ impl Apps for FakeApps {
         if !opts.flows.is_empty() {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
             self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
+            self.flow_logins.lock().push((preview.to_string(), service.to_string(), opts.login.clone()));
+            let ms = self.flow_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                let now = self.flows_now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.flows_peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                self.flows_now.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         // On roll's runtime a run on a copy (`web@flows`) starts with what the engine gives it.
         let mut vars = Vars::new();
@@ -801,6 +817,16 @@ impl Apps for FakeApps {
         if self.fail_shots.load(Ordering::SeqCst) > 0 {
             self.fail_shots.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the browser crashed");
+        }
+        let engine_fails = opts.engine.as_ref().is_some_and(|e| {
+            self.fail_engine.lock().get_mut(e).is_some_and(|n| {
+                let fails = *n > 0;
+                *n = n.saturating_sub(1);
+                fails
+            })
+        });
+        if engine_fails {
+            anyhow::bail!("its flows took over 145 s");
         }
         // A flows' run takes what the runtime's would (`pages_budget`), the rest said as skipped.
         let (asked, cut): (Vec<String>, Vec<String>) = if opts.pages_only {

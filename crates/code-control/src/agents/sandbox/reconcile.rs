@@ -61,30 +61,35 @@ fn fresh(keys: &[String], read: crate::Reread) -> (EnvChange, Option<String>) {
     (EnvChange { set, unset }, unresolved)
 }
 
-/// A sandbox's error at a look, and the plan limit behind it when it was one.
+/// A sandbox's error at a look, and the plan limit behind it when it was one. `message` is what
+/// its owner reads; `detail`, the backend's own words, only goes to the log.
 struct Fault {
     message: String,
     limit: Option<PlanLimit>,
+    detail: Option<String>,
 }
 
 impl From<String> for Fault {
     fn from(message: String) -> Fault {
-        Fault { message, limit: None }
+        Fault { message, limit: None, detail: None }
     }
 }
 
 impl From<BackendError> for Fault {
     fn from(e: BackendError) -> Fault {
         match e {
-            BackendError::Limited(limit, message) => Fault { message, limit: Some(limit) },
-            e => e.to_string().into(),
+            // A plan's limit is roll's own (its words name the limit, never a backend).
+            BackendError::Limited(limit, message) => Fault { message, limit: Some(limit), detail: None },
+            BackendError::Ours(message) => message.into(),
+            BackendError::Transient(why) => Fault { message: super::TRANSIENT.into(), limit: None, detail: Some(why) },
+            BackendError::Permanent(why) => Fault { message: super::REFUSED.into(), limit: None, detail: Some(why) },
         }
     }
 }
 
 impl From<PlanLimit> for Fault {
     fn from(limit: PlanLimit) -> Fault {
-        Fault { message: limit.describe(), limit: Some(limit) }
+        Fault { message: limit.describe(), limit: Some(limit), detail: None }
     }
 }
 
@@ -105,9 +110,9 @@ fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault
         BackendState::Creating => (SandboxStatus::Creating, None),
         BackendState::Running => (SandboxStatus::Running, None),
         BackendState::Stopped => (SandboxStatus::Stopped, None),
-        BackendState::Busy => (s.status, s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone() })),
-        BackendState::Failed(why) => (SandboxStatus::Failed, Some(why.into())),
-        BackendState::Gone => (SandboxStatus::Failed, Some(format!("{} no longer has this sandbox", s.backend).into())),
+        BackendState::Busy => (s.status, s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone(), detail: None })),
+        BackendState::Failed(why) => (SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some(why) })),
+        BackendState::Gone => (SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some("the backend no longer has it".into()) })),
     }
 }
 
@@ -321,8 +326,16 @@ impl Code {
                 Err(e) => return tracing::warn!(sandbox = %s.id, error = %e, "deleting a sandbox whose machine is gone"),
             }
         }
+        // Made on a backend this server no longer runs (another `ROLL_SANDBOX_BACKEND` before):
+        // nothing here reaches what it made, so it's failed, and deleting it forgets it. The
+        // operator deletes what's left there; its id is in the log.
+        let elsewhere = s.backend != b.name();
         if s.desired == Desired::Deleted {
-            return self.delete_sandbox(b, &s).await;
+            return self.delete_sandbox(b, &s, elsewhere).await;
+        }
+        if elsewhere {
+            let detail = format!("made on {} ({}), and this server runs {}", s.backend, s.backend_id.as_deref().unwrap_or("-"), b.name());
+            return self.note(&s, SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some(detail) }), None, false).await;
         }
         // The account it bills now (roll's machines): its project's namespace, else its owner's.
         let account = if b.bills_accounts() {
@@ -364,7 +377,7 @@ impl Code {
         let acted = match (s.desired, status) {
             // A 429 held its start back: it keeps what it said until its Retry-After passes.
             (Desired::Running, SandboxStatus::Stopped) if self.held_back(&s.id) => {
-                error = s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone() });
+                error = s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone(), detail: None });
                 None
             }
             (Desired::Running, SandboxStatus::Stopped) => Some(self.start_sandbox(b, &s, &backend_id).await),
@@ -433,12 +446,12 @@ impl Code {
         }
         let timeout = self.config.sandboxes.create_timeout;
         if code_sql::now_ms() - s.created_at > timeout.as_millis() as i64 {
-            let mut why = format!("{} didn't create it within {} minutes", s.backend, timeout.as_secs() / 60);
+            let mut why = format!("It wasn't created within {} minutes", timeout.as_secs() / 60);
             // Held back by a plan limit all along: it says which.
             if let Some(l) = &s.plan_limit {
                 why = format!("{why}: {} ({}); change the plan, then make it again", l.what(), l.limit.as_deref().unwrap_or(&l.code));
             }
-            self.note(s, SandboxStatus::Failed, Some(Fault { message: why, limit: s.plan_limit.clone() }), None, true).await;
+            self.note(s, SandboxStatus::Failed, Some(Fault { message: why, limit: s.plan_limit.clone(), detail: None }), None, true).await;
             return None;
         }
         // A 429 held it back: it keeps what it said until its Retry-After passes.
@@ -517,7 +530,7 @@ impl Code {
                 if transient {
                     self.note(s, SandboxStatus::Creating, Some(fault), None, false).await;
                 } else {
-                    tracing::warn!(sandbox = %s.id, error = %fault.message, "creating a sandbox");
+                    tracing::warn!(sandbox = %s.id, error = fault.detail.as_deref().unwrap_or(&fault.message), "creating a sandbox");
                     self.note(s, SandboxStatus::Failed, Some(fault), None, true).await;
                 }
                 None
@@ -557,11 +570,11 @@ impl Code {
     async fn start_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow, backend_id: &str) -> Result<(), BackendError> {
         let (change, why, unresolved) = match self.copied(s).await {
             Copied::Keep => return b.start(backend_id).await,
-            Copied::Unsure(why) => return Err(BackendError::Transient(why)),
+            Copied::Unsure(why) => return Err(BackendError::Ours(why)),
             Copied::Fresh(change, unresolved) => (change, None, unresolved),
             Copied::TakeOut(why, Some(change)) => (change, Some(why), None),
             Copied::TakeOut(why, None) => {
-                return Err(BackendError::Permanent(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
+                return Err(BackendError::Ours(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
             }
         };
         let spec = SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env: BTreeMap::new(), account: s.account.clone().unwrap_or_default() };
@@ -574,7 +587,7 @@ impl Code {
         }
         match why {
             None => b.start(backend_id).await,
-            Some(why) => Err(BackendError::Permanent(format!("{why}; {} can't take them out of what it made, so it isn't started: delete it and make another", s.backend))),
+            Some(why) => Err(BackendError::Ours(format!("{why}; they can't be taken out of this sandbox, so it isn't started: delete it and make another"))),
         }
     }
 
@@ -610,8 +623,12 @@ impl Code {
         Ok(SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env, account: String::new() })
     }
 
-    async fn delete_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow) {
+    async fn delete_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow, elsewhere: bool) {
+        if elsewhere {
+            tracing::warn!(sandbox = %s.id, backend = %s.backend, id = s.backend_id.as_deref().unwrap_or("-"), "forgetting a sandbox made on a backend this server no longer runs: delete it there");
+        }
         let id = match &s.backend_id {
+            _ if elsewhere => None,
             Some(id) => Some(id.clone()),
             None => match b.find(&s.id).await {
                 Ok(found) => found,
@@ -642,6 +659,14 @@ impl Code {
         let hub = self.agents.hub(&s.owner_id);
         let _order = hub.order.lock().await;
         let error = error.map(|f| f.on(s.account.as_deref()));
+        // The backend's own words are the operator's: logged once as the owner's error changes to
+        // the plain one they stand behind.
+        if let Some(f) = &error
+            && let Some(detail) = &f.detail
+            && s.error.as_deref() != Some(f.message.as_str())
+        {
+            tracing::warn!(sandbox = %s.id, backend = %s.backend, error = %detail, shown = %f.message, "a sandbox's backend failed it");
+        }
         let o = Observed {
             status,
             error: error.as_ref().map(|f| f.message.as_str()),

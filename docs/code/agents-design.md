@@ -1,6 +1,6 @@
 # roll code agents: design system
 
-The visual system of the agents surface: the popup over every dashboard page, `/app/agents`,
+The visual system of the agents surface: the popup over every dashboard page, `/dashboard/agents`,
 and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
 "Aesthetics" (quiet, flat, no shadows). The agents surface is the one place that has depth,
 because the user asked for it: "better designed than Linear", with T3 Code's look and motion.
@@ -127,6 +127,72 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   appears on hover and on focus; on a touch screen on the card that was tapped (or is open), counter-
   scaled by the canvas's `--zoom` so it stays a finger's size (about 36px). It takes no room in the card, so names never
   truncate.
+
+## Model access (`access.tsx`)
+
+- **Column:** the canvas reads left to right: where models come from, the machines, their projects
+  and agents. Access cards stand in a column of their own, `ACCESS_GAP` (168px) left of everything
+  laid out (`placeAccess`), never among threads or projects: the gateway, then the org's pool, then
+  endpoints, each as near as the column lets it to the middle of the machines connected to it.
+  While there are any, every machine keeps to the first column (one to a row growing down; the
+  idle ones in the left-most spot, `CanvasShape.left`), so no line crosses a card.
+- **Card:** the plain card frame (no tint), a 24px tile with the kind's icon, the kind as a mono
+  uppercase label in `text-subtle`, the name, then mono address meta, "Runs on <machine>", and who
+  uses it. While a port is being dragged, every card that can be connected gets a firmer border
+  (`[data-connecting]`).
+- **Ports:** a 7px dot on a machine card's left edge, at `max(50%, 52px)`, in line with where its
+  project edges leave the other side (an invisible ring around it keeps it easy to grab). It is filled
+  `subtle` while the machine goes through anything, hollow otherwise, and takes the accent only
+  under the pointer. An access card has the same dot on its right edge, in line with its header.
+- **Lines:** a Bézier curve from port to port, drawn by the engine under the cards and following
+  them as they ease. A line that's on is a hairline in the edges' colour (1.25px), firmer ink
+  under the pointer. The accent is only for one that's busy: pending dashed at 60%, disconnecting
+  dashed at 25%; one that failed is dashed `danger`. A host's line is dotted ink at 50%. These are
+  curves, not the layout's orthogonal edges: they join two columns, they aren't part of the tree.
+- **Labels:** only for what needs attention ("connecting…", "disconnecting…", "couldn't join"): in
+  the gap between the column and the machines, a mono 11px pill on `bg-canvas` with a hairline, pushed apart where
+  two meet and hidden when the canvas is zoomed out (`data-brief`). Pending ones shimmer. A line
+  that's on has none: what it carries ("claude and codex", "claude, codex and 3 more", whole words
+  only) shows on hover beside its Disconnect.
+- **Dragging a port:** a dashed accent curve follows the pointer, with a glass hint behind it
+  ("Drop on a model access card", then "Connect to <name>" once over one, the line firm).
+- **Disconnect:** a glass pill on the hovered line, kept on the same point of the line if the
+  layout moves. Its second step asks "Disconnect <machine> from <card>?" with Disconnect in
+  `danger`.
+- **Connect popover:** `PopoverPopup` (glass), 300px, anchored to the access card, with the title,
+  provider checkboxes (the disabled ones with their reason), the key field when one is needed, and
+  Connect as the primary button.
+- **+ Add:** the first control in the canvas toolbar. A menu with two groups, Machines and Model
+  access, each row a 22px tile, a name and a line on what it takes. While the owner has no gateway,
+  Model access starts with "Model access (one click)" (a `Sparkles` tile).
+- **The card's offer** (`provider-setup.tsx`, docs/code/gateway.md "One click"): in a machine
+  card's "nothing can run yet" state, one primary button ("Set up model access" or "Use <host>")
+  in the panel with the accent hairline, the notice's one line under it in `text-subtle`, and
+  "Sign in on this machine only" as a quiet underline link. A new sandbox being joined shows only
+  "Joining your model access…" shimmering (never the host's name). Never two primaries.
+- **The one click, quietly** (`model-access.tsx`, `OneClickLine`): no dialog. While it runs, the
+  button's place holds one line: "Setting up model access…" shimmering, the step after it in 11px
+  `text-subtle` where the line has room (a container query; never cut mid-word, always in its
+  title), and, while a sandbox starts, "Stop" as a small
+  text button at the end. The canvas toolbar shows the same beside "+ Add", and the gateway's card
+  once it's there. A failure is the error in `danger` with "Try again" and "Dismiss" as quiet links.
+- **What a machine needs:** on its card, one quiet 11.5px line in `text-subtle` ("No Claude account
+  yet · Connect", Connect an accent text link that brings the gateway's card into view): the
+  accounts are connected in one place. Over the launcher's composer (`AccountNeeded`), a hairline
+  panel with one line and a small secondary "Connect Claude" per provider, never a primary.
+- **The chooser** (`ConnectProvider`): a `PopoverPopup` (glass), 320px. Its title ("Connect
+  Claude", "Your Claude accounts", "Add another Claude account"), then rows of a 22px tile, a name
+  in 510 and a line in `text-subtle`: the subscription first with a hairline "Recommended" chip,
+  the API key, "Custom endpoint…". A disabled row is `text-subtle` and says why on its line. Picking
+  one turns the popover into that step (a device code mono with wide tracking, the pasted-address
+  field, or the key field) with "Back" at the top right.
+- **The gateway card:** no address line (its accounts say what's there), and THE NOTICE as one
+  line ("Requests go out from <host>", a `Globe`, `text-subtle`) with the whole of it in a hover
+  card (`pop`), on focus too.
+- **The gateway card's accounts:** under who uses it, a hairline and "Your accounts" in 11px
+  `text-subtle`, then a row per provider: a 6px dot (`ok` when something serves it, `faint` when
+  not, `danger` when every account failed), the name, "· 2 accounts" in `text-subtle`, and
+  Connect or Manage as an accent text link at the end.
 
 ## The canvas at scale
 
@@ -348,7 +414,7 @@ state, or draw a project's logo inline (only in an `<img>`).
   chat is the face at 80px looking at you, one 15px/590 line and three or four suggestion chips
   (`h-8`, hairline, rounded-full). Earlier chats and Settings are `bg-sheet` slide-overs inside
   the panel with a back arrow; settings groups are one 13px row each (title, muted value, a
-  chevron). The … menu is `pop`. At `/app/bots/…` the chat fills the window with the settings in a
+  chevron). The … menu is `pop`. At `/dashboard/bots/…` the chat fills the window with the settings in a
   400px column beside it (from 1024px), Shrink in the top bar.
 - **New bot** (`components/bots/new-bot.tsx`): a `pop` dialog (440px, radius 16, grows from its
   trigger), the face at 112px looking at the pointer, the name as a 22px/600 centred input with
@@ -398,7 +464,7 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 | phone sheets | the conversation, settings and automations slide over the canvas from the right edge, the sidebar from the left; back out the same way |
 | a page in the automations sheet, a view in the ⌘K palette | `SlidePages` (slide-pages.tsx): deeper comes 16px in from the right, back from the left, fading in over 200ms on `--ease-out-soft`, while the page left behind slides the other way and fades over 150ms, out of the flow and inert; a quick back-and-forth turns the same page around; a tab on the same level doesn't move. The palette's height eases between views (`useHeightGlide`, 200ms) |
 | popovers and menus | scale 0.98 → 1 plus fade, 150ms, `--ease-out-soft` `(0.23,1,0.32,1)`, from the trigger; out over 120ms, inert. Hand-built ones (a field's suggestions, the composer's commands, the switcher, the filter editor) the same way through `Pop`; the filter editor stays put across tabs |
-| palette and dialogs | scale 0.98 plus fade, 200ms on the drawer curve, growing from the press or control that opened it, with the scrim fading in over 200ms; out the same way over 170ms (`POP_OUT`), inert, however it closes. The launcher (new agent) is one too, in the surface; asked for elsewhere while open, it glides there |
+| palette and dialogs | scale 0.98 plus fade, 200ms on the drawer curve, growing from the press or control that opened it, with the scrim fading in over 200ms; out the same way over 170ms (`POP_OUT`), inert, however it closes. The launcher (new agent) is one too, in the surface; asked for elsewhere while open, it glides there. Add a machine springs instead (`entrance="spring"`): from scale 0.9, 12px lower and blurred 8px, on an out-expo curve over 420ms (opacity 200ms), its header, tabs and panel rising after it 50ms apart (`.stagger-in`); out over 170ms on ease-in |
 | what a dialog shows changing (add a project's form → Project added, a sandbox's form → its steps, the gateway wizard's steps, the add-machine sandbox's loading → form → setting up) | the sheet stays; its height eases to fit (`useContentGlide`, 200ms on the emphasized ease-out, from wherever it is, the scroller's bar hidden meanwhile) whenever its header, body or footer changes size; the content slides as `SlidePages` (a step on from the right, Back from the left, a change of state in place), and a title or lead that changes crossfades inside one `Title` (the dialog keeps its name). A part that only appears (a step's result, an error) fades in (`.fade-in`). A leaving page keeps its last render, so a form that held a secret empties it in a commit of its own (`flushSync`) before it gives way |
 | toasts and notices | in from the right edge (automation notices, 300ms ease-out quint) or rising 6px (the undo notice, a drop on the canvas that couldn't launch), out the way they came over 170ms, inert and no longer announced; the toasts left glide into place |
 | disclosures (`Collapse`) | the height eases open and shut (200ms); shutting folds what it showed, then unmounts it; it clips from the first frame. A plan's "saved to workspace" line folds open and, 2.4s later, away (it vanished) |

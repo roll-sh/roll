@@ -1,11 +1,11 @@
 import { ArrowUpRight, ExternalLink, Smartphone } from "lucide-react";
 import { useState } from "react";
 import type { PreviewEnvironment } from "@/lib/code-api";
-import type { PreviewKind } from "@/lib/previews-api";
-import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "../workspace/preview-sheet";
+import type { EngineMissed, PreviewKind } from "@/lib/previews-api";
+import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "../workspace/preview-parts";
 import { FlowResults } from "../workspace/preview-flows";
 import { host, money, STATE_LABEL, StateDot } from "../workspace/previews-common";
-import { a11yWords, previewsApi, thanMain } from "@/lib/previews-api";
+import { a11yWords, MISSED_WHY, previewsApi, thanMain } from "@/lib/previews-api";
 import { errorText } from "../workspace/previews-common";
 
 /**
@@ -29,7 +29,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
               <div className="flex min-w-0 items-center gap-2">
                 <StateDot state={s.state} />
                 <span className="shrink-0 text-muted">{s.name}</span>
-                <a href={s.url} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1 font-mono text-[12px] text-accent hover:underline">
+                <a href={s.url} target="_blank" rel="noreferrer" className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[12px] text-accent hover:underline">
                   <span className="truncate">{host(s.url)}</span>
                   <ExternalLink className="size-3.5 shrink-0" />
                 </a>
@@ -40,7 +40,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
                     aria-pressed={phoneFor === s.name}
                     aria-label={`Open ${s.name} on a phone`}
                     title="Open it on a phone: scan the code"
-                    className="ml-auto shrink-0 text-muted hover:text-fg aria-pressed:text-fg"
+                    className="ml-auto inline-flex size-6 shrink-0 items-center justify-center text-muted hover:text-fg aria-pressed:text-fg max-sm:hidden"
                   >
                     <Smartphone className="size-3.5" strokeWidth={1.5} />
                   </button>
@@ -151,7 +151,13 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
         </p>
       )}
       {env.visual_review && env.visual_review.state !== "unchanged" && <VisualReview previewId={env.id} review={env.visual_review} />}
-      {env.visual_review?.flows && <FlowResults flows={env.visual_review.flows} branch={env.visual_review.branch} />}
+      {env.visual_review && (env.visual_review.flows || env.visual_review.engines_missed) && (
+        <FlowResults
+          flows={(env.visual_review.flows ?? []).map((f) => ({ ...f, quarantined: f.quarantined ? { flaky: f.quarantined[0], runs: f.quarantined[1] } : null }))}
+          branch={env.visual_review.branch}
+          missed={(env.visual_review.engines_missed ?? []).filter((m): m is EngineMissed => m.why in MISSED_WHY)}
+        />
+      )}
       {env.release_ms != null && (
         <p className="font-mono text-[11px] text-subtle tabular-nums" title="The project's release (migrations), run on the preview's data">
           release {env.release_ms < 1000 ? `${env.release_ms} ms` : `${(env.release_ms / 1000).toFixed(1)} s`}
@@ -185,7 +191,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
         </p>
       )}
       {env.dashboard_url && (
-        <a href={env.dashboard_url} className="inline-flex items-center gap-1 text-[12px] text-muted hover:text-fg">
+        <a href={env.dashboard_url} className="inline-flex min-h-6 items-center gap-1 text-[12px] text-muted hover:text-fg">
           Open in Previews <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
         </a>
       )}

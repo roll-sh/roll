@@ -1,3 +1,4 @@
+import { LoadFailed } from "../loading";
 import { Building2, Mail } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
@@ -99,12 +100,12 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
         <h1 className="text-2xl font-semibold tracking-[-0.04em]">Invites</h1>
         <p className="text-[13px] text-muted">Organisations and projects people have invited you to. Each invite is for you only.</p>
       </div>
-      <ErrorNote error={error} />
+      <ErrorNote error={list === null ? null : error} />
       {signedOut && (
         <EmptyPanel>
           <span className="text-[13px] text-muted">
             {token || orgToken ? "Sign in as the person the invite went to: it's here to accept when you're back." : "Sign in as the person the invite went to, then open its link again."}{" "}
-            <Link href={`/signin?return_to=${encodeURIComponent("/app/invites")}`} className="text-accent">
+            <Link href={`/signin?return_to=${encodeURIComponent("/dashboard/invites")}`} className="text-accent">
               Sign in
             </Link>
           </span>
@@ -123,7 +124,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
           ) : (
             <>
               You&apos;re in.{" "}
-              <Link href={`/app/projects/${encodeURIComponent(joined.project)}`} className="text-accent">
+              <Link href={`/dashboard/projects/${encodeURIComponent(joined.project)}`} className="text-accent">
                 Open the project
               </Link>
             </>
@@ -161,7 +162,9 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
         </section>
       )}
       {signedIn &&
-        (list === null || orgList === null ? (
+        (list === null && error ? (
+          <LoadFailed what="Your invites" error={error} onRetry={() => (setError(null), load())} />
+        ) : list === null || orgList === null ? (
           <div className="text-[13px] text-muted">
             <Connecting shape="lines" rows={2} label="Loading invites…" />
           </div>

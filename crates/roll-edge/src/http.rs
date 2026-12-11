@@ -309,6 +309,17 @@ impl Upstream {
             Ok(uri) => *req.uri_mut() = uri,
             Err(_) => return text(StatusCode::BAD_REQUEST, "bad path\n"),
         }
+        // A request with no body that changes nothing can go again if its connection fails: the
+        // upstream (the dashboard swapping builds) may close an idle pooled one just as it's used.
+        let again = (upgrade.is_none() && matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && !req.headers().contains_key(header::CONTENT_LENGTH) && !req.headers().contains_key(header::TRANSFER_ENCODING))
+            .then(|| {
+                let mut r = Request::new(Body::empty());
+                *r.method_mut() = req.method().clone();
+                *r.uri_mut() = req.uri().clone();
+                *r.version_mut() = req.version();
+                *r.headers_mut() = req.headers().clone();
+                r
+            });
         strip_hop_headers(req.headers_mut());
         let client_side = upgrade.map(|u| {
             req.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -318,8 +329,21 @@ impl Upstream {
         let mut resp = match self.client.request(req).await {
             Ok(r) => r,
             Err(e) => {
-                debug!(upstream = %self.base, error = %e, "edge: upstream request failed");
-                return text(StatusCode::BAD_GATEWAY, "upstream unavailable\n");
+                let retried = match again {
+                    Some(mut r) => {
+                        debug!(upstream = %self.base, error = %e, "edge: upstream request failed; trying once more");
+                        strip_hop_headers(r.headers_mut());
+                        self.client.request(r).await
+                    }
+                    None => Err(e),
+                };
+                match retried {
+                    Ok(r) => r,
+                    Err(e) => {
+                        debug!(upstream = %self.base, error = %e, "edge: upstream request failed");
+                        return text(StatusCode::BAD_GATEWAY, "upstream unavailable\n");
+                    }
+                }
             }
         };
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {

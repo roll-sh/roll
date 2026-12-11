@@ -2,7 +2,7 @@ import { Ban, Pause } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useAction } from "@/components/code/shared";
 import { ACTIVE_TOKENS, accessApi, type Grant, type TokenPage } from "@/lib/access-api";
-import type { Org } from "@/lib/orgs-api";
+import { orgsApi, type Org } from "@/lib/orgs-api";
 import { agoMs } from "@/lib/time";
 import { confirmAction } from "../confirm-dialog";
 import { btn, Connecting, ErrorNote } from "../ui";
@@ -22,6 +22,19 @@ export function OrgTokens({ org }: { org: Org }) {
     [org.id],
   );
   const { busy, error, setError, run } = useAction(() => load());
+  // Whose each token is, by handle (a grant names its person by account id). Unread: the id.
+  const [handles, setHandles] = useState<ReadonlyMap<string, string> | null>(null);
+  useEffect(() => {
+    let live = true;
+    orgsApi.members(org.id).then(
+      (ms) => live && setHandles(new Map(ms.map((m) => [m.user, m.handle]))),
+      () => live && setHandles(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [org.id]);
+  const whose = (g: Grant) => (!g.user ? "operator" : !handles ? g.user : handles.has(g.user) ? `@${handles.get(g.user)}` : "not a member now");
   useEffect(() => {
     load().catch((e) => {
       setPage({ tokens: [], next: null });
@@ -54,8 +67,8 @@ export function OrgTokens({ org }: { org: Org }) {
                     {g.name}
                     {g.suspended && <span className="ml-2 rounded-full border border-line px-2 py-0.5 text-[11.5px] font-normal text-muted">suspended</span>}
                   </span>
-                  <span className="block truncate font-mono text-[12px] text-subtle">
-                    {g.hint ?? g.id} · {g.user ?? "operator"} · {g.last_used_at ? `used ${agoMs(g.last_used_at)}` : "never used"}
+                  <span className="block truncate font-mono text-[12px] text-subtle" title={g.user ?? undefined}>
+                    {g.hint ?? g.id} · {whose(g)} · {g.last_used_at ? `used ${agoMs(g.last_used_at)}` : "never used"}
                   </span>
                 </span>
                 {!g.suspended && (

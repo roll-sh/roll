@@ -94,7 +94,7 @@ impl Backend for Memory {
                     let incarnation = INCARNATIONS.fetch_add(1, Ordering::Relaxed);
                     tb.nodes.insert(
                         reg.node_id.clone(),
-                        MemNode { url: reg.url.clone(), zone: reg.zone.clone(), incarnation, heartbeat_at: now, draining: false },
+                        MemNode { url: reg.url.clone(), zone: reg.zone.clone(), incarnation, heartbeat_at: now, draining: reg.draining },
                     );
                     // Disown what a previous process with this id left, so retaking it bumps the epoch.
                     for l in tb.leases.values_mut().filter(|l| l.node == reg.node_id) {
@@ -142,10 +142,10 @@ impl Backend for Memory {
         Ok(v)
     }
 
-    fn set_draining(&self) -> Result<()> {
+    fn set_draining(&self, draining: bool) -> Result<()> {
         let (id, _, inc) = self.me();
         if let Some(n) = self.store.0.lock().nodes.get_mut(&id).filter(|n| n.incarnation == inc) {
-            n.draining = true;
+            n.draining = draining;
         }
         Ok(())
     }

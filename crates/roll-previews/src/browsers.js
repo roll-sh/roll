@@ -219,11 +219,15 @@ const stories = async (names) => {
 // shot.js replays them in Chromium, each checkpoint ($PAGES: `flow:<name>.<n>@<engine>`) taken on
 // the way, in the one engine $BROWSERS names, on a copy of the data of its own. Written as shot.js
 // writes its pages: what each said to $OUT.pages.json ({path, errors, step?, step_at?, timing?,
-// sent_elsewhere?}), its picture to $OUT.<n>.png. Elements are found and assertions checked through
+// signin?, sent_elsewhere?}), its picture to $OUT.<n>.png. Elements are found and assertions checked through
 // Playwright's locators, which run in its utility world (the page's DOM, none of its JavaScript),
 // as shot.js's run in roll's own world; a click is dispatched to the element as shot.js's
-// `el.click()` is, and typing sets the field's value as shot.js does.
-const FLOW_PAGE = /^flow:([a-z0-9-]{1,40})\.([1-5])@(firefox|webkit)$/;
+// `el.click()` is, and typing sets the field's value as shot.js does. `webkit-phone` is WebKit at a
+// phone's size (390 px wide, touch on): a flow recorded at a desktop's width acts there only on
+// what's shown, so a step on what only a desktop shows (a menu hidden at a phone's width) fails
+// at its step, saying so, never clicked through as an element hidden at that size.
+const FLOW_PAGE = /^flow:([a-z0-9-]{1,40})\.([1-5])@(firefox|webkit|webkit-phone)$/;
+const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
 const FLOW_PAGES = 40;
 const BLANK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const flowsIn = async (name) => {
@@ -237,14 +241,42 @@ const flowsIn = async (name) => {
   const origin = new URL(process.env.URL).origin;
   const out = process.env.OUT || "/tmp/f";
   const said = [];
+  // What the pages served (documents, the origin's own scripts, fetch and XHR answers), for roll to
+  // look for the preview's secret values in, as shot.js keeps them: at most 40 bodies, 2 MiB each
+  // and 8 MiB in all, each path once, to $OUT.bodies.json. Paths only, never a query.
+  const served = [];
+  let servedBytes = 0;
+  const reading = [];
   let browser = null;
   try {
-    browser = await pw[name].launch();
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const phone = name === "webkit-phone";
+    browser = await pw[phone ? "webkit" : name].launch();
+    const context = await browser.newContext(phone ? PHONE : { viewport: { width: 1280, height: 800 } });
+    context.on("response", (r) => {
+      let path = null;
+      try {
+        const u = new URL(r.url());
+        if (u.origin === origin && r.status() < 400 && ["document", "script", "xhr", "fetch"].includes(r.request().resourceType())) path = u.pathname.slice(0, 200);
+      } catch {}
+      if (!path || served.length >= 40 || servedBytes >= 8 << 20 || served.some((x) => x.path === path)) return;
+      reading.push(
+        r.body().then(
+          (bytes) => {
+            if (bytes.length > 2 << 20 || served.length >= 40 || servedBytes + bytes.length > 8 << 20 || served.some((x) => x.path === path)) return;
+            servedBytes += bytes.length;
+            served.push({ path, b64: bytes.toString("base64") });
+          },
+          () => {},
+        ),
+      );
+    });
     // What's still out, by request: when it was sent, by which document (`doc`: a main-frame
     // navigation starts another) and during which step (shot.js's `unanswered`, as Playwright
     // sees it); what was written to another origin (`elsewhere`); what went wrong (`errors`).
     let doc = 0, stepNo = 0, errors = 0;
+    // The flow's own origin answered 401 or 403 to its document or a fetch since its replay
+    // began: it asked to sign in (shot.js's `authAsked`).
+    let authAsked = false;
     const unanswered = new Map();
     const elsewhere = new Set();
     let page = null;
@@ -253,7 +285,12 @@ const flowsIn = async (name) => {
       page.on("dialog", (d) => d.dismiss().catch(() => null));
       page.on("pageerror", () => errors++);
       page.on("console", (m) => m.type() === "error" && errors++);
-      page.on("response", (r) => r.status() >= 400 && errors++);
+      page.on("response", (r) => {
+        if (r.status() >= 400) errors++;
+        try {
+          if ((r.status() === 401 || r.status() === 403) && new URL(r.url()).origin === origin && ["document", "xhr", "fetch"].includes(r.request().resourceType())) authAsked = true;
+        } catch {}
+      });
       page.on("request", (q) => {
         // A service worker's request has no frame (Playwright throws for it): never the page's.
         let main = false;
@@ -318,8 +355,16 @@ const flowsIn = async (name) => {
       let el = null;
       if (typeof target === "string") {
         const timeout = Math.max(Math.min(until, Date.now() + 5000) - Date.now(), 1);
-        el = page.locator(target).first();
-        if (!(await el.waitFor({ state: "attached", timeout }).then(() => true, () => false))) el = null;
+        // At a phone's size, only what's shown there: its first match with a box.
+        const all = page.locator(target);
+        el = phone ? all.filter({ visible: true }).first() : all.first();
+        if (!(await el.waitFor({ state: "attached", timeout }).then(() => true, () => false))) {
+          el = null;
+          // There, but hidden at a phone's width (a desktop's menu): said so, never acted on.
+          if (phone && (await all.count().catch(() => 0)) > 0) {
+            return { why: `${typeof s.click === "string" ? "click" : Array.isArray(s.type) ? "type" : "press"} ${target}: it isn't shown at a phone's size (390 px wide); the flow was recorded at a desktop's`, waited: true };
+          }
+        }
       }
       const said = (why) => (why ? { why, waited: !el } : null);
       if (typeof s.click === "string") {
@@ -397,7 +442,10 @@ const flowsIn = async (name) => {
       const flow = flows[m[1]] && typeof flows[m[1]] === "object" ? flows[m[1]] : null;
       const k = Number(m[2]);
       const goesOn = !!flow && live?.name === m[1] && (!!live.failed || live.shots === k - 1);
-      if (flow && !goesOn) live = { name: m[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+      if (flow && !goesOn) {
+        live = { name: m[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+        authAsked = false;
+      }
       const at = flow && typeof flow.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(flow.page) ? flow.page : "/";
       const before = errors;
       elsewhere.clear();
@@ -430,6 +478,8 @@ const flowsIn = async (name) => {
       if (step) report.step = step;
       if (step && stepAt) report.step_at = stepAt;
       if (step && stepAt && live?.failed?.timing) report.timing = true;
+      // It failed where the page asked to sign in: a password field shown, or a 401 or 403.
+      if (step && stepAt && (authAsked || (onOrigin() && (await shown("input[type=password]").catch(() => false))))) report.signin = true;
       if (elsewhere.size) report.sent_elsewhere = [...elsewhere];
       return { report, png };
     };
@@ -464,6 +514,8 @@ const flowsIn = async (name) => {
     console.error(`${name}: ${e.message}`);
   } finally {
     fs.writeFileSync(`${out}.pages.json`, JSON.stringify(said));
+    await Promise.race([Promise.all(reading), sleep(5000)]);
+    fs.writeFileSync(`${out}.bodies.json`, JSON.stringify(served));
     if (browser) await browser.close().catch(() => null);
   }
 };
@@ -472,7 +524,7 @@ const flowsIn = async (name) => {
   try {
     browsers = JSON.parse(process.env.BROWSERS || "[]").filter((b) => b === "firefox" || b === "webkit" || b === "webkit-phone");
   } catch {}
-  if (process.env.FLOWS) return flowsIn(browsers.find((b) => b === "firefox" || b === "webkit"));
+  if (process.env.FLOWS) return flowsIn(browsers[0]);
   if (process.env.STORY_IDS) return stories(browsers);
   for (const name of browsers) {
     let browser = null;

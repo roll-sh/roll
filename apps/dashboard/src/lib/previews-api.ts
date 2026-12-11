@@ -9,6 +9,8 @@ import type { NoteRecording, ReplayData } from "./preview-recording";
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
 const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
+/** The font types a served font may be (roll's `assets::font`): what a replay lets in as a `data:` font. */
+const FONT_TYPES = ["font/woff2", "font/woff", "font/ttf", "font/otf", "font/collection"];
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 import { myMail, setMyMail } from "./previews-mail";
@@ -171,6 +173,8 @@ export interface Preview {
     untaken?: number;
     /** Each of the project's flows replayed at this head. */
     flows?: FlowResult[];
+    /** The other engines the flows didn't replay in at this head, and why (said, never held). */
+    engines_missed?: EngineMissed[];
   } | null;
   /** It also has a phone-width screenshot. */
   phone_screenshot?: boolean;
@@ -500,6 +504,8 @@ export interface PageCheck {
   play_step?: string | null;
   /** Why it wasn't compared with main's (a flow's checkpoint main hasn't replayed with the same steps): never under review for it. */
   base_none?: string | null;
+  /** A flow's checkpoint not replayed at the screenshot's head (nothing its run starts from changed): the head it was taken at. */
+  kept_from?: string | null;
 }
 
 /** The visual review's entry for the stories a change touched that its run didn't take. */
@@ -703,7 +709,7 @@ export interface PreviewSettings {
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** The app's sign-in for the first service's screenshots and flows (a typed value that isn't a `$NAME` is answered as "***"). */ login?: { page: string; steps: PageState["steps"] } | null; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
   /** "link": a preview's URLs need its link (its access token once, then a cookie). "team": only people signed in to roll who may open the project (they sign in on the way; the link's token lets nobody in). */
   access: "link" | "team" | "public";
   /** Chromatic's UI Review: `check` posts `roll/visual`; `required` also keeps a change waiting for one from landing in roll. */
@@ -820,9 +826,10 @@ export type PreviewSource = { branch: string; change?: never } | { change: strin
 const one = (id: string) => `/v1/previews/${encodeURIComponent(id)}`;
 const project = (id: string) => `/v1/previews/projects/${encodeURIComponent(id)}`;
 
-function query(params: Record<string, string | number | undefined>) {
+function query(params: Record<string, string | number | string[] | undefined>) {
   const q = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") q.set(k, String(v));
+  // A list is the parameter once an item, in order (`then=a&then=b`).
+  for (const [k, v] of Object.entries(params)) for (const one of Array.isArray(v) ? v : [v]) if (one !== undefined && one !== "") q.append(k, String(one));
   const s = q.toString();
   return s ? `?${s}` : "";
 }
@@ -876,7 +883,14 @@ export async function noteRecording(id: string, note: string): Promise<NoteRecor
  * as a `data:` URL for its player, or `null` when roll serves none (not an image, too big, gone):
  * a private preview's host answers the player's frame nothing, so roll reads its pictures. */
 export async function notePicture(id: string, note: string, n: number): Promise<string | null> {
-  return replayPicture(`${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`);
+  return replayAsset(`${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`, PICTURE_TYPES);
+}
+
+/** The `n`th font a note's session replay loads from the preview's own hosts
+ * (`GET …/notes/{note}/recording/fonts/{n}`), as a `data:` URL for its player, or `null` when roll
+ * serves none: as `notePicture`. */
+export async function noteFont(id: string, note: string, n: number): Promise<string | null> {
+  return replayAsset(`${one(id)}/notes/${encodeURIComponent(note)}/recording/fonts/${n}`, FONT_TYPES);
 }
 
 /** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
@@ -892,14 +906,19 @@ export async function sessionRecording(id: string, session: string): Promise<Ses
 /** The `n`th picture a kept session's replay shows (`GET …/sessions/{session}/pictures/{n}`), as
  * `notePicture`. */
 export async function sessionPicture(id: string, session: string, n: number): Promise<string | null> {
-  return replayPicture(`${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`);
+  return replayAsset(`${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`, PICTURE_TYPES);
 }
 
-async function replayPicture(path: string): Promise<string | null> {
+/** The `n`th font a kept session's replay loads (`GET …/sessions/{session}/fonts/{n}`), as `noteFont`. */
+export async function sessionFont(id: string, session: string, n: number): Promise<string | null> {
+  return replayAsset(`${one(id)}/sessions/${encodeURIComponent(session)}/fonts/${n}`, FONT_TYPES);
+}
+
+async function replayAsset(path: string, types: string[]): Promise<string | null> {
   const res = await fetch(apiUrl(path), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-  if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
+  if (!res.ok || !types.includes(type)) return null;
   const bytes = new Uint8Array(await res.arrayBuffer());
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -971,11 +990,11 @@ export function sessionLink(link: string, at: number | null, origin: string): st
 
 /** What a project's list of kept sessions is filtered by: a person (their handle), a page (its
  * path, exactly), why it was kept, a preview or branch, kept after `since` and up to `until` (ms),
- * words in its page, errors or requests' paths (`q`), and what its person did (`did`, and `then`
- * after it: `stepParam`). */
+ * words in its page, errors, requests' paths or console lines (`q`), and what its person did (`did`,
+ * and each of `then` after the one before, a funnel of `FUNNEL_STEPS` at most: `stepParam`). */
 export type SessionFilter = {
   did?: string;
-  then?: string;
+  then?: string[];
   by?: string;
   path?: string;
   why?: "error" | "request" | "rage" | "sample";
@@ -985,6 +1004,25 @@ export type SessionFilter = {
   until?: number;
   q?: string;
 };
+
+/** The most steps a funnel of what people did has: `did` and four `then`s (the API's
+ * `recording::FUNNEL_STEPS`). */
+export const FUNNEL_STEPS = 5;
+
+/** A funnel over the sessions a page of the list read: `read` passed every other filter, and
+ * `reached[n]` of them did the first `n + 1` steps in order. Pages add up: each session is counted on
+ * one. */
+export type SessionFunnel = { read: number; reached: number[] };
+
+/** A page of a project's kept sessions: `next` is the `after` of the page that follows (`null`: the
+ * last); `people` who they're of; `funnel` with steps to filter by. */
+export type ProjectSessionsPage = { sessions: ProjectSession[]; next: string | null; people: string[]; funnel: SessionFunnel | null; on: boolean; days: number };
+
+/** The fields a saved filter of a project's sessions holds: the list's own, never its time. */
+export type SavedFilterFields = Pick<SessionFilter, "by" | "path" | "why" | "preview" | "branch" | "q" | "did" | "then">;
+
+/** A project's saved filter of its sessions (`GET …/session-filters`): made by `by`, at `at`. */
+export type SavedSessionFilter = { id: string; name: string; filter: SavedFilterFields; by: string; at: number };
 
 /** One step of a flow (docs/previews.md, "Flows: recorded sessions as regression tests"): a
  * click, typing (`null`: the value was never kept, so the flow stops before it until one is
@@ -1019,12 +1057,20 @@ export interface FlowResult {
   name: string;
   /** The engine it replayed in, when not Chromium (`github.flow_browsers`): a result of its own. */
   engine?: FlowEngine | null;
-  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
+  /** `needs_sign_in`: it stops at a sign-in the way main's does, on a service whose flows run
+   * signed out (`sign_in` names it: give it one in `github.logins`); it holds nothing. */
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in";
+  sign_in?: string | null;
+  /** In quarantine in its engine: flaky in `flaky` of main's last `runs` runs there since its last
+   * clean streak, so it runs and reports but holds nothing until main runs it cleanly 5 times. */
+  quarantined?: { flaky: number; runs: number } | null;
   failed?: FlowFailure | null;
   page?: string | null;
   stop?: string | null;
   retried?: FlowFailure | null;
   steady_on_main?: number | null;
+  /** Not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps. */
+  kept_from?: string | null;
 }
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
@@ -1063,15 +1109,39 @@ export interface PreviewFlow {
     recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[];
     /** How it went in the project's other engines (`github.flow_browsers`); the fields above are Chromium's. */
     engines?: { engine: FlowEngine; failed?: FlowFailure | null; retried?: FlowFailure | null }[];
+    /** `recent` and `recent_changes` of each other engine: each engine's history is its own. */
+    engine_recent?: { engine: FlowEngine; recent?: ("passed" | "failed" | "stopped" | "flaky")[]; recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[] }[];
+    /** The flow's version its histories are of. */
+    version?: number;
+    /** It failed at a page that asked to sign in, signed out: its service has no sign-in for its flows. */
+    needs_sign_in?: boolean;
   } | null;
 }
 
+/** Another engine the flows didn't replay in at a head: `copies` (copies of the data couldn't be
+ * made), `broke` (its run broke), `out_of_time` (the flows' 10 minutes ran out first),
+ * `nothing_back` (none of its checkpoints came back), `own_data` (the flows ran on the preview's
+ * own data). */
+export interface EngineMissed {
+  engine: FlowEngine;
+  why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data";
+}
+
+/** Why an engine didn't replay the flows, in words. */
+export const MISSED_WHY: Record<EngineMissed["why"], string> = {
+  copies: "copies of the data couldn't be made for its run",
+  broke: "its run broke",
+  out_of_time: "the flows' 10 minutes ran out first",
+  nothing_back: "its run brought back none of its checkpoints",
+  own_data: "the flows ran on the preview's own data, which another engine would write into again",
+};
+
 /** The engines flows may replay in besides Chromium (`github.flow_browsers`). */
-export type FlowEngine = "firefox" | "webkit";
+export type FlowEngine = "firefox" | "webkit" | "webkit-phone";
 
 /** How an engine is named in a sentence: "" for Chromium. */
 export function inEngine(engine?: FlowEngine | null): string {
-  return engine === "firefox" ? " in Firefox" : engine === "webkit" ? " in WebKit" : "";
+  return engine === "firefox" ? " in Firefox" : engine === "webkit" ? " in WebKit" : engine === "webkit-phone" ? " in WebKit at a phone's size" : "";
 }
 
 /** A make, change or delete of a project's flow. */
@@ -1087,7 +1157,7 @@ export interface FlowLogEntry {
 /** A flow checkpoint's page (`flow:checkout.2`, `flow:checkout.2@firefox` in another engine): its
  * flow, which checkpoint and the engine, else `null`. */
 export function flowPage(path: string): { name: string; n: number; engine: FlowEngine | null } | null {
-  const m = /^flow:([a-z0-9-]{1,40})\.([1-5])(?:@(firefox|webkit))?$/.exec(path);
+  const m = /^flow:([a-z0-9-]{1,40})\.([1-5])(?:@(firefox|webkit-phone|webkit))?$/.exec(path);
   return m ? { name: m[1], n: Number(m[2]), engine: (m[3] as FlowEngine | undefined) ?? null } : null;
 }
 
@@ -1146,8 +1216,12 @@ export const previewsApi = {
     call<{ notes: ProjectNote[]; next: string | null }>("GET", `${project(id)}/notes${query(page)}`),
   /** A project's kept sessions across its previews (those the caller reads), newest first, a page
    * at a time, as `filter` asks; `people`: who they're of, for the filter. */
-  projectSessions: (id: string, filter: SessionFilter & { after?: string; limit?: number } = {}) =>
-    call<{ sessions: ProjectSession[]; next: string | null; people: string[]; on: boolean; days: number }>("GET", `${project(id)}/sessions${query(filter)}`),
+  projectSessions: (id: string, filter: SessionFilter & { after?: string; limit?: number } = {}) => call<ProjectSessionsPage>("GET", `${project(id)}/sessions${query(filter)}`),
+  /** A project's saved filters of its sessions, for whoever reads its previews. */
+  sessionFilters: (id: string) => call<{ filters: SavedSessionFilter[] }>("GET", `${project(id)}/session-filters`),
+  /** A filter of the project's sessions saved by name (its admins: as its previews' rules). */
+  saveSessionFilter: (id: string, name: string, filter: SavedFilterFields) => call<{ filter: SavedSessionFilter }>("POST", `${project(id)}/session-filters`, { name, filter }),
+  deleteSessionFilter: (id: string, filter: string) => call<void>("DELETE", `${project(id)}/session-filters/${encodeURIComponent(filter)}`),
   get: (id: string) => call<Preview>("GET", one(id)),
   /** A preview of a branch (no change) or of a change; the existing one if there is one. Made in the
    * project `X-Roll-Project` names, which roll-access decides a member's create by. */

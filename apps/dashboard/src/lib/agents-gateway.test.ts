@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, GatewaySettings, LogEntry, UsageRow } from "./agents-api";
 import { AgentsClient } from "./agents-client";
 import { DemoOwner } from "./agents-demo";
-import { checkSettings, gatewayOn, isIPv6, joinProviders, listenError, LOOPBACK, mergeLog, OTHER, reachProblem, stackUsage, urlChoices, urlFor } from "./agents-gateway";
+import { checkSettings, gatewayOn, isIPv6, joinProviders, listenError, LOOPBACK, mergeLog, OTHER, joinUrl, reachLine, stackUsage, throughRoll, urlChoices, urlFor } from "./agents-gateway";
 import { createGatewayApi } from "./agents-gateway-api";
 
 const PUB = "KMIZzg7UJuV-Nxs3gUarEXCHzKlAkKSSSCaXrdLz4zg";
@@ -51,7 +51,7 @@ describe("settings, checked as the daemon checks them", () => {
 
 describe("reaching the gateway", () => {
   const plan = { host: "mch_h", urls: [{ label: "Tailscale", url: "http://h.ts.net:8790" }] };
-  const m = (id: string, sandbox?: string) => ({ id, name: id, online: true, info: null, sandbox: sandbox ? { backend: sandbox, size: "s", tier: "shared" as const, status: "running" as const } : null, appearance: {}, created_at: 0, last_seen: 0 });
+  const m = (id: string, sandbox?: "hosted" | "local") => ({ id, name: id, online: true, info: null, sandbox: sandbox ? { local: sandbox === "local", size: "s", tier: "shared" as const, status: "running" as const } : null, appearance: {}, created_at: 0, last_seen: 0 });
 
   it("offers loopback on the host itself, and the owner's addresses", () => {
     expect(urlChoices(plan, 8790, "mch_h").map((u) => u.label)).toEqual(["This computer", "Tailscale"]);
@@ -59,11 +59,22 @@ describe("reaching the gateway", () => {
     expect(urlChoices(plan, 8790, "mch_x").map((u) => u.label)).toEqual(["Tailscale"]);
   });
 
-  it("says when a machine can't reach it", () => {
-    expect(reachProblem(m("mch_h"), { host: "mch_h" })).toBeNull();
-    expect(reachProblem(m("mch_x"), { host: "mch_h" })).toMatch(/Add an address/);
-    expect(reachProblem(m("mch_x", "agent37"), plan)).toMatch(/hosted sandbox/);
-    expect(reachProblem(m("mch_x", "docker"), plan)).toBeNull();
+  it("reaches it through roll when no address can", () => {
+    const computer = { sandbox: null };
+    // The host itself: loopback.
+    expect(throughRoll(m("mch_h"), plan, computer)).toBe(false);
+    expect(joinUrl(m("mch_h"), plan, computer, 8790)).toBe(`http://${LOOPBACK}:8790`);
+    // A computer on the owner's network: the address picked.
+    expect(throughRoll(m("mch_x"), plan, computer)).toBe(false);
+    expect(throughRoll(m("mch_x", "local"), plan, computer)).toBe(false);
+    expect(joinUrl(m("mch_x"), plan, computer, 8790)).toBe("http://h.ts.net:8790");
+    // A hosted sandbox, a plan with no address, a gateway on a sandbox: the relay's port, no URL.
+    expect(throughRoll(m("mch_x", "hosted"), plan, computer)).toBe(true);
+    expect(throughRoll(m("mch_x"), { host: "mch_h" }, computer)).toBe(true);
+    expect(throughRoll(m("mch_x"), plan, m("mch_h", "hosted"))).toBe(true);
+    expect(joinUrl(m("mch_x", "hosted"), plan, computer, 8790, "http://h.ts.net:8790")).toBeUndefined();
+    expect(reachLine(m("mch_x", "hosted"), plan, { sandbox: null, name: "studio" })).toMatch(/Through roll.*studio/);
+    expect(reachLine(m("mch_x"), plan, { sandbox: null, name: "studio" })).toBeNull();
   });
 
   it("joins without the providers another endpoint serves, unless they're moved", () => {
@@ -182,7 +193,7 @@ describe("the gateway in the demo", () => {
     const plan = await services.gateway!.get("demo");
     expect(plan?.host).toBe("mch_demo_srv");
     expect(plan?.members?.map((m) => m.machine)).toEqual(["mch_demo_srv", "mch_demo_ada", "mch_demo_dock"]);
-    await vi.waitFor(() => expect(client.data.machines.size).toBe(4));
+    await vi.waitFor(() => expect(client.data.machines.size).toBe(5));
     const machine = (id: string) => client.data.machines.get(id)!.value;
     const host = machine("mch_demo_srv");
     expect(host.info?.settings?.gateway?.run.state).toBe("running");

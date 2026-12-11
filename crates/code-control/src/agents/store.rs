@@ -44,8 +44,12 @@ CREATE TABLE IF NOT EXISTS agent_logins (
     hostname TEXT,
     os TEXT,
     -- Who started it (`ip:<address>`, an IPv6 address's /64): pending logins are capped per
-    -- client, and a full table makes room from the noisiest one.
-    client TEXT
+    -- client, and a full table makes room from the noisiest one. An install code's is
+    -- `owner:<owner id>`.
+    client TEXT,
+    -- An install code's machine (`mch_…`), chosen when the dashboard made the code, so it can
+    -- watch for that machine; NULL for a device login (its machine's id is made at the poll).
+    machine_id TEXT
 );
 CREATE TABLE IF NOT EXISTS agent_entities (
     owner_id TEXT NOT NULL,
@@ -109,6 +113,11 @@ pub const LOGIN_INTERVAL_S: u32 = 5;
 pub const MAX_PENDING_LOGINS: i64 = 10_000;
 /// Device logins one client (address) may have waiting at once.
 pub const MAX_PENDING_PER_CLIENT: i64 = 20;
+/// Install codes one owner may have live at once: a new one past this replaces the oldest.
+pub const MAX_INSTALL_CODES: i64 = 20;
+/// How long an approved login stays exchangeable at least, however near its expiry it was
+/// approved (ms): the CLI polls every [`LOGIN_INTERVAL_S`].
+const APPROVED_GRACE_MS: i64 = 60_000;
 /// Machines one owner may have.
 pub const MAX_MACHINES: i64 = 200;
 /// Rows one catch-up query reads.
@@ -391,8 +400,8 @@ pub fn decide_login(db: &code_sql::Db, user_code: &str, owner_id: &str, approve:
     db.write(|c| {
         let n = if approve {
             c.execute(
-                "UPDATE agent_logins SET status = 'approved', owner_id = ?, name = COALESCE(?, name) WHERE user_code = ? AND status = 'pending' AND expires_at >= ?",
-                params![owner_id, name, user_code, now],
+                "UPDATE agent_logins SET status = 'approved', owner_id = ?, name = COALESCE(?, name), expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END WHERE user_code = ? AND status = 'pending' AND expires_at >= ?",
+                params![owner_id, name, now + APPROVED_GRACE_MS, now + APPROVED_GRACE_MS, user_code, now],
             )?
         } else {
             c.execute(
@@ -404,17 +413,50 @@ pub fn decide_login(db: &code_sql::Db, user_code: &str, owner_id: &str, approve:
     })
 }
 
+/// An install code (docs/code/agents.md, "Connect your computer"): a device login the owner made
+/// already approved, for machine `machine_id`, which one exchange (`poll_login`) turns into that
+/// machine and its token within [`LOGIN_TTL_S`]. False if `user_code` is taken (make another).
+/// Past [`MAX_INSTALL_CODES`] live ones, the owner's oldest goes.
+pub fn create_install_code(db: &code_sql::Db, device_hash: &str, user_code: &str, owner_id: &str, machine_id: &str) -> code_sql::Result<bool> {
+    let now = code_sql::now_ms();
+    let client = format!("owner:{owner_id}");
+    db.write(|c| {
+        c.execute("DELETE FROM agent_logins WHERE expires_at < ?", [now])?;
+        let live: i64 = c.query_row("SELECT COUNT(*) FROM agent_logins WHERE client = ?", [&client], |r| r.get(0))?;
+        if live >= MAX_INSTALL_CODES {
+            c.execute(
+                "DELETE FROM agent_logins WHERE device_hash IN (SELECT device_hash FROM agent_logins WHERE client = ? ORDER BY created_at, device_hash LIMIT ?)",
+                params![client, live + 1 - MAX_INSTALL_CODES],
+            )?;
+        }
+        let added = c.execute(
+            "INSERT INTO agent_logins (device_hash, user_code, status, name, owner_id, created_at, expires_at, client, machine_id) VALUES (?, ?, 'approved', '', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            params![device_hash, user_code, owner_id, now, now + LOGIN_TTL_S * 1000, client, machine_id],
+        )?;
+        Ok(added == 1)
+    })
+}
+
+/// A login's row as a poll reads it: status, name, owner, expiry and an install code's machine.
+type PolledLogin = (String, String, Option<String>, i64, Option<String>);
+
 /// What a poll finds. An approved login becomes a machine with `machine_id` and `token_hash`
-/// (made by the caller) and is gone after: the token is handed out once.
-pub fn poll_login(db: &code_sql::Db, device_hash: &str, machine_id: &str, token_hash: &str) -> code_sql::Result<(LoginPoll, Option<MachineRow>)> {
+/// (made by the caller; an install code's own machine id wins) and is gone after: the token is
+/// handed out once. `name` is what the machine calls itself, for an install code (made before
+/// anyone knew the machine); a device login keeps the name it was approved with.
+pub fn poll_login(db: &code_sql::Db, device_hash: &str, machine_id: &str, token_hash: &str, name: &str) -> code_sql::Result<(LoginPoll, Option<MachineRow>)> {
     let now = code_sql::now_ms();
     db.write(|c| {
-        let found: Option<(String, String, Option<String>, i64)> = c
-            .query_row("SELECT status, name, owner_id, expires_at FROM agent_logins WHERE device_hash = ?", [device_hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        let found: Option<PolledLogin> = c
+            .query_row("SELECT status, name, owner_id, expires_at, machine_id FROM agent_logins WHERE device_hash = ?", [device_hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?;
-        let Some((status, name, owner_id, expires_at)) = found else { return Ok((LoginPoll::Expired, None)) };
+        let Some((status, stored_name, owner_id, expires_at, chosen)) = found else { return Ok((LoginPoll::Expired, None)) };
+        if expires_at < now {
+            c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
+            return Ok((LoginPoll::Expired, None));
+        }
         match status.as_str() {
             "approved" => {
                 let owner_id = owner_id.unwrap_or_default();
@@ -422,7 +464,9 @@ pub fn poll_login(db: &code_sql::Db, device_hash: &str, machine_id: &str, token_
                 let Some(owner) = c.query_row("SELECT name FROM owners WHERE id = ?", [&owner_id], |r| r.get::<_, String>(0)).optional()? else {
                     return Ok((LoginPoll::Expired, None));
                 };
-                match insert_machine(c, machine_id, &owner_id, &name, token_hash, now)? {
+                let machine_id = chosen.as_deref().unwrap_or(machine_id);
+                let name = if stored_name.is_empty() { name } else { &stored_name };
+                match insert_machine(c, machine_id, &owner_id, name, token_hash, now)? {
                     Some(m) => Ok((LoginPoll::Approved { token: String::new(), machine: MachineId(machine_id.into()), owner }, Some(m))),
                     None => Ok((LoginPoll::Denied, None)),
                 }
@@ -431,17 +475,13 @@ pub fn poll_login(db: &code_sql::Db, device_hash: &str, machine_id: &str, token_
                 c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
                 Ok((LoginPoll::Denied, None))
             }
-            _ if expires_at < now => {
-                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
-                Ok((LoginPoll::Expired, None))
-            }
             _ => Ok((LoginPoll::Pending, None)),
         }
     })
 }
 
 pub fn login_response(device_code: String, user_code: String, web_url: &str) -> DeviceLogin {
-    let verification_uri = format!("{}/app/agents/connect?code={user_code}", web_url.trim_end_matches('/'));
+    let verification_uri = format!("{}/dashboard/agents/connect?code={user_code}", web_url.trim_end_matches('/'));
     DeviceLogin { device_code, user_code, verification_uri, interval: LOGIN_INTERVAL_S, expires_in: LOGIN_TTL_S as u32 }
 }
 

@@ -1,3 +1,4 @@
+import { showInboxToast } from "./threads-sidebar";
 import "@xterm/xterm/css/xterm.css";
 import { SquareTerminal, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -44,7 +45,7 @@ export function CloseTerminal({ terminal, machine }: { terminal: TerminalRec; ma
       type="button"
       onClick={(e) => {
         e.stopPropagation();
-        if (machine) client.run(machine.id, { type: "terminal.close", terminal: terminal.id }).catch(() => {});
+        if (machine) client.run(machine.id, { type: "terminal.close", terminal: terminal.id }).catch((err) => showInboxToast({ text: `Couldn't close the terminal: ${err instanceof Error ? err.message : String(err)}`, error: true }));
       }}
       // The conversation's terminal pane says it the same way: a bin ends the session, an X only hides.
       aria-label="Close the terminal"

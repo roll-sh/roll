@@ -1,3 +1,4 @@
+import { noticeFailed } from "@/lib/notice";
 import { Building2, Check, Copy, Fingerprint, KeyRound, LoaderCircle, Monitor, ShieldCheck, UserPlus } from "lucide-react";
 import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type SshKeyChallenge, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
@@ -13,6 +14,7 @@ import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "@/components/confirm-dialog";
 
 // An admin's enterprise sign-in section brings access' client: it loads when an admin's page shows it.
 const SsoSection = onDemand(() => import("./account-sso").then((m) => m.SsoSection));
@@ -34,7 +36,7 @@ function Section({ title, lead, children, id }: { title: string; lead?: string; 
   );
 }
 
-/** `/app/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/app/people`). */
+/** `/dashboard/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/dashboard/people`). */
 export function AccountPage() {
   const session = useSession();
   const [user, setUser] = useState<User | null>(null);
@@ -75,13 +77,18 @@ export function AccountPage() {
               Sign in to change your name and email, how you sign in, two-factor and passkeys. An admin token
               acts as the operator, which has no account of its own.
             </p>
-            <Link href="/signin?return_to=%2Fapp%2Faccount" className={`inline-flex items-center ${primary}`}>
+            <Link href="/signin?return_to=%2Fdashboard%2Faccount" className={`inline-flex items-center ${primary}`}>
               Sign in
             </Link>
           </EmptyPanel>
         </div>
       ) : !user ? null : (
         <div className="mx-auto max-w-3xl space-y-10">
+          {/* The page's title: on a phone the header's crumb doesn't show. */}
+          <div>
+            <h1 className="text-2xl font-semibold tracking-[-0.04em]">Account</h1>
+            <p className="text-[13px] text-muted">{user.admin ? "How you sign in, your sessions and your data, then this install's people and sign-in rules." : "How you sign in, your sessions and your data."}</p>
+          </div>
           <Profile user={user} onChange={setUser} />
           <Methods user={user} />
           <TwoFactor user={user} onChange={reload} />
@@ -91,7 +98,6 @@ export function AccountPage() {
           <PreviewMail />
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
-          <DeleteAccount user={user} />
           {user.admin && <Resets me={user.id} />}
           {user.admin && <Users me={user.id} />}
           {user.admin && (
@@ -102,6 +108,8 @@ export function AccountPage() {
           {user.admin && <HardwareKeys />}
           {user.admin && <EveryoneSecondFactor />}
           {user.admin && <Networks />}
+          {/* Last, after an admin's sections too: the one that can't be undone. */}
+          <DeleteAccount user={user} />
         </div>
       )}
     </AppShell>
@@ -124,7 +132,7 @@ function Profile({ user, onChange }: { user: User; onChange: (u: User) => void }
           <div>
             <span className="text-subtle">Email</span> {user.email}{" "}
             {!moving && (
-              <button onClick={() => setMoving(true)} className="ml-1 text-accent hover:underline">
+              <button onClick={() => setMoving(true)} className="ml-1 min-h-6 text-accent hover:underline">
                 Change
               </button>
             )}
@@ -281,7 +289,7 @@ function Methods({ user }: { user: User }) {
                   </button>
                 ) : (
                   <button
-                    onClick={() => accountsApi.oauthStart(p, { intent: "link", return_to: "/app/account" }).then(({ url }) => window.location.assign(url), (e) => setError(errorText(e)))}
+                    onClick={() => accountsApi.oauthStart(p, { intent: "link", return_to: "/dashboard/account" }).then(({ url }) => window.location.assign(url), (e) => setError(errorText(e)))}
                     className={btn}
                   >
                     Link
@@ -508,14 +516,19 @@ function Passkeys() {
                   Rename
                 </button>
               )}
-              <button onClick={() => accountsApi.removePasskey(p.id).then(load, (e) => setError(errorText(e)))} className={`${btn} text-danger`}>
+              <button
+                onClick={async () => {
+                  if (await confirmAction(`Remove the passkey ${p.name}? It can't sign you in any more.`)) accountsApi.removePasskey(p.id).then(load, (e) => setError(errorText(e)));
+                }}
+                className={`${btn} text-danger`}
+              >
                 Remove
               </button>
             </div>
           ))
         )}
-        <div className="flex items-center gap-3 border-t border-line px-4 py-3 first:border-t-0">
-          <button disabled={busy || on === null} onClick={add} className={primary}>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-line px-4 py-3 first:border-t-0">
+          <button disabled={busy || on === null} onClick={add} className={`${primary} shrink-0 whitespace-nowrap`}>
             Add a passkey
           </button>
           <span className="text-[11.5px] text-subtle">{list?.length ? "With one, you can skip the authenticator app's code too." : "Your browser or phone keeps it, synced if you use iCloud Keychain or Google Password Manager."}</span>
@@ -606,7 +619,12 @@ function SshKeys() {
                   Prove
                 </button>
               )}
-              <button onClick={() => accountsApi.removeSshKey(k.id).then(load, (e) => setError(errorText(e)))} className={`${btn} text-danger`}>
+              <button
+                onClick={async () => {
+                  if (await confirmAction(`Remove the SSH key ${k.name}? git over SSH stops accepting it.`)) accountsApi.removeSshKey(k.id).then(load, (e) => setError(errorText(e)));
+                }}
+                className={`${btn} text-danger`}
+              >
                 Remove
               </button>
             </div>
@@ -851,11 +869,21 @@ function Networks() {
 
 function Sessions() {
   const [list, setList] = useState<Session[] | null>(null);
-  const load = useCallback(() => accountsApi.sessions().then(setList, () => setList([])), []);
+  // A read that failed says so with Retry, never an empty card.
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(
+    () =>
+      accountsApi.sessions().then(
+        (l) => (setList(l), setFailed(null)),
+        (e: unknown) => setFailed(e instanceof Error ? e.message : String(e)),
+      ),
+    [],
+  );
   useEffect(() => void load(), [load]);
   return (
     <Section title="Sessions" lead="Where you're signed in. Signing one out takes effect at once.">
-      <div className={card}>
+      {!list && failed && <LoadFailed what="Your sessions" error={failed} onRetry={() => (setFailed(null), void load())} />}
+      <div className={card} hidden={!list && !!failed}>
         {!list ? (
           <div className="grid h-14 place-items-center">
             <LoaderCircle className="size-4 animate-spin text-subtle motion-reduce:animate-none" />
@@ -875,7 +903,7 @@ function Sessions() {
               {s.current ? (
                 <span className="text-[11px] text-accent">This browser</span>
               ) : (
-                <button onClick={() => accountsApi.revokeSession(s.id).then(load)} className={btn}>
+                <button onClick={() => accountsApi.revokeSession(s.id).then(load, (e) => noticeFailed("Couldn't sign that session out", e))} className={btn} aria-label={`Sign out of ${browser(s.user_agent)}, last seen ${when(s.seen_at)}`}>
                   Sign out
                 </button>
               )}
@@ -885,12 +913,12 @@ function Sessions() {
       </div>
       {list && list.some((s) => !s.current) && (
         <div className="mt-2 flex flex-wrap items-center gap-3">
-          <button onClick={() => accountsApi.endOtherSessions().then(load)} className={btn}>
+          <button onClick={() => accountsApi.endOtherSessions().then(load, (e) => noticeFailed("Couldn't sign the other sessions out", e))} className={btn}>
             Sign out of all other sessions
           </button>
           <span className="text-[11.5px] text-subtle">
             Tokens and app connections keep working: check them on{" "}
-            <Link href="/app/access" className="text-accent hover:underline">
+            <Link href="/dashboard/access" className="text-accent hover:underline">
               MCP &amp; access
             </Link>
             .
@@ -1030,7 +1058,7 @@ function PersonLog({ user }: { user: User }) {
           </div>
         ))}
         {events && events.length > 20 && (
-          <Link href={`/app/access/audit?product=accounts&resource=${encodeURIComponent(user.id)}`} className="text-accent hover:underline">
+          <Link href={`/dashboard/access/audit?product=accounts&resource=${encodeURIComponent(user.id)}`} className="text-accent hover:underline">
             Everything in the audit log
           </Link>
         )}
@@ -1147,12 +1175,12 @@ function Users({ me }: { me: string }) {
     <Section id="people" title="People" lead="Everyone with an account. Turning someone off signs them out everywhere at once.">
       <p className="-mt-1 mb-2 text-[12px] text-muted">
         Add people, and choose whose addresses can sign in, on{" "}
-        <Link href="/app/people" className="text-accent hover:underline">
+        <Link href="/dashboard/people" className="text-accent hover:underline">
           the People page
         </Link>
         .{" "}
         Everyone&apos;s sign-ins and account changes are in the{" "}
-        <Link href="/app/access/audit?product=accounts" className="text-accent hover:underline">
+        <Link href="/dashboard/access/audit?product=accounts" className="text-accent hover:underline">
           sign-in report
         </Link>{" "}
         (the audit log, as CSV for a spreadsheet).{" "}
@@ -1243,13 +1271,25 @@ function Users({ me }: { me: string }) {
                 <button onClick={() => setOpen(open === u.id ? null : u.id)} aria-expanded={open === u.id} className={btn}>
                   Security log
                 </button>
-                <button onClick={() => act(accountsApi.updateUser(u.id, { admin: !u.admin }))} className={btn}>
+                <button
+                  onClick={async () => {
+                    if (u.admin || (await confirmAction(`Make ${u.name || u.handle} an admin? They manage roll: people, tokens and every product.`, { action: "Make admin" })))
+                      act(accountsApi.updateUser(u.id, { admin: !u.admin }));
+                  }}
+                  className={btn}
+                >
                   {u.admin ? "Remove admin" : "Make admin"}
                 </button>
                 <button onClick={() => act(accountsApi.signOutUser(u.id))} className={btn}>
                   Sign out
                 </button>
-                <button onClick={() => act(accountsApi.updateUser(u.id, { disabled: !u.disabled }))} className={`${btn} ${u.disabled ? "" : "text-danger"}`}>
+                <button
+                  onClick={async () => {
+                    if (u.disabled || (await confirmAction(`Turn off ${u.name || u.handle}? They're signed out everywhere and their roll code tokens are revoked; turning them on again gives none of those back.`, { action: "Turn off", word: u.handle })))
+                      act(accountsApi.updateUser(u.id, { disabled: !u.disabled }));
+                  }}
+                  className={`${btn} ${u.disabled ? "" : "text-danger"}`}
+                >
                   {u.disabled ? "Turn on" : "Turn off"}
                 </button>
               </>

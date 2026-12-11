@@ -5,7 +5,7 @@ roll's MCP server is `/v1/mcp` on your roll's API: `https://api.roll.sh/v1/mcp` 
 
 ## Search mode is the default
 
-Every config below uses `?tools=search`: a few tools that find and run the others, about 4k tokens
+Every config below uses `?tools=search`: a few tools that find and run the others, about 2k tokens
 of the agent's context, not the whole list (more than VS Code's and Cursor's tool limits). Add
 `--all-tools` to a `roll mcp` command for the whole list. Rules:
 [mcp.md, "Search mode"](../mcp.md#search-mode).
@@ -21,7 +21,8 @@ roll mcp install
 ```
 
 It finds Claude Code, Cursor, VS Code and Codex, and adds roll to each with OAuth. It merges: a
-server already named `roll` is left alone. `--client cursor` (repeat it) picks some.
+server already named `roll` is left alone. `--client cursor` (repeat it) picks some. For Claude
+Code it also adds the rule in [Claude Code](#claude-code) to `~/.claude/settings.json`.
 
 ## One client
 
@@ -39,6 +40,20 @@ roll mcp config claude-code
 
 It prints the `claude mcp add --transport http roll '…/v1/mcp?tools=search'` line to run. Claude
 Code then opens roll's consent screen.
+
+Search mode runs tools through three run tools: `roll_run_read` (reads), `roll_run` (changes that
+can be undone) and `roll_run_destructive` (deletes, deploys, reveals and access or settings
+changes). Claude Code's permissions go by tool name, so "always allow" for `roll_run` never covers
+a delete or a deploy. To make Claude Code ask before every destructive run, even when you allow
+the whole server, add this to `~/.claude/settings.json` and keep your own rules:
+
+```json
+{ "permissions": { "ask": ["mcp__roll__roll_run_destructive"] } }
+```
+
+`roll mcp install` and `roll mcp adopt` merge it in for you. `roll mcp policy export --for
+claude-code` puts it in the managed settings for every user. The rules:
+[mcp.md, "Search mode"](../mcp.md#search-mode).
 
 ### Cursor
 

@@ -320,7 +320,7 @@ export { CommandError };
 export type BotStreamEvent = Extract<StreamEvent, { type: "bot" | "bot_session" | "bot_request" }>;
 
 
-/** The demo's owner name (`/app/agents?demo`). */
+/** The demo's owner name (`/dashboard/agents?demo`). */
 export const DEMO_OWNER = "demo";
 
 /** Ask the canvas on this page to show a node (`t:thr_…`, `r:req_…`). */

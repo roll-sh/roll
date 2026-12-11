@@ -54,8 +54,8 @@ import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets"
 
 const secrets = createClient({ api: process.env.ROLL_API_URL!, token: process.env.ROLL_TOKEN! });
 const { values } = await secrets.values("staging");
-const keys = generateKeyPair();
-const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey });
+const keys = generateKeyPair(); // generateKeyPair({ p256: true }) for a FIPS build of rolld ("Sealed boxes")
+const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey, p256: keys.p256 });
 const stop = secrets.watch("staging", { onChange: (v) => reconfigure(v.values) });
 
 // A process that reads values per request keeps them a while: within the TTL from memory,
@@ -105,6 +105,13 @@ behave alike in these places:
   `sealed_context`. Something between the two that holds a box sealed to the same key for staging,
   for another folder or for another consumer can't pass it off as what was asked. A box's `v` is
   compared whole: `4294967297` isn't version 1.
+- **A P-256 key when asked.** Each makes the key a sealed resolve is sealed to as X25519
+  (`roll-seal-v1`), or as P-256 (`roll-seal-v2-p256`, which a FIPS build of rolld needs) through
+  its `p256` option, and opens both boxes, each only with a key of its own curve ("Sealed boxes").
+  A P-256 key from saved bytes: TypeScript takes the scalar with `{ p256: true }`, Go
+  `ecdh.P256().NewPrivateKey`, Python `ec.derive_private_key`, Ruby `Seal.private_key(raw, p256:
+  true)`; Java's and .NET's `SealKey.fromP256`/`FromP256` take the public key beside the scalar,
+  since the JDK can't derive one from the other, and check that the two agree.
 - **A watch waits after a read that fails.** The digest still differs from what the watch holds,
   so asking at once would loop as fast as the round trip allows (a token that lost `reveal`, or a
   429, from every running app). It waits 1 s, doubling with each failure in a row, with jitter,
@@ -1386,9 +1393,10 @@ roll secrets unseal                                   # each holder: their share
   - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
-    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
-    the clients learn that from the answer. (Step 1 built: TLS, roll secrets' own keys and the
-    startup check; see "A FIPS build" below for what's left and the open questions.)
+    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build
+    (`roll-seal-v2-p256`, "Sealed boxes"), and the six clients make P-256 keys when asked. (Built:
+    step 1, TLS, roll secrets' own keys and the startup check; then the sealed box. See "A FIPS
+    build" below for what's left and the open questions.)
   - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
     each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
     a packaging choice that changes no format for anyone who doesn't use it.
@@ -1414,6 +1422,15 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   on the module: RSA key generation at 2048, 3072 and 4096 bits, PKCS#1 v1.5 and PSS over SHA-256,
   SHA-384 and SHA-512, OAEP with SHA-256, and ECDSA P-256 with SHA-256 are all approved there, and
   none of these key types is refused. (An AES key's Ed25519 signatures are the open question below.)
+- **Sealed boxes** ("Sealed boxes"): only `roll-seal-v2-p256`, ECDH P-256, HKDF-SHA256 and
+  AES-256-GCM on the module (crates/roll-seal's `fips`, which rolld's and roll's `fips` turn on;
+  Cargo unifies it, so agent-proto's sealing in rolld's relay is FIPS too). An X25519 key is
+  refused wherever one is given, saying to use a P-256 key: a resolve's `seal_to`, a backup's or a
+  schedule's recipient, a sync's, a CI runner's claim, a daemon's or pool host's seal key when the
+  relay seals to it; so is a `roll-seal-v1` box, and `roll secrets keygen` makes a P-256 key. What
+  was sealed to an X25519 key before (a secret request still open from an ordinary build) doesn't
+  open in a FIPS build: ask again. agent-host isn't a FIPS build target: it opens both and, with
+  `[seal] p256`, holds a P-256 key a FIPS relay can seal to.
 - **The startup check.** rolld (and roll) installs the FIPS provider before anything else and
   refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
   process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
@@ -1428,7 +1445,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
 
 **Not covered yet.** Everything else's cryptography. Of the crates rolld and roll link, `sha2` is
 used directly by 40, `hmac` by 22, `ring` by 14, `aes-gcm` by 10, `rsa` by 9, `jsonwebtoken` and
-`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1. The
+`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1 (these
+counts are from before the sealed box moved; its X25519 is compiled out of a FIPS build). The
 AWS SDK also makes its own TLS config (aws-lc-rs, the FIPS module in a FIPS build but its own cipher
 suites). Moving these is the next steps' work, except where an open question below decides it.
 
@@ -1441,9 +1459,8 @@ suites). Moving these is the next steps' work, except where an open question bel
   FIPS build hash new passwords with PBKDF2 and still verify argon2, or refuse argon2 hashes?
 - **Ed25519** (roll-access, roll-secrets): FIPS 186-5 approves it. Does a FIPS build keep it, or move
   to ECDSA P-256?
-- **The X25519 sealed box** (`roll-seal-v1`: roll-secrets, roll-cli, agent-proto, agent-host, and
-  the six runtime clients): the decision above says a P-256 ECDH box in a FIPS build. Do all six
-  clients get it in the same step?
+- ~~**The X25519 sealed box**~~ (decided, under the user's word to choose what's best: all six
+  clients got `roll-seal-v2-p256` in the same step as the server; built, "Sealed boxes").
 
 ## Model
 
@@ -2211,7 +2228,12 @@ project.
   the target's own, so only a changed key counts), or, for a key the target already has, a name that
   says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
   `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
-  A key the target lacks is what promoting is for, so its name never does. Doppler and Infisical
+  A key the target lacks is what promoting is for, so its name never does. Each row's
+  `source_stamp` is the source key as the plan saw it (a digest of its version, comment, tags, link
+  and expiry; never of a value). The apply sends the reviewed keys back as `expect: {KEY: stamp}`,
+  and then copies exactly what was reviewed: a source key written since (by a person, a rotation
+  or a sync), gone, or another that now differs is 409 `stale` naming them, and nothing moves.
+  Without `expect` the apply copies what the source holds when it runs. Doppler and Infisical
   don't copy across environments blind either: Doppler's change requests show "the sets of secret
   changes presented in a diff format" before anything merges
   (<https://docs.doppler.com/docs/change-requests>), and Infisical's overview compares environments
@@ -2222,11 +2244,13 @@ project.
     with their fingerprints. A row's values are masked until its reveal, which reads both sides
     through `…/secrets/{key}/value` (audited, so only for whoever may reveal them). Promoting
     takes a confirm naming the target ("Promote 3 keys into Staging", or "Open a change request in
-    Production"). A folder's own Promote opens the same review with its selection ticked.
+    Production") and sends the ticked rows' stamps. A folder's own Promote opens the same review
+    with its selection ticked.
   - **CLI:** `roll secrets promote` with no keys takes the keys without a `per_environment`
     (`--all` takes those too; named keys are taken as named), prints them (`+` added, `~` changed,
     fingerprints, then what it left out and why) and asks on a terminal. With no terminal it
-    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan).
+    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan). The apply sends the
+    printed keys' stamps, so a source that moved after the listing is refused, never promoted unseen.
 
 ## Links
 
@@ -3237,7 +3261,7 @@ GRANT CREATE ON ALL ROLES TO roll_admin;  GRANT ALTER ON ALL ROLES TO roll_admin
 GRANT DROP ON ALL ROLES TO roll_admin;    GRANT AUTHORIZE ON ALL ROLES TO roll_admin;
 GRANT DESCRIBE ON ALL ROLES TO roll_admin; GRANT SELECT ON KEYSPACE system_schema TO roll_admin;
 CREATE ROLE reader;  GRANT SELECT ON KEYSPACE app TO reader;
--- echo 'cassandra://roll_admin:…@db.example.com:9142/app' |
+-- echo 'cassandra://roll_admin:…@db.example.com:9142/dashboard' |
 --   roll secrets databases add cql --role app_blue --role app_green --group reader
 ```
 
@@ -3278,6 +3302,11 @@ NAME --url URL --bind-dn DN [--flavor active_directory] [--account DN…] [--use
 Registering binds once, outside any transaction, and finds every account, group and the base (a
 base search for each): a refusal is a 400 with the server's reason, never the password. One project
 can't register the same account on one host twice (the two would undo each other's passwords).
+
+The bind password is replaced in place (`PATCH …/directories/{id} {bind_password}`, `admin`;
+`roll secrets directories replace ID`, the password on stdin): change it in the directory first,
+then here. roll binds with it and finds the accounts, groups and base again before keeping it.
+The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 
 It's the link kind `directory`, with fields `username` (the account's DN) and `password`, one
 credential (`login`), `managed` or `dynamic`; the dashboard suggests `LDAP_BIND_DN` and
@@ -3531,6 +3560,10 @@ dashboard, next to directories):
   project's data key, bound to the account's row, and never returned, logged or audited. Only its
   public fingerprint is shown (`admin_key_fp`, as `DESC USER` shows `RSA_PUBLIC_KEY_FP`).
   `admin_role` is the role statements run as (default: the admin user's default role).
+  The key is replaced in place (`PATCH …/snowflake-accounts/{id} {admin_private_key}`, `admin`;
+  `roll secrets snowflake replace ID --key FILE|-`), with no downtime: set the new public key as
+  the admin user's `RSA_PUBLIC_KEY_2`, replace it here (roll signs in with it and finds the managed
+  user and the roles first), then unset the old one. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 - `auth` is how the credentials roll hands out sign in: `key_pair` (the default) or `password`, for
   users that can't use keys.
 - `managed_user` is the user managed links rotate. It can't be the admin user, because rotating it
@@ -3645,7 +3678,10 @@ dashboard, next to Snowflake):
 - `group_id` is the Atlas project's id (24 hex digits; the Admin API calls it `groupId`).
 - `client_id` and `client_secret` are an organization service account's (`mdb_sa_id_…`,
   `mdb_sa_sk_…`). The secret is sealed with the project's data key, bound to the registration's row,
-  and never returned, logged or audited. Answers show only the client id.
+  and never returned, logged or audited. Answers show only the client id. A new secret of the same
+  service account replaces it in place (`PATCH …/atlas-projects/{id} {client_secret}`, `admin`;
+  `roll secrets atlas replace ID`, the secret on stdin): roll takes a token with it and finds the
+  managed users first; revoke the old secret at Atlas after. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 - `managed_users` are two database users (password users on `admin`) that managed links rotate in
   turn. Both must exist when the project is registered.
 - `roles` are what dynamic users get, as the Atlas CLI writes them: `role@db` or
@@ -3754,6 +3790,11 @@ ceiling first, and revokes it at once, so a wrong id, key or a ceiling wider tha
 is refused with GitHub's own reason. `api_base` names a GitHub
 Enterprise Server's API (`https://github.example.com/api/v3`); rolld reaches it as it does every
 URL a tenant chose (public addresses only, no redirects, at most 64 KiB read).
+
+The private key is replaced in place (`PATCH …/github-apps/{id} {private_key}`, `admin`; `roll
+secrets github-apps replace ID < new-key.pem`): generate a second key in the App's settings,
+replace it here (roll gets a token for the ceiling with it and revokes it at once), then delete the
+old one at GitHub. Tokens already out keep working until they end. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 
 A key links to it `dynamic`, with field `token`. `options.repositories` names some of the App's
 repositories (`["web"]`; none: all of the App's), and `options.permissions` maps permission names
@@ -3929,6 +3970,9 @@ that never expires.
   - `PATCH …/kubernetes/{id} {namespaces?, cluster_wide?}` (`admin` on the project, as registering
     is; `roll secrets kubernetes-clusters set ID [--namespace NS…] [--cluster-wide true|false]`)
     changes them; `namespaces` replaces the whole list.
+  - `PATCH …/kubernetes/{id} {token}` (`roll secrets kubernetes-clusters replace ID`, the token on
+    stdin) replaces the admin token in place, before the old one expires: the API server's
+    discovery takes it first. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
   - A cluster registered before allowlists (`namespaces: null`) still reaches any namespace,
     cluster-wide too, so the deploys that use it keep working; health flags it
     (`kubernetes_unscoped`) until a project admin sets its namespaces, which also sets
@@ -4071,7 +4115,10 @@ TLS certificates for services (mTLS between them), with no CA to run.
   years. The key is sealed with the project's data key, bound to the CA, and never leaves roll; the
   certificate (`GET …/cas`, `roll secrets cas cert NAME`) is what clients trust. It carries name
   constraints: only its domains, and IP addresses only where allowed (otherwise excluded), so a
-  client that trusts it trusts nothing else.
+  client that trusts it trusts nothing else. A domain is one of the project's own, never a
+  top-level domain or a public suffix (`com`, `co.uk`, `github.io`: 400, as an SSH CA's
+  `host_domains`): a CA for `com` would sign `github.com` for whoever installs it. A restore asks
+  the same of each CA in the backup.
 - The link kind `pki` has `certificate`, `private_key`, `ca` and `ca_chain` (one credential, PEM; `ca_chain`
   is the issuing CA's certificate and every one above it up to the root), with the
   certificate's names in `options.names` (a list, or comma-separated; the dashboard's Link dialog
@@ -4649,7 +4696,11 @@ the names with dns-01, renews them, and keys link to the result.
   maker. A workload identity's login can't replace it (400: a registration's credential is replaced
   by a person, a token or the operator), as for SaaS and outside rotators. The CA and the
   DNS provider never change in place: a new one is another registration. `DELETE` is refused while a
-  key links to it. Its certificates stay valid until they end.
+  key links to it, and while a leak's revocation of one of its certificates is held for an admin
+  (409 `in_use`, naming the serial): only `…/revoke` on the registration sends a held one, so
+  deleting it first would leave a leaked, publicly trusted certificate valid at the CA. Send it,
+  then delete. Its certificates stay valid until they end; a revocation the CA hasn't taken yet
+  (`pending`) is still retried after the delete.
 - **Never answered or logged:** the DNS credential, the EAB key, the account's key and the
   certificate's private key. The list shows the CA, names, the DNS provider (and Route 53's
   `aws_role` or RFC 2136's `rfc2136`), status, serial and dates, and the renewal caps: `renewals_asked` in the last 7 days
@@ -5369,10 +5420,12 @@ anything is issued (no role made, no lease kept for a deploy that's refused). It
   preview's environment as `app:<service>` gets its overrides and the unprotected rest, never
   production's values. Its digest leaves the protected base out the same way.
 - **Over HTTP** (another node or process): `POST …/environments/{env}/resolve`
-  `{"path": "/", "consumer": "app:<service>", "seal_to": "<X25519 public key>", "seal_version": 2}`.
-  With `seal_to` the answer is one `roll-seal-v1` box (the same box as docs/code/agents.md,
-  "Endpoints"), so the values are never in the clear outside the process that holds the private
-  key. Its associated data, also the answer's `context`:
+  `{"path": "/", "consumer": "app:<service>", "seal_to": "<seal key>", "seal_version": 2}`.
+  With `seal_to` the answer is one sealed box ("Sealed boxes", below: `roll-seal-v1` to an X25519
+  key, `roll-seal-v2-p256` to a P-256 key, the same boxes as docs/code/agents.md, "Endpoints"), so
+  the values are never in the clear outside the process that holds the private key. The key is
+  checked before anything is read: neither format's is a 400, and so is an X25519 key in a FIPS
+  build ("A FIPS build"). Its associated data, also the answer's `context`:
   - `seal_version` 2: `roll-secrets:v2:<project>:<env>:<folder>:<consumer>`, the folder in its one
     spelling (`/`, or `/api` for `/api/`), so a box for one folder doesn't open as another. No
     version 1 context starts `roll-secrets:v2:` (projects are `prj_…`).
@@ -5380,7 +5433,46 @@ anything is issued (no role made, no lease kept for a deploy that's refused). It
     names no folder.
 
   `seal_version` without `seal_to` is a 400. Without `seal_to` the answer is plain JSON over the
-  internal API.
+  internal API. (`seal_version` names the context's layout; a box's own `v` names its format.)
+
+### Sealed boxes
+
+Everything roll seals to a key someone else holds is one of two boxes (`crates/roll-seal`, the
+one implementation in Rust; each runtime client and the dashboard have their own, checked against
+the same vectors): sealed resolves, backups (`roll secrets keygen`), signed syncs, secret
+requests' answers, and the agents' keys sealed to a daemon, a CI runner or a pool host. Which one
+is the recipient's key's choice, by its length; a box's `v` says which it is, compared whole (a
+`u8` on the server: `4294967297` isn't anything).
+
+| | `roll-seal-v1` | `roll-seal-v2-p256` |
+| --- | --- | --- |
+| `v` | `1` | `2` |
+| Recipient's key | X25519, 32 bytes (43 base64url characters) | P-256, the 65-byte uncompressed SEC1 point `04 ‖ x ‖ y` (87 characters) |
+| Key agreement | X25519 with a fresh key pair (an all-zero secret is refused) | ECDH on P-256 with a fresh key pair; the secret is the shared point's x-coordinate (32 bytes) |
+| Key | HKDF-SHA256, salt `epk ‖ recipient` (64 bytes), info `roll-seal-v1`, 32 bytes | HKDF-SHA256, salt `epk ‖ recipient` (130 bytes), info `roll-seal-v2-p256`, 32 bytes |
+| Cipher | AES-256-GCM, a random 12-byte nonce, the context as associated data | the same |
+| In a FIPS build of rolld or roll | refused: sealing to, opening and making an X25519 key | the only box, on aws-lc's FIPS 140-3 module |
+
+Both are `{"v", "epk", "nonce", "ct"}` in JSON, each field base64url without padding, `ct` the
+ciphertext with its 16-byte tag; `epk` is the sender's ephemeral public key in the recipient's
+format. The associated data (the context) is whatever the use binds, unchanged by the format: a
+sealed resolve's is project, environment, folder and consumer (above), a backup's its project, an
+endpoint key's its endpoint. A box opens only with a key of its own format: a `v: 2` box never
+opens with an X25519 key of the same 32 secret bytes, nor a `v: 1` box with a P-256 one.
+
+- **Who chooses.** The key does. A client makes a P-256 key when asked, through an option named
+  `p256` in each one (`generateKeyPair({ p256: true })`, `GenerateKey(KeyOptions{P256: true})`,
+  `generate_key(p256=True)`, `SealKey.generate(true)`, `SealKey.Generate(p256: true)`,
+  `generate_key(p256: true)`), and X25519 otherwise, since a server from before v2 refuses a 65-byte
+  key. A FIPS build of rolld makes P-256 keys where it makes them itself (a secret request's key)
+  and `roll secrets keygen` makes one with `--p256` or in a FIPS build of roll. A daemon's seal key
+  is X25519 unless its config.toml says `[seal] p256 = true` (docs/code/agents.md, "Endpoints").
+- **The ordinary build** seals and opens both, v2 through aws-lc-rs as a FIPS build does (the
+  module only in a FIPS build), v1 as before.
+- **Vectors.** `sdk/testdata/seal-v2-p256.json` is a v2 box `@roll/secrets` sealed to the P-256
+  key whose secret is the bytes 1..32: roll-seal, and each of the six clients' suites, open it,
+  and refuse it for another folder, as `v: 1`, and with an X25519 key. Each suite's v1 vectors are
+  unchanged. `agents-seal.test.ts` pins a v2 box from a fixed ephemeral key that agent-host opens.
 
 ### roll search's inference endpoints
 
@@ -9135,7 +9227,7 @@ in its own audit row: one per change, never one per key, so a bulk write of 40 k
 backup), `answer` (a secret request answered), `request` (a change request applied), `promote`,
 `rollback`, `rotation`, or `rename` (references to a renamed environment rewritten). A change across
 folders (a batch whose operations name their own folders, or its rollback) is recorded at path `/`, and its event names its keys by
-folder (`folders: {"/app": ["DB_URL"], "/db": ["X"]}`, names only): a reader of any one of those
+folder (`folders: {"/dashboard": ["DB_URL"], "/db": ["X"]}`, names only): a reader of any one of those
 folders sees it, trimmed to the folders it may read and their keys (`keys`, `deleted`, `versions`,
 `folders`), so it never learns a key's name in a folder it can't read. Live and dynamic
 links store no value, so a resource's own credential changing is no `secret.changed` (a live link's
@@ -9424,7 +9516,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?, expect?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written; with `expect` (each reviewed key's `source_stamp`, by key), 409 `stale` (naming the keys) when the source moved since the plan |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
@@ -9518,7 +9610,7 @@ isn't in the workspace is 404.
 | `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential`, `aws_role` or `rfc2136`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
 | `POST /public-certs/{id}/renew` | | 202 `PublicCert` (`write`; ordered in the background, linked keys rotate once it's issued); 429 `rate_limited` past one an hour or three a week, saying when |
 | `POST /public-certs/{id}/revoke` | `{serial?, reason?}` | `PublicCert` (`admin`; `serial` `current`, the default, also orders a replacement, or `previous`; `reason` RFC 5280's, default `unspecified`); 502 when the CA refused (pending: roll asks again) |
-| `DELETE /public-certs/{id}` | | 204; 409 while a key links to it (`admin`) |
+| `DELETE /public-certs/{id}` | | 204; 409 while a key links to it, or while a leak's revocation of one of its certificates is held for an admin (`in_use`, naming the serial: `POST …/revoke` sends it) (`admin`) |
 | `GET /outside-databases` | | `OutsideDatabase[]` (`read` on the project; never the URL) |
 | `POST /outside-databases` | `{name, url, roles?: [a, b], group?, ca?, gateway?}` | 201 `OutsideDatabase` (`admin`; connects and checks the roles first: 400 with the server's reason) |
 | `DELETE /outside-databases/{id}` | | 204; 409 while a key links to it or a retired password waits (`admin`) |
@@ -9526,12 +9618,15 @@ isn't in the workspace is 404.
 | `POST /outside-databases/{id}/rotate-admin` | | `OutsideDatabase` (`admin`; 400 when the server refuses, 409 while another rotation runs, 502 when the new password was kept but doesn't log in) |
 | `GET /directories` | | `Directory[]` (`read` on the project; never the bind password) |
 | `POST /directories` | `{name, url, bind_dn, bind_password, flavor: "openldap" \| "active_directory", user_base_dn?, managed_accounts?: [dn, dn?], groups?: [dn], ca?, gateway?}` | 201 `Directory` (`admin`; binds once and finds the accounts, groups and base first: 400 with the server's reason) |
+| `PATCH /directories/{id}` | `{bind_password}` | `Directory` (`admin`; binds with it and finds the accounts, groups and base first: a refused one is a 400 that changes nothing; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /directories/{id}` | | 204; 409 while a key links to it, or a retired password or a dynamic user waits (`admin`) |
 | `GET /snowflake-accounts` | | `SnowflakeAccount[]` (`read` on the project; never the admin key, only its fingerprint) |
 | `POST /snowflake-accounts` | `{name, account, privatelink?, admin_user, admin_role?, admin_private_key, auth?: "key_pair" \| "password", managed_user?, roles?: [role]}` | 201 `SnowflakeAccount` (`admin`; signs in once and finds the managed user and the roles first: 400 with Snowflake's reason) |
+| `PATCH /snowflake-accounts/{id}` | `{admin_private_key}` | `SnowflakeAccount` (`admin`; signs in with it and finds the managed user and the roles first: a refused one is a 400 that changes nothing; `admin_key_fp` is the new key's; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /snowflake-accounts/{id}` | | 204; 409 while a key links to it, or a retired key or a dynamic user waits (`admin`) |
 | `GET /atlas-projects` | | `AtlasProject[]` (`read` on the project; the client id, never the secret) |
 | `POST /atlas-projects` | `{name, group_id, client_id, client_secret, managed_users?: [a, b], roles?: ["role@db"]}` | 201 `AtlasProject` (`admin`; takes a token and finds the managed users first: 400 with Atlas's status and error code) |
+| `PATCH /atlas-projects/{id}` | `{client_secret}` | `AtlasProject` (`admin`; a new secret of the same service account: takes a token with it and finds the managed users first, a refused one is a 400 that changes nothing; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /atlas-projects/{id}` | | 204; 409 while a key links to it, or a retired password or a dynamic user waits (`admin`) |
 | `GET /gateways` | | `Gateway[]` (`read` on the project), each with its link's status |
 | `POST /gateways` | `{name, token?: false}` | 201 `{gateway: Gateway, token?: "rlt_…"}` (`admin`; the token is shown once, and made only for a person or the operator) |
@@ -9542,10 +9637,11 @@ isn't in the workspace is 404.
 | `DELETE /cloud-accounts/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /kubernetes` | | `KubernetesCluster[]` (`read` on the project; never the token or the CA) |
 | `POST /kubernetes` | `{name, api_url, ca_pem?, token, namespaces, cluster_wide?}` | 201 `KubernetesCluster` (`admin`; calls `GET /api` with the token first: 400 with the host and status) |
-| `PATCH /kubernetes/{id}` | `{namespaces?, cluster_wide?}` | `KubernetesCluster` (`admin`; one registered before allowlists needs `namespaces`, and its `cluster_wide` is then `false` unless given) |
+| `PATCH /kubernetes/{id}` | `{namespaces?, cluster_wide?, token?}` | `KubernetesCluster` (`admin`; one registered before allowlists needs `namespaces`, and its `cluster_wide` is then `false` unless given; a new admin `token` is checked with the API server first, a refused one is a 400 that changes nothing, and it makes the caller the cluster's `created_by`, as for `PATCH /saas/{id}`; never the token) |
 | `DELETE /kubernetes/{id}` | | 204; 409 while a key links to it or a lease is live (`admin`) |
 | `GET /github-apps` | | `GitHubApp[]` (`read` on the project; never the key) |
 | `POST /github-apps` | `{name, app_id, installation_id, private_key, repositories, permissions, api_base?}` | 201 `GitHubApp` (`admin`; gets and revokes a token first: 400 with GitHub's reason) |
+| `PATCH /github-apps/{id}` | `{private_key}` | `GitHubApp` (`admin`; gets and revokes a token for the App's ceiling with it first: a refused one is a 400 that changes nothing; tokens already out keep working until they end; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /github-apps/{id}` | | 204; 409 while a key links to it or a lease holds a token (`admin`) |
 | `GET /v1/secrets/oidc/.well-known/openid-configuration` | | roll's issuer's discovery document (public) |
 | `GET /v1/secrets/oidc/jwks` | | roll's issuer's public keys (public; served without clouds too, for the audit log's legacy digests): the key signing, the next one before it signs, the one it replaced until that one's tokens expire |
@@ -9715,7 +9811,7 @@ type Compare = { from: string; to: string; path: string; rows: { key: string; st
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; may_review: boolean /* the caller may approve or reject it now, on their standing role */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
-type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */; source_stamp: string /* the source key as the plan saw it: back in `expect` */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

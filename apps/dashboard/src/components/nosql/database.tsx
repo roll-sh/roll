@@ -1,5 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ProjectCrumb } from "@/components/workspace/project-crumb";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, GitBranch, Moon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
@@ -40,19 +41,8 @@ function useDatabase(id: string) {
     }
   }, [id]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
   const db = all?.find((d) => d.id === id || d.name === id) ?? null;
   return { info, all, db, offline, refresh };
@@ -121,7 +111,7 @@ export function NosqlDatabase({ id }: { id: string }) {
   const crumb = (
     <>
       <ProjectCrumb kind="nosql" refId={id} />
-      <Link href="/app/nosql" className="text-muted hover:text-fg">
+      <Link href="/dashboard/nosql" className="text-muted hover:text-fg">
         NoSQL
       </Link>{" "}
       <span className="text-subtle">/</span> {db?.name ?? id}
@@ -150,7 +140,7 @@ export function NosqlDatabase({ id }: { id: string }) {
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No NoSQL database {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted or expired, or the link is wrong.</p>
-          <Link href="/app/nosql" className={btn}>
+          <Link href="/dashboard/nosql" className={btn}>
             <ArrowLeft className="size-3.5" /> All NoSQL databases
           </Link>
         </EmptyPanel>
@@ -196,7 +186,7 @@ export function NosqlDatabase({ id }: { id: string }) {
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
                   <GitBranch className="size-3.5" /> branch of{" "}
                   {parent ? (
-                    <Link href={`/app/nosql/${parent.id}`} className="text-accent hover:underline">
+                    <Link href={`/dashboard/nosql/${parent.id}`} className="text-accent hover:underline">
                       {parent.name}
                     </Link>
                   ) : (
@@ -255,7 +245,7 @@ export function NosqlDatabase({ id }: { id: string }) {
             info={info}
             busy={busy}
             run={run}
-            onDeleted={() => navigate({ href: "/app/nosql" })}
+            onDeleted={() => navigate({ href: "/dashboard/nosql" })}
           />
         )}
         {tab === "branches" && <BranchesTab key={db.id} db={db} all={all} busy={busy} run={run} />}

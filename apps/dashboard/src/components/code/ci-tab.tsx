@@ -1,5 +1,6 @@
 import { ArrowLeft, ArrowRight, X } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { shown } from "@/lib/shown";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
 import { codeApi, type CiUsage, type Run, type RunList, type UsageAmounts } from "@/lib/code-api";
@@ -83,6 +84,7 @@ export function RunsTab({ repo, list, checks, filter, now }: { repo: string; lis
     if (!live || filter.before) return;
     let alive = true;
     const t = setInterval(() => {
+      if (!shown()) return;
       codeApi
         .ciRuns(repo, { check: filter.check, status: filter.status as Run["status"], stage: filter.stage as Run["stage"], change: filter.change, limit: 50 })
         .then((r) => alive && setRuns(r), () => {});
@@ -196,7 +198,7 @@ function NoRuns({ hasChecks }: { hasChecks: boolean }) {
           : "roll CI runs the checks a repository declares in roll.toml at its root: each in a container of its own, on every change, in the merge queue and after a landing. Add one like this:"}
       </p>
       {!hasChecks && <pre className="mt-4 max-w-xl overflow-x-auto rounded-lg border border-line bg-bg px-4 py-3 font-mono text-[12px] leading-5">{EXAMPLE}</pre>}
-      <a href={DOCS} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex items-center gap-1 text-[13px] text-accent hover:underline">
+      <a href={DOCS} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex min-h-6 items-center gap-1 text-[13px] text-accent hover:underline">
         roll.toml&apos;s checks: paths, needs, secrets, sizes <ArrowRight className="size-3.5" />
       </a>
     </div>
@@ -221,19 +223,20 @@ function Amounts({ a, strong }: { a: UsageAmounts; strong?: boolean }) {
 /**
  * What an owner's CI runs cost in a month, beside the reviewer's spend on the owner's billing: per
  * repo (and per check), the provider's cost, roll's markup and the total, the same breakdown
- * sandboxes show. Says plainly when runs cost nothing because the runner has no rates.
+ * sandboxes show. Says plainly when runs cost nothing because the runner has no rates. With
+ * `repo`, that repo's alone (its settings, for its managers), its checks open.
  */
-export function CiUsagePanel({ owner }: { owner: string }) {
+export function CiUsagePanel({ owner, repo }: { owner: string; repo?: string }) {
   const months = useMemo(() => recentMonths(new Date(), 12), []);
   const [month, setMonth] = useState(() => monthKey(new Date()));
   const [usage, setUsage] = useState<CiUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(repo ?? null);
 
   useEffect(() => {
     let alive = true;
     setUsage(null);
-    codeApi.ownerCiUsage(owner, month).then(
+    (repo ? codeApi.repoCiUsage(repo, month) : codeApi.ownerCiUsage(owner, month)).then(
       (u) => {
         if (!alive) return;
         setUsage(u);
@@ -244,7 +247,7 @@ export function CiUsagePanel({ owner }: { owner: string }) {
     return () => {
       alive = false;
     };
-  }, [owner, month]);
+  }, [owner, repo, month]);
 
   return (
     <section id="ci-usage" className="scroll-mt-24">

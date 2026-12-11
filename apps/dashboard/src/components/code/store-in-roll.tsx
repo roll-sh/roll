@@ -1,3 +1,4 @@
+import { copyOrSay } from "@/lib/notice";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
@@ -153,7 +154,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
           type="button"
           className={button}
           onClick={() => {
-            void copyPlain(stored.replacement).catch(() => {});
+            void copyOrSay(stored.replacement);
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           }}
@@ -167,7 +168,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
       </p>
       <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
         <Link
-          href={`/app/projects/${stored.project}/secrets?env=${encodeURIComponent(stored.environment)}&key=${encodeURIComponent(stored.key)}`}
+          href={`/dashboard/projects/${stored.project}/secrets?env=${encodeURIComponent(stored.environment)}&key=${encodeURIComponent(stored.key)}`}
           className="mr-auto text-[12px] text-accent hover:underline"
         >
           Open in roll secrets

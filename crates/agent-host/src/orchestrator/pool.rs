@@ -20,6 +20,8 @@ pub(crate) struct Pooling {
     changing: tokio::sync::Mutex<()>,
     proxy: std::sync::Mutex<Option<tokio::process::Child>>,
     pass: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    /// What streams from the org's other machines reach (`crate::pool::front`), once one came.
+    front: tokio::sync::Mutex<Option<crate::pool::front::Front>>,
 }
 
 fn unix_now() -> i64 {
@@ -343,8 +345,27 @@ impl Host {
         Ok(Reply::Ok)
     }
 
-    /// `pool.client`: the home's client key (made the first time), sealed to the home.
-    pub(crate) async fn pool_client(&self, client: &str, seal_key: &str) -> Res<Reply> {
+    /// The pool's front's port, the proxy started first when it isn't running.
+    pub(crate) async fn pool_front(&self) -> Res<u16> {
+        let port = self.pool_host()?.port;
+        {
+            let _guard = self.pool.changing.lock().await;
+            let stored = self.pool_stored()?;
+            self.pool_run(&stored).await?;
+        }
+        let mut front = self.pool.front.lock().await;
+        if let Some(f) = front.as_ref().filter(|f| f.proxy_port == port) {
+            return Ok(f.port);
+        }
+        let f = crate::pool::front::start(port).await.map_err(Fail::Internal)?;
+        let at = f.port;
+        *front = Some(f);
+        Ok(at)
+    }
+
+    /// `pool.client`: the home's client key (made the first time), sealed to the home (as
+    /// `endpoint`'s key, for a machine on the pool).
+    pub(crate) async fn pool_client(&self, client: &str, seal_key: &str, endpoint: Option<&str>) -> Res<Reply> {
         check_id("the client", client).map_err(Fail::Invalid)?;
         let _guard = self.pool.changing.lock().await;
         let mut stored = self.pool_stored()?;
@@ -361,7 +382,11 @@ impl Host {
                 key
             }
         };
-        let sealed = seal::seal_with(seal_key, &agent_proto::pool::client_context(client), &key).map_err(Fail::Invalid)?;
+        let context = match endpoint {
+            Some(e) => SealedSecret::context(e),
+            None => agent_proto::pool::client_context(client),
+        };
+        let sealed = seal::seal_with(seal_key, &context, &key).map_err(Fail::Invalid)?;
         let cfg = self.pool_host()?;
         Ok(Reply::PoolClient(PoolClientKey { client: client.to_string(), sealed, url: cfg.url.clone(), local_url: self.local_url()? }))
     }
@@ -391,6 +416,7 @@ impl Host {
         if let Some(pass) = self.pool.pass.lock().unwrap().take() {
             pass.abort();
         }
+        self.pool.front.lock().await.take();
         let child = self.pool.proxy.lock().unwrap().take();
         if let Some(mut child) = child {
             let _ = child.kill().await;

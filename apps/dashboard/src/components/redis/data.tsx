@@ -1,3 +1,4 @@
+import { confirmAction } from "@/components/confirm-dialog";
 import { HorizonMark } from "@roll/brand";
 import { Play, RefreshCw, Search, SquareTerminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -81,6 +82,10 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
   const [scanning, setScanning] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  // Keys added here: kept at the top through a scan (one under way when it was added, or a first
+  // page of a big keyspace that doesn't hold it), and left open.
+  const made = useRef<KeyRow[]>([]);
   const autoScanned = useRef(false);
 
   const scan = useCallback(
@@ -112,11 +117,12 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
         setKeys((prev) => {
           const base = from === "0" ? [] : (prev ?? []);
           const seen = new Set(base.map((r) => r.key));
-          const merged = [...base, ...rows.filter((r) => !seen.has(r.key) && r.ttl !== -2)];
-          return merged.sort((a, b) => collator.compare(a.key, b.key));
+          const merged = [...base, ...rows.filter((r) => !seen.has(r.key) && r.ttl !== -2)].sort((a, b) => collator.compare(a.key, b.key));
+          const mine = made.current.filter((m) => !merged.some((r) => r.key === m.key));
+          return [...mine, ...merged];
         });
         setCursor(cur);
-        if (from === "0") setSelected(null);
+        if (from === "0") setSelected((sel) => (sel && made.current.some((m) => m.key === sel) ? sel : null));
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
       } finally {
@@ -175,7 +181,24 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
         <button type="submit" disabled={scanning} className={btn}>
           {scanning ? <span className="shimmer">Scanning…</span> : "Scan"}
         </button>
+        <button type="button" onClick={() => setAdding((a) => !a)} aria-expanded={adding} className={btn}>
+          New key
+        </button>
       </form>
+      {adding && (
+        <NewKey
+          api={api}
+          onCancel={() => setAdding(false)}
+          onMade={(key, ttl) => {
+            setAdding(false);
+            // At the top of the list and open: a rescan's first page may not hold it (a big keyspace).
+            const row: KeyRow = { key, type: "string", ttl, size: null };
+            made.current = [row, ...made.current.filter((m) => m.key !== key)];
+            setKeys((ks) => [row, ...(ks ?? []).filter((k) => k.key !== key)]);
+            setSelected(key);
+          }}
+        />
+      )}
 
       {err && <p className="rise border-b border-line px-5 py-3 font-mono text-[12px] text-danger">{err}</p>}
 
@@ -196,7 +219,8 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
         <div className="grid min-h-80 lg:grid-cols-5">
           <div className="min-w-0 border-line lg:col-span-2 lg:border-r">
             {keys.length === 0 ? (
-              <p className="px-5 py-6 text-[13px] text-muted">No keys match.</p>
+              // A scan cut short (50 rounds, the cursor still open) hasn't seen every key yet.
+              <p className="px-5 py-6 text-[13px] text-muted">{cursor !== "0" ? "None in the keys scanned so far." : "No keys match."}</p>
             ) : (
               <ul className="max-h-[32rem] overflow-y-auto">
                 {keys.map((k) => (
@@ -222,7 +246,7 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
             {cursor !== "0" && (
               <div className="px-5 py-3">
                 <button onClick={() => scan(cursor)} disabled={scanning} className={btn}>
-                  {scanning ? <span className="shimmer">Scanning…</span> : "Load more keys"}
+                  {scanning ? <span className="shimmer">Scanning…</span> : keys.length === 0 ? "Scan further" : "Load more keys"}
                 </button>
               </div>
             )}
@@ -246,6 +270,54 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
         </div>
       )}
     </Panel>
+  );
+}
+
+/** A new string key (Upstash's Add key): never over one that's there (`SET … NX`), with an expiry if asked. */
+function NewKey({ api, onCancel, onMade }: { api: Api; onCancel: () => void; onMade: (key: string, ttlMs: number) => void }) {
+  const [key, setKey] = useState("");
+  const [value, setValue] = useState("");
+  const [ttl, setTtl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const seconds = Number(ttl);
+  const ok = key.trim() !== "" && (ttl === "" || (Number.isInteger(seconds) && seconds > 0));
+  return (
+    <form
+      className="rise grid gap-2 border-b border-line px-5 py-3 sm:grid-cols-[1fr_2fr_auto_auto]"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!ok) return;
+        setBusy(true);
+        setErr(null);
+        try {
+          const r = fail(await api.run(["SET", key, value, "NX", ...(ttl ? ["EX", String(seconds)] : [])]));
+          if (!r || r.t === "nil") setErr(`${key} is there already: open it to change it.`);
+          else onMade(key, ttl ? seconds * 1000 : -1);
+        } catch (e) {
+          setErr(e instanceof Error ? e.message : String(e));
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <input value={key} onChange={(e) => setKey(e.target.value)} placeholder="key" aria-label="New key's name" autoFocus spellCheck={false} className={`${input} font-mono text-[12px]`} />
+      <input value={value} onChange={(e) => setValue(e.target.value)} placeholder="value (a string)" aria-label="New key's value" spellCheck={false} className={`${input} font-mono text-[12px]`} />
+      <input value={ttl} onChange={(e) => setTtl(e.target.value.replace(/\D/g, ""))} placeholder="expiry, s" aria-label="New key's expiry in seconds" inputMode="numeric" className={`${input} w-24 font-mono text-[12px]`} />
+      <span className="flex items-center gap-2">
+        <button type="submit" disabled={busy || !ok} className={primary}>
+          {busy ? "Adding…" : "Add"}
+        </button>
+        <button type="button" onClick={onCancel} className="text-[12px] text-subtle hover:text-fg">
+          Cancel
+        </button>
+      </span>
+      {err && (
+        <p role="alert" className="text-[12px] text-danger sm:col-span-4">
+          {err}
+        </p>
+      )}
+    </form>
   );
 }
 
@@ -395,6 +467,23 @@ function KeyValue({
   const [raw, setRaw] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const { copied, copy } = useCopy();
+  // A string's value edited in place (Upstash's Data Browser), its expiry kept; any key's expiry set or removed.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [expiry, setExpiry] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const write = async (args: string[], after: () => void) => {
+    setSaving(true);
+    setErr(null);
+    try {
+      fail(await api.run(args));
+      after();
+      await load(null);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const load = useCallback(
     async (from: string | null) => {
@@ -442,6 +531,16 @@ function KeyValue({
         <p className="flex flex-wrap gap-x-3 font-mono text-[11px] text-subtle">
           <span>{row.type}</span>
           <span>{ttl === -2 ? "expired" : ttl < 0 ? "no expiry" : `expires in ${formatTtl(ttl)}`}</span>
+          {ttl !== -2 && expiry === null && (
+            <button type="button" onClick={() => setExpiry(ttl > 0 ? String(Math.ceil(ttl / 1000)) : "")} className="text-accent hover:underline">
+              {ttl < 0 ? "Set expiry" : "Change"}
+            </button>
+          )}
+          {ttl >= 0 && expiry === null && (
+            <button type="button" disabled={saving} onClick={() => void write(["PERSIST", row.key], () => {})} className="text-subtle hover:text-fg">
+              Remove expiry
+            </button>
+          )}
           {row.size != null && <span>{formatBytes(row.size)} in memory</span>}
           {page && page.kind !== "unknown" && (
             <span>
@@ -451,6 +550,26 @@ function KeyValue({
             </span>
           )}
         </p>
+        {expiry !== null && (
+          <form
+            className="flex flex-wrap items-center gap-2 text-[12px]"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const n = Number(expiry);
+              if (Number.isInteger(n) && n > 0) void write(["EXPIRE", row.key, String(n)], () => setExpiry(null));
+            }}
+          >
+            <span className="text-subtle">Expires in</span>
+            <input value={expiry} onChange={(e) => setExpiry(e.target.value.replace(/\D/g, ""))} inputMode="numeric" autoFocus aria-label="Expires in seconds" className={`${input} h-7 w-24 font-mono text-[12px]`} />
+            <span className="text-subtle">seconds</span>
+            <button type="submit" disabled={saving || !(Number(expiry) > 0)} className={btn}>
+              Save
+            </button>
+            <button type="button" onClick={() => setExpiry(null)} className="text-subtle hover:text-fg">
+              Cancel
+            </button>
+          </form>
+        )}
         {confirmDelete && (
           <div className="rise flex flex-wrap items-center gap-2 rounded-lg border border-danger/40 bg-danger/5 px-3 py-2 text-[12px]">
             <span className="flex-1 text-muted">Delete this key? This can&apos;t be undone.</span>
@@ -478,13 +597,39 @@ function KeyValue({
           loading && (
             <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading value…" /></div>
           )
+        ) : page.kind === "text" && editing !== null ? (
+          <form
+            className="space-y-2 px-5 py-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void write(["SET", row.key, editing, "KEEPTTL"], () => setEditing(null));
+            }}
+          >
+            <textarea value={editing} onChange={(e) => setEditing(e.target.value)} rows={Math.min(18, Math.max(4, editing.split("\n").length + 1))} spellCheck={false} autoFocus aria-label="Value" className={`${input} block w-full resize-y font-mono text-[12px] leading-relaxed`} />
+            <div className="flex items-center gap-2">
+              <button type="submit" disabled={saving} className={primary}>
+                {saving ? "Saving…" : "Save"}
+              </button>
+              <button type="button" onClick={() => setEditing(null)} className="text-[12px] text-subtle hover:text-fg">
+                Cancel
+              </button>
+              <span className="text-[11px] text-subtle">Its expiry stays as it is.</span>
+            </div>
+          </form>
         ) : page.kind === "text" ? (
           <div>
-            {page.json && (
-              <div className="flex justify-end px-5 pt-2">
-                <button onClick={() => setRaw((r) => !r)} className="text-[11px] text-subtle hover:text-fg">
-                  {raw ? "Format JSON" : "Raw"}
-                </button>
+            {(page.json || (row.type === "string" && page.total <= page.text.length)) && (
+              <div className="flex justify-end gap-3 px-5 pt-2">
+                {row.type === "string" && page.total <= page.text.length && (
+                  <button onClick={() => setEditing(page.text)} className="text-[11px] text-subtle hover:text-fg">
+                    Edit
+                  </button>
+                )}
+                {page.json && (
+                  <button onClick={() => setRaw((r) => !r)} className="text-[11px] text-subtle hover:text-fg">
+                    {raw ? "Format JSON" : "Raw"}
+                  </button>
+                )}
               </div>
             )}
             <pre className="max-h-[28rem] overflow-auto px-5 py-3 font-mono text-[12px] leading-relaxed break-all whitespace-pre-wrap">
@@ -624,6 +769,12 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
       args = splitArgs(l);
     } catch (e) {
       setEntries((es) => [...es, { id: n, line: l, error: e instanceof Error ? e.message : String(e), ms: 0 }]);
+      return;
+    }
+    // Every key at once can't be taken back: asked first (Upstash's console asks too).
+    const verb = args[0]?.toUpperCase();
+    if ((verb === "FLUSHALL" || verb === "FLUSHDB") && !(await confirmAction(`Run ${verb}? Every key ${verb === "FLUSHALL" ? "in every database" : "in this database"} is deleted, and it can't be undone.`, { action: "Run", danger: true }))) {
+      setLine(l);
       return;
     }
     if (STREAMING.has(args[0]?.toUpperCase())) {

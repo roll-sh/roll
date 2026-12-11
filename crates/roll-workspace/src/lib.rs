@@ -24,10 +24,12 @@ pub mod events;
 pub mod groups;
 pub mod members;
 pub mod orgs;
+pub mod shortcuts;
 
 pub use events::{EventPage, EventsQuery, FeedEvent};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
+pub use shortcuts::{Shortcut, ShortcutOrg};
 pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 
 use code_sql::{Db, OptionalExtension, Target, params};
@@ -334,6 +336,7 @@ impl Workspace {
         db.ensure_schema(groups::SCHEMA)?;
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(orgs::SCHEMA)?;
+        db.ensure_schema(shortcuts::SCHEMA)?;
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;

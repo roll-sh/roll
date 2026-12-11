@@ -138,12 +138,39 @@ export async function readCommits(code: CodeApi, repo: string, rev: string, path
   return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor })), now: nowSeconds() };
 }
 
+/** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */
+export const BRANCHES_READ = 60;
+
+/** A repo's branches and tags (GitHub's Branches and Tags), each with its latest changeset when it's among the first BRANCHES_READ. */
+export async function readBranches(code: CodeApi, repo: string) {
+  const refs = await orNull(code.refs(repo));
+  if (!refs) return { refs: null, now: nowSeconds() };
+  const latest = new Map<string, ChangesetSummary | null>();
+  const queue = refs.slice(0, BRANCHES_READ);
+  await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) latest.set(r.name, (await orNull(code.log(repo, { rev: r.name, limit: 1 })))?.items[0] ?? null);
+    }),
+  );
+  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), now: nowSeconds() };
+}
+
 export async function readChangeset(code: CodeApi, repo: string, id: string) {
   return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
 }
 
-export async function readChanges(code: CodeApi, repo: string) {
-  return { changes: (await orNull(code.changes(repo))) ?? [], now: nowSeconds() };
+/** The pull request list's tabs: which states each asks the server for. */
+export type ChangeTab = "open" | "landed" | "closed" | "all";
+const TAB_STATES: Record<ChangeTab, string | undefined> = { open: "open,queued,conflict", landed: "landed", closed: "closed", all: undefined };
+/** What one ask returns at most (roll code's list): a tab that reaches it says it shows the newest. */
+export const CHANGES_PAGE = 200;
+
+/** A tab's pull requests, a page at a time, asked of the server by state (the newest 200 of every
+ *  state, filtered here, left an older open one out of Open) and by title (`q`). `capped`: there
+ *  may be more, the next page is `before` the last one's number. */
+export async function readChanges(code: CodeApi, repo: string, tab: ChangeTab = "open", page: { before?: number; q?: string } = {}) {
+  const changes = (await orNull(code.changes(repo, TAB_STATES[tab], page))) ?? [];
+  return { changes, capped: changes.length >= CHANGES_PAGE, now: nowSeconds() };
 }
 
 export async function readChange(code: CodeApi, repo: string, number: string) {

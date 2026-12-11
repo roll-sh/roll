@@ -44,6 +44,7 @@ vi.mock("@/lib/access-api", async (orig) => ({
     tighten: async () => ({ since: 0, days: 30, used: [{ product: "postgres", action: "read", resource: "prj_billing", count: 12, last_at: 0 }], rules: narrowed, from: grant.rules, narrower: true }),
     applyTighten: (id: string, from: unknown) => update(id, from),
     forget: (id: string, approval: string) => forget(id, approval),
+    policy: async () => null,
   },
 }));
 vi.mock("@/lib/workspace-resources", () => ({
@@ -63,7 +64,7 @@ describe("the token page", () => {
     expect(await screen.findByText(/DELETE \/v1\/projects\/\{id\} · prj_logs/)).toBeTruthy();
     // What an agent with it is offered over MCP.
     expect(await screen.findByText(/offered 2 tools \(1 that change things\)/)).toBeTruthy();
-    expect(screen.getByRole("link", { name: "All of its requests" }).getAttribute("href")).toBe("/app/access/audit?grant=tok_1");
+    expect(screen.getByRole("link", { name: "All of its requests" }).getAttribute("href")).toBe("/dashboard/access/audit?grant=tok_1");
     await userEvent.click(screen.getByRole("button", { name: "Take back" }));
     await waitFor(() => expect(forget).toHaveBeenCalledWith("tok_1", "apr_9"));
     await userEvent.click(screen.getByRole("button", { name: "Revoke" }));

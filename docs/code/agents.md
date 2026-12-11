@@ -16,7 +16,7 @@ sidebar app.
 ## Shape
 
 ```
- browser (dashboard /app/agents)          roll agent (daemon, on each machine or sandbox)
+ browser (dashboard /dashboard/agents)          roll agent (daemon, on each machine or sandbox)
    │  REST commands, SSE state stream             │  providers: codex app-server (JSON-RPC),
    │                                              │  claude (stream-json control protocol),
    ▼                                              │  ACP agents (JSON-RPC); worktrees, git
@@ -36,7 +36,7 @@ sidebar app.
 - **`crates/code-control/src/agents/`**: the relay and the `/v1/code/agents` API, machines and
   machine tokens, device login, sandboxes and shares.
 - **`apps/dashboard`**: the agents as a row in the sidebar's nav on every page (how many are live,
-  "New agent"), opening as a popup over the page; the same surface fills the window at `/app/agents`;
+  "New agent"), opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
   public shares at `/agents/s/<id>` (listed, to copy or revoke, in the agents settings' "Shared links") (`src/routes/agents/s/$id`, replayed by `lib/agents-replay.ts`).
 - **`apps/desktop`**: the desktop app (Electron): roll in a main window and the canvas in its own
   Agents window, plus this machine's daemon, a tray and notifications (see "Desktop app").
@@ -213,7 +213,21 @@ relay  → daemon  command {id, by, command, grant?}      by: who sent it (owner
                                                         ("Agents in roll code")
 daemon → relay   reply {id, result}                     exactly one per command id
 relay ↔ daemon   ping / pong                            every 20 s; 60 s silence drops the link
+relay ↔ daemon   binary: a forwarded stream's frame     docs/code/bots.md §6.3, below
 ```
+
+**Forwarded ports.** Binary frames carry streams between two machines of one owner, to one of two
+targets: the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port") and the owner's model
+gateway (docs/code/gateway.md, "Reachability"), org or person (`agent_proto::tunnel`): a kind
+byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}` or
+`{"target": "gateway"}`, at most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
+(credit back, u32), `end` (half-close) or `close` (a reason, at most 256 bytes). Each direction of
+a stream has 256 KiB of credit: a side never has more unacknowledged data out, and the relay closes
+a stream that goes past it. The relay forwards frames without reading what they carry, decides
+each `open` from what's stored, and closes a stream when either link drops. Only the relay sends
+`forward.listen {forward, target, endpoint?}` (a loopback port on the machine, kept across
+restarts; answers `forward`) and `forward.close {forward}`; the commands route refuses them, like
+`pool.*`.
 
 **The mirror's quota.** The relay keeps at most 250,000 records and 512 MB of record JSON per
 machine, and 2 GB over all of an owner's machines (`store::QUOTA`; counted from the records
@@ -822,7 +836,7 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
 
 - `roll agent login` starts a device login: `POST /v1/code/agents/login` (with the machine's
   hostname and OS) returns a `device_code` and a short `user_code`; the user opens
-  `/app/agents/connect?code=…` (signed in), which looks the login up and asks "Approve
+  `/dashboard/agents/connect?code=…` (signed in), which looks the login up and asks "Approve
   ada-mbp (macOS)?"; the CLI's poll then receives a machine token `rlm_…` and stores it in
   `~/.config/roll/agent.json` (0600). Anyone may start a login, so at most 20 wait per client
   address (an IPv6 /64; 429 past that), and when 10,000 wait in all the oldest pending one of the
@@ -834,6 +848,32 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   installs the `roll` CLI from the GitHub releases of roll-sh/roll into `~/.local/bin`, checking
   its SHA-256. Releases are built by `.github/workflows/release-cli.yml` on a `cli-v*` tag (Linux
   and macOS, x86_64 and aarch64).
+- **Connect your computer** (the Add a machine dialog) is one command to paste:
+  `curl -fsSL https://roll.sh/install.sh | sh -s -- rli_… [--api …]` (Windows:
+  `$env:ROLL_AGENT_CODE="rli_…"; irm https://roll.sh/install.ps1 | iex`, which runs the same in WSL,
+  since the daemon runs on Linux and macOS, and adds a per-user logon task that keeps that WSL
+  distribution running). Opening the dialog makes the code at once (`POST …/install-codes`): a
+  device login made already approved by the owner, for a machine id chosen then, good once for 15
+  minutes and stored as sha256 only. Only this short-lived code ever sits in shell history or `ps`,
+  never the `rlm_` token. install.sh installs roll, then `roll agent login` exchanges the code (in
+  its environment, `ROLL_AGENT_CODE`, never an argument) with one `POST login/poll` for that
+  machine and its token (kept in `agent.json` as any login), then `roll agent service install`
+  starts the agent in the background. The dialog watches the stream for the code's machine: once
+  it's online it says "<name> is connected" and opens it. A new login on a computer removes the
+  machine of its previous one from roll. The manual steps and the device code stay folded under
+  it.
+- `roll agent service install|uninstall|status` (`crates/roll-cli/src/agent/service.rs`) runs
+  `roll agent up` as a service of the user, no root: a launchd LaunchAgent
+  (`~/Library/LaunchAgents/sh.roll.agent.plist`, RunAtLoad, restarted when it fails, logs in
+  `~/Library/Logs/roll/agent.log`) or a systemd user unit (`~/.config/systemd/user/roll-agent.service`,
+  `Restart=on-failure`, enabled, with `loginctl enable-linger` asked for so it starts at boot, and a
+  note when that isn't allowed). The unit runs the binary's absolute path with only `PATH`, roll's
+  own path overrides and `ROLL_AGENT_SERVICE=1` in its environment: the token stays in
+  `agent.json`. Under it, a machine removed from roll (or replaced by another `up`) stops `up`
+  cleanly, so the service doesn't restart it again and again; at a terminal, `up` refuses while the
+  service is installed (two would take the link from each other). Installing again rewrites the
+  unit and restarts it; `roll agent logout` removes it first. Windows has no daemon: `roll agent
+  service` there says to use WSL.
 - `ROLL_AGENT_FAKE=1 roll agent up` is for tests only: the daemon offers the scripted providers
   of `agent_host::provider::fake` instead of the real ones (`pnpm test:agents`).
 - Machine tokens are stored as sha256 only, looked up on every connect (never cached), and only
@@ -1308,7 +1348,7 @@ the owner's own, set on the owner's own machines, and a sandbox is one owner's m
   An endpoint's variables are laid over the provider's config (`config.toml`, then the machine's
   settings) for its next process, and reach nothing else: not terminals, records, `hello` or
   shares. A running session keeps what it started with.
-- **Sealing** (`roll-seal-v1`): the daemon makes an X25519 key pair once (`agent.db`'s `settings`,
+- **Sealing** (`roll-seal-v1`; crates/roll-seal): the daemon makes an X25519 key pair once (`agent.db`'s `settings`,
   `seal_key`) and says the public half in `hello` (`MachineInfo.seal_key`). The browser seals the
   key in audited pure JS (`@noble/*`; a page over plain http, such as a dashboard reached over a
   tailnet by name, has no `crypto.subtle`, and older Safari has no X25519 there): a fresh X25519 pair, HKDF-SHA256 over the shared secret (salt `epk ‖
@@ -1319,6 +1359,13 @@ the owner's own, set on the owner's own machines, and a sandbox is one owner's m
   never stored on the relay. The daemon opens the box (an all-zero shared secret is refused), keeps
   the key in `agent.db`, which it keeps at mode 0600, and replies; its receipt holds only the reply.
   Debug output of a sealed box or a key never shows it.
+  **P-256** (`roll-seal-v2-p256`, docs/secrets.md "Sealed boxes"): with `[seal] p256 = true` in
+  config.toml the daemon's key is P-256 instead (made then, and kept; turning it off makes an X25519
+  key again), and `seal_key` is its 65-byte uncompressed point (87 characters). The browser, the
+  relay and `roll` seal to it with ECDH P-256 and info `roll-seal-v2-p256`, as `v: 2`. A FIPS
+  build of rolld seals only to such a key (its relay refuses an X25519 one, saying so), though the
+  browser's boxes reach either: the relay only checks their shape. The daemon isn't a FIPS build:
+  its P-256 is aws-lc, not the module.
 - **1Password** (T3's secret providers): instead of a sealed key, an endpoint may name a reference
   (`key_ref`, `op://vault/item/field`). The daemon reads it with the `op` CLI on the machine
   (30 s, its value only in memory) at start, when the endpoint is set and on each check. A reference
@@ -1399,6 +1446,62 @@ any endpoint). Everywhere a machine uses it, the dashboard says that its AI requ
 that computer (`GatewayNotice`). The gateway never holds a Claude.ai or ChatGPT login: those stay
 on each machine, as above.
 
+The gateway's card has a "…" (`components/agents/gateway/manage.tsx`, docs/code/gateway.md,
+"Managing it"): Move to… another machine or a new sandbox, Restart, Stop or Start, Settings, and
+Remove model access…, each one click. A move carries every account and key from one daemon to the
+other sealed to the new machine (`gateway.export`, `gateway.import`, which only roll's relay sends):
+the relay passes the box on without opening it, and the old machine forgets them once the new one
+took them in.
+
+### On the canvas
+
+Model access is on the canvas too (`components/agents/access.tsx`, `lib/agents-access.ts`): a card
+for each endpoint profile (and each endpoint a machine has without one), the gateway when the owner
+has one, and the org's CLIProxyAPI pool when there is one. Each card shows its kind, name and
+address, and "Runs on <machine>" when it's hosted on one of the owner's machines. The pool's card
+takes machines once an admin lets it (`pool_for: bots_and_members`): connecting one is the pool's
+join (`POST …/bots/pool/machines`; the host seals the machine's key to it, so no key is asked for,
+and `PoolNotice` says the machine's requests go out through the org's pool and its members'
+accounts), a line runs to it from each machine on it, and disconnecting is the pool's leave.
+Otherwise it says it serves the org's bots only and links to the pool's settings.
+
+- **Lines come from records.** `deriveAccess` draws a line from a machine to a card for every
+  endpoint the machine reports (`settings.endpoints`, labelled with the providers it carries), and
+  one for each gateway member or machine on the pool whose machine hasn't reported it yet (pending,
+  or failed with the error the relay kept). A machine's `roll-pool` endpoint is the pool's card. A dotted line runs from a gateway's or pool's host to its card. The dashboard
+  never draws a line from what it asked for alone. Until the machine's record says so, a connect or
+  disconnect it sent is a dashed line ("connecting…", "disconnecting…"), and after 90 s without an
+  answer it is given up with a notice. A machine card says "via <name>" for each card it goes
+  through.
+- **Connect** by dragging the port on a machine card's left edge onto a card (the access cards
+  stand in a column left of the machines), or from the card's
+  ⋯ menu ("Connect to…"). Both open a small popover offering the providers the card can serve and
+  the machine has, each one it can't serve shown with the reason. It asks for a key only when the
+  profile has no key reference and the machine has none for it. It sends what the settings send:
+  `endpoint.set` with the key sealed in the browser to that machine (`setEndpointOn`; the field is
+  emptied before anything is sent), or, for the gateway, the relay's join (its client key is sealed
+  by the gateway's computer, so no key is asked for; `GatewayNotice` is in the popover).
+- **Disconnect** from the button on a hovered line, asked once more: `endpoint.remove`, or the
+  gateway's leave. Machine settings work as before.
+- **Model access first.** A machine card whose providers need a login offers roll's gateway
+  before a sign-in (docs/code/gateway.md, "One click"): "Set up model access" when the owner has
+  none (a sandbox rented for it and every machine joined, quietly: one line while it runs, Try
+  again if it fails), "Use roll gateway on <machine>" when it has one, or "Joining…" for a new
+  sandbox `new_sandboxes` joins. "Sign in on this machine only" leads to the provider's own login.
+  Accounts come when they're wanted: the gateway's card lists your accounts per provider
+  (Connect, or Manage and "Add another"), each opening one chooser, the subscription first, then
+  an API key, then a custom endpoint. A machine that sends a provider through the gateway with
+  nothing there for it says so in one quiet line on its card ("No Claude account yet · Connect",
+  to the gateway's card), and the launcher offers "Connect <provider>" itself.
+  Machine settings › Endpoints leads the same way, with every other endpoint behind "Custom
+  endpoint".
+- **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
+  dialog on that tab), Model access (one click while there's no gateway, its settings once there
+  is one; first, the way in), a custom endpoint profile (the owner's settings with a new profile
+  open), or, last, "CLIProxyAPI pool": for an org with no pool, a sandbox rented for it and the
+  pool made there (`lib/pool-host.ts`), then its sign-ins open; with one, its settings. A person's
+  own owner is told that a pool is an org's, with a link to making one.
+
 ## Owner settings
 
 What follows the user to every device (T3's client settings that roll has a use for) is one
@@ -1452,23 +1555,22 @@ rows stay in their sections, a provider's card opens on a match inside it, and `
 ## Sandboxes
 
 A sandbox is a machine roll hosts: a container running `roll agent up` with a machine token, so it
-appears on the canvas like any other machine (`Machine.sandbox`: backend, size, status, price). It's
-the product for people who don't want to connect their own machine. Hosted, it runs on roll's own
-machine fleet (the `machines` backend): a `standard` 2 vCPU / 4 GB is $5.00 a 730-hour month running
-($0.0068 an hour), a `vm` of the same shape $12.00, at roll billing's list price with no markup,
-billed to the account of the namespace it's for (an org's, or the person's own) and held to that
-account's plan ("Billing on roll's machines" below).
-On a provider's hardware it costs what the provider charges roll, plus roll's 20% ("Metering"
-below): a `standard` on agent37 is $0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
-sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged from the
-first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
+appears on the canvas like any other machine (`Machine.sandbox`: size, status, price). It's the
+product for people who don't want to connect their own machine. Hosted, it runs on roll's own
+machine fleet (the `machines` backend) at roll billing's list price, billed to the account of the
+namespace it's for (an org's, or the person's own) and held to that account's plan ("Billing on
+roll's machines" below). A person sees one price for a size, a running hour, and what it costs
+asleep; never where it runs or what it costs roll, and an error from the backend reaches them as
+roll's own words, its detail in the server's log ("Errors" below). It runs only while its agents
+work: it sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged
+from the first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
 `code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
 - **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep,
   delete; all idempotent; `sleep` is a stop unless the backend has something that wakes faster):
   - **machines** (the hosted product, `sandbox/machines.rs`): machines on roll's own fleet through
     the machines service's API (`ROLL_MACHINES_URL`, default `https://machines.roll.sh`), the default
-    whenever `ROLL_MACHINES_API_KEY` (a tenant key, `mk_…`) is set, ahead of agent37. A machine boots
+    whenever `ROLL_MACHINES_API_KEY` (a tenant key, `mk_…`) is set. A machine boots
     `ROLL_MACHINES_IMAGE`, the image built from `deploy/agent/Dockerfile` and pinned by digest (a tag
     is refused), with its disk on `/home/roll`, public egress (the service always blocks private,
     metadata and other machines' addresses), `metadata.roll_sandbox` = roll's id, the size
@@ -1487,12 +1589,12 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     `account_suspended`, 402) is a plan limit ("Billing on roll's machines"). The key goes only to
     the service, never into `Debug`, a log or an error; every call has timeouts, follows no
     redirects and reads a bounded body. Tests use a mock service.
-    - The image: nothing in this repository publishes it yet. Build `deploy/agent/Dockerfile` for
-      the fleet's architecture (linux/amd64), push it where the fleet pulls from (e.g.
-      `ghcr.io/roll-sh/agent`), and set `ROLL_MACHINES_IMAGE=ghcr.io/roll-sh/agent@sha256:<digest>`
-      with the digest the push printed (`docker buildx build --platform linux/amd64 -f
-      deploy/agent/Dockerfile -t ghcr.io/roll-sh/agent:<tag> --push .`, then `docker buildx
-      imagetools inspect ghcr.io/roll-sh/agent:<tag>`). A new image is a new digest and a config
+    - The image: `.github/workflows/agent-image.yml` builds `deploy/agent/Dockerfile` for the
+      fleet's architecture (linux/amd64) and pushes it to roll cloud's public ECR repository
+      (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on a
+      change to `deploy/agent/` and by hand (`gh workflow run agent-image.yml`); its summary
+      prints `MachinesImage=public.ecr.aws/<alias>/roll-agent@sha256:<digest>`, the value for the
+      stack's `MachinesImage` (`ROLL_MACHINES_IMAGE`). A new image is a new digest and a config
       change; machines already made keep theirs.
     - **Tiers**: a size is `shared` (gVisor, a shared kernel; every backend) or `vm` (a microVM with
       its own kernel, so Docker runs natively; this backend only). With it the default sizes are
@@ -1501,14 +1603,6 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
       (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
       So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
       docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
-  - **agent37** (the hosted product before roll's machines): agent37 instances (gVisor) on their Sandbox API, created from a
-    workspace template made from our image (`ROLL_AGENT37_TEMPLATE`), `auto_sleep` off, the env in
-    the instance's write-only `env`, `metadata.roll_sandbox` = roll's id. The key
-    (`ROLL_AGENT37_API_KEY`) is sent only to agent37 and never logged or returned. Every call has
-    timeouts, follows no redirects and reads a bounded body. Tests use a mock agent37. Finding
-    roll's instances reads `GET /v1/instances` once: it has no pagination or filters and returns
-    every instance of the workspace, and a workspace holds at most 200 (agent37's instance
-    limits), so one read (capped at 16 MiB) is complete.
   - **docker** (self-hosted and development): the `docker` CLI; no new privileges, every capability
     dropped, memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
@@ -1524,7 +1618,7 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     - Disk: Docker's local volume driver can't cap the home volume, so `disk_gb` isn't enforced
       there. `ROLL_SANDBOX_DOCKER_DISK_LIMIT=1` caps each container's writable layer
       (`--storage-opt size=<disk_gb>G`) on storage drivers that support it (overlay2 on xfs with
-      `pquota`, btrfs, zfs). agent37 enforces the size's disk itself.
+      `pquota`, btrfs, zfs). machines enforce the size's disk themselves.
   - **fargate** (roll cloud's fleet, `ROLL_SANDBOX_BACKEND=fargate` with `ROLL_CODE_RUNNER=fargate`;
     `code-preview/src/sandbox.rs`): a running sandbox is one Fargate task of the stack's sandbox
     template named `roll-sbx-<id>`, with a task role that has no permissions, in the isolated
@@ -1536,7 +1630,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     a sleep loses it (provider logins, `agent.db`); an EFS access point per sandbox would keep it.
 - **The image** is `deploy/agent/Dockerfile`: the non-root user `roll`, the `roll` CLI built from
   this repository, git, node, ripgrep, and the codex and claude CLIs at pinned versions,
-  `IS_SANDBOX=1`. Its command is `roll agent up`, which, with no login file, takes the machine token
+  `IS_SANDBOX=1`, and a pinned CLIProxyAPI release for hosting an org's pool, named by
+  `ROLL_AGENT_POOL=/etc/roll/pool.toml` (docs/code/bots.md §8.6, "The pool"). Its command is `roll agent up`, which, with no login file, takes the machine token
   from `ROLL_AGENT_TOKEN` (and `ROLL_API_URL`, `ROLL_AGENT_MACHINE`, `ROLL_AGENT_OWNER`,
   `ROLL_AGENT_NAME`) and starts again without those variables, so neither the providers and
   terminals it starts nor its own `/proc/<pid>/environ` (which unsetting a variable doesn't change,
@@ -1551,8 +1646,7 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   backend and nowhere else. Values copied from roll secrets (`secrets`) aren't sealed: the
   reconciler reads them as their copier may at the create and again at each start, and hands them
   to the backend the same way (`SandboxBackend::start_with`: docker a new container on the home
-  volume, fargate its kept env, agent37 an edit of the instance's env before its start, machines an
-  `env_change` on its start), so a
+  volume, fargate its kept env, machines an `env_change` on its start), so a
   rotated value reaches the sandbox and a revoked one leaves it (docs/code/http-api.md,
   "Sandboxes").
 - **The reconciler** (one per owner, on the node holding `agents:<owner id>`; kicked by the
@@ -1572,59 +1666,42 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   one of a sandbox that has its instance. One tagged with a sandbox this server doesn't know is
   logged and left alone: another deployment may share the account (roll never removes sandbox
   rows, so its own are always known).
-- **Metering**: a sandbox costs what its provider charges roll for it, plus roll's markup
-  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20; none on the machines backend, where it's a config error). The rule is
-  `code-control/src/pricing.rs`, for any compute roll passes on (roll CI's runner time next):
-  integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
-  an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
+- **Metering**: each backend says what an hour of a size costs (`SandboxBackend::hourly_cost`),
+  running and stopped, and that, with the operator's markup on backends that aren't roll's
+  (`ROLL_SANDBOX_MARKUP_PERCENT`; a config error on machines), is its price
+  (`code-control/src/pricing.rs`, for any compute roll passes on: integer nano-dollars, rounded
+  once). The API, the canvas and MCP show only the price (`SandboxPrice`: `running`, `stopped`):
   - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
-    per 730-hour month: `shared` $0.44 a vCPU, $0.85 a GB of memory, `vm` $1.24 and $2.20, and
-    $0.09 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
-    in the machines backend: `machines::list_price` asks roll billing's `Prices::hour` (a size's
-    month added up, then made an hour once, to the nano-dollar): a `standard` is $5.00 a month
-    ($0.006849 an hour; 730 of them come to $4.99999995), a `vm` $12.00 ($0.016438), the disk of
-    either $0.72 ($0.000986). What's charged is roll billing's, from machines' own usage feed (per
-    millisecond, to the account); these figures are what the canvas shows. The list price holds
-    roll's margin, so there's no markup: `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
+    asked through `machines::list_price` (a size's month added up, then made an hour once); no
+    price is kept in the backend. Asleep or stopped it's the disk alone. What's charged is roll
+    billing's, from machines' own usage feed (per millisecond, to the account); the backend's
+    figures are what the canvas shows. `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
     size's cost with this backend is a config error.
-  - **agent37**: their published rates for `default` instances, $0.80 a vCPU, $0.70 a GB of memory
-    and $0.09 a GB of disk per 730-hour month, metered by the minute (agent37.com/pricing and their
-    billing docs, read 2026-12-04). Stopped or asleep they charge for the disk alone. Their API
-    reports what was billed a day at a time (`GET /v1/usage`) and no instance's rate, so the rates
-    are built in (`ResourceRates::AGENT37`).
-  - **fargate**: AWS's on-demand Linux/ARM64 rates for the size the task runs at
-    (`fargate_size` rounds a size up to one Fargate has), plus ephemeral storage past the 20 GiB
-    every task gets; built in for us-east-1 and eu-west-1 from AWS's price list (published
-    2026-11-25: $0.03238 a vCPU-hour, $0.00356 a GB-hour, storage $0.000111 / $0.000122 a
-    GB-hour). Elsewhere `ROLL_SANDBOX_RATES` is needed, or rolld won't start sandboxes. Stopped
-    is no task, so nothing.
-  - **docker** (self-hosted): there's no provider. The operator says what a running hour of a
-    size costs them (the fourth field of `ROLL_SANDBOX_SIZES`, cents, decimals allowed), or each
-    resource (`ROLL_SANDBOX_RATES`); with neither it's free.
+  - **fargate**: AWS's on-demand Linux/ARM64 rates for the size the task runs at (`fargate_size`
+    rounds a size up to one Fargate has), plus ephemeral storage past what every task gets; built
+    in for us-east-1 and eu-west-1 from AWS's price list. Elsewhere `ROLL_SANDBOX_RATES` is
+    needed, or rolld won't start sandboxes. Stopped is no task, so nothing.
+  - **docker** (self-hosted): the operator says what a running hour of a size costs them (the
+    fourth field of `ROLL_SANDBOX_SIZES`, cents, decimals allowed), or each resource
+    (`ROLL_SANDBOX_RATES`); with neither it's free.
 
-  `ROLL_SANDBOX_RATES` (`vcpu=0.0011,memory_gb=0.00096,disk_gb=0.00012,disk_gb_stopped=0.00012`,
-  dollars an hour) replaces a backend's built-in rates, and a size's stated cost wins over both for
-  its running hour. The default sizes cost, an hour:
-
-  | Size | machines running (a month) | machines asleep | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
-  |---|---|---|---|---|---|---|
-  | `standard` (2 vCPU, 4 GB, 8 GB) | **$0.006849** ($5.00) | $0.000438 | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
-  | `large` (4, 8, 16) | **$0.013699** ($10.00) | $0.000877 | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
-  | `xlarge` (4, 16, 32) | **$0.023890** ($17.44) | $0.001753 | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
-  | `vm` (2, 4, 8; machines only) | **$0.016438** ($12.00) | $0.000438 | | | | |
-  | `vm-large` (4, 8, 16; machines only) | **$0.032877** ($24.00) | $0.000877 | | | | |
+  `ROLL_SANDBOX_RATES` (`vcpu=…,memory_gb=…,disk_gb=…,disk_gb_stopped=…`, dollars an hour)
+  replaces a backend's built-in rates, and a size's stated cost wins over both for its running
+  hour.
 
   Each look charges the time since the look before (split at UTC month boundaries) at the rates
   that look took, as what it found the sandbox doing: running, or stopped (asleep too) at the
   stopped rate. A look then takes the rates of now (`agent_sandboxes`' `*_cost_nanos`,
   `markup_percent`), so a change of rate, markup or backend counts from that look and the hours
   before keep theirs; a request that moves it on (a start, a stop, a delete) charges the time up to
-  it first. `agent_sandbox_usage` keeps each month's running and stopped time, what the provider
-  charged roll (`cost_nanos`) and what it's charged (`price_nanos`). `GET …/sandboxes/usage` shows
-  them, and every price the API, the canvas and MCP show comes with the provider's cost and the
-  markup. On the other backends there's no payment processor. A month from before prices followed
-  the provider keeps what it was charged at roll's own price list, its cost unknown
-  (`cost_usd: null`).
+  it first. `agent_sandbox_usage` keeps each month's running and stopped time and what it's
+  charged (`price_nanos`, beside the backend's cost for the operator); `GET …/sandboxes/usage`
+  shows the time and the price. On the backends other than machines there's no payment processor.
+- **Errors** a person sees are roll's: `reconcile.rs` turns what the backend said into one of a
+  few sentences (try again soon, refused, failed; a plan limit names the limit) and logs the
+  backend's own words with the sandbox's id. A sandbox made on a backend this server no longer
+  runs (the agent37 backend's, before roll's machines) fails with roll's words and deletes without
+  calling any backend; the server logs its backend and id, for the operator to delete it there.
 - **Billing on roll's machines** (`sandbox/billing.rs`; docs/billing.md): a machine is in a
   billing account, and roll billing charges it from machines' usage feed and holds it to the
   account's plan through machines' quotas.
@@ -1650,9 +1727,11 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     `creates_per_day`) is transient: the sandbox stays `creating` (or stopped) and isn't tried
     again before its `Retry-After`. A 403 (`size_not_allowed`: `tiers`, `max_shared`, `max_vm`,
     `max_disk_gb`; `account_suspended`) and a 402 fail it until the plan changes. The canvas names
-    the limit and links to the account's billing page (`/app/settings/billing`, or
-    `/app/orgs/<org>/billing`).
-- **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
+    the limit and links to the account's billing page (`/dashboard/settings/billing`, or
+    `/dashboard/orgs/<org>/billing`).
+- **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5; none past an
+  owner's machines for an account roll billing holds to no plan, roll's own: docs/billing.md,
+  "roll's own accounts"), sizes
   (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost][@shared|@vm]`), the URL sandboxes connect to
   (`ROLL_SANDBOX_API_URL`, default the API URL).
 
@@ -1674,9 +1753,7 @@ on the server meanwhile.
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
   `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
   machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an
-  owner's stop is a stop; elsewhere both stop it. agent37's own
-  auto-sleep isn't used (it counts only inbound HTTP, so it would put a working daemon to sleep);
-  roll drives stop and start itself. A reconciler that just started on a node (a restart, or the
+  owner's stop is a stop; elsewhere both stop it. roll drives stop and start itself. A reconciler that just started on a node (a restart, or the
   owner's lease moving) never puts a sandbox to sleep sooner than one window after it started:
   what the previous one saw since the last durable write is lost.
 - **Waking**: a command to a sandbox machine that's asleep, stopped by its owner or on its way down
@@ -1697,7 +1774,7 @@ on the server meanwhile.
   reconciler sees the command. A wake takes the sandbox's lock, so a stop in progress finishes first.
 - **Nothing is lost while it sleeps**. The mirror keeps every record, so the machine's threads,
   transcripts, requests and terminals still show, with their statuses. `docker stop`'s SIGTERM and
-  agent37's stop let `roll agent up` stop cleanly (`Host::shutdown`, 5 s): a run waiting on its user
+  a machine's stop let `roll agent up` stop cleanly (`Host::shutdown`, 5 s): a run waiting on its user
   is parked as it is (still `waiting`, its requests pending and answerable, its queue kept), any
   other run is interrupted, every provider session is closed (providers write their conversations
   out), and terminals end (`exited`). Then the link sends the records it wrote and closes once the
@@ -1734,7 +1811,7 @@ While the popup is open the Agents row is the nav's current one, not the page's 
 the projects the sidebar lists the live threads (waiting on you, working, failed; at most four,
 then "n more"), each opening its conversation over the page; with nothing live that list isn't
 there. In the desktop app's main window the same control opens the Agents window instead,
-which shows `/app/agents`: the same surface, filling the window. `lib/agents-surface.ts`
+which shows `/dashboard/agents`: the same surface, filling the window. `lib/agents-surface.ts`
 holds what's open, so the header, the popup, the window and deep links agree.
 
 The surface has three views:
@@ -1816,23 +1893,42 @@ The surface has three views:
   **A project's actions** (`projectActions` in `project-actions.tsx`) are one list wherever the
   project shows: its card's ⋯, its row under a machine's folded projects, its group's header in
   the sidebar, and ⌘K "Project: roll" (which starts with "Show on the canvas"). In order: New agent
-  here, New sandbox for this project, Focus on this project only, Pin to the canvas (on the canvas),
-  Pull (a notice says what it did), Open in roll code, Settings, Settled and archived (N), and on
-  the card Remove from roll. **New sandbox for this project** (a project with a roll code repo)
-  is a dialog: a size and a name, then its steps as they happen (rent, start, clone
-  `owner/repo`, each with its time), waiting up to 3 minutes for the sandbox's hello before
-  cloning with `project.add` and `clone`; then "Start an agent" there or "Open settings". A
-  failure stops on its step and says why; closing the dialog stops waiting, and the sandbox stays.
-  T3's "Add to another machine" (`AddProjectToMachineDialog.tsx`) is the clone half.
+  here, Run on another machine or a sandbox…, Focus on this project only, Pin to the canvas (on
+  the canvas), Pull (a notice says what it did), Open in roll code, Settings, Settled and archived
+  (N), and on the card Remove from roll. **Run on…** (a project with a roll code repo;
+  `PlaceRepo` in `project-actions.tsx`) is a dialog that lists the owner's machines first: one
+  that has the repo already starts an agent there, a connected one or a sandbox (asleep or
+  stopped too: cloning wakes it, "Sleep and wake") clones it there, and "Rent a new sandbox" is a
+  size and a name. Then its steps as they happen (rent, start, clone `owner/repo`, each with its
+  time), waiting up to 3 minutes for a new sandbox's hello before cloning with `project.add` and
+  `clone`; then "Start an agent" there. A failure stops on its step and says why (a clone onto a
+  machine that exists offers Try again or Pick another); closing the dialog stops waiting, and a
+  rented sandbox stays. A workspace project (`components/workspace/agents.tsx`) whose repo no
+  agents project holds yet opens the same dialog from its New agent. T3's "Add to another
+  machine" (`AddProjectToMachineDialog.tsx`) is the clone half.
+
+  **A machine's actions** (`machineActions` in `machine-actions.tsx`) are one list wherever the
+  machine shows: its card's ⋯ ("More for this machine"), its name on a project's group in the
+  sidebar, and (as buttons) a sandbox's settings. In order, where they apply: New agent here, Add
+  a project, Wake it now (asleep) or Start (stopped by its owner), Stop, Rename… (a small dialog),
+  Settings, then Delete sandbox ("Delete it and its disk?") or, for a connected computer, Remove
+  from roll ("Remove ada-mbp?"); each of the last two asks once more in the menu, and what fails
+  says so in a toast. A viewer gets Settings alone.
 
   **Adding a project** (`AddProjectDialog` in `project-new.tsx`) is one dialog wherever it starts:
   a machine card's + (and its "Add a project" when it has none), the foot of its folded
   projects, ⌘K "Add project…", the launcher's project picker and its "No project yet", the
-  prompt bar's chip. Nothing grows inside a card. It picks the machine when several are online,
-  then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
+  prompt bar's chip. Nothing grows inside a card. It picks the machine when there are several it
+  can reach: connected ones, and sandboxes asleep or stopped (adding a project wakes one; the
+  dialog says so). One that's offline is never swapped for another: the dialog says it's offline
+  and how to bring it back, or offers another machine. Then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
   them; the home folder itself isn't a project), a clone of one of the owner's roll code repos
   (searchable; one already on the machine goes to its project), or a new roll code repo (its
-  name checked as it's typed). A clone or a create shows its steps with their time (the daemon
+  name checked as it's typed). The person's roll projects (the workspace's, `services.projects`:
+  those holding the owner's repos) come first, each with a link to its page: one with a single
+  repo clones it, one with several opens to them, and their repos aren't listed again under
+  "Other repos on roll". A project card whose repo is in exactly one roll project says "In
+  <project>", linking to its page (`roll-projects.ts`). A clone or a create shows its steps with their time (the daemon
   answers `project.add` when the clone is done; there is no finer progress on the wire). It ends
   on the project: Start an agent there, Open settings, or Add another. Pull merged changes is
   offered on the way, on for a clone and off for a folder.
@@ -2116,7 +2212,7 @@ The surface has three views:
   and honour reduced motion; highlights are a neutral fill and only an "on" state is accent.
 - **The command palette** (T3's CommandPalette; `components/agents/command-palette.tsx`, its
   logic in `command-palette.logic.ts`, T3's ranking in `lib/palette-search.ts`). ⌘K (Ctrl+K)
-  while the agents are showing, in the popup, at `/app/agents` and in the desktop app's
+  while the agents are showing, in the popup, at `/dashboard/agents` and in the desktop app's
   Agents window, or the search button in their bar. It comes before the dashboard's own ⌘K ("Ask
   roll"), which stays on every page while the agents are closed (⌘J opens them, then ⌘K); a
   terminal keeps Ctrl+K. Before typing: actions ("Orchestrate…", new agent, new agent in a
@@ -2139,7 +2235,7 @@ The surface has three views:
   row (the footer says so). One word alone is never a goal on Enter. A conflicting change's
   conversation has "Ask to rebase #N" (the header's message to its agent), and the open
   conversation has its publish ("Publish as a change", "Publish again (#N)"). The same goal can be typed in the prompt bar at the bottom of the canvas ("What should
-  the agents get done?", Orchestrate or One agent). Home (`/app`) has the same
+  the agents get done?", Orchestrate or One agent). Home (`/dashboard`) has the same
   question at its top (`workspace/home-prompt.tsx`): sending it there puts the goal in the prompt
   bar as its draft and opens the agents (`composeGoal` in `lib/agents-compose.ts`; the bar takes
   it at once when it's on screen, reads it from the saved draft when it isn't, and from the
@@ -2169,11 +2265,13 @@ The surface has three views:
 - **Getting started.** An owner with no machines sees the canvas as it always is, with one tile on
   it where the first machine's card will be ("Add a machine: your computer, or a sandbox"; no page
   of its own, no demo link). It opens "Add a machine", the same dialog as the header's button, with
-  the two ways in side by side: connect your computer (install,
-  `roll agent login`, `roll agent up`) or rent a sandbox (sizes and prices from
-  `GET …/sandboxes`, optional provider keys). A new sandbox is on the canvas at once and pulses
-  while it boots. A sandbox's card shows its size, status, price and this month's usage, with
-  start, stop and delete, and puts signing a provider in first (in the card, its terminal shown
+  renting a sandbox first (ready in about a minute; sizes and prices from `GET …/sandboxes`; its
+  name and provider keys folded under "Name and API keys") and connecting your computer beside it
+  (install, `roll agent login`, `roll agent up`). Under the tile, the three steps to a first agent:
+  a machine, a project on it, an agent. A new sandbox is on the canvas at once and pulses
+  while it boots. A sandbox's card shows its size, status and price (and this month's usage,
+  once it has run a while), its ⋯ has its actions ("A machine's actions"), and its settings have
+  them as buttons (Wake it now or Start, Stop, Delete sandbox, which asks first). The card puts signing a provider in first (in the card, its terminal shown
   only when asked for). The daemon probes its providers again whenever a terminal exits while one is
   logged out, so a finished login moves the card on by itself ("Check again" is there for a login
   done elsewhere). A machine with no projects offers adding one: one searchable list of the
@@ -2221,9 +2319,9 @@ The surface has three views:
 `apps/desktop` (`@roll/desktop`) is a thin Electron shell, like T3 Code's desktop app around its
 web app: the backend stays the Rust daemon, and the UI stays the dashboard. It does three things:
 
-- **Two windows.** The main window shows roll: it loads `https://roll.sh/app` (the `url`
+- **Two windows.** The main window shows roll: it loads `https://roll.sh/dashboard` (the `url`
   in `settings.json` in the app's data directory, or `ROLL_DESKTOP_URL` for development against
-  a local dashboard). The Agents window shows the canvas at `<origin>/app/agents`. There
+  a local dashboard). The Agents window shows the canvas at `<origin>/dashboard/agents`. There
   is one of it, opened from the dashboard header's agents control (`openAgents`), `roll://`
   links, notifications, the tray and the menu ("Open agents", "Open roll"). The dock icon shows
   the main window. Closing the Agents window only closes it; the agents keep running. Closing
@@ -2245,7 +2343,7 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   started from a launcher.
   **First run:** with no `agent.json` (where the CLI keeps it: `ROLL_AGENT_CONFIG`, else
   `~/.config/roll/agent.json`), the app runs `roll agent login --json --api <api>`. It reads the
-  `verification_uri` (`/app/agents/connect?code=…`) from the output and opens it in the
+  `verification_uri` (`/dashboard/agents/connect?code=…`) from the output and opens it in the
   main window, where the user is already signed in, so approving is one click. When the CLI exits
   with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`).
   Unset, it is api.roll.sh for roll.sh and the web origin anywhere else. If `agent.json`
@@ -2286,7 +2384,7 @@ its in-page popup instead. In a browser every helper does nothing.
 `roll://agents/connect?code=<user code>` are registered at install (macOS `Info.plist`, Linux
 `x-scheme-handler/roll`, Windows NSIS) and at runtime. They reach the running instance (one
 instance at a time). Agents, thread and new links (and `openAgents`) go to the Agents window. If
-it is closed, it opens on `/app/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
+it is closed, it opens on `/dashboard/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
 to the front and its page gets the link through `onDeepLink` without a reload. While the page is
 still loading, the link waits until the page listens. A page that never listens (one that isn't
 the canvas) gets the link's URL loaded 3 s after it finishes loading. Connect links load the

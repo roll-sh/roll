@@ -69,7 +69,7 @@ const Builder = onDemand(() => import("./builder").then((m) => m.Builder));
 const EnterprisePanel = onDemand(() => import("./enterprise").then((m) => m.EnterprisePanel));
 const LATER = [Builder, EnterprisePanel];
 
-/** `/app/access`: how to connect a client, and every token and connection with what it may do. */
+/** `/dashboard/access`: how to connect a client, and every token and connection with what it may do. */
 export function AccessOverview() {
   useWarm(LATER, true);
   // The list pages and searches on the server; only the page shown is polled.
@@ -297,7 +297,7 @@ export function ConnectPanel({ token }: { token?: string }) {
         {!token && (
           <p className="text-[12px] text-subtle">
             With OAuth you choose what the client may do when it connects, and can narrow or revoke it here. For CI or a client
-            without OAuth, <Link href="/app/access/new" className="text-accent hover:underline">make a token</Link> and send it as{" "}
+            without OAuth, <Link href="/dashboard/access/new" className="text-accent hover:underline">make a token</Link> and send it as{" "}
             <code className="font-mono">Authorization: Bearer</code>.
           </p>
         )}
@@ -328,7 +328,7 @@ function Attention({ list, computedAt, refresh }: { list: Checkup[]; computedAt:
       <ul className="divide-y divide-line">
         {shown.map((c) => (
           <li key={c.grant.id} className="space-y-1 px-5 py-3 text-[12px]">
-            <Link href={`/app/access/tokens/${encodeURIComponent(c.grant.id)}`} className="text-[13px] font-medium hover:underline">
+            <Link href={`/dashboard/access/tokens/${encodeURIComponent(c.grant.id)}`} className="text-[13px] font-medium hover:underline">
               {c.grant.name}
             </Link>
             {c.findings.map((f) => (
@@ -348,7 +348,7 @@ function Attention({ list, computedAt, refresh }: { list: Checkup[]; computedAt:
                     {FIX_LABEL[f.fix]}
                   </button>
                 ) : (
-                  <Link href={`/app/access/tokens/${encodeURIComponent(c.grant.id)}`} className={btn}>
+                  <Link href={`/dashboard/access/tokens/${encodeURIComponent(c.grant.id)}${f.fix === "expire" || f.fix === "limit_addresses" || f.fix === "limit_rate" ? "#limits" : ""}`} className={btn}>
                     {FIX_LABEL[f.fix]}
                   </Link>
                 )}
@@ -451,7 +451,7 @@ function Alerts({ list }: { list: Alert[] }) {
             <li key={a.seq} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 py-2.5 text-[12px]">
               <span className="min-w-0 flex-1">{text}</span>
               {grant && (
-                <Link href={`/app/access/tokens/${encodeURIComponent(grant)}`} className="text-accent hover:underline">
+                <Link href={`/dashboard/access/tokens/${encodeURIComponent(grant)}`} className="text-accent hover:underline">
                   Open token
                 </Link>
               )}
@@ -526,7 +526,7 @@ function Grants(props: {
           A token gives an agent, a CI job or a script exactly what you choose: which products, which projects, which actions, and
           for how long. Connections from MCP clients show up here too.
         </p>
-        <Link href="/app/access/new" className={btn}>
+        <Link href="/dashboard/access/new" className={btn}>
           Make a token
         </Link>
       </EmptyPanel>
@@ -714,13 +714,13 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
     <li className={`px-5 py-3.5 ${status === "active" ? "" : "opacity-60"}`}>
       {/* On a phone the actions take their own line under the token, so the row never scrolls sideways. */}
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-        <button onClick={() => setOpen((o) => !o)} className="mt-0.5 text-subtle hover:text-fg" aria-expanded={open} aria-label={open ? "Hide rules" : "Show rules"}>
+        <button onClick={() => setOpen((o) => !o)} className="inline-flex size-6 shrink-0 items-center justify-center text-subtle hover:text-fg" aria-expanded={open} aria-label={open ? "Hide rules" : "Show rules"}>
           <ChevronRight className={`size-3.5 transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
         </button>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {linked ? (
-              <Link title={g.name} href={`/app/access/tokens/${encodeURIComponent(g.id)}`} className="truncate text-[14px] font-medium hover:underline">
+              <Link title={g.name} href={`/dashboard/access/tokens/${encodeURIComponent(g.id)}`} className="block truncate text-[14px] leading-6 font-medium hover:underline">
                 {g.name}
               </Link>
             ) : (
@@ -886,7 +886,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
             <TryIt grant={g.id} />
           </li>
           <li className="pt-1">
-            <Link href={`/app/access/audit?grant=${encodeURIComponent(g.id)}`} className="text-[12px] text-accent hover:underline">
+            <Link href={`/dashboard/access/audit?grant=${encodeURIComponent(g.id)}`} className="text-[12px] text-accent hover:underline">
               What it did →
             </Link>
           </li>
@@ -1214,7 +1214,7 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
           </button>
         </span>
       ) : (
-        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+        <button onClick={() => setAdding(true)} className="min-h-6 text-accent hover:underline">
           Make agents ask before…
         </button>
       )}
@@ -1287,7 +1287,7 @@ function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never
           </button>
         </span>
       ) : (
-        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+        <button onClick={() => setAdding(true)} className="min-h-6 text-accent hover:underline">
           Add a guardrail…
         </button>
       )}
@@ -1396,7 +1396,7 @@ function ApprovalRules({ rules, save }: { rules: ApprovalRule[]; save: (next: Ap
           </button>
         </span>
       ) : (
-        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+        <button onClick={() => setAdding(true)} className="min-h-6 text-accent hover:underline">
           Require several approvers…
         </button>
       )}

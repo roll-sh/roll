@@ -1,13 +1,13 @@
 import { HorizonMark } from "@roll/brand";
 import { useEffect, useRef, useState } from "react";
-import { accessApi, catalogFor, waitsForAdmin, type Me, EXPIRIES, ipProblems, parseRate, presetRules, type Catalog, type Grant, type Rule } from "@/lib/access-api";
+import { accessApi, catalogFor, waitsForAdmin, type Me, expiriesUnder, ipProblems, parseRate, presetRules, type Catalog, type Grant, type Policy, type Rule } from "@/lib/access-api";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
 import { ConnectPanel } from "./overview";
 import { AccessShell } from "./shell";
 
-/** `/app/access/new`: the permission builder, then the token, shown once. */
+/** `/dashboard/access/new`: the permission builder, then the token, shown once. */
 export function NewToken() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   // The name takes focus without the page jumping to it: the heading and "What it may do" stay in
@@ -20,7 +20,13 @@ export function NewToken() {
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [rules, setRules] = useState<Rule[]>([]);
-  const [expiry, setExpiry] = useState(1);
+  // The lifetime picked; one the token policy doesn't allow falls to its longest.
+  const [expiryMs, setExpiryMs] = useState<number | null>(30 * 86_400_000);
+  // The token policy (the operator's to read): its caps apply here before the API refuses.
+  const [policy, setPolicy] = useState<Policy | null>(null);
+  useEffect(() => {
+    accessApi.policy().then(setPolicy, () => {});
+  }, []);
   // A start later on (Cloudflare's TTL start): the expiry counts from it.
   const [starts, setStarts] = useState("");
   const [ips, setIps] = useState("");
@@ -46,6 +52,10 @@ export function NewToken() {
 
   const ipList = ips.split(/[\s,]+/).filter(Boolean);
   const rate = parseRate(rateText);
+  const rateCap = policy?.max_rate_per_minute ?? null;
+  const expiries = expiriesUnder(policy);
+  const picked = expiries.findIndex((x) => x.ms === expiryMs);
+  const expiry = picked >= 0 ? picked : expiries.length - 1;
   const startMs = starts ? new Date(starts).getTime() : null;
   const problems = [
     ...(startMs !== null && !(startMs > Date.now()) ? ["The start has to be later than now"] : []),
@@ -53,14 +63,15 @@ export function NewToken() {
     ...(rules.length ? [] : ["Allow at least one action"]),
     ...ipProblems(ipList),
     ...(rate.problem ? [rate.problem] : []),
+    ...(rateCap !== null && rate.rate !== null && rate.rate > rateCap ? [`The token policy allows at most ${rateCap} requests a minute`] : []),
   ];
 
   const create = async () => {
     setBusy(true);
     setError(null);
     try {
-      const ms = EXPIRIES[expiry].ms;
-      setMade(await accessApi.create({ name: name.trim(), rules, not_before: startMs, expires_at: ms === null ? null : (startMs ?? Date.now()) + ms, ip_allow: ipList, rate_per_minute: rate.rate, ask_otherwise: askOtherwise, decoy }));
+      const ms = expiries[expiry].ms;
+      setMade(await accessApi.create({ name: name.trim(), rules, not_before: startMs, expires_at: ms === null ? null : (startMs ?? Date.now()) + ms, ip_allow: ipList, rate_per_minute: rate.rate ?? rateCap, ask_otherwise: askOtherwise, decoy }));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -125,8 +136,8 @@ export function NewToken() {
                   </label>
                   <label className="block space-y-1.5">
                     <span className="block text-[12px] text-subtle">Expires after</span>
-                    <select value={expiry} onChange={(e) => setExpiry(Number(e.target.value))} className={`${input} w-full`}>
-                      {EXPIRIES.map((x, i) => (
+                    <select value={expiry} onChange={(e) => setExpiryMs(expiries[Number(e.target.value)].ms)} className={`${input} w-full`}>
+                      {expiries.map((x, i) => (
                         <option key={x.label} value={i}>
                           {x.label}
                         </option>
@@ -142,8 +153,8 @@ export function NewToken() {
                     <input value={ips} onChange={(e) => setIps(e.target.value)} placeholder="10.0.0.0/8, 203.0.113.4" className={`${input} w-full font-mono text-[12px]`} />
                   </label>
                   <label className="block space-y-1.5">
-                    <span className="block text-[12px] text-subtle">Requests a minute (optional)</span>
-                    <input value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder="No limit" className={`${input} w-full font-mono text-[12px]`} />
+                    <span className="block text-[12px] text-subtle">{rateCap !== null ? `Requests a minute (at most ${rateCap}: the token policy)` : "Requests a minute (optional)"}</span>
+                    <input value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder={rateCap !== null ? String(rateCap) : "No limit"} className={`${input} w-full font-mono text-[12px]`} />
                   </label>
                 </div>
               </Panel>
@@ -152,7 +163,7 @@ export function NewToken() {
                 <button type="submit" disabled={busy || problems.length > 0} className={primary}>
                   {busy ? <span className="shimmer">Creating…</span> : "Create token"}
                 </button>
-                <Link href="/app/access" className={btn}>
+                <Link href="/dashboard/access" className={btn}>
                   Cancel
                 </Link>
                 {problems.length > 0 && <span className="text-[12px] text-subtle">{problems[0]}</span>}
@@ -174,11 +185,21 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
     <AccessShell tab="new">
       <div className="space-y-6">
         <section className="rise flex items-start gap-4 rounded-xl border border-line bg-panel p-5">
-          <HorizonMark state="success" size={28} />
+          <HorizonMark state={made.grant.pending ? "idle" : "success"} size={28} />
           <div className="min-w-0 flex-1 space-y-3">
             <div>
-              <h1 className="text-[15px] font-medium">{made.grant.name} is ready</h1>
-              <p className="mt-1 text-[13px] text-muted">Copy it now: it isn&apos;t shown again. roll keeps only its hash.</p>
+              {/* What it is now: a decoy never works, and a person's token can wait for an admin first. */}
+              <h1 className="text-[15px] font-medium">
+                {made.grant.decoy ? `${made.grant.name} is a decoy` : made.grant.pending ? `${made.grant.name} waits for an admin` : `${made.grant.name} is ready`}
+              </h1>
+              <p className="mt-1 text-[13px] text-muted">
+                {made.grant.decoy
+                  ? "It never works: any use of it tells you and roll's admins. Put it where a leak would be found. "
+                  : made.grant.pending
+                    ? "It works once an admin approves it (they're asked now). "
+                    : ""}
+                Copy it now: it isn&apos;t shown again. roll keeps only its hash.
+              </p>
             </div>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
               <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{made.token}</code>
@@ -191,7 +212,7 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
           </div>
         </section>
         <ConnectPanel token={made.token} />
-        <Link href="/app/access" className={btn}>
+        <Link href="/dashboard/access" className={btn}>
           Done
         </Link>
       </div>

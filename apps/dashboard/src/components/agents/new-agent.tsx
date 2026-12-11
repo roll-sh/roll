@@ -6,6 +6,8 @@ import { Composer } from "./composer";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import { readiness } from "@/lib/agents-setup";
 import { ProviderSetup } from "./provider-setup";
+import { AccountNeededHere } from "./model-access";
+import { gatewayEndpoint } from "./gateway/shared";
 import { MachineIcon, ProjectIcon } from "./identity";
 import { Select } from "./ui";
 import { DialogSheet, DialogTitle } from "./ui/dialog";
@@ -159,12 +161,15 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
           // Nothing could run the prompt there yet: the next step instead of a composer that fails.
           <ProviderSetup machine={machine} className="mx-3 mb-3" />
         ) : inProject && machine ? (
+          <>
+          {gatewayEndpoint(machine) && <AccountNeededHere machine={machine} className="mx-3 mb-2" />}
           <Composer
             key={inProject.id}
             bare
             mode={{ kind: "new", project: inProject, machine }}
             onSubmit={(c, opts) => start(machine, { type: "thread.create", project: inProject.id, ...c }, undefined, opts?.open !== false)}
           />
+          </>
         ) : (
           <div className="px-3 pb-3">
             <Offline machine={machine} onAdd={addProject} />

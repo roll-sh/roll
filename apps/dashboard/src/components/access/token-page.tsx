@@ -2,14 +2,15 @@ import { useEffect, useState } from "react";
 import { accessApi, auditWho, describeRule, productName, proposedRule, RISKY, statusOf, type AgentSees, type Approval, type AuditEvent, type Grant, type Tightened } from "@/lib/access-api";
 import { Link } from "../link";
 import { useResourceNames } from "./use-names";
-import { btn, Connecting, ErrorNote, Panel, primary } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, Panel, primary } from "../ui";
 import { ClientDiff } from "./client-change";
 import { GrantRow } from "./overview";
+import { TokenLimits } from "./token-limits";
 import { AccessShell, relative } from "./shell";
 import { usePoll } from "./use-access";
 
 /**
- * `/app/access/tokens/$id`: one token in one place, as GitHub's and Cloudflare's token pages:
+ * `/dashboard/access/tokens/$id`: one token in one place, as GitHub's and Cloudflare's token pages:
  * what it may do in words (resources by name), what it's allowed for a while, the approvals it
  * asked for, and its recent requests; edit, rotate and revoke at the top.
  */
@@ -31,7 +32,7 @@ function ClientChanged({ g, change, approvals }: { g: Grant; change: NonNullable
           {g.client?.name ?? "Its client"} says something other than what it said when you consented, so this connection is held: its tokens don&apos;t work until you approve the change or deny it (which revokes it).
         </p>
         <ClientDiff change={change} />
-        <Link href={`/app/access/approvals${waiting ? `?id=${waiting.id}` : ""}`} className={`${primary} mt-4 inline-flex`}>
+        <Link href={`/dashboard/access/approvals${waiting ? `?id=${waiting.id}` : ""}`} className={`${primary} mt-4 inline-flex`}>
           Review the change
         </Link>
       </div>
@@ -40,7 +41,7 @@ function ClientChanged({ g, change, approvals }: { g: Grant; change: NonNullable
 }
 
 function Token({ id }: { id: string }) {
-  const { data: g, error, refresh } = usePoll(() => accessApi.token(id), 10_000);
+  const { data: g, error, missing, refresh } = usePoll(() => accessApi.token(id), 10_000);
   const { data: events } = usePoll(() => accessApi.audit({ grant: id, limit: 30 }), 15_000);
   const { data: approvals } = usePoll(() => accessApi.approvals(undefined, id), 15_000);
   const { data: networks } = usePoll(() => accessApi.networks(id), 30_000);
@@ -50,12 +51,23 @@ function Token({ id }: { id: string }) {
   return (
     <AccessShell tab="overview">
       <div className="space-y-6">
-        <Link href="/app/access" className="text-[12px] text-muted hover:text-fg">
+        <Link href="/dashboard/access" className="inline-flex min-h-6 items-center text-[12px] text-muted hover:text-fg">
           ← Tokens and connections
         </Link>
         {g && error && <ErrorNote error={`Couldn't refresh this token (${error}): what's below may be out of date.`} />}
         {!g ? (
-          error ? <ErrorNote error={error} /> : <Connecting />
+          missing ? (
+            <EmptyPanel>
+              <h2 className="text-[15px] font-medium">
+                No token <span className="font-mono">{id}</span>
+              </h2>
+              <p className="max-w-md text-[13px] text-muted">It may have been revoked and removed, or the link is wrong.</p>
+            </EmptyPanel>
+          ) : error ? (
+            <ErrorNote error={error} />
+          ) : (
+            <Connecting />
+          )
         ) : (
           <>
             {statusOf(g) !== "active" && (
@@ -79,6 +91,7 @@ function Token({ id }: { id: string }) {
                 <p className="text-[12px] text-subtle">{g.ask_otherwise ? "Anything else waits for your approval." : "Anything else is refused."}</p>
               </div>
             </Panel>
+            {statusOf(g) === "active" && <TokenLimits g={g} refresh={refresh} />}
             {statusOf(g) === "active" && <Proposed g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
             {statusOf(g) === "active" && <Temporary g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
             {statusOf(g) === "active" && <Tighten g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
@@ -210,7 +223,7 @@ function Temporary({
               {t.approval && (
                 <>
                   {" · "}
-                  <Link href={`/app/access/approvals?id=${encodeURIComponent(t.approval)}`} className="hover:text-fg hover:underline">
+                  <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(t.approval)}`} className="hover:text-fg hover:underline">
                     approved here
                   </Link>
                 </>
@@ -256,7 +269,7 @@ function AgentSeesPanel({ sees }: { sees: AgentSees }) {
           Connected over MCP with this token, an agent is offered {sees.tools.length} tools ({changes} that change things)
           {sees.prompts.length > 0 ? ` and ${sees.prompts.length} prompts` : ""}. Each call is still decided by its rules.
         </p>
-        <button onClick={() => setOpen((o) => !o)} className="text-[12px] text-accent hover:underline" aria-expanded={open}>
+        <button onClick={() => setOpen((o) => !o)} className="min-h-6 text-[12px] text-accent hover:underline" aria-expanded={open}>
           {open ? "Hide the list" : "Show the list"}
         </button>
         {open && (
@@ -315,7 +328,7 @@ function Approvals({ list }: { list: Approval[] }) {
             <span className="min-w-0 flex-1 truncate text-muted">
               <b className={`font-medium ${RISKY.includes(a.action) ? "text-danger" : "text-fg"}`}>{a.action}</b> {productName(a.product)} {a.resource ?? ""}
             </span>
-            <Link href={`/app/access/approvals?id=${encodeURIComponent(a.id)}`} className="shrink-0 text-accent hover:underline">
+            <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="shrink-0 text-accent hover:underline">
               {a.state === "pending" ? "Decide" : relative(a.decided_at ?? a.created_at)}
             </Link>
           </li>
@@ -359,7 +372,7 @@ function Requests({ id, events }: { id: string; events: AuditEvent[] | null }) {
             </li>
           ))}
           <li className="px-5 py-2 text-[12px]">
-            <Link href={`/app/access/audit?grant=${encodeURIComponent(id)}`} className="text-accent hover:underline">
+            <Link href={`/dashboard/access/audit?grant=${encodeURIComponent(id)}`} className="text-accent hover:underline">
               All of its requests
             </Link>
           </li>
@@ -419,7 +432,7 @@ function Proposed({
           <button onClick={() => void add("ask")} disabled={busy} className={btn}>
             Ask me each time
           </button>
-          <button onClick={dismiss} disabled={busy} className="text-[12px] text-muted hover:text-fg">
+          <button onClick={dismiss} disabled={busy} className="min-h-6 text-[12px] text-muted hover:text-fg">
             Not now
           </button>
         </div>

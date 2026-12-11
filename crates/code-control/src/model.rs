@@ -783,13 +783,53 @@ pub struct PreviewVisualReview {
     /// or `flaky` (failed on timing, passed when replayed once more: holds nothing).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<PreviewFlowResult>,
+    /// The other engines the flows didn't replay in at its head, and why (Percy's "browser not
+    /// captured"): said on the comment, never a blocker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines_missed: Vec<PreviewEngineMissed>,
+}
+
+/// Another engine the flows didn't replay in at a change's head.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewEngineMissed {
+    /// `firefox`, `webkit` or `webkit-phone`.
+    pub engine: String,
+    /// `copies` (copies of the data couldn't be made), `broke` (its run broke), `out_of_time`
+    /// (the flows' 10 minutes ran out first), `nothing_back` (none of its checkpoints came back)
+    /// or `own_data` (the flows ran on the preview's own data).
+    pub why: String,
+}
+
+impl PreviewEngineMissed {
+    /// "Firefox: its run broke".
+    pub fn said(&self) -> String {
+        let why = match self.why.as_str() {
+            "copies" => "copies of the data couldn't be made for its run",
+            "broke" => "its run broke",
+            "out_of_time" => "the flows' 10 minutes ran out first",
+            "nothing_back" => "its run brought back none of its checkpoints",
+            "own_data" => "the flows ran on the preview's own data, which another engine would write into again",
+            _ => "it didn't come back",
+        };
+        format!("{}: {why}", engine_name(&self.engine))
+    }
+}
+
+/// How an engine is named in words: `Firefox`, `WebKit`, `WebKit at a phone's size`.
+pub fn engine_name(engine: &str) -> String {
+    match engine {
+        "firefox" => "Firefox".into(),
+        "webkit" => "WebKit".into(),
+        "webkit-phone" => "WebKit at a phone's size".into(),
+        e => e.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(20).collect(),
+    }
 }
 
 /// A flow's result on a change's preview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFlowResult {
     pub name: String,
-    /// The engine it replayed in, when not Chromium (`firefox`, `webkit`): each engine's replay
+    /// The engine it replayed in, when not Chromium (`firefox`, `webkit`, `webkit-phone`): each engine's replay
     /// is a result of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -807,6 +847,17 @@ pub struct PreviewFlowResult {
     /// them flaky (the change may have made it slower; said, never held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steady_on_main: Option<u32>,
+    /// Not replayed at this head (nothing its run starts from changed since): the head whose
+    /// result it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
+    /// `needs_sign_in`: the service its flows ran on signed out, which has no sign-in for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
+    /// In quarantine in its engine (flaky on main often enough lately): it runs and reports, and
+    /// holds nothing. `[flaky, runs]`: how many of main's last runs needed a second try.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined: Option<[u32; 2]>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run
@@ -833,20 +884,15 @@ pub struct PreviewPageReview {
 }
 
 impl PreviewVisualReview {
-    /// A failed flow's checkpoint nobody accepted: its flow's name and what it says.
-    /// The flow is named with the engine it failed in, when not Chromium ("checkout in Firefox").
-    pub fn flow_failed(&self) -> Option<(String, &str)> {
+    /// A failed flow's checkpoint nobody accepted: its flow's name, the engine it failed in when
+    /// not Chromium (" in Firefox", said after the name, never inside a code span) and what it says.
+    pub fn flow_failed(&self) -> Option<(&str, String, &str)> {
         self.pages.iter().filter(|p| p.by.is_none()).find_map(|p| {
             let key = p.path.strip_prefix("flow:")?;
             let (key, engine) = key.split_once('@').map_or((key, None), |(k, e)| (k, Some(e)));
             let name = key.rsplit_once('.')?.0;
-            let named = match engine {
-                Some("firefox") => format!("{name} in Firefox"),
-                Some("webkit") => format!("{name} in WebKit"),
-                Some(e) => format!("{name} in {e}"),
-                None => name.to_string(),
-            };
-            Some((named, p.failed.as_deref()?))
+            let inn = engine.map(|e| format!(" in {}", engine_name(e))).unwrap_or_default();
+            Some((name, inn, p.failed.as_deref()?))
         })
     }
 

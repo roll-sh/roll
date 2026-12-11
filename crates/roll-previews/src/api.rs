@@ -88,9 +88,12 @@ pub fn router(engine: Arc<Engine>) -> Router {
                 .route("/v1/previews/{id}/try/{run}/screenshot", get(try_screenshot))
                 // A page read through roll (roll MCP's `previews_fetch`): its services are here.
                 .route("/v1/previews/{id}/fetch", get(fetch_page))
-                // A session replay's pictures, read through roll as a page is.
+                // A session replay's pictures and fonts, as roll kept them (or read through roll as
+                // a page is).
                 .route("/v1/previews/{id}/notes/{note}/recording/pictures/{n}", get(note_picture))
+                .route("/v1/previews/{id}/notes/{note}/recording/fonts/{n}", get(note_font))
                 .route("/v1/previews/{id}/sessions/{session}/pictures/{n}", get(session_picture))
+                .route("/v1/previews/{id}/sessions/{session}/fonts/{n}", get(session_font))
                 // A preview's spans, kept on its holder: the intake (its token the credential) and the reads.
                 .route("/v1/previews/{id}/otlp/{token}/v1/traces", post(otlp_traces).layer(axum::extract::DefaultBodyLimit::max(8 << 20)))
                 .route("/v1/previews/{id}/traces", get(traces))
@@ -106,6 +109,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/usage", get(usage))
         .route("/v1/previews/projects/{project}/notes", get(project_notes))
         .route("/v1/previews/projects/{project}/sessions", get(project_sessions))
+        .route("/v1/previews/projects/{project}/session-filters", get(session_filters).post(save_session_filter))
+        .route("/v1/previews/projects/{project}/session-filters/{filter}", axum::routing::delete(delete_session_filter))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
         .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
@@ -370,26 +375,82 @@ async fn project_notes(AxState(e): S, Path(project): Path<String>, Query(q): Que
     Ok(Json(v))
 }
 
+/// What a project's list of kept sessions is filtered by, as a caller gives it in the list's
+/// address or saves it (`…/session-filters`): the filter's own fields, checked in one place
+/// ([`SessionFields::steps`]), and never anything of a session.
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SessionFields {
+    /// The person's handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    /// The page, exactly (its path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    /// `error`, `request`, `rage` or `sample`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    /// Words in the page, its errors' words, its requests' paths or its console lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    q: Option<String>,
+    /// What its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`), and
+    /// each `then` after the one before: a funnel of up to [`crate::recording::FUNNEL_STEPS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    did: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    then: Vec<String>,
+}
+
+impl SessionFields {
+    /// Its steps in order (`did`, then each `then`), once every field is one roll reads: 400 for
+    /// a `why` it doesn't know, a field past its length, a step it can't read, `then` without
+    /// `did`, or more steps than a funnel has.
+    fn steps(&self) -> crate::Result<Vec<crate::recording::Step>> {
+        let why = self.why.as_deref().unwrap_or("");
+        if !why.is_empty() && !SESSION_WHY.contains(&why) {
+            return Err(Error::BadRequest(format!("why is error, request, rage or sample, not {why}")));
+        }
+        for (name, v, most) in [("q", &self.q, 200), ("by", &self.by, 100), ("path", &self.path, 300), ("preview", &self.preview, 64), ("branch", &self.branch, 255)] {
+            if v.as_deref().is_some_and(|v| v.chars().count() > most) {
+                return Err(Error::BadRequest(format!("{name} is {most} characters at most")));
+            }
+        }
+        if !self.then.is_empty() && self.did.is_none() {
+            return Err(Error::BadRequest("then is what was done after did: give did too".into()));
+        }
+        let most = crate::recording::FUNNEL_STEPS;
+        if self.did.iter().len() + self.then.len() > most {
+            return Err(Error::BadRequest(format!("a funnel is {most} steps at most: did and {} then", most - 1)));
+        }
+        let names = std::iter::once("did").chain(std::iter::repeat("then"));
+        self.did
+            .iter()
+            .chain(&self.then)
+            .zip(names)
+            .map(|(s, name)| crate::recording::Step::parse(s).ok_or_else(|| Error::BadRequest(format!("{name} is click:<selector>, visit:<path>, error or status:<100 to 599>, not {}", s.chars().take(60).collect::<String>()))))
+            .collect()
+    }
+}
+
+/// The rest of a project's list's address: its time, its page and where it starts. `then` may
+/// come more than once (a funnel's steps, in order), so it's read apart ([`project_sessions`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectSessionsQuery {
-    /// The person's handle.
     by: Option<String>,
-    /// The page, exactly (its path).
     path: Option<String>,
-    /// `error`, `request`, `rage` or `sample`.
     why: Option<String>,
     preview: Option<String>,
     branch: Option<String>,
+    q: Option<String>,
+    did: Option<String>,
     /// Kept after this and up to `until` (ms).
     since: Option<i64>,
     until: Option<i64>,
-    /// Words in the page, its errors' words or its requests' paths.
-    q: Option<String>,
-    /// What its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`), and,
-    /// with `then`, did after it.
-    did: Option<String>,
-    then: Option<String>,
     limit: Option<usize>,
     /// The `next` of the page before.
     after: Option<String>,
@@ -401,40 +462,32 @@ const PROJECT_SESSIONS_MAX: usize = 100;
 const SESSION_WHY: [&str; 4] = ["error", "request", "rage", "sample"];
 
 /// A project's kept sessions across its previews, newest first, a page at a time (`{sessions,
-/// next, people, on, days}`): filtered by person, page, why, preview, branch and time, by what its
-/// person did (`did`, and `then` after it), and searched in each one's page, errors and request
-/// paths (`q`). Only the previews the caller reads are read from,
-/// each asked as its notes are ([`reads`]), so a grant that names some of the project's previews
-/// sees those previews' sessions and no others. A fork's preview's are outside.
-async fn project_sessions(AxState(e): S, Path(project): Path<String>, Query(q): Query<ProjectSessionsQuery>, ext: axum::http::Extensions) -> crate::Result<Response> {
+/// next, people, funnel, on, days}`): filtered by person, page, why, preview, branch and time, by
+/// what its person did (`did`, and each `then` after the one before: a funnel, counted over what
+/// the page read), and searched in each one's page, errors, request paths and console lines
+/// (`q`). Only the previews the caller reads are read from, each asked as its notes are
+/// ([`reads`]), so a grant that names some of the project's previews sees those previews'
+/// sessions and no others. A fork's preview's are outside.
+async fn project_sessions(AxState(e): S, Path(project): Path<String>, axum::extract::RawQuery(raw): axum::extract::RawQuery, ext: axum::http::Extensions) -> crate::Result<Response> {
+    let (then, rest): (Vec<(String, String)>, Vec<_>) = url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()).into_owned().partition(|(k, _)| k == "then");
+    let rest = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(rest).finish();
+    let uri: axum::http::Uri = format!("/?{rest}").parse().map_err(|_| Error::BadRequest("the query isn't one".into()))?;
+    let Query(q) = Query::<ProjectSessionsQuery>::try_from_uri(&uri).map_err(|err| Error::BadRequest(err.body_text()))?;
     let limit = q.limit.unwrap_or(50).clamp(1, PROJECT_SESSIONS_MAX);
     let after = match q.after.as_deref() {
         None => None,
         Some(a) => Some(a.split_once('.').and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id.to_string()))).filter(|(_, id)| session_id_ok(id)).ok_or_else(|| Error::BadRequest("after is a page's next".into()))?),
     };
-    let why = q.why.unwrap_or_default();
-    if !why.is_empty() && !SESSION_WHY.contains(&why.as_str()) {
-        return Err(Error::BadRequest(format!("why is error, request, rage or sample, not {why}")));
-    }
-    let words = q.q.unwrap_or_default();
-    if words.chars().count() > 200 {
-        return Err(Error::BadRequest("q is 200 characters at most".into()));
-    }
-    let step = |s: Option<String>, name: &str| {
-        s.map(|s| crate::recording::Step::parse(&s).ok_or_else(|| Error::BadRequest(format!("{name} is click:<selector>, visit:<path>, error or status:<100 to 599>, not {}", s.chars().take(60).collect::<String>())))).transpose()
-    };
-    let (did, then) = (step(q.did, "did")?, step(q.then, "then")?);
-    if then.is_some() && did.is_none() {
-        return Err(Error::BadRequest("then is what was done after did: give did too".into()));
-    }
-    let filter = crate::store::SessionFilter { by: q.by.unwrap_or_default(), path: q.path.unwrap_or_default(), why, since: q.since.unwrap_or(0), until: q.until, after, did, then };
-    let (only_preview, only_branch) = (q.preview, q.branch);
+    let fields = SessionFields { by: q.by, path: q.path, why: q.why, preview: q.preview, branch: q.branch, q: q.q, did: q.did, then: then.into_iter().map(|(_, v)| v).collect() };
+    let steps = fields.steps()?;
+    let filter = crate::store::SessionFilter { by: fields.by.unwrap_or_default(), path: fields.path.unwrap_or_default(), why: fields.why.unwrap_or_default(), since: q.since.unwrap_or(0), until: q.until, after, steps };
+    let (only_preview, only_branch, words) = (fields.preview, fields.branch, fields.q.unwrap_or_default());
     let v = blocking(e, move |e| {
         e.workspace_project(&project)?;
         let rows: Vec<_> = e.store.rows(Some(&project))?.into_iter().filter(|r| only_preview.as_ref().is_none_or(|p| *p == r.id) && only_branch.as_ref().is_none_or(|b| r.branch.as_ref() == Some(b)) && reads(&ext, r)).collect();
-        let (sessions, next, people) = e.project_sessions(&project, &rows, filter, words.trim(), limit)?;
+        let page = e.project_sessions(&project, &rows, filter, words.trim(), limit)?;
         let rule = e.store.settings(&project)?.sessions;
-        Ok(json!({ "sessions": sessions, "next": next, "people": people, "on": rule.on, "days": rule.days }))
+        Ok(json!({ "sessions": page.sessions, "next": page.next, "people": page.people, "funnel": page.funnel, "on": rule.on, "days": rule.days }))
     })
     .await?;
     let outside = v["sessions"].as_array().is_some_and(|s| s.iter().any(|s| s["outside"] == true));
@@ -443,6 +496,64 @@ async fn project_sessions(AxState(e): S, Path(project): Path<String>, Query(q): 
         resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
     }
     Ok(resp)
+}
+
+/// `GET …/session-filters` → `{filters: [{id, name, filter, by, at}]}`: the project's saved
+/// filters of its sessions, in the order they were made, for whoever reads its previews (the
+/// catalogue's row); one naming a preview the caller doesn't read isn't listed.
+async fn session_filters(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions) -> crate::Result<Json<Value>> {
+    let filters = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        let readable: std::collections::HashSet<String> = e.store.rows(Some(&project))?.into_iter().filter(|r| r.desired != crate::Desired::Deleted && reads(&ext, r)).map(|r| r.id).collect();
+        Ok(e.store.session_filters(&project)?.into_iter().filter(|f| f.filter["preview"].as_str().is_none_or(|p| readable.contains(p))).collect::<Vec<_>>())
+    })
+    .await?;
+    Ok(Json(json!({ "filters": filters })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSessionFilter {
+    name: String,
+    filter: SessionFields,
+}
+
+/// The most characters a saved filter's name has.
+const FILTER_NAME_MAX: usize = 60;
+
+/// `{name, filter}` → 201 `{filter}`: a saved filter of the project's sessions, made by whoever
+/// manages its previews' rules (the catalogue's row: admin, as the rules are). `filter` holds the
+/// list's own fields, checked as its address is, and at least one of them; 409 for a name the
+/// project has or past [`crate::store::SAVED_FILTERS`].
+async fn save_session_filter(AxState(e): S, Path(project): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Response> {
+    let NewSessionFilter { name, filter } = body(&b)?;
+    let name = name.trim().to_string();
+    if name.is_empty() || name.chars().count() > FILTER_NAME_MAX || name.chars().any(char::is_control) {
+        return Err(Error::BadRequest(format!("name is one line of 1 to {FILTER_NAME_MAX} characters")));
+    }
+    filter.steps()?;
+    let filter = serde_json::to_value(&filter).map_err(|err| Error::Internal(err.to_string()))?;
+    if filter.as_object().is_none_or(|o| o.is_empty()) {
+        return Err(Error::BadRequest("filter names at least one of by, path, why, preview, branch, q or did".into()));
+    }
+    let (_, by) = maker_of(who, grant);
+    let saved = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.store.save_session_filter(&project, &name, &filter, &by)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "filter": saved }))).into_response())
+}
+
+/// `DELETE …/session-filters/{filter}` → 204: one of the project's saved filters gone (admin, as
+/// making one is).
+async fn delete_session_filter(AxState(e): S, Path((project, filter)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.store.delete_session_filter(&project, &filter)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -994,13 +1105,31 @@ async fn session_recording(AxState(e): S, Path((id, session)): Path<(String, Str
 /// One picture a kept session's replay shows from its page's own origin, as a note's
 /// ([`note_picture`]).
 async fn session_picture(AxState(e): S, Path((id, session, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    session_asset(e, id, session, crate::recording::assets::Kind::Picture, n).await
+}
+
+/// One font a kept session's replay loads from the preview's own hosts, as a note's
+/// ([`note_font`]).
+async fn session_font(AxState(e): S, Path((id, session, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    session_asset(e, id, session, crate::recording::assets::Kind::Font, n).await
+}
+
+async fn session_asset(e: Arc<crate::Engine>, id: String, session: String, kind: crate::recording::assets::Kind, n: String) -> crate::Result<Response> {
     check_id(&id)?;
-    let n = n.parse::<usize>().ok().filter(|n| *n < crate::recording::MAX_PICTURES);
-    let (Some(n), true) = (n, session_id_ok(&session)) else {
-        return Err(Error::NotFound("that replay shows no such picture".into()));
+    let (Some(n), true) = (asset_n(kind, &n), session_id_ok(&session)) else {
+        return Err(Error::NotFound("that replay shows no such picture or font".into()));
     };
-    let (kind, bytes) = e.session_picture(&id, &session, n).await?;
-    Ok(picture_response(&e, &id, kind, bytes))
+    let (t, bytes) = e.session_asset(&id, &session, kind, n).await?;
+    Ok(picture_response(&e, &id, t, bytes))
+}
+
+/// The `n` of a replay's picture or font: within its list's most.
+fn asset_n(kind: crate::recording::assets::Kind, n: &str) -> Option<usize> {
+    let most = match kind {
+        crate::recording::assets::Kind::Picture => crate::recording::MAX_PICTURES,
+        crate::recording::assets::Kind::Font => crate::recording::assets::MAX_FONTS,
+    };
+    n.parse::<usize>().ok().filter(|n| *n < most)
 }
 
 /// A draft's token as links carry it (`rdr_…`).
@@ -1076,17 +1205,27 @@ async fn note_recording(AxState(e): S, Path((id, note)): Path<(String, String)>)
 /// host answers the player's frame nothing. Only an image, never cached, and never anything a
 /// browser opening this address would run (its own policy, a sandbox).
 async fn note_picture(AxState(e): S, Path((id, note, n)): Path<(String, String, String)>) -> crate::Result<Response> {
-    check_id(&id)?;
-    let n = n.parse::<usize>().ok().filter(|n| *n < crate::recording::MAX_PICTURES);
-    let (Some(n), true) = (n, crate::store::note_id_ok(&note)) else {
-        return Err(Error::NotFound("that replay shows no such picture".into()));
-    };
-    let (kind, bytes) = e.note_picture(&id, &note, n).await?;
-    Ok(picture_response(&e, &id, kind, bytes))
+    note_asset(e, id, note, crate::recording::assets::Kind::Picture, n).await
 }
 
-/// A replay's picture as the player gets it: only an image, never cached, and nothing a browser
-/// opening its address would run (its own policy, a sandbox). Outside on a fork's preview.
+/// One font a note's session replay loads from the preview's own hosts (the `n`th of its
+/// `fonts`), for the player, which makes a `data:` URL of it, as of a picture ([`note_picture`]).
+async fn note_font(AxState(e): S, Path((id, note, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    note_asset(e, id, note, crate::recording::assets::Kind::Font, n).await
+}
+
+async fn note_asset(e: Arc<crate::Engine>, id: String, note: String, kind: crate::recording::assets::Kind, n: String) -> crate::Result<Response> {
+    check_id(&id)?;
+    let (Some(n), true) = (asset_n(kind, &n), crate::store::note_id_ok(&note)) else {
+        return Err(Error::NotFound("that replay shows no such picture or font".into()));
+    };
+    let (t, bytes) = e.note_asset(&id, &note, kind, n).await?;
+    Ok(picture_response(&e, &id, t, bytes))
+}
+
+/// A replay's picture or font as the player gets it: only an image or a font, never cached, and
+/// nothing a browser opening its address would run (its own policy, a sandbox). Outside on a
+/// fork's preview.
 fn picture_response(e: &crate::Engine, id: &str, kind: String, bytes: Vec<u8>) -> Response {
     let resp = (
         [
@@ -2238,7 +2377,7 @@ fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
          <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}a{{color:#4c8dff}}form{{margin:0 0 20px}}\
          @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}a{{color:#2065df}}}}</style></head>\
-         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/app/account\">Your previews mail settings</a></p></main></body></html>",
+         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/dashboard/account\">Your previews mail settings</a></p></main></body></html>",
         esc(heading),
         esc(lead)
     );

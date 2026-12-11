@@ -1,3 +1,4 @@
+import { radioArrows } from "../menu-keys";
 import { closeTeammate, isExpandedPage } from "@/lib/bots-panel";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronRight, OctagonX } from "lucide-react";
@@ -94,15 +95,17 @@ function Identity({ bot: b, onChanged }: { bot: BotRow; onChanged: (b: BotRow) =
   const color = botColor(b.owner, b.handle, b.avatar);
   const [seeds, setSeeds] = useState<(string | null)[]>(() => [own, ...faceSeeds(9)]);
   const [note, setNote] = useState<{ at: number; undo: { body: BotPatch; was: BotRow } | null; error: string | null } | null>(null);
-  const apply = async (body: BotPatch, was: BotRow, undoable = true) => {
+  const apply = async (body: BotPatch, was: BotRow, undoable = true): Promise<boolean> => {
     onChanged({ ...b, ...body } as BotRow);
     try {
       const saved = await viewerBots.patch(b.owner, b.handle, body);
       onChanged({ ...b, ...saved });
       setNote({ at: Date.now(), undo: undoable ? { body: undoOf(body, was), was } : null, error: null });
+      return true;
     } catch (e) {
       onChanged(was);
       setNote({ at: Date.now(), undo: null, error: errorText(e) });
+      return false;
     }
   };
   const look = (seed: string | null, c: BotColor) => void apply({ avatar: { kind: "generated", seed, color: c } }, b);
@@ -159,11 +162,13 @@ function Applied({ note, onUndo }: { note: { at: number; undo: { body: BotPatch;
   useEffect(() => {
     if (!note) return;
     setShown(true);
-    const t = window.setTimeout(() => setShown(false), note.error ? 8000 : 4000);
+    // Why it didn't save stays until the next change (Linear's): it's what to fix.
+    if (note.error) return;
+    const t = window.setTimeout(() => setShown(false), 4000);
     return () => window.clearTimeout(t);
   }, [note]);
   return (
-    <p aria-live="polite" className={`mt-1 flex h-5 items-center gap-1.5 text-[12px] transition-opacity duration-200 ${shown && note ? "opacity-100" : "pointer-events-none opacity-0"}`}>
+    <p aria-live="polite" role={note?.error ? "alert" : undefined} className={`mt-1 flex min-h-5 items-center gap-1.5 text-[12px] transition-opacity duration-200 ${shown && note ? "opacity-100" : "pointer-events-none opacity-0"}`}>
       {note?.error ? (
         <span className="text-danger">{note.error}</span>
       ) : (
@@ -181,7 +186,7 @@ function Applied({ note, onUndo }: { note: { at: number; undo: { body: BotPatch;
 }
 
 /** Text edited where it reads: a quiet field that saves on Enter or leaving it, and goes back on Escape. */
-function InPlace({ value, label, max, placeholder, className, multiline = false, onSave }: { value: string; label: string; max: number; placeholder?: string; className: string; multiline?: boolean; onSave: (v: string) => void }) {
+function InPlace({ value, label, max, placeholder, className, multiline = false, onSave }: { value: string; label: string; max: number; placeholder?: string; className: string; multiline?: boolean; onSave: (v: string) => Promise<boolean> | void }) {
   const [text, setText] = useState(value);
   const editing = useRef(false);
   useEffect(() => {
@@ -191,7 +196,8 @@ function InPlace({ value, label, max, placeholder, className, multiline = false,
     editing.current = false;
     const v = text.trim();
     if (!v && label === "Name") return setText(value);
-    if (v !== value) onSave(v);
+    // A save that failed keeps what was typed (the note above says why), never the old value back.
+    if (v !== value) void Promise.resolve(onSave(v)).then((ok) => ok === false && setText(v));
   };
   const common = {
     "aria-label": label,
@@ -334,11 +340,11 @@ function AdvancedForm({ bot: b, ctx, viewer, onSave, onChanged }: { bot: BotRow;
         <BudgetForm bot={b} onSave={(budget) => onSave({ budget })} />
       </div>
       {ctx?.org && !b.personal && (
-        <Line title="Who sees it" hint={b.visibility === "public" ? "Anyone can see its profile and its public work." : `Only ${b.owner}'s members.`}>
+        <Line title="Who sees it" hint={`${b.visibility === "public" ? "Anyone can see its profile and its public work." : `Only ${b.owner}'s members.`}${admin ? "" : ` ${b.owner}'s admins change it.`}`}>
           <Switch checked={b.visibility === "public"} disabled={busy || !admin} onChange={(on) => void act(() => onSave({ visibility: on ? "public" : "members" }))} aria-label="Anyone can see it" />
         </Line>
       )}
-      <Line title="Manager" hint="Plans a goal, hands the pieces to other bots and checks them. Writes no code.">
+      <Line title="Manager" hint={`Plans a goal, hands the pieces to other bots and checks them. Writes no code.${admin ? "" : ` ${b.owner}'s admins change it.`}`}>
         <Switch checked={b.can_lead} disabled={busy || !admin} onChange={(on) => void act(() => onSave({ can_lead: on }))} aria-label="Manager" />
       </Line>
       <Line title="Emergency stop" hint={b.estop ? "On. It takes no work until it's turned off." : "Ends its work at once and takes no more."}>
@@ -520,7 +526,7 @@ function RunsOnForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext; o
           const changed = next.credential !== b.credential || next.endpoint_id !== b.endpoint_id || next.teammates !== b.teammates;
           if (changed && !(next.credential === "endpoint" && !next.endpoint_id)) void s.run(() => onSave(next))();
         }}
-        ctx={{ ...ctx, home: b.home.label, settingsHref: `/app/bots/settings?owner=${encodeURIComponent(b.owner)}` }}
+        ctx={{ ...ctx, home: b.home.label, settingsHref: `/dashboard/bots/settings?owner=${encodeURIComponent(b.owner)}` }}
       />
       <Said {...s} />
     </div>
@@ -569,6 +575,17 @@ function AccessForm({ bot: b, repos, cur }: { bot: BotRow; repos: { repo: string
 }
 
 const money = (s: string) => (s.trim() === "" ? null : Math.max(0, Number(s)));
+const MONEY = /^\d+(\.\d{1,2})?$/;
+/** Why a budget field won't save as typed (never a cap dropped or a number moved without a word). */
+export function budgetProblem(monthly: string, session: string, minutes: string, children: string, lead: boolean): string | null {
+  if (monthly.trim() && !MONEY.test(monthly.trim())) return "A month is dollars, like 50 or 12.50.";
+  if (session.trim() && !MONEY.test(session.trim())) return "A session is dollars, like 5 or 2.50.";
+  const m = Number(minutes);
+  if (!Number.isInteger(m) || m < 1 || m > 240) return "Minutes a turn is 1 to 240.";
+  const c = Number(children);
+  if (lead && (!Number.isInteger(c) || c < 1 || c > 200)) return "Issues a goal is 1 to 200.";
+  return null;
+}
 
 /** Its budget, each field applied when the person leaves it. */
 function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["budget"]) => Promise<void> }) {
@@ -578,9 +595,11 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
   const [children, setChildren] = useState(String(b.budget.goal_children ?? 30));
   const usage = useLoad(() => viewerBots.usage(b.owner, b.handle), [b.owner, b.handle]);
   const s = useSave();
-  const next = { monthly_usd: money(monthly), session_usd: money(session), turn_minutes: Math.max(1, Math.min(240, Number(minutes) || 60)), goal_children: Math.max(1, Math.min(200, Number(children) || 30)) };
+  const problem = budgetProblem(monthly, session, minutes, children, b.can_lead);
+  const next = { monthly_usd: money(monthly), session_usd: money(session), turn_minutes: Number(minutes), goal_children: b.can_lead ? Number(children) : (b.budget.goal_children ?? 30) };
   const dirty = next.monthly_usd !== b.budget.monthly_usd || next.session_usd !== b.budget.session_usd || next.turn_minutes !== b.budget.turn_minutes || next.goal_children !== b.budget.goal_children;
-  const commit = () => dirty && void s.run(() => onSave(next))();
+  // Only what reads as typed is saved: a bad amount or a minute count out of range says why instead.
+  const commit = () => !problem && dirty && void s.run(() => onSave(next))();
   const spent = usage.status === "ready" ? usage.data.usd : (b.usd_month ?? 0);
   // No budget set: $50 a month on a key (a plan's turns cost nothing, so they count for none).
   const cap = next.monthly_usd ?? KEY_MONTHLY_USD;
@@ -631,6 +650,11 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
           )}
         </div>
       </div>
+      {problem && (
+        <p role="alert" className="text-[12px] text-danger">
+          {problem}
+        </p>
+      )}
       <Said {...s} />
     </form>
   );
@@ -664,7 +688,7 @@ function RemoveButton({ bot: b }: { bot: BotRow; viewer: string | null }) {
           try {
             await viewerBots.remove(b.owner, b.handle);
             gone(b);
-            if (isExpandedPage(window.location.pathname)) void navigate({ href: "/app" });
+            if (isExpandedPage(window.location.pathname)) void navigate({ href: "/dashboard" });
           } catch (e) {
             setError(errorText(e));
             setBusy(false);
@@ -691,13 +715,14 @@ export function gone(b: BotRow) {
 /** Read or write on one repo; write only where the person can write. */
 export function LevelToggle({ value, max, onChange, disabled, label }: { value: "read" | "write"; max: "read" | "write"; onChange: (v: "read" | "write") => void; disabled?: boolean; label: string }) {
   return (
-    <span role="radiogroup" aria-label={label} className={`flex shrink-0 rounded-lg border border-line p-0.5 ${disabled ? "opacity-40" : ""}`}>
+    <span role="radiogroup" aria-label={label} onKeyDown={(e) => !disabled && max === "write" && radioArrows(e, ["read", "write"] as const, value, onChange)} className={`flex shrink-0 rounded-lg border border-line p-0.5 ${disabled ? "opacity-40" : ""}`}>
       {(["read", "write"] as const).map((l) => (
         <button
           key={l}
           type="button"
           role="radio"
           aria-checked={value === l}
+          tabIndex={value === l ? 0 : -1}
           disabled={disabled || (l === "write" && max !== "write")}
           title={l === "write" && max !== "write" ? "You can only read this repository, so it can only read it too." : undefined}
           onClick={() => onChange(l)}
@@ -864,6 +889,12 @@ function auditWords(a: AuditEntry): string {
       return "changed a pool account";
     case "pool.settings":
       return `changed ${fieldNames(d.fields, POOL_SETTING)} in the pool`;
+    case "pool.machine.join":
+      return "connected a machine to the pool";
+    case "pool.machine.leave":
+      return "disconnected a machine from the pool";
+    case "pool.machine.failed":
+      return "tried to connect a machine to the pool, and it didn't join";
     default:
       return a.action.replace(/[._]/g, " ");
   }

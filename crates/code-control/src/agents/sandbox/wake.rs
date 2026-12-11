@@ -3,7 +3,8 @@
 //!
 //! - **Sleep.** At each look the owner's reconciler asks [`Code::goes_to_sleep`] about a running
 //!   sandbox. Its machine is busy while a thread on it is starting or running in the mirror (a
-//!   thread only waiting on its user isn't: it was asked to wait). Activity the relay sees go by
+//!   thread only waiting on its user isn't: it was asked to wait), and while it hosts an org's pool
+//!   with a pool turn running on any home (`bots::pool::hosts_live_pool`). Activity the relay sees go by
 //!   (a command for it, as it goes out and as its reply comes; terminal output) is noted in
 //!   memory ([`Agents::touch`]) and folded into the durable `last_active_at` at each look; a
 //!   wake sets it too, and so does coming up (its status becoming `running`), so the window starts
@@ -48,8 +49,10 @@ impl Code {
         let Some(since) = self.sandboxes.reconcilers.lock().get(&s.owner_id).map(|r| r.since) else { return false };
         let db = self.db.sql();
         let now = code_sql::now_ms();
-        // Offline, the mirror's statuses are the daemon's last word, not work going on.
-        let busy = self.agents.online(&s.machine_id) && mirror::machine_busy(db, &s.machine_id).unwrap_or(true);
+        // Offline, the mirror's statuses are the daemon's last word, not work going on. An org's
+        // pool on it is in use while a pool turn runs anywhere (docs/code/bots.md §6.3).
+        let busy = (self.agents.online(&s.machine_id) && mirror::machine_busy(db, &s.machine_id).unwrap_or(true))
+            || crate::bots::pool::hosts_live_pool(self, &s.machine_id).unwrap_or(true);
         let durable = s.last_active_at.unwrap_or(s.created_at);
         let last = if busy { now } else { durable.max(self.agents.touched(&s.machine_id).unwrap_or(0)) };
         if last > durable
@@ -89,6 +92,18 @@ impl Code {
             return reply;
         }
         self.agents.command(&m.id, id, by, command, grant, self.agents.command_timeout()).await
+    }
+
+    /// Wake an asleep sandbox for a stream to the pool it hosts (`tunnel.rs`), waiting for its link
+    /// as a command would.
+    pub(crate) async fn wake_for_stream(&self, m: &MachineRow) -> Result<(), String> {
+        if m.sandbox.is_some()
+            && self.sandboxes.backend.is_some()
+            && let Some(Reply::Error(e)) = self.wake(m).await
+        {
+            return Err(e.message);
+        }
+        Ok(())
     }
 
     /// Make sure a sandbox machine is up for a command: at once when it runs and is connected;

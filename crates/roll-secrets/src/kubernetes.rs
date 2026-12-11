@@ -115,8 +115,9 @@ pub struct NewKubernetesCluster {
     pub cluster_wide: bool,
 }
 
-/// `PATCH …/kubernetes/{id}`: what the cluster's links may reach. A cluster registered before
-/// allowlists takes `namespaces` first, and its `cluster_wide` is then `false` unless it says so.
+/// `PATCH …/kubernetes/{id}`: what the cluster's links may reach, or its admin token. A cluster
+/// registered before allowlists takes `namespaces` first, and its `cluster_wide` is then `false`
+/// unless it says so.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KubernetesClusterChange {
@@ -124,6 +125,10 @@ pub struct KubernetesClusterChange {
     pub namespaces: Option<Vec<String>>,
     #[serde(default)]
     pub cluster_wide: Option<bool>,
+    /// A new admin token, checked with the API server before it replaces the old one: the
+    /// cluster is then the caller's (its maker moves to them).
+    #[serde(default)]
+    pub token: Option<Value>,
 }
 
 /// The most entries in a cluster's `namespaces`.
@@ -397,6 +402,21 @@ impl Opened {
         names::url_host(&self.api_url)
     }
 
+    /// A registration's check of its admin token (outside any transaction): discovery answers any
+    /// valid token, so the address, the TLS trust and the token are proven.
+    fn check(&self, deliver: &dyn Deliver) -> Result<()> {
+        let (status, _) = self.call(deliver, "GET", "/api", None).map_err(|e| Error::BadRequest(format!("roll couldn't reach {}: {e}", self.name)))?;
+        if status != 200 {
+            let why = match status {
+                401 => hint(401, "", ""),
+                404 => ": is api_url the API server?".into(),
+                _ => String::new(),
+            };
+            return Err(Error::BadRequest(format!("{} answered {status} to the admin token{why}", self.host())));
+        }
+        Ok(())
+    }
+
     /// One call with the admin token. Errors name the host, never a token or the answer.
     fn call(&self, deliver: &dyn Deliver, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, zeroize::Zeroizing<Vec<u8>>)> {
         let auth = Value::new(format!("Bearer {}", self.token.expose()));
@@ -404,6 +424,15 @@ impl Opened {
         let headers = [("authorization", &auth), ("accept", &accept)];
         deliver.request_trusting(self.ca.as_ref().map(Value::expose), method, &format!("{}{path}", self.api_url), &headers, body.map(|b| ("application/json", b)), ANSWER_MAX)
     }
+}
+
+/// A service account token as a registration takes it: trimmed, one line, 16 KiB at most.
+fn admin_token(token: &Value) -> Result<Value> {
+    let t = token.expose().trim();
+    if t.is_empty() || t.len() > 16 * 1024 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::BadRequest("token is a service account token (16 KiB at most)".into()));
+    }
+    Ok(Value::new(t))
 }
 
 /// Why a status failed, in roll's words (never the server's message): `needs` is the permission
@@ -655,22 +684,9 @@ impl Secrets {
             return Err(Error::BadRequest("ca_pem is the cluster's CA certificates, PEM (64 KiB at most)".into()));
         }
         let allowed = namespaces(n.namespaces)?;
-        let token = n.token.expose().trim();
-        if token.is_empty() || token.len() > 16 * 1024 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(Error::BadRequest("token is a service account token (16 KiB at most)".into()));
-        }
-        let token = Value::new(token);
+        let token = admin_token(&n.token)?;
         let probe = Opened { name: n.name.clone(), api_url: api_url.clone(), token: token.clone(), ca: ca.clone().map(Value::new), allowed: Allowed { namespaces: None, cluster_wide: false } };
-        // Discovery answers any valid token: the address, the TLS trust and the token, proven.
-        let (status, _) = probe.call(deliver.as_ref(), "GET", "/api", None).map_err(|e| Error::BadRequest(format!("roll couldn't reach {}: {e}", probe.name)))?;
-        if status != 200 {
-            let why = match status {
-                401 => hint(401, "", ""),
-                404 => ": is api_url the API server?".into(),
-                _ => String::new(),
-            };
-            return Err(Error::BadRequest(format!("{host} answered {status} to the admin token{why}")));
-        }
+        probe.check(deliver.as_ref())?;
         let dek = self.project(project)?;
         let id = names::new_id("kube", 16);
         let sealed_token = dek.seal(&aad(project, &id, "token"), &token);
@@ -690,30 +706,57 @@ impl Secrets {
         Ok(k)
     }
 
-    /// Change where a cluster's links may reach (`PATCH …/kubernetes/{id}`, project `admin`, as
-    /// registering it is). Links already set outside it are refused at their next issue.
+    /// Change where a cluster's links may reach, or its admin token (`PATCH …/kubernetes/{id}`,
+    /// project `admin`, as registering it is). Links already set outside it are refused at their
+    /// next issue. A new token is checked with the API server first (outside the write), as
+    /// registering checks one, and makes the caller the cluster's maker; one it refuses changes
+    /// nothing. Links keep working: every issue and revocation from then on uses it.
     pub fn update_kubernetes_cluster(&self, project: &str, id: &str, ch: KubernetesClusterChange, caller: &Caller) -> Result<KubernetesCluster> {
         caller.need(Action::Admin, &Scope::project(project))?;
-        self.project(project)?;
+        let dek = self.project(project)?;
         let allowed = ch.namespaces.map(|n| namespaces(Some(n))).transpose()?.map(|n| json!(n).to_string());
-        if allowed.is_none() && ch.cluster_wide.is_none() {
-            return Err(Error::BadRequest("change namespaces, cluster_wide or both".into()));
+        let reach_asked = allowed.is_some() || ch.cluster_wide.is_some();
+        if !reach_asked && ch.token.is_none() {
+            return Err(Error::BadRequest("change namespaces, cluster_wide, token or several".into()));
         }
+        let replacer = ch.token.as_ref().map(|_| self.replacer(caller)).transpose()?;
+        let sealed = match &ch.token {
+            Some(token) => {
+                let deliver = self.deliver.as_ref().ok_or_else(|| Error::BadRequest("Kubernetes clusters aren't on this server".into()))?;
+                let token = admin_token(token)?;
+                let row: Option<(String, String, Option<Vec<u8>>)> = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT name, api_url, ca FROM kubernetes_clusters WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))?;
+                let (name, api_url, ca) = row.ok_or_else(|| Error::NotFound(format!("no Kubernetes cluster {id}")))?;
+                let ca = ca.map(|ca| dek.open(&aad(project, id, "ca"), &ca)).transpose()?;
+                Opened { name, api_url, token: token.clone(), ca, allowed: Allowed { namespaces: None, cluster_wide: false } }.check(deliver.as_ref())?;
+                Some(dek.seal(&aad(project, id, "token"), &token))
+            }
+            None => None,
+        };
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let had: Option<String> = c
                 .query_row("SELECT namespaces FROM kubernetes_clusters WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0))
                 .optional()?
                 .ok_or_else(|| Error::NotFound(format!("no Kubernetes cluster {id}")))?;
-            // One from before allowlists takes them whole: cluster-wide roles only when asked for.
-            let cluster_wide = match (&had, &allowed) {
-                (None, None) => return Err(Error::BadRequest("this cluster was registered before namespace allowlists: set its namespaces".into())),
-                (None, Some(_)) => Some(ch.cluster_wide.unwrap_or(false)),
-                _ => ch.cluster_wide,
-            };
-            c.execute("UPDATE kubernetes_clusters SET namespaces = COALESCE(?, namespaces), cluster_wide = COALESCE(?, cluster_wide) WHERE id = ?", params![allowed, cluster_wide.map(i64::from), id])?;
+            let mut said = vec![];
+            if reach_asked {
+                // One from before allowlists takes them whole: cluster-wide roles only when asked for.
+                let cluster_wide = match (&had, &allowed) {
+                    (None, None) => return Err(Error::BadRequest("this cluster was registered before namespace allowlists: set its namespaces".into())),
+                    (None, Some(_)) => Some(ch.cluster_wide.unwrap_or(false)),
+                    _ => ch.cluster_wide,
+                };
+                c.execute("UPDATE kubernetes_clusters SET namespaces = COALESCE(?, namespaces), cluster_wide = COALESCE(?, cluster_wide) WHERE id = ?", params![allowed, cluster_wide.map(i64::from), id])?;
+            }
+            if let (Some(sealed), Some(by)) = (&sealed, &replacer) {
+                let moved = crate::caller::replace_registration_credential(c, crate::caller::Registration::KubernetesToken, id, sealed, by)?;
+                said.push(format!("replaced its admin token{moved}"));
+            }
             let k = c.query_row(&format!("SELECT {} FROM kubernetes_clusters WHERE id = ?", KubernetesCluster::COLUMNS), [id], KubernetesCluster::row)?;
-            audit::record(c, self.keys()?, project, caller, "kubernetes.update", None, None, &[], &format!("set Kubernetes cluster {}'s reach{}", k.name, reach(&k)), now)?;
+            if reach_asked {
+                said.insert(0, format!("set its reach{}", reach(&k)));
+            }
+            audit::record(c, self.keys()?, project, caller, "kubernetes.update", None, None, &[], &format!("Kubernetes cluster {}: {}", k.name, said.join("; ")), now)?;
             Ok(k)
         })
     }

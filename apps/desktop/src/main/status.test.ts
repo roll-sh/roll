@@ -160,7 +160,7 @@ describe("daemon output", () => {
 
 describe("first-run login", () => {
   it("finds the prompt in JSON or plain output", () => {
-    const url = "https://roll.sh/app/agents/connect?code=ABCD-EFGH";
+    const url = "https://roll.sh/dashboard/agents/connect?code=ABCD-EFGH";
     expect(parseLoginLine(JSON.stringify({ device_code: "d", user_code: "ABCD-EFGH", verification_uri: url, interval: 5, expires_in: 900 }))).toEqual({ code: "ABCD-EFGH", url });
     expect(parseLoginLine(`  ${url}`)).toEqual({ code: "ABCD-EFGH", url });
     expect(parseLoginLine("Starting device login…")).toBeNull();
@@ -191,7 +191,7 @@ describe("first-run login", () => {
         onPrompt: (p) => prompts.push(p),
       });
       expect(await login.done).toEqual({ ok: true });
-      expect(prompts).toEqual([{ code: "ABCD-EFGH", url: "https://roll.sh/app/agents/connect?code=ABCD-EFGH" }]);
+      expect(prompts).toEqual([{ code: "ABCD-EFGH", url: "https://roll.sh/dashboard/agents/connect?code=ABCD-EFGH" }]);
       expect(existsSync(agentJson)).toBe(true);
       expect(readFileSync(join(dir, "calls"), "utf8")).toMatch(/ agent login --json --api https:\/\/api\.roll\.sh\n$/);
       expect(readFileSync(log.file, "utf8")).toContain('"status":"approved"');
@@ -212,7 +212,7 @@ describe("first-run login", () => {
         onPrompt: (p) => prompts.push(p),
       });
       expect(await login.done).toEqual({ ok: true });
-      expect(prompts).toEqual([{ code: "ABCD-EFGH", url: "https://roll.sh/app/agents/connect?code=ABCD-EFGH" }]);
+      expect(prompts).toEqual([{ code: "ABCD-EFGH", url: "https://roll.sh/dashboard/agents/connect?code=ABCD-EFGH" }]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

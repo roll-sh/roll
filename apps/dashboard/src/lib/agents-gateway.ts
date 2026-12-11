@@ -24,12 +24,14 @@ import {
   type GatewaySettings,
   type GatewayUrl,
   type KeyChange,
+  type KeyLimits,
   type LogEntry,
   type Machine,
   type MachineId,
   type ProviderId,
   type Reply,
   type RouteSpec,
+  type SubscriptionProvider,
   type UpstreamKind,
   type UpstreamSpec,
   type UsageBucket,
@@ -67,7 +69,11 @@ export function gatewayOn(client: AgentsClient, host: Machine) {
       ),
     body: (seq: number) => run({ type: "gateway.log.body", seq }, "gateway_log_body"),
     revoke: (clientId: string) => run({ type: "gateway.client.revoke", client: clientId }, "ok"),
+    /** A key's limits (and name) from now on: the next request with it is held to them. */
+    limits: (clientId: string, limits: KeyLimits, name?: string) => run({ type: "gateway.client.limits", client: clientId, limits, ...(name ? { name } : {}) }, "ok"),
     remove: () => run({ type: "gateway.remove" }, "ok"),
+    /** Stop it and start it again with what it has: accounts, keys and clients kept. */
+    restart: () => run({ type: "gateway.restart" }, "ok"),
   };
 }
 
@@ -109,14 +115,14 @@ export const KIND_PRESETS: Record<UpstreamKind, KindPreset> = {
     speaks: "Messages",
     url: null,
     needsUrl: false,
-    key: { label: "API key", placeholder: "sk-ant-…", hint: "An API key from console.anthropic.com. Never a Claude.ai login: subscriptions don't go through a gateway." },
+    key: { label: "API key", placeholder: "sk-ant-…", hint: "An API key from console.anthropic.com. A Claude plan signs in as a subscription upstream instead." },
   },
   openai: {
     label: "OpenAI",
     speaks: "Chat and Responses",
     url: null,
     needsUrl: false,
-    key: { label: "API key", placeholder: "sk-…", hint: "An API key from platform.openai.com. Never a ChatGPT login." },
+    key: { label: "API key", placeholder: "sk-…", hint: "An API key from platform.openai.com. A ChatGPT plan signs in (Codex) as a subscription upstream instead." },
   },
   azure_openai: {
     label: "Azure OpenAI",
@@ -164,6 +170,27 @@ export const KIND_PRESETS: Record<UpstreamKind, KindPreset> = {
     needsUrl: true,
     key: { label: "API key", placeholder: "Key (optional)", hint: "Sent as a bearer token. A local model server may need none.", optional: true },
   },
+  subscription: {
+    label: "Subscription",
+    speaks: "Its provider's APIs",
+    url: null,
+    needsUrl: false,
+    key: { label: "Sign-in", placeholder: "", hint: "Accounts sign in on the gateway's machine (gateway.signin.start); there's no key.", optional: true },
+  },
+};
+
+/** Where a subscription upstream's requests go (model-gateway `providers::api_host`). */
+export const SUBSCRIPTION_HOSTS: Record<SubscriptionProvider, string> = {
+  claude: "api.anthropic.com",
+  codex: "chatgpt.com",
+  copilot: "api.githubcopilot.com",
+  kimi: "api.kimi.com",
+  "kimi-ai": "api.kimi.ai",
+  xai: "api.x.ai",
+  meta: "api.meta.ai",
+  "gemini-cli": "cloudcode-pa.googleapis.com",
+  antigravity: "daily-cloudcode-pa.googleapis.com",
+  devin: "server.codeium.com",
 };
 
 /** The base URL an upstream is reached at, for its row. */
@@ -174,6 +201,7 @@ export function upstreamUrl(u: UpstreamSpec): string {
   if (u.kind === "openrouter") return "https://openrouter.ai/api/v1";
   if (u.kind === "bedrock") return `bedrock-runtime.${u.region ?? "?"}.amazonaws.com`;
   if (u.kind === "vertex") return `${u.region ?? "?"}-aiplatform.googleapis.com · ${u.project ?? "?"}`;
+  if (u.kind === "subscription" && u.provider) return SUBSCRIPTION_HOSTS[u.provider];
   return "";
 }
 
@@ -278,6 +306,10 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (u.kind === "vertex" && !(region && PLAIN.test(region) && project && PLAIN.test(project))) return { error: "Google Vertex AI needs a project and a region (us-east5)" };
   if ((region && !PLAIN.test(region)) || (project && !PLAIN.test(project))) return { error: "a region or project is letters, digits, -, _ and ." };
   if (u.responses && u.kind !== "openai_compatible") return { error: "only an OpenAI-compatible upstream says whether it speaks Responses" };
+  if (u.kind === "subscription") {
+    if (!u.provider) return { error: "a subscription upstream names its provider (claude, codex, …)" };
+    if (base_url || key_ref || u.allow_private) return { error: "a subscription upstream has no base URL, key or private address: its provider's hosts are fixed" };
+  } else if (u.provider) return { error: "only a subscription upstream names a provider" };
   const models = (u.models ?? []).map((m) => m.trim()).filter(Boolean);
   if (models.length > GATEWAY_LIMITS.models) return { error: `at most ${GATEWAY_LIMITS.models} models per upstream` };
   for (const m of models) {
@@ -304,6 +336,7 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (u.allow_private) out.allow_private = true;
   if (key_ref) out.key_ref = key_ref;
   if (u.disabled) out.disabled = true;
+  if (u.provider) out.provider = u.provider;
   return { upstream: out };
 }
 
@@ -400,13 +433,19 @@ export function urlFor(address: string, port: number): string {
   return `http://${isIPv6(a) ? `[${a}]` : a}:${port}`;
 }
 
+/** A sandbox roll hosts elsewhere (not `local`: not in the roll server's own Docker): no route to the owner's network. */
+export const hostedSandbox = (machine: Pick<Machine, "sandbox">): boolean => !!machine.sandbox && !machine.sandbox.local;
+
 /**
- * Why a machine can't reach the gateway by any URL it has, or `null`. A hosted sandbox has no route
- * to the owner's computers (docs/code/gateway.md, "Hosted sandboxes"); anything else needs an
- * address in the plan.
+ * Whether `machine` reaches the gateway through a port roll's relay forwards rather than a URL
+ * (docs/code/gateway.md, "Reachability"), as the relay decides it: a hosted sandbox (no route to the
+ * owner's network), any machine of a gateway on a sandbox (nothing reaches a sandbox's network), or
+ * a plan with no URLs. The host itself uses loopback.
  */
-/** A sandbox roll hosts elsewhere (not Docker on the owner's computer): no route to the gateway. */
-export const hostedSandbox = (machine: Pick<Machine, "sandbox">): boolean => !!machine.sandbox && machine.sandbox.backend !== "docker";
+export function throughRoll(machine: Pick<Machine, "id" | "sandbox">, plan: Pick<GatewayPlan, "host" | "urls">, host: Pick<Machine, "sandbox"> | undefined): boolean {
+  if (machine.id === plan.host) return false;
+  return hostedSandbox(machine) || !!host?.sandbox || !(plan.urls ?? []).length;
+}
 
 /**
  * The providers of `machine` that another of its endpoints serves now. A provider uses one endpoint,
@@ -434,11 +473,17 @@ export function joinProviders(machine: Machine, moved: ReadonlySet<ProviderId>):
   return (machine.info?.providers ?? []).map((p) => p.id).filter((p) => !kept.has(p));
 }
 
-export function reachProblem(machine: Machine, plan: Pick<GatewayPlan, "host" | "urls">): string | null {
+/** How `machine` reaches the gateway, in words: the host's own loopback, roll's relay, or the plan's URLs. */
+export function reachLine(machine: Pick<Machine, "id" | "sandbox">, plan: Pick<GatewayPlan, "host" | "urls">, host: Pick<Machine, "sandbox" | "name"> | undefined): string | null {
   if (machine.id === plan.host) return null;
-  if (hostedSandbox(machine)) return "A hosted sandbox can't reach your computers: give it its own keys or login.";
-  if (!(plan.urls ?? []).length) return "Add an address it can reach the gateway at (Tailscale, LAN or Docker) first.";
+  if (throughRoll(machine, plan, host)) return `Through roll: a port on it carries its requests to ${host?.name ?? "the gateway"}, for it alone.`;
   return null;
+}
+
+/** The URL a join names: none through roll (the relay forwards a port), else the one picked or the plan's first. */
+export function joinUrl(machine: Pick<Machine, "id" | "sandbox">, plan: Pick<GatewayPlan, "host" | "urls">, host: Pick<Machine, "sandbox"> | undefined, port: number, picked?: string): string | undefined {
+  if (throughRoll(machine, plan, host)) return undefined;
+  return picked ?? defaultUrl(plan, port, machine.id);
 }
 
 // ── the notice (the user's explicit requirement: one wording, everywhere) ──

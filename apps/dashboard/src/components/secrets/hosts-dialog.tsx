@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { Environment, Secret } from "@/lib/secrets-api";
 import { DEFAULT_HEADER, hostsBody, hostsForm, type HostsForm } from "@/lib/secrets-hosts";
 import { Dialog } from "../agents/ui/dialog";
@@ -13,6 +13,7 @@ import { dangerButton, ErrorNote, errorText, field, ghost, label, primary, texta
  */
 export function HostsDialog({ open, onClose, env, path, secret, onSaved }: { open: boolean; onClose: () => void; env: Environment; path: string; secret: Secret | null; onSaved: () => void }) {
   const { api } = useSecrets();
+  const problemId = useId();
   const [form, setForm] = useState<HostsForm>(() => hostsForm(secret?.hosts));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,11 +87,12 @@ export function HostsDialog({ open, onClose, env, path, secret, onSaved }: { ope
             onChange={(e) => setForm({ ...form, placement: p.kind === "header" ? { kind: "header", header: e.target.value } : { kind: "query", query: e.target.value } })}
             spellCheck={false}
             aria-invalid={problem !== null}
+            aria-describedby={problem !== null ? problemId : undefined}
             aria-label={p.kind === "header" ? "Header template" : "Query parameter"}
           />
           <p className="mt-1 text-[11.5px] text-muted">{p.kind === "header" ? "{} is where the value goes. A placeholder in any other header blocks the request." : "Only as this parameter's whole value."}</p>
         </div>
-        {problem && <p className="text-[11.5px] text-danger">{problem}</p>}
+        {problem && <p id={problemId} className="text-[11.5px] text-danger">{problem}</p>}
         <label className="flex items-start gap-2 text-[12px]">
           <input type="checkbox" className="mt-0.5" checked={form.untrusted} onChange={(e) => setForm({ ...form, untrusted: e.target.checked })} />
           <span>

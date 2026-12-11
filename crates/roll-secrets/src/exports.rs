@@ -118,7 +118,7 @@ impl Secrets {
         let by = if adds {
             let what = format!("sharing {slug}:{path} with other projects (every reader of their importing folders reads it)");
             if was_guarded {
-                self.decides_for_others(caller, &at, &format!("/app/projects/{project}/secrets?env={slug}"), &what)?;
+                self.decides_for_others(caller, &at, &format!("/dashboard/projects/{project}/secrets?env={slug}"), &what)?;
             } else if !self.standing_allows(caller, Action::Admin, &at)? {
                 return Err(Error::Forbidden(format!("{what} takes an admin's own role here: a time-boxed elevation does the work, never decides for others")));
             }

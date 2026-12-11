@@ -73,6 +73,9 @@ GET /v1/previews/projects/{project}/flows/{flow}                               a
 POST /v1/previews/projects/{project}/flows                                     a person's call (a flow from a replay they watched, in the dashboard)
 PUT /v1/previews/projects/{project}/flows/{flow}                               a person's call (a flow's steps, edited in the dashboard)
 DELETE /v1/previews/projects/{project}/flows/{flow}                            a person's call (a flow, deleted in the dashboard)
+GET /v1/previews/projects/{project}/session-filters                            the dashboard's (its sessions list's saved filters; previews_project_sessions takes their fields)
+POST /v1/previews/projects/{project}/session-filters                           a person's call (a filter of the sessions list, named in the dashboard)
+DELETE /v1/previews/projects/{project}/session-filters/{filter}                a person's call (a saved filter, deleted in the dashboard)
 POST /v1/previews/{id}/webhooks                                                answers or sets a credential (a webhook URL's token)
 POST /v1/previews/{id}/approve                                                 a person's call (approving, accepting, cutting off)
 PUT /v1/previews/{id}/env                                                      answers or sets a credential (a preview's env is reveal: the answer's vars are hidden from a grant that can't reveal)
@@ -96,10 +99,12 @@ POST /v1/previews/{id}/notes/{note}/requests                                   a
 GET /v1/previews/{id}/notes/{note}/recording                                   the dashboard's (a note's session replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
 POST /v1/previews/{id}/notes/{note}/recording                                  a person's call (their own session replay, attached to their own note by roll's window)
 GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}                      the dashboard's (a session replay's picture, for its sandboxed player)
+GET /v1/previews/{id}/notes/{note}/recording/fonts/{n}                         the dashboard's (a session replay's font, for its sandboxed player)
 POST /v1/previews/{id}/notes/{note}/draft                                      a person's call (the draft their own note was posted from, claimed by roll's window so their page lets go of the text)
 GET /v1/previews/{id}/drafts/{draft}                                           the dashboard's (a note a person hasn't posted yet, read by roll's window from the token their page handed it)
 GET /v1/previews/{id}/sessions/{session}                                       the dashboard's (a kept session's replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
 GET /v1/previews/{id}/sessions/{session}/pictures/{n}                          the dashboard's (a session replay's picture, for its sandboxed player)
+GET /v1/previews/{id}/sessions/{session}/fonts/{n}                             the dashboard's (a session replay's font, for its sandboxed player)
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
 POST /v1/projects/{id}/branches/{branch}/evict                                 the operator's (health, migrations, process control)
 POST /v1/projects/{id}/decoy-roles                                             a person's call: decoys are planted by a person (#432)
@@ -142,6 +147,7 @@ PATCH /v1/secrets/projects/{project}                                           a
 POST /v1/secrets/projects/{project}/adopt                                      a person's call: adopting what the operator account made binds it to the adopter, who answers for what it does from then on
 POST /v1/secrets/projects/{project}/atlas-projects                             an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/atlas-projects/{id}                      an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/atlas-projects/{id}                       an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 * /v1/secrets/projects/{project}/audit/sinks                                   an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/audit/sinks/{id}                         an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/audit/sinks/{id}                          an outside integration's setup: an admin's (pausing what the audit log's receiver gets)
@@ -170,6 +176,7 @@ POST /v1/secrets/projects/{project}/cloud-accounts                             a
 DELETE /v1/secrets/projects/{project}/cloud-accounts/{id}                      an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/directories                                an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/directories/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/directories/{id}                          an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 POST /v1/secrets/projects/{project}/environments/{env}/decoys                  a person's call (decoys are planted by a person, #392)
 GET /v1/secrets/projects/{project}/environments/{env}/deletion                 the dashboard's (the delete dialog: what goes and breaks; the delete's own 409 names the same)
 GET /v1/secrets/projects/{project}/environments/{env}/digest                   roll run --watch's change signal
@@ -195,6 +202,7 @@ POST /v1/secrets/projects/{project}/gateways                                   a
 DELETE /v1/secrets/projects/{project}/gateways/{id}                            an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/github-apps                                an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/github-apps/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/github-apps/{id}                          an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 POST /v1/secrets/projects/{project}/health/dismiss                             a person's call (saying a finding, a leak alert too, isn't to fix: an agent never hides one; secrets_health lists them, dismissed or not)
 POST /v1/secrets/projects/{project}/health/reopen                              a person's call (taking back a dismissal of a finding)
 * /v1/secrets/projects/{project}/identities                                    an outside integration's setup: an admin's, with its credentials
@@ -207,7 +215,7 @@ POST /v1/secrets/projects/{project}/identities/{id}/machines/prune             t
 * /v1/secrets/projects/{project}/kms                                           an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/kms/rotate-data-key                      a person's call (a new data key for the project: everything it sealed is re-encrypted and the older key destroyed)
 POST /v1/secrets/projects/{project}/kubernetes                                 an outside integration's setup: an admin's, with its credentials
-PATCH /v1/secrets/projects/{project}/kubernetes/{id}                           an outside integration's setup: an admin's (what its links may reach)
+PATCH /v1/secrets/projects/{project}/kubernetes/{id}                           an outside integration's setup: an admin's (what its links may reach, or its admin token: a credential, a person's call)
 DELETE /v1/secrets/projects/{project}/kubernetes/{id}                          an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/outside-databases                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/outside-databases/{id}                   an outside integration's setup: an admin's, with its credentials
@@ -230,6 +238,7 @@ POST /v1/secrets/projects/{project}/scan                                       a
 POST /v1/secrets/projects/{project}/shares                                     answers or sets a credential
 POST /v1/secrets/projects/{project}/snowflake-accounts                         an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/snowflake-accounts/{id}                  an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/snowflake-accounts/{id}                   an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 POST /v1/secrets/projects/{project}/ssh-cas                                    an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/ssh-cas/{id}                             an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/ssh-cas/{id}/sign-host                     an outside integration's setup: an admin's, with its credentials

@@ -2874,7 +2874,8 @@ fn definition(up: &Upstream, p: &Pinned) -> (Value, bool) {
         "description": lockdown::visible(&format!("{} (an MCP server roll fronts): {said}", up.name)),
         "inputSchema": schema,
         "annotations": annotations,
-        "_meta": { "roll/product": "mcp", "roll/upstream": up.id, "roll/fronts": format!("{}'s {}", up.name, p.name) },
+        // Its action, as roll's own tools carry theirs: search mode's run tools read it.
+        "_meta": { "roll/product": "mcp", "roll/upstream": up.id, "roll/fronts": format!("{}'s {}", up.name, p.name), "roll/actions": [action] },
     });
     if let Some(t) = d["title"].as_str().or_else(|| d["annotations"]["title"].as_str()) {
         def["title"] = json!(lockdown::visible(t));

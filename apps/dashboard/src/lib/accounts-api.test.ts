@@ -4,7 +4,7 @@ import { accountsApi, activityText, peopleCsv, onReauthRequired, phishingResista
 describe("testers", () => {
   it("lists people still to sign in first, and marks accounts the allowed domains stop", () => {
     const user = (email: string, more: Partial<User> = {}): User => ({ id: `usr_${email}`, email, handle: email.split("@")[0], name: "", admin: false, disabled: false, created_at: 1, totp: false, identities: [], ...more });
-    const invite = (email: string, more: Partial<Invite> = {}): Invite => ({ id: `inv_${email}`, email, admin: false, handle: null, created_by: "operator", created_at: 1, expires_at: 2_000, used_at: null, used_by: null, ...more });
+    const invite = (email: string, more: Partial<Invite> = {}): Invite => ({ id: `inv_${email}`, email, admin: false, handle: null, created_by: "operator", created_at: 1, expires_at: 2_000, used_at: null, used_by: null, claims: false, ...more });
     const list = testers(
       [user("ada@roll.sh", { admin: true }), user("old@example.com"), user("gone@roll.sh", { disabled: true })],
       // One still open, one run out, one used, and one whose person signed in another way since.

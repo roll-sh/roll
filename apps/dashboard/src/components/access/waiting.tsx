@@ -1,5 +1,6 @@
 import { Hand } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useDismiss } from "../menu-keys";
 import type { Approval } from "@/lib/access-api";
 import { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "@/lib/access-approvals";
 import { Link } from "../link";
@@ -21,7 +22,7 @@ export function WaitingApprovals() {
         const n = new Notification(`${a.grant_name} needs your approval`, { body: `${a.action} ${productName(a.product)} ${a.resource ?? ""}`.trim(), tag: a.id });
         n.onclick = () => {
           window.focus();
-          window.location.assign(`/app/access/approvals?id=${encodeURIComponent(a.id)}`);
+          window.location.assign(`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`);
         };
       }
     }
@@ -30,23 +31,17 @@ export function WaitingApprovals() {
   const [open, setOpen] = useState(false);
   const [decided, setDecided] = useState<Set<string>>(new Set());
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => box.current && !box.current.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", esc);
-    };
-  }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  // A press outside or Escape closes it, and Escape gives the keyboard back to its button.
+  useDismiss(open, close, box, trigger);
   const waiting = pending.filter((a) => !decided.has(a.id));
   if (waiting.length === 0) return null;
   return (
     <div ref={box} className="relative shrink-0">
       <button
         type="button"
+        ref={trigger}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         className="rise flex items-center gap-1.5 rounded-lg border border-accent/40 px-2 py-1 text-[12px] text-accent transition-colors duration-150 hover:border-accent"
@@ -73,7 +68,7 @@ export function WaitingApprovals() {
             <Waiting key={a.id} a={a} onDecided={() => setDecided((d) => new Set(d).add(a.id))} />
           ))}
         </ul>
-        <Link href="/app/access/approvals" onClick={() => setOpen(false)} className="block border-t border-line px-3 py-2 text-[12px] text-accent hover:underline">
+        <Link href="/dashboard/access/approvals" onClick={() => setOpen(false)} className="block border-t border-line px-3 py-2 text-[12px] text-accent hover:underline">
           {waiting.length > 6 ? `All ${waiting.length} waiting` : "Open approvals"}: details, and approve for a while
         </Link>
       </div>
@@ -150,7 +145,7 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
       {a.asked_because && <p className="truncate text-[11px] text-subtle">{askedBecause(a.asked_because.kind)}</p>}
       <div className="flex items-center gap-1.5">
         {review ? (
-          <Link href={`/app/access/approvals?id=${encodeURIComponent(a.id)}`} className="inline-flex items-center min-h-6 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
+          <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="inline-flex items-center min-h-6 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
             Review
           </Link>
         ) : (

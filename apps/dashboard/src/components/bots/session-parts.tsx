@@ -135,7 +135,7 @@ export function TurnWhy({ turn, owner, handle, className = "", carried = false }
       {why.plan && (
         <>
           {" "}
-          <Link href={`/app/bots/settings?owner=${encodeURIComponent(owner)}&tab=you`} className="whitespace-nowrap text-accent hover:underline">
+          <Link href={`/dashboard/bots/settings?owner=${encodeURIComponent(owner)}&tab=you`} className="whitespace-nowrap text-accent hover:underline">
             Set it up
           </Link>
         </>

@@ -30,9 +30,10 @@ export function HomeCrumb({ ws, projects, billing, personal }: { ws: WorkspaceSt
   const onProjects = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
   const t = tally([...ws.inventory].filter(([k]) => onProjects.has(k) || (personal && !placed.has(k))).map(([, v]) => v));
-  const estimate = spendOf(ws, projects.flatMap((p) => p.resources)).usd;
+  const sum = spendOf(ws, projects.flatMap((p) => p.resources));
+  const estimate = sum.usd;
   const billed = billing.status === "ready" ? billing.summary : null;
-  const spent = billed ? formatUsd(billed.usage_usd) : usd(estimate);
+  const spent = billed ? formatUsd(billed.usage_usd) : `${sum.unread ? "≥ " : ""}${usd(estimate)}`;
   const heading = billed ? formatUsd(usdOf(monthView(billed, Date.now()).projected)) : usd(projectMonth(estimate, month));
   return (
     <span className="flex min-w-0 items-center gap-3.5">
@@ -92,7 +93,7 @@ export function HomeCrumb({ ws, projects, billing, personal }: { ws: WorkspaceSt
 
           <i aria-hidden className={`${DIVIDER} max-xl:hidden`} />
           <Link
-            href={billing.status === "ready" ? billing.href : "/app#usage"}
+            href={billing.status === "ready" ? billing.href : "/dashboard#usage"}
             title={`${month.label}: day ${month.elapsed} of ${month.days} · on track for ≈ ${heading} by ${month.end}`}
             className={`${STAT} gap-2 rounded-md transition-colors duration-150 hover:text-fg max-xl:hidden`}
           >
