@@ -154,7 +154,10 @@ export function pressable(onPress: () => void) {
 export function ErrorNote({ error }: { error: string | null }) {
   if (!error) return null;
   return (
-    <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>
+    // An alert, as LoadError is: a failed action is said to a screen reader too, not only shown.
+    <p role="alert" className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
+      {error}
+    </p>
   );
 }
 

@@ -1,5 +1,6 @@
 import { Hand } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useDismiss } from "../menu-keys";
 import type { Approval } from "@/lib/access-api";
 import { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "@/lib/access-approvals";
 import { Link } from "../link";
@@ -30,23 +31,17 @@ export function WaitingApprovals() {
   const [open, setOpen] = useState(false);
   const [decided, setDecided] = useState<Set<string>>(new Set());
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => box.current && !box.current.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", esc);
-    };
-  }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  // A press outside or Escape closes it, and Escape gives the keyboard back to its button.
+  useDismiss(open, close, box, trigger);
   const waiting = pending.filter((a) => !decided.has(a.id));
   if (waiting.length === 0) return null;
   return (
     <div ref={box} className="relative shrink-0">
       <button
         type="button"
+        ref={trigger}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         className="rise flex items-center gap-1.5 rounded-lg border border-accent/40 px-2 py-1 text-[12px] text-accent transition-colors duration-150 hover:border-accent"

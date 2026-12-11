@@ -18,6 +18,7 @@ import { rememberPlace } from "@/lib/recent-places";
 import { useUnreachableSince } from "@/lib/reach";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
+import { useFocusRescue } from "./agents/focus-rescue";
 import { NoticeHost } from "./notice-host";
 import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
@@ -62,6 +63,10 @@ export function AppShell({
   // What opened ⌘K, so closing it gives focus back there (its field takes focus before Base UI
   // notes what had it, which then lands on the page's body).
   const opener = useRef<HTMLElement | null>(null);
+  // A row deleted from the keyboard (its Remove asked first, then the row went): focus goes to its
+  // neighbour, never to the page's body (the agents page's rule, for every page).
+  const content = useRef<HTMLDivElement>(null);
+  useFocusRescue(content);
   const notePaletteOpener = (from?: HTMLElement | null) => {
     const el = from ?? document.activeElement;
     opener.current = el instanceof HTMLElement && el !== document.body ? el : null;
@@ -122,6 +127,7 @@ export function AppShell({
 
         <div className={`flex min-w-0 flex-1 flex-col md:py-2 md:pr-2 ${bleed ? "h-svh" : ""}`}>
           <div
+            ref={content}
             className={`relative flex min-w-0 flex-1 flex-col bg-canvas md:rounded-xl md:border md:border-line-2 md:inset-shadow-highlight ${
               bleed ? "overflow-hidden" : ""
             }`}
