@@ -8,6 +8,7 @@ import { LoadFailed } from "./loading";
 import { PersonCredentials } from "./person-credentials";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -271,10 +272,24 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
                     <button onClick={() => setOpen(open === t.user!.id ? null : t.user!.id)} aria-expanded={open === t.user.id} className={btn}>
                       Tokens
                     </button>
-                    <button onClick={() => act(accountsApi.updateUser(t.user!.id, { admin: !t.user!.admin }))} className={btn}>
+                    <button
+                      onClick={async () => {
+                        const u = t.user!;
+                        if (u.admin || (await confirmAction(`Make ${u.name || u.handle} an admin? They manage roll: people, tokens and every product.`, { action: "Make admin" })))
+                          act(accountsApi.updateUser(u.id, { admin: !u.admin }));
+                      }}
+                      className={btn}
+                    >
                       {t.user.admin ? "Remove admin" : "Make admin"}
                     </button>
-                    <button onClick={() => act(accountsApi.updateUser(t.user!.id, { disabled: !t.user!.disabled }))} className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}>
+                    <button
+                      onClick={async () => {
+                        const u = t.user!;
+                        if (u.disabled || (await confirmAction(`Turn off ${u.name || u.handle}? They're signed out everywhere and their roll code tokens are revoked; turning them on again gives none of those back.`, { action: "Turn off", word: u.handle })))
+                          act(accountsApi.updateUser(u.id, { disabled: !u.disabled }));
+                      }}
+                      className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}
+                    >
                       {t.user.disabled ? "Turn on" : "Turn off"}
                     </button>
                   </>
