@@ -1,3 +1,4 @@
+import { confirmAction } from "@/components/confirm-dialog";
 import { HorizonMark } from "@roll/brand";
 import { Play, RefreshCw, Search, SquareTerminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -196,7 +197,8 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
         <div className="grid min-h-80 lg:grid-cols-5">
           <div className="min-w-0 border-line lg:col-span-2 lg:border-r">
             {keys.length === 0 ? (
-              <p className="px-5 py-6 text-[13px] text-muted">No keys match.</p>
+              // A scan cut short (50 rounds, the cursor still open) hasn't seen every key yet.
+              <p className="px-5 py-6 text-[13px] text-muted">{cursor !== "0" ? "None in the keys scanned so far." : "No keys match."}</p>
             ) : (
               <ul className="max-h-[32rem] overflow-y-auto">
                 {keys.map((k) => (
@@ -222,7 +224,7 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
             {cursor !== "0" && (
               <div className="px-5 py-3">
                 <button onClick={() => scan(cursor)} disabled={scanning} className={btn}>
-                  {scanning ? <span className="shimmer">Scanning…</span> : "Load more keys"}
+                  {scanning ? <span className="shimmer">Scanning…</span> : keys.length === 0 ? "Scan further" : "Load more keys"}
                 </button>
               </div>
             )}
@@ -624,6 +626,12 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
       args = splitArgs(l);
     } catch (e) {
       setEntries((es) => [...es, { id: n, line: l, error: e instanceof Error ? e.message : String(e), ms: 0 }]);
+      return;
+    }
+    // Every key at once can't be taken back: asked first (Upstash's console asks too).
+    const verb = args[0]?.toUpperCase();
+    if ((verb === "FLUSHALL" || verb === "FLUSHDB") && !(await confirmAction(`Run ${verb}? Every key ${verb === "FLUSHALL" ? "in every database" : "in this database"} is deleted, and it can't be undone.`, { action: "Run", danger: true }))) {
+      setLine(l);
       return;
     }
     if (STREAMING.has(args[0]?.toUpperCase())) {
