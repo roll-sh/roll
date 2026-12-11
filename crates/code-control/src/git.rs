@@ -465,7 +465,12 @@ impl GitAdapter {
                     "changeset": head,
                 });
                 let c = self.code.create_change(r, &Caller::Admin, &input, Some(&branch)).await.map_err(|e| e.to_string())?;
-                // A pushed branch opens its change as the pusher.
+                // A pushed branch opens its change as the pusher, who hears how it ends.
+                if let Some(credit) = credit
+                    && !credit.agent
+                {
+                    self.code.db.set_opened_by(&c.id, &credit.owner_id).map_err(|e| e.to_string())?;
+                }
                 if let Some(credit) = credit {
                     self.code.credited(credit, &r.id, Contribution::Change, 1);
                 }

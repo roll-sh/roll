@@ -2674,6 +2674,28 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!(inbox("bo", "?all=true").await.1, json!([]));
     assert_eq!(unread("bo").await, Some(0));
 
+    // How a pull request ana opened ends reaches her: a check turning to failure (once, however
+    // often it's reported), then its closing; a change no person opened tells nobody.
+    let (s, opened) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "Retry", "message": "retry", "files": { "r.txt": { "content": "r\n" } } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{opened}");
+    let id = opened["id"].as_str().unwrap();
+    for _ in 0..2 {
+        let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "failure" })), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let mine = inbox("ana", "").await.1;
+    assert_eq!((mine[0]["reason"].as_str(), mine[0]["subject"]["title"].as_str(), mine[0]["actor"]["user"].as_str()), (Some("failed"), Some("Retry"), Some("roll")), "{mine}");
+    let row = mine[0]["id"].as_str().unwrap().to_string();
+    w.as_person("ana", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [row] }))).await;
+    w.a.req("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "failure", "summary": "still" })), A).await;
+    assert!(inbox("ana", "").await.1.as_array().unwrap().iter().all(|r| r["subject"]["id"] != id), "a failure reported again isn't news");
+    let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{id}/close"), None, A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(inbox("ana", "").await.1[0]["reason"].as_str(), Some("closed"));
+    let (_, other) = w.a.req("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "x", "message": "x", "files": { "x.txt": { "content": "x\n" } } })), A).await;
+    w.a.req("POST", &format!("/v1/code/changes/{}/close", other["id"].as_str().unwrap()), None, A).await;
+    assert!(inbox("ana", "?all=true").await.1.as_array().unwrap().iter().all(|r| r["subject"]["id"] != other["id"]));
+
     // An inbox is a person's: a token without one reads none and marks none.
     assert_eq!(w.a.req("GET", "/v1/code/inbox", None, A).await.1, json!([]));
     assert_eq!(w.a.req("POST", "/v1/code/inbox/read", Some(json!({})), A).await.0, StatusCode::FORBIDDEN);
