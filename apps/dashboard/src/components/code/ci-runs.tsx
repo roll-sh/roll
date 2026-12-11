@@ -548,7 +548,8 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
                 </span>
               </Fact>
             )}
-            {run.node && (
+            {/* Where it ran and what it cost roll are the owner's, not every reader's (a public repo's visitors too). */}
+            {writer && run.node && (
               <Fact label="Node">
                 <span className="font-mono">{run.node}</span>
               </Fact>
@@ -567,6 +568,10 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
             <h2 className="mb-2 text-[13px] font-medium">Cost</h2>
             {!c ? (
               <p className="text-muted">Counted when it ends.</p>
+            ) : c.charged_to === "owner" && money && !writer ? (
+              <p>
+                <span className="font-mono font-medium tabular-nums">{money.price}</span> <span className="text-muted">to the owner</span>
+              </p>
             ) : c.charged_to === "owner" && money ? (
               <dl className="space-y-1">
                 <div className="flex justify-between gap-3">
@@ -588,8 +593,8 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
                 <p>
                   <span className="font-mono">$0</span> to the owner
                 </p>
-                {c.free && <p className="text-muted">{noRates(run) ? "This server's runner has no rates set (ROLL_CODE_RUNNER_RATES), so its runs cost nothing: roll doesn't guess what the operator's hardware costs." : c.free}</p>}
-                {c.charged_to === "roll" && c.cost_nanos > 0 && <p className="text-[11.5px] text-subtle">roll&apos;s own cost: {moneyLine(c).cost}</p>}
+                {c.free && writer && <p className="text-muted">{noRates(run) ? "This server's runner has no rates set (ROLL_CODE_RUNNER_RATES), so its runs cost nothing: roll doesn't guess what the operator's hardware costs." : c.free}</p>}
+                {writer && c.charged_to === "roll" && c.cost_nanos > 0 && <p className="text-[11.5px] text-subtle">roll&apos;s own cost: {moneyLine(c).cost}</p>}
               </div>
             )}
           </section>
