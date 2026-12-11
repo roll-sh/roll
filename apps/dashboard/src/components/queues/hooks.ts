@@ -1,8 +1,8 @@
+import { useCopy } from "../ui";
 import type { MarkState } from "@roll/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, OfflineError } from "@/lib/queues-api";
 import { useMarkActions, useMarkBusy } from "../mark-state";
-import { copyPlain } from "@/lib/clipboard";
 
 export const POLL_MS = 5000;
 
@@ -135,15 +135,8 @@ export function useLoadingMark(loading: boolean) {
   useMarkBusy(loading);
 }
 
-export function useCopy() {
-  const [copied, setCopied] = useState<string | null>(null);
-  const copy = useCallback((key: string, text: string) => {
-    copyPlain(text).catch(() => {});
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  }, []);
-  return { copied, copy };
-}
+/** The shell's copy hook: "Copied" only once it was (a vhost user's password is shown once). */
+export { useCopy };
 
 /** A rolling client-side series, e.g. a queue's depth sampled by each poll. */
 export function useSamples<P extends { t: number }>(sample: P | null, windowS = 300, seed?: P[] | null) {

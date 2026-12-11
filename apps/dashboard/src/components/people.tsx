@@ -1,3 +1,4 @@
+import { copyOrSay } from "@/lib/notice";
 import { Copy, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, atDomains, testers, useSession, type DomainPolicy, type Invite, type Tester, type User } from "@/lib/accounts-api";
@@ -226,7 +227,7 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
           Added <span className="text-fg">{added.email}</span>. They can sign in with that address now; if mail is set up they have this link too:
           <div className="mt-1.5 flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-fg">{added.url}</span>
-            <button type="button" onClick={() => copyPlain(added.url).catch(() => {})} className={btn}>
+            <button type="button" onClick={() => void copyOrSay(added.url)} className={btn}>
               <Copy className="size-3.5" strokeWidth={1.5} /> Copy
             </button>
           </div>

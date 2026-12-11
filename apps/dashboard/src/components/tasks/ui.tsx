@@ -1,3 +1,4 @@
+import { useCopy } from "../ui";
 import { HorizonMark, type MarkState } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -5,7 +6,6 @@ import { useModal } from "../use-modal";
 import { prettyBody, prettyJson, type MsgState, type RunStatus } from "@/lib/tasks-api";
 import { SkeletonLines } from "../loading";
 import { useMarkActions, useMarkBusy } from "../mark-state";
-import { copyPlain } from "@/lib/clipboard";
 
 // Same control styles as databases.tsx.
 export const btn =
@@ -121,15 +121,8 @@ export function useNow(ms = 1000) {
   return now;
 }
 
-export function useCopy() {
-  const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    copyPlain(text).catch(() => {});
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
-  return { copied, copy };
-}
+/** The shell's copy hook: "Copied" only once it was (the tasks key is shown once). */
+export { useCopy };
 
 // --- primitives ---
 
