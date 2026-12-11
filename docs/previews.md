@@ -4198,7 +4198,11 @@ service's: "Notes on every preview", below).
     any, the flow keeps no coverage there, so it replays. Kept for each flow's newest 5 revisions
     of its service on main (`HEADS_KEPT`) and 8 MiB a project (`PROJECT_BYTES`, the oldest going
     first), both in rolld's database beside the flows; a change reads at most 2,000 files a push
-    (`MAX_CHANGED`; past it, every run replays). COVERAGE_MEASURED `max_usd_month` caps it all, as every run. A replay waits for each step's
+    (`MAX_CHANGED`; past it, every run replays). Measured on ai-server (2026-12-11, under a load of
+    about 45 from other work; `~/.cache/rpv/cov/measure`): a run of 8 flows and 24 checkpoints
+    whose page runs a 4,000-function script with a 300-file map took 44.3 to 49.6 s without
+    coverage and 45.3 to 47.4 s with it (medians 44.8 and 46.5, three runs each, interleaved):
+    about 1.7 s, 4%, within the load's spread, and its line 24 KiB. `max_usd_month` caps it all, as every run. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
     there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
