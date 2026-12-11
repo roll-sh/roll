@@ -32,8 +32,10 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
 
   useEffect(() => {
     let alive = true;
-    codeApi.work(repo.full_name).then(
-      (w) => alive && (setItems(w), setError(null)),
+    // What's in flight in the board's order, and the newest finished ones (past 500 items the
+    // oldest of every state was what one ask brought).
+    Promise.all([codeApi.work(repo.full_name, { state: "open,claimed,review" }), codeApi.work(repo.full_name, { state: "done,closed", limit: 200 })]).then(
+      ([active, finished]) => alive && (setItems([...active, ...finished]), setError(null)),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
