@@ -1308,8 +1308,8 @@ impl Cluster { async fn open(ClusterConfig, Arc<dyn MetaStore>) -> Result<Cluste
 //   (inference::http::exchange, jwt key fetches, api::remote's exchange, by-query's throttle delay) */;
 //   join_branches(Vec<F>).await /* branches of one request (by-query slices, embedding waves; nested); every fan-out of a
 //   request that can reach remote() goes through it */; settle().await /* takes back slots a wait dropped before its end
-//   left out, the callers' too: after a select! or timeout that drops a remote wait */; an internal call whose caller
-//   holds a slot of the same pool runs on it (rides_caller in admit_request) */;
+//   left out, the callers' too: after a select! or timeout that drops a remote wait */; /* an internal call whose caller
+//   holds a slot of the same pool runs on it (rides_caller in admit_request) */
 //   trait NodeSlots { give_back(&self), take_back(&self) -> BoxFuture<()> } /* search-server's running slot and write
 //   share; rest::handle_shared_admitted(cluster, req, admitted, Option<Arc<dyn NodeSlots>>) */
 // Metadata the engine reads: meta::ClusterState { version, state_uuid, metadata: Metadata { indices: BTreeMap<String, Arc<IndexMeta>>,
