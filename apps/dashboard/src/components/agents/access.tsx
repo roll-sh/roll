@@ -696,7 +696,7 @@ export function AddMenu({
         <MenuSeparator />
         <MenuGroup>
           <MenuGroupLabel>Model access</MenuGroupLabel>
-          {onModelAccess && !hasGateway && <AddRow icon={<Sparkles />} title="Model access (one click)" line="Your own gateway on a small sandbox, every machine on it" onClick={onModelAccess} />}
+          {onModelAccess && !hasGateway && <AddRow icon={<Sparkles />} title="Model access (one click)" line="Rents a small sandbox (by the hour) for your own gateway" onClick={onModelAccess} />}
           <AddRow icon={<UsersRound />} title={hasPool ? "Pool settings" : "CLIProxyAPI on a sandbox"} line="Your org's subscriptions, shared by its machines" onClick={onPool} />
           <AddRow icon={<Network />} title={hasGateway ? "Gateway settings" : "Gateway on a machine"} line="Your API keys, with failover and usage" onClick={onGateway} />
           <AddRow icon={<Link2 />} title="Endpoint" line="Any URL and key: OpenRouter, a proxy…" onClick={addEndpoint} />

@@ -8,7 +8,7 @@ import type { GatewayPlan, Machine } from "./agents-api";
 import { AgentsClient } from "./agents-client";
 import { DemoOwner } from "./agents-demo";
 import { gatewayOn } from "./agents-gateway";
-import { accessOffer, gatewaySigninsOn, hostAccounts, hostProblem, hostSignins, setUpModelAccess, type AccessDeps, type AccessStep } from "./model-access";
+import { accessOffer, gatewaySigninsOn, HELLO_WAIT_MS, hostAccounts, hostProblem, hostSignins, setUpModelAccess, type AccessDeps, type AccessStep } from "./model-access";
 import type { SandboxList, SandboxOffer } from "./sandboxes-api";
 import { machine, machineConfig } from "@/test/agents";
 
@@ -77,6 +77,22 @@ describe("model access in one click", () => {
       "done",
     ]);
     expect(plan.members?.map((m) => m.machine)).toEqual(["mch_new", "mch_mbp"]);
+  });
+
+  /** A sandbox that didn't start in time stays rented: Try again waits for that one, never renting a second. */
+  it("tries again on the sandbox it rented, never renting a second", async () => {
+    const { deps } = fakes([]);
+    let t = 0;
+    deps.now = () => t;
+    deps.sleep = async () => void (t += HELLO_WAIT_MS);
+    const steps: AccessStep[] = [];
+    await expect(setUpModelAccess(deps, {}, (s) => steps.push(s))).rejects.toThrow(/didn't connect/);
+    expect(steps.find((s) => s.step === "starting")).toMatchObject({ id: "mch_new" });
+    t = 0;
+    deps.sleep = async () => {};
+    const { host } = await setUpModelAccess(deps, { rented: "mch_new" }, () => {});
+    expect(host.id).toBe("mch_new");
+    expect(deps.create).toHaveBeenCalledTimes(1);
   });
 
   it("runs on a machine the person picked instead, a sandbox too, and never renting", async () => {
