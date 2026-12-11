@@ -4,11 +4,13 @@ import { matchesTerms, splitFilter } from "@/lib/log-where";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { Link } from "../link";
 import { btn, Connecting, input, LoadError, panel } from "../ui";
-import { clock, lineTone, message } from "./shared";
+import { clock, dayOf, lineTone, message } from "./shared";
 import { usePageVisible } from "./live";
 
 /** Lines kept on screen, newest last. */
 const KEEP = 2000;
+/** How far back a search across the project's services reads. */
+const SEARCH_DAYS = 7;
 
 type Line = LogLine & { service: string; key: number };
 
@@ -96,11 +98,38 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   if (connected) reachedRef.current = true;
   const reached = reachedRef.current;
   const split = useMemo(() => splitFilter(filter), [filter]);
+  // A search back through the stored days across its services (Railway's Log Explorer), shown
+  // instead of the live tail until left: each service's own search, merged by time.
+  const [found, setFound] = useState<{ q: string; lines: Line[]; failed: string[]; truncated: boolean } | null>(null);
+  const [searching, setSearching] = useState(false);
+  const searchAll = async () => {
+    const { where, words } = splitFilter(filter);
+    if (!where && !words) return;
+    setSearching(true);
+    const since = Date.now() - SEARCH_DAYS * 86_400_000;
+    const targets = following.filter((s) => !only || s.name === only);
+    const got = await Promise.all(
+      targets.map((s) =>
+        appsApi.readLogs(s.id, envName, { ...(words ? { q: words } : {}), ...(where ? { where } : {}), level: level || undefined, since, tail: 1000 }).then(
+          (r) => ({ s, r }),
+          (e: unknown) => ({ s, e: message(e) }),
+        ),
+      ),
+    );
+    const merged: Line[] = [];
+    for (const g of got) if ("r" in g) for (const l of g.r.lines) merged.push({ ...l, service: g.s.name, key: seq.current++ });
+    merged.sort((a, b) => a.t - b.t);
+    setFound({ q: filter.trim(), lines: merged.slice(-KEEP), failed: got.flatMap((g) => ("e" in g ? [`${g.s.name} (${g.e})`] : [])), truncated: got.some((g) => "r" in g && g.r.truncated) || merged.length > KEEP });
+    setSearching(false);
+  };
   const shown = useMemo(() => {
+    if (found) return found.lines;
     const q = split.words.toLowerCase();
     return lines.filter((l) => (!only || l.service === only) && (!q || l.text.toLowerCase().includes(q)) && matchesTerms(split.terms, l.text) && atLeast(l, level));
-  }, [lines, only, split, level]);
+  }, [lines, only, split, level, found]);
 
+  // A line from another day (a search reads back a week) says its date.
+  const today = dayOf(Date.now());
   const box = useRef<HTMLDivElement>(null);
   const [stuck, setStuck] = useState(true);
   useLayoutEffect(() => {
@@ -134,7 +163,19 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
           <option value="warn">warnings and worse</option>
           <option value="error">errors and worse</option>
         </select>
-        <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter, or level:error user_id:42" aria-label="Filter lines" spellCheck={false} className={`${input} w-56 font-mono text-[12px]`} />
+        <input
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && void searchAll()}
+          placeholder="Filter, or level:error user_id:42"
+          aria-label="Filter lines"
+          title={`Filters the live lines; Enter searches the last ${SEARCH_DAYS} days`}
+          spellCheck={false}
+          className={`${input} w-56 font-mono text-[12px]`}
+        />
+        <button type="button" className={btn} disabled={searching || !filter.trim()} onClick={() => void searchAll()}>
+          {searching ? "Searching…" : `Search ${SEARCH_DAYS} days`}
+        </button>
         <button
           type="button"
           className={btn}
@@ -156,6 +197,18 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
           {connected ? "Live" : reached ? "Reconnecting…" : "Connecting…"}; each service&apos;s own Logs tab reads back through the stored days.
         </span>
       </div>
+      {found && (
+        <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
+          <span>
+            {found.lines.length.toLocaleString()} {found.lines.length === 1 ? "line" : "lines"} from the last {SEARCH_DAYS} days matching <span className="font-mono text-fg">{found.q}</span>
+            {found.truncated ? ", the newest of more" : ""}
+          </span>
+          {found.failed.length > 0 && <span className="text-danger">not read: {found.failed.join(", ")}</span>}
+          <button type="button" className="text-accent hover:underline" onClick={() => setFound(null)}>
+            Back to live
+          </button>
+        </div>
+      )}
       <div
         ref={box}
         onScroll={(e) => {
@@ -167,11 +220,11 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
         aria-label={`${project.name}'s logs`}
       >
         {shown.length === 0 ? (
-          <p className="px-3 text-subtle">{lines.length ? "No line matches." : connected ? "Waiting for lines…" : "Connecting to its services' logs…"}</p>
+          <p className="px-3 text-subtle">{found ? `Nothing in the last ${SEARCH_DAYS} days matches.` : lines.length ? "No line matches." : connected ? "Waiting for lines…" : "Connecting to its services' logs…"}</p>
         ) : (
           shown.map((l) => (
             <div key={l.key} className="flex gap-3 px-3 hover:bg-fg/[0.03]">
-              <span className="shrink-0 text-subtle tabular-nums select-none max-sm:hidden">{clock(l.t)}</span>
+              <span className="shrink-0 text-subtle tabular-nums select-none max-sm:hidden">{clock(l.t, dayOf(l.t) !== today)}</span>
               <span className="w-24 shrink-0 truncate text-muted select-none max-sm:w-14" title={`${l.service} · ${clock(l.t)}`}>
                 {l.service}
               </span>
