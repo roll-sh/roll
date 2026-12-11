@@ -1199,6 +1199,26 @@ A fresh review of what nine hadn't reached, against GitHub, Linear and Vercel:
 - A repo has a Branches and Tags page, each ref with its latest changeset, served for visitors
   (#2420, driven).
 
+## The eleventh review: ⌘K, failed reads, members (#2423-#2428)
+
+What the tenth hadn't reached, against Linear, Vercel and GitHub, while the disk kept Rust builds
+off (dashboard-only fixes):
+- ⌘K's Ask scripted an answer when nothing matched: it asks the agents now, the goal composed on
+  the shown owner's canvas (#2423, tested).
+- An organisation's members, a person's sessions and a project's members and invites read as
+  empty when their read failed. They say it with Try again, and signing out (one browser or all
+  the others) says when it fails (#2424).
+- ⌘K reaches an organisation: its page, settings, members and billing, and switching to it or
+  back to your own (#2425, tested).
+- Billing read a failed statement as nothing: the Spend card vanished and the failed months
+  dropped out ("No past months yet"). Both say it with Try again, a list that's partly read says
+  how many months it's missing, and signed out, Sign in is a link back (#2426, tested).
+- A project's Members page has its History: who joined, left, was invited and changed role,
+  newest first, each a sentence naming who did it (a person gone too, the operator, a token),
+  Older reading back. The events feed was never read (#2427, tested).
+- A developer's environments are picked from the project's own (a pattern still typed) and saved
+  by Save, not on blur; a role change says so with Undo; Revoke names the invite (#2428, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1212,17 +1232,22 @@ Ranked by what a person notices first. The top item is in progress.
    request shows changeset ids, not branch names (the change carries none); no preview image for a
    repo, profile, pull request or issue link (GitHub makes a card); no archive download or
    releases.
-3. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+   From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
+   lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
+3. **Secrets' calls the dashboard never makes:** `editSync`, `deleteFolder`,
+   `replaceGitHubAppKey` and `replaceDirectoryPassword` are in `secrets-api.ts` with no button
+   (the secrets thread's UI: check its open pull requests first).
+4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
