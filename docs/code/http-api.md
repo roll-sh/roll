@@ -2441,6 +2441,10 @@ PUT    /v1/code/repos/{owner}/{repo}/remote {connection?} | {username?, token?} 
        gave access back), or, for a plain remote, with a new login. The host must show the repository (by its id) first; then the
        mirror, the hook and the reconcile start again. Who manages the owner; 400 GitHub's App repos or a connection to another
        host, 404 another owner's connection, 422 the host refused
+POST   /v1/code/repos/{owner}/{repo}/import → Repo   import a connected repo's history again after `import.state` "error" (GitHub's
+       App or another host): it goes on from what the last attempt stored, `import.state` "importing" at once. Who manages the
+       repo; 200 with nothing started while one is importing, 400 a repo not imported from a host, 409 one that's disconnected
+       or whose import is done
 POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
        goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
        200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);

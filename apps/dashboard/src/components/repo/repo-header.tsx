@@ -1,11 +1,13 @@
 import { Bot, ChevronDown, GitPullRequestCreate } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
+import { useRouter } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import type { Repo } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { canChange, useViewer } from "@/lib/viewer";
 import { HostIcon } from "../code/host-mark";
+import { RetryImport } from "../code/retry-import";
 import { VisibilityBadge } from "../code/shared";
 import { Portrait } from "./avatar";
 import { CopyBlock, CopyLine } from "./clone-box";
@@ -91,8 +93,27 @@ export function RepoBar({ repo }: { repo: Repo }) {
   );
 }
 
-/** While a repo's history is still coming in: how far it's got, above the page. */
+/** While a repo's history is still coming in: how far it's got, above the page. When its import
+ * failed: why, and (for who can change the repo) Retry import, which goes on from what's stored. */
 export function ImportNote({ repo }: { repo: Repo }) {
+  const viewer = useViewer();
+  const router = useRouter();
+  if (repo.import?.state === "error") {
+    return (
+      <div className={`${PAGE} flex flex-wrap items-center gap-x-3 gap-y-1 pt-6 text-[12px]`}>
+        <p className="min-w-0 text-danger">
+          Importing history{repo.remote ? ` from ${remoteHost(repo.remote)}` : ""} failed{repo.import.error ? `: ${repo.import.error}` : "."}
+        </p>
+        {canChange(viewer, repo) && (
+          <RetryImport
+            repo={repo}
+            onDone={() => void router.invalidate()}
+            className="flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium text-fg inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-60"
+          />
+        )}
+      </div>
+    );
+  }
   if (repo.import?.state !== "importing") return null;
   return (
     <p className={`${PAGE} pt-6 text-[12px] text-subtle`}>
