@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
+import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
@@ -18,9 +19,11 @@ import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, P
 import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
+import { useShortcuts } from "@/lib/shortcuts";
+import { takeReturn } from "@/lib/return-to";
 
 /**
- * `/app`: the workspace at a glance. The top bar reads it out (projects, resources by state,
+ * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
  * the month); on the left what you act on (a goal for the agents, the
  * projects with their canvases small, what's left to set up, the agents at work); on the right
  * what you read (the month's spend and where it goes, every resource by product, what's in no
@@ -28,6 +31,12 @@ import { ISSUE_TITLE } from "@/lib/secrets-issues";
  * didn't load are a dash, never "$0.00".
  */
 export function Home() {
+  // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
+  // address the provider's return couldn't carry: back to it.
+  useEffect(() => {
+    const to = takeReturn();
+    if (to) window.location.replace(to);
+  }, []);
   const ws = useWorkspace();
   const orgs = useOrgs();
   // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
@@ -38,7 +47,12 @@ export function Home() {
   const personal = orgs.scope === "personal";
   const ready = ws.status !== "loading";
   const known = ws.status === "ready";
-  const wants = known ? attention(projects, inventory) : [];
+  const needs = useNeedsYou();
+  const reviews = useReviewAsks();
+  const invites = useInviteAsks();
+  const waitingOn = known ? [...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)), ...reviewPills(reviews), ...invitePills(invites)] : [];
+  // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
+  const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
@@ -93,6 +107,8 @@ export function Home() {
             )}
           </section>
 
+          {!inOrg && <PinnedProjects />}
+
           {threads.length > 0 && (
             <Panel title="Agents" aside={threads.length}>
               <div className="grid gap-px border-t border-line p-1.5 sm:grid-cols-2">
@@ -108,8 +124,8 @@ export function Home() {
               steps={steps}
               act={{
                 project: { label: "New project", run: openNewProject },
-                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/app/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
-                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/app/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
+                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
+                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
                 agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
               }}
             />
@@ -168,7 +184,7 @@ function SecretsToFix({ shows }: { shows: (project: string) => boolean }) {
           p.findings.slice(0, 5).map((f) => (
             <Link
               key={`${p.project}/${f.environment}/${f.path}/${f.key}/${f.issue}`}
-              href={`/app/projects/${p.project}/secrets?view=health`}
+              href={`/dashboard/projects/${p.project}/secrets?view=health`}
               className="flex items-center gap-3 px-3 py-2 text-[12.5px] transition-colors hover:bg-fg/[0.03]"
             >
               <KeyRound className="size-3.5 text-muted" />
@@ -248,6 +264,34 @@ function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
               {busy === deletedKey(p) ? "Restoring…" : "Restore"}
             </button>
           </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * In the person's own Home: the projects they pinned from their orgs (docs/workspace.md,
+ * "Shortcuts"), each with the org it lives in. Nothing when there are none.
+ */
+function PinnedProjects() {
+  const ws = useWorkspace();
+  const orgs = useOrgs();
+  const s = useShortcuts([ws.projects, orgs.orgs]);
+  const pinned = s.list.flatMap((x) => {
+    const p = x.kind === "project" ? ws.projects.find((p) => p.id === x.ref) : undefined;
+    return p ? [{ p, org: x.org }] : [];
+  });
+  if (!pinned.length) return null;
+  return (
+    <section aria-label="Pinned from your organisations">
+      <div className="flex h-9 items-center gap-2 px-0.5">
+        <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">From your organisations</h2>
+        <span className="text-[11px] text-subtle">pinned · they stay the organisations&apos;</span>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {pinned.map(({ p, org }) => (
+          <ProjectCard key={p.id} project={p} ws={ws} lives={org} />
         ))}
       </div>
     </section>

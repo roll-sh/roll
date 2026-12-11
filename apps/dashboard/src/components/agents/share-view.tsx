@@ -14,7 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { AgentsClient, type AgentsTransport } from "@/lib/agents-client";
 import { absorbChildren, deriveGraph, foldQuiet, newestRuns, SHOWN_THREADS, type GraphNode } from "@/lib/agents-graph";
-import { isBusy, type Share } from "@/lib/agents-api";
+import { isBusy, osName, type Share } from "@/lib/agents-api";
 import { CanvasFoldsProvider, type CanvasFolds } from "./canvas-folds";
 import { FoldedThreads } from "./folded-threads";
 import type { Size } from "@/lib/agents-layout";
@@ -42,7 +42,6 @@ export function clock(ms: number) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-const OS: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows" };
 
 export function ShareView({ share }: { share: Share }) {
   const reduced = useReducedMotion();
@@ -172,6 +171,7 @@ export function ShareView({ share }: { share: Share }) {
       case "terminal":
       case "pin":
       case "group":
+      case "access":
         return null;
     }
   };
@@ -193,6 +193,7 @@ export function ShareView({ share }: { share: Share }) {
         case "terminal":
         case "pin":
         case "group":
+        case "access":
           return { w: 0, h: 0 };
       }
     },
@@ -298,13 +299,13 @@ function ShareHeader({ share, stats }: { share: Share; stats: ReturnType<typeof 
         <h1 className="truncate text-[14px] font-semibold tracking-[-0.02em]">{share.title}</h1>
         <p className="truncate text-[11.5px] text-subtle">
           Shared by <span className="text-muted">{share.owner}</span> · {share.machine.name}
-          {share.machine.os ? ` (${OS[share.machine.os] ?? share.machine.os})` : ""} · {stats.runs} run{stats.runs === 1 ? "" : "s"} · {stats.steps} step
+          {share.machine.os ? ` (${osName(share.machine.os)})` : ""} · {stats.runs} run{stats.runs === 1 ? "" : "s"} · {stats.steps} step
           {stats.steps === 1 ? "" : "s"}
           {stats.threads > 1 ? ` · ${stats.threads} threads` : ""} · <LocalTime at={share.created_at} format={(ms) => new Date(ms).toLocaleDateString(undefined, { dateStyle: "medium" })} />
           {share.trimmed ? " · long outputs shortened" : ""}
         </p>
       </div>
-      <Link href="/app/agents" aria-label="Open roll agents" className="flex shrink-0 items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
+      <Link href="/dashboard/agents" aria-label="Open roll agents" className="flex shrink-0 items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
         <HorizonMark size={13} interactive={false} label="" /> <span className="max-sm:hidden">keep the code rolling</span>
       </Link>
     </header>
@@ -354,7 +355,7 @@ function SharedMachineCard({ name, os }: { name: string; os: string | null }) {
       <div className="flex items-center gap-2 px-3.5 py-3">
         <Server className="size-4 text-muted" />
         <span className="min-w-0 flex-1 truncate font-medium tracking-[-0.01em]">{name}</span>
-        {os && <span className="font-mono text-[11px] text-subtle">{OS[os] ?? os}</span>}
+        {os && <span className="font-mono text-[11px] text-subtle">{osName(os)}</span>}
       </div>
     </Card>
   );

@@ -122,7 +122,7 @@ export function ShellTab({ service, env, instances = [] }: { service: string; en
  * (`…/files`, as `roll apps cp`): the instance chosen above, or one that's running.
  */
 function FilesPanel({ service, env, instance }: { service: string; env: string; instance?: string }) {
-  const [path, setPath] = useState("/app/");
+  const [path, setPath] = useState("/dashboard/");
   const [dir, setDir] = useState("/tmp/");
   const [busy, setBusy] = useState<"down" | "up" | null>(null);
   const [said, setSaid] = useState<string | null>(null);

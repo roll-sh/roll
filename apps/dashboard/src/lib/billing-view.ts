@@ -106,6 +106,20 @@ export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "incl
   };
 }
 
+/** roll's own account (plan `internal`): free, its usage shown and none of it charged. */
+export const isInternal = (s: Pick<BillingSummary, "internal">) => s.internal != null;
+
+/** The plan as a person reads it: "Internal · free" for roll's own, else the plan's name. */
+export const planLabel = (s: Pick<BillingSummary, "internal" | "plan_name">) => (isInternal(s) ? `${s.plan_name} · free` : s.plan_name);
+
+/** Why an account is roll's own, in a person's words. */
+export const INTERNAL_WHY: Record<NonNullable<BillingSummary["internal"]>, string> = {
+  roll: "roll's own organisation",
+  admin: "an admin's own account",
+  operator: "an organisation roll's operator made",
+  marked: "marked roll's own by its operator",
+};
+
 /** The 7 days a past-due account keeps its plan (docs/billing.md, "Past due"). */
 export const PAST_DUE_GRACE_MS = 7 * 24 * 3_600_000;
 

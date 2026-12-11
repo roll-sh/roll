@@ -10,6 +10,7 @@ import type { RefCatalog } from "@/lib/var-refs";
 import { RefInput } from "./ref-input";
 import { message, SureButton, type Runner } from "./shared";
 import { LINKABLE } from "@/lib/linkable";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 
 const SOURCE_LABEL: Record<VariableSource, string> = { service: "service", secret: "secret", link: "link", roll: "roll", reference: "reference" };
 const SOURCE_TONE: Record<VariableSource, string> = {
@@ -70,10 +71,12 @@ export function VariablesTab({
   }, [wanted, project, service, env.name]); // eslint-disable-line react-hooks/exhaustive-deps
   const [values, setValues] = useState<Record<string, string> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const [removed, setRemoved] = useState<Set<string>>(new Set());
+  // What's staged and not saved outlives a tab or environment switch (lib/drafts.ts).
+  const draft = `variables:${service}:${env.name}`;
+  const [edits, setEdits] = useDraft<Record<string, string>>(`${draft}:edits`, () => ({}));
+  const [removed, setRemoved] = useDraft<Set<string>>(`${draft}:removed`, () => new Set());
   // Existing variables to seal at Save: for good, so staged until then.
-  const [sealing, setSealing] = useState<Set<string>>(new Set());
+  const [sealing, setSealing] = useDraft<Set<string>>(`${draft}:sealing`, () => new Set());
   // A variable being kept as a file (or put back): its name and the path typed.
   const [filing, setFiling] = useState<{ name: string; path: string } | null>(null);
   const keepAsFile = async (name: string, path: string | null) => {
@@ -88,9 +91,9 @@ export function VariablesTab({
     const v = await runner.run("runtime", () => appsApi.setVariables(service, env.name, { runtime_only: { [name]: on } }));
     if (v) setVars(v);
   };
-  const [added, setAdded] = useState<Edit[]>([]);
-  const [pasting, setPasting] = useState(false);
-  const [pasted, setPasted] = useState("");
+  const [added, setAdded] = useDraft<Edit[]>(`${draft}:added`, () => []);
+  const [pasting, setPasting] = useDraft(`${draft}:pasting`, () => false);
+  const [pasted, setPasted] = useDraft(`${draft}:pasted`, () => "");
   const parsed = useMemo(() => parseEnv(pasted), [pasted]);
   // Railway's raw editor: the environment's own variables as one `.env` text, saved as the
   // difference (a line gone is unset). Sealed ones aren't in it and stay.
@@ -117,12 +120,10 @@ export function VariablesTab({
       setError(message(e));
     }
   }, [service, env.name]);
+  // What's staged stays (lib/drafts.ts, keyed by service and environment): this tab remounts on
+  // every tab or environment switch, and a reload here wiped the edits #2320 meant to keep.
   useEffect(() => {
     setValues(null);
-    setEdits({});
-    setRemoved(new Set());
-    setSealing(new Set());
-    setAdded([]);
     void load();
   }, [load]);
 
@@ -207,6 +208,7 @@ export function VariablesTab({
   const badNew = added.filter((a) => a.name && !VARIABLE_NAME.test(a.name)).length > 0;
   const toSeal = [...[...sealing].filter((n) => !removed.has(n)), ...added.filter((a) => a.name && a.seal).map((a) => a.name)];
   const dirty = Object.keys(edits).length > 0 || removed.size > 0 || added.some((a) => a.name) || sealing.size > 0;
+  useLeaveGuard(dirty || pasted.trim() !== "");
   const discard = () => {
     setEdits({});
     setRemoved(new Set());
@@ -667,7 +669,7 @@ function Links({ service, project, runner, onChange }: { service: string; projec
  * Variables or settings changed since the live deployment: what the next deploy changes, named,
  * and Redeploy (the same image, no build), on every tab (Railway's "Apply changes" bar).
  */
-export function RedeployBanner({ service, env, runner, onRedeploy }: { service: string; env: Environment; runner: Runner; onRedeploy: () => void }) {
+export function RedeployBanner({ service, env, runner, onRedeploy, deploying = false }: { service: string; env: Environment; runner: Runner; onRedeploy: () => void; deploying?: boolean }) {
   const [pending, setPending] = useState<string | null>(null);
   useEffect(() => {
     if (!env.needs_deploy) return setPending(null);
@@ -677,7 +679,8 @@ export function RedeployBanner({ service, env, runner, onRedeploy }: { service: 
       live = false;
     };
   }, [service, env.name, env.needs_deploy, env.active?.id]);
-  if (!env.needs_deploy) return null;
+  // A deploy on its way applies them (the strip above says how it's going).
+  if (!env.needs_deploy || deploying) return null;
   return (
     <div className="rise mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-accent/40 bg-accent/[0.06] px-4 py-3">
       <div className="min-w-0 flex-1">

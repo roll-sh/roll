@@ -4,11 +4,13 @@ import { matchesTerms, splitFilter } from "@/lib/log-where";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { Link } from "../link";
 import { btn, Connecting, input, LoadError, panel } from "../ui";
-import { clock, lineTone, message } from "./shared";
+import { clock, dayOf, lineTone, message } from "./shared";
 import { usePageVisible } from "./live";
 
 /** Lines kept on screen, newest last. */
 const KEEP = 2000;
+/** How far back a search across the project's services reads. */
+const SEARCH_DAYS = 7;
 
 type Line = LogLine & { service: string; key: number };
 
@@ -17,6 +19,17 @@ type Line = LogLine & { service: string; key: number };
  * environment, followed over its own stream (the same route and permission as its Logs tab, so
  * nothing new reads them) and merged by time, each line named by its service.
  */
+/** New lines put where they belong by time (mostly at the end: a late line from one stream sits in place), the newest KEEP kept. */
+function placed(all: Line[], more: Line[]): Line[] {
+  const next = [...all];
+  for (const line of more) {
+    let i = next.length;
+    while (i > 0 && next[i - 1]!.t > line.t) i--;
+    next.splice(i, 0, line);
+  }
+  return next.length > KEEP ? next.slice(next.length - KEEP) : next;
+}
+
 export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   const [services, setServices] = useState<Service[] | null>(null);
   const [envName, setEnvName] = useState(PRODUCTION);
@@ -28,6 +41,11 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const seq = useRef(0);
+  // Lines that came while paused: held, and put in place on Resume (a pause never loses lines).
+  const held = useRef<Line[]>([]);
+  const [heldCount, setHeldCount] = useState(0);
+  // Which services' streams are connected: what the page says it's doing (live, connecting, reconnecting).
+  const [open, setOpen] = useState<Record<string, boolean>>({});
 
   // A person who isn't roll's admin sees the project's empty state, as before; any other failure says so.
   const [servicesError, setServicesError] = useState<string | null>(null);
@@ -57,17 +75,15 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
         {
           tail: 200,
           onReset: () => setLines((all) => all.filter((l) => l.service !== s.name)),
+          onOpen: (o) => setOpen((m) => ({ ...m, [s.id]: o })),
           onLine: (l) => {
-            if (pausedRef.current) return;
             const line: Line = { ...l, service: s.name, key: seq.current++ };
-            setLines((all) => {
-              // Mostly in order: placed by time from the end, so a late line from one stream sits where it belongs.
-              const next = [...all];
-              let i = next.length;
-              while (i > 0 && next[i - 1]!.t > line.t) i--;
-              next.splice(i, 0, line);
-              return next.length > KEEP ? next.slice(next.length - KEEP) : next;
-            });
+            if (pausedRef.current) {
+              held.current = [...held.current.slice(-(KEEP - 1)), line];
+              setHeldCount(held.current.length);
+              return;
+            }
+            setLines((all) => placed(all, [line]));
           },
         },
       ),
@@ -76,12 +92,44 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
     // Restarted when the set of services or the environment changes, not on every poll.
   }, [ids, envName, visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const connected = following.some((f) => open[f.id]);
+  // Once a stream was up, a drop reads "Reconnecting" (sse.ts retries on its own).
+  const reachedRef = useRef(false);
+  if (connected) reachedRef.current = true;
+  const reached = reachedRef.current;
   const split = useMemo(() => splitFilter(filter), [filter]);
+  // A search back through the stored days across its services (Railway's Log Explorer), shown
+  // instead of the live tail until left: each service's own search, merged by time.
+  const [found, setFound] = useState<{ q: string; lines: Line[]; failed: string[]; truncated: boolean } | null>(null);
+  const [searching, setSearching] = useState(false);
+  const searchAll = async () => {
+    const { where, words } = splitFilter(filter);
+    if (!where && !words) return;
+    setSearching(true);
+    const since = Date.now() - SEARCH_DAYS * 86_400_000;
+    const targets = following.filter((s) => !only || s.name === only);
+    const got = await Promise.all(
+      targets.map((s) =>
+        appsApi.readLogs(s.id, envName, { ...(words ? { q: words } : {}), ...(where ? { where } : {}), level: level || undefined, since, tail: 1000 }).then(
+          (r) => ({ s, r }),
+          (e: unknown) => ({ s, e: message(e) }),
+        ),
+      ),
+    );
+    const merged: Line[] = [];
+    for (const g of got) if ("r" in g) for (const l of g.r.lines) merged.push({ ...l, service: g.s.name, key: seq.current++ });
+    merged.sort((a, b) => a.t - b.t);
+    setFound({ q: filter.trim(), lines: merged.slice(-KEEP), failed: got.flatMap((g) => ("e" in g ? [`${g.s.name} (${g.e})`] : [])), truncated: got.some((g) => "r" in g && g.r.truncated) || merged.length > KEEP });
+    setSearching(false);
+  };
   const shown = useMemo(() => {
+    if (found) return found.lines;
     const q = split.words.toLowerCase();
     return lines.filter((l) => (!only || l.service === only) && (!q || l.text.toLowerCase().includes(q)) && matchesTerms(split.terms, l.text) && atLeast(l, level));
-  }, [lines, only, split, level]);
+  }, [lines, only, split, level, found]);
 
+  // A line from another day (a search reads back a week) says its date.
+  const today = dayOf(Date.now());
   const box = useRef<HTMLDivElement>(null);
   const [stuck, setStuck] = useState(true);
   useLayoutEffect(() => {
@@ -115,12 +163,52 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
           <option value="warn">warnings and worse</option>
           <option value="error">errors and worse</option>
         </select>
-        <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter, or level:error user_id:42" aria-label="Filter lines" spellCheck={false} className={`${input} w-56 font-mono text-[12px]`} />
-        <button type="button" className={btn} aria-pressed={paused} onClick={() => setPaused((p) => !p)}>
-          {paused ? "Resume" : "Pause"}
+        <input
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && void searchAll()}
+          placeholder="Filter, or level:error user_id:42"
+          aria-label="Filter lines"
+          title={`Filters the live lines; Enter searches the last ${SEARCH_DAYS} days`}
+          spellCheck={false}
+          className={`${input} w-56 font-mono text-[12px]`}
+        />
+        <button type="button" className={btn} disabled={searching || !filter.trim()} onClick={() => void searchAll()}>
+          {searching ? "Searching…" : `Search ${SEARCH_DAYS} days`}
         </button>
-        <span className="ml-auto text-[11.5px] text-subtle">Live; each service's own Logs tab reads back through the stored days.</span>
+        <button
+          type="button"
+          className={btn}
+          aria-pressed={paused}
+          onClick={() => {
+            if (paused && held.current.length) {
+              const more = held.current;
+              setLines((all) => placed(all, more));
+            }
+            held.current = [];
+            setHeldCount(0);
+            setPaused((p) => !p);
+          }}
+        >
+          {paused ? (heldCount ? `Resume (${heldCount} new)` : "Resume") : "Pause"}
+        </button>
+        <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-subtle">
+          <i aria-hidden className={`size-1.5 rounded-full ${connected ? "bg-ok" : "pulse-dot bg-accent"}`} />
+          {connected ? "Live" : reached ? "Reconnecting…" : "Connecting…"}; each service&apos;s own Logs tab reads back through the stored days.
+        </span>
       </div>
+      {found && (
+        <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
+          <span>
+            {found.lines.length.toLocaleString()} {found.lines.length === 1 ? "line" : "lines"} from the last {SEARCH_DAYS} days matching <span className="font-mono text-fg">{found.q}</span>
+            {found.truncated ? ", the newest of more" : ""}
+          </span>
+          {found.failed.length > 0 && <span className="text-danger">not read: {found.failed.join(", ")}</span>}
+          <button type="button" className="text-accent hover:underline" onClick={() => setFound(null)}>
+            Back to live
+          </button>
+        </div>
+      )}
       <div
         ref={box}
         onScroll={(e) => {
@@ -132,11 +220,11 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
         aria-label={`${project.name}'s logs`}
       >
         {shown.length === 0 ? (
-          <p className="px-3 text-subtle">{lines.length ? "No line matches." : "Waiting for lines…"}</p>
+          <p className="px-3 text-subtle">{found ? `Nothing in the last ${SEARCH_DAYS} days matches.` : lines.length ? "No line matches." : connected ? "Waiting for lines…" : "Connecting to its services' logs…"}</p>
         ) : (
           shown.map((l) => (
             <div key={l.key} className="flex gap-3 px-3 hover:bg-fg/[0.03]">
-              <span className="shrink-0 text-subtle tabular-nums select-none max-sm:hidden">{clock(l.t)}</span>
+              <span className="shrink-0 text-subtle tabular-nums select-none max-sm:hidden">{clock(l.t, dayOf(l.t) !== today)}</span>
               <span className="w-24 shrink-0 truncate text-muted select-none max-sm:w-14" title={`${l.service} · ${clock(l.t)}`}>
                 {l.service}
               </span>
@@ -163,7 +251,7 @@ export function NoServices({ project, title, children }: { project: WorkspacePro
       <div className={`${panel} arrive flex max-w-xl flex-col items-start gap-2 p-5`}>
         <p className="text-[13.5px] font-medium text-fg">No services yet</p>
         <p className="text-[13px] text-muted">{children}</p>
-        <Link href={`/app/projects/${encodeURIComponent(project.id)}?add=service`} className={`${btn} mt-1`}>
+        <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}?add=service`} className={`${btn} mt-1`}>
           Add a service
         </Link>
       </div>

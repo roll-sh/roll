@@ -31,8 +31,8 @@ describe("Home's overview", () => {
     const inv = inventory(view("service", "web", "failed"), view("service", "api", "online", { toDeploy: ["production", "staging"] }), view("redis", "cache", "idle"));
     const wants = attention([project("shop", ["service", "api"], ["redis", "cache"]), project("blog", ["service", "web"])], inv);
     expect(wants.map((w) => [w.tone, w.text, w.href])).toEqual([
-      ["danger", "web in blog: crashing", "/app/projects/blog"],
-      ["accent", "2 changes to deploy in shop", "/app/projects/shop"],
+      ["danger", "web in blog: crashing", "/dashboard/projects/blog"],
+      ["accent", "2 changes to deploy in shop", "/dashboard/projects/shop"],
     ]);
     expect(tally(inv.values())).toEqual({ total: 3, running: 1, asleep: 1, failing: 1 });
   });

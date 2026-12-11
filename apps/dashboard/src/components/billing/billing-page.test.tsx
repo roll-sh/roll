@@ -63,6 +63,8 @@ const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): Billin
   on_free_limits: false,
   big_vms: false,
   custom: false,
+  internal: null,
+  internal_mark: null,
   ...over,
 });
 const org = (role: OrgRole): Org => ({
@@ -134,7 +136,7 @@ describe("an org's billing page", () => {
   it("says where the plan stands when Checkout comes back", async () => {
     orgs.get.mockResolvedValue(org("admin"));
     billing.summary.mockResolvedValueOnce(summary("free")).mockResolvedValue(summary("team"));
-    window.history.replaceState(null, "", "/app/orgs/rollhq/billing?checkout=done");
+    window.history.replaceState(null, "", "/dashboard/orgs/rollhq/billing?checkout=done");
 
     show();
     expect(await screen.findByText(/^Payment taken\. The plan changes here as soon as Stripe tells roll/)).toBeInTheDocument();
@@ -167,6 +169,31 @@ describe("an org's billing page", () => {
     expect(billing.statement).not.toHaveBeenCalled();
   });
 
+  // Free stops at its included usage: there's no cap to raise, so it says what's used up and offers a plan.
+  it("tells a free account at its included usage to upgrade, not to raise a cap", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValue(summary("free", { capped: true }));
+    show();
+    expect(await screen.findByText(/Free's included usage is used up/)).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "Upgrade" }).some((l) => l.getAttribute("href") === "#plans")).toBe(true);
+    expect(screen.queryByText("Raise the cap")).toBeNull();
+  });
+
+  // roll's own (plan `internal`): free, its usage shown with $0 due; nothing to buy, pay or cap.
+  it("shows roll's own account as free, with no upgrade, payment or cap", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(
+      summary("free", { plan: "internal", plan_name: "Internal", included_usd: "0.000000000", cap_usd: null, capped: false, subscribed: false, internal: "roll" }),
+    );
+    show();
+    expect(await screen.findByText("Internal · free")).toBeInTheDocument();
+    expect(screen.getByText("used at list price, none of it charged")).toBeInTheDocument();
+    expect(screen.getByText("$42.12")).toBeInTheDocument();
+    for (const name of [/^Choose /, /Upgrade|Change plan/, /Payment and invoices/, /Change the cap/]) expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Upgrade|Change plan/ })).toBeNull();
+    expect(screen.queryByText("Spend cap")).toBeNull();
+  });
+
   it("opens a past month to the API's lines and totals, to the cent", async () => {
     orgs.get.mockResolvedValue(org("owner"));
     billing.summary.mockResolvedValue(summary("team"));
@@ -184,5 +211,20 @@ describe("an org's billing page", () => {
     expect(total("Plan (team)")).toHaveTextContent("$100.00");
     expect(total("Total due")).toHaveAttribute("title", "$127.330000000");
     expect(total("Total due")).toHaveTextContent("$127.33");
+  });
+
+  it("says a statement it couldn't read, never an empty month, and reads it again", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team"));
+    const ok = billing.statement.getMockImplementation()!;
+    billing.statement.mockRejectedValue(new Error("Can't reach roll"));
+    show();
+    expect(await screen.findByText("This month's spend didn't load")).toBeInTheDocument();
+    expect(await screen.findByText("Past months didn't load")).toBeInTheDocument();
+    expect(screen.queryByText(/No past months yet/)).not.toBeInTheDocument();
+    billing.statement.mockImplementation(ok);
+    await userEvent.click(screen.getAllByRole("button", { name: "Try again" })[0]);
+    expect(await screen.findByRole("button", { name: /November 2026/ })).toBeInTheDocument();
+    expect(screen.queryByText("This month's spend didn't load")).not.toBeInTheDocument();
   });
 });

@@ -6,7 +6,7 @@ import type { SettingsGroup } from "./bot-settings";
 import { TeammateBot } from "./teammate";
 
 /**
- * A bot's teammate panel expanded to the window (`/app/bots/{owner}/{handle}`, docs/code/bots.md
+ * A bot's teammate panel expanded to the window (`/dashboard/bots/{owner}/{handle}`, docs/code/bots.md
  * §10.2): the viewer's conversation with it filling the page's frame edge to edge, a messenger's
  * slim header, transcript and composer in one readable column. Its name is in that header, so the
  * frame's crumb says only "Bots". The profile slides in from the right (`?settings=<group>` opens it

@@ -54,7 +54,7 @@ pub fn capped_reason(c: &SearchCluster) -> Option<String> {
     let cap = c.spend_cap_usd.map(|v| format!(" of [{v:.2}] USD")).unwrap_or_default();
     Some(format!(
         "cluster [{}] reached its monthly spend cap{cap}: it takes no requests until the month ends or the cap is raised or removed \
-         (the cluster's Usage tab at /app/search/{}, or PATCH /v1/search/clusters/{} with spend_cap_usd)",
+         (the cluster's Usage tab at /dashboard/search/{}, or PATCH /v1/search/clusters/{} with spend_cap_usd)",
         c.name, c.id, c.id
     ))
 }

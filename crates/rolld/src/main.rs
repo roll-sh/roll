@@ -182,6 +182,12 @@ struct Args {
     /// Unset: only on an open daemon.
     #[arg(long, env = "ROLL_CODE_HOSTS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     code_hosts_allow_private: Option<bool>,
+    /// Where owners' model gateways answer from any computer: `<org>-<four letters>.<host>`
+    /// (docs/code/gateway.md, "The public address"), and `roll connect` asks the bare host. Default:
+    /// `https://gateway.<edge domain>` behind the edge (`ROLL_EDGE`), else off: a self-hosted rolld
+    /// serves the address only when it's set. Empty: off.
+    #[arg(long, env = "ROLL_CODE_GATEWAY_URL")]
+    code_gateway_url: Option<String>,
     /// roll code previews answer on `<change>.<this domain>` (on the API port).
     #[arg(long, env = "ROLL_CODE_PREVIEW_DOMAIN", default_value = "preview.localhost")]
     code_preview_domain: String,
@@ -649,6 +655,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Billing (docs/billing.md): on with Stripe, else its routes answer 503.
     let billing = billing::start(&args, &home, workspace.clone(), cluster.clone())?;
     router = router.merge(billing.router);
+    let billing_orgs = billing.orgs;
     let billing = billing.billing;
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
@@ -679,6 +686,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let accounts = accounts::open(&args, &home, code.as_ref().map(|c| c.code.clone()), !auth.enforcing()).await?;
     let sessions = accounts.sessions();
     auth.sessions(sessions.clone(), &accounts.config().api_url);
+    // Billing asks whether an account is an admin's (roll's own, billed nothing).
+    billing_orgs.set_accounts(accounts.clone());
     // roll apps emails a project's owner what needs them, through their account.
     if let Some(a) = &apps {
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
@@ -887,11 +896,21 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
-        c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone() }), billing.clone());
-        let code = c.code.clone();
+        c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone(), orgs: billing_orgs.clone() }), billing.clone());
+        let (code, ws, accounts) = (c.code.clone(), workspace.clone(), people.accounts.clone());
         workspace.on_event(Box::new(move |e| {
             if e.action == "project.transfer" {
                 code.sandbox_project_moved(&e.project);
+            }
+            // Someone out of an org (removed, gone, or the org deleted): its model gateway stops
+            // taking their keys and pauses the accounts they connected (docs/code/gateway.md,
+            // "Leaving"). roll code asks whether they're still in it, so a demotion does nothing.
+            if let ("org.lost" | "org.remove" | "org.leave", Some(user)) = (e.action.as_str(), &e.subject)
+                && let Ok(org) = ws.org(roll_workspace::Scope::All, &e.project)
+                && let Some(org_owner) = org.code_owner
+                && let Some(person) = accounts.code_owner_id(user).map_err(|e| e.to_string())?
+            {
+                code.gateway_person_left(&org_owner, &person).map_err(|e| e.to_string())?;
             }
             Ok(())
         }));
@@ -1066,6 +1085,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlr_", move |secret, _why| apps.revoke_leaked_address(secret));
         // The tokens that name a service by its id hold its transfer to another owner.
         a.apps.set_service_grants(std::sync::Arc::new(apps::AccessGrants(access.clone())));
+    }
+    // …and model gateways' public keys (`rgk_`): the relay refuses one at once, its gateway forgets it.
+    if let Some(c) = &code {
+        let code = c.code.clone();
+        access.on_leaked("rgk_", move |secret, _why| code.revoke_leaked_gateway_key(secret));
     }
     // …and project invites' (`rlv_`).
     {
@@ -1466,8 +1490,11 @@ struct CodeNode {
 
 impl CodeNode {
     /// Requests for preview hosts go to the preview's container, the rest to `router`.
+    /// Requests for an owner's model gateway's public address go to its machine.
     fn router(&self, router: axum::Router) -> axum::Router {
-        router.layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
+        router
+            .layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
+            .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::public::route))
     }
 }
 
@@ -1574,11 +1601,17 @@ async fn start_code(
             review.secret_key = args.deployment_key().cloned();
             review
         },
-        // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_AGENT37_API_KEY, … (docs/code/agents.md).
+        // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_MACHINES_API_KEY, … (docs/code/agents.md).
         sandboxes: code_control::agents::sandbox::SandboxConfig::from_env()?,
         max_streams_per_caller: args.code_max_streams_per_caller,
         max_streams: args.code_max_streams,
         trust_forwarded_for: args.code_trust_forwarded_for,
+        gateway_public_url: match &args.code_gateway_url {
+            Some(u) if u.trim().is_empty() => None,
+            Some(u) => Some(u.trim().trim_end_matches('/').to_string()),
+            // Behind the edge `edge::configure` set it; anywhere else it's off until it's set.
+            None => None,
+        },
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;

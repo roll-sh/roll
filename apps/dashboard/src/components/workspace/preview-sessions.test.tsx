@@ -7,7 +7,19 @@ import { ProjectSessions, Sessions } from "./preview-sessions";
 
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
-  return { ...real, sessionRecording: vi.fn(), previewsApi: { ...real.previewsApi, sessions: vi.fn(), projectSessions: vi.fn(), attachSession: vi.fn() } };
+  return {
+    ...real,
+    sessionRecording: vi.fn(),
+    previewsApi: {
+      ...real.previewsApi,
+      sessions: vi.fn(),
+      projectSessions: vi.fn(),
+      attachSession: vi.fn(),
+      sessionFilters: vi.fn(async () => ({ filters: [] })),
+      saveSessionFilter: vi.fn(),
+      deleteSessionFilter: vi.fn(),
+    },
+  };
 });
 
 vi.mock("@/lib/code-api", async (orig) => {
@@ -106,7 +118,7 @@ it("filters the project's sessions, and a timeline line seeks the replay to its 
     errors: 1,
     requests: 1,
   };
-  vi.mocked(previewsApi.projectSessions).mockResolvedValue({ sessions: [row], next: null, people: ["ada", "bob"], on: true, days: 3 });
+  vi.mocked(previewsApi.projectSessions).mockResolvedValue({ sessions: [row], next: null, people: ["ada", "bob"], funnel: null, on: true, days: 3 });
   vi.mocked(sessionRecording).mockResolvedValue({
     ...kept,
     recording: {
@@ -136,4 +148,46 @@ it("filters the project's sessions, and a timeline line seeks the replay to its 
   await userEvent.click(lines.getByRole("tab", { name: /Console/ }));
   await userEvent.click(lines.getByRole("button", { name: /Error: TypeError: price is undefined/ }));
   expect(frame.contentDocument?.body.textContent).toBe("Payment failed");
+});
+
+/** A funnel of what people did (PostHog's funnels): each step after the one before, up to five,
+ * the list's counts of how many of the sessions read reached each, added up as older pages load;
+ * and a project's saved filter applied in one pick, the one shown saved by name, and deleted. */
+it("asks for a funnel's steps in order, adds its pages' counts, and applies, saves and deletes a saved filter", async () => {
+  const page = (funnel: { read: number; reached: number[] } | null, next: string | null) => ({ sessions: [], next, people: [], funnel, on: true, days: 3 });
+  vi.mocked(previewsApi.projectSessions).mockImplementation(async (_id, f = {}) => (f.after ? page({ read: 6, reached: [3, 1, 1] }, null) : page(f.did ? { read: 10, reached: [6, 4, 2] } : null, f.did ? "1.pvs_x" : null)));
+  const saved = { id: "pvsf_1", name: "Pay then error", filter: { did: "click:#pay", then: ["error"], why: "error" as const }, by: "ada", at: 1 };
+  vi.mocked(previewsApi.sessionFilters).mockResolvedValue({ filters: [saved] });
+  vi.mocked(previewsApi.saveSessionFilter).mockImplementation(async (_id, name, filter) => ({ filter: { id: "pvsf_2", name, filter, by: "ada", at: 2 } }));
+  vi.mocked(previewsApi.deleteSessionFilter).mockResolvedValue(undefined);
+  render(<ProjectSessions projectId="prj_1" previews={[preview]} onOpen={() => {}} />);
+
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "What they did" }), "visit");
+  await userEvent.type(screen.getByRole("textbox", { name: "What they did: visited" }), "/checkout");
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Then" }), "click");
+  await userEvent.type(screen.getByRole("textbox", { name: "Then: clicked" }), "#pay");
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Then, step 3" }), "error");
+  await waitFor(() => expect(previewsApi.projectSessions).toHaveBeenLastCalledWith("prj_1", expect.objectContaining({ did: "visit:/checkout", then: ["click:#pay", "error"] })));
+  const funnel = within(await screen.findByRole("region", { name: "Funnel" }));
+  expect(funnel.getByText(/Of 10 sessions read so far/)).toBeInTheDocument();
+  expect(funnel.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["1Visited /checkout6 · 60%", "2Clicked #pay4 · 40%", "3Hit an error2 · 20%"]);
+  await userEvent.click(screen.getByRole("button", { name: "Show older sessions" }));
+  await waitFor(() => expect(funnel.getByText(/^Of 16 sessions read$/)).toBeInTheDocument());
+  expect(funnel.getAllByRole("listitem")[0].textContent).toContain("9 · 56%");
+
+  await userEvent.click(screen.getByRole("button", { name: "Save filter" }));
+  await userEvent.type(screen.getByRole("textbox", { name: "Saved filter's name" }), "Checkout funnel{Enter}");
+  expect(previewsApi.saveSessionFilter).toHaveBeenCalledWith("prj_1", "Checkout funnel", { did: "visit:/checkout", then: ["click:#pay", "error"] });
+
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Saved filters" }), "pvsf_1");
+  await waitFor(() => expect(previewsApi.projectSessions).toHaveBeenLastCalledWith("prj_1", expect.objectContaining({ did: "click:#pay", then: ["error"], why: "error" })));
+  expect(screen.getByRole("combobox", { name: "Why it was kept" })).toHaveValue("error");
+  expect(screen.getByRole("textbox", { name: "What they did: clicked" })).toHaveValue("#pay");
+  // It's the project's, gone for everyone: asked first.
+  const asked = vi.spyOn(window, "confirm").mockReturnValue(true);
+  await userEvent.click(screen.getByRole("button", { name: "Delete this saved filter" }));
+  expect(asked).toHaveBeenCalledWith(expect.stringMatching(/^Delete the saved filter "Pay then error"\?/));
+  await waitFor(() => expect(previewsApi.deleteSessionFilter).toHaveBeenCalledWith("prj_1", "pvsf_1"));
+  asked.mockRestore();
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Saved filters" })).not.toHaveTextContent("Pay then error"));
 });

@@ -613,6 +613,8 @@ async fn pool_routes_follow_the_auth_matrix() {
         ("POST", format!("{pool}/signins/psi_nope/finish")),
         ("PATCH", format!("{pool}/accounts/pac_nope")),
         ("DELETE", format!("{pool}/accounts/pac_nope")),
+        ("POST", format!("{pool}/machines")),
+        ("DELETE", format!("{pool}/machines/mch_nope")),
     ];
     // acme has no pool: its own callers reach the routes and find none.
     for (who, token, want) in [
@@ -688,6 +690,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("POST", "/v1/code/repos".into()),
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
+        ("GET", "/v1/code/review-requests".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("PUT", "/v1/code/owners/acme/follow".into()),
         ("DELETE", "/v1/code/owners/acme/follow".into()),
@@ -917,7 +920,7 @@ async fn github_webhook_statuses() {
 /// (machines, state, events, shares) are the owner's tokens' (agents included) and 404 to
 /// everyone else; commands are the owner's tokens' too, 403/401 for others, and an agent's only
 /// drive threads (never terminals, files outside projects, approvals, projects, rollbacks or a
-/// higher mode: agents/policy.rs); managing machines, looking up and approving logins, making
+/// higher mode: agents/policy.rs); managing machines, making install codes, looking up and approving logins, making
 /// and revoking shares, arranging the canvas and changing the agents settings (reading them is a
 /// read), changing a machine's settings and its endpoints, and the owner's endpoint profiles (reading
 /// them is a read), is the owner's, not its agents'. Starting and polling a login and reading a share by its link look at no caller; bad
@@ -938,6 +941,7 @@ async fn agents_routes_follow_the_auth_matrix() {
         ("POST", format!("{base}/machines")),
         ("PATCH", format!("{base}/machines/{mid}")),
         ("DELETE", format!("{base}/machines/{mid}")),
+        ("POST", format!("{base}/install-codes")),
         ("POST", format!("{base}/login/approve")),
         ("POST", format!("{base}/login/deny")),
         ("GET", format!("{base}/login/BCDF-GHJK")),
@@ -1039,7 +1043,7 @@ async fn agents_routes_follow_the_auth_matrix() {
     // The owner manages (an unknown login code, thread or share is a 404 after the check).
     for (m, p) in &manages {
         let want = match (*m, p.as_str()) {
-            ("POST", p) if p.ends_with("/machines") => StatusCode::CREATED,
+            ("POST", p) if p.ends_with("/machines") || p.ends_with("/install-codes") => StatusCode::CREATED,
             ("PATCH", _) | ("PUT", _) => OK,
             // The profile the PUT before it made.
             ("DELETE", p) if p.contains("/machines/") || p.contains("/endpoints/") => StatusCode::NO_CONTENT,
@@ -1071,16 +1075,36 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     let base = "/v1/code/agents/acme/gateway";
     let plan = json!({ "host": host, "urls": [{ "label": "LAN", "url": "http://gw.lan:8790" }], "acknowledged_at": 1 });
     let join = json!({ "machine": host });
+    let to = json!({ "to": host });
+    let public = json!({ "on": true });
+    let key = json!({ "name": "laptop", "seal_key": "A".repeat(43) });
+    let signin = json!({ "provider": "claude" });
+    let paste = json!({ "sealed": { "v": 1, "epk": "E".repeat(43), "nonce": "N".repeat(16), "ct": "C".repeat(48) } });
+    let pause = json!({ "paused": true });
     let routes = [
         ("GET", base.to_string(), None),
         ("PUT", base.to_string(), Some(&plan)),
         ("DELETE", base.to_string(), None),
         ("POST", format!("{base}/members"), Some(&join)),
         ("DELETE", format!("{base}/members/{host}"), None),
+        ("POST", format!("{base}/move"), Some(&to)),
+        ("PUT", format!("{base}/public"), Some(&public)),
+        ("POST", format!("{base}/keys"), Some(&key)),
+        ("DELETE", format!("{base}/keys/gwc_0000000000000001"), None),
+        ("GET", format!("{base}/me"), None),
+        ("POST", format!("{base}/signins"), Some(&signin)),
+        ("GET", format!("{base}/signins/gws_1"), None),
+        ("DELETE", format!("{base}/signins/gws_1"), None),
+        ("POST", format!("{base}/signins/gws_1/finish"), Some(&paste)),
+        ("PATCH", format!("{base}/accounts/gwa_1"), Some(&pause)),
+        ("DELETE", format!("{base}/accounts/gwa_1"), None),
     ];
     let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
     for (who, token, want) in [("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
         for (m, p, body) in &routes {
+            // Someone who left the org still acts on an account they connected: to anyone signed
+            // in outside it, an account they didn't connect is a 404.
+            let want = if who == "another owner" && p.contains("/accounts/") { NOT_FOUND } else { want };
             assert_eq!(call(a, m, p, *body, token).await, want, "{who}: {m} {p}");
         }
     }
@@ -1092,13 +1116,22 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     // The owner: nothing set up reads as null and is a 404 to change; then the plan, a join (the
     // host has no link: 409, it never said its seal key), a member that isn't one, and the plan removed.
     assert_eq!(a.req("GET", base, None, acme).await, (OK, serde_json::Value::Null));
-    for (m, p, body) in routes.iter().filter(|(m, ..)| *m != "PUT" && *m != "GET") {
+    assert_eq!(call(a, "GET", &format!("{base}/me"), None, acme).await, NOT_FOUND, "no gateway: no page");
+    // (A roll that serves no public addresses says so first: 409 below.)
+    for (m, p, body) in routes.iter().filter(|(m, p, _)| *m != "PUT" && *m != "GET" && !p.ends_with("/keys")) {
         assert_eq!(call(a, m, p, *body, acme).await, NOT_FOUND, "owner: {m} {p}");
     }
     assert_eq!(call(a, "PUT", base, Some(&plan), acme).await, OK);
     assert_eq!(call(a, "GET", base, None, acme).await, OK);
+    assert_eq!(call(a, "GET", &format!("{base}/me"), None, acme).await, OK, "its host away: the page, not live");
     assert_eq!(call(a, "POST", &format!("{base}/members"), Some(&join), acme).await, StatusCode::CONFLICT);
     assert_eq!(call(a, "DELETE", &format!("{base}/members/{host}"), None, acme).await, NOT_FOUND);
+    assert_eq!(call(a, "POST", &format!("{base}/move"), Some(&to), acme).await, StatusCode::BAD_REQUEST, "the gateway runs there already");
+    // No public addresses on this roll (`Config::gateway_public_url`): turning one on or minting a
+    // key is a 409; revoking one that isn't there is done.
+    assert_eq!(call(a, "PUT", &format!("{base}/public"), Some(&public), acme).await, StatusCode::CONFLICT);
+    assert_eq!(call(a, "POST", &format!("{base}/keys"), Some(&key), acme).await, StatusCode::CONFLICT);
+    assert_eq!(call(a, "DELETE", &format!("{base}/keys/gwc_0000000000000001"), None, acme).await, StatusCode::NO_CONTENT);
     assert_eq!(call(a, "DELETE", base, None, Some(ADMIN)).await, StatusCode::NO_CONTENT);
 }
 
@@ -1566,7 +1599,7 @@ async fn github_people_routes_follow_the_auth_matrix() {
     let w = world().await;
     let a = &w.a;
     let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
-    let authorize = json!({ "owner": "acme", "return_to": "/app/projects/new" });
+    let authorize = json!({ "owner": "acme", "return_to": "/dashboard/projects/new" });
     // GitHub isn't configured: reading says so (`enabled: false`), the rest are 404.
     assert_eq!(a.req("GET", "/v1/code/github/me?owner=acme", None, acme).await, (OK, json!({ "connected": false, "enabled": false })));
     for (method, path, body) in [

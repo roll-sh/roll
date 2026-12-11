@@ -1128,7 +1128,7 @@ async fn a_signed_in_person_gets_into_a_gated_environment() {
     let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
     let location = hd["location"].to_str().unwrap().to_string();
     let (head, binding) = location.split_once("&state=").unwrap();
-    assert_eq!(head, format!("https://roll.test/app/apps/visit?service={}&env=production&to={}", q(&id), q(&to)));
+    assert_eq!(head, format!("https://roll.test/dashboard/apps/visit?service={}&env=production&to={}", q(&id), q(&to)));
     // The browser this began in holds the state whose SHA-256 the ticket is bound to.
     let state = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
     assert!(state.starts_with("roll_visit_state_production=") && binding.len() == 64, "{state} {binding}");
@@ -7207,7 +7207,7 @@ async fn on_call_targets_open_and_close_incidents() {
     let sent = sent.expect("the escalation was delivered");
     assert_eq!((sent["escalated"].as_bool(), sent["alert"].as_str()), (Some(true), Some(again.as_str())), "{sent}");
     assert!(sent["title"].as_str().unwrap().starts_with("Escalated: "), "{sent}");
-    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/app/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
+    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/dashboard/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
     assert!(call(&w.api, "GET", &alerts, None).await.1[0]["escalated_at"].is_i64());
     // Whoever it was escalated to hears it close.
     event("alert.resolved", json!({"alert": "alert.memory"})).await;
@@ -7757,7 +7757,7 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
         }
     };
     let (st, js) = as_link("/__roll/feedback.js").await;
-    assert!(st == StatusCode::OK && js.contains("https://roll.test/app/projects/") && js.contains("previews?preview=abc"), "{st}");
+    assert!(st == StatusCode::OK && js.contains("https://roll.test/dashboard/projects/") && js.contains("previews?preview=abc"), "{st}");
     struct Said(Mutex<Vec<(String, String)>>);
     #[async_trait]
     impl apps_control::integrations::FeedbackNotes for Said {

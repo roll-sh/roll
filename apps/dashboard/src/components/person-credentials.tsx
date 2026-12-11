@@ -81,7 +81,7 @@ export function PersonCredentials({ user, name }: { user: string; name: string }
       {list && live.length === 0 && <p className="text-subtle">{name} has no working token, connection or machine client.</p>}
       {live.map((g) => (
         <div key={g.id} className="flex items-center gap-3 py-0.5">
-          <Link href={`/app/access/tokens/${encodeURIComponent(g.id)}`} className="min-w-0 flex-1 truncate hover:underline">
+          <Link href={`/dashboard/access/tokens/${encodeURIComponent(g.id)}`} className="min-w-0 flex-1 truncate hover:underline">
             {g.name}
           </Link>
           <span className="shrink-0 text-[11px] text-subtle">

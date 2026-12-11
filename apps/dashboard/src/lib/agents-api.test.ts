@@ -31,7 +31,17 @@ import {
   type StreamEvent,
   endpointProfileD,
   gatewayJoinD,
+  gatewayMoveD,
+  gatewayMovedD,
   gatewayPlanD,
+  gatewayPublicSetD,
+  gatewayKeyNewD,
+  gatewayKeyMadeD,
+  gatewayConnectD,
+  gatewayAccountSetD,
+  gatewayMeD,
+  gatewaySigninNewD,
+  gatewaySigninPasteD,
 } from "./agents-api";
 import { httpTransport } from "./agents-client";
 import { decode, type Decoder } from "./decode";
@@ -47,7 +57,17 @@ const decoders: Record<string, Decoder<unknown>> = {
   "device_logins.json": deviceLoginD,
   "endpoint_profiles.json": endpointProfileD,
   "gateway_joins.json": gatewayJoinD,
+  "gateway_moved.json": gatewayMovedD,
+  "gateway_moves.json": gatewayMoveD,
   "gateway_plans.json": gatewayPlanD,
+  "gateway_public_sets.json": gatewayPublicSetD,
+  "gateway_key_news.json": gatewayKeyNewD,
+  "gateway_keys_made.json": gatewayKeyMadeD,
+  "gateway_connects.json": gatewayConnectD,
+  "gateway_mes.json": gatewayMeD,
+  "gateway_signin_news.json": gatewaySigninNewD,
+  "gateway_signin_pastes.json": gatewaySigninPasteD,
+  "gateway_account_sets.json": gatewayAccountSetD,
   "entities.json": entityD,
   "login_polls.json": loginPollD,
   "machine_logins.json": machineLoginD,
@@ -144,12 +164,22 @@ describe("agent-proto fixtures", () => {
       "gateway.upstream_key": true,
       "gateway.client.issue": true,
       "gateway.client.revoke": true,
+      "gateway.client.limits": true,
       "gateway.test": true,
       "gateway.remove": true,
       "gateway.status": true,
       "gateway.usage": true,
       "gateway.log": true,
       "gateway.log.body": true,
+      "gateway.signin.start": true,
+      "gateway.signin.finish": true,
+      "gateway.signin.status": true,
+      "gateway.signin.cancel": true,
+      "gateway.account.remove": true,
+      "gateway.account.pause": true,
+      "gateway.restart": true,
+      "gateway.export": true,
+      "gateway.import": true,
       "pool.setup": true,
       "pool.settings": true,
       "pool.status": true,
@@ -163,6 +193,8 @@ describe("agent-proto fixtures", () => {
       "pool.client.revoke": true,
       "pool.cooldown.reset": true,
       "pool.remove": true,
+      "forward.listen": true,
+      "forward.close": true,
       "registry.list": true,
       "registry.install": true,
       "registry.remove": true,
@@ -286,7 +318,7 @@ describe("agents api", () => {
 
 describe("machineState", () => {
   const m = (online: boolean, sandbox: Machine["sandbox"]): Machine => ({ id: "mch_1", name: "box", online, info: null, sandbox, appearance: {}, created_at: 0, last_seen: null });
-  const sb = (status: SandboxStatus, stopped_reason?: "idle" | "owner") => ({ backend: "agent37", size: "standard", tier: "shared" as const, status, ...(stopped_reason ? { stopped_reason } : {}) });
+  const sb = (status: SandboxStatus, stopped_reason?: "idle" | "owner") => ({ size: "standard", tier: "shared" as const, status, ...(stopped_reason ? { stopped_reason } : {}) });
 
   it("never calls a sandbox that wakes on its own offline", () => {
     expect(machineState(m(true, sb("running")))).toBe("online");

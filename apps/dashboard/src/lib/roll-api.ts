@@ -48,6 +48,13 @@ export interface Branch {
   storage_bytes: number | null;
 }
 
+/** `GET …/branches/{branch}/history`: the window a restore can reach, in unix seconds. */
+export interface BranchHistory {
+  start: number | null;
+  end: number | null;
+  retention_s: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -228,6 +235,13 @@ export const api = {
   deleteProject: (id: string) => call<null>("DELETE", `/v1/projects/${id}`),
   createBranch: (project: string, name: string, parent?: string) =>
     call<{ took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent }),
+  /** What a branch can be restored to: unix seconds, `start` to `end` (none before its first WAL is kept). */
+  history: (project: string, branch: string) => call<BranchHistory>("GET", `/v1/projects/${project}/branches/${branch}/history`),
+  /** Back to a moment, in place (same endpoint and connection string); what it held is kept as `backup_branch`. */
+  restore: (project: string, branch: string, at: number) =>
+    call<{ backup_branch: Branch; took_ms: number }>("POST", `/v1/projects/${project}/branches/${branch}/restore`, { at }),
+  /** Back to its parent's current state, in place. */
+  reset: (project: string, branch: string) => call<{ branch: Branch; took_ms: number }>("POST", `/v1/projects/${project}/branches/${branch}/reset`, {}),
   deleteBranch: (project: string, branch: string) => call<null>("DELETE", `/v1/projects/${project}/branches/${branch}`),
   /** Give a branch its own role (idempotent): its `app_connection_uri`. */
   appRole: (project: string, branch: string) =>
@@ -323,6 +337,24 @@ export interface StreamUsage {
   };
 }
 
+export interface StreamGroup {
+  group_id: string;
+  /** `consumer` for Kafka clients, `http` for the HTTP API's. */
+  protocol_type: string;
+  /** Kafka's: `Stable`, `Empty`, `PreparingRebalance`, … */
+  state: string;
+  members: number;
+  http_consumers: number;
+  /** Records behind, summed over every partition it has committed on. */
+  lag: number;
+}
+
+export interface StreamGroupDetail {
+  group_id: string;
+  offsets: { topic: string; partition: number; committed_offset: number; high_watermark: number | null; lag: number | null; committed_at?: number }[];
+  lag: number;
+}
+
 export interface KafkaInfo {
   bootstrap: string;
   security_protocol: string;
@@ -349,8 +381,23 @@ export const streams = {
   produce: (id: string, topic: string, record: { key?: string; value: string }) =>
     call<{ offsets: { partition: number; offset: number }[] }>("POST", `${tp(id, topic)}/records`, record),
   usage: (id: string, hours = 168) => call<StreamUsage>("GET", `${st(id)}/usage?hours=${hours}`),
+  /** Its consumer groups (Kafka's and the HTTP API's), each with its total lag. */
+  groups: (id: string) => call<StreamGroup[]>("GET", `${st(id)}/groups`),
+  /** One group: its committed offset, the partition's end and the lag, per partition. */
+  group: (id: string, g: string) => call<StreamGroupDetail>("GET", `${st(id)}/groups/${encodeURIComponent(g)}`),
+  /** Move a stopped group's offsets on a topic: `earliest`, `latest` or `timestamp:<ms>` (409 while it has consumers). */
+  resetGroup: (id: string, g: string, topic: string, to: string) => call<unknown>("POST", `${st(id)}/groups/${encodeURIComponent(g)}/reset`, { topic, to }),
+  deleteGroup: (id: string, g: string) => call<null>("DELETE", `${st(id)}/groups/${encodeURIComponent(g)}`),
   /** Server-Sent Events URL for new records (`record` events). */
-  tailUrl: (id: string, topic: string) => `${ROLL_API}${tp(id, topic)}/tail`,
+  /** The tail from where it's asked to start (its `from`; `offset` is a plain read's): `latest`
+   *  (the server's default), `earliest`, `-N` (the last N of each partition) or a time (epoch ms). */
+  tailUrl: (id: string, topic: string, start?: { from?: string; timestamp?: number }) => {
+    const q = new URLSearchParams();
+    if (start?.from) q.set("from", start.from);
+    if (start?.timestamp != null) q.set("timestamp", String(start.timestamp));
+    const s = q.toString();
+    return `${ROLL_API}${tp(id, topic)}/tail${s ? `?${s}` : ""}`;
+  },
 };
 
 export const CU_STEPS = [0.25, 0.5, 1, 2, 3, 4, 6, 8, 16, 32];

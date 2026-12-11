@@ -2,7 +2,7 @@ import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/r
 import { ROLL_API } from "@/lib/roll-api";
 import { hintIn } from "@/lib/signed-in-hint";
 
-/** `/app/` is `/app`: a permanent redirect without the trailing slash, query kept. */
+/** `/dashboard/` is `/dashboard`: a permanent redirect without the trailing slash, query kept. */
 const trailingSlash = createMiddleware().server(({ request, next }) => {
   const url = new URL(request.url);
   if (url.pathname.length > 1 && url.pathname.endsWith("/")) {

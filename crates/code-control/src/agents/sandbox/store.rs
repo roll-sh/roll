@@ -15,9 +15,9 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     owner_id TEXT NOT NULL,
     machine_id TEXT NOT NULL,
     name TEXT NOT NULL,
-    -- agent37 | docker | fargate
+    -- machines | docker | fargate (the one it was made on)
     backend TEXT NOT NULL,
-    -- The backend's id (agent37 instance id, container name) once it made one.
+    -- The backend's id (a machine's id, a container's name) once it made one.
     backend_id TEXT,
     size TEXT NOT NULL,
     cpu INTEGER NOT NULL,
@@ -131,7 +131,7 @@ pub struct SecretsFrom {
 impl SandboxRow {
     pub fn info(&self) -> SandboxInfo {
         SandboxInfo {
-            backend: self.backend.clone(),
+            local: self.backend == "docker",
             size: self.size.name.clone(),
             tier: self.size.tier,
             status: self.status,

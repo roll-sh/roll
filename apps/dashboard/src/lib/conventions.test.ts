@@ -213,27 +213,49 @@ it("a label holds one control; several are a group, not a label around labels", 
   expect(found, "Make it a group: `<Field group …>` (a div with role=group named by its heading), or a `<fieldset>` with a `<legend>`, so each control keeps its own label's name.").toEqual([]);
 });
 
+// "Invalid" alone tells a screen reader nothing to fix: the field names the element that says why,
+// so the reason is read with it (GitHub's and Linear's forms). Checked in the element's own
+// attributes, or in the object literal a spread hands them from (template-input.tsx).
+it("a field marked invalid names what says why (aria-describedby)", () => {
+  const found: string[] = [];
+  for (const path of sources(srcRoot)) {
+    if (!path.endsWith(".tsx")) continue;
+    const src = readFileSync(path, "utf8");
+    if (!src.includes("aria-invalid")) continue;
+    const rel = relative(srcRoot, path);
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const name = (p: ts.Node) => (ts.isJsxAttribute(p) ? p.name.getText(s) : ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) ? (ts.isStringLiteral(p.name) ? p.name.text : p.name.getText(s)) : "");
+    walk(s, (n) => {
+      if (name(n) !== "aria-invalid") return;
+      const props = (n.parent as ts.JsxAttributes | ts.ObjectLiteralExpression).properties;
+      if (props.some((p) => ["aria-describedby", "aria-errormessage"].includes(name(p)))) return;
+      found.push(`${rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Say why with the field: give the element that shows its error an id from `useId()` and add `aria-describedby={bad ? id : undefined}` beside `aria-invalid` (if nothing says why, add one sentence in `text-[11.5px] text-danger`).").toEqual([]);
+}, 20_000);
+
 // ⌘K is how people jump (Linear's): billing, invites and a new org weren't in it until #2279.
 // Every app route without a parameter is one of its pages, or says here why not.
 const NOT_IN_PALETTE: Record<string, string> = {
-  "/app/apps/alerts": "an alert message's Acknowledge link: it needs ?project=&alert=",
-  "/app/apps/visit": "a gated environment's sign-in, opened from its URL",
-  "/app/previews/note": "a note's popup, opened from a preview",
-  "/app/previews/visit": "a team member's visit to a preview, opened from its link",
-  "/app/deploy": "a Deploy to roll button's landing: it needs the repository it deploys",
-  "/app/storage/-/signin": "an IAM user's sign-in form, from Storage",
-  "/app/bots/inbox": "the bots' own places (`botJumps`)",
-  "/app/bots/new": "the bots' own action (`botJumps`)",
-  "/app/bots/settings": "the bots' own places (`botJumps`)",
+  "/dashboard/apps/alerts": "an alert message's Acknowledge link: it needs ?project=&alert=",
+  "/dashboard/apps/visit": "a gated environment's sign-in, opened from its URL",
+  "/dashboard/previews/note": "a note's popup, opened from a preview",
+  "/dashboard/previews/visit": "a team member's visit to a preview, opened from its link",
+  "/dashboard/deploy": "a Deploy to roll button's landing: it needs the repository it deploys",
+  "/dashboard/storage/-/signin": "an IAM user's sign-in form, from Storage",
+  "/dashboard/bots/inbox": "the bots' own places (`botJumps`)",
+  "/dashboard/bots/new": "the bots' own action (`botJumps`)",
+  "/dashboard/bots/settings": "the bots' own places (`botJumps`)",
 };
 it("every app page is in ⌘K, or says why not", async () => {
   const { PAGES } = await import("./jump");
   const hrefs = new Set(PAGES.map((p) => p.href));
-  const routes = fileURLToPath(new URL("../routes/app", import.meta.url));
+  const routes = fileURLToPath(new URL("../routes/dashboard", import.meta.url));
   const paths = [...sources(routes)]
     .map((f) => relative(routes, f))
     .filter((f) => f.endsWith(".tsx") && !f.includes("$"))
-    .map((f) => ("/app/" + f.replace(/\.tsx$/, "").replace(/(^|\/)index$/, "").replace(/\[(.)\]/g, "$1")).replace(/\/$/, ""));
+    .map((f) => ("/dashboard/" + f.replace(/\.tsx$/, "").replace(/(^|\/)index$/, "").replace(/\[(.)\]/g, "$1")).replace(/\/$/, ""));
   const missing = paths.filter((p) => !hrefs.has(p) && !NOT_IN_PALETTE[p]);
   expect(missing, "Add it to `PAGES` in lib/jump.ts (with `also` words people would type for it), or to NOT_IN_PALETTE here with why.").toEqual([]);
 });
@@ -454,7 +476,7 @@ it("nothing every page or Home loads imports the motion library, Base UI or a wh
   const found = reaching(
     // The public header is in the entry too: route skeletons show it (`ENTRY_ALLOWED`); the root
     // route is on every page, public ones too (the teammate panel's host loads on demand from it).
-    ["components/app-shell.tsx", "routes/app/index.tsx", "components/repo/public-header.tsx", "routes/__root.tsx"],
+    ["components/app-shell.tsx", "routes/dashboard/index.tsx", "components/repo/public-header.tsx", "routes/__root.tsx"],
     (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
   );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
@@ -473,7 +495,7 @@ it("nothing in every page's first load imports what only a dashboard page needs"
 // The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a
 // card's More menu load with its other on-demand parts (project-page.tsx's `ON_DEMAND`).
 it("the project canvas's first load has no Base UI", () => {
-  const found = reaching(["routes/app/projects/$id.tsx"], (spec) => spec.startsWith("@base-ui/"));
+  const found = reaching(["routes/dashboard/projects/$id.tsx"], (spec) => spec.startsWith("@base-ui/"));
   expect(found, "Load the menu or dialog when it's first opened (`onDemand`, components/lazy-dialogs.tsx).").toEqual([]);
 });
 

@@ -41,9 +41,11 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
     };
   }, [repo.full_name, tick, version]);
 
-  const act = async (key: string, fn: () => Promise<unknown>) => {
-    await run(key, fn);
+  /** Runs it, reads the list again, and answers what it returned (undefined when it failed). */
+  const act = async <T,>(key: string, fn: () => Promise<T>) => {
+    const out = await run(key, fn);
     setVersion((v) => v + 1);
+    return out;
   };
 
   const [find, setFind] = useState("");
@@ -69,8 +71,8 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           busy={busy === "work-create"}
           onCancel={() => setCreating(false)}
           onCreate={async (body) => {
-            await act("work-create", () => codeApi.createWork(repo.full_name, body));
-            setCreating(false);
+            // A save that failed keeps the form and what was typed (the error says why).
+            if (await act("work-create", () => codeApi.createWork(repo.full_name, body))) setCreating(false);
           }}
         />
       )}
@@ -144,7 +146,7 @@ function WorkCard({
   item: WorkItem;
   now: number;
   busy: string | null;
-  act: (key: string, fn: () => Promise<unknown>) => Promise<void>;
+  act: (key: string, fn: () => Promise<unknown>) => Promise<unknown>;
 }) {
   const left = item.lease_until != null ? item.lease_until - now : null;
   return (

@@ -959,7 +959,7 @@ impl Runtime {
         }
         let web = self.cfg.dashboard.as_deref()?;
         req.extensions().get::<ThroughRoll>()?;
-        Some(Feedback::Team(format!("{}/app/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), row.project_id)))
+        Some(Feedback::Team(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), row.project_id)))
     }
 
     /// A guest's note from the page's button (`POST /__roll/notes`): a JSON body from this page
@@ -1340,7 +1340,7 @@ impl Runtime {
         }
         let through = match (&self.cfg.dashboard, self.store.row(preview)) {
             (Some(web), Ok(row)) => Some(format!(
-                "{}/app/projects/{}/previews?preview={preview}&go={}",
+                "{}/dashboard/projects/{}/previews?preview={preview}&go={}",
                 web.trim_end_matches('/'),
                 row.project_id,
                 service
@@ -1624,7 +1624,7 @@ impl Runtime {
         };
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
         let back = format!("{}://{host}{}", self.cfg.scheme, req.uri().path_and_query().map_or("/", |p| p.as_str()));
-        let url = format!("{}/app/previews/visit?preview={}&to={}", web.trim_end_matches('/'), crate::visit::encode(preview), crate::visit::encode(&back));
+        let url = format!("{}/dashboard/previews/visit?preview={}&to={}", web.trim_end_matches('/'), crate::visit::encode(preview), crate::visit::encode(&back));
         let get = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
         if get
             && is_page_load(req)
@@ -2842,7 +2842,7 @@ impl Runtime {
             body.push_str(&format!("<p>Its latest push stopped at {step}.</p>"));
         }
         let sheet = match (&self.cfg.dashboard, &row) {
-            (Some(web), Some(r)) if signed_in => Some(format!("{}/app/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
+            (Some(web), Some(r)) if signed_in => Some(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
             _ => None,
         };
         body.push_str(&match sheet {
@@ -4023,6 +4023,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
         #[serde(default)]
         sent_elsewhere: Vec<String>,
         #[serde(default)]
+        signin: bool,
+        #[serde(default)]
         step_ms: Option<f64>,
     }
     let said: Vec<Said> = serde_json::from_str(said.trim()).unwrap_or_default();
@@ -4042,6 +4044,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
                 // Its failure was timing (as the browser saw the page): only with one.
                 timing: s.timing && step_at.is_some(),
+                // It failed at a page that asked to sign in: only with a failure.
+                signin: s.signin && step_at.is_some(),
                 step_at,
                 retried: None,
                 // Hosts the browser saw it write to (a host name's characters only), 5 at most.
@@ -4586,7 +4590,7 @@ mod tests {
         let framed = format!("GET /page HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nAccept: text/html\r\nSec-Fetch-Dest: iframe\r\nCookie: roll_access_{}={token}\r\nConnection: close\r\n\r\n", row.id);
         assert!(!raw(framed).await.contains("feedback.js"), "not in an iframe or a fragment");
         let script = raw(format!("GET /__roll/feedback.js HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nCookie: roll_access_{}={token}\r\nConnection: close\r\n\r\n", row.id)).await;
-        assert!(script.contains("text/javascript") && script.contains(&format!(r#""https://roll.test/app/projects/prj_1/previews?preview={}""#, row.id)), "{script}");
+        assert!(script.contains("text/javascript") && script.contains(&format!(r#""https://roll.test/dashboard/projects/prj_1/previews?preview={}""#, row.id)), "{script}");
         assert!(raw("GET /__roll/feedback.js HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nConnection: close\r\n\r\n".into()).await.starts_with("HTTP/1.1 401"));
         // A share link: in through its token (a cookie of its own, only for its life), out once
         // it's revoked.
@@ -4760,11 +4764,11 @@ mod tests {
         let get = |cookie: &str| format!("GET / HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\n{cookie}Connection: close\r\n\r\n");
         let member = raw(get(&format!("Cookie: {}=rls_f\r\n", crate::visit::cookie(&row.id)))).await;
         assert!(member.starts_with("HTTP/1.1 502") && member.contains("<code>web</code> didn't start") && member.contains("stopped at its health check"), "{member}");
-        assert!(member.contains(&format!("href=\"https://roll.test/app/projects/prj_1/previews?preview={}\"", row.id)), "{member}");
+        assert!(member.contains(&format!("href=\"https://roll.test/dashboard/projects/prj_1/previews?preview={}\"", row.id)), "{member}");
         assert!(!member.contains("attached"), "its error stays in its logs: {member}");
         rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
         let anyone = raw(get("")).await;
-        assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/app"), "{anyone}");
+        assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/dashboard"), "{anyone}");
     }
 
     /// A private preview's services reach each other: one calls another through the gate with the

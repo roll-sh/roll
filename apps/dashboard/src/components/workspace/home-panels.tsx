@@ -7,12 +7,13 @@ import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import type { ContextBilling } from "@/lib/billing-summary";
-import { monthView, usdOf } from "@/lib/billing-view";
+import { isInternal, monthView, planLabel, usdOf } from "@/lib/billing-view";
 import { UsageMeter } from "../billing/billing-month";
 import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
+import { LivesIn } from "./shortcuts";
 
 /** A panel on Home: the sheet's frame, a title row, then whatever it holds. */
 export function Panel({ id, title, aside, children, className = "" }: { id?: string; title: string; aside?: ReactNode; children: ReactNode; className?: string }) {
@@ -56,7 +57,7 @@ const MAP_FILL: Record<ResourceState, string> = { online: "fill-ok", idle: "fill
 function MiniMap({ project, ws }: { project: WorkspaceProject; ws: WorkspaceState }) {
   const staged = ws.staged[project.id] ?? [];
   const cards = [
-    ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws.refused) })),
+    ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws.refused, ws.unread) })),
     ...staged.map((s) => ({ key: s.id, x: s.x, y: s.y, kind: s.kind, view: null })),
   ];
   const box = mapBox(cards);
@@ -85,7 +86,7 @@ function MiniMap({ project, ws }: { project: WorkspaceProject; ws: WorkspaceStat
 }
 
 /** A project on Home: who it is, its canvas small, how its resources are doing and this month's spend. */
-export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws: WorkspaceState }) {
+export function ProjectCard({ project: p, ws, lives }: { project: WorkspaceProject; ws: WorkspaceState; lives?: { name: string; display_name?: string } }) {
   const month = monthOf(new Date());
   const s = spendOf(ws, p.resources);
   const views = viewsOf(p, ws.inventory);
@@ -95,16 +96,21 @@ export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws:
   const staged = (ws.staged[p.id] ?? []).length;
   return (
     <Link
-      href={`/app/projects/${p.id}`}
+      href={`/dashboard/projects/${p.id}`}
       className="group flex flex-col gap-3 rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
     >
       <div className="flex items-center gap-2.5">
         <ProjectIcon project={p} className="size-8" />
         <div className="min-w-0 flex-1 leading-tight">
           <div title={p.name} className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
-          <div title={p.description || undefined} className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
-            {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
-          </div>
+          {lives ? (
+            // A shortcut: where it really lives comes first.
+            <LivesIn org={lives} className="max-w-full text-[11px] text-subtle" />
+          ) : (
+            <div title={p.description || undefined} className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
+              {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
+            </div>
+          )}
         </div>
         <ArrowUpRight className="size-3.5 text-subtle transition-colors group-hover:text-fg" />
       </div>
@@ -119,7 +125,7 @@ export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws:
         )}
         {staged > 0 && <span className="text-accent">{staged} staged</span>}
         <span className="ml-auto shrink-0 font-mono text-[11px] text-subtle">
-          <b className="font-medium text-fg">{s.pending && !s.usd ? "…" : usd(s.usd)}</b> · ≈ {usd(projectMonth(s.usd, month))}
+          <b className="font-medium text-fg" title={s.unread ? "Some of its resources' spend couldn't be read: at least this" : undefined}>{s.pending && !s.usd ? "…" : `${s.unread ? "≥ " : ""}${usd(s.usd)}`}</b> · ≈ {usd(projectMonth(s.usd, month))}
         </span>
       </div>
     </Link>
@@ -177,33 +183,41 @@ function BilledMonthPanel({ summary, href }: { summary: BillingSummary; href: st
   const now = Date.now();
   const v = monthView(summary, now);
   const month = monthOf(new Date(now));
+  // roll's own: its usage at list price, none of it charged.
+  const internal = isInternal(summary);
   return (
     <Panel
       id="usage"
       title={month.label}
       aside={
         <Link href={href} className="flex items-center gap-1 font-sans text-[11.5px] text-muted transition-colors hover:text-fg">
-          {summary.plan_name} · billing <ArrowUpRight className="size-3.5" />
+          {planLabel(summary)} · billing <ArrowUpRight className="size-3.5" />
         </Link>
       }
     >
       <div className="px-3.5 pb-3.5">
         <div className="flex h-8 items-baseline gap-2.5 font-mono">
           <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{formatUsd(summary.usage_usd)}</span>
-          <span className="font-sans text-[11.5px] text-subtle">of {formatUsd(summary.included_usd)} included</span>
+          <span className="font-sans text-[11.5px] text-subtle">{internal ? "used, never charged" : `of ${formatUsd(summary.included_usd)} included`}</span>
         </div>
-        <UsageMeter v={v} capped={summary.capped} />
+        {!internal && <UsageMeter v={v} capped={summary.capped} />}
         <dl className="mt-3 grid grid-cols-2 gap-2 text-[11.5px]">
           <div>
-            <dt className="text-subtle">Overage so far</dt>
-            <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(summary.overage_usd)}</dd>
+            <dt className="text-subtle">{internal ? "Due" : "Overage so far"}</dt>
+            <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(internal ? "0" : summary.overage_usd)}</dd>
           </div>
           <div>
             <dt className="text-subtle">By {month.end}</dt>
             <dd className="font-mono text-[12.5px] text-fg tabular-nums">≈ {formatUsd(usdOf(v.projected))}</dd>
           </div>
         </dl>
-        {summary.capped && <p className="mt-3 text-[11.5px] leading-relaxed text-muted">At the spend cap: machines are asleep and nothing is deleted. Raise the cap on the billing page and they can wake.</p>}
+        {summary.capped && (
+          <p className="mt-3 text-[11.5px] leading-relaxed text-muted">
+            {summary.plan === "free"
+              ? "Free's included usage is used up: machines are asleep and nothing is deleted. A paid plan, on the billing page, lets them wake; or the month turning does."
+              : "At the spend cap: machines are asleep and nothing is deleted. Raise the cap on the billing page and they can wake."}
+          </p>
+        )}
         {summary.past_due_since != null && <p className="mt-3 text-[11.5px] leading-relaxed text-danger">The last payment failed. Billing says how long the plan holds.</p>}
       </div>
     </Panel>
@@ -222,7 +236,7 @@ function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceStat
     <Panel id="usage" title={month.label} aside={`day ${month.elapsed} of ${month.days}`}>
       <div className="px-3.5 pb-3.5">
         <div className="flex h-8 items-baseline gap-2.5 font-mono">
-          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{figure(usd(total.usd))}</span>
+          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{figure(`${total.unread ? "≥ " : ""}${usd(total.usd)}`)}</span>
           {known && (
             <span className="text-[11.5px] text-subtle">
               ≈ {usd(projectMonth(total.usd, month))} by {month.end}
@@ -250,7 +264,8 @@ function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceStat
           </>
         )}
 
-        {known && !total.pending && cents(total.usd) === 0 && (
+        {known && total.unread && <p className="mt-4 text-[11.5px] leading-relaxed text-subtle">Some resources' spend couldn&apos;t be read just now: the figure is what was. It reads again in a few minutes.</p>}
+        {known && !total.pending && !total.unread && cents(total.usd) === 0 && (
           <p className="mt-4 text-[11.5px] leading-relaxed text-subtle">Nothing metered yet. A resource that has scaled to zero costs $0.00 until something uses it.</p>
         )}
       </div>

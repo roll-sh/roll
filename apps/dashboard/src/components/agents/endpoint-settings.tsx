@@ -7,14 +7,17 @@
  * and a set key only ever shows as "Key set (never shown)".
  */
 
-import { Check, KeyRound, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Check, ChevronRight, KeyRound, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { reachable, type EndpointCheck, type EndpointInfo, type EndpointKind, type EndpointProfile, type EndpointSpec, type KeyState, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
+import { POOL_ENDPOINT, reachable, type EndpointCheck, type EndpointInfo, type EndpointKind, type EndpointProfile, type EndpointSpec, type KeyState, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
+import { accessChanged } from "@/lib/agents-access";
 import type { AgentsClient } from "@/lib/agents-client";
 import { checkEndpoint, endpointId, endpointOf, incompatible, KIND_LABEL, KIND_URL, keyChange, keyLabel } from "@/lib/agents-endpoints";
 import { useEscapeLayer } from "./escape-layers";
 import { GatewayEndpointItem } from "./gateway/machine";
 import { MachineIcon } from "./identity";
+import { MachineModelAccess } from "./model-access";
+import { PoolNotice } from "./pool-notice";
 import { field, Note, SettingRow, type Setting } from "./settings-ui";
 import { ago } from "./shared";
 import { cn, Segmented, Select, Switch } from "./ui";
@@ -546,24 +549,44 @@ export function MachineEndpoints({ machine, editing, onEdit }: { machine: Machin
       onCancel={() => onEdit(null)}
     />
   );
+  // roll's gateway leads (docs/code/gateway.md, "One click"): its endpoint when the machine uses it,
+  // else the offer to set it up or use it. Every other endpoint is behind "Custom endpoint", open
+  // whenever the machine has one or one is being edited.
+  const gateway = list.filter((e) => e.kind === "gateway");
+  const custom = list.filter((e) => e.kind !== "gateway");
+  const [customOpen, setCustomOpen] = useState(false);
+  const showCustom = customOpen || editing !== null || custom.length > 0 || !services?.gateway;
   return (
     <>
-      <SettingRow
-        s={ENDPOINT_SETTINGS.machine}
-        control={
-          <button type="button" disabled={!!locked || (editing !== null && !editing.id)} onClick={() => onEdit({})} className={smallBtn}>
-            <Plus className="size-3.5" /> Add endpoint
-          </button>
-        }
-      >
-        {locked && <p className="mt-2 rounded-lg border border-line bg-panel-2 px-2.5 py-1.5 text-[12px] text-subtle">{locked}</p>}
-      </SettingRow>
-      {editing && !editing.id && !locked && editor()}
-      {list.length === 0 && !(editing && !editing.id) && <p className="px-3.5 py-3 text-[12.5px] text-subtle">No endpoints: every provider uses its own login here.</p>}
-      {list.map((e) =>
+      <MachineModelAccess machine={machine} uses={gateway.length > 0} />
+      {gateway.map((e) => (
         // roll's gateway sets this one when the machine joins: read-only here, managed in Gateway settings.
-        e.kind === "gateway" ? (
-          <GatewayEndpointItem key={e.id} machine={machine} endpoint={e} providerName={name} />
+        <GatewayEndpointItem key={e.id} machine={machine} endpoint={e} providerName={name} />
+      ))}
+      {!showCustom && (
+        <button type="button" onClick={() => setCustomOpen(true)} aria-expanded={false} className="flex w-full items-center gap-1.5 px-3.5 py-2.5 text-left text-[12.5px] text-muted hover:text-fg">
+          <ChevronRight className="size-3.5" strokeWidth={1.5} aria-hidden /> Custom endpoint
+          <span className="text-subtle">· a CLIProxyAPI, an API key or another base URL</span>
+        </button>
+      )}
+      {showCustom && (
+        <SettingRow
+          s={ENDPOINT_SETTINGS.machine}
+          control={
+            <button type="button" disabled={!!locked || (editing !== null && !editing.id)} onClick={() => onEdit({})} className={smallBtn}>
+              <Plus className="size-3.5" /> Add endpoint
+            </button>
+          }
+        >
+          {locked && <p className="mt-2 rounded-lg border border-line bg-panel-2 px-2.5 py-1.5 text-[12px] text-subtle">{locked}</p>}
+        </SettingRow>
+      )}
+      {showCustom && editing && !editing.id && !locked && editor()}
+      {showCustom && list.length === 0 && !(editing && !editing.id) && <p className="px-3.5 py-3 text-[12.5px] text-subtle">No endpoints: every provider uses its own login here.</p>}
+      {custom.map((e) =>
+        e.id === POOL_ENDPOINT ? (
+          // The relay's too, when an admin put the machine on the org's pool.
+          <PoolEndpointItem key={e.id} endpoint={e} providerName={name} />
         ) : editing?.id === e.id && !locked ? (
           editor(e)
         ) : (
@@ -571,6 +594,25 @@ export function MachineEndpoints({ machine, editing, onEdit }: { machine: Machin
         ),
       )}
     </>
+  );
+}
+
+/** The machine's `roll-pool` endpoint: read only here, connected and disconnected on the canvas. */
+function PoolEndpointItem({ endpoint: e, providerName }: { endpoint: EndpointInfo; providerName: (p: ProviderId) => string }) {
+  const users = (e.providers ?? []).map(providerName);
+  return (
+    <div className="px-3.5 py-3 text-[13px]" role="group" aria-label={`Endpoint ${e.name}`}>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <h4 className="truncate font-medium tracking-[-0.01em]">{e.name}</h4>
+        <Note title="Set by roll when an admin connected this machine to the org's pool: disconnect it on the agents canvas">managed</Note>
+      </div>
+      <p className="truncate font-mono text-[11.5px] text-muted" title={e.base_url}>
+        {e.base_url}
+      </p>
+      <p className="mt-0.5 text-[12px] text-subtle">{[users.length ? users.join(", ") : "No provider uses it", "a port roll's relay carries to the pool"].join(" · ")}</p>
+      {e.error && <p className="mt-1.5 text-[12px] text-danger">{e.error}</p>}
+      <PoolNotice className="mt-2.5" host={null} who="this" sandbox={null} />
+    </div>
   );
 }
 
@@ -780,6 +822,8 @@ export function EndpointProfilesSection() {
     if (!api) return;
     try {
       setProfiles(await api.list(owner));
+      // The canvas's access cards read them too.
+      accessChanged();
     } catch (e) {
       setProblem(message(e));
     }
@@ -838,7 +882,7 @@ export function EndpointProfilesSection() {
       <SettingRow
         s={ENDPOINT_SETTINGS.owner}
         control={
-          <button type="button" disabled={!api || editing === "new"} onClick={() => setEditing("new")} className={smallBtn}>
+          <button type="button" data-add-profile disabled={!api || editing === "new"} onClick={() => setEditing("new")} className={smallBtn}>
             <Plus className="size-3.5" /> Add profile
           </button>
         }

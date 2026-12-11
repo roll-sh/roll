@@ -4,7 +4,7 @@
  * shell, not to a route: one store, so the sidebar, the panel and the links into it agree, and it
  * stays open (on the same bot) while the viewer moves around the dashboard. What needs the whole
  * window (a long session, a lead's goal, new bot, the owner's settings) has an address under
- * `/app/bots/…`: the panel expanded. Those addresses are what links from pull requests, issues,
+ * `/dashboard/bots/…`: the panel expanded. Those addresses are what links from pull requests, issues,
  * Slack and mail open; inside the shell a link to a bot opens the panel instead (`components/link`).
  *
  * Small and dependency-free: every page's `Link` reads it.
@@ -84,9 +84,9 @@ export function setPanelPane(pane: PanelPane, group?: string) {
 }
 
 const e = encodeURIComponent;
-export const botAppHref = (owner: string, handle: string) => `/app/bots/${e(owner)}/${e(handle)}`;
+export const botAppHref = (owner: string, handle: string) => `/dashboard/bots/${e(owner)}/${e(handle)}`;
 export const sessionHref = (owner: string, handle: string, id: string) => `${botAppHref(owner, handle)}/sessions/${e(id)}`;
-export const INBOX_HREF = "/app/bots/inbox";
+export const INBOX_HREF = "/dashboard/bots/inbox";
 /** One turn of the viewer's chat with a bot: its expanded address, landing on that turn (`#turn-btn_…`). */
 export const turnHref = (owner: string, handle: string, turn: string) => `${botAppHref(owner, handle)}#turn-${e(turn)}`;
 /** The turn an address lands on (`#turn-btn_…`), if any. */
@@ -99,7 +99,7 @@ export function panelHref(view: PanelView): string {
   return botAppHref(view.owner, view.handle) + at;
 }
 
-const PAGE = /^\/app\/bots\/([^/?#]+)\/([^/?#]+)\/?$/;
+const PAGE = /^\/dashboard\/bots\/([^/?#]+)\/([^/?#]+)\/?$/;
 const PROFILE = /^\/([^/?#@]+)\/@([^/?#]+)\/?$/;
 
 /**
@@ -205,7 +205,7 @@ export function shrinkTeammate(view: PanelView, here: string, go: (href: string)
   const back = state.back;
   set({ open: true, view, back: null });
   if (back && back.to === here && typeof history !== "undefined" && history.length > 1) history.back();
-  else go(back?.from ?? "/app");
+  else go(back?.from ?? "/dashboard");
 }
 
 /** For tests. */

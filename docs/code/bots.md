@@ -517,7 +517,7 @@ CREATE TABLE owner_bot_settings (
 | Pool caps | `bot_pools.max_live`, `monthly_usd` | 2 live turns per account in good standing; no money cap (subscriptions cost nothing per turn) | org admins | Pool → "Limits" |
 | Members' personal bots in org repos | `personal_bots` | on | org admins | Settings → Bots → "Members' bots" |
 | A bot's change needs a second person | `second_person` | off | owner admins | Settings → Bots → "Approval" |
-| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/app/bots/settings`) |
+| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/dashboard/bots/settings`) |
 
 `join_policy`:
 - `own_choice`: only a member adds their own account, and only they or an admin can take it
@@ -734,7 +734,7 @@ Each flow names existing functions with their file, and new ones as **new**.
 
 ### 5.1 Create a bot
 
-1. A person opens `/app/bots/new` (or `roll code bot create`). It asks for:
+1. A person opens `/dashboard/bots/new` (or `roll code bot create`). It asks for:
    - owner: me, or an org I administer,
    - handle,
    - name,
@@ -1150,9 +1150,67 @@ the org (**new** for sandbox backends). It sleeps after 30 minutes without a poo
 wakes on the next one. A sign-in whose token expired during sleep is refreshed by the proxy on
 wake (Appendix B, `renewal_state`).
 
-Members' own agents on the pool (`pool_for = bots_and_members`) need a way from a member's
-machine to the pool. That's a relay-forwarded port, slice 9 (§13). Until then the option is
-shown as "coming soon", and on a named machine it works when members can reach it.
+As built (§8.6, "The pool"): roll's sandbox image carries a pinned CLIProxyAPI release, and a
+sandbox hosts the pool once its daemon says it can run it. The org's private network for
+sandboxes isn't built (roll's machines give sandboxes none); the org's other machines reach a
+sandbox's pool through the relay instead, below.
+
+**From the org's other machines: the relay-forwarded port** (slice 9b). A sandbox listens only on
+itself, so the relay carries the bytes. Every daemon already holds one WebSocket to the relay;
+a forwarded stream rides it.
+
+- **The member's end.** `forward.listen {forward: "roll-pool", target: "pool", endpoint}` (a relay
+  command; the commands route refuses it, 403) has the daemon listen on `127.0.0.1`, on a port it
+  picks, and answers `forward {port}`. It keeps the forward in `agent.db` and listens on the same
+  port after a restart (another port when that one's taken, rewriting the named endpoint's base
+  URL to match). Each connection it accepts becomes a stream on its link; while the link is down
+  it's closed at once. `forward.close` stops listening.
+- **The wire.** Streams are binary WebSocket frames, beside the JSON ones: a kind byte, a 4-byte
+  stream id, a payload (`agent_proto::tunnel`). `open {target: "pool"}` (from the member: the
+  only target there is; it names no host and no port), `opened`, `data` (at most 16 KiB),
+  `window` (credit, 4 bytes), `end` (this direction is done) and `close {reason}`. Each side
+  starts with 256 KiB of credit per stream and sends data only within it, and gives credit back
+  as it writes to its socket: nothing waits in memory past the window, on either daemon or the
+  relay.
+- **The relay** splices the two links' streams and reads nothing but the frame's header: it
+  never parses, keeps or logs a payload (prompts, answers and the pool client key go through it).
+  An `open` is checked, every time, against what's stored now: the opener's owner has a pool that
+  isn't being removed; its host is another machine of the same owner (a stream joins two links of
+  one owner, which one cluster node holds: docs/code/cluster.md); and the opener holds a client
+  key of the pool (a machine joined below, or a bot home the pool gave one to). Anything else is a
+  `close` with the reason. An asleep sandbox host is woken (`machine_command`'s wake) and the
+  stream waits for its link (2 minutes); a host that's away is a `close`. Data past a stream's
+  window, a frame over 16 KiB, more than 32 streams from one machine or 128 to one host closes
+  that stream. Traffic keeps the host awake. When either link drops, every stream on it closes on
+  the other side; leaving the pool, a client key revoked, or the pool removed closes the
+  machine's.
+- **The host's end** never dials an address it was sent: an `open` goes to the pool's front, a
+  small HTTP server of the daemon's on loopback that passes requests to the proxy and answers
+  403 to the proxy's management and control-panel paths (`/v0/management`, `/management`),
+  so a forwarded connection can't reach what only `pool.*` commands may. No pool running here:
+  `close`.
+
+**Machines on the pool** (`pool_for = bots_and_members`, which only an admin sets). A machine of
+the org joins (`POST …/bots/pool/machines {machine, providers?}`; who may set endpoints on the
+org's machines may, its admins), modelled on the gateway's join (docs/code/gateway.md):
+1. `forward.listen` on the machine: its port.
+2. `pool.client {client: "machine:<id>", seal_key, endpoint: "roll-pool"}` on the host (woken when
+   asleep): a client key of its own, sealed by the host straight to the machine, as an endpoint's
+   key (`roll-endpoint:roll-pool`). The relay passes the box on and never stores it.
+3. `endpoint.set` on the machine: `roll-pool`, kind `cliproxy`, base URL
+   `http://127.0.0.1:<port>`, the providers it has that the pool serves (Claude Code, Codex).
+A step that fails takes the earlier ones back (the key revoked, the forward closed) and is kept
+as the machine's `error`. Leaving (`DELETE …/bots/pool/machines/{machine}`) removes the endpoint
+and the forward (best effort: the machine may be gone) and revokes the key on the host (that has
+to work). Turning `pool_for` back to `bots` is refused while machines are on it; removing the pool
+takes every machine off first. A machine of another owner (a member's own laptop under their
+own name) can't join: a stream only joins two links of one owner. Everywhere a machine uses the
+pool, the dashboard says its requests go out through the pool's accounts on the host
+(`PoolNotice`).
+
+**Bots on other homes** get the same forward: a pool turn on a home that isn't the host sends
+`forward.listen` (no endpoint) to the home and gives the session the forward's address with the
+turn's key, so a sandbox host no longer holds them `pool_unreachable`.
 
 **Tables.**
 
@@ -1737,6 +1795,8 @@ host's daemon (§6.3), and it answers 503 `pool_unreachable` when that daemon is
 | `DELETE …/bots/pool/signins/{id}` | whoever started it | → 204 | | W |
 | `PATCH …/bots/pool/accounts/{id}` | its member: `enabled`, `label`, `cap_percent`; admin: `priority`, `weight`, `enabled` | `PoolAccountPatch` → `PoolAccount` | 403 a field that isn't theirs | W (member), ADMIN (admin fields) |
 | `DELETE …/bots/pool/accounts/{id}` | its member, admin | → 204 | | W |
+| `POST …/bots/pool/machines` | admin | `{machine, providers?}` → `Pool` (the machine on it, §6.3 "Machines on the pool") | 409 `pool_for` (machines aren't on), 404 (not the org's machine), 400 `pool_host` (the host itself), 409 (no seal key, no provider), 503 `pool_unreachable` | ADMIN |
+| `DELETE …/bots/pool/machines/{machine}` | admin | → `Pool` without it; its key revoked on the host | 404 (not on the pool) | ADMIN |
 
 No route returns a sign-in, a management key or a client key, so no route is REVEAL.
 
@@ -1946,8 +2006,29 @@ Where the build differs from this design, both here and in `http-api.md`:
 - The pool (slice 9):
   - The proxy is the binary `[pool] proxy` names in the host's `config.toml` (with an optional
     `sha256` pin, `version`, `port`, `listen` and the `url` the org's other machines reach it
-    at): roll never downloads, builds or installs it. A machine without `[pool]` refuses
-    `pool.setup`; a sandbox host is refused (400 `pool_sandbox`) until an image carries the proxy.
+    at): roll never downloads, builds or installs it at runtime. A machine without `[pool]`
+    refuses `pool.setup`.
+  - roll's sandbox image (`deploy/agent/Dockerfile`) carries a pinned CLIProxyAPI release (the
+    project's own linux build without plugins, MIT, its license in the image): the archive and
+    the binary are checked against their SHA-256s when the image is built, and the binary again
+    before every start (`/etc/roll/pool.toml`'s `sha256`). The daemon reads that file through
+    `ROLL_AGENT_POOL` when `config.toml` has no `[pool]` (the data directory is on the sandbox's
+    disk, where the image can't write), and says what it can run in `hello`
+    (`MachineInfo.pool`, the release). A sandbox host (`{kind: "sandbox", id}`, its `sbx_…` or
+    its machine's id) is taken only when its daemon said so: one that never connected, or runs
+    an image without the proxy, is 400 `pool_sandbox`. The daemon's own refusal without `[pool]`
+    stays.
+  - A sandbox host has no `url` and listens on loopback only: roll's sandboxes share no network
+    (on roll's machines a sandbox's egress is the public internet, and other machines' and
+    private addresses are blocked; the docker backend turns inter-container traffic off), and
+    the proxy is never put on a public address. Every other machine of the org reaches it
+    through the relay-forwarded port (slice 9b, §6.3): a pool turn on another home forwards one
+    there first (`forward.listen`, the home kept as a `home` row of `pool_machines` before
+    `bot.start`), and a machine an admin puts on the pool keeps one with its `roll-pool` endpoint.
+  - A sandbox host doesn't sleep while a pool turn of its org runs on any home (it is busy
+    then, as with a running thread); it sleeps an idle window after (`ROLL_SANDBOX_IDLE_STOP`,
+    not §6.3's 30 minutes), and the next pool turn's `pool.status` wakes it. Reading the pool
+    wakes an asleep host only to set the pool up again, not to show a ready one.
   - It runs as the daemon's own user, not a separate `pool` user (the daemon has no root); its
     directory is 0700 and its config 0600, under the daemon's home.
   - The daemon's commands are `pool.setup`, `pool.settings`, `pool.status`, `pool.signin.start`,
@@ -1964,8 +2045,21 @@ Where the build differs from this design, both here and in `http-api.md`:
   - Which account served a turn isn't known to roll (`pool_account: null`); `requests_today` is
     null; the proxy's usage by client key isn't read.
   - `Pool.error` says why the host couldn't be reached or set up.
-  - `pool_for: bots_and_members` is refused (400 `pool_for`) until members' own agents can use
-    the pool (slice 9b, not built).
+  - `pool_for: bots_and_members` (slice 9b) lets an admin put the org's machines on the pool
+    (`…/bots/pool/machines`, §8.2); it can't go back to `bots` while machines are on it (409
+    `machines_on_pool`). Only the org's own machines join: a member's personal machines are
+    another owner's, whose link can be on another cluster node, and the relay splices only two
+    links of one owner. Joining is an admin's for that reason too (an org's machines are its
+    admins' to manage).
+  - The forwarded port (slice 9b): binary frames on the link (`agent_proto::tunnel`); the open
+    names only `{"target": "pool"}` (an unknown field or another target is refused); the relay
+    checks the opener on every open (the org's pool, not being removed, the opener on it); 256 KiB
+    of credit per direction per stream, 32 streams a machine opens and 128 to a host; the host's
+    end goes through a front (`agent-host/src/pool/front.rs`) that refuses the proxy's management
+    paths (`/v0…`, `/management…`) and odd paths, since a forwarded connection reaches the proxy
+    from loopback, where its management API answers. An asleep sandbox host is woken for an open
+    (`wake_for_stream`). A daemon too old for `forward.*` answers `invalid`: a pool turn on it is
+    held `pool_unreachable` ("update roll there"), and a join is a 400.
   - A deleted pool's notice is the automations' `Notice` (kept in `automation_notices`, and
     `notice` on the stream): one on the org's, which only its admins read, and one on each member's
     own whose account was in it. Members with no account in it aren't told. An account without
@@ -2028,7 +2122,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   - The digest is `GET /v1/code/bots/digest?date=` (a person's day in UTC, not the owner's `tz`),
     with `needs` counting only requests for a named person. The feed item at `digest_hour` isn't
     built: there's no feed for it to go to.
-- Not built yet: the avatar upload, the test run, and members' own agents on the pool (slice 9b).
+- Not built yet: the avatar upload and the test run. A member's own personal machines on the org's
+  pool aren't either (see the pool's bullets above).
 - Scheduled asks (slice 11, §5.1) are records of their own (`bot_schedules`), each with a hidden
   automation (`aut_bsc_…`, source `bot`) whose schedule trigger is the automations engine's own cron
   and whose one step (`bot.ask`) opens the run: no second scheduler. `Bot.schedule` (working hours)
@@ -2231,7 +2326,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 The public pages (a bot's profile, the Bots tab, comments on changes and issues) follow the
 dashboard's rules: monochrome, hairlines, flat panels, accent only for busy and active states.
 What floats is `pop`. The agents surface and the dashboard's frame (the sidebar's Bots section,
-the teammate panel and its expanded pages under `/app/bots/…`, the agents popup) follow
+the teammate panel and its expanded pages under `/dashboard/bots/…`, the agents popup) follow
 `docs/code/agents-design.md`.
 
 Everywhere:
@@ -2326,7 +2421,7 @@ percent or two of the size). Small amplitudes, never a mascot.
 
 Bots live beside the work, not on a page of their own: a section of the dashboard's sidebar
 (screen A) and a teammate panel docked at the right of every page (screen B). There's no list of
-bots page; the addresses under `/app/bots/…` are the panel expanded to the window.
+bots page; the addresses under `/dashboard/bots/…` are the panel expanded to the window.
 
 **A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
 below Projects; the phone's drawer has it too)
@@ -2435,7 +2530,7 @@ below Projects; the phone's drawer has it too)
   (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
   problem.
 - The same components as the expanded page, never a second chat or session view.
-- **Needs you** opens it on the requests (the same list as `/app/bots/inbox`); an asking row
+- **Needs you** opens it on the requests (the same list as `/dashboard/bots/inbox`); an asking row
   opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
   request out of Needs you and the count at once.
 - **Expand** fills the window at the view's address; **Shrink** comes back to the page it was
@@ -2477,7 +2572,7 @@ below Projects; the phone's drawer has it too)
 - A members-only bot is 404 to others.
 
 **3. New bot** (a dialog, `components/bots/new-bot.tsx`, mounted on demand by `new-bot-open.tsx`;
-from the section's **+**, its empty state, ⌘K's "New bot", and `/app/bots/new`, which opens it
+from the section's **+**, its empty state, ⌘K's "New bot", and `/dashboard/bots/new`, which opens it
 over Home)
 - A `pop` dialog about 440px wide, centred, growing from what opened it (200 ms; Escape closes,
   focus stays inside). One decision at a time:
@@ -2505,7 +2600,7 @@ over Home)
   (from a bot's full view, the new bot's full view), which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
   No second screen, no test chat.
 
-**4. A bot, expanded** (`/app/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
+**4. A bot, expanded** (`/dashboard/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
 a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
 - The panel filling the window, a messenger edge to edge: the slim header, the transcript and
   the composer in one column, the profile beside it from 1280px (over it below), **Shrink** in
@@ -2533,7 +2628,7 @@ a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
   so the org's fallback key ran it".
 - Non-admins never see which pool account served a turn. roll doesn't know that either.
 
-**7. Needs you** (the panel's requests view, expanded at `/app/bots/inbox`; the count in the
+**7. Needs you** (the panel's requests view, expanded at `/dashboard/bots/inbox`; the count in the
 sidebar's Bots section)
 - A list of `InboxItem`s grouped by owner. Each row has the bot, the question in one line, the
   subject, the deadline (mono) and its options as buttons. The primary option is accent, the
@@ -2550,7 +2645,7 @@ sidebar's Bots section)
   bot's avatar, state glyph, change and checks.
 - The lead's living status comment stays below.
 
-**9. Bots' settings for an owner** (`/app/bots/settings?owner=…`, `components/bots/owner-settings.tsx`)
+**9. Bots' settings for an owner** (`/dashboard/bots/settings?owner=…`, `components/bots/owner-settings.tsx`)
 - Tabs: **Paying**, **Pool** and **You** (orgs), **Seats** (org admins), **Activity** (admins).
 - Paying puts the common case first: **What bots run on** (`default_credential` as radio rows:
   Automatic, the org's pool, each asker's plan, a key or endpoint, with the plan-credits note,
@@ -2650,7 +2745,7 @@ screen drives the mark.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
-  - `routes/app/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
+  - `routes/dashboard/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
     `$owner/$handle/sessions/$id.tsx`, `$owner/$handle/goals/$work.tsx` (no index: the
     sidebar's section is the list).
 
@@ -3027,7 +3122,7 @@ bots. Agents-side tests go in their existing files.
 | 7 | **Settings and each asker's plan** | §3 in full. Member setup. Teammates on personal bots. Seats. | `bots.rs`: `every_turn_records_the_setting_that_chose_its_credential` (one table-driven test), `a_teammate_on_a_personal_bot_asks_its_person`, `an_asker_without_a_plan_is_offered_setup_never_another_plan`, `unattended_work_never_runs_on_an_askers_plan`. `bot-state.test.ts`: runs on text. | UI: yes |
 | 8 | **Pacing, budgets, caps, stops** | 80% pacing, 2 live per plan, reservations, caps, emergency stop. | `bots.rs`: `unattended_turns_wait_at_80_percent_until_the_reset`, `money_is_reserved_before_dispatch`, `emergency_stop_stops_every_session`. | no |
 | 9 | **The pool** | Create a pool, members add accounts, admins route, bots run on it, caps turn accounts off. | `agent-host/tests/pool.rs`, against a fake management API: `setup_writes_the_fixed_config`, `the_daemon_has_no_way_to_download_a_sign_in`, `a_member_cap_turns_the_account_off_until_the_reset`. `bots.rs`: `pool_turns_hold_when_every_account_is_limited`. Opt-in Docker: the pinned CLIProxyAPI with a fake upstream. | admin UI: yes |
-| 9b | Members' own agents on the pool | A relay-forwarded port to the pool sandbox. | `relay.rs`: `a_member_reaches_the_pool_only_with_the_client_key`. | no |
+| 9b | The org's machines on the pool | A relay-forwarded port to the pool's machine, for bot homes and the machines an admin puts on it. | `relay.rs`: `a_machine_on_the_pool_reaches_it_through_the_relay`, `streams_open_only_to_the_pool_from_machines_on_it`; `bots.rs`: `machines_join_and_leave_the_pool`. | no |
 | 10 | **Leads** | Plans, approval, children, blockers, the sweep, done checks, the digest. | `bots.rs`: `a_lead_cannot_publish_code`, `the_sweep_wakes_a_lead_only_when_its_subtree_changed`, `a_child_is_done_only_landed_green_and_reviewed`. | goal UI: yes |
 | 11 | **More ways in** | Palette, mention list, Slack and Discord, schedules, webhooks. | `chatops.rs`: `a_slack_mention_of_a_bot_starts_a_turn`. | no |
 
@@ -3051,8 +3146,9 @@ exist.
    on API keys.
 4. **Second person by default.** I recommend off, so the asker can approve the bot's change.
    Orgs that want two people turn it on.
-5. **Members' own agents on the pool** (slice 9b). I recommend building it only when an org
-   asks. Bots are the point of the pool.
+5. **Members' own agents on the pool** (slice 9b). Built for the org's machines, on an admin's
+   say (§6.3, "Machines on the pool"). A member's personal machines are still open: they're
+   another owner's, and the relay splices only one owner's links.
 6. **Plan-included API credits.** I recommend linking to the provider's console from the note,
    and not adding a flow of roll's own.
 7. **Bots in other owners' repos as outside contributors.** I recommend not doing this in v1: a

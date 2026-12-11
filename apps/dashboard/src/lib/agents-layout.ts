@@ -92,6 +92,12 @@ export interface CanvasShape {
   /** Lanes drawn as a section: a header row over its cards, with no edge to each of them. */
   section?: (key: string) => boolean;
   spacing?: Partial<Record<Direction, Spacing>>;
+  /**
+   * Machines connect to cards in a column left of the canvas (`placeAccess`): every machine keeps
+   * to the first column (`planWraps` wraps them no other way; the idle ones, often the sandbox a
+   * gateway runs on, take the left-most spot), so their lines cross no card.
+   */
+  left?: boolean;
 }
 
 /**
@@ -536,12 +542,102 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       const b = bounds(new Map<string, Point>(placed.map((r, i) => [String(i), r])).set("idle", p), (k) => (k === "idle" ? idle : placed[+k]))!;
       return b.w * b.h;
     };
-    const spot = spots.filter(clear).reduce((a, p) => (grown(p) < grown(a) - 0.5 ? p : a));
+    let open = spots.filter(clear);
+    if (shape.left) {
+      const least = Math.min(...open.map((p) => p.x));
+      open = open.filter((p) => p.x <= least + 0.5);
+    }
+    const spot = open.reduce((a, p) => (grown(p) < grown(a) - 0.5 ? p : a));
     add(all, idle, spot.x, spot.y);
   }
   for (const [k, p] of all.at) out.positions.set(k, p);
   for (const [k, pts] of all.routes) out.routes.set(k, pts);
   return out;
+}
+
+/**
+ * Where a machine's connections leave it (its port on the left edge, toward where its models come
+ * from): lower than the header's middle (`ANCHOR`), in line with where its projects' edge leaves
+ * the other side.
+ */
+export const PORT_Y = (h: number) => Math.max(h / 2, 52);
+
+/**
+ * A connection's curve (world px, a cubic Bézier's four points): out of the machine's port on its
+ * left side, leftward into the access card's right side at its header's middle. The flow reads
+ * left to right: where models come from, the machine, its projects and agents.
+ */
+export function linkCurve(a: Point, sa: Size, b: Point, sb: Size): [Point, Point, Point, Point] {
+  const p0 = { x: a.x, y: a.y + PORT_Y(sa.h) };
+  const p3 = { x: b.x + sb.w, y: b.y + ANCHOR(sb.h) };
+  const d = Math.max(48, Math.abs(p3.x - p0.x) / 2);
+  return [p0, { x: p0.x - d, y: p0.y }, { x: p3.x + d, y: p3.y }, p3];
+}
+
+/** The point `t` (0–1) along a cubic Bézier. */
+export function bezierAt([p0, p1, p2, p3]: readonly Point[], t: number): Point {
+  const u = 1 - t;
+  const a = u * u * u;
+  const b = 3 * u * u * t;
+  const c = 3 * u * t * t;
+  const d = t * t * t;
+  return { x: a * p0.x + b * p1.x + c * p2.x + d * p3.x, y: a * p0.y + b * p1.y + c * p2.y + d * p3.y };
+}
+
+/** How far `p` is from a Bézier (sampled), and the nearest point on it. */
+export function nearCurve(c: readonly Point[], p: Point, steps = 32): { d: number; at: Point; t: number } {
+  let best = { d: Infinity, at: c[0], t: 0 };
+  let prev = c[0];
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const q = bezierAt(c, t);
+    // The nearest point on the segment prev → q.
+    const dx = q.x - prev.x;
+    const dy = q.y - prev.y;
+    const len = dx * dx + dy * dy || 1;
+    const f = Math.max(0, Math.min(1, ((p.x - prev.x) * dx + (p.y - prev.y) * dy) / len));
+    const at = { x: prev.x + dx * f, y: prev.y + dy * f };
+    const d = Math.hypot(p.x - at.x, p.y - at.y);
+    if (d < best.d) best = { d, at, t: (i - 1 + f) / steps };
+    prev = q;
+  }
+  return best;
+}
+
+/** The gap between the access column and the machines: room for the lines' labels, clear of every card. */
+export const ACCESS_GAP = 168;
+/** Between two access cards in their column. */
+const ACCESS_STACK = 24;
+
+/** The access column's order: the gateway, then the org's pool, then endpoints. */
+const accessRank = (key: string) => (key === "a:gateway" ? 0 : key === "a:pool" ? 1 : 2);
+
+/**
+ * The access cards (`lib/agents-access.ts`) in a column of their own LEFT of everything laid out
+ * (where models come from, then the machines, then their projects and agents; so they never
+ * overlap a thread or a project, and their lines run leftward out of the machines), right-aligned
+ * to the gap. The gateway first, then the pool, then endpoints, each as near as the column lets it
+ * to the middle of the machines that connect to it (`near`: their keys). Adds to `positions`.
+ */
+export function placeAccess(positions: Map<string, Point>, size: (key: string) => Size, cards: readonly string[], near: (card: string) => readonly string[]): void {
+  if (!cards.length) return;
+  const r = bounds(positions, size);
+  const right = r ? r.x - ACCESS_GAP : 0;
+  const top = r?.y ?? 0;
+  const wish = (card: string) => {
+    const ys = near(card).flatMap((k) => {
+      const p = positions.get(k);
+      return p ? [p.y + PORT_Y(size(k).h)] : [];
+    });
+    return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length - ANCHOR(size(card).h) : Infinity;
+  };
+  const order = cards.map((k, i) => ({ k, i, y: wish(k) })).sort((a, b) => accessRank(a.k) - accessRank(b.k) || a.y - b.y || a.i - b.i);
+  let y = top;
+  for (const { k, y: want } of order) {
+    const at = Math.max(y, Number.isFinite(want) ? want : y);
+    positions.set(k, { x: right - size(k).w, y: at });
+    y = at + size(k).h + ACCESS_STACK;
+  }
 }
 
 /** The screen a layout is planned and fitted for (px): the canvas above the prompt bar. */
@@ -671,7 +767,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   for (const [k, n] of tree.nodes) if (shape.level(k) === "items") most = Math.max(most, n.children.length);
   const phone = room.w < 640;
   const machines = new Set(tree.roots).size;
-  const roots = machines < 2 ? [0] : [0, 1, 2, 3].filter((r) => r < machines);
+  const any = machines < 2 ? [0] : [0, 1, 2, 3].filter((r) => r < machines);
   const turns = phone ? [true] : shape.direction === "horizontal" ? [false, true] : [false];
   // A machine with one project (or one drilled into): the band is worth trying.
   const chain = tree.roots.some((r) => tree.nodes.get(r)?.children.filter((c) => tree.nodes.has(c)).length === 1);
@@ -680,6 +776,9 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   let bestScore = -Infinity;
   for (const turn of turns) {
     const down = turn || shape.direction === "vertical";
+    // Lines to the access column leave every machine leftward: machines in one column (growing
+    // right) or one to a row (growing down), never beside another's projects.
+    const roots = shape.left && machines > 1 ? [down ? 1 : 0] : any;
     // Simplest first (a plain column), so a wrap that doesn't earn its keep loses the tie.
     const lines = [...new Set([0, ...LINES.filter((c, i) => c <= most || LINES[i - 1] < most)])].sort((a, b) => a - b);
     // Growing down, projects all side by side, listed, or 2–6 to a row (no more than a machine has).

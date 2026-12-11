@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, Trash2, UserPlus } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, RotateCw, Trash2, UserPlus } from "lucide-react";
 import { forwardRef, Suspense, useCallback, useEffect, useState } from "react";
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { BotChip } from "../bots/bot-chip";
@@ -123,10 +123,16 @@ export function ReviewStatusView({
   requests = [],
   ended,
   repo,
+  onAskAgain,
+  asking = null,
 }: {
   summary: ReviewSummary | undefined;
   status: ReviewStatus | null;
   requests?: ReviewRequest[];
+  /** Writers: ask a reviewer again about the current head (GitHub's re-request). */
+  onAskAgain?: (reviewer: string, required: boolean) => void;
+  /** The reviewer being asked again. */
+  asking?: string | null;
   /** The change's repo: its owner's bots among the reviewers show their face and handle. */
   repo?: string;
   /** The change landed or closed: a review still pending isn't awaited any more. */
@@ -138,6 +144,10 @@ export function ReviewStatusView({
   const head = ended && s.state === "pending" ? { label: ended === "landed" ? "Landed without a review" : "Closed without a review", detail: counted.detail, tone: "muted" as const } : counted;
   const owners = status ? codeownerRows(status) : [];
   const pending = requests.filter((r) => r.current && r.done_at == null);
+  // Asked about an older head and not about this one: their review (or its wait) is for code
+  // that changed since, as GitHub greys a stale reviewer with a ↻.
+  const askedNow = new Set(requests.filter((r) => r.current).map((r) => requestName(r.reviewer)));
+  const older = [...new Map(requests.filter((r) => !r.current && !askedNow.has(requestName(r.reviewer))).map((r) => [requestName(r.reviewer), r])).values()];
   return (
     <div className="space-y-3 text-[13px]">
       <div>
@@ -225,6 +235,35 @@ export function ReviewStatusView({
                 </li>
               ),
             )}
+          </ul>
+        </div>
+      )}
+      {!ended && older.length > 0 && (
+        <div>
+          <p className="text-[11px] text-subtle">Asked about an older revision</p>
+          <ul className="mt-1 space-y-1">
+            {older.map((r) => {
+              const name = requestName(r.reviewer);
+              return (
+                <li key={name} className="flex items-center gap-2 text-[12px]">
+                  <CircleDashed className="size-3.5 shrink-0 text-subtle" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted">{name}</span>
+                  {r.done_at != null && <span className="text-[10px] text-subtle">reviewed</span>}
+                  {onAskAgain && (
+                    <button
+                      type="button"
+                      disabled={asking !== null}
+                      onClick={() => onAskAgain(name, r.required)}
+                      aria-label={`Ask ${name} again about this revision`}
+                      title="Ask again about the current revision"
+                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50"
+                    >
+                      <RotateCw className={`size-3.5 ${asking === name ? "motion-safe:animate-spin" : ""}`} />
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}

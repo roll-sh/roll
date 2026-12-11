@@ -1,5 +1,6 @@
 import { ChevronDown, GitPullRequest, Lock, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from "@/lib/code-api";
@@ -35,19 +36,8 @@ function useRepoList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
   return { info, repos, offline };
 }
@@ -60,7 +50,7 @@ const PROSE = new Set(["Markdown", "JSON", "YAML", "TOML", "Text", "XML", "reStr
 const FILTER_FROM = 9;
 
 /**
- * `/app/code`: every repository on this roll as a card, each with the project it's in. It's
+ * `/dashboard/code`: every repository on this roll as a card, each with the project it's in. It's
  * where to find one, not where they're made: a repository is connected or started from its project
  * (the New project dialog, or the canvas's Add), so this page has no form of its own, only the way there.
  */
@@ -246,7 +236,7 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
         <span className="relative z-10 ml-auto flex min-w-0 shrink-0">
           {project ? (
             <Link
-              href={`/app/projects/${project.id}`}
+              href={`/dashboard/projects/${project.id}`}
               title={`On ${project.name}'s canvas`}
               className="flex h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
             >
@@ -276,11 +266,11 @@ function AddRepository({ projects, className, bare = false, children }: { projec
   );
   if (projects.length === 1)
     return (
-      <Link href={`/app/projects/${projects[0]!.id}?add=repo`} className={className}>
+      <Link href={`/dashboard/projects/${projects[0]!.id}?add=repo`} className={className}>
         {label}
       </Link>
     );
-  return <ProjectMenu projects={projects} label={label} className={className} bare={bare} href={(p) => `/app/projects/${p.id}?add=repo`} />;
+  return <ProjectMenu projects={projects} label={label} className={className} bare={bare} href={(p) => `/dashboard/projects/${p.id}?add=repo`} />;
 }
 
 /**

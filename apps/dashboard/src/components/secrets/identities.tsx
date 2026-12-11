@@ -1,5 +1,5 @@
 import { Check, ChevronDown, Copy, Fingerprint, Plus, Server } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useInstallLine } from "@/lib/install-line";
 import { ROLL_API } from "@/lib/roll-api";
 import { AZURE, AZURE_AUDIENCE, ciSnippets, GITHUB, GITLAB, type CiSnippet } from "@/lib/secrets-ci";
@@ -227,6 +227,7 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PIPELINE = /^[^/*\s][^/*]*\/[^/*]+\/[^/*]+$/;
 
 function NewIdentityForm({ envs, onCreate, onCancel }: { envs: string[]; onCreate: (n: NewIdentity) => Promise<void>; onCancel: () => void }) {
+  const errId = useId();
   const [provider, setProvider] = useState<Provider>("github");
   const [name, setName] = useState("");
   const [repo, setRepo] = useState("");
@@ -258,6 +259,11 @@ function NewIdentityForm({ envs, onCreate, onCancel }: { envs: string[]; onCreat
   const keysOk = jwks.trim() === "" || jwksHasKeys(jwks);
   const otherOk = provider !== "other" || ((jwks.trim() ? issuer.trim() !== "" : issuer.trim().startsWith("https://")) && keysOk && subject.trim() !== "" && subject.trim() !== "*");
   const arnOk = provider !== "aws" || AWS_ARN.test(arn.trim());
+  // Typed and wrong: marked, with why under the field.
+  const arnBad = arn.trim() !== "" && !arnOk;
+  const orgBad = issuer.trim() !== "" && !GUID.test(issuer.trim());
+  const pipelineBad = repo.trim() !== "" && !PIPELINE.test(repo.trim());
+  const repoBad = repo.trim() !== "" && !repoOk;
   const ok = name.trim() !== "" && repoOk && otherOk && arnOk && (provider === "aws" || provider === "machine" || audience.trim() !== "") && (gateway !== "" || (picked.size > 0 && actions.size > 0)) && Number.isInteger(minutes) && minutes >= 5 && minutes <= 60;
   const toggle = <T,>(set: Set<T>, v: T) => {
     const n = new Set(set);
@@ -319,17 +325,20 @@ function NewIdentityForm({ envs, onCreate, onCancel }: { envs: string[]; onCreat
         {provider === "machine" ? null : provider === "aws" ? (
           <label>
             <span className={label}>Role or user ARN</span>
-            <input value={arn} onChange={(e) => setArn(e.target.value)} placeholder="arn:aws:iam::123456789012:role/web" className={`${field} font-mono`} aria-invalid={arn.trim() !== "" && !arnOk} />
+            <input value={arn} onChange={(e) => setArn(e.target.value)} placeholder="arn:aws:iam::123456789012:role/web" className={`${field} font-mono`} aria-invalid={arnBad} aria-describedby={arnBad ? `${errId}-arn` : undefined} />
+            {arnBad && <span id={`${errId}-arn`} className="mt-1 block text-[11.5px] text-danger">The ARN of one IAM role or user, or of an assumed role&apos;s sessions.</span>}
           </label>
         ) : provider === "azure" ? (
           <>
             <label>
               <span className={label}>Organization id ($(System.CollectionId))</span>
-              <input value={issuer} onChange={(e) => setIssuer(e.target.value)} placeholder="00000000-0000-0000-0000-000000000000" className={`${field} font-mono`} aria-invalid={issuer.trim() !== "" && !GUID.test(issuer.trim())} />
+              <input value={issuer} onChange={(e) => setIssuer(e.target.value)} placeholder="00000000-0000-0000-0000-000000000000" className={`${field} font-mono`} aria-invalid={orgBad} aria-describedby={orgBad ? `${errId}-org` : undefined} />
+              {orgBad && <span id={`${errId}-org`} className="mt-1 block text-[11.5px] text-danger">The organization&apos;s id is a GUID: 8-4-4-4-12 hex digits.</span>}
             </label>
             <label>
               <span className={label}>Pipeline (organization/project/pipeline)</span>
-              <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="acme/shop/deploy" className={`${field} font-mono`} aria-invalid={repo.trim() !== "" && !PIPELINE.test(repo.trim())} />
+              <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="acme/shop/deploy" className={`${field} font-mono`} aria-invalid={pipelineBad} aria-describedby={pipelineBad ? `${errId}-pipeline` : undefined} />
+              {pipelineBad && <span id={`${errId}-pipeline`} className="mt-1 block text-[11.5px] text-danger">One pipeline, as organization/project/pipeline, with no *.</span>}
             </label>
           </>
         ) : provider === "other" ? (
@@ -340,7 +349,8 @@ function NewIdentityForm({ envs, onCreate, onCancel }: { envs: string[]; onCreat
         ) : (
           <label>
             <span className={label}>{provider === "github" ? "Repo (owner/name)" : "Project (group/name)"}</span>
-            <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder={provider === "github" ? "acme/web" : "acme/platform/web"} className={`${field} font-mono`} aria-invalid={repo.trim() !== "" && !repoOk} />
+            <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder={provider === "github" ? "acme/web" : "acme/platform/web"} className={`${field} font-mono`} aria-invalid={repoBad} aria-describedby={repoBad ? `${errId}-repo` : undefined} />
+            {repoBad && <span id={`${errId}-repo`} className="mt-1 block text-[11.5px] text-danger">{provider === "github" ? "One repo, as owner/name." : "One project, as its path: group/name."}</span>}
           </label>
         )}
         {provider === "azure" || provider === "aws" || provider === "machine" ? null : provider === "other" ? (
@@ -380,8 +390,10 @@ function NewIdentityForm({ envs, onCreate, onCancel }: { envs: string[]; onCreat
               spellCheck={false}
               placeholder='{"keys":[{"kty":"RSA","kid":"…","n":"…","e":"AQAB"}]}'
               aria-invalid={!keysOk}
+              aria-describedby={keysOk ? undefined : `${errId}-keys`}
               className={`${textareaField} resize-y font-mono text-[11.5px]`}
             />
+            {!keysOk && <span id={`${errId}-keys`} className="mt-1 block text-[11.5px] text-danger">A JWKS: JSON with a keys list that holds at least one key.</span>}
           </label>
         )}
       </div>

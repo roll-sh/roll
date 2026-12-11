@@ -2,6 +2,7 @@ import { Plus, Snowflake, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { SnowflakeAccount, SnowflakeAuth } from "@/lib/secrets-api";
 import { Segmented } from "../agents/ui/toggle-group";
+import { ReplaceCredential } from "./replace-credential";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, textareaField, useLoad } from "./ui";
 
@@ -186,6 +187,7 @@ export function SnowflakeAccounts() {
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(a.created_at)} · <ActorMark who={a.created_by} />
                 </span>
+                <ReplaceCredential what="admin key" of={a.name} multiline placeholder="-----BEGIN PRIVATE KEY-----" replace={(k) => api.replaceSnowflakeKey(a.id, k)} onReplaced={list.reload} />
                 {deleting === a.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} onClick={() => del(a)}>

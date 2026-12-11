@@ -7,7 +7,7 @@ import { Builder } from "./builder";
 import { ConnectPanel } from "./overview";
 import { AccessShell } from "./shell";
 
-/** `/app/access/new`: the permission builder, then the token, shown once. */
+/** `/dashboard/access/new`: the permission builder, then the token, shown once. */
 export function NewToken() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   // The name takes focus without the page jumping to it: the heading and "What it may do" stay in
@@ -163,7 +163,7 @@ export function NewToken() {
                 <button type="submit" disabled={busy || problems.length > 0} className={primary}>
                   {busy ? <span className="shimmer">Creating…</span> : "Create token"}
                 </button>
-                <Link href="/app/access" className={btn}>
+                <Link href="/dashboard/access" className={btn}>
                   Cancel
                 </Link>
                 {problems.length > 0 && <span className="text-[12px] text-subtle">{problems[0]}</span>}
@@ -185,11 +185,21 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
     <AccessShell tab="new">
       <div className="space-y-6">
         <section className="rise flex items-start gap-4 rounded-xl border border-line bg-panel p-5">
-          <HorizonMark state="success" size={28} />
+          <HorizonMark state={made.grant.pending ? "idle" : "success"} size={28} />
           <div className="min-w-0 flex-1 space-y-3">
             <div>
-              <h1 className="text-[15px] font-medium">{made.grant.name} is ready</h1>
-              <p className="mt-1 text-[13px] text-muted">Copy it now: it isn&apos;t shown again. roll keeps only its hash.</p>
+              {/* What it is now: a decoy never works, and a person's token can wait for an admin first. */}
+              <h1 className="text-[15px] font-medium">
+                {made.grant.decoy ? `${made.grant.name} is a decoy` : made.grant.pending ? `${made.grant.name} waits for an admin` : `${made.grant.name} is ready`}
+              </h1>
+              <p className="mt-1 text-[13px] text-muted">
+                {made.grant.decoy
+                  ? "It never works: any use of it tells you and roll's admins. Put it where a leak would be found. "
+                  : made.grant.pending
+                    ? "It works once an admin approves it (they're asked now). "
+                    : ""}
+                Copy it now: it isn&apos;t shown again. roll keeps only its hash.
+              </p>
             </div>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
               <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{made.token}</code>
@@ -202,7 +212,7 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
           </div>
         </section>
         <ConnectPanel token={made.token} />
-        <Link href="/app/access" className={btn}>
+        <Link href="/dashboard/access" className={btn}>
           Done
         </Link>
       </div>

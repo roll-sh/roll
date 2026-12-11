@@ -485,6 +485,8 @@ pub struct NewChange<'a> {
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
 /// when missing; idempotent, so several nodes may start at once.
 const COLUMNS: &[(&str, &str, &str)] = &[
+    // Gateway keys from before a person's own keys (docs/code/gateway.md, "Your model access").
+    ("agent_gateway_keys", "created_by", "TEXT"),
     // CI records from before a log said why it stops short, and a run why it was free as a kind.
     ("ci_runs", "log_short_why", "TEXT"),
     ("ci_runs", "free_kind", "TEXT"),
@@ -546,6 +548,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_grants", "push_ref", "TEXT"),
     // Agents databases from before logins were capped per client.
     ("agent_logins", "client", "TEXT"),
+    ("agent_logins", "machine_id", "TEXT"),
     // Agents databases from before the mirror's quota.
     ("agent_machines", "records", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_machines", "size", "INTEGER NOT NULL DEFAULT 0"),
@@ -651,6 +654,7 @@ impl Db {
             crate::agents::endpoints::SCHEMA,
             crate::agents::endpoint_refs::SCHEMA,
             crate::agents::gateway::SCHEMA,
+            crate::agents::gateway_people::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,
             crate::trackers::SCHEMA,
@@ -1209,6 +1213,31 @@ impl Db {
             params![repo_id, state.map(|s| s.as_str()), crate::db::limit(limit)],
             change_row,
         )?;
+        rows.into_iter().map(|c| self.with_checks(c)).collect()
+    }
+
+    /// A page of a repo's changes, newest first: in any of `states` (none: every state), numbered
+    /// below `before`, and whose title holds `q` (any case). What the changes list's route answers.
+    pub fn change_page(&self, repo_id: &str, states: &[ChangeState], before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<Change>> {
+        let mut sql = format!("SELECT {CHANGE_COLS} FROM changes WHERE repo_id = ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
+        if !states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
+            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        }
+        if let Some(before) = before {
+            sql.push_str(" AND number < ?");
+            args.push(code_sql::Value::Int(before));
+        }
+        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+            // The words as typed: `%` and `_` match themselves.
+            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+            args.push(code_sql::Value::Text(format!("%{escaped}%")));
+        }
+        sql.push_str(" ORDER BY number DESC LIMIT ?");
+        args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        let rows = self.sql.query(&sql, args, change_row)?;
         rows.into_iter().map(|c| self.with_checks(c)).collect()
     }
 

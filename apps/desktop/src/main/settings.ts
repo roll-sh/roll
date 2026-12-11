@@ -7,12 +7,12 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { httpOrigin } from "./policy.ts";
 
-export const DEFAULT_URL = "https://roll.sh/app";
+export const DEFAULT_URL = "https://roll.sh/dashboard";
 
 export interface Settings {
   /**
    * The page the main window opens. Its origin is the only one the windows may show (plus
-   * `extraOrigins`); the Agents window opens `<origin>/app/agents`.
+   * `extraOrigins`); the Agents window opens `<origin>/dashboard/agents`.
    */
   url: string;
   /** The API base for `roll agent login/up --api`. Unset: api.roll.sh for roll.sh, else the URL's origin. */

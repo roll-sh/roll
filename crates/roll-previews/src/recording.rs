@@ -81,6 +81,17 @@ pub const DID_CLICKS: usize = 32;
 pub const DID_VISITS: usize = 16;
 pub const DID_STATUSES: usize = 16;
 pub const SUMMARY_PATHS: usize = 50;
+/// The most of a kept session's console lines its summary holds for a search (`q`): each once,
+/// the newest first kept (the ones nearest what went wrong), at most [`LOG_CONSOLE`] of them and
+/// this many bytes. The summary is sealed beside the recording and counted in its `stored`
+/// bytes, so these count toward the project's [`PROJECT_SESSION_BYTES`] as the recording does.
+pub const SUMMARY_CONSOLE_BYTES: usize = 8 << 10;
+/// The most steps a funnel of what people did has (`did`, then up to four `then`s). Each step is
+/// read from the same summary, which keeps only the first and last time of each thing
+/// ([`Did`]), so a step is placed at a time the summary can prove: the further a funnel goes, the
+/// likelier a session that did it in order is missed (never one listed that didn't). Five is
+/// PostHog's usual funnel and keeps an address short and a page's cost a few comparisons a session.
+pub const FUNNEL_STEPS: usize = 5;
 
 /// Why a page sent a session (`?why=`), as the page says (its code shares the recorder's realm):
 /// the words roll knows, each once, in this order; none of them is a sample. Never what bounds
@@ -891,8 +902,10 @@ pub fn worth_a_line(l: &crate::RequestLine) -> bool {
 
 /// What a kept session's list says of its timeline, searches and filters by: its errors' words
 /// (each once, in order), how many requests and console lines it shows, its requests' paths
-/// (each once, [`SUMMARY_PATHS`] at most) and what its person did ([`Did`]). Sealed beside the
-/// recording, so neither a search nor a filter opens one.
+/// (each once, [`SUMMARY_PATHS`] at most), its console lines' words (each once, in order, within
+/// [`SUMMARY_CONSOLE_BYTES`]: masked as the recording's are, since it's made from the kept one)
+/// and what its person did ([`Did`]). Sealed beside the recording, so neither a search nor a
+/// filter opens one.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogSummary {
     pub errors: Vec<String>,
@@ -901,6 +914,8 @@ pub struct LogSummary {
     pub console: usize,
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub console_lines: Vec<String>,
     #[serde(default)]
     pub did: Vec<Did>,
 }
@@ -954,11 +969,23 @@ impl Step {
     }
 }
 
-/// Whether a session's summary holds `did`, and `then` after it (some time `then` happened at or
-/// after the first time `did` did).
-pub fn did(s: &LogSummary, did: &Step, then: Option<&Step>) -> bool {
-    let Some((first, _)) = did.when(s) else { return false };
-    then.is_none_or(|b| b.when(s).is_some_and(|(_, last)| first <= last))
+/// How many of `steps` a session's summary says its person did in order (a funnel's: each at or
+/// after the one before). Each step is placed at a time the summary proves it happened at or
+/// after the step before: its first time when that's late enough, else its last. So "A then B" is
+/// the first A at or before the last B, and a longer funnel never counts a session that didn't do
+/// its steps in order, though it can miss one whose step happened only between its first and its
+/// last time.
+pub fn reached(s: &LogSummary, steps: &[Step]) -> usize {
+    let mut at = 0;
+    for (n, step) in steps.iter().enumerate() {
+        let Some((first, last)) = step.when(s) else { return n };
+        at = match () {
+            _ if first >= at => first,
+            _ if last >= at => last,
+            _ => return n,
+        };
+    }
+    steps.len()
 }
 
 /// A kept recording's [`LogSummary`] (a session's, after [`session_log`]).
@@ -981,6 +1008,7 @@ pub fn log_summary(json: &str) -> LogSummary {
         }
     };
     let mut navs = false;
+    let mut console: Vec<&str> = Vec::new();
     for e in &rec.events {
         match e {
             Event::Error { t, m } => {
@@ -989,7 +1017,10 @@ pub fn log_summary(json: &str) -> LogSummary {
                 }
                 note("error", "", *t, 1);
             }
-            Event::Console { .. } => s.console += 1,
+            Event::Console { m, .. } => {
+                s.console += 1;
+                console.push(m.as_str());
+            }
             Event::Req { t, path, status, .. } => {
                 s.requests += 1;
                 if s.paths.len() < SUMMARY_PATHS && !s.paths.contains(path) {
@@ -1028,6 +1059,19 @@ pub fn log_summary(json: &str) -> LogSummary {
         });
     }
     s.did = did;
+    // The newest console lines first, each once, while they fit; then in order again.
+    let mut bytes = 0;
+    for m in console.into_iter().rev() {
+        if s.console_lines.iter().any(|l| l == m) {
+            continue;
+        }
+        if s.console_lines.len() == LOG_CONSOLE || bytes + m.len() > SUMMARY_CONSOLE_BYTES {
+            break;
+        }
+        bytes += m.len();
+        s.console_lines.push(m.to_string());
+    }
+    s.console_lines.reverse();
     s
 }
 
@@ -1385,8 +1429,49 @@ mod tests {
         events.extend((0..super::DID_CLICKS + 20).map(|n| serde_json::json!({ "k": "click", "t": 10 + n, "x": 1, "y": 1, "sel": format!("#b{n}") })));
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": events });
         let log = super::log_summary(&super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap());
-        let clicked = |n: usize| super::did(&log, &super::Step::parse(&format!("click:#b{n}")).unwrap(), None);
+        let clicked = |n: usize| super::reached(&log, &[super::Step::parse(&format!("click:#b{n}")).unwrap()]) == 1;
         assert_eq!(log.did.iter().filter(|d| d.k == "click").count(), super::DID_CLICKS);
         assert!(clicked(0) && clicked(super::DID_CLICKS + 19), "its first and its last");
+    }
+
+    /// A funnel of what people did (`did`, then more `then`s): how many of its steps a session
+    /// did in order, read from its summary's first and last time of each thing. "A then B" is the
+    /// first A at or before the last B; past two steps a step is placed only where the summary
+    /// proves it, so a session whose steps came out of order is never counted as reaching them.
+    #[test]
+    fn a_funnel_counts_only_steps_done_in_order() {
+        let did = |k: &str, v: &str, first: u64, last: u64| super::Did { k: k.into(), v: v.into(), first, last };
+        let step = |s: &str| super::Step::parse(s).unwrap();
+        // Visited /cart at 0 and at 10, clicked #pay at 1, errored at 5.
+        let log = super::LogSummary { did: vec![did("visit", "/cart", 0, 10), did("click", "#pay", 1, 1), did("error", "", 5, 5)], ..Default::default() };
+        let reached = |steps: &[&str]| super::reached(&log, &steps.iter().map(|s| step(s)).collect::<Vec<_>>());
+        assert_eq!(reached(&["visit:/cart", "click:#pay", "error"]), 3);
+        assert_eq!(reached(&["click:#pay", "visit:/cart", "error"]), 2, "/cart again after #pay, then no error after 10");
+        assert_eq!(reached(&["error", "click:#pay"]), 1, "#pay was before the error");
+        assert_eq!(reached(&["click:#pay", "visit:/cart"]), 2, "two steps: the first #pay at or before the last /cart");
+        assert_eq!(reached(&["status:500", "error"]), 0);
+    }
+
+    /// A kept session's summary holds its console lines' words for a search: as the kept
+    /// recording has them (masked with the preview's values), each once, the newest kept within
+    /// its bytes; a session kept without its masks holds none.
+    #[test]
+    fn a_sessions_summary_holds_its_masked_console_lines_within_its_bytes() {
+        let mut events = vec![serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] })];
+        // As many as a recording keeps, more bytes than a summary holds: 48 long lines, then the
+        // same warning twice.
+        events.extend((0..super::LOG_CONSOLE - 2).map(|n| serde_json::json!({ "k": "console", "t": 10 + n, "l": "error", "m": format!("line {n} {}", "x".repeat(190)) })));
+        for t in [90, 100] {
+            events.push(serde_json::json!({ "k": "console", "t": t, "l": "warn", "m": "token sk_live_42 expired" }));
+        }
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": events });
+        let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
+        let log = super::log_summary(&super::session_log(&json, Some(&["sk_live_42".to_string()]), &[], 0));
+        let bytes: usize = log.console_lines.iter().map(String::len).sum();
+        assert!(bytes <= super::SUMMARY_CONSOLE_BYTES && log.console_lines.len() < super::LOG_CONSOLE, "within its bytes: {} lines, {bytes} bytes", log.console_lines.len());
+        assert_eq!(log.console_lines.last().map(String::as_str), Some("token *** expired"), "the newest kept, masked, once");
+        assert!(log.console_lines.iter().all(|l| !l.contains("sk_live_42")) && log.console_lines.iter().filter(|l| l.starts_with("token")).count() == 1, "{:?}", log.console_lines);
+        assert!(log.console_lines.iter().any(|l| l.starts_with(&format!("line {} ", super::LOG_CONSOLE - 3))) && !log.console_lines.iter().any(|l| l.starts_with("line 0 ")), "the oldest go first");
+        assert!(super::log_summary(&super::session_log(&json, None, &[], 0)).console_lines.is_empty(), "none without its masks");
     }
 }

@@ -1,7 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { secretsApi, type Deletion } from "@/lib/secrets-api";
-import { DESCRIPTION_MAX, PROJECT_NAME, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
+import { DESCRIPTION_MAX, PROJECT_NAME, workspaceApi, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
+import { codeApi } from "@/lib/code-api";
 import { loadWorkspace, workspace } from "@/lib/workspace-store";
 import { managesOrg, orgsApi } from "@/lib/orgs-api";
 import { setScope, useOrgs, type Scope } from "@/lib/org-scope";
@@ -12,6 +13,7 @@ import { Portrait } from "../repo/avatar";
 import { ProjectApps } from "../apps/project-apps";
 import { IconEditor } from "./project-icon";
 import { confirmAction } from "../confirm-dialog";
+import { manages } from "@/lib/workspace-members";
 
 const field = "w-full rounded-lg border border-line-2 bg-canvas px-3 outline-none transition-colors focus:border-accent/60";
 
@@ -109,8 +111,14 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
     }
   };
 
+  // What the caller's role there allows (roll-auth's roles): admins and owners rename it, only an
+  // owner deletes it, and the operator (no role) does both. The rest read it.
+  const edits = manages(project.role);
+  const deletes = project.role === undefined || project.role === "owner";
   return (
     <div className="space-y-4">
+      {!edits && <p className="rounded-lg border border-line px-3 py-2 text-[12px] text-muted">Your role here is {project.role}: its admins change its name, look and place, and its owners delete it.</p>}
+      <fieldset disabled={!edits} className="contents">
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -138,9 +146,11 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
           </button>
         </div>
       </form>
+      </fieldset>
 
-      <MoveToOrg project={project} />
+      {edits && <MoveToOrg project={project} />}
 
+      {deletes && (
       <div className="rounded-xl border border-danger/30 p-3">
         <div className="text-[12.5px] font-medium">Delete this project</div>
         <p className="mt-0.5 text-[11.5px] text-subtle">Its databases, buckets, streams and repositories stay. {secretsGoing(deletion)}</p>
@@ -148,13 +158,14 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
           <input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={project.name} aria-label="Type the project's name to delete it" className={`${field} h-8 flex-1 font-mono text-[12px]`} />
           <button
             disabled={confirm !== project.name || busy}
-            onClick={() => workspace.removeProject(project.id, confirm).then(() => navigate({ href: "/app" }), (e) => setError(e instanceof Error ? e.message : String(e)))}
+            onClick={() => workspace.removeProject(project.id, confirm).then(() => navigate({ href: "/dashboard" }), (e) => setError(e instanceof Error ? e.message : String(e)))}
             className="h-8 rounded-lg border border-danger/50 px-3 text-[12px] text-danger transition-colors hover:bg-danger/10 disabled:opacity-40"
           >
             Delete
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 }
@@ -173,19 +184,51 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
   const [to, setTo] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Who reaches the project changes either way (docs/orgs.md, "Transfer"): asked first.
-  const move = async (question: string, action: string, go: () => Promise<unknown>, scope: Scope) => {
+  // Its repositories on roll under the namespace it leaves go with it, unless the person says no.
+  const [withRepos, setWithRepos] = useState(true);
+  const reposUnder = (owner: string) => project.resources.filter((r) => r.kind === "repo" && r.ref.split("/")[0] === owner);
+  // Who reaches the project changes either way (docs/orgs.md, "Transfer"): asked first. Then each
+  // repository moves (`owner` → `into`), and the canvas holds it by its new name where it was.
+  const move = async (question: string, action: string, go: () => Promise<unknown>, scope: Scope, repos: { owner: string; into: string }) => {
     if (!(await confirmAction(question, { action, danger: false }))) return;
     setBusy(true);
     setError(null);
     try {
       await go();
+      const stuck: string[] = [];
+      for (const r of withRepos ? reposUnder(repos.owner) : []) {
+        try {
+          const moved = await codeApi.transferRepo(r.ref, repos.into);
+          if (moved.full_name !== r.ref) {
+            await workspaceApi.place(project.id, "repo", moved.full_name, r.x, r.y);
+            await workspaceApi.unplace(project.id, "repo", r.ref);
+          }
+        } catch (e) {
+          stuck.push(`${r.ref} (${e instanceof Error ? e.message : String(e)})`);
+        }
+      }
       await loadWorkspace();
       setScope(scope);
+      if (stuck.length) setError(`The project moved, but not ${stuck.join(", ")}: move ${stuck.length === 1 ? "it" : "them"} from the repository's settings.`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
     setBusy(false);
+  };
+  /** The repositories that would move, and a way to keep them where they are. */
+  const repoChoice = (owner: string, into: string) => {
+    const repos = reposUnder(owner);
+    if (!repos.length) return null;
+    return (
+      <label className="mt-2 flex items-start gap-2 text-[11.5px] text-muted">
+        <input type="checkbox" checked={withRepos} onChange={(e) => setWithRepos(e.target.checked)} className="mt-0.5 accent-[var(--accent)]" />
+        <span className="min-w-0">
+          Move {repos.length === 1 ? "its repository" : `its ${repos.length} repositories`} too:{" "}
+          <span className="font-mono text-fg">{repos.map((r) => r.ref).join(", ")}</span> → <span className="font-mono text-fg">{into}/…</span>
+          <span className="block text-subtle">Old addresses keep working: they redirect.</span>
+        </span>
+      </label>
+    );
   };
   const button = "h-8 shrink-0 rounded-lg border border-line-2 px-3 text-[12px] transition-colors hover:border-line-3 disabled:opacity-40";
 
@@ -196,8 +239,9 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
       <div className="rounded-xl border border-line-2 p-3">
         <div className="text-[12.5px] font-medium">Move out of {from.display_name || from.name}</div>
         <p className="mt-0.5 text-[11.5px] text-subtle">
-          It becomes yours ({session.user.handle}): you own it, its own members and canvas stay, and {from.name}&apos;s members keep only what they were given here.
+          It becomes yours ({session.user.handle}): you own it, its own members and canvas stay, and {from.name}&apos;s members keep only what they were given here. What it uses from then on is on your bill.
         </p>
+        {repoChoice(from.name, session.user.handle)}
         <div className="mt-2.5 flex justify-end">
           <button type="button" disabled={busy} onClick={() =>
               void move(
@@ -205,6 +249,7 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
                 "Move to me",
                 () => orgsApi.takeProject(project.id),
                 "personal",
+                { owner: from.name, into: session.user.handle },
               )
             } className={button}>
             {busy ? "Moving…" : "Move to me"}
@@ -220,8 +265,9 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
     <div className="rounded-xl border border-line-2 p-3">
       <div className="text-[12.5px] font-medium">Move to an organisation</div>
       <p className="mt-0.5 text-[11.5px] text-subtle">
-        Its members and canvas stay; {target.name}&apos;s members get its base role ({target.base_project_role}) here.
+        Its members and canvas stay; {target.name}&apos;s members get its base role ({target.base_project_role}) here, and what it uses from then on is on {target.name}&apos;s bill.
       </p>
+      {session.status === "signed_in" && repoChoice(session.user.handle, target.name)}
       <div className="mt-2.5 flex gap-2">
         <Select
           label="Organisation"
@@ -236,6 +282,7 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
               "Move",
               () => orgsApi.transferProject(project.id, target.id),
               target.id as Scope,
+              { owner: session.status === "signed_in" ? session.user.handle : "", into: target.name },
             )
           } className={button}>
           {busy ? "Moving…" : "Move"}

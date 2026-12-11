@@ -1,3 +1,6 @@
+import { GroupsPanel } from "./streams-groups";
+import { showNotice } from "@/lib/notice";
+import { useCopy } from "./ui";
 import { DotField, HorizonMark } from "@roll/brand";
 import { useTitle } from "@/lib/use-title";
 import { Check, Copy, KeyRound, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
@@ -19,13 +22,17 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting, Offline as SharedOffline, pressable } from "./ui";
+import { Connecting, Offline as SharedOffline, pressable, StaleNote, AdminsOnly, adminsOnly } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
-import { copyPlain } from "@/lib/clipboard";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
-const TAIL_ROWS = 40;
+/** How many records the tail keeps on the page. */
+const TAIL_ROWS = 200;
+/** "The last N": of each partition, as the API reads a negative offset. */
+const RECENT = 50;
+type Start = "latest" | "recent" | "earliest" | "time";
 
 const btn =
   "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:opacity-40";
@@ -36,15 +43,7 @@ const input =
 
 type Run = (key: string, fn: () => Promise<unknown>) => Promise<void>;
 
-function useCopy() {
-  const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    copyPlain(text).catch(() => {});
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
-  return { copied, copy };
-}
+// Copies through the shell's one hook: "Copied" only once it was (a topic's secret is shown once).
 
 function rate(bytesPerS: number | null) {
   return bytesPerS == null ? "—" : `${formatBytes(bytesPerS)}/s`;
@@ -89,7 +88,7 @@ function pickStream(list: StreamInfo[] | null, id: string | null) {
 export function Streams() {
   const { play, setState } = useMarkActions();
   const [info, setInfo] = useState<KafkaInfo | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
   const [list, setList] = useState<StreamInfo[] | null>(null);
   // The stream in the address (`?stream=`), as the databases page keeps its project.
   const navigate = useNavigate();
@@ -97,13 +96,12 @@ export function Streams() {
   const [streamId, setStreamIdState] = useState<string | null>(linked ?? null);
   const setStreamId = (id: string | null) => {
     setStreamIdState(id);
-    void navigate({ href: id ? `/app/streams?stream=${encodeURIComponent(id)}` : "/app/streams", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/dashboard/streams?stream=${encodeURIComponent(id)}` : "/dashboard/streams", replace: true, resetScroll: false });
   };
   const [detail, setDetail] = useState<StreamDetail | null>(null);
   const [topicName, setTopicName] = useState<string | null>(null);
   const [usage, setUsage] = useState<StreamUsage | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [secret, setSecret] = useState<Connect | null>(null);
 
@@ -124,24 +122,12 @@ export function Streams() {
       setOffline(false);
       const pick = pickStream(ls, streamId);
       setDetail(pick ? await streams.get(pick.id) : null);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, [streamId]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   useEffect(() => {
     if (!sid) return;
@@ -158,14 +144,15 @@ export function Streams() {
   /** Run a control-plane action with the logo reflecting progress. */
   const run: Run = async (key, fn) => {
     setBusy(key);
-    setError(null);
     setState("deploying");
     try {
       await fn();
       play([["success", 1400]]);
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // Said where the person is (the notice at the window's foot), not in a banner at the top
+      // of a long page: Restore, Delete branch and Delete topic are far below it.
+      showNotice({ text: e instanceof Error ? e.message : String(e), error: true });
       play([["error", 1600]]);
     } finally {
       setBusy(null);
@@ -176,7 +163,7 @@ export function Streams() {
     <AppShell
       crumb="Streams"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline} className={primary}>
           <Plus className="size-3.5" /> New stream
         </button>
       }
@@ -195,9 +182,6 @@ export function Streams() {
         )}
       </div>
 
-      {error && (
-        <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>
-      )}
 
       {creating && (
         <CreateStream
@@ -217,8 +201,9 @@ export function Streams() {
 
       {secret && <SecretOnce connect={secret} onDone={() => setSecret(null)} />}
 
+      {offline && list !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && list === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="streams" /> : <Offline />
       ) : list === null ? (
         <Connecting shape="list" />
       ) : list.length === 0 || !stream ? (
@@ -263,6 +248,8 @@ export function Streams() {
             <TopicView key={`${detail.id}/${topic.name}`} streamId={detail.id} name={topic.name} busy={busy} run={run} />
           )}
 
+          {detail && detail.id === stream.id && <GroupsPanel key={detail.id} streamId={detail.id} topics={detail.topic_list.map((t) => t.name)} busy={busy} run={run} />}
+
           <div className="mt-8 flex items-center justify-between border-t border-line pt-4 text-[12px] text-subtle">
             <span className="font-mono">
               {stream.id} · cluster {stream.cluster_id} · {stream.region}
@@ -270,7 +257,7 @@ export function Streams() {
             <button
               className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger"
               onClick={async () => {
-                if ((await confirmAction(`Delete ${stream.name} with all of its topics and data? This can't be undone.`))) {
+                if (await confirmAction(`Delete ${stream.name} with all of its topics and data? This can't be undone.`, { word: stream.name })) {
                   run("delete-stream", async () => {
                     await streams.remove(stream.id);
                     setStreamId(null);
@@ -385,13 +372,13 @@ function Stats({ stream, throughput, usage }: { stream: StreamInfo; throughput: 
       hint: `${stream.partitions} partition${stream.partitions === 1 ? "" : "s"}`,
     },
     {
-      label: "AWS cost · projected / mo",
+      label: "Cost · projected a month",
       value: est ? formatUsd(est.monthly_usd.total) : "—",
       hint: !est
         ? " "
         : est.monthly_usd.total > 0 && savings != null
-          ? `${Math.round(savings * 100)}% below MSK (${formatUsd(est.msk_monthly_usd.total)})`
-          : `vs ${formatUsd(est.msk_monthly_usd.total)} on MSK`,
+          ? `${Math.round(savings * 100)}% less than Amazon MSK (${formatUsd(est.msk_monthly_usd.total)})`
+          : `vs ${formatUsd(est.msk_monthly_usd.total)} on Amazon MSK`,
       accent: true,
     },
   ];
@@ -558,6 +545,11 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
   const [topic, setTopic] = useState<TopicDetail | null>(null);
   const [records, setRecords] = useState<StreamRecord[]>([]);
   const [live, setLive] = useState(true);
+  // Where the tail starts (Confluent Cloud's jump to an offset or a time): new records only by
+  // default; from the last few, the beginning or a time, a full topic shows what it holds.
+  const [start, setStart] = useState<Start>("recent");
+  const [at, setAt] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
   const [key, setKey] = useState("");
   const [value, setValue] = useState('{"hello":"roll"}');
   const [sending, setSending] = useState(false);
@@ -576,19 +568,25 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
 
   // Live tail over SSE (with the operator token, which EventSource can't send); a reconnect
   // resumes from the last event id.
+  const from = start === "recent" ? { from: `-${RECENT}` } : start === "earliest" ? { from: "earliest" } : start === "time" && at ? { timestamp: new Date(at).getTime() } : undefined;
+  // New records only: the newest first. From a point: in order from there, the first TAIL_ROWS.
+  const newestFirst = start === "latest";
   useEffect(() => {
-    if (!live) return;
+    if (!live || (start === "time" && !at)) return;
+    setRecords([]);
     let last: string | undefined;
-    return streamSse(streams.tailUrl(streamId, name), {
+    return streamSse(streams.tailUrl(streamId, name, from), {
       headers: () => ({ ...operatorHeaders(), ...(last ? { "last-event-id": last } : {}) }),
       onEvent: (e) => {
         if (e.event !== "record") return;
         if (e.id) last = e.id;
         const r = JSON.parse(e.data) as StreamRecord;
-        setRecords((rs) => [r, ...rs].slice(0, TAIL_ROWS));
+        setRecords((rs) => (newestFirst ? [r, ...rs].slice(0, TAIL_ROWS) : rs.length >= TAIL_ROWS ? rs : [...rs, r]));
       },
     });
-  }, [streamId, name, live]);
+    // `from` is read through start and at.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streamId, name, live, start, at]);
 
   const send = async () => {
     if (sending || !value.trim()) return;
@@ -613,9 +611,18 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
             <span className="font-mono">{name}</span>
             {live && <span className="inline-block size-1.5 animate-pulse rounded-full bg-accent" title="live" />}
           </h2>
+          <span className="flex flex-wrap items-center gap-2">
+          <select value={start} onChange={(e) => setStart(e.target.value as Start)} aria-label="Start from" className="h-7 rounded-lg border border-line bg-panel px-1.5 text-[12px] text-muted outline-none">
+            <option value="recent">The last {RECENT} of each partition</option>
+            <option value="latest">New records only</option>
+            <option value="earliest">The beginning</option>
+            <option value="time">A time…</option>
+          </select>
+          {start === "time" && <input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} aria-label="Start at" className="h-7 rounded-lg border border-line bg-panel px-1.5 text-[12px] text-muted outline-none" />}
           <button onClick={() => setLive((l) => !l)} className={btn}>
             {live ? <Pause className="size-3.5" /> : <Play className="size-3.5" />} {live ? "Pause" : "Tail"}
           </button>
+          </span>
         </div>
         <form
           className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3"
@@ -634,21 +641,26 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
         <div className="max-h-80 min-h-40 overflow-auto">
           {records.length === 0 ? (
             <p className="px-5 py-6 text-[12px] text-subtle">
-              {live ? <span className="shimmer">Waiting for records…</span> : "Paused."}
+              {!live ? "Paused." : start === "time" && !at ? "Pick a time to read from." : <span className="shimmer">{start === "latest" ? "Waiting for new records…" : "Reading…"}</span>}
             </p>
           ) : (
             <table className="w-full text-left font-mono text-[11px]">
               <tbody>
-                {records.map((r) => (
-                  <tr key={`${r.partition}:${r.offset}`} className="rise border-b border-line last:border-0">
-                    <td className="w-16 px-5 py-1.5 text-subtle tabular-nums">
-                      {r.partition}:{r.offset}
-                    </td>
-                    <td className="max-w-32 truncate px-2 py-1.5 text-muted">{show(r.key)}</td>
-                    <td className="max-w-md truncate px-2 py-1.5">{show(r.value)}</td>
-                    <td className="px-5 py-1.5 text-right text-subtle">{new Date(r.timestamp).toLocaleTimeString()}</td>
-                  </tr>
-                ))}
+                {records.map((r) => {
+                  const k = `${r.partition}:${r.offset}`;
+                  // A record opens to its whole key and value (they're cut to a line otherwise).
+                  const whole = open === k;
+                  return (
+                    <tr key={k} {...pressable(() => setOpen(whole ? null : k))} aria-expanded={whole} className="rise cursor-pointer border-b border-line last:border-0 hover:bg-fg/[0.03]">
+                      <td className="w-16 px-5 py-1.5 align-top text-subtle tabular-nums">{k}</td>
+                      <td className={`max-w-32 px-2 py-1.5 align-top text-muted ${whole ? "break-all whitespace-pre-wrap" : "truncate"}`}>{show(r.key)}</td>
+                      <td className={`max-w-md px-2 py-1.5 align-top ${whole ? "break-all whitespace-pre-wrap" : "truncate"}`}>{show(r.value)}</td>
+                      <td className="px-5 py-1.5 text-right align-top text-subtle" title={new Date(r.timestamp).toLocaleString()}>
+                        {new Date(r.timestamp).toLocaleTimeString()}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

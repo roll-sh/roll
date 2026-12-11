@@ -2,7 +2,7 @@
 //! apps' sign-in-gated environments (`apps_control::visit`), Vercel Authentication and Netlify's
 //! team access: only people signed in to roll who may open the project open its previews. A
 //! preview's host never sees roll's session cookie, so a page load with no session of the
-//! preview's own is sent to roll's dashboard (`/app/previews/visit`), which asks the API,
+//! preview's own is sent to roll's dashboard (`/dashboard/previews/visit`), which asks the API,
 //! as the person, for a one-use ticket (`POST /v1/previews/{id}/visit`, a minute) to the page they
 //! wanted. The ticket goes back to the preview's own host ([`PATH`]), which trades it for a
 //! host-only session cookie ([`cookie`], 12 hours) and sends them on. Tickets and sessions are
@@ -490,7 +490,7 @@ mod tests {
         assert_eq!((status, location.as_str()), (302, "/hello"));
         let (status, location, ..) = visit("/hello", "text/html", None).await;
         assert_eq!(status, 302);
-        assert!(location.starts_with(&format!("https://roll.test/app/previews/visit?preview={id}&to=http%3A%2F%2Fweb-pr1-shop.preview.test%2Fhello")), "{location}");
+        assert!(location.starts_with(&format!("https://roll.test/dashboard/previews/visit?preview={id}&to=http%3A%2F%2Fweb-pr1-shop.preview.test%2Fhello")), "{location}");
         assert_eq!(visit("/hello", "application/json", None).await.0, 401);
         // A ticket: only for a person who may open the project, only to the preview's own hosts,
         // and only good on its own preview.
@@ -540,7 +540,7 @@ mod tests {
         // The feedback button: its script sends notes to the preview in roll's dashboard (where
         // the person, signed in, posts them as themselves), and the page's notes name who left
         // them. Nobody without a session gets either.
-        let target = format!("\"https://roll.test/app/projects/{project}/previews?preview={id}\"");
+        let target = format!("\"https://roll.test/dashboard/projects/{project}/previews?preview={id}\"");
         let (status, _, _, script) = visit("/__roll/feedback.js", "*/*", Some(&session)).await;
         assert!(status == 200 && script.contains(&target), "{status} {script}");
         let (status, _, _, notes) = visit("/__roll/feedback.json?path=%2Fhello", "*/*", Some(&session)).await;
@@ -1147,6 +1147,16 @@ mod tests {
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let s = &listed["sessions"][0];
         assert!(s["id"] == session.as_str() && s["errors"] == 20 && s["console"] == 50 && s["requests"] == requests.len() && s["error"].as_str().is_some_and(|e| e.starts_with("TypeError: boom 6 ")), "{listed}");
+        // And its console lines' words, only as they're kept: masked.
+        let found = |q: &str| {
+            let (app, project, q) = (p.app.clone(), project.clone(), q.to_string());
+            async move {
+                let (_, _, body) = call(&app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions?q={q}")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["sessions"].as_array().unwrap().len()
+            }
+        };
+        assert_eq!(found("KEY%20***%20expired").await, 1, "what the console said");
+        assert_eq!(found("sk_live_hidden").await, 0, "never what it said before it was masked");
     }
 
     /// What people did, as a project's list filters its sessions (PostHog's event filters): those
@@ -1202,6 +1212,54 @@ mod tests {
         assert_eq!(list("?did=click:%23pay&then=status:500").await, Ok(vec![]));
         assert_eq!(list("?did=click:not%20a%20selector%7B").await, Err(400));
         assert_eq!(list("?then=error").await, Err(400), "then needs a did");
+        // A funnel: each step after the one before, and how many of the sessions read reached each.
+        let funnel = "?did=visit:/checkout&then=click:%23pay&then=error";
+        assert_eq!(list(funnel).await, Ok(vec!["paid"]), "visited, clicked, then errored");
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{funnel}")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["funnel"], serde_json::json!({ "read": 4, "reached": [2, 1, 1] }), "{body}");
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["funnel"].is_null(), "none without steps: {body}");
+        let six = format!("?did=error{}", "&then=error".repeat(crate::recording::FUNNEL_STEPS));
+        assert_eq!(list(&six).await, Err(400), "{} steps at most", crate::recording::FUNNEL_STEPS);
+    }
+
+    /// A project's saved filters of its sessions (PostHog's saved filters): made from the list's
+    /// own fields, checked as its address is (never a session's data), listed to whoever reads the
+    /// project's previews, except one naming a preview the caller doesn't read, and deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_session_filters_hold_only_a_filter_and_list_what_the_caller_reads() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let send = |method: &str, path: String, body: Option<serde_json::Value>, who: &str, only: Option<String>| {
+            let mut req = as_person(Request::builder().method(method).uri(path).body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap(), who);
+            if let Some(only) = only {
+                req.extensions_mut().insert(roll_auth::Reach(Arc::new(move |id: &str, _| id == only)));
+            }
+            let app = p.app.clone();
+            async move { call(&app, req).await }
+        };
+        let filters = format!("/v1/previews/projects/{project}/session-filters");
+        let save = |name: &str, filter: serde_json::Value| send("POST", filters.clone(), Some(serde_json::json!({ "name": name, "filter": filter })), "ada", None);
+        let (status, _, body) = save("Checkout errors", serde_json::json!({ "did": "visit:/checkout", "then": ["error"], "q": "pay" })).await;
+        assert_eq!(status, 201, "{body}");
+        let checkout = serde_json::from_str::<serde_json::Value>(&body).unwrap()["filter"]["id"].as_str().unwrap().to_string();
+        assert_eq!(save("Theirs", serde_json::json!({ "preview": p.other })).await.0, 201);
+        for (name, filter) in [("No did", serde_json::json!({ "then": ["error"] })), ("Nothing", serde_json::json!({})), ("", serde_json::json!({ "why": "rage" })), ("A session's", serde_json::json!({ "why": "rage", "events": [] }))] {
+            assert_eq!(save(name, filter.clone()).await.0, 400, "{name}: {filter}");
+        }
+        assert_eq!(save("Checkout errors", serde_json::json!({ "why": "rage" })).await.0, 409, "a name once");
+        let names = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["filters"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (status, _, body) = send("GET", filters.clone(), None, "ada", None).await;
+        assert!(status == 200 && names(&body) == ["Checkout errors", "Theirs"], "{body}");
+        assert!(body.contains(r#""then":["error"]"#) && body.contains(r#""by":"ada""#), "{body}");
+        let (_, _, body) = send("GET", filters.clone(), None, "ada", Some(p.id.clone())).await;
+        assert_eq!(names(&body), ["Checkout errors"], "not one naming a preview they don't read");
+        assert_eq!(send("GET", filters.clone(), None, "bob", None).await.0, 404);
+        assert_eq!(send("DELETE", format!("{filters}/{checkout}"), None, "ada", None).await.0, 204);
+        let (_, _, body) = send("GET", filters.clone(), None, "ada", None).await;
+        assert_eq!(names(&body), ["Theirs"]);
     }
 
     /// A kept session's link (`link`): roll's dashboard's previews page naming the session and
@@ -1225,10 +1283,10 @@ mod tests {
         let (_, _, body) = get(format!("/v1/previews/projects/{project}/sessions"), "ada").await;
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let link = listed["sessions"][0]["link"].as_str().unwrap().to_string();
-        assert_eq!(link, format!("https://roll.test/app/projects/{project}/previews?session={session}&of={}&at=1500", p.id), "at its first error");
+        assert_eq!(link, format!("https://roll.test/dashboard/projects/{project}/previews?session={session}&of={}&at=1500", p.id), "at its first error");
         let (_, _, body) = get(format!("/v1/previews/{}/sessions", p.id), "ada").await;
         let own: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(own["sessions"][0]["link"], format!("https://roll.test/app/projects/{project}/previews?session={session}&of={}", p.id));
+        assert_eq!(own["sessions"][0]["link"], format!("https://roll.test/dashboard/projects/{project}/previews?session={session}&of={}", p.id));
         // What the link opens: the session, by its preview, as the dashboard reads it.
         let url = url::Url::parse(&link).unwrap();
         let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();

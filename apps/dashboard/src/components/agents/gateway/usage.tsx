@@ -39,7 +39,7 @@ const SLOTS = ["var(--viz-1)", "var(--viz-2)", "var(--viz-3)", "var(--viz-4)"];
 const DAY = 86_400_000;
 
 /** A group's colour: by the group's own key, kept while the filters change the ranking. */
-function useColours(keys: readonly string[], scope: string) {
+export function useColours(keys: readonly string[], scope: string) {
   const seen = useRef(new Map<string, Map<string, string>>());
   let map = seen.current.get(scope);
   if (!map) seen.current.set(scope, (map = new Map()));
@@ -161,7 +161,22 @@ export function UsageCharts({ gw, upstreamName }: { gw: GatewayCommands; upstrea
 
 const fmtDay = (t: number, long = false) => new Date(t).toLocaleDateString([], long ? { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" } : { month: "short", day: "numeric", timeZone: "UTC" });
 
-function StackedColumns({ stack, metric, colour, name }: { stack: ReturnType<typeof stackUsage>; metric: UsageMetric; colour: (k: string) => string; name: (k: string) => string }) {
+export function StackedColumns({
+  stack,
+  metric,
+  colour,
+  name,
+  label = (t) => fmtDay(t),
+  long = (t) => fmtDay(t, true),
+}: {
+  stack: ReturnType<typeof stackUsage>;
+  metric: UsageMetric;
+  colour: (k: string) => string;
+  name: (k: string) => string;
+  /** A column's label under it (a day's date by default) and in its tooltip. */
+  label?: (t: number) => string;
+  long?: (t: number) => string;
+}) {
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(560);
   const [hover, setHover] = useState<number | null>(null);
@@ -192,7 +207,7 @@ function StackedColumns({ stack, metric, colour, name }: { stack: ReturnType<typ
     const i = Math.floor((clientX - r.left - left) / band);
     setHover(i >= 0 && i < n ? i : null);
   };
-  const summary = `${formatMetric(stack.totals.reduce((a, b) => a + b, 0), metric)} over ${n} days`;
+  const summary = `${formatMetric(stack.totals.reduce((a, b) => a + b, 0), metric)} over ${n} ${stack.at.length > 1 && stack.at[1] - stack.at[0] < 86_400_000 ? "hours" : "days"}`;
   return (
     <div ref={wrap} className="relative" onPointerMove={(e) => pick(e.clientX)} onPointerLeave={() => setHover(null)}>
       <svg width={width} height={H} role="img" aria-label={`Usage by day: ${summary}`} className="block overflow-visible">
@@ -214,7 +229,7 @@ function StackedColumns({ stack, metric, colour, name }: { stack: ReturnType<typ
               key={t}
               tabIndex={0}
               role="button"
-              aria-label={`${fmtDay(t, true)}: ${formatMetric(stack.totals[i], metric)}`}
+              aria-label={`${long(t)}: ${formatMetric(stack.totals[i], metric)}`}
               onFocus={() => setHover(i)}
               onBlur={() => setHover((h) => (h === i ? null : h))}
               className="outline-none"
@@ -239,7 +254,7 @@ function StackedColumns({ stack, metric, colour, name }: { stack: ReturnType<typ
         {stack.at.map((t, i) =>
           i % labelEvery === 0 || i === n - 1 ? (
             <text key={t} x={at(i)} y={H - 4} textAnchor="middle" className="fill-subtle text-[10.5px]">
-              {fmtDay(t)}
+              {label(t)}
             </text>
           ) : null,
         )}
@@ -250,7 +265,7 @@ function StackedColumns({ stack, metric, colour, name }: { stack: ReturnType<typ
           className="pointer-events-none absolute top-1 z-10 min-w-44 rounded-[10px] border border-outline bg-popover px-2.5 py-2 text-[12px] shadow-pop inset-shadow-highlight"
           style={{ left: Math.min(width - 190, Math.max(0, at(hover) + 12)) }}
         >
-          <p className="mb-1 text-[11px] text-subtle">{fmtDay(stack.at[hover], true)}</p>
+          <p className="mb-1 text-[11px] text-subtle">{long(stack.at[hover])}</p>
           <ul className="space-y-0.5">
             {[...stack.series].reverse().map((s) => (
               <li key={s.key} className="flex items-center gap-2">

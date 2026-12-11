@@ -8,9 +8,8 @@ import { formatUsd } from "@/lib/roll-api";
 import {
   canStart,
   canStop,
-  formatBreakdown,
+  formatAsleep,
   formatHourly,
-  formatRate,
   planLimitBilling,
   planLimitText,
   planLimitTransient,
@@ -138,6 +137,9 @@ export function useSandboxes(services: AgentsServices | undefined, owner: string
   );
 }
 
+const small = "inline-flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:bg-fg/[0.04] hover:text-fg disabled:opacity-40";
+const danger = "inline-flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2.5 text-[12px] text-danger transition-colors hover:bg-danger/10 disabled:opacity-40";
+
 const statusLabel: Record<Sandbox["status"], string> = {
   creating: "Starting up",
   starting: "Waking",
@@ -154,8 +156,12 @@ export function sandboxLabel(info: SandboxInfo): string {
 
 /** `$3.90`. */
 
-/** A sandbox machine's own panel: size, status, price, this month's usage, start/stop/delete. */
-export function SandboxPanel({ machine }: { machine: Machine }) {
+/**
+ * A sandbox machine's own panel: size, status, price, this month's usage. In its settings
+ * (`controls`) it has labelled Start, Stop and Delete too; on the canvas those are the card's ⋯
+ * (machine-actions.tsx).
+ */
+export function SandboxPanel({ machine, controls = false }: { machine: Machine; controls?: boolean }) {
   const { owner, services, sandboxes } = useAgents();
   const sb = sandboxes?.byMachine.get(machine.id);
   const info = machine.sandbox!;
@@ -184,22 +190,18 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
 
   const size = sb?.size;
   const hourly = sb?.hourly ?? info.hourly;
-  // Stopped or asleep it's billed only what its provider charges for its disk, if anything: that
-  // rate is the one it shows then.
-  const asleepCost = hourly && hourly.stopped.price_usd > 0 ? `${formatRate(hourly.stopped.price_usd)}/h` : null;
+  // Stopped or asleep it's billed only for its disk, if anything: that rate is the one it shows then.
+  const asleepCost = formatAsleep(hourly);
   const free = hourly?.running.price_usd === 0;
   const rate = status === "stopped" ? asleepCost : formatHourly(hourly);
   const rateTitle =
-    status === "stopped"
-      ? asleepCost && `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}`
-      : formatBreakdown(hourly, info.backend);
-  const tool = "grid size-6 place-items-center rounded-md hover:bg-panel-2 hover:text-fg disabled:opacity-40";
+    status === "stopped" ? asleepCost && `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}` : asleepCost ? `Running. Asleep, ${asleepCost} for its disk` : undefined;
   return (
     <div className="space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2" data-nodrag role="group" aria-label="Sandbox">
       <div className="flex items-center gap-2 text-[12px]">
         <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />
         {/* Running is the machine's "online": then the line is what's rented. */}
-        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && `${size.name}: ${size.cpu} vCPU, ${size.memory_gb} GB, ${size.disk_gb} GB disk, ${tierNote(size.tier)}`, used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
+        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
             ? "Starting…"
             : busy === "stop"
@@ -208,7 +210,7 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
                 ? "Deleting…"
                 : status === "running"
                   ? size
-                    ? `${size.tier === "vm" ? "VM · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
+                    ? `${size.tier === "vm" ? "Dedicated · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
                     : info.size
                   : sandboxLabel(info)}
         </span>
@@ -216,26 +218,9 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
         <span className="ml-auto shrink-0 font-mono text-[11px] text-muted" title={rateTitle || undefined}>
           {rate}
         </span>
-        {sb && services && status !== "deleting" && !confirm && (
-          <span className="-mr-1 flex shrink-0 items-center text-subtle">
-            {canStart(sb) && (
-              <button disabled={busy !== null} onClick={() => act("start", () => services.sandboxes.start(owner, sb.id))} className={tool} aria-label="Start" title={asleep ? "Wake it now" : "Start"}>
-                <Play className="size-3" />
-              </button>
-            )}
-            {canStop(sb) && (
-              <button disabled={busy !== null} onClick={() => act("stop", () => services.sandboxes.stop(owner, sb.id))} className={tool} aria-label="Stop" title={asleepCost ? `Stop (stopped, it's billed ${asleepCost} for its disk)` : "Stop (a stopped sandbox isn't billed)"}>
-                <Square className="size-3" />
-              </button>
-            )}
-            <button onClick={() => setConfirm(true)} className={tool} aria-label="Delete sandbox" title="Delete the sandbox">
-              <Trash2 className="size-3" />
-            </button>
-          </span>
-        )}
       </div>
-      {used && (
-        // This month's use: a detail (compact density hides it; the size's tooltip keeps it).
+      {used && used.running_hours >= 0.1 && (
+        // This month's use (once there's some to say): a detail (compact density hides it; the size's tooltip keeps it).
         <p data-detail data-line className="text-[11.5px] text-subtle">
           <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month
           {!(free && used.price_usd === 0) && (
@@ -253,14 +238,34 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
       )}
       {asleep && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
       {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
-      {confirm && sb && services && (
-        <div className="flex items-center gap-1 text-[11.5px]">
-          <button disabled={busy !== null} onClick={() => act("delete", () => services.sandboxes.remove(owner, sb.id))} className="rounded-md px-1.5 py-0.5 text-danger hover:bg-danger/10">
-            Delete it and its files
-          </button>
-          <button onClick={() => setConfirm(false)} className="p-0.5 text-subtle hover:text-fg" aria-label="Keep the sandbox">
-            <X className="size-3.5" />
-          </button>
+      {controls && sb && services && status !== "deleting" && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
+          {confirm ? (
+            <>
+              <button type="button" disabled={busy !== null} onClick={() => act("delete", () => services.sandboxes.remove(owner, sb.id))} className={`${danger} bg-danger/10`}>
+                <Trash2 className="size-3.5" /> Delete it and its disk
+              </button>
+              <button type="button" onClick={() => setConfirm(false)} className={small}>
+                <X className="size-3.5" /> Keep it
+              </button>
+            </>
+          ) : (
+            <>
+              {canStart(sb) && (
+                <button type="button" disabled={busy !== null} onClick={() => act("start", () => services.sandboxes.start(owner, sb.id))} className={small}>
+                  <Play className="size-3.5" /> {asleep ? "Wake it now" : "Start"}
+                </button>
+              )}
+              {canStop(sb) && (
+                <button type="button" disabled={busy !== null} onClick={() => act("stop", () => services.sandboxes.stop(owner, sb.id))} className={small} title={asleepCost ? `Stopped, it's billed ${asleepCost} for its disk` : "A stopped sandbox isn't billed"}>
+                  <Square className="size-3.5" /> Stop
+                </button>
+              )}
+              <button type="button" disabled={busy !== null} onClick={() => setConfirm(true)} className={danger}>
+                <Trash2 className="size-3.5" /> Delete sandbox
+              </button>
+            </>
+          )}
         </div>
       )}
       {error && <p className="text-[11.5px] text-danger">{error}</p>}

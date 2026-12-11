@@ -7,8 +7,8 @@
  * are listed so the two lists also cover every path the app answers at the top level.
  */
 export const RESERVED_NAMES = [
-  // Routes and files in src/routes and public/ today, and the app's own paths (`dashboard`, where the
-  // app lived before `/app`, stays taken).
+  // Routes and files in src/routes and public/ today, and the app's own paths (`app`, where the
+  // app lived before `/dashboard`, stays taken).
   "app",
   "dashboard",
   "icon.svg",

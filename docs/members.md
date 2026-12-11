@@ -10,7 +10,7 @@ for people sharing a project, each with a role. v1 takes option (a) of every ope
 Where v1 differs from the plan below: the roles' templates live in `crates/roll-auth/src/roles.rs`
 (not roll-access), so the workspace checks "nobody grants more than they hold" without depending on
 roll-access; roll-access builds the session grant from them (`Access::session_grant`). An invite's
-link is `<web>/app/invites?token=…` (no new top-level route).
+link is `<web>/dashboard/invites?token=…` (no new top-level route).
 
 The one rule behind the whole design: **a member's session becomes a roll-access grant**. The
 grant is built from the member's role, on every request, and it goes through the one evaluator
@@ -256,7 +256,7 @@ What this means for members:
 1. A project admin or owner invites an email with a role (and `environments`):
    `POST …/projects/{id}/invites`. This needs `admin` on the project's workspace resource, and the
    role must be covered by the inviter's own grant. roll mails a link
-   `<web>/app/invites?token=rlv_…` (checksummed, so leak scanning knows it; the page takes it
+   `<web>/dashboard/invites?token=rlv_…` (checksummed, so leak scanning knows it; the page takes it
    out of the address bar). The token is shown once, stored hashed, and expires after 7 days.
 2. An address without a roll account also needs an account. The default (D5) is that the invite
    waits for an operator or admin, because roll accounts are invite-only (docs/accounts.md). Once
@@ -405,14 +405,14 @@ All are under `/v1/workspace`, and each has a catalogue row (`crates/roll-access
 
 ### Dashboard
 
-- **Members** is a tab on `/app/projects/$id`, with a table of handle, role, environments,
+- **Members** is a tab on `/dashboard/projects/$id`, with a table of handle, role, environments,
   added by and when:
   - Invite opens a sheet with an email, a role, and environments (for a developer).
   - A row's menu offers change role, remove, and, for yourself, leave.
   - Pending invites are listed under the table, with revoke.
   - Controls a member can't use are hidden, read from `GET /roles` and the caller's role, never
     guessed. The server decides anyway.
-- **Invites** (`/app/invites`) is where a signed-in person accepts or declines. Home shows a
+- **Invites** (`/dashboard/invites`) is where a signed-in person accepts or declines. Home shows a
   badge while one waits.
 - The project sidebar shows each shared project with its namespace handle. On the canvas, a
   resource without trust shows "not trusted here".
@@ -523,7 +523,7 @@ Not yet:
 - one link that makes an account and accepts (D5's waiting invite: an address without an account
   waits until roll's operator or an admin makes it, then the same link works);
 - the namespace handle beside a shared project's name in the sidebar, the "not trusted here" mark
-  on the canvas, Home's invites badge;
+  on the canvas;
 - the two-node test (`crates/roll-secrets/tests/nodes.rs`): every check reads the shared databases
   on each request, so nothing is held per node.
 

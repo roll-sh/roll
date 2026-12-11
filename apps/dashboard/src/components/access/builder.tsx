@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Hand } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useId, useState } from "react";
 import {
   accessApi,
   ACTION_HELP,
@@ -515,6 +515,7 @@ function Parts({ product, of, chosen, toggle }: { product: string; of: { id: str
  */
 function Values({ of, tool, arg, chosen, toggle }: { of: { id: string; name: string }; tool: string; arg: string; chosen: string[]; toggle: (id: string) => void }) {
   const [text, setText] = useState("");
+  const problemId = useId();
   const prefix = `${of.id}/${tool}:`;
   const mine = chosen.filter((c) => c.startsWith(prefix));
   const value = text.trim();
@@ -537,8 +538,8 @@ function Values({ of, tool, arg, chosen, toggle }: { of: { id: string; name: str
           {c.slice(prefix.length)} ×
         </button>
       ))}
-      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="acme/site or acme/*" className={`${input} h-7 w-44 font-mono text-[11px]`} aria-label={`${of.name} ${tool} ${arg} values`} aria-invalid={Boolean(problem)} spellCheck={false} autoComplete="off" />
-      {problem && <span className="text-[11px] text-danger">{problem}</span>}
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="acme/site or acme/*" className={`${input} h-7 w-44 font-mono text-[11px]`} aria-label={`${of.name} ${tool} ${arg} values`} aria-invalid={Boolean(problem)} aria-describedby={problem ? problemId : undefined} spellCheck={false} autoComplete="off" />
+      {problem && <span id={problemId} className="text-[11px] text-danger">{problem}</span>}
     </form>
   );
 }

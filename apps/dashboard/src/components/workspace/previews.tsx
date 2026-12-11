@@ -31,7 +31,7 @@ export function resourceNames(project: WorkspaceProject, inventory: Map<string, 
 }
 
 /**
- * `/app/projects/$id/previews`: the project's previews (a copy of the project per change),
+ * `/dashboard/projects/$id/previews`: the project's previews (a copy of the project per change),
  * what they cost, the rules that make them, and a preview of any branch.
  */
 export function ProjectPreviews({
@@ -40,6 +40,7 @@ export function ProjectPreviews({
   open: initial,
   go,
   notes: notesFirst,
+  show: showFirst,
   feedback,
   resolve,
   reviewPage,
@@ -53,6 +54,8 @@ export function ProjectPreviews({
   go?: string;
   /** Open on the project's notes rather than its previews (`?view=notes`). */
   notes?: boolean;
+  /** The list's filter to open on (`?show=you`: Home's "previews need you"). */
+  show?: PreviewShow;
   /** A note from a preview page's feedback button, for the preview `open` names. */
   feedback?: PreviewFeedback;
   /** A note a preview page's Resolve names (its review id), for the preview `open` names. */
@@ -70,7 +73,7 @@ export function ProjectPreviews({
   useWarm(SHEET, !!list);
   const [openId, setOpenId] = useState<string | null>(initial ?? null);
   const [text, setText] = useState("");
-  const [show, setShow] = useState<PreviewShow>("all");
+  const [show, setShow] = useState<PreviewShow>(showFirst ?? "all");
   // The project's open notes in the list's place, and the one whose thread the sheet shows.
   const [inNotes, setInNotes] = useState(!!notesFirst);
   // The project's kept sessions in the list's place (as its notes are).

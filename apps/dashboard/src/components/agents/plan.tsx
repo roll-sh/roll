@@ -8,6 +8,7 @@
  * `lib/agents-plan.ts`.
  */
 
+import { copyOrSay } from "@/lib/notice";
 import { Check, ChevronDown, Copy, Download, FileDown, ListChecks, MoreHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Machine, Thread } from "@/lib/agents-api";
@@ -57,7 +58,7 @@ export function PlanCard({ text, running, onSave }: { text: string; running: boo
           <MenuPopup align="end" className="w-52">
             <MenuItem
               onClick={() => {
-                void copyPlain(text).catch(() => {});
+                void copyOrSay(text);
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}

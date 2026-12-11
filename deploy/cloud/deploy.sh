@@ -59,6 +59,20 @@ SWAP_TIMEOUT=${SWAP_TIMEOUT:-300}
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
+# Runs a command (args after $2) for at most $1 seconds, then fails it with status 124 and says so,
+# naming it by $2. For calls to the registry, BuildKit and S3 that can stop answering: one did after
+# ea4ccfec4's fetch image was pushed (2026-12-10, 18:04 UTC) and held the build until the step's
+# 75-minute limit, with nothing in the log. GNU timeout (gtimeout on macOS); without it, unbounded.
+bounded() {
+  local secs=$1 what=$2 t rc=0
+  shift 2
+  t=$(command -v timeout || command -v gtimeout || true)
+  [ -n "$t" ] || { "$@"; return; }
+  "$t" -k 30 "$secs" "$@" || rc=$?
+  (( rc != 124 && rc != 137 )) || log "$what: no answer in ${secs}s, stopped"
+  return "$rc"
+}
+
 # ── the stack's outputs ──
 outputs() {
   [ -n "${CLUSTER:-}" ] && return 0
@@ -113,7 +127,7 @@ upload_assets() {
   local tag=$1 tmp name n=0
   tmp=$(mktemp -d)
   printf 'FROM %s AS image\nFROM scratch\nCOPY --from=image /opt/roll/dashboard/dist/client/assets /assets\nCOPY --from=image /opt/roll/dashboard/builds /builds\n' "$REPO:$tag" |
-    docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
+    bounded 600 "$tag's dashboard assets: exporting $REPO:$tag" docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
   mkdir -p "$tmp/own"
   if [ -s "$tmp/image/builds/$tag" ]; then
     while IFS= read -r name; do
@@ -185,8 +199,8 @@ tag_of() { local image; image=$(image_of "$1"); echo "${image##*:}"; }
 # Image tag $1's environment (its config's Env, as JSON).
 image_env() {
   local out
-  out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
-    { ecr_login && out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
+  out=$(bounded 120 "inspecting $REPO:$1" docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
+    { ecr_login && out=$(bounded 120 "inspecting $REPO:$1" docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
   jq -c '(if .config then . else (.["linux/arm64"] // (to_entries[0].value)) end).config.Env // []' <<<"$out"
 }
 
@@ -256,7 +270,7 @@ ensure_release() {
     'COPY --from=image /usr/local/bin/rolld /usr/local/bin/roll-cloud-entrypoint /usr/local/bin/roll-health /usr/local/bin/node /bin/' \
     'COPY --from=image /var/lib/dpkg/status /etc/roll/rds-global-bundle.pem /base/' \
     'COPY --from=image /opt/roll/dashboard /dashboard' |
-    docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
+    bounded 600 "release of $tag: exporting $REPO:$image" docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
   [ -s "$tmp/image/bin/rolld" ] && [ -s "$tmp/image/dashboard/server.mjs" ] || return 1
   protocol=$(LC_ALL=C grep -aoE 'roll-swap-protocol-[0-9]+' "$tmp/image/bin/rolld" | head -n1 || true)
   made=$(jq -r 'map(select(startswith("ROLL_COMMITTED_AT=")))[0] // "" | sub("^ROLL_COMMITTED_AT="; "")' <<<"$env")
@@ -270,10 +284,10 @@ ensure_release() {
     --arg rolld "$(sha256 "$tmp/rolld" | cut -d' ' -f1)" --arg dashboard "$(sha256 "$tmp/dashboard.tar.gz" | cut -d' ' -f1)" \
     '{tag: $tag, committed_at: $made, protocol: $protocol, base: $base, files: {rolld: $rolld, "dashboard.tar.gz": $dashboard}}') || return 1
   if [ -n "$protocol" ]; then
-    aws s3 cp --only-show-errors "$tmp/rolld" "s3://$BUCKET/$RELEASES_PREFIX$tag/rolld" || return 1
-    aws s3 cp --only-show-errors "$tmp/dashboard.tar.gz" "s3://$BUCKET/$RELEASES_PREFIX$tag/dashboard.tar.gz" || return 1
+    bounded 600 "release of $tag: uploading rolld" aws s3 cp --only-show-errors "$tmp/rolld" "s3://$BUCKET/$RELEASES_PREFIX$tag/rolld" || return 1
+    bounded 600 "release of $tag: uploading dashboard.tar.gz" aws s3 cp --only-show-errors "$tmp/dashboard.tar.gz" "s3://$BUCKET/$RELEASES_PREFIX$tag/dashboard.tar.gz" || return 1
   fi
-  printf '%s' "$manifest" | aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" || return 1
+  printf '%s' "$manifest" | bounded 120 "release of $tag: its manifest" aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" || return 1
   rm -rf "$tmp"
   log "release $tag in s3://$BUCKET/$RELEASES_PREFIX$tag/ (protocol ${protocol:-none})"
   printf '%s\n' "$manifest"
@@ -775,6 +789,37 @@ unhealthy_hosts() {
 }
 
 # Registers task definition $1 again with every container on image $2; prints the new ARN.
+# Task definition $1 as it would be registered, without its image: what a deploy doesn't change.
+# Nothing for a revision that's no longer ACTIVE (one a stack rollback took back).
+def_shape() {
+  aws ecs describe-task-definition --task-definition "$1" --output json | jq -S '
+    .taskDefinition
+    | select(.status == "ACTIVE")
+    | .containerDefinitions |= map(del(.image))
+    | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+          .registeredAt, .registeredBy, .deregisteredAt)'
+}
+
+# What the next revision is made from, for a service running $1: the newest revision of its family
+# after $1 that differs from it in more than the image (the stack registered it: a stack update),
+# else $1. Newer ones that only changed the image (deploys that failed after registering) don't
+# count. At most the 20 newest are read.
+base_def() {
+  local family newest n mine theirs
+  family=$(basename "${1%:*}")
+  newest=$(aws ecs describe-task-definition --task-definition "$family" --query 'taskDefinition.revision' --output text 2>/dev/null) || { echo "$1"; return; }
+  [[ "$newest" =~ ^[0-9]+$ ]] || { echo "$1"; return; }
+  mine=$(def_shape "$1") && [ -n "$mine" ] || { echo "$1"; return; }
+  for (( n = newest; n > ${1##*:} && n > newest - 20; n-- )); do
+    theirs=$(def_shape "$family:$n" 2>/dev/null) && [ -n "$theirs" ] || continue
+    if [ "$theirs" != "$mine" ]; then
+      echo "${1%:*}:$n"
+      return
+    fi
+  done
+  echo "$1"
+}
+
 register_with_image() {
   aws ecs describe-task-definition --task-definition "$1" --include TAGS --output json |
     jq --arg image "$2" '
@@ -823,10 +868,18 @@ cmd_deploy() {
   [ "$(jq -r '.desiredCount' <<<"$s")" -gt 0 ] || die "$SERVICE runs no nodes: bootstrap the stack first (deploy/cloud/README.md)"
   [ "$(jq '.deployments | length' <<<"$s")" = 1 ] || die "$SERVICE has a deployment in progress"
   [ "$(service "$CANARY" | jq -r '.desiredCount')" = 0 ] || die "$CANARY is running: another deploy, or one that didn't clean up (deploy.sh rollback)"
+  # The revision the next one is made from: the family's newest when that's newer than the tasks'
+  # and differs from it in more than the image (a stack update's that never reached the tasks), else
+  # the tasks' own. A swap never registers a revision, so without this the stack's changes (its
+  # environment, secrets, roles) wait for a stack update's own roll, which a rollback can undo.
+  local base stale=""
+  base=$(base_def "$(jq -r '.taskDefinition' <<<"$s")")
+  [ "$base" = "$(jq -r '.taskDefinition' <<<"$s")" ] ||
+    stale="the tasks run $(jq -r '.taskDefinition | split("/")[-1]' <<<"$s"), but the newer ${base##*/} differs (a stack update that didn't reach them): tasks made from it replace them"
   # The secrets filled in after creation that the nodes read: an OAuth client's only once its
   # sign-in is on (its client id parameter set).
   local secret used
-  used=$(aws ecs describe-task-definition --task-definition "$(jq -r '.taskDefinition' <<<"$s")" --output json |
+  used=$(aws ecs describe-task-definition --task-definition "$base" --output json |
     jq -r '[.taskDefinition.containerDefinitions[].secrets[]?.valueFrom] | join(",")')
   for secret in ${SUPPLIED//,/ }; do
     [[ ",$used," == *",$secret,"* ]] || continue
@@ -848,6 +901,7 @@ cmd_deploy() {
     # served, and takes the rest away.
     mkdir -p "$(dirname "$STATE")"
     printf '%s\n' "$prev" >"$STATE"
+  rm -f "$STATE.ours"
     jq -nc --arg i "$(td_build "$prev")" --arg s "$live" '{image: $i, serve: $s}' >"$STATE.release"
     die "fleet/release.json starts $(jq -r '.next // "a build"' <<<"$rec") beside $live: another deploy, or one that didn't clean up (deploy.sh rollback puts $live back)"
   fi
@@ -893,6 +947,13 @@ cmd_deploy() {
       [ "$(jq -r '.runningCount' <<<"$s")" -ge "$(jq -r '.desiredCount' <<<"$s")" ] ||
         current="$SERVICE is starting nodes: $(jq -r '"\(.runningCount) of \(.desiredCount) running"' <<<"$s")"
     fi
+    # A stack update rolls the service itself: never beside one (31692c858's swap and rollback
+    # ran into one on 2026-12-10). Pause deploys for an update all the same (README, "Stack updates").
+    if [ -z "$current" ]; then
+      local stack_status
+      stack_status=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text)
+      [[ "$stack_status" != *_IN_PROGRESS ]] || current="the stack is $stack_status"
+    fi
     [ -n "$current" ] || break
     if (( waited >= ALARM_WAIT )); then
       # Nothing was deployed: say why it isn't clear (the issue a failure opens carries it).
@@ -913,6 +974,7 @@ cmd_deploy() {
   # served (the record, when their supervisors read one).
   mkdir -p "$(dirname "$STATE")"
   printf '%s\n' "$prev" >"$STATE"
+  rm -f "$STATE.ours"
   if swaps_on "$prev"; then
     # What the tasks' image serves, whatever the record said (another image's, after a rollback
     # to an older revision).
@@ -927,7 +989,9 @@ cmd_deploy() {
   trap 'exit 130' INT TERM
 
   local why rc=0
-  if why=$(swap_blocker "$prev" "$tag"); then
+  if [ -n "$stale" ]; then
+    log "replacing tasks: $stale"
+  elif why=$(swap_blocker "$prev" "$tag"); then
     log "replacing tasks: $why"
   else
     deploy_swap "$prev" "$want" || rc=$?
@@ -948,8 +1012,10 @@ cmd_deploy() {
   fi
 
   local next
-  next=$(register_with_image "$prev" "$image")
-  log "registered $next ($image), replacing $prev"
+  next=$(register_with_image "$base" "$image")
+  # What this deploy puts on the service, so that its rollback moves only that back.
+  printf '%s\n' "$next" >>"$STATE.ours"
+  log "registered $next ($image, from $base), replacing $prev"
   if swaps_on "$prev"; then
     protect_images "$next" "$prev" || log "couldn't tag the images the fleet needs live-"
   fi
@@ -1065,7 +1131,15 @@ cmd_rollback() {
   fi
   log "rollback: $CANARY → 0"
   aws ecs update-service --cluster "$CLUSTER" --service "$CANARY" --desired-count 0 >/dev/null || log "rollback: couldn't scale $CANARY to 0"
-  if [ "$(task_def_of "$SERVICE")" != "$prev" ]; then
+  local cur
+  cur=$(task_def_of "$SERVICE")
+  if [ "$cur" != "$prev" ] && [ "$prev" = "$(cat "$STATE" 2>/dev/null)" ] && ! grep -qxF "$cur" "$STATE.ours" 2>/dev/null; then
+    # The last deploy's rollback undoes only what it did: it never put $cur on the service (a swap
+    # puts none), so someone else did, a stack update most likely. Putting $prev back over a stack
+    # update brought back what the update took away: on 2026-12-10 its execution role could no
+    # longer read the agent37 secret $prev still named, and no node of $prev could start.
+    log "rollback: $SERVICE runs $cur, which this deploy didn't put there (a stack update meanwhile?): leaving it"
+  elif [ "$cur" != "$prev" ]; then
     log "rollback: $SERVICE → $prev"
     aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition "$prev" >/dev/null
     wait_rolled_out "$SERVICE" "$prev" $(( NODE_TIMEOUT * 4 ))

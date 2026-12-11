@@ -13,7 +13,7 @@
  */
 
 import { resolveColor } from "@roll/brand";
-import { clampZoom, zoomAt, type Point, type Rect, type Size, type View } from "@/lib/agents-layout";
+import { clampZoom, linkCurve, zoomAt, type Point, type Rect, type Size, type View } from "@/lib/agents-layout";
 
 type RGB = [number, number, number];
 
@@ -35,6 +35,19 @@ export interface SceneEdge {
   points?: readonly Point[];
   /** A colour token (`--id-teal`): the project's or machine's colour it's drawn in when it isn't busy. */
   tint?: string;
+}
+
+/**
+ * A machine's connection to a way it reaches models (`lib/agents-access.ts`): a hairline curve
+ * from the machine's port to the access card (`uses`), the accent and dashed only while it's on
+ * its way or going (`pending`, `leaving`), red and dashed when it failed; a host's is dotted.
+ */
+export interface SceneLink {
+  key: string;
+  from: string;
+  to: string;
+  kind: "uses" | "hosts";
+  state: "on" | "pending" | "leaving" | "failed";
 }
 
 export interface EngineOptions {
@@ -139,6 +152,9 @@ export class CanvasEngine {
   private shownSize = new Map<string, Size>();
   private meta = new Map<string, SceneMeta>();
   private edges: SceneEdge[] = [];
+  private links: readonly SceneLink[] = [];
+  /** The link under the pointer (or the one being disconnected): drawn firmer. */
+  private hoverLink: string | null = null;
   /**
    * Edges to a card that left the graph: drawn where it was, fading out with it (`CARD_OUT`,
    * 160 ms ease-in), then dropped; they vanished at once while the card faded. `gone` is where
@@ -153,6 +169,7 @@ export class CanvasEngine {
   private ink: RGB = [126, 130, 139];
   private line: RGB = [46, 48, 53];
   private accent: RGB = [76, 141, 255];
+  private danger: RGB = [229, 72, 77];
   /** The canvas itself: what a port's centre is punched out with. */
   private ground: RGB = [13, 14, 16];
   /** Identity tokens resolved once per theme (`refreshColors` clears them). */
@@ -282,6 +299,7 @@ export class CanvasEngine {
     this.ink = resolveColor(cssVar(c, "--dot", "#7e828b"));
     this.line = resolveColor(cssVar(c, "--edge", "#2e3035"));
     this.accent = resolveColor(cssVar(c, "--accent", "#4c8dff"));
+    this.danger = resolveColor(cssVar(c, "--danger", "#e5484d"));
     this.ground = resolveColor(cssVar(c, "--canvas", "#0d0e10"));
     this.tints.clear();
     const lum = (0.2126 * this.ground[0] + 0.7152 * this.ground[1] + 0.0722 * this.ground[2]) / 255;
@@ -357,6 +375,19 @@ export class CanvasEngine {
     this.meta = new Map(meta);
     this.edges = edges;
     this.anyBusy = [...meta.values()].some((m) => m.busy);
+    this.kick();
+  }
+
+  /** The connections between machines and access cards (drawn under the cards, following them as they ease). */
+  setLinks(links: readonly SceneLink[]) {
+    this.links = links;
+    this.kick();
+  }
+
+  /** Draw one link firmer (the pointer is on it), or none. */
+  setHoverLink(key: string | null) {
+    if (this.hoverLink === key) return;
+    this.hoverLink = key;
     this.kick();
   }
 
@@ -864,6 +895,42 @@ export class CanvasEngine {
 
     const scr = (p: Point) => ({ x: p.x * k + vx, y: p.y * k + vy });
     const phase = (t / PULSE_S) % 1;
+
+    // Connections to model access: a curve from the machine's port into the access card, under
+    // everything else, calm: a hairline in the edges' colour; the accent only while it's busy.
+    for (const l of this.links) {
+      const a = this.cur.get(l.from);
+      const b = this.cur.get(l.to);
+      const sa = this.shownSize.get(l.from) ?? this.size.get(l.from);
+      const sb = this.shownSize.get(l.to) ?? this.size.get(l.to);
+      if (!a || !b || !sa || !sb) continue;
+      const c = linkCurve(a, sa, b, sb).map(scr);
+      const xs = c.map((p) => p.x);
+      const ys = c.map((p) => p.y);
+      if (Math.max(...xs) < -8 || Math.max(...ys) < -8 || Math.min(...xs) > this.w + 8 || Math.min(...ys) > this.h + 8) continue;
+      const hot = l.key === this.hoverLink;
+      if (l.kind === "hosts") {
+        ctx.strokeStyle = rgba(this.ink, hot ? 0.8 : 0.5);
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([1.5, 4]);
+      } else {
+        if (l.state === "on") {
+          ctx.strokeStyle = hot ? rgba(this.ink, 0.8) : rgba(this.line, 1);
+          ctx.lineWidth = hot ? 1.5 : 1.25;
+          ctx.setLineDash([]);
+        } else {
+          const color = l.state === "failed" ? this.danger : this.accent;
+          ctx.strokeStyle = rgba(color, l.state === "leaving" ? 0.25 : hot ? 0.85 : 0.6);
+          ctx.lineWidth = hot ? 1.5 : 1.25;
+          ctx.setLineDash([4, 4]);
+        }
+      }
+      ctx.beginPath();
+      ctx.moveTo(c[0].x, c[0].y);
+      ctx.bezierCurveTo(c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // Edges, as the layout routed them (`routeEdges`). A parent's lines are one path stroked once, so
     // a trunk its children share is one line, not a stack of translucent ones; a busy child's last

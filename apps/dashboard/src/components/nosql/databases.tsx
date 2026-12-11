@@ -17,7 +17,7 @@ import {
   type NosqlInfo,
 } from "@/lib/nosql-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, StaleNote, Stats, AdminsOnly, adminsOnly } from "../ui";
 import {
   DialectBadge,
   Expiry,
@@ -31,12 +31,13 @@ import {
   useAction,
   type NosqlSettings,
 } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 /** Poll the control plane: nosql info and every database (neither wakes a database). */
 function useNosqlList() {
   const [info, setInfo] = useState<NosqlInfo | null>(null);
   const [dbs, setDbs] = useState<NosqlDb[] | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -44,24 +45,12 @@ function useNosqlList() {
       setInfo(i);
       setDbs(d);
       setOffline(false);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   return { info, dbs, offline, refresh };
 }
@@ -76,7 +65,7 @@ export function NosqlDatabases() {
     <AppShell
       crumb="NoSQL"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline || !info} className={primary}>
           <Plus className="size-3.5" /> New database
         </button>
       }
@@ -106,14 +95,15 @@ export function NosqlDatabases() {
             const d = await run("create", () => nosqlApi.create(req));
             if (d) {
               setCreating(false);
-              navigate({ href: `/app/nosql/${d.id}` });
+              navigate({ href: `/dashboard/nosql/${d.id}` });
             }
           }}
         />
       )}
 
+      {offline && dbs !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && dbs === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="NoSQL" /> : <Offline />
       ) : dbs === null || info === null ? (
         <Connecting shape="list" />
       ) : dbs.length === 0 ? (
@@ -184,7 +174,7 @@ function DatabaseList({
           return (
             <li key={d.id} className="rise group relative border-b border-line last:border-0">
               <Link
-                href={`/app/nosql/${d.id}`}
+                href={`/dashboard/nosql/${d.id}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1.6fr)_minmax(0,1fr)_auto]"
               >
                 <NosqlStateDot state={d.state} />

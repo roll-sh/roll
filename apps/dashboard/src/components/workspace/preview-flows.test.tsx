@@ -1,12 +1,12 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
-import { previewsApi, type PreviewFlow } from "@/lib/previews-api";
+import { previewsApi, type Preview, type PreviewFlow } from "@/lib/previews-api";
 import { FlowResults, Flows, MakeFlow } from "./preview-flows";
 
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
-  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), flow: vi.fn(), updateFlow: vi.fn() } };
+  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), flow: vi.fn(), updateFlow: vi.fn(), get: vi.fn() } };
 });
 
 const SESSION = `pvs_${"a".repeat(24)}`;
@@ -88,6 +88,36 @@ it("shows where a flow failed, and adds a check after a step", async () => {
   expect(previewsApi.updateFlow).toHaveBeenCalledWith("prj_1", "pvf_1", { steps: [{ click: "#add" }, { path: "/orders" }, "shot"], version: 1 });
 });
 
+/** "Export as Playwright test" in an opened flow saves `<name>.spec.ts` with the address of the
+ * service it was recorded on and that service's sign-in first; the value its editor reads in the
+ * clear isn't in the file, only the variable it's read from. */
+it("exports a flow as a Playwright test without its given value", async () => {
+  const given = { ...flow, to_give: 0, from: { ...flow.from, service: "admin" }, steps: [{ click: "#add" }, { type: [EMAIL, "ada@example.com"] }, "shot"] as PreviewFlow["steps"] };
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [{ ...given, steps: [{ click: "#add" }, { type: [EMAIL, { set: true }] }, "shot"] }], log: [] });
+  vi.mocked(previewsApi.flow).mockResolvedValue({ flow: given });
+  vi.mocked(previewsApi.get).mockResolvedValue({ services: [{ name: "web", url: "https://web.pv.example" }, { name: "admin", url: "https://admin.pv.example", share_url: "https://admin.pv.example/?t=secret-token" }] } as Preview);
+  const saved: Blob[] = [];
+  const createObjectURL = vi.fn((b: Blob) => (saved.push(b), "blob:spec"));
+  Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() });
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const signIns = { login: { page: "/login", steps: [{ click: "#web-only" }] }, logins: { admin: { page: "/admin/login", steps: [{ type: ["#password", "$ADMIN_PASSWORD"] as [string, string] }] } } };
+  render(<Flows projectId="prj_1" signIns={signIns} />);
+  await userEvent.click(await screen.findByRole("button", { name: /checkout/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "Export as Playwright test" }));
+  await vi.waitFor(() => expect(click).toHaveBeenCalled());
+  expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("checkout.spec.ts");
+  const spec = await saved[0].text();
+  expect(previewsApi.get).toHaveBeenCalledWith("pv_1");
+  expect(spec).toContain('process.env.BASE_URL ?? "https://admin.pv.example"');
+  expect(spec).not.toContain("secret-token");
+  expect(spec).toContain('await page.goto(new URL("/admin/login", BASE_URL).href);');
+  expect(spec).toContain("fill(process.env.ADMIN_PASSWORD");
+  expect(spec).not.toContain("#web-only");
+  expect(spec).toContain("fill(process.env.CHECKOUT_EMAIL");
+  expect(spec).not.toContain("ada@example.com");
+  click.mockRestore();
+});
+
 /** A change's flows say which failed (the change's, red), in which engine when not Chromium,
  * which fail the same way on main (broken there, holding nothing) and which passed only on a
  * second try (flaky, holding nothing); all passing says nothing. */
@@ -114,6 +144,22 @@ it("tells a change's failed flow from one broken on main", () => {
   expect(lines[5]).toHaveTextContent("checkout flow in Firefox failed at step 1: click #add: nothing matched");
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
+  // One that stops at a sign-in on main too needs one, on its service; one in quarantine in an
+  // engine says so and why; an engine that didn't run this push says which and why.
+  rerender(
+    <FlowResults
+      branch="main"
+      missed={[{ engine: "webkit", why: "out_of_time" }]}
+      flows={[
+        { name: "users", state: "needs_sign_in", step: 1, why: "click #users: nothing matched", sign_in: "admin" },
+        { name: "cart", engine: "firefox", state: "failed", step: 2, why: "click #pay: nothing matched", quarantined: { flaky: 3, runs: 8 } },
+      ]}
+    />,
+  );
+  const said = screen.getAllByRole("listitem");
+  expect(said[0]).toHaveTextContent("Flows not replayed in WebKit at this push: the flows' 10 minutes ran out first. Nothing waits on it.");
+  expect(said[1]).toHaveTextContent("users flow stops at a sign-in on main too (step 1: click #users: nothing matched): admin has no sign-in for its flows");
+  expect(said[2]).toHaveTextContent("cart flow in Firefox failed at step 2: click #pay: nothing matched (in quarantine in Firefox: flaky in 3 of main's last 8 runs, so it holds nothing");
   // A flow not replayed at this head is said, though it passed: whose result it keeps.
   rerender(<FlowResults branch="main" flows={[{ name: "signup", engine: "webkit-phone", state: "passed", kept_from: "cs_abcdef123" }]} />);
   expect(screen.getByRole("listitem")).toHaveTextContent("signup flow in WebKit at a phone's size passed at cs_abcd, not replayed since: nothing its run starts from changed");

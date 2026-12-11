@@ -17,11 +17,12 @@ import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
 import { EndpointSelect, MEANS, Preview } from "./credential-picker";
 import { readOwnerContext } from "./owner-context";
-import { CreatePool, PoolView, POOL_TERMS } from "./pool";
+import { CreatePool, PoolView } from "./pool";
+import { POOL_TERMS } from "./pool-rent";
 
 import type { OwnerTab } from "@/lib/bots-tabs";
 
-const settingsHref = (owner: string, tab?: OwnerTab) => `/app/bots/settings?owner=${encodeURIComponent(owner)}${tab && tab !== "pay" ? `&tab=${tab}` : ""}`;
+const settingsHref = (owner: string, tab?: OwnerTab) => `/dashboard/bots/settings?owner=${encodeURIComponent(owner)}${tab && tab !== "pay" ? `&tab=${tab}` : ""}`;
 
 /** A turn of an org's bot left on "Inherit": what the owner's choices come to, decided the way a turn is. */
 const INHERITING: BotForCredential = { handle: "bot", state: "active", personal: false, owner_user: null, credential: "inherit", endpoint_id: null, teammates: "ask_owner", provider: "claude", estop: false };

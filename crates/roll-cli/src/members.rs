@@ -265,8 +265,8 @@ fn invites_page(api: &Api, token: Option<&str>) -> String {
     let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
     let web = web.trim_end_matches('/');
     match token {
-        Some(t) => format!("{web}/app/invites?token={t}"),
-        None => format!("{web}/app/invites"),
+        Some(t) => format!("{web}/dashboard/invites?token={t}"),
+        None => format!("{web}/dashboard/invites"),
     }
 }
 
@@ -440,7 +440,7 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
             if let Some(e) = &env {
                 q.append_pair("env", e);
             }
-            let url = format!("{}/app/projects/{p}/members?{}", web(api), q.finish());
+            let url = format!("{}/dashboard/projects/{p}/members?{}", web(api), q.finish());
             let started = chrono::Utc::now().timestamp_millis() - 5_000;
             if as_json && !wait {
                 println!("{}", json!({ "url": url }));

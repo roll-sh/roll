@@ -586,7 +586,7 @@ impl Accounts {
     /// signed-in person's account instead, through the connection for their own email).
     pub(crate) async fn sso_start(self: &Arc<Self>, email: &str, invite: Option<&str>, return_to: Option<&str>, link_user: Option<String>) -> Result<crate::oauth::Started> {
         let (email, invite) = (email.to_string(), invite.map(str::to_string));
-        let return_to = crate::oauth::safe_return(return_to, if link_user.is_some() { "/app/account" } else { "/app" });
+        let return_to = crate::oauth::safe_return(return_to, if link_user.is_some() { "/dashboard/account" } else { "/dashboard" });
         let (conn, invite_id, email) = blocking(self, move |a| {
             let email = match &link_user {
                 Some(u) => a.user(u)?.email,

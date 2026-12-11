@@ -6,7 +6,8 @@
     "Records apply.mjs creates carry `comment` (it names the region, so two regions' files never touch each other's records); it only ever changes or deletes those. Any other record in the way is a conflict: reported, never overwritten.",
     "type 'origin' is the region's NLB: a CNAME to its DNS name, or one A record per Elastic IP.",
     "*.roll.site also covers chg-<id>.roll.site (previews): the CDN Worker hands chg-* hosts to the origin untouched (ROLL_PASS_HOSTS in apps/cdn-worker/wrangler.toml). Every other <bucket>.roll.site is the bucket (ROLL_BUCKET_DOMAIN), and roll.site itself serves buckets by path (roll.site/<bucket>/<key>); bucket names starting chg- are reserved.",
-    "s3.{region}.roll.site and *.s3.{region}.roll.site are DNS only, so the Worker never runs there (a more specific record wins over the wildcard)."
+    "s3.{region}.roll.site and *.s3.{region}.roll.site are DNS only, so the Worker never runs there (a more specific record wins over the wildcard).",
+    "gateway.roll.sh and *.gateway.roll.sh (owners' model gateways' public addresses, docs/code/gateway.md 'The public address') are DNS only, so streams and 32 MiB bodies reach the edge as they are."
   ],
   "region": "us-east-1",
   "comment": "managed by roll: deploy/cloud/cloudflare ({region})",
@@ -33,6 +34,8 @@
         { "name": "roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": true },
         { "name": "api.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": true },
         { "name": "git.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
+        { "name": "gateway.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
+        { "name": "*.gateway.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "*.pg.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "*.redis.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "*.kafka.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },

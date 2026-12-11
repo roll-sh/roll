@@ -70,7 +70,7 @@ export function ProjectDrift({ project, services }: { project: WorkspaceProject;
       {drift.map((d) => (
         <Link
           key={d.repo}
-          href={`/app/deploy?repo=${encodeURIComponent(d.repo)}&project=${encodeURIComponent(project.id)}`}
+          href={`/dashboard/deploy?repo=${encodeURIComponent(d.repo)}&project=${encodeURIComponent(project.id)}`}
           className="flex h-7 items-center gap-1.5 rounded-md border border-accent/40 px-2 text-[12px] text-muted transition-colors hover:text-fg"
           title={`${d.repo}'s roll.toml declares ${d.missing.join(", ")}, which this project doesn't have yet: review and apply`}
         >

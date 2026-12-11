@@ -8,7 +8,7 @@
 import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
-import type { Service, TrafficEdge } from "./apps-api";
+import type { ProjectUsage, Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import type { Repo } from "./code-api";
 import { codeShell } from "./code-shell";
@@ -57,6 +57,8 @@ export interface ResourceView {
   facts: [string, string][];
   /** A service's environments (not previews) with changes their live deployment doesn't run with: a redeploy applies them. */
   toDeploy?: string[];
+  /** A service's newest deploy failed: `first` with nothing serving, `live` while an older one keeps serving. */
+  deployFailed?: "first" | "live";
 }
 
 export const KIND_LABEL: Record<ResourceKind, string> = {
@@ -115,7 +117,7 @@ function pg(p: PgProject): ResourceView {
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
     // The page opens the project in its address, as roll MCP's links do.
-    href: `/app/databases?project=${encodeURIComponent(p.id)}`,
+    href: `/dashboard/databases?project=${encodeURIComponent(p.id)}`,
     facts: [
       ["region", p.region],
       ["compute", ep ? `${ep.min_cu} – ${ep.max_cu} CU` : "—"],
@@ -144,7 +146,7 @@ function redis(d: RedisDb): ResourceView {
     ],
     connect: maskRedis(d.redis_url),
     copy: d.redis_url,
-    href: `/app/redis/${encodeURIComponent(d.id)}`,
+    href: `/dashboard/redis/${encodeURIComponent(d.id)}`,
     facts: [
       ["region", d.region],
       ["memory", `${d.max_memory_mb} MB max`],
@@ -170,7 +172,7 @@ function stream(s: StreamInfo): ResourceView {
       ["in", formatBytes(s.throughput.total_in_bytes)],
     ],
     connect: s.bootstrap,
-    href: `/app/streams?stream=${encodeURIComponent(s.id)}`,
+    href: `/dashboard/streams?stream=${encodeURIComponent(s.id)}`,
     facts: [
       ["region", s.region],
       ["topics", String(s.topics)],
@@ -197,7 +199,7 @@ function bucket(b: Bucket): ResourceView {
       ["trash", `${b.recover_days} d`],
     ],
     connect: b.endpoint,
-    href: `/app/storage/${encodeURIComponent(b.name)}`,
+    href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
     facts: [
       ["region", b.region],
       ["objects", groupDigits(b.objects)],
@@ -226,7 +228,7 @@ function nosql(d: NosqlDb): ResourceView {
       ["datacenter", d.datacenter],
     ],
     connect: d.endpoints.cql,
-    href: `/app/nosql/${encodeURIComponent(d.id)}`,
+    href: `/dashboard/nosql/${encodeURIComponent(d.id)}`,
     facts: [
       ["engine", DIALECT_LABEL[d.dialect]],
       ["datacenter", d.datacenter],
@@ -254,7 +256,7 @@ function search(c: SearchCluster): ResourceView {
       ["stored", formatBytes(c.stored_bytes)],
     ],
     connect: c.url,
-    href: `/app/search/${encodeURIComponent(c.id)}`,
+    href: `/dashboard/search/${encodeURIComponent(c.id)}`,
     facts: [
       ["engine", engine],
       ["user", c.username],
@@ -315,7 +317,7 @@ function vhost(v: VHost): ResourceView {
       ["connections", String(v.connections)],
     ],
     connect: maskUri(v.amqp_url),
-    href: `/app/queues/queues?vhost=${encodeURIComponent(v.name)}`,
+    href: `/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`,
     facts: [
       ["queues", String(v.queues)],
       ["messages", String(v.messages_ready + v.messages_unacked)],
@@ -330,8 +332,11 @@ export function service(s: Service): ResourceView {
   const st = env?.state ?? "none";
   const latest = env?.latest ? deployStatus(env.latest.status) : null;
   const pending = latest?.tone === "busy";
-  // A first deploy that failed: nothing serves, and why is in its deploy log.
-  const failedFirst = !pending && latest?.tone === "error" && !env?.active;
+  // A first deploy that failed: nothing serves, and why is in its deploy log. One that failed while
+  // an older deployment keeps serving is said too (Railway's card), never read as all well.
+  const failed = !pending && (latest?.tone === "error" || (env?.attention ?? []).includes("deploy_failed"));
+  const failedFirst = failed && !env?.active;
+  const failedLive = failed && !!env?.active;
   // What wants its owner's eye, over the instances' state: crashing reads failed even between
   // restarts, a capped project paused, maintenance said.
   const attention = env?.attention ?? [];
@@ -344,7 +349,8 @@ export function service(s: Service): ResourceView {
     sub: hostOf(env?.url) || sourceLabel(s.source),
     // A deploy on its way is busy whatever the instances are doing.
     state: pending ? "starting" : failedFirst ? "failed" : (flagged?.state ?? instanceTone(st)),
-    stateLabel: pending ? `${latest.label}…` : failedFirst ? "Deploy failed" : (flagged?.label ?? instanceStateLabel(st)),
+    stateLabel: pending ? `${latest.label}…` : failedFirst ? "Deploy failed" : `${flagged?.label ?? instanceStateLabel(st)}${failedLive ? " · last deploy failed" : ""}`,
+    ...(failedFirst ? { deployFailed: "first" as const } : failedLive ? { deployFailed: "live" as const } : {}),
     // Asleep or frozen meters nothing: say so where the state is.
     note: !pending && (st === "stopped" || st === "suspended") ? "$0.00/h" : undefined,
     meta: latest && !pending ? latest.label : `${instances} ${instances === "1" ? "instance" : "instances"}`,
@@ -354,7 +360,7 @@ export function service(s: Service): ResourceView {
       ["memory", `${s.run.memory_mb} MB`],
     ],
     connect: env?.url ?? undefined,
-    href: `/app/apps/${encodeURIComponent(s.id)}`,
+    href: `/dashboard/apps/${encodeURIComponent(s.id)}`,
     toDeploy: s.environments.filter((e) => e.needs_deploy && e.active && !e.ephemeral).map((e) => e.name),
     facts: [
       ["source", sourceLabel(s.source)],
@@ -381,7 +387,7 @@ export function mcpUpstream(u: Upstream): ResourceView {
       ["calls carry", u.auth === "oauth" ? "each sign-in" : "project key"],
     ],
     // Opened in MCP & access: its review for the project's admins, its tools for its members.
-    href: `/app/access?mcp=${encodeURIComponent(u.id)}`,
+    href: `/dashboard/access?mcp=${encodeURIComponent(u.id)}`,
     facts: [
       ["origin", u.origin],
       ["calls carry", auth],
@@ -402,23 +408,24 @@ function tenant(id: string): ResourceView {
     stateLabel: "Tenant",
     meta: "",
     stats: [],
-    href: own ? "/app/tasks" : undefined,
+    href: own ? "/dashboard/tasks" : undefined,
     facts: [["api", `/t/${id}/v1/tasks`]],
   };
 }
 
 /** A placed resource its product no longer has (deleted elsewhere), or, for a kind whose list the
- *  person was refused (`refused`), one they can't see from here: never shown as deleted, so nobody
- *  tidies away a card everyone else still uses. */
-export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<ResourceKind>): ResourceView {
-  if (refused?.has(p.kind)) {
+ *  person was refused (`refused`) or that didn't answer (`unread`), one they can't see from here:
+ *  never shown as deleted, so nobody tidies away a card everyone else still uses. */
+export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<ResourceKind>, unread?: Set<ResourceKind>): ResourceView {
+  if (refused?.has(p.kind) || unread?.has(p.kind)) {
+    const admins = refused?.has(p.kind);
     return {
       kind: p.kind,
       ref: p.ref,
       name: p.ref.split("/").pop() ?? p.ref,
-      sub: "roll apps is for admins for now",
+      sub: admins ? "for roll's admins for now" : "didn't answer just now",
       state: "idle",
-      stateLabel: "Admins only",
+      stateLabel: admins ? "Admins only" : "Not read",
       meta: "",
       stats: [],
       facts: [],
@@ -433,7 +440,7 @@ export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<Re
     stateLabel: "Missing",
     meta: "",
     stats: [],
-    href: "/app",
+    href: "/dashboard",
     facts: [],
   };
 }
@@ -441,10 +448,12 @@ export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<Re
 export interface Inventory {
   /** Every resource, keyed by `kind:ref`. */
   views: Map<string, ResourceView>;
-  /** The kinds whose product this rolld runs. */
+  /** The kinds whose product this rolld runs and this person may use. */
   kinds: Set<ResourceKind>;
   /** The kinds whose list this person was refused (403): their cards aren't missing. */
   refused?: Set<ResourceKind>;
+  /** The kinds whose list failed otherwise (a 500, a timeout): not known, so not missing either. */
+  unread?: Set<ResourceKind>;
 }
 
 /** Every resource of every product this rolld runs. Off products are skipped. */
@@ -458,24 +467,26 @@ export async function loadInventory(): Promise<Inventory> {
   // staged on a canvas: it counts as a kind only where a project has one.
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
   const refused = new Set<ResourceKind>();
-  // roll apps answers a signed-in person who isn't an admin 403 (docs/apps/README.md): none for
-  // them, not none at all.
-  const refusedAs = (k: ResourceKind) => (e: unknown) => {
-    if (e instanceof ApiError && e.status === 403) refused.add(k);
+  const unread = new Set<ResourceKind>();
+  // A product answers a signed-in person who isn't an admin 403 (`operator_only`; roll apps, the
+  // data products): none for them, not none at all. Any other failure is not knowing.
+  const failed = (k: ResourceKind) => (e: unknown) => {
+    if ((e as { status?: unknown } | null)?.status === 403) refused.add(k);
+    else unread.add(k);
     return [];
   };
   const lists = await Promise.all([
-    on("postgres") ? api.projects().then((l) => l.map(pg), () => []) : [],
-    on("redis") ? redisDatabasesApi.list().then((l) => l.map(redis), () => []) : [],
-    on("stream") ? streams.list().then((l) => l.map(stream), () => []) : [],
-    on("bucket") ? bucketsApi.buckets().then((l) => l.map(bucket), () => []) : [],
-    on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), () => []) : [],
-    on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
-    on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
+    on("postgres") ? api.projects().then((l) => l.map(pg), failed("postgres")) : [],
+    on("redis") ? redisDatabasesApi.list().then((l) => l.map(redis), failed("redis")) : [],
+    on("stream") ? streams.list().then((l) => l.map(stream), failed("stream")) : [],
+    on("bucket") ? bucketsApi.buckets().then((l) => l.map(bucket), failed("bucket")) : [],
+    on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), failed("nosql")) : [],
+    on("search") ? clustersApi.list().then((l) => l.map(search), failed("search")) : [],
+    on("queue") ? qapi.vhosts().then((l) => l.map(vhost), failed("queue")) : [],
     // Only the operator (or an admin's session) lists tenants: a refusal is "none for you", quietly.
     on("tasks") ? callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
-    on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
-    on("service") ? servicesApi.services().then((l) => l.map(service), refusedAs("service")) : [],
+    on("repo") ? codeShell.repos().then((l) => l.map(repo), failed("repo")) : [],
+    on("service") ? servicesApi.services().then((l) => l.map(service), failed("service")) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
@@ -484,7 +495,9 @@ export async function loadInventory(): Promise<Inventory> {
   // their parents, and an earlier push's copy carries the preview's name (`pv-<id>-<revision>`).
   // Only the previews the caller reads; a list refused or off says nothing.
   if (on("repo")) await callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").then((list) => copiesOf(views, list), () => {});
-  return { views: new Map(views.map((v) => [resourceKey(v), v])), kinds, refused };
+  // What this person may make: a kind they're refused isn't offered (Add, the canvas's bar, a new project).
+  for (const k of refused) kinds.delete(k);
+  return { views: new Map(views.map((v) => [resourceKey(v), v])), kinds, refused, unread };
 }
 
 /** Sets `parent` on the views that are a preview's copies, from the previews list (see `loadInventory`). */
@@ -612,8 +625,21 @@ export const projectMonth = (spent: number, m: Month) => (m.elapsed ? (spent / m
 /** Whether a kind has a bill of its own (the rest are counted in what they use). */
 export const metered = (kind: ResourceKind) => kind !== "queue" && kind !== "tasks" && kind !== "repo" && kind !== "mcp_upstream";
 
-/** This month's spend so far on one resource, in USD (0 for kinds without a bill). */
-export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month): Promise<number> {
+// A project's month is one read for all its services (each placed service asked for it).
+const projectMonths = new Map<string, { at: number; usage: Promise<ProjectUsage> }>();
+function usageOfProject(project: string) {
+  const had = projectMonths.get(project);
+  if (had && Date.now() - had.at < 60_000) return had.usage;
+  const usage = servicesApi.projectUsage(project);
+  projectMonths.set(project, { at: Date.now(), usage });
+  usage.catch(() => projectMonths.delete(project));
+  return usage;
+}
+
+/** This month's spend so far on one resource, in USD (0 for kinds without a bill). A service's is
+ *  every environment's and its previews' (what its bill counts), read from its project's month;
+ *  without the project, its production's. */
+export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, project?: string): Promise<number> {
   const days = m.elapsed;
   switch (kind) {
     case "postgres":
@@ -637,6 +663,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "mcp_upstream":
       return 0;
     case "service":
+      if (project) return (await usageOfProject(project)).rows.filter((r) => r.service === ref).reduce((sum, r) => sum + r.usd, 0);
       return (await servicesApi.usage(ref, PRODUCTION, days)).total_usd;
   }
 }

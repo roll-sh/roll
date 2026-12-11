@@ -3263,7 +3263,7 @@ GRANT CREATE ON ALL ROLES TO roll_admin;  GRANT ALTER ON ALL ROLES TO roll_admin
 GRANT DROP ON ALL ROLES TO roll_admin;    GRANT AUTHORIZE ON ALL ROLES TO roll_admin;
 GRANT DESCRIBE ON ALL ROLES TO roll_admin; GRANT SELECT ON KEYSPACE system_schema TO roll_admin;
 CREATE ROLE reader;  GRANT SELECT ON KEYSPACE app TO reader;
--- echo 'cassandra://roll_admin:…@db.example.com:9142/app' |
+-- echo 'cassandra://roll_admin:…@db.example.com:9142/dashboard' |
 --   roll secrets databases add cql --role app_blue --role app_green --group reader
 ```
 
@@ -9229,7 +9229,7 @@ in its own audit row: one per change, never one per key, so a bulk write of 40 k
 backup), `answer` (a secret request answered), `request` (a change request applied), `promote`,
 `rollback`, `rotation`, or `rename` (references to a renamed environment rewritten). A change across
 folders (a batch whose operations name their own folders, or its rollback) is recorded at path `/`, and its event names its keys by
-folder (`folders: {"/app": ["DB_URL"], "/db": ["X"]}`, names only): a reader of any one of those
+folder (`folders: {"/dashboard": ["DB_URL"], "/db": ["X"]}`, names only): a reader of any one of those
 folders sees it, trimmed to the folders it may read and their keys (`keys`, `deleted`, `versions`,
 `folders`), so it never learns a key's name in a folder it can't read. Live and dynamic
 links store no value, so a resource's own credential changing is no `secret.changed` (a live link's

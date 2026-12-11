@@ -66,8 +66,8 @@ describe("the Linear client", () => {
     const api = createLinearApi(call);
     expect((await api.getLinear("acme o")).connection?.workspace.name).toBe("Acme");
     expect(call).toHaveBeenLastCalledWith("GET", "/v1/code/agents/acme%20o/linear");
-    expect(await api.connectOAuth("acme", "/app/agents#agents/settings/owner")).toBe("https://linear.app/oauth/authorize?state=s");
-    expect(call).toHaveBeenLastCalledWith("POST", "/v1/code/agents/acme/linear/oauth", { return_to: "/app/agents#agents/settings/owner" });
+    expect(await api.connectOAuth("acme", "/dashboard/agents#agents/settings/owner")).toBe("https://linear.app/oauth/authorize?state=s");
+    expect(call).toHaveBeenLastCalledWith("POST", "/v1/code/agents/acme/linear/oauth", { return_to: "/dashboard/agents#agents/settings/owner" });
     await api.putKey("acme", "lin_api_x");
     expect(call).toHaveBeenLastCalledWith("PUT", "/v1/code/agents/acme/linear/key", { key: "lin_api_x" });
     await api.putSettings("acme", { repos: { ENG: "roll" } });
@@ -92,15 +92,15 @@ describe("the Linear client", () => {
 
 describe("back from Linear's OAuth", () => {
   it("reads the answer after the agents hash (where the server appends it) and cleans the URL", () => {
-    expect(linearReturn("https://roll.dev/app/agents#agents/settings/owner?linear=connected")).toEqual({
+    expect(linearReturn("https://roll.dev/dashboard/agents#agents/settings/owner?linear=connected")).toEqual({
       result: { outcome: "connected" },
-      clean: "/app/agents#agents/settings/owner",
+      clean: "/dashboard/agents#agents/settings/owner",
     });
-    expect(linearReturn("https://roll.dev/app/agents?demo#agents/settings/owner&linear=error&reason=Linear%3A%20access_denied")).toEqual({
+    expect(linearReturn("https://roll.dev/dashboard/agents?demo#agents/settings/owner&linear=error&reason=Linear%3A%20access_denied")).toEqual({
       result: { outcome: "error", reason: "Linear: access_denied" },
-      clean: "/app/agents?demo#agents/settings/owner",
+      clean: "/dashboard/agents?demo#agents/settings/owner",
     });
-    expect(linearReturn("https://roll.dev/app?linear=error")).toEqual({ result: { outcome: "error", reason: "Linear didn't connect." }, clean: "/app" });
-    expect(linearReturn("https://roll.dev/app/agents#agents/settings/owner").result).toBeNull();
+    expect(linearReturn("https://roll.dev/dashboard?linear=error")).toEqual({ result: { outcome: "error", reason: "Linear didn't connect." }, clean: "/dashboard" });
+    expect(linearReturn("https://roll.dev/dashboard/agents#agents/settings/owner").result).toBeNull();
   });
 });

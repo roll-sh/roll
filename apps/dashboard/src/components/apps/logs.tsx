@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { appsApi, followLog, type LogLine, atLeast, type LogLevel } from "@/lib/apps-api";
+import { noticeFailed, showNotice } from "@/lib/notice";
 import { matchesTerms, splitFilter, wordsMatch } from "@/lib/log-where";
 import { btn } from "../ui";
 import { LogBar, LogView } from "./shared";
@@ -36,6 +37,8 @@ export function RuntimeLogs({
   // A request's trace, opened from its line.
   const [trace, setTrace] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  // Tries that dropped or were refused since the stream was last up: "Connecting…" isn't forever.
+  const [drops, setDrops] = useState(0);
   const [paused, setPaused] = useState(false);
   const [filter, setFilter] = useState(initialFilter ?? "");
   const [instance, setInstance] = useState("");
@@ -102,16 +105,20 @@ export function RuntimeLogs({
     if (!visible) return;
     buffer.current = [];
     setLines([]);
+    setDrops(0);
     let pending = false;
     const flush = () => {
       pending = false;
       if (!pausedRef.current) setLines(buffer.current.slice());
     };
     const stop = followLog(
-      { runtime: { service, env, http: requests } },
+      { runtime: { service, env, http: requests, narrow: { instance: instance || undefined, ...(requests ? {} : { level: level || undefined, deployment: deployment || undefined, stream: stream || undefined }) } } },
       {
         tail: 500,
-        onOpen: setOpen,
+        onOpen: (o) => {
+          setOpen(o);
+          setDrops((d) => (o ? 0 : d + 1));
+        },
         onReset: () => {
           buffer.current = [];
           flush();
@@ -128,7 +135,7 @@ export function RuntimeLogs({
       },
     );
     return stop;
-  }, [service, env, requests, visible]);
+  }, [service, env, requests, visible, instance, level, deployment, stream]);
 
   useEffect(() => {
     if (!paused) setLines(buffer.current.slice());
@@ -333,18 +340,29 @@ export function RuntimeLogs({
         onContext={found && (found.q || found.where || found.by) ? (l) => void read({ before: l.t + 30_000 }) : undefined}
         onGroup={onGroup}
         onBlock={async (ip) => {
-          // First in the list (the first match decides), unless a rule denies it already.
-          const now = await appsApi.environment(service, env);
-          const rules = now.firewall ?? [];
-          // Addresses are kept as networks (`a.b.c.d/32`).
-          const as = [ip, `${ip}/32`, `${ip}/128`];
-          if (rules.some((r) => r.action === "deny" && r.ips?.some((n) => as.includes(n)) && !r.path && !r.methods?.length)) return;
-          await appsApi.putEnvironment(service, env, { firewall: [{ action: "deny", ips: [ip] }, ...rules] });
+          try {
+            // First in the list (the first match decides), unless a rule denies it already.
+            const now = await appsApi.environment(service, env);
+            const rules = now.firewall ?? [];
+            // Addresses are kept as networks (`a.b.c.d/32`).
+            const as = [ip, `${ip}/32`, `${ip}/128`];
+            if (rules.some((r) => r.action === "deny" && r.ips?.some((n) => as.includes(n)) && !r.path && !r.methods?.length)) return showNotice({ text: `${ip} is blocked in ${env} already.` });
+            await appsApi.putEnvironment(service, env, { firewall: [{ action: "deny", ips: [ip] }, ...rules] });
+            // A rule on production from one click: said, with a way back.
+            showNotice({
+              text: `${ip} is blocked in ${env}: the firewall's first rule now.`,
+              action: { label: "Undo", run: () => void appsApi.putEnvironment(service, env, { firewall: rules }).catch((e) => noticeFailed(`Couldn't unblock ${ip}`, e)) },
+            });
+          } catch (e) {
+            noticeFailed(`Couldn't block ${ip}`, e);
+          }
         }}
         className="h-[min(560px,65svh)]"
         empty={
           lines.length ? (
             "Nothing matches the filter."
+          ) : !open && drops > 0 ? (
+            <span className="text-muted">Can&apos;t reach its log stream just now: trying again{drops > 1 ? ` (${drops} tries)` : ""}…</span>
           ) : !open ? (
             <span className="shimmer">Connecting…</span>
           ) : requests ? (

@@ -550,15 +550,36 @@ fn commands() -> Vec<Command> {
             upstream: "anthropic".into(),
             key: RefKey::Refused { reason: "maker unreachable: usr_ada, who chose it, can no longer reveal production:/ or can no longer sign in".into() },
         },
-        Command::GatewayClientIssue { name: "Ada's sandbox".into(), machine: Some(mch()), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into() },
+        Command::GatewayClientIssue { name: "Ada's sandbox".into(), machine: Some(mch()), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), public: false, limits: KeyLimits::default(), by: None },
+        Command::GatewayClientIssue {
+            name: "Ada's laptop".into(),
+            machine: None,
+            seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(),
+            public: true,
+            limits: KeyLimits { models: vec!["claude-*".into()], expires_at: Some(T + 30 * 86_400_000), daily_tokens: Some(2_000_000), per_person: false },
+            by: Some("ada".into()),
+        },
+        Command::GatewayClientLimits { client: "gwc_5f1d2c3b4a596877".into(), name: Some("Ada's laptop".into()), limits: KeyLimits::default() },
         Command::GatewayClientRevoke { client: "gwc_5f1d2c3b4a596877".into() },
         Command::GatewayTest { upstream: None },
         Command::GatewayTest { upstream: Some("anthropic".into()) },
         Command::GatewayRemove {},
         Command::GatewayStatus {},
-        Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Machine, bucket: UsageBucket::Day },
+        Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Machine, bucket: UsageBucket::Day, clients: vec![] },
+        Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Client, bucket: UsageBucket::Day, clients: vec![] },
+        Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Account, bucket: UsageBucket::Hour, clients: vec!["gwc_0a1b2c3d4e5f6071".into()] },
         Command::GatewayLog { after: Some(41), before: None, limit: 50, errors: true },
         Command::GatewayLogBody { seq: 42 },
+        Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None, added_by: None },
+        Command::GatewaySigninStart { provider: SubscriptionProvider::Codex, flow: Some(SigninFlow::Device), added_by: Some("own_ada".into()) },
+        Command::GatewaySigninFinish { id: "gws_7a1c2e9f0b3d4c58".into(), sealed: sealed() },
+        Command::GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into() },
+        Command::GatewaySigninCancel { id: "gws_7a1c2e9f0b3d4c58".into() },
+        Command::GatewayAccountRemove { account: "gwa_3e8f1a2b9c0d7e64".into() },
+        Command::GatewayAccountPause { account: "gwa_3e8f1a2b9c0d7e64".into(), paused: true },
+        Command::GatewayRestart {},
+        Command::GatewayExport { move_id: "gwm_5c2e8a1f9b3d7064".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into() },
+        Command::GatewayImport { move_id: "gwm_5c2e8a1f9b3d7064".into(), settings: Box::new(gateway_settings()), sealed: sealed() },
         Command::PoolSetup { settings: PoolSettings { strategy: PoolStrategy::FillFirst } },
         Command::PoolSettings { settings: PoolSettings { strategy: PoolStrategy::Weighted } },
         Command::PoolStatus {},
@@ -568,7 +589,12 @@ fn commands() -> Vec<Command> {
         Command::PoolSigninCancel { state: "st-1".into() },
         Command::PoolAccountSet { account: "claude-ana.json".into(), settings: PoolAccountSettings { enabled: true, priority: 10, weight: 2, cap_percent: 50 } },
         Command::PoolAccountRemove { account: "claude-ana.json".into() },
-        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
+        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), endpoint: None },
+        Command::PoolClient { client: "machine:mch_box".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), endpoint: Some("roll-pool".into()) },
+        Command::ForwardListen { forward: "roll-pool".into(), target: TunnelTarget::Pool, endpoint: Some("roll-pool".into()) },
+        Command::ForwardListen { forward: "roll-pool".into(), target: TunnelTarget::Pool, endpoint: None },
+        Command::ForwardListen { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, endpoint: Some("roll-gateway".into()) },
+        Command::ForwardClose { forward: "roll-pool".into() },
         Command::PoolClientRevoke { client: "mch_home".into() },
         Command::PoolCooldownReset {},
         Command::PoolRemove {},
@@ -629,12 +655,22 @@ fn covered_command(c: &Command) {
         | Command::GatewayUpstreamKey { .. }
         | Command::GatewayClientIssue { .. }
         | Command::GatewayClientRevoke { .. }
+        | Command::GatewayClientLimits { .. }
         | Command::GatewayTest { .. }
         | Command::GatewayRemove {}
         | Command::GatewayStatus {}
         | Command::GatewayUsage { .. }
         | Command::GatewayLog { .. }
         | Command::GatewayLogBody { .. }
+        | Command::GatewaySigninStart { .. }
+        | Command::GatewaySigninFinish { .. }
+        | Command::GatewaySigninStatus { .. }
+        | Command::GatewaySigninCancel { .. }
+        | Command::GatewayAccountRemove { .. }
+        | Command::GatewayAccountPause { .. }
+        | Command::GatewayRestart {}
+        | Command::GatewayExport { .. }
+        | Command::GatewayImport { .. }
         | Command::PoolSetup { .. }
         | Command::PoolSettings { .. }
         | Command::PoolStatus {}
@@ -648,6 +684,8 @@ fn covered_command(c: &Command) {
         | Command::PoolClientRevoke { .. }
         | Command::PoolCooldownReset {}
         | Command::PoolRemove {}
+        | Command::ForwardListen { .. }
+        | Command::ForwardClose { .. }
         | Command::RegistryInstall { .. }
         | Command::RegistryRemove { .. }
         | Command::RegistryList {}
@@ -705,7 +743,8 @@ fn replies() -> Vec<Reply> {
         Reply::Scrollback { data: "JCBscwo=".into() },
         Reply::EndpointChecked(EndpointCheck { ok: true, models: 42, ms: 180, error: None }),
         Reply::EndpointChecked(EndpointCheck { ok: false, models: 0, ms: 10_000, error: Some("the endpoint answered 401 Unauthorized".into()) }),
-        Reply::GatewayClient(IssuedClient { client: gateway_client(), sealed: sealed() }),
+        Reply::GatewayClient(IssuedClient { client: gateway_client(), sealed: sealed(), key_hash: None }),
+        Reply::GatewayClient(IssuedClient { client: public_client(), sealed: sealed(), key_hash: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into()) }),
         Reply::GatewayTested {
             checks: vec![
                 UpstreamCheck { upstream: "anthropic".into(), ok: true, ms: 210, models: 9, error: None },
@@ -742,6 +781,7 @@ fn replies() -> Vec<Reply> {
             ],
             clients_seen: vec![ClientSeen { client: "gwc_5f1d2c3b4a596877".into(), at: T }],
             models: vec!["claude-sonnet-4-5".into(), "fast".into(), "gpt-5.5".into()],
+            accounts: gateway_accounts(),
         }),
         Reply::GatewayUsage(UsageReport {
             by: UsageBy::Model,
@@ -762,7 +802,29 @@ fn replies() -> Vec<Reply> {
             truncated: false,
         }),
         Reply::GatewayLog { entries: vec![log_entry()] },
+        Reply::GatewaySignin(GatewaySignin {
+            id: "gws_7a1c2e9f0b3d4c58".into(),
+            provider: SubscriptionProvider::Codex,
+            flow: SigninFlow::Device,
+            url: "https://auth.openai.com/codex/device".into(),
+            code: Some("ABCD-EFGH".into()),
+            expires_at: T + 900_000,
+        }),
+        Reply::GatewaySignin(GatewaySignin {
+            id: "gws_0c9d8e7f6a5b4c3d".into(),
+            provider: SubscriptionProvider::Claude,
+            flow: SigninFlow::Browser,
+            url: "https://claude.ai/oauth/authorize?code=true&client_id=x&state=s".into(),
+            code: None,
+            expires_at: T + 900_000,
+        }),
+        Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into(), state: SigninState::Waiting, account: None, error: None, added_by: Some("own_ada".into()) }),
+        Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into(), state: SigninState::Done, account: Some("gwa_3e8f1a2b9c0d7e64".into()), error: None, added_by: None }),
+        Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_0c9d8e7f6a5b4c3d".into(), state: SigninState::Failed, account: None, error: Some("the code was refused".into()), added_by: None }),
         Reply::GatewayLogBody(LogBody { seq: 42, request: "{\"model\":\"fast\"}".into(), response: "event: message_start\n".into(), truncated: true }),
+        Reply::GatewayExported { sealed: sealed() },
+        Reply::GatewayImported(GatewayImported { accounts: 2, keys: 1, left: move_left() }),
+        Reply::GatewayImported(GatewayImported { accounts: 0, keys: 0, left: vec![] }),
         Reply::PoolStatus(PoolStatus {
             running: true,
             version: "v8.4.2".into(),
@@ -834,6 +896,7 @@ fn replies() -> Vec<Reply> {
             error: None,
         }),
         Reply::Registry(RegistryList { agents: vec![], fetched_at: 0, error: Some("couldn't fetch the ACP registry: timed out".into()) }),
+        Reply::Forward(ForwardInfo { forward: "roll-pool".into(), target: TunnelTarget::Pool, port: 41873, endpoint: Some("roll-pool".into()) }),
         Reply::Error(ReplyError { code: ErrorCode::MachineOffline, message: "the machine isn't connected".into() }),
     ]
 }
@@ -858,10 +921,15 @@ fn covered_reply(r: &Reply) {
         | Reply::GatewayUsage(_)
         | Reply::GatewayLog { .. }
         | Reply::GatewayLogBody(_)
+        | Reply::GatewaySignin(_)
+        | Reply::GatewaySigninStatus(_)
+        | Reply::GatewayExported { .. }
+        | Reply::GatewayImported(_)
         | Reply::PoolStatus(_)
         | Reply::PoolSignin(_)
         | Reply::PoolSigninStatus(_)
         | Reply::PoolClient(_)
+        | Reply::Forward(_)
         | Reply::Registry(_)
         | Reply::Error(_) => {}
     }
@@ -1091,6 +1159,8 @@ fn info() -> MachineInfo {
                 ],
                 clients: vec![gateway_client()],
                 run: GatewayRun::Failed { error: format!("{} is in use", addr([100, 64, 0, 10], 8790)), addresses: vec![addr([127, 0, 0, 1], 8790)] },
+                signins: SubscriptionProvider::ALL.to_vec(),
+                accounts: gateway_accounts(),
             })),
             registry: Some(vec![RegistryInstalled {
                 id: "goose".into(),
@@ -1101,6 +1171,7 @@ fn info() -> MachineInfo {
             }]),
         })),
         seal_key: Some("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into()),
+        pool: Some("v8.1.4".into()),
     }
 }
 
@@ -1122,6 +1193,7 @@ fn gateway_settings() -> GatewaySettings {
         allow_private: false,
         key_ref: None,
         disabled: false,
+        provider: None,
     };
     GatewaySettings {
         enabled: true,
@@ -1147,6 +1219,11 @@ fn gateway_settings() -> GatewaySettings {
                 allow_private: true,
                 ..up("local", UpstreamKind::OpenaiCompatible)
             },
+            UpstreamSpec {
+                models: vec!["claude-*".into()],
+                provider: Some(SubscriptionProvider::Claude),
+                ..up("claude-subscription", UpstreamKind::Subscription)
+            },
         ],
         routes: vec![RouteSpec {
             model: "fast".into(),
@@ -1162,8 +1239,114 @@ fn gateway_settings() -> GatewaySettings {
     }
 }
 
+fn gateway_accounts() -> Vec<GatewayAccount> {
+    vec![
+        GatewayAccount {
+            id: "gwa_3e8f1a2b9c0d7e64".into(),
+            provider: SubscriptionProvider::Claude,
+            label: Some("Acme".into()),
+            email: Some("ada@example.com".into()),
+            state: AccountState::Ready,
+            error: None,
+            cooling_until: None,
+            created_at: T,
+            added_by: Some("own_ada".into()),
+        },
+        GatewayAccount {
+            id: "gwa_9b8a7c6d5e4f3a21".into(),
+            provider: SubscriptionProvider::Copilot,
+            label: Some("ada-lovelace".into()),
+            email: None,
+            state: AccountState::Cooling,
+            error: Some("429: rate limited".into()),
+            cooling_until: Some(T + 60_000),
+            created_at: T,
+            added_by: None,
+        },
+        GatewayAccount {
+            id: "gwa_1c2d3e4f5a6b7c8d".into(),
+            provider: SubscriptionProvider::Codex,
+            label: Some("Plus".into()),
+            email: Some("ada@example.com".into()),
+            state: AccountState::Paused,
+            error: None,
+            cooling_until: None,
+            created_at: T,
+            added_by: Some("own_ada".into()),
+        },
+    ]
+}
+
 fn gateway_client() -> GatewayClient {
-    GatewayClient { id: "gwc_5f1d2c3b4a596877".into(), name: "Ada's sandbox".into(), machine: Some(mch()), created_at: T }
+    GatewayClient { id: "gwc_5f1d2c3b4a596877".into(), name: "Ada's sandbox".into(), machine: Some(mch()), created_at: T, ..Default::default() }
+}
+
+fn public_client() -> GatewayClient {
+    GatewayClient {
+        id: "gwc_0a1b2c3d4e5f6071".into(),
+        name: "Ada's laptop".into(),
+        machine: None,
+        created_at: T,
+        public: true,
+        limits: KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(2_000_000), per_person: true },
+        last4: Some("k3qa".into()),
+        created_by: Some("ada".into()),
+        tools: vec!["Claude Code".into(), "Codex".into()],
+    }
+}
+
+/// "Your model access": a member's page (live, with a week of usage) and an admin's whose host
+/// is away.
+fn gateway_mes() -> Vec<GatewayMe> {
+    let accounts = gateway_accounts();
+    vec![
+        GatewayMe {
+            owner: "acme".into(),
+            person: "own_ada".into(),
+            name: "Ada Lovelace".into(),
+            role: GatewayRole::Member,
+            manages: false,
+            host: "studio".into(),
+            seal_key: Some("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into()),
+            signins: vec![SubscriptionProvider::Claude, SubscriptionProvider::Codex],
+            live: true,
+            url: Some("https://acme-kqvz.gateway.roll.sh".into()),
+            accounts: vec![accounts[0].clone(), accounts[2].clone()],
+            others: vec![SharedAccount { provider: SubscriptionProvider::Copilot, state: AccountState::Cooling }],
+            keys: vec![public_client()],
+            keys_seen: vec![ClientSeen { client: "gwc_0a1b2c3d4e5f6071".into(), at: T - 60_000 }],
+            usage: Some(GatewayMeUsage {
+                from: T - 7 * 86_400_000,
+                to: T,
+                tokens: 1_840_000,
+                requests: 412,
+                cost_micros: 23_500_000,
+                api_key_cost_micros: 0,
+                last_week_requests: 380,
+                everyone_tokens: 9_200_000,
+                models: vec![UsageShare { key: "claude-sonnet-4-5".into(), tokens: 1_500_000 }, UsageShare { key: "gpt-5-codex".into(), tokens: 340_000 }],
+                accounts: vec![UsageShare { key: "gwa_3e8f1a2b9c0d7e64".into(), tokens: 4_100_000 }, UsageShare { key: "gwa_1c2d3e4f5a6b7c8d".into(), tokens: 0 }],
+                accounts_tokens: 8_700_000,
+            }),
+        },
+        GatewayMe {
+            owner: "acme".into(),
+            person: "own_bo".into(),
+            name: "bo".into(),
+            role: GatewayRole::Admin,
+            manages: true,
+            host: "studio".into(),
+            seal_key: None,
+            signins: vec![],
+            live: false,
+            url: None,
+            accounts: vec![],
+            others: vec![],
+            keys: vec![],
+            keys_seen: vec![],
+            usage: None,
+        },
+    ]
 }
 
 fn log_entry() -> LogEntry {
@@ -1181,8 +1364,16 @@ fn log_entry() -> LogEntry {
         ms: 4210,
         first_byte_ms: Some(690),
         attempts: vec![
-            Attempt { upstream: "anthropic".into(), model: "claude-haiku-4-5".into(), status: 529, ms: 120, error: Some("overloaded".into()) },
-            Attempt { upstream: "bedrock".into(), model: "anthropic.claude-haiku-4-5".into(), status: 200, ms: 4090, error: None },
+            Attempt { upstream: "anthropic".into(), model: "claude-haiku-4-5".into(), status: 529, ms: 120, error: Some("overloaded".into()), account: None },
+            Attempt {
+                upstream: "claude-subscription".into(),
+                model: "claude-haiku-4-5".into(),
+                status: 429,
+                ms: 90,
+                error: Some("429: rate limited".into()),
+                account: Some("gwa_3e8f1a2b9c0d7e64".into()),
+            },
+            Attempt { upstream: "bedrock".into(), model: "anthropic.claude-haiku-4-5".into(), status: 200, ms: 4090, error: None, account: None },
         ],
         input_tokens: 12_000,
         output_tokens: 800,
@@ -1202,21 +1393,59 @@ fn gateway_plans() -> Vec<GatewayPlan> {
             GatewayUrl { label: "Docker sandboxes".into(), url: "http://172.30.0.1:8790".into() },
         ],
         members: vec![
-            GatewayMember { machine: mch(), url: "http://ai-server.tail1234.ts.net:8790".into(), providers: vec![], client: Some("gwc_5f1d2c3b4a596877".into()), joined_at: T, error: None },
+            GatewayMember {
+                machine: mch(),
+                url: "http://ai-server.tail1234.ts.net:8790".into(),
+                relay: false,
+                providers: vec![],
+                client: Some("gwc_5f1d2c3b4a596877".into()),
+                joined_at: T,
+                error: None,
+            },
             GatewayMember {
                 machine: MachineId::from_suffix("00000000000000bb"),
                 url: "http://172.30.0.1:8790".into(),
+                relay: false,
                 providers: vec![ProviderId::claude()],
                 client: None,
                 joined_at: T,
                 error: Some("the machine isn't connected".into()),
+            },
+            GatewayMember {
+                machine: MachineId::from_suffix("00000000000000cc"),
+                url: "http://127.0.0.1:41875".into(),
+                relay: true,
+                providers: vec![ProviderId::claude(), ProviderId::codex()],
+                client: Some("gwc_0a1b2c3d4e5f6071".into()),
+                joined_at: T,
+                error: None,
             },
         ],
         new_sandboxes: true,
         fallback: true,
         acknowledged_at: T,
         updated_at: T,
+        public: Some(GatewayPublic { slug: "acme-kqvz".into(), on: true, url: "https://acme-kqvz.gateway.roll.sh".into() }),
+        member_limits: KeyLimits { models: vec!["claude-*".into()], daily_tokens: Some(2_000_000), ..KeyLimits::default() },
     }]
+}
+
+fn move_left() -> Vec<MoveLeft> {
+    vec![
+        MoveLeft { what: "Claude (ada@example.com)".into(), why: "signed out: sign in again".into() },
+        MoveLeft { what: "Amazon Bedrock's key".into(), why: "a 1Password reference the new machine couldn't read: op isn't signed in".into() },
+    ]
+}
+
+fn gateway_moves() -> Vec<GatewayMove> {
+    vec![GatewayMove { to: MachineId::from_suffix("00000000000000bb") }]
+}
+
+fn gateway_moved() -> Vec<GatewayMoved> {
+    let mut plan = gateway_plans().remove(0);
+    plan.host = MachineId::from_suffix("00000000000000bb");
+    plan.urls.clear();
+    vec![GatewayMoved { plan: plan.clone(), left: move_left(), wiped: true }, GatewayMoved { plan, left: vec![], wiped: false }]
 }
 
 fn gateway_joins() -> Vec<GatewayJoin> {
@@ -1301,32 +1530,28 @@ fn machine() -> Machine {
         name: "ada-mbp".into(),
         online: true,
         info: Some(info()),
-        sandbox: Some(SandboxInfo { backend: "agent37".into(), size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
+        sandbox: Some(SandboxInfo { local: false, size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
         appearance: MachineAppearance { color: Some(IdentityColor::Violet), kind: Some(MachineKind::Cloud) },
         created_at: T,
         last_seen: Some(T),
     }
 }
 
-/// agent37's standard size: its cost and roll's 20%.
+/// A standard size's hour, running and asleep.
 fn hourly() -> SandboxPrice {
-    SandboxPrice {
-        markup_percent: 20,
-        running: HourlyPrice { cost_usd: 0.007014, price_usd: 0.008416 },
-        stopped: HourlyPrice { cost_usd: 0.000986, price_usd: 0.001184 },
-    }
+    SandboxPrice { running: HourlyPrice { price_usd: 0.008416 }, stopped: HourlyPrice { price_usd: 0.001184 } }
 }
 
-/// A sandbox asleep (stopped while idle), one on its way up again, and a VM on roll's machines
-/// (no markup: the list price is the price).
+/// A sandbox asleep (stopped while idle), one on its way up again (in the server's own Docker),
+/// and a VM on roll's machines.
 fn asleep() -> Vec<Machine> {
-    let sandbox = |status, stopped_reason| Some(SandboxInfo { backend: "agent37".into(), size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason });
-    let vm = SandboxPrice { markup_percent: 0, running: HourlyPrice { cost_usd: 0.016438, price_usd: 0.016438 }, stopped: HourlyPrice { cost_usd: 0.000438, price_usd: 0.000438 } };
+    let sandbox = |status, stopped_reason| Some(SandboxInfo { local: false, size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason });
+    let vm = SandboxPrice { running: HourlyPrice { price_usd: 0.016438 }, stopped: HourlyPrice { price_usd: 0.000438 } };
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), ..machine() },
-        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None), ..machine() },
-        Machine { sandbox: Some(SandboxInfo { backend: "machines".into(), size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
+        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), ..machine() },
+        Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
     ]
 }
 
@@ -1425,7 +1650,7 @@ fn fixtures() {
         vec![DeviceLogin {
             device_code: "dc_0123456789abcdef0123456789abcdef".into(),
             user_code: "WXYZ-2345".into(),
-            verification_uri: "https://roll.sh/app/agents/connect?code=WXYZ-2345".into(),
+            verification_uri: "https://roll.sh/dashboard/agents/connect?code=WXYZ-2345".into(),
             interval: 2,
             expires_in: 600,
         }],
@@ -1451,6 +1676,25 @@ fn fixtures() {
     );
     check("gateway_plans", gateway_plans());
     check("gateway_joins", gateway_joins());
+    check("gateway_moves", gateway_moves());
+    check("gateway_moved", gateway_moved());
+    check("gateway_public_sets", vec![GatewayPublicSet { on: true }]);
+    check(
+        "gateway_key_news",
+        vec![
+            GatewayKeyNew { name: "Ada's laptop".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits::default() },
+            GatewayKeyNew { name: "CI".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits { models: vec!["claude-sonnet-4-5".into()], expires_at: Some(T), daily_tokens: None, per_person: false } },
+        ],
+    );
+    check("gateway_keys_made", vec![GatewayKeyMade { client: public_client(), sealed: sealed(), url: "https://acme-kqvz.gateway.roll.sh".into() }]);
+    check("gateway_mes", gateway_mes());
+    check(
+        "gateway_signin_news",
+        vec![GatewaySigninNew { provider: SubscriptionProvider::Claude, flow: None }, GatewaySigninNew { provider: SubscriptionProvider::Codex, flow: Some(SigninFlow::Device) }],
+    );
+    check("gateway_signin_pastes", vec![GatewaySigninPaste { sealed: sealed() }]);
+    check("gateway_account_sets", vec![GatewayAccountSet { paused: true }, GatewayAccountSet { paused: false }]);
+    check("gateway_connects", vec![GatewayConnect { url: "https://acme-kqvz.gateway.roll.sh".into(), name: "Ada's laptop".into() }]);
     check(
         "shares",
         vec![Share {
@@ -1488,8 +1732,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 71, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 24, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 83, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 29, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

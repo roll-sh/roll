@@ -38,6 +38,7 @@ import { useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { EdgeSheet, useAfterFirstFrame } from "./edge-sheet";
+import { useMachineActions } from "./machine-actions";
 import { Menu as ActionsMenu, type MenuItem as MenuEntry } from "./menu";
 import { useProjectActions } from "./project-actions";
 import { Dialog, useKept } from "./ui/dialog";
@@ -732,14 +733,9 @@ function ProjectGroupBody({
         <button type="button" onClick={() => onToggle(group.project.id)} aria-expanded={!collapsed} className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-fg" aria-label={`${collapsed ? "Show" : "Hide"} ${group.project.name}`}>
           <ProjectIcon project={group.project} className="size-4" />
           <span className="truncate text-[12px] font-medium text-muted">{group.project.name}</span>
-          {machine && (
-            <span className="flex min-w-0 items-center gap-1 text-[11px] text-subtle" title={`On ${machine.name}`}>
-              <MachineIcon machine={machine} className="size-3" />
-              <span className="truncate">{machine.name}</span>
-            </span>
-          )}
           {collapsed ? <ChevronRight className="size-3 shrink-0" /> : <ChevronDown className="size-3 shrink-0 opacity-0 group-hover/p:opacity-100" />}
         </button>
+        {machine && <MachineChip machine={machine} />}
         {onNew && (
           <button type="button" onClick={() => onNew(group.project.id)} title={`New agent in ${group.project.name}`} aria-label={`New agent in ${group.project.name}`} className="grid size-6 place-items-center rounded-md opacity-0 transition group-hover/p:opacity-100 hover:bg-panel-2 hover:text-fg focus-visible:opacity-100 [@media(hover:none)]:opacity-100">
             <Plus className="size-3.5" strokeWidth={1.5} />
@@ -796,6 +792,26 @@ function ProjectMenu({ project }: { project: Project }) {
   return <ActionsMenu label={`${project.name} actions`} align="start" className="opacity-0 transition-opacity group-hover/p:opacity-100 has-focus-visible:opacity-100 has-data-popup-open:opacity-100 [@media(hover:none)]:opacity-100 [&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" strokeWidth={1.5} />} items={items} />;
 }
 
+/** The machine a project's on, on its group's header: its actions (the same as on its card). */
+function MachineChip({ machine }: { machine: Machine }) {
+  const items = useMachineActions(machine);
+  return (
+    <ActionsMenu
+      label={`${machine.name} actions`}
+      align="start"
+      className="min-w-0 shrink"
+      triggerClassName="flex h-5 min-w-0 items-center gap-1 rounded px-1 text-[11px] text-subtle hover:bg-fg/[0.06]"
+      trigger={
+        <>
+          <MachineIcon machine={machine} className="size-3" />
+          <span className="truncate">{machine.name}</span>
+        </>
+      }
+      items={items}
+    />
+  );
+}
+
 function ShelfHeader({ label, count, open, onToggle }: { label: string; count: number; open: boolean; onToggle: () => void }) {
   const fold = useFold<HTMLLIElement>();
   return (
@@ -810,6 +826,7 @@ function ShelfHeader({ label, count, open, onToggle }: { label: string; count: n
 }
 
 const STATUS_DOT: Record<RowStatus, string> = {
+  offline: "bg-subtle",
   working: "bg-accent pulse-dot",
   waiting: "bg-accent",
   failed: "bg-danger",

@@ -14,14 +14,14 @@ const open = () => screen.getByRole("navigation", { name: "Cluster sections" }).
 
 it("opens the tab a link names, and reaches every tab through its group whatever the cluster is for", () => {
   // The app logs page's Discover link: a view after the tab's name.
-  window.history.replaceState(null, "", "/app/search/srch_1#discover?view=logs-roll.apps-*&live=1");
+  window.history.replaceState(null, "", "/dashboard/search/srch_1#discover?view=logs-roll.apps-*&live=1");
   const { unmount } = render(<Page use="search" />);
   expect(open()).toBe("discover");
   expect(screen.getByRole("button", { name: "Logs" }).getAttribute("aria-current")).toBe("true");
   unmount();
 
   for (const use of ["search", "logs", "site", "app"] as const) {
-    window.history.replaceState(null, "", "/app/search/srch_1#performance");
+    window.history.replaceState(null, "", "/dashboard/search/srch_1#performance");
     const { unmount } = render(<Page use={use} />);
     expect(open()).toBe("performance");
     for (const t of TABS) {
