@@ -9,6 +9,7 @@ import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } fr
 import { FIND_FROM, found } from "@/lib/find";
 import { ProjectElevation } from "./elevation";
 import { ProjectGroups } from "./groups";
+import { MemberHistory } from "./member-history";
 
 const ROLE_NOTE: Record<Role, string> = {
   viewer: "Names and history, never a value",
@@ -37,6 +38,8 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
   const [envs, setEnvs] = useState<ReachedEnvironment[] | null>(null);
   const [link, setLink] = useState<{ email: string; url: string } | null>(null);
   const { copied, copy } = useCopy();
+  // Bumped by every change made here, so the history reads it.
+  const [changed, setChanged] = useState(0);
 
   const load = useCallback(() => {
     workspaceApi.members(project.id).then(setMembers, (e: Error) => setError(e.message));
@@ -56,6 +59,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
     try {
       await f();
       load();
+      setChanged((n) => n + 1);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -99,6 +103,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
               setLink({ email: inv.email, url: inv.url });
               setInviting(false);
               load();
+              setChanged((n) => n + 1);
             } catch (e) {
               setError((e as Error).message);
             }
@@ -187,6 +192,8 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           </ul>
         </section>
       )}
+
+      <MemberHistory project={project.id} members={members} changed={changed} />
     </div>
   );
 }
