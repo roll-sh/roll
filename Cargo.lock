@@ -8789,6 +8789,7 @@ dependencies = [
  "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
+ "oxc_syntax",
  "parking_lot",
  "percent-encoding",
  "pg-storage",
