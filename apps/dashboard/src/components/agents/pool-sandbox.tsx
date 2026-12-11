@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { RentStep } from "@/lib/pool-host";
+import type { Sandbox } from "@/lib/sandboxes-api";
 import { POOL_TERMS, RentProgress } from "../bots/pool-rent";
 import { primaryBtn } from "./gateway/shared";
 import { Dialog } from "./ui/dialog";
@@ -37,12 +38,22 @@ export function PoolOnSandbox({ open, onClose, onExited }: { open: boolean; onCl
     };
   }, [pool, owner]);
   const busy = step !== null && step !== "done" && !error;
+  // The sandbox an earlier try rented: Try again makes the pool on it, never renting a second.
+  const rented = useRef<Sandbox | undefined>(undefined);
   const make = async () => {
     if (!pool?.onNewSandbox) return;
     setError(null);
     setStep("renting");
     try {
-      await pool.onNewSandbox(owner, (s) => alive.current && setStep(s.step), () => !alive.current);
+      await pool.onNewSandbox(
+        owner,
+        (s) => {
+          if (s.step === "starting" || s.step === "making") rented.current = s.sandbox;
+          if (alive.current) setStep(s.step);
+        },
+        () => !alive.current,
+        rented.current,
+      );
       if (alive.current) window.location.assign(poolSettingsHref(owner));
     } catch (e) {
       if (alive.current) setError(message(e));

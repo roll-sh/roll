@@ -21,7 +21,7 @@ import type { AgentsClient } from "./agents-client";
 import { joinProviders } from "./agents-gateway";
 import { sealGatewaySignin } from "./agents-seal";
 import { smallestSize } from "./pool-host";
-import type { CreatedSandbox, NewSandbox, SandboxList } from "./sandboxes-api";
+import { formatHourly, type CreatedSandbox, type NewSandbox, type SandboxList } from "./sandboxes-api";
 
 // ── what a machine card offers ──
 
@@ -49,8 +49,8 @@ export function accessOffer(machine: Machine, plan: GatewayPlan | null, machines
 // ── the one click ──
 
 export type AccessStep =
-  | { step: "renting"; size: string }
-  | { step: "starting"; name: string }
+  | { step: "renting"; size: string; /** What an hour of it costs, as shown (`$0.03/h`, `free`), when the offer says. */ price?: string }
+  | { step: "starting"; name: string; /** The rented sandbox's machine: a retry waits for it instead of renting another. */ id: MachineId }
   | { step: "configuring"; host: string; id: MachineId }
   | { step: "saving" }
   | { step: "joining"; machine: MachineId; name: string }
@@ -99,11 +99,11 @@ function notJoining(m: Machine): string | null {
 }
 
 /**
- * Rent a sandbox (or take `host`), start the gateway there, save the plan with new sandboxes
+ * Rent a sandbox (or take `host`, or wait again for `rented`, the one an earlier try rented), start the gateway there, save the plan with new sandboxes
  * joining, and join every machine; `onStep` at each step. Throws with what went wrong, in words;
  * a machine that doesn't join is a step's `error`, not a failure of the whole.
  */
-export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineId }, onStep: (s: AccessStep) => void, cancelled: () => boolean = () => false): Promise<{ host: Machine; plan: GatewayPlan }> {
+export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineId; rented?: MachineId }, onStep: (s: AccessStep) => void, cancelled: () => boolean = () => false): Promise<{ host: Machine; plan: GatewayPlan }> {
   const earlier = await deps.getPlan();
   if (earlier && opts.host && earlier.host !== opts.host && earlier.members?.length) throw new Error("Your gateway runs elsewhere and machines use it: use that one, or remove its machines first.");
   let host: Machine | undefined;
@@ -113,13 +113,23 @@ export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineI
     const why = hostProblem(host);
     if (why) throw new Error(`${host.name} can't run it: ${why}`);
   } else {
-    const list = await deps.list();
-    if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server: pick one of your machines instead.");
-    const size = smallestSize(list.sizes);
-    if (!size) throw new Error("This roll server offers no sandbox sizes: pick one of your machines instead.");
-    onStep({ step: "renting", size: size.name });
-    const { sandbox, machine } = await deps.create({ name: "model-access", size: size.name });
-    onStep({ step: "starting", name: sandbox.name });
+    let sandbox: { name: string };
+    let machine: { id: MachineId };
+    const again = opts.rented ? (await deps.machines()).find((m) => m.id === opts.rented && m.sandbox && m.sandbox.status !== "failed" && m.sandbox.status !== "deleting") : undefined;
+    if (again) {
+      // An earlier try rented it: wait for that one again, never a second.
+      sandbox = { name: again.name };
+      machine = again;
+    } else {
+      const list = await deps.list();
+      if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server: pick one of your machines instead.");
+      const size = smallestSize(list.sizes);
+      if (!size) throw new Error("This roll server offers no sandbox sizes: pick one of your machines instead.");
+      const price = size.hourly?.running ? formatHourly(size.hourly) : "";
+      onStep({ step: "renting", size: size.name, ...(price ? { price } : {}) });
+      ({ sandbox, machine } = await deps.create({ name: "model-access", size: size.name }));
+    }
+    onStep({ step: "starting", name: sandbox.name, id: machine.id });
     const until = deps.now() + HELLO_WAIT_MS;
     for (;;) {
       if (cancelled()) throw new Error(`Stopped waiting: ${sandbox.name} stays in Sandboxes, and model access can be set up on it once it's up.`);
