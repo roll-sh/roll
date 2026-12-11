@@ -1,5 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -171,19 +172,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     }
   }, [fullName, id]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await load();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [load]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(load, POLL_MS);
 
   // Events for this repo (reviews and threads included) refetch right away instead of waiting for the poll.
   const reloadReview = review.reload;
@@ -193,7 +183,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     reloadReview();
     reloadAi();
   }, [load, reloadReview, reloadAi]);
-  useRepoEvents(repo?.full_name ?? null, { onOther: onEvent });
+  useRepoEvents(repo?.full_name ?? null, { onOther: onEvent, rate: false });
 
   const refresh = useCallback(async () => {
     await Promise.all([load(), refreshRepo(), reloadReview(), reloadAi()]);
