@@ -3063,6 +3063,20 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     w.a.req("POST", &format!("/v1/code/changes/{}/close", other["id"].as_str().unwrap()), None, A).await;
     assert!(inbox("ana", "?all=true").await.1.as_array().unwrap().iter().all(|r| r["subject"]["id"] != other["id"]));
 
+    // A comment on the diff of a pull request ana opened reaches her; her answer in the thread,
+    // naming bo, reaches him.
+    w.set("bo", RepoPermission::Read);
+    let (_, docs) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "Docs", "message": "docs", "files": { "d.txt": { "content": "d\n" } } }))).await;
+    let docs = docs["id"].as_str().unwrap().to_string();
+    let (s, th) = w.as_person("bo", "POST", &format!("/v1/code/changes/{docs}/threads"), Some(json!({ "path": "d.txt", "line": 1, "body": "Why d?" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{th}");
+    let mine = inbox("ana", "").await.1;
+    assert_eq!((mine[0]["reason"].as_str(), mine[0]["subject"]["id"].as_str(), mine[0]["actor"]["user"].as_str()), (Some("reply"), Some(docs.as_str()), Some("bo")), "{mine}");
+    let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/threads/{}/comments", th["id"].as_str().unwrap()), Some(json!({ "body": "@bo for the readme" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let his = inbox("bo", "").await.1;
+    assert_eq!((his[0]["reason"].as_str(), his[0]["subject"]["id"].as_str()), (Some("mention"), Some(docs.as_str())), "{his}");
+
     // An inbox is a person's: a token without one reads none and marks none.
     assert_eq!(w.a.req("GET", "/v1/code/inbox", None, A).await.1, json!([]));
     assert_eq!(w.a.req("POST", "/v1/code/inbox/read", Some(json!({})), A).await.0, StatusCode::FORBIDDEN);

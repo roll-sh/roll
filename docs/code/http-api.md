@@ -744,7 +744,8 @@ GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" |
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
-      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; an issue
+      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; roll's own
+      comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
       assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
       `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
       the last row's `cursor` (the next page); `all=true` keeps done rows. Only rows in repos the caller

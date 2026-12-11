@@ -486,6 +486,10 @@ impl Db {
                 params![id, thread_id, repo_id, author.kind.as_str(), author.name, author.app, body, source, external_id, outside as i64, t, t],
             )?;
             c.execute("UPDATE review_threads SET updated_at = ? WHERE id = ?", params![t, thread_id])?;
+            // The people it reaches hear of it in its own write (the inbox); roll's own comments only.
+            if source == "roll" {
+                crate::inbox::review_comment(c, thread_id, repo_id, author, id, body)?;
+            }
             Ok(())
         })
     }

@@ -10,6 +10,7 @@
 use crate::bots::{bot_by_handle, mentions::mentions};
 use crate::db::now;
 use crate::model::{OwnerKind, RepoRow};
+use crate::review::{Reviewer, ReviewerKind};
 use crate::{Caller, Code, Error, Result, new_id};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -129,6 +130,57 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str) -> c
         Some(to) if to.starts_with("own_") => put(c, &to, reason, "change", change, repo, "roll", None),
         _ => Ok(()),
     }
+}
+
+/// Who a new comment on a pull request's diff tells, in its own write: the people it mentions, then
+/// the thread's other people and whoever opened the pull request. Only roll's own comments: one
+/// synced from a host (GitHub's) told its people there, and a sync of old ones mustn't flood anyone.
+/// Mentions are read here from the text (a `@name` that isn't a bot of the repo's owner); whether
+/// they may read the repo is checked when the inbox is read.
+pub(crate) fn review_comment(c: &Conn<'_>, thread: &str, repo: &str, author: &Reviewer, comment: &str, body: &str) -> code_sql::Result<()> {
+    let Some(change) = c.query("SELECT change_id FROM review_threads WHERE id = ?", [thread], |r| r.get::<_, String>(0))?.into_iter().next() else { return Ok(()) };
+    let owner: Option<String> = c.query("SELECT owner_id FROM repos WHERE id = ?", [repo], |r| r.get(0))?.into_iter().next();
+    let by_name = |name: &str| -> code_sql::Result<Option<String>> {
+        Ok(c.query("SELECT id FROM owners WHERE name = ? AND kind = 'user'", [name.to_ascii_lowercase()], |r| r.get(0))?.into_iter().next())
+    };
+    // The author as an owner (a person), or by its name for anyone else (an agent, a review app,
+    // roll's reviewer): their comments on your pull request are news too, as GitHub's bots' are.
+    let actor = match author.kind {
+        ReviewerKind::User => by_name(&author.name)?.unwrap_or_else(|| author.name.clone()),
+        _ => author.name.clone(),
+    };
+    let mut mentioned = Vec::new();
+    for m in mentions(body) {
+        if m.owner.is_some() {
+            continue;
+        }
+        let bot = match &owner {
+            Some(o) => !c.query("SELECT 1 FROM bots WHERE owner_id = ? AND handle_lower = ?", params![o, m.handle], |r| r.get::<_, i64>(0))?.is_empty(),
+            None => false,
+        };
+        if !bot && let Some(id) = by_name(&m.handle)? && !mentioned.contains(&id) {
+            mentioned.push(id);
+        }
+    }
+    let mut told: HashSet<String> = HashSet::from([actor.clone()]);
+    for to in &mentioned {
+        if told.insert(to.clone()) {
+            put(c, to, "mention", "change", &change, repo, &actor, Some(comment))?;
+        }
+    }
+    let mut people: Vec<String> = c.query(
+        "SELECT DISTINCT o.id FROM review_comments rc JOIN owners o ON o.name = rc.author_name AND o.kind = 'user' \
+         WHERE rc.thread_id = ? AND rc.author_kind = 'user' AND rc.deleted = 0",
+        [thread],
+        |r| r.get(0),
+    )?;
+    people.extend(c.query("SELECT opened_by FROM changes WHERE id = ?", [change.as_str()], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten());
+    for to in people.iter().filter(|p| p.starts_with("own_")).take(REPLY_MAX) {
+        if told.insert(to.clone()) {
+            put(c, to, "reply", "change", &change, repo, &actor, Some(comment))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn routes() -> Router<Arc<Code>> {
