@@ -2,6 +2,8 @@ import { useSigninHref } from "@/lib/signin-href";
 import { useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { EditableBody } from "@/components/code/edit-in-place";
+import { Markdown } from "@/components/code/markdown";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
@@ -103,7 +105,7 @@ export function ConversationView({
       )}
       <div className="mt-4">
         {signedIn ? (
-          <Composer repo={subject.repo} kind={subject.kind} onBots={(m) => (bots.current = m)} onPost={(body) => post(body, bots.current)} />
+          <Composer repo={subject.repo} kind={subject.kind} id={subject.id} onBots={(m) => (bots.current = m)} onPost={(body) => post(body, bots.current)} />
         ) : (
           <p className="rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
             <Link href={signin} className="text-accent">
@@ -216,9 +218,26 @@ function CommentCard({
   );
 }
 
-/** The box at the end: markdown, mentions with their list, ⌘↵ to send. */
-function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change" | "work"; onBots: (m: Map<string, { owner: string; handle: string }>) => void; onPost: (body: string) => Promise<true | false | string> }) {
-  const [body, setBody] = useState("");
+/** The box at the end: markdown with a preview, mentions with their list, ⌘↵ to send. What's typed
+ *  stays with its issue or pull request for the tab's life (GitHub keeps an unsent comment): away
+ *  and back finds it, and closing the tab with it unsent asks first. */
+export function Composer({
+  repo,
+  kind,
+  id,
+  onBots,
+  onPost,
+}: {
+  repo: string;
+  kind: "change" | "work";
+  id: string;
+  onBots: (m: Map<string, { owner: string; handle: string }>) => void;
+  onPost: (body: string) => Promise<true | false | string>;
+}) {
+  const draft = `comment:${kind}:${id}`;
+  const [body, setBody] = useDraft(draft, () => "");
+  const [preview, setPreview] = useState(false);
+  useLeaveGuard(body.trim().length > 0);
   const [sending, setSending] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const ready = body.trim().length > 0 && body.length <= MAX && !sending;
@@ -228,8 +247,10 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
     setSending(true);
     setNote(null);
     setBody("");
+    setPreview(false);
     const ok = await onPost(text);
     setSending(false);
+    // Sent: the draft is the "" it was set to above.
     if (ok !== true) setBody((b) => b || text);
     if (typeof ok === "string") setNote(ok);
   };
@@ -241,6 +262,30 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
       }}
       className="rounded-xl border border-line bg-panel transition-colors focus-within:border-line-2"
     >
+      <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5" role="tablist" aria-label="Write or preview">
+        {(
+          [
+            ["Write", false],
+            ["Preview", true],
+          ] as const
+        ).map(([label, p]) => (
+          <button
+            key={label}
+            type="button"
+            role="tab"
+            aria-selected={preview === p}
+            onClick={() => setPreview(p)}
+            className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {preview ? (
+        <div className="min-h-[84px] px-4 py-3" role="tabpanel" aria-label="Preview">
+          {body.trim() ? <Markdown source={body} className="text-[13.5px]" /> : <p className="text-[13px] text-subtle">Nothing to preview.</p>}
+        </div>
+      ) : (
       <MentionTextarea
         value={body}
         onValue={setBody}
@@ -255,8 +300,9 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
             void send();
           }
         }}
-        className="block min-h-[84px] w-full resize-y rounded-t-xl bg-transparent px-4 py-3 text-[13.5px] leading-[1.5] outline-none placeholder:text-subtle"
+        className="block min-h-[84px] w-full resize-y bg-transparent px-4 py-3 text-[13.5px] leading-[1.5] outline-none placeholder:text-subtle"
       />
+      )}
       <div className="flex items-center justify-between gap-3 border-t border-line px-3 py-2">
         {note ? (
           <p role="alert" className="min-w-0 text-[12px] text-danger">
