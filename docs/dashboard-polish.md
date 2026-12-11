@@ -1219,6 +1219,26 @@ off (dashboard-only fixes):
 - A developer's environments are picked from the project's own (a pattern still typed) and saved
   by Save, not on blur; a role change says so with Undo; Revoke names the invite (#2428, tested).
 
+## Calls the dashboard never made (#2430-#2437)
+
+A scan of every `lib/*-api.ts` for a call nothing in the dashboard makes turned up 43 (each
+client's methods against every other file). The ones a person reaches for first:
+- A secrets registration's credential is replaced in place (a GitHub App's private key, a
+  directory's bind password, a Snowflake admin key, an Atlas client secret): roll tries the new one
+  first, so a refused one keeps the old and says why (#2430, tested). Before, a leaked key meant
+  deleting the registration, refused while anything used it.
+- A secrets folder is deleted from the environment's menu (its name typed first when it holds
+  anything), and a sync is edited in place, its kind and source locked (#2431, tested).
+- A task schedule is edited in place: its target sent only when it changed, over the request it
+  had, so headers and retries stay (#2432, tested).
+- A repo's star count is the split button's other half and lists who starred it (#2433, tested).
+- Tasks' Messages cancels every waiting message a queue or label names; all of them only once
+  `cancel` is typed (#2434, tested).
+- A search judgment list is deleted (#2435, tested); a secrets lease is renewed (#2436).
+- An intermediate CA made from the CLI is finished here (its CSR copied, the signed certificate
+  and chain installed and checked), and a root is renewed, with a new key or the same (#2437,
+  tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1234,9 +1254,11 @@ Ranked by what a person notices first. The top item is in progress.
    releases.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
-3. **Secrets' calls the dashboard never makes:** `editSync`, `deleteFolder`,
-   `replaceGitHubAppKey` and `replaceDirectoryPassword` are in `secrets-api.ts` with no button
-   (the secrets thread's UI: check its open pull requests first).
+3. **Calls still without a button** (the scan above): signing an SSH host or user key
+   (`signHostKey`, `signUserKey`), a transit key's automatic rotation (`setTransitAutoRotate`),
+   checking a TOTP code (`verifyTotp`), a repo's CI usage and reset (`repoCiUsage`, `resetCi`).
+   Apps' data copy (`dataCopy*`) is the apps thread's; billing's `setTerms` and
+   `accountStatement` are the operator's.
 4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
 5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
