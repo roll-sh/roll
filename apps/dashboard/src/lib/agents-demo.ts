@@ -56,7 +56,7 @@ import type {
 import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { DemoAutomations } from "./automations-demo";
-import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice } from "./agents-services";
+import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice, type RepoGroup } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
 import { checkEndpoint, demoModels, incompatible, setEndpoint, withEndpoints } from "./agents-endpoints";
 import { DemoGateway, oldHost } from "./agents-gateway-demo";
@@ -289,9 +289,23 @@ const DEMO_REPOS: RepoChoice[] = [
   { owner: "acme", name: "docs", full_name: "acme/docs", description: "Guides and the API reference", visibility: "public", updated_at: 1_761_700_000 },
 ];
 
-/** The demo owner's roll projects: the app's two repos in one, infra in another; docs in none. */
+/** The orgs the demo person is in: one whose repos their machines clone, one that keeps its repos to its own machines. */
+const DEMO_ORG_REPOS: RepoGroup[] = [
+  {
+    owner: "roll",
+    org: true,
+    repos: [
+      { owner: "roll", name: "roll", full_name: "roll/roll", description: "keep the code rolling", visibility: "private", updated_at: 1_762_100_000 },
+      { owner: "roll", name: "site", full_name: "roll/site", description: "roll.sh", visibility: "public", updated_at: 1_761_950_000 },
+    ],
+  },
+  { owner: "northwind", org: true, repos: [], closed: "northwind keeps its repos to its own machines." },
+];
+
+/** The demo owner's roll projects: the app's two repos in one, infra in another, an org's repo in a third; docs in none. */
 const DEMO_PROJECTS: ProjectChoice[] = [
   { id: "prj_demo_app", name: "Acme app", icon: { kind: "emoji", emoji: "🚀" }, repos: ["acme/web", "acme/roll"] },
+  { id: "prj_demo_roll", name: "roll", icon: null, repos: ["roll/roll"] },
   { id: "prj_demo_infra", name: "Infrastructure", icon: null, repos: ["acme/infra"] },
 ];
 
@@ -1264,6 +1278,9 @@ export class DemoOwner implements AgentsTransport {
       },
       async repos() {
         return DEMO_REPOS;
+      },
+      async repoGroups() {
+        return [{ owner: "acme", org: false, repos: DEMO_REPOS }, ...DEMO_ORG_REPOS];
       },
       async projects() {
         return DEMO_PROJECTS;

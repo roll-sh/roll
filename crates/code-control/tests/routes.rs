@@ -254,6 +254,7 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("PUT", "/ci/runners/box"),
         repo("DELETE", "/ci/runners/box"),
         repo("PUT", "/remote"),
+        repo("POST", "/import"),
         repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),
     ]
@@ -691,6 +692,10 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
         ("GET", "/v1/code/review-requests".into()),
+        ("GET", "/v1/code/inbox".into()),
+        ("GET", "/v1/code/inbox/count".into()),
+        ("POST", "/v1/code/inbox/read".into()),
+        ("POST", "/v1/code/inbox/done".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("PUT", "/v1/code/owners/acme/follow".into()),
         ("DELETE", "/v1/code/owners/acme/follow".into()),
@@ -1315,7 +1320,7 @@ async fn agent_grants_follow_the_auth_matrix() {
     let priv_id = a.req("GET", "/v1/code/repos/acme/priv", None, Some(ADMIN)).await.1["id"].as_str().unwrap().to_string();
     let expired = "rlg_0000000000000000000000000000000000000000000000ff";
     let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(expired.as_bytes()));
-    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None).unwrap();
+    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None, None).unwrap();
     for t in [expired, "rlg_nope"] {
         assert_eq!(git_refs(a, "priv", "git-upload-pack", t).await, UNAUTHORIZED, "{t}");
     }

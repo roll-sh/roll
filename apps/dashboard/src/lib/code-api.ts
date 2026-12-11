@@ -1298,6 +1298,22 @@ export interface ReviewStatus {
   rules: ReviewRules;
 }
 
+/** One row of a person's inbox (`GET /v1/code/inbox`): a pull request or issue where something of
+ *  theirs happened, with its newest cause. */
+export interface InboxItem {
+  id: string;
+  reason: "mention" | "reply" | "assigned";
+  read: boolean;
+  done: boolean;
+  updated_at: number;
+  /** The next page's `before`, from the last row. */
+  cursor: number;
+  repo: string;
+  subject: { kind: "change" | "work"; id: string; number: number; title: string; state: string };
+  actor: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
+  comment: string | null;
+}
+
 export interface ReviewRequest {
   reviewer: Reviewer | string;
   head: string;
@@ -2140,6 +2156,12 @@ export function createCodeApi(
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
     applySuggestion: (thread: string, comment?: string) =>
       call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
+    inbox: (q: { all?: boolean; before?: number; limit?: number } = {}) => call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** Marks the caller's rows read (all of them without `ids`). */
+    inboxRead: (ids?: string[]) => call<null>("POST", "/v1/code/inbox/read", ids ? { ids } : {}),
+    /** Marks the caller's rows done: out of the list until something new happens there. */
+    inboxDone: (ids?: string[]) => call<null>("POST", "/v1/code/inbox/done", ids ? { ids } : {}),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>
@@ -2197,7 +2219,8 @@ export function createCodeApi(
       call<Billing>("PUT", `/v1/code/owners/${enc(owner)}/billing`, patch),
     usage: (owner: string, month?: string) => call<Usage>("GET", `/v1/code/owners/${enc(owner)}/usage${qs({ month })}`),
 
-    work: (repo: string, q: { state?: WorkState; label?: string } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs(q)}`),
+    /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
+    work: (repo: string, q: { state?: WorkState | string; label?: string; before?: number; q?: string; limit?: number } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
@@ -2236,6 +2259,8 @@ export function createCodeApi(
       call<Omit<HostConnection, "repos">>("POST", `/v1/code/owners/${enc(owner)}/hosts`, input),
     /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
     reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
+    /** Import a connected repo's history again after its import failed: it goes on from what's stored. */
+    retryImport: (repo: string) => call<Repo>("POST", `${rp(repo)}/import`),
     deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
     /** A connection's token replaced in place: the host must take it, as the same account. */
     replaceHostToken: (owner: string, id: string, input: { token: string; username?: string; scheme?: string }) =>

@@ -740,6 +740,18 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
+GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+      comment: string | null}]
+      a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
+      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; an issue
+      assigned to them by someone else), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
+      the last row's `cursor` (the next page); `all=true` keeps done rows. Only rows in repos the caller
+      reads now; anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/read {ids?: string[]} · /done {ids?: string[]} → 204    the caller's rows (all of them without
+      `ids`, at most 200 named); done marks read too and leaves the list until something new happens there; ids that
+      aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
@@ -965,7 +977,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label= → WorkItem[]
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
@@ -1936,8 +1948,10 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `bot.start` (a bot's turn, Bots) is roll's own: this route answers it 403.
        Commands on a roll code repo (docs/code/agents.md, "Agents in roll code"): `project.add` with
        `clone: {owner, repo}` and `thread.publish` in a project that is a roll code repo carry a grant
-       for that repo to the daemon. The repo must be the machine's owner's (400 otherwise, 404 when it
-       doesn't exist or the caller can't read it); publishing needs write access to it (403). A
+       for that repo to the daemon. The repo is the machine's owner's, or another owner's the sender
+       reaches (a person, a bot's asker, the operator; 400 for an org's own token): 404 when it doesn't
+       exist or the caller can't read it; publishing needs write access to it (403); 403 `member_machines`
+       when its org keeps its repos to its own machines (docs/code/agents.md, "Agents in roll code"). A
        clone's grant only fetches; a publish's pushes only the thread's worktree branch (400 when that
        is the repo's default branch; a thread without a worktree gets none). `project.pull`, and
        `project.update` with `settings.auto_pull` (it pulls at once), in a roll code project carry a
@@ -2441,6 +2455,10 @@ PUT    /v1/code/repos/{owner}/{repo}/remote {connection?} | {username?, token?} 
        gave access back), or, for a plain remote, with a new login. The host must show the repository (by its id) first; then the
        mirror, the hook and the reconcile start again. Who manages the owner; 400 GitHub's App repos or a connection to another
        host, 404 another owner's connection, 422 the host refused
+POST   /v1/code/repos/{owner}/{repo}/import → Repo   import a connected repo's history again after `import.state` "error" (GitHub's
+       App or another host): it goes on from what the last attempt stored, `import.state` "importing" at once. Who manages the
+       repo; 200 with nothing started while one is importing, 400 a repo not imported from a host, 409 one that's disconnected
+       or whose import is done
 POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
        goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
        200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);

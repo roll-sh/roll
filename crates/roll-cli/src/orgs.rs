@@ -34,6 +34,10 @@ pub enum Org {
         /// Every member's role on the org's projects: none, viewer, developer or admin.
         #[arg(long)]
         base_project: Option<String>,
+        /// Whether members' own machines (their agents' laptops and sandboxes) can work on the
+        /// org's repos, as far as each member reaches them: on (the default) or off.
+        #[arg(long, value_parser = ["on", "off"])]
+        member_machines: Option<String>,
     },
     /// Delete an org (an owner's): only once it holds no repos and no projects.
     Delete { org: String },
@@ -129,8 +133,9 @@ pub async fn org(api: &Api, as_json: bool, cmd: Org) -> anyhow::Result<()> {
             }
             (v, None)
         }
-        Org::Set { org, name, display_name, base_repo, base_project } => {
-            let body = json!({ "name": name, "display_name": display_name, "base_repo_permission": base_repo, "base_project_role": base_project });
+        Org::Set { org, name, display_name, base_repo, base_project, member_machines } => {
+            let member_machines = member_machines.map(|v| v == "on");
+            let body = json!({ "name": name, "display_name": display_name, "base_repo_permission": base_repo, "base_project_role": base_project, "member_machines": member_machines });
             let body = Value::Object(body.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect());
             let v = api.call(Method::PATCH, &format!("/v1/orgs/{org}"), Some(body)).await?;
             if !as_json {

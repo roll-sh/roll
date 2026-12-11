@@ -13,6 +13,7 @@ import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 const PLACES: { key: string; label: string; href: (project: string | null) => string | null }[] = [
   { key: "h", label: "Home", href: () => "/dashboard" },
   { key: "c", label: "Repositories", href: () => "/dashboard/code" },
+  { key: "n", label: "Inbox", href: () => "/dashboard/inbox" },
   { key: "a", label: "MCP and access", href: () => "/dashboard/access" },
   { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
   { key: "s", label: "The project's secrets", href: (p) => p && `/dashboard/projects/${p}/secrets` },
