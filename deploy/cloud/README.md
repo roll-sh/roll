@@ -68,6 +68,20 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Two deploys into a failing node, and a red green one** (2026-12-11, issue #2486). 237c95e3e's
+  swap saw `handoff-failures` (21:08, 21:09) and swapped back (one more at 21:11). From 21:17 one
+  node (task 9fecb1bb, up since 17:09) answered in about 8 s, then failed its health checks; ECS
+  replaced it (21:19) and killed it (21:24, rolld exit 137). Its instance had 46 MiB free at
+  21:19, so e0efe7dee's swap couldn't start, and its canary (21:19) baked into `latency`, already
+  breaching though not yet in ALARM when it began: CloudWatch trails a node going bad by minutes.
+  Why that node ran out of memory isn't known yet: `diagnose`'s last lines of a crashed node were
+  empty, since it dropped every JSON line and the nodes log nothing else. Then ec062e0a2 swapped
+  cleanly (21:56) but its "Close the failure issue" step failed on a GitHub GraphQL error
+  ("Something went wrong"), turning a deploy that went out red. Now `diagnose` prints a crashed
+  node's log events (not its access lines or metrics), a deploy waits until ECS counts every node
+  HEALTHY (read now, not through an alarm), and `report.sh` retries GitHub four times; closing
+  the issue never fails a deploy that went out (a warning, and the next green deploy closes it),
+  and a create that errored is retried only if no issue appeared (#PR_NUMBER).
 - **A build that hung after its push** (2026-12-10, ea4ccfec4, issue #2340). Its "Build and push"
   step pushed the fetch image at 18:04 UTC, then logged nothing until the step's 75-minute limit
   (19:17): the next call, making the build's release for swaps (`ensure_release`: export the
