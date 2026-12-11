@@ -788,7 +788,7 @@ function Form({
             <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
           </Field>
         )}
-        {s.github.screenshot && <Flows projectId={projectId} />}
+        {s.github.screenshot && <Flows projectId={projectId} signIns={saved.github} />}
         {s.github.screenshot && (
           <Field
             label="Flows' sign-ins"
