@@ -189,16 +189,20 @@ export function OneClickLine({ className, compact = false }: { className?: strin
         </p>
       </div>
     );
+  const detail = state.step ? stepWords(state.step) : undefined;
   return (
-    <p data-nodrag role="status" className={cn("flex min-w-0 flex-wrap items-baseline gap-x-2 text-[12px]", className)}>
-      <span className="shimmer">Setting up model access…</span>
-      {state.step && <span className="min-w-0 truncate text-[11.5px] text-subtle">{stepWords(state.step)}</span>}
+    // The step shows only where the line has room for it (never cut mid-word); its title has it always.
+    <div className={cn("@container min-w-0", className)}>
+    <p data-nodrag role="status" title={detail} className="flex min-w-0 items-baseline gap-2 text-[12px] whitespace-nowrap">
+      <span className="shrink-0 shimmer">Setting up model access…</span>
+      {detail && <span className="hidden min-w-0 truncate text-[11px] text-subtle @[22rem]:inline">{detail}</span>}
       {state.step?.step === "starting" && (
-        <button type="button" onClick={stop} className={link} title="It keeps starting in Sandboxes; set model access up again once it's up">
-          Stop waiting
+        <button type="button" onClick={stop} className="ml-auto shrink-0 rounded px-1 text-[11px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg" title="It keeps starting in Sandboxes; set model access up again once it's up">
+          Stop
         </button>
       )}
     </p>
+    </div>
   );
 }
 

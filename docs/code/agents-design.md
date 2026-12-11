@@ -166,21 +166,26 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   card's "nothing can run yet" state, one primary button ("Set up model access" or "Use <host>")
   in the panel with the accent hairline, the notice's one line under it in `text-subtle`, and
   "Sign in on this machine only" as a quiet underline link. A new sandbox being joined shows only
-  "Joining roll gateway on <host>…" shimmering. Never two primaries.
+  "Joining your model access…" shimmering (never the host's name). Never two primaries.
 - **The one click, quietly** (`model-access.tsx`, `OneClickLine`): no dialog. While it runs, the
-  button's place holds "Setting up model access…" shimmering and the step under it in
-  `text-subtle` ("Waiting for model-access to start", with "Stop waiting" as a quiet link then);
-  the canvas toolbar shows the same in one line beside "+ Add", and the gateway's card once it's
-  there. A failure is the error in `danger` with "Try again" and "Dismiss" as quiet links.
-- **What a machine needs** (`AccountNeeded`): a hairline panel on its card (and over the
-  launcher's composer) with one line ("<machine> uses your gateway, which has no Claude account
-  yet.") and a small secondary "Connect Claude" button per provider, never a primary.
+  button's place holds one line: "Setting up model access…" shimmering, the step after it in 11px
+  `text-subtle` where the line has room (a container query; never cut mid-word, always in its
+  title), and, while a sandbox starts, "Stop" as a small
+  text button at the end. The canvas toolbar shows the same beside "+ Add", and the gateway's card
+  once it's there. A failure is the error in `danger` with "Try again" and "Dismiss" as quiet links.
+- **What a machine needs:** on its card, one quiet 11.5px line in `text-subtle` ("No Claude account
+  yet · Connect", Connect an accent text link that brings the gateway's card into view): the
+  accounts are connected in one place. Over the launcher's composer (`AccountNeeded`), a hairline
+  panel with one line and a small secondary "Connect Claude" per provider, never a primary.
 - **The chooser** (`ConnectProvider`): a `PopoverPopup` (glass), 320px. Its title ("Connect
   Claude", "Your Claude accounts", "Add another Claude account"), then rows of a 22px tile, a name
   in 510 and a line in `text-subtle`: the subscription first with a hairline "Recommended" chip,
   the API key, "Custom endpoint…". A disabled row is `text-subtle` and says why on its line. Picking
   one turns the popover into that step (a device code mono with wide tracking, the pasted-address
   field, or the key field) with "Back" at the top right.
+- **The gateway card:** no address line (its accounts say what's there), and THE NOTICE as one
+  line ("Requests go out from <host>", a `Globe`, `text-subtle`) with the whole of it in a hover
+  card (`pop`), on focus too.
 - **The gateway card's accounts:** under who uses it, a hairline and "Your accounts" in 11px
   `text-subtle`, then a row per provider: a 6px dot (`ok` when something serves it, `faint` when
   not, `danger` when every account failed), the name, "· 2 accounts" in `text-subtle`, and

@@ -119,10 +119,12 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
   - A host that reports no sign-ins (a roll from before them; a sandbox keeps the image it was
     made with) shows the subscription disabled, saying so and that a new sandbox has it; the API
     key stays. Nothing is shown as signed in that the host didn't report.
-  - It's offered on the gateway's canvas card (a row per provider: "Claude · 2 accounts" with
-    Manage, or Connect), in the Gateway settings ("Your accounts"), and wherever a machine sends a
-    provider through the gateway with nothing there to serve it (`accountsNeeded`): its card and
-    the launcher say so with "Connect <X>".
+  - They're connected in one place: the gateway's canvas card (a row per provider: "Claude · 2
+    accounts" with Manage, or Connect) and the Gateway settings ("Your accounts"). A machine that
+    sends a provider through the gateway with nothing there to serve it (`accountsNeeded`) says so
+    in one quiet line on its card ("No Claude account yet · Connect", which brings the gateway's
+    card into view); the launcher, where the person is about to use it, offers "Connect <X>"
+    itself.
 - **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
 - **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
   joining instead of asking for a sign-in.
@@ -140,6 +142,8 @@ roll says so plainly, with the gateway computer's name, everywhere the gateway i
 - in setup, which the owner acknowledges (`GatewayPlan.acknowledged_at`);
 - in the Gateway section's list of machines;
 - in a member's machine settings (its endpoint and its providers' rows);
+- on the canvas's gateway card, as one line ("Requests go out from <computer>") with the whole
+  notice on hover and focus;
 - in the new-sandbox dialog when new sandboxes join;
 - beside "Set up model access" (pressing it is the acknowledgement), and beside "Use roll gateway on
   <machine>" ("One click");

@@ -32,11 +32,11 @@ import {
   type PoolSummary,
 } from "@/lib/agents-access";
 import { joinProviders, joinUrl, listNames, reachLine } from "@/lib/agents-gateway";
-import { ONE_CLICK_LINE } from "@/lib/model-access";
+import { accountsNeeded, ONE_CLICK_LINE } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayNotice } from "./gateway/notice";
-import { AccountNeeded, OneClickLine, ProviderList, useOneClick } from "./model-access";
+import { OneClickLine, ProviderList, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
 import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
 import { Card, HoverActions, Tool } from "./nodes";
@@ -365,9 +365,11 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
             </p>
           </div>
         </div>
-        <p data-line className="truncate font-mono text-[11px] text-subtle" title={c.detail}>
-          {c.detail}
-        </p>
+        {c.kind !== "gateway" && (
+          <p data-line className="truncate font-mono text-[11px] text-subtle" title={c.detail}>
+            {c.detail}
+          </p>
+        )}
         {host && (
           <p data-line className="text-[11.5px] text-muted">
             Runs on <span className="font-medium text-fg">{host}</span>
@@ -389,7 +391,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
         {c.kind === "gateway" && c.host && <GatewayAccounts host={c.host} editable={a.editable} />}
         {c.kind === "gateway" && host && users.some((u) => u.machine !== c.host) && (
           <GatewayNotice
-            variant="inline"
+            variant="brief"
             className="[[data-density=compact]_&]:hidden"
             host={host}
             who={{ kind: "machines", names: users.filter((u) => u.machine !== c.host).map((u) => name(u.machine)) }}
@@ -435,11 +437,26 @@ function GatewayAccounts({ host: hostId, editable }: { host: MachineId; editable
   );
 }
 
-/** A machine card's "Connect Claude" when it goes through the gateway with nothing there for it. */
+/**
+ * A machine card's one quiet line when it goes through the gateway with nothing there for what it
+ * sends: "No Claude account yet · Connect", which brings the gateway card (its "Your accounts")
+ * into view. The accounts are the gateway's, connected in one place.
+ */
 export function CardAccountNeeded({ machine }: { machine: Machine }) {
   const a = useCanvasAccess();
-  if (!a?.editable) return null;
-  return <AccountNeeded machine={machine} plan={a.plan} host={a.gatewayHost} />;
+  const { focus } = useAgents();
+  if (!a?.editable || !a.gatewayHost) return null;
+  const needs = accountsNeeded(machine, a.plan, a.gatewayHost);
+  if (!needs.length) return null;
+  return (
+    <p data-line data-nodrag className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle">
+      <span className="min-w-0 truncate">No {listNames(needs.map((p) => p.name)).replace(" and ", " or ")} account yet</span>
+      <span aria-hidden>·</span>
+      <button type="button" onClick={() => focus(GATEWAY_CARD)} className="shrink-0 text-accent hover:underline" aria-label="Connect an account on your gateway">
+        Connect
+      </button>
+    </p>
+  );
 }
 
 /** A machine card's port: drag it onto an access card to connect (filled while the machine goes through anything). */

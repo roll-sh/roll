@@ -179,7 +179,7 @@ function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone, 
     <div data-nodrag role="group" aria-label="Model access" className={`space-y-2 rounded-lg border border-accent/35 px-3 py-2.5 ${className}`}>
       {offer.kind === "joining" ? (
         <p data-line className="text-[12px]">
-          <span className="shimmer">Joining {offer.name}…</span>
+          <span className="shimmer">Joining your model access…</span>
         </p>
       ) : offer.kind === "setup" && going ? (
         <OneClickLine />

@@ -1481,9 +1481,10 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   again if it fails), "Use roll gateway on <machine>" when it has one, or "Joining…" for a new
   sandbox `new_sandboxes` joins. "Sign in on this machine only" leads to the provider's own login.
   Accounts come when they're wanted: the gateway's card lists your accounts per provider
-  (Connect, or Manage and "Add another"), and a machine that sends a provider through the gateway
-  with nothing there for it says so with "Connect <provider>" on its card and in the launcher;
-  each opens one chooser, the subscription first, then an API key, then a custom endpoint.
+  (Connect, or Manage and "Add another"), each opening one chooser, the subscription first, then
+  an API key, then a custom endpoint. A machine that sends a provider through the gateway with
+  nothing there for it says so in one quiet line on its card ("No Claude account yet · Connect",
+  to the gateway's card), and the launcher offers "Connect <provider>" itself.
   Machine settings › Endpoints leads the same way, with every other endpoint behind "Custom
   endpoint".
 - **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
