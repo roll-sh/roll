@@ -1022,22 +1022,50 @@ log narrowed on the server now (the route takes them, followed too). Driven: std
 A pending invite showed only in ⌘K. Home says "You're invited to shop as developer", going to the
 invites page (the email's link accepts it). docs/members.md's Not yet loses the badge.
 
+## Sign-in on the way to a consent comes back to it (#2362)
+
+A code token's sign-in from an OAuth consent or a device page went to `/signin` and landed on
+Home, leaving the client waiting. The page it came from is kept for 15 minutes (`/oauth/` paths
+only, `lib/return-to.ts`) and the sign-in goes back to it; consent and device clear it when they
+open. Not driven signed out: the e2e rolld is open, so tested (`return-to-stash.test.ts`).
+
+## The free plan says so (#2363)
+
+Billing, Home's panel and the sidebar said "capped" on a free plan as though something were wrong.
+They name the free plan and its limit, with Upgrade going to `#plans`.
+
+## A preview's data asks before it goes (#2364)
+
+Reset all, a resource's reset, a restore point's Restore and its delete each ran on one click,
+with nothing to undo them. Reset all asks for the preview's name, as its Delete does; the others
+confirm in roll's dialog, naming what's lost.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **Issues page and search, in roll code.** `…/work` answers 500 ordered by state and priority,
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
-   pull requests.
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+   pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
+   the 70 GB build floor.
+2. **An issue's assignee from its page.** Assign to me, clear, or a name, whether or not bots are
+   on (Linear's and GitHub's side rail); today the field is there only where bots are on.
+3. **An offline machine's threads.** A thread on a machine that went away still reads "working"
+   and counts in the agents row; it says "Offline · was working", isn't counted, and its composer
+   names `roll agent up`.
+4. **Left from the fifth review:** a second-factor step with no way to start over, and a sign-in
+   page whose setup couldn't be read saying "Sign-in isn't set up"; a bot's chat and instructions keep no draft,
+   nor does the New service sheet; lists that stop short (a bot's Work at 50, a cron's runs, org
+   members with no search); org tokens show `usr_` ids.
+5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
