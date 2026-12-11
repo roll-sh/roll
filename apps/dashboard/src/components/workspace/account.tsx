@@ -137,6 +137,12 @@ export function AccountMenu() {
             <UserRound className="size-3.5" /> Account
           </Link>
         )}
+        {!user && operator && (
+          // The admin token isn't a person: become the one who holds this owner (docs/accounts.md, "Claiming an owner").
+          <Link href="/dashboard/people?yourself=1" onClick={() => setOpen(false)} className={`${item} text-accent`}>
+            <UserRound className="size-3.5" /> Sign in as yourself
+          </Link>
+        )}
         <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
           <KeyRound className="size-3.5" /> MCP &amp; access
         </Link>

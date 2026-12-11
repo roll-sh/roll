@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod budget;
 pub mod client;
+pub mod history;
 pub mod object;
 pub mod pack;
 pub mod pktline;
@@ -17,7 +18,8 @@ pub use backend::{
     RefList, RefStatus, RefUpdate, Vouched,
 };
 pub use budget::{BudgetError, Lease, MemoryBudget};
-pub use client::{Client, FetchArgs, Fetched, PushReport};
+pub use client::{Client, FetchArgs, Fetched, PushReport, too_large};
+pub use history::{Batch, History};
 pub use object::{CommitInfo, Kind, Object, ObjectId, TreeEntry, mode, parse_commit, parse_tag, tree_entries};
 pub use pack::Limits;
 pub use server::{ServerConfig, router};

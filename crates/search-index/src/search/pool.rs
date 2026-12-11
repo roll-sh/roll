@@ -528,6 +528,18 @@ impl Pool {
             return;
         }
         if st.threads < self.max {
+            // A background thread (a merge's, at nice 10) starts no worker: the worker would
+            // inherit its priority and serve requests at it. Its job waits for a running worker,
+            // or, with none, runs here. (No merge or conversion queues pool jobs today.)
+            if crate::cpu::is_background() {
+                if st.threads == 0
+                    && let Some(q) = self.pop(&mut st)
+                {
+                    drop(st);
+                    drop(run(q));
+                }
+                return;
+            }
             st.threads += 1;
             st.next_id += 1;
             let id = st.next_id;

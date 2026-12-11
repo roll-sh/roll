@@ -73,7 +73,20 @@ async fn world() -> World {
     assert_eq!(s, StatusCode::CREATED, "{m}");
     let machine = m["machine"]["id"].as_str().unwrap().to_string();
     let token = m["token"].as_str().unwrap().to_string();
+    let Daemon { home, clones, manual, stop } = daemon(url, token).await;
+    World { a, owner, machine, git_url, clones, manual, _home: home, stop: Some(stop) }
+}
 
+struct Daemon {
+    home: tempfile::TempDir,
+    clones: tempfile::TempDir,
+    manual: Arc<FakeProvider>,
+    stop: oneshot::Sender<()>,
+}
+
+/// A daemon whose clone directory is a temp dir, connected to `url` with machine token `token`,
+/// with an echoing `codex` and a `claude` whose turns the test ends.
+async fn daemon(url: String, token: String) -> Daemon {
     let home = tempfile::tempdir().unwrap();
     let clones = tempfile::tempdir().unwrap();
     let config = HostConfig { home: home.path().to_path_buf(), clone_dir: Some(clones.path().to_path_buf()), ..HostConfig::default() };
@@ -93,7 +106,7 @@ async fn world() -> World {
             None => panic!("the link stopped"),
         }
     }
-    World { a, owner, machine, git_url, clones, manual, _home: home, stop: Some(stop) }
+    Daemon { home, clones, manual, stop }
 }
 
 static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -226,8 +239,8 @@ async fn repos_clone_onto_machines_and_new_repos_start_as_projects() {
     // Only the owner's repos, and only ones that exist.
     let (s, v) = w.cmd(json!({ "type": "project.add", "path": "", "clone": { "owner": "acme", "repo": "nope" } })).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
-    // Another owner's repo, even one the sender reads, doesn't open on acme's machine (a bot's turn
-    // on its asker's own machine is the one exception: `bots.rs`).
+    // Another owner's repo, even a public one, doesn't open on acme's machine for an org's token:
+    // only for a person, as far as they reach it (`a_persons_machine_works_on_their_orgs_repos`).
     assert!(w.a.req("POST", "/v1/code/owners", Some(json!({ "name": "other", "kind": "org" })), Some(ADMIN)).await.0.is_success());
     let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "other", "name": "lib", "visibility": "public" })), Some(ADMIN)).await;
     assert!(s.is_success(), "{v}");
@@ -614,4 +627,331 @@ async fn the_first_publish_of_an_empty_repo_starts_its_default_branch() {
     assert_eq!(t.change.map(|c| c.number), Some(n));
     let (_, repo) = w.req("GET", "/v1/code/repos/acme/reviewed", None).await;
     assert!(repo["head_git"].is_null(), "{repo}");
+}
+
+/// Orgs' reach as rolld's workspace answers it, changed between requests: each person's
+/// [`code_control::Orgs`], and one org's (`org`) "members' own machines" setting.
+struct Reach {
+    org: String,
+    /// By `usr_…` and by `own_…` (a grant's person is known to roll code by their owner).
+    people: std::sync::Mutex<std::collections::BTreeMap<String, code_control::Orgs>>,
+    machines: std::sync::atomic::AtomicBool,
+}
+
+impl code_control::OrgReach for Reach {
+    fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
+        Ok(self.people.lock().unwrap().get(user).cloned().unwrap_or_default())
+    }
+
+    fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        self.orgs(code_owner)
+    }
+
+    fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {
+        Ok((code_owner == self.org).then(|| self.machines.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+}
+
+/// Like a laptop cloning its person's org's repos: ada's own machine works on `acme/app` as far as
+/// she reaches it, read on every request. Writing, she clones it to `<clone dir>/acme/app` and
+/// publishes a thread as a change; with read only she still clones but doesn't publish; out of
+/// the org she's refused; and when acme keeps its repos to its own machines she's refused saying so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_machine_works_on_their_orgs_repos() {
+    use code_control::{OrgAccess, Orgs, RepoPermission};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gu = format!("{url}/git");
+    let a = app_with(move |c| {
+        c.admin_token = Some(ADMIN.to_string());
+        c.git_url = gu;
+    });
+    let router = a.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "app", "visibility": "private" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = a.req("POST", &format!("{APP}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "# app\n" } } })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let reach = Arc::new(Reach { org: acme.clone(), people: Default::default(), machines: true.into() });
+    a.code.set_org_reach(reach.clone());
+    let set = |repos: Option<RepoPermission>| {
+        let orgs = match repos {
+            Some(p) => Orgs(Arc::new(std::collections::BTreeMap::from([(acme.clone(), OrgAccess { repos: Some(p), manages: false })]))),
+            None => Orgs::default(),
+        };
+        let mut people = reach.people.lock().unwrap();
+        people.insert("usr_ada".into(), orgs.clone());
+        people.insert(ada.clone(), orgs);
+    };
+    set(Some(RepoPermission::Write));
+
+    // Ada, signed in.
+    let as_ada = |method: &'static str, path: String, body: Option<Value>| {
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: Some(ada.clone()), session: "ses_ada".into() });
+        let a = &a;
+        async move {
+            let r = a.send(req).await;
+            let s = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (s, serde_json::from_slice::<Value>(&bytes).unwrap_or_default())
+        }
+    };
+    let (s, m) = as_ada("POST", "/v1/code/agents/ada/machines".into(), Some(json!({ "name": "laptop" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{m}");
+    let machine = m["machine"]["id"].as_str().unwrap().to_string();
+    let d = daemon(url, m["token"].as_str().unwrap().to_string()).await;
+    let cmd = |command: Value| {
+        let id = format!("c{}", IDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        as_ada("POST", format!("/v1/code/agents/ada/machines/{machine}/commands"), Some(json!({ "id": id, "command": command })))
+    };
+    let clone = json!({ "type": "project.add", "path": "", "clone": { "owner": "acme", "repo": "app" } });
+
+    // Writing: it clones under the org's name and publishes as a change of acme/app.
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!((s, v["type"].as_str()), (StatusCode::OK, Some("created")), "{v}");
+    let project = v["id"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(d.clones.path().join("acme/app/README.md")).unwrap(), "# app\n");
+    let (s, v) = cmd(json!({ "type": "thread.create", "project": project, "provider": "codex", "worktree": true, "title": "Fix" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let thread = v["id"].as_str().unwrap().to_string();
+    let mut worktree = None;
+    for _ in 0..500 {
+        let (_, state) = as_ada("GET", "/v1/code/agents/ada/state".into(), None).await;
+        let state: agent_proto::State = serde_json::from_value(state).unwrap();
+        worktree = state.entities.into_iter().find_map(|m| match m.entity {
+            Entity::Thread(t) if t.id.0 == thread => t.worktree,
+            _ => None,
+        });
+        if worktree.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let worktree = worktree.expect("the thread's worktree reaches the relay");
+    std::fs::write(Path::new(&worktree.path).join("fix.txt"), "fixed\n").unwrap();
+    let publish = json!({ "type": "thread.publish", "thread": thread, "message": "Fix", "land": false });
+    let (s, v) = cmd(publish.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let published: agent_proto::Published = match serde_json::from_value(v.clone()).unwrap() {
+        Reply::Published(p) => p,
+        other => panic!("expected published, got {other:?}"),
+    };
+    let change = published.change.expect("a change of acme/app");
+    let (s, c) = a.req("GET", &format!("{APP}/changes/{change}"), None, Some(ADMIN)).await;
+    assert_eq!((s, c["branch"].as_str()), (StatusCode::OK, Some(worktree.branch.as_str())), "{c}");
+
+    // Read only: it still clones, but doesn't publish.
+    set(Some(RepoPermission::Read));
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!((s, v["id"].as_str()), (StatusCode::OK, Some(project.as_str())), "{v}");
+    std::fs::write(Path::new(&worktree.path).join("fix.txt"), "fixed again\n").unwrap();
+    let (s, v) = cmd(publish.clone()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "read isn't write: {v}");
+
+    // Out of the org: the private repo is a 404, as anywhere else.
+    set(None);
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+
+    // acme keeps its repos to its own machines: refused, saying so, however much she reaches.
+    set(Some(RepoPermission::Write));
+    reach.machines.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("member_machines")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("acme keeps its repos to its own machines, and laptop is ada's"), "{v}");
+    drop(d.stop);
+}
+
+/// A request from a signed-in person (`usr_…`, their roll code owner `own_…`).
+fn signed_in(user: &str, owner: &str, method: &str, path: &str, body: Option<Value>) -> Request<Body> {
+    let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
+    let handle = user.trim_start_matches("usr_").to_string();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(owner.into()), session: format!("ses_{user}") });
+    req
+}
+
+/// `req`, a command to a machine connected as `d`, answered `ok`: the grant it came with.
+async fn granted_by(a: &App, d: &mut common::daemon::Daemon, req: Request<Body>) -> Option<agent_proto::CodeGrant> {
+    use tower::ServiceExt;
+    let router = a.router.clone();
+    let sent = tokio::spawn(async move { router.oneshot(req).await.unwrap().status() });
+    let Some(agent_proto::RelayFrame::Command { id, grant, .. }) = d.recv().await else { panic!("expected a command") };
+    d.send(&agent_proto::DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(sent.await.unwrap(), StatusCode::OK);
+    grant.map(|g| *g)
+}
+
+/// A command's body, under a fresh id.
+fn command(command: Value) -> Option<Value> {
+    Some(json!({ "id": format!("c{}", IDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)), "command": command }))
+}
+
+/// git's first request for `repo` (`owner/name`) with a grant.
+async fn git_refs(a: &App, repo: &str, service: &str, token: &str) -> StatusCode {
+    let req = Request::get(format!("/git/{repo}.git/info/refs?service={service}")).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    a.send(req).await.status()
+}
+
+/// Ada (`usr_ada`, owner `own_…`), acme (an org she manages) and beta (an org she writes), with a
+/// private `beta/secret`; their reach as `Reach` answers it, beta's setting the one it flips.
+async fn orgs_world() -> (App, String, String, Arc<Reach>) {
+    use code_control::{OrgAccess, Orgs, RepoPermission};
+    let a = app_with(|c| c.admin_token = Some(ADMIN.to_string()));
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
+    let beta = a.code.create_org_owner("beta", "Beta", false).unwrap();
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "beta", "name": "secret", "visibility": "private" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    land(&a, "README.md").await;
+    let reach = Arc::new(Reach { org: beta.clone(), people: Default::default(), machines: true.into() });
+    let orgs = Orgs(Arc::new(std::collections::BTreeMap::from([
+        (acme, OrgAccess { repos: Some(RepoPermission::Admin), manages: true }),
+        (beta, OrgAccess { repos: Some(RepoPermission::Write), manages: false }),
+    ])));
+    reach.people.lock().unwrap().extend([("usr_ada".to_string(), orgs.clone()), (ada.clone(), orgs)]);
+    a.code.set_org_reach(reach.clone());
+    (a, ada, "usr_ada".into(), reach)
+}
+
+/// Ada's access to beta as `Reach` answers it: `None` out of the org.
+fn beta_access(reach: &Reach, ada: &str, repos: Option<code_control::RepoPermission>) {
+    let mut people = reach.people.lock().unwrap();
+    for who in ["usr_ada", ada] {
+        let mut orgs = (*people[who].0).clone();
+        match repos {
+            Some(p) => orgs.insert(reach.org.clone(), code_control::OrgAccess { repos: Some(p), manages: false }),
+            None => orgs.remove(&reach.org),
+        };
+        people.insert(who.to_string(), code_control::Orgs(Arc::new(orgs)));
+    }
+}
+
+/// Something lands on beta/secret's default branch (a file named `file`).
+async fn land(a: &App, file: &str) {
+    let (s, v) = a.req("POST", "/v1/code/repos/beta/secret/land", Some(json!({ "message": file, "files": { file: { "content": "x\n" } } })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// The grant of the next `project.pull` the relay asks the machine for within `within`, answered.
+async fn pulled(d: &mut common::daemon::Daemon, within: Duration) -> Option<agent_proto::CodeGrant> {
+    let wait = tokio::time::timeout(within, async {
+        loop {
+            if let Some(agent_proto::RelayFrame::Command { id, command, grant, .. }) = d.recv().await
+                && matches!(*command, agent_proto::Command::ProjectPull { .. })
+            {
+                d.send(&agent_proto::DaemonFrame::Reply { id, result: Reply::Ok }).await;
+                return grant.map(|g| *g);
+            }
+        }
+    });
+    wait.await.ok().flatten()
+}
+
+fn entity(v: Value) -> agent_proto::Stamped {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    agent_proto::Stamped { seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst), entity: serde_json::from_value(v).unwrap() }
+}
+
+/// A daemon's record of an auto-pulling checkout of `repo` (`owner/name`) that's behind.
+fn project_of(id: &str, repo: &str) -> agent_proto::Stamped {
+    let (owner, name) = repo.split_once('/').unwrap();
+    entity(json!({
+        "kind": "project", "id": id, "name": name, "path": format!("/src/{id}"), "repo": { "owner": owner, "repo": name },
+        "git": { "branch": "main", "head": "0000000000000000000000000000000000000000", "remote": null, "dirty": false },
+        "settings": { "auto_pull": true }, "created_at": 1, "updated_at": 1
+    }))
+}
+
+/// Another org's repo never opens on an org's shared machine for one of its members (the org's
+/// other members would read it there): not cloned, and not pulled when the machine's daemon says
+/// a project of its is that repo. The operator's command still opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_driving_an_orgs_machine_is_refused_another_orgs_repo() {
+    let (a, ada, usr, _reach) = orgs_world().await;
+    let url = a.serve().await;
+    let (s, m) = a.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "shared" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{m}");
+    let mid = m["machine"]["id"].as_str().unwrap().to_string();
+    let (mut d, _) = common::daemon::Daemon::connect(&url, m["token"].as_str().unwrap()).await;
+    let path = format!("/v1/code/agents/acme/machines/{mid}/commands");
+    let clone = json!({ "type": "project.add", "path": "", "clone": { "owner": "beta", "repo": "secret" } });
+
+    let r = a.send(signed_in(&usr, &ada, "POST", &path, command(clone.clone()))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "ada reads beta/secret, but not on acme's machine");
+    // The daemon says a project is beta/secret: Pull gets nothing standing on ada either.
+    d.upsert(vec![project_of("prj_x", "beta/secret")]).await;
+    let r = a.send(signed_in(&usr, &ada, "POST", &path, command(json!({ "type": "project.pull", "project": "prj_x" })))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // The operator's command opens it on any machine.
+    let req = Request::post(&path).header("content-type", "application/json").header("authorization", format!("Bearer {ADMIN}")).body(Body::from(command(clone).unwrap().to_string())).unwrap();
+    let g = granted_by(&a, &mut d, req).await.expect("the operator's grant");
+    assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &g.token).await, StatusCode::OK);
+}
+
+/// A grant on another org's repo stands on its person on every use, like their own clone would:
+/// minted by a clone and a publish on ada's own machine, it pushes while she writes, only fetches
+/// once she reads, is a 404 once she's out of the org and a 403 once the org keeps its repos to
+/// its own machines. And the relay auto-pulls that repo there only after a command she sent
+/// granted it on the machine, not because the daemon says a project is it, and no longer once
+/// the machine's project is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_org_repos_grant_follows_its_persons_access_on_every_use() {
+    use code_control::RepoPermission;
+    let (a, ada, usr, reach) = orgs_world().await;
+    let url = a.serve().await;
+    let r = a.send(signed_in(&usr, &ada, "POST", "/v1/code/agents/ada/machines", Some(json!({ "name": "laptop" })))).await;
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let m: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let mid = m["machine"]["id"].as_str().unwrap().to_string();
+    let (mut d, _) = common::daemon::Daemon::connect_to(&url, m["token"].as_str().unwrap(), common::daemon::info(), "ada").await;
+    let path = format!("/v1/code/agents/ada/machines/{mid}/commands");
+    let send = |c: Value| signed_in(&usr, &ada, "POST", &path, command(c));
+
+    // The daemon says a project is beta/secret, auto-pulling: no command of hers granted it on
+    // this machine, so when something lands on it, it isn't pulled.
+    let thread = entity(json!({
+        "kind": "thread", "id": "thr_s", "project": "prj_s", "title": "t", "provider": "codex", "model": null, "runtime_mode": "full_access",
+        "interaction_mode": "default", "cwd": "/src/prj_s-t", "worktree": { "path": "/src/prj_s-t", "branch": "roll/t", "base": "abc" },
+        "status": "idle", "run_count": 0, "pending_requests": 0, "created_at": 1, "updated_at": 1
+    }));
+    d.upsert(vec![project_of("prj_s", "beta/secret"), thread]).await;
+    land(&a, "zero").await;
+    assert!(pulled(&mut d, Duration::from_millis(500)).await.is_none(), "a project the daemon made up isn't pulled");
+
+    // Her clone and her publish: a fetch grant and a push grant, standing on her.
+    let fetch = granted_by(&a, &mut d, send(json!({ "type": "project.add", "path": "", "clone": { "owner": "beta", "repo": "secret" } }))).await.expect("a clone's grant");
+    let push = granted_by(&a, &mut d, send(json!({ "type": "thread.publish", "thread": "thr_s", "message": "m" }))).await.expect("a publish's grant");
+    assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &fetch.token).await, StatusCode::OK);
+    assert_eq!(git_refs(&a, "beta/secret", "git-receive-pack", &push.token).await, StatusCode::OK);
+    // Now when something lands on it, the relay pulls it there, on a grant standing on her.
+    land(&a, "one").await;
+    let pull = pulled(&mut d, Duration::from_secs(9)).await.expect("granted by her clone, it's pulled");
+    assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &pull.token).await, StatusCode::OK);
+
+    // Read only: the push grant stops pushing.
+    beta_access(&reach, &ada, Some(RepoPermission::Read));
+    assert_eq!(git_refs(&a, "beta/secret", "git-receive-pack", &push.token).await, StatusCode::FORBIDDEN);
+    assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &fetch.token).await, StatusCode::OK);
+    // Out of beta: the repo is a 404 to every grant.
+    beta_access(&reach, &ada, None);
+    for g in [&fetch, &push, &pull] {
+        assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &g.token).await, StatusCode::NOT_FOUND);
+    }
+    // Back in, but beta keeps its repos to its own machines: a 403.
+    beta_access(&reach, &ada, Some(RepoPermission::Write));
+    reach.machines.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &fetch.token).await, StatusCode::FORBIDDEN);
+    reach.machines.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &fetch.token).await, StatusCode::OK);
+
+    // The project is removed, and the daemon says another is beta/secret: not pulled again.
+    d.upsert(vec![entity(json!({ "kind": "removed", "entity": "project", "id": "prj_s" }))]).await;
+    d.upsert(vec![project_of("prj_s2", "beta/secret")]).await;
+    land(&a, "two").await;
+    assert!(pulled(&mut d, Duration::from_millis(500)).await.is_none(), "removed, its grant to pull went with it");
 }

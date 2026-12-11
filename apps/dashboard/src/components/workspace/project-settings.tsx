@@ -11,7 +11,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { ProjectApps } from "../apps/project-apps";
-import { IconEditor } from "./project-icon";
+import { IconEditor } from "./project-icon-editor";
 import { confirmAction } from "../confirm-dialog";
 import { manages } from "@/lib/workspace-members";
 
