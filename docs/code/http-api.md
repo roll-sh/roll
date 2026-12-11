@@ -965,7 +965,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label= → WorkItem[]
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
