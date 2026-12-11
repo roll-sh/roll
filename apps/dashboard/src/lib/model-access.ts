@@ -266,11 +266,14 @@ export interface ModelProvider {
 export const MODEL_PROVIDERS: readonly ModelProvider[] = [
   { id: "claude", name: "Claude", key: "anthropic", serves: ["anthropic", "bedrock", "vertex", "anthropic_compatible"], agents: ["claude"] },
   { id: "codex", name: "ChatGPT", key: "openai", serves: ["openai", "azure_openai", "openai_compatible"], agents: ["codex"] },
+  { id: "gemini-cli", name: "Gemini", serves: [], agents: [] },
   { id: "copilot", name: "GitHub Copilot", serves: [], agents: [] },
+  { id: "xai", name: "Grok", serves: [], agents: [] },
   { id: "kimi", name: "Kimi", serves: [], agents: [] },
   { id: "kimi-ai", name: "Kimi (kimi.ai)", serves: [], agents: [] },
-  { id: "xai", name: "Grok", serves: [], agents: [] },
   { id: "meta", name: "Meta AI", serves: [], agents: [] },
+  { id: "antigravity", name: "Antigravity", serves: [], agents: [] },
+  { id: "devin", name: "Devin", serves: [], agents: [] },
 ];
 
 /** The API key's provider in words ("Anthropic", "OpenAI"). */
@@ -290,7 +293,7 @@ export interface ProviderAccounts {
 export const served = (p: ProviderAccounts) => p.key || p.others.length > 0 || p.accounts.some((a) => a.state !== "signed_out");
 
 /**
- * The gateway's accounts per provider, as its host reports them: Claude and ChatGPT always, the
+ * The gateway's accounts per provider, as its host reports them: one with an API key always, the
  * others when the host can sign in to them or has an account of theirs. Never one the host didn't
  * report.
  */

@@ -823,7 +823,7 @@ export function AgentsSurface({
         )}
         <CommandPalette host={host} />
         <ThreadMenuHost />
-        <GatewayPopupHost container={rootEl} />
+        <GatewayPopupHost />
       </div>
     </AgentsContext.Provider></AgentsLayer>
   );

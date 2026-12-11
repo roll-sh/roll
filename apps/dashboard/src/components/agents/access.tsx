@@ -38,7 +38,7 @@ import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayMenu, ManageLine } from "./gateway/manage";
 import { openGatewayPopup } from "./gateway/popup";
 import { GatewayNotice } from "./gateway/notice";
-import { OneClickLine, ProviderList, useOneClick } from "./model-access";
+import { OneClickLine, ProviderList, ProviderMarks, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
 import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
 import { Card, HoverActions, Tool } from "./nodes";
@@ -454,21 +454,19 @@ function GatewayAccounts({ host: hostId, editable }: { host: MachineId; editable
 
 /**
  * A machine card's one quiet line when it goes through the gateway with nothing there for what it
- * sends: "No Claude account yet · Connect", which brings the gateway card (its "Your accounts")
- * into view. The accounts are the gateway's, connected in one place.
+ * sends: every provider's mark and "Connect an account", which opens the gateway's Accounts. The
+ * accounts are the gateway's, connected in one place.
  */
 export function CardAccountNeeded({ machine }: { machine: Machine }) {
   const a = useCanvasAccess();
-  const { focus } = useAgents();
   if (!a?.editable || !a.gatewayHost) return null;
-  const needs = accountsNeeded(machine, a.plan, a.gatewayHost);
-  if (!needs.length) return null;
+  if (!accountsNeeded(machine, a.plan, a.gatewayHost).length) return null;
   return (
-    <p data-line data-nodrag className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle">
-      <span className="min-w-0 truncate">No {listNames(needs.map((p) => p.name)).replace(" and ", " or ")} account yet</span>
-      <span aria-hidden>·</span>
-      <button type="button" onClick={() => focus(GATEWAY_CARD)} className="shrink-0 text-accent hover:underline" aria-label="Connect an account on your gateway">
-        Connect
+    <p data-line data-nodrag className="flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
+      <ProviderMarks max={5} className="text-subtle" />
+      <span className="sr-only">Your gateway has no account yet.</span>
+      <button type="button" onClick={() => openGatewayPopup("accounts")} className="min-w-0 truncate text-accent hover:underline">
+        Connect an account
       </button>
     </p>
   );

@@ -4,9 +4,9 @@
  * surface and never competes with the accent.
  */
 
-import type { ProviderInfo } from "@/lib/agents-api";
+import type { ProviderInfo, SubscriptionProvider } from "@/lib/agents-api";
 import type { Glyph } from "./brand-icons";
-import { AntigravityLogo, ClaudeLogo, CursorLogo, FxLogo, GeminiLogo, GrokLogo, KiroLogo, MuseLogo, OpenAILogo, OpenCodeLogo, PiLogo } from "./provider-logos";
+import { AntigravityLogo, ClaudeLogo, CopilotLogo, CursorLogo, DevinLogo, FxLogo, GeminiLogo, GrokLogo, KimiLogo, KiroLogo, MetaLogo, MuseLogo, OpenAILogo, OpenCodeLogo, PiLogo } from "./provider-logos";
 import { cn } from "./ui";
 
 /** Marks by provider id: the built-in adapters and the ACP agents roll knows (`acp::known_agents`). */
@@ -34,6 +34,40 @@ const LOGOS: Record<string, Glyph> = {
 };
 
 export const providerLogo = (id: string): Glyph | undefined => LOGOS[id];
+
+/** The gateway's subscriptions' marks (docs/code/gateway.md, "Subscriptions"): one per provider. */
+const ACCOUNT_LOGOS: Record<SubscriptionProvider, Glyph> = {
+  claude: ClaudeLogo,
+  codex: OpenAILogo,
+  "gemini-cli": GeminiLogo,
+  copilot: CopilotLogo,
+  xai: GrokLogo,
+  kimi: KimiLogo,
+  "kimi-ai": KimiLogo,
+  meta: MetaLogo,
+  antigravity: AntigravityLogo,
+  devin: DevinLogo,
+};
+
+/** A gateway account's provider mark (`currentColor`, `size-4` by default). */
+export function AccountLogo({ provider, className = "size-4" }: { provider: SubscriptionProvider; className?: string }) {
+  const Logo = ACCOUNT_LOGOS[provider];
+  return Logo ? <Logo className={cn("shrink-0", className)} aria-hidden /> : null;
+}
+
+/** Model names' families, by their usual prefixes: the mark of who makes the model. */
+const MODEL_FAMILIES: [RegExp, Glyph][] = [
+  [/^(anthropic\/)?claude/i, ClaudeLogo],
+  [/^(openai\/)?(gpt|o\d|codex|chatgpt)/i, OpenAILogo],
+  [/^(google\/)?gemini/i, GeminiLogo],
+  [/^(x-?ai\/)?grok/i, GrokLogo],
+  [/^(moonshot(ai)?\/)?kimi/i, KimiLogo],
+  [/^(meta(-llama)?\/)?(llama|muse)/i, MetaLogo],
+  [/^devin/i, DevinLogo],
+];
+
+/** The mark of the family `model` belongs to, when its name says (`claude-sonnet-5`, `gpt-5.5`). */
+export const modelLogo = (model: string): Glyph | undefined => MODEL_FAMILIES.find(([re]) => re.test(model))?.[1];
 
 /**
  * Two letters for a provider without a mark (T3's `providerInstanceInitials`): the first two words'
