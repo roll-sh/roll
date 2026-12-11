@@ -199,7 +199,7 @@ fn truncate(s: &str, n: usize) -> String {
 pub fn new_id(prefix: &str, n: usize) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = vec![0u8; n];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     let suffix: String = b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect();
     format!("{prefix}_{suffix}")
 }

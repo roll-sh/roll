@@ -6437,8 +6437,11 @@ impl Store {
 
     /// A FIPS build's move of an environment's password to its new hash (`roll_crypto::password`):
     /// only while the password is still `old`. Whether it moved.
-    pub fn rehash_password(&self, service: &str, env: &str, old: &str, new: &str) -> Result<bool> {
-        Ok(self.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])? == 1)
+    /// Moves an environment's password hash from `old` to `new` unless it changed in between, and
+    /// answers the hash stored afterwards (another sign-in's rehash may have won).
+    pub fn rehash_password(&self, service: &str, env: &str, old: &str, new: &str) -> Result<Option<String>> {
+        self.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])?;
+        Ok(self.db.query_row("SELECT password_hash FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {
@@ -8184,7 +8187,7 @@ impl Store {
         const KEY: &str = "ssh_host_key";
         if self.state(KEY)?.is_none() {
             let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut seed[..]).map_err(|e| Error::Internal(format!("system randomness: {e}")))?;
+            roll_crypto::random(&mut seed[..]);
             let hex_seed = zeroize::Zeroizing::new(hex::encode(&seed[..]));
             self.claim_state(KEY, &self.sealer.seal("ssh:host_key", &hex_seed))?;
         }

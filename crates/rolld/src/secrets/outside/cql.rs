@@ -325,7 +325,7 @@ pub(super) async fn drop_login(c: &mut Conn, name: &str) -> Result<(), String> {
 fn unknown_password() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut b = [0u8; 40];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(*x % 62) as usize] as char).collect()
 }
 
@@ -368,7 +368,7 @@ mod tests {
 
     fn pw() -> String {
         let mut b = [0u8; 18];
-        getrandom::fill(&mut b).unwrap();
+        roll_crypto::random(&mut b);
         b.iter().map(|x| format!("{x:02x}")).collect::<String>() + "Aa1"
     }
 

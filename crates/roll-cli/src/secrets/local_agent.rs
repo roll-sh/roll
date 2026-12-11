@@ -214,7 +214,7 @@ fn request_token(file: Option<&std::path::Path>) -> anyhow::Result<String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut b = [0u8; 32];
-            getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("system randomness: {e}"))?;
+            roll_crypto::random(&mut b);
             let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
             if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;

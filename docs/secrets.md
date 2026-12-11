@@ -1462,6 +1462,11 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
     visitors' tokens), Ed25519, and RSA keys roll makes (its OIDC issuer, Snowflake key pairs:
     parsing and encoding them stays `rsa`'s, which does no cryptography with them).
   - jsonwebtoken: its aws-lc provider (feature `aws_lc_rs`), installed at startup.
+  - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
+    a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,
+    nonces, tokens and names. That covers roll-secrets, the key shares, the seal, rolld's and the
+    CLI's secrets code, TOTP seeds and roll apps' SSH host key. A roll-crypto test fails on any
+    other source of randomness there.
   - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
     both prefer when they have it. A passkey's attestation chain is checked with the FIPS
     provider's algorithms.

@@ -6456,7 +6456,7 @@ fn policy_value(p: &Value, n: Option<usize>) -> anyhow::Result<String> {
         let mut out = String::with_capacity(len);
         let mut buf = [0u8; 64];
         while out.len() < len {
-            getrandom::fill(&mut buf).expect("system randomness");
+            roll_crypto::random(&mut buf);
             for b in buf {
                 if (b as usize) < limit && out.len() < len {
                     out.push(alphabet[b as usize % alphabet.len()] as char);
@@ -6476,7 +6476,7 @@ fn random_value(n: usize) -> anyhow::Result<String> {
     let mut out = String::with_capacity(n);
     let mut buf = [0u8; 64];
     while out.len() < n {
-        getrandom::fill(&mut buf).expect("system randomness");
+        roll_crypto::random(&mut buf);
         for b in buf {
             if b < 248 && out.len() < n {
                 out.push(ALPHABET[(b % 62) as usize] as char);
