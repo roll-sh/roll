@@ -1239,6 +1239,21 @@ client's methods against every other file). The ones a person reaches for first:
   and chain installed and checked), and a root is renewed, with a new key or the same (#2437,
   tested).
 
+## The rest of the scan (#2439-#2445)
+
+- An SSH CA signs a key someone already has: a person's for the logins it allows, a server's host
+  key for its names, the certificate and known_hosts line to copy. A private key pasted by mistake
+  is refused in the browser before it's sent (#2439, tested).
+- A transit key's rotation schedule is chosen per key; a period set from the CLI stays its own
+  option (#2440).
+- A repo's settings have its CI usage for its managers (an org repo's admins who don't manage the
+  org saw none), read once the section opens (#2441), and start roll CI's carried state again
+  (#2442).
+- A TOTP key checks a code from an authenticator app against its seed, yes or no, for whoever may
+  write it (#2444, tested).
+- A protected environment's All change requests page back with Older: they stopped at the newest
+  200 (#2445, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1254,11 +1269,11 @@ Ranked by what a person notices first. The top item is in progress.
    releases.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
-3. **Calls still without a button** (the scan above): signing an SSH host or user key
-   (`signHostKey`, `signUserKey`), a transit key's automatic rotation (`setTransitAutoRotate`),
-   checking a TOTP code (`verifyTotp`), a repo's CI usage and reset (`repoCiUsage`, `resetCi`).
-   Apps' data copy (`dataCopy*`) is the apps thread's; billing's `setTerms` and
-   `accountStatement` are the operator's.
+3. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+   agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
+   operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
+   or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Next: routes in
+   the products' HTTP contracts that no dashboard client has at all.
 4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
 5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
