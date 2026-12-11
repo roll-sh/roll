@@ -8,7 +8,7 @@
 import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
-import type { Service, TrafficEdge } from "./apps-api";
+import type { ProjectUsage, Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import type { Repo } from "./code-api";
 import { codeShell } from "./code-shell";
@@ -625,8 +625,21 @@ export const projectMonth = (spent: number, m: Month) => (m.elapsed ? (spent / m
 /** Whether a kind has a bill of its own (the rest are counted in what they use). */
 export const metered = (kind: ResourceKind) => kind !== "queue" && kind !== "tasks" && kind !== "repo" && kind !== "mcp_upstream";
 
-/** This month's spend so far on one resource, in USD (0 for kinds without a bill). */
-export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month): Promise<number> {
+// A project's month is one read for all its services (each placed service asked for it).
+const projectMonths = new Map<string, { at: number; usage: Promise<ProjectUsage> }>();
+function usageOfProject(project: string) {
+  const had = projectMonths.get(project);
+  if (had && Date.now() - had.at < 60_000) return had.usage;
+  const usage = servicesApi.projectUsage(project);
+  projectMonths.set(project, { at: Date.now(), usage });
+  usage.catch(() => projectMonths.delete(project));
+  return usage;
+}
+
+/** This month's spend so far on one resource, in USD (0 for kinds without a bill). A service's is
+ *  every environment's and its previews' (what its bill counts), read from its project's month;
+ *  without the project, its production's. */
+export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, project?: string): Promise<number> {
   const days = m.elapsed;
   switch (kind) {
     case "postgres":
@@ -650,6 +663,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "mcp_upstream":
       return 0;
     case "service":
+      if (project) return (await usageOfProject(project)).rows.filter((r) => r.service === ref).reduce((sum, r) => sum + r.usd, 0);
       return (await servicesApi.usage(ref, PRODUCTION, days)).total_usd;
   }
 }
