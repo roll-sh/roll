@@ -29,6 +29,8 @@ import type { RepoPick } from "@/lib/project-repos";
 import { GitHubMark } from "../code/shared";
 import { btn, input, primary } from "../ui";
 import { MachineIcon, ProjectIcon } from "./identity";
+import { machineOptions } from "./machine-options";
+import { roleMachine } from "@/lib/machine-roles";
 import { Steps } from "./project-actions";
 import { shortPath } from "./shared";
 import { ADD_MACHINE_EVENT } from "./settings-ui";
@@ -73,7 +75,9 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
   );
   const [picked, setPicked] = useState<string | null>(null);
   const wanted = picked ?? machine;
-  const m = wanted ? machines.find((x) => x.id === wanted) : machines[0];
+  // None asked for: the Development machine (docs/code/agents.md, "Roles"), else the first.
+  const dev = roleMachine(client.data, "development");
+  const m = wanted ? machines.find((x) => x.id === wanted) : (machines.find((x) => x.id === dev?.id) ?? machines[0]);
   const offline = wanted && !m ? client.data.machines.get(wanted)?.value : undefined;
   const [added, setAdded] = useState<string | null>(null);
   const project = added ? client.data.projects.get(added)?.value : undefined;
@@ -102,7 +106,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
                 className="min-w-0 flex-1"
                 value={m.id}
                 onChange={setPicked}
-                options={machines.map((x) => ({ value: x.id, label: x.name, hint: x.online ? (x.sandbox ? "sandbox" : x.info?.os) : `sandbox · ${machineState(x)}` }))}
+                options={machineOptions(machines, (x) => ({ hint: x.online ? (x.sandbox ? "sandbox" : x.info?.os) : `sandbox · ${machineState(x)}` }))}
               />
             </div>
           )}

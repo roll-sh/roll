@@ -89,7 +89,7 @@ These words mean one thing each, everywhere: the code, the API, the dashboard an
 | **turn** | One unit of work in a session, started by one message or event: `bot_turns`, `btn_…`. |
 | **asker** | The person whose message started a turn. |
 | **principal** | The person whose rights a turn acts within. It's the asker, or for unattended turns the person who set the work up. |
-| **home** | Where a turn runs: a machine (a computer running `roll agent up`) or a sandbox. |
+| **home** | Where a turn runs: a machine (a computer running `roll agent up`), a sandbox, or a machine role (`{"kind":"role","role":"management"}`: whichever machine has it at each turn; docs/code/agents.md, "Roles"). A new bot with no home of its own gets the Management role when a machine has it. |
 | **credential** | What pays for a turn's model calls: a plan sign-in, the pool, or a key or endpoint. |
 | **plan** | A person's own subscription (Claude Pro/Max, ChatGPT Plus/Pro, …), used through the official CLI signed in as them. |
 | **pool** | An org's CLIProxyAPI instance holding its members' plan sign-ins. Bots run on it. |
@@ -143,7 +143,7 @@ CREATE TABLE bots (
   credential    TEXT NOT NULL DEFAULT 'inherit', -- inherit | owner_plan | pool | asker_plan | endpoint | gateway
   endpoint_id   TEXT,                        -- when credential = endpoint
   teammates     TEXT NOT NULL DEFAULT 'ask_owner', -- personal bots: owner_plan | ask_owner | asker_plan
-  home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"}
+  home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"} | {"kind":"role","role":"…"}
   owner_user    TEXT,                        -- the person, for a personal bot; NULL for an org bot
   allow         TEXT NOT NULL DEFAULT '[]',  -- bots and apps whose text may start its turns
   fix_checks    INTEGER NOT NULL DEFAULT 1,

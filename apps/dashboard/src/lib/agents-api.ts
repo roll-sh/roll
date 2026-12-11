@@ -110,16 +110,44 @@ export interface ProjectLogo {
 
 export type MachineKind = "laptop" | "desktop" | "server" | "cloud" | "container";
 
-/** `PATCH …/machines/{machine}`: a colour or kind to set, `null` to clear one, absent to keep it. */
+/**
+ * A machine's colour: one of a bot's ten (`--bot-<name>` tokens, one lightness, no orange). A faint
+ * tint behind its card header, its row and its dot in pickers: never text, a button or a state.
+ */
+export type MachineColor = "blue" | "sky" | "teal" | "green" | "lime" | "yellow" | "red" | "pink" | "violet" | "slate";
+export const MACHINE_COLORS: readonly MachineColor[] = ["blue", "sky", "teal", "green", "lime", "yellow", "red", "pink", "violet", "slate"];
+
+/**
+ * What a machine is for (docs/code/agents.md, "Roles"): a preset (`management`, `gateway`,
+ * `development`, `checks`, `temporary`) or words its owner typed. `lib/machine-roles.ts` has the rest.
+ */
+export type MachineRole = string;
+
+/** How long a temporary machine lives: hours after it was last used, or until a time. */
+export type MachineLifetime = { idle_hours: number } | { at: Millis };
+
+/** `PATCH …/machines/{machine}`: what to set, `null` to clear it, absent to keep it (`temporary: null` is Keep). */
 export interface MachineStyle {
-  color?: IdentityColor | null;
+  color?: MachineColor | null;
   kind?: MachineKind | null;
+  role?: MachineRole | null;
+  tags?: string[];
+  temporary?: MachineLifetime | null;
 }
 
-/** A machine's colour and kind as its owner set them on the relay (unset: from its id and OS). */
+/** A machine's colour, kind, role and tags as its owner set them on the relay (unset: from its id and OS, no role). */
 export interface MachineAppearance {
-  color?: IdentityColor;
+  color?: MachineColor;
   kind?: MachineKind;
+  role?: MachineRole;
+  tags?: string[];
+}
+
+/** A temporary machine: when it goes as things stand, and why it waits when it's past that. */
+export interface MachineTemporary {
+  lifetime: MachineLifetime;
+  expires_at: Millis;
+  waiting?: string;
 }
 
 /** A project's settings (T3's per-project settings); `project.update` replaces them whole. */
@@ -1622,8 +1650,10 @@ export interface Machine {
   online: boolean;
   info: MachineInfo | null;
   sandbox: SandboxInfo | null;
-  /** Its colour and kind, as its owner set them. */
+  /** Its colour, kind, role and tags, as its owner set them. */
   appearance: MachineAppearance;
+  /** Set when it's temporary. */
+  temporary?: MachineTemporary;
   created_at: Millis;
   last_seen: Millis | null;
 }
@@ -2899,13 +2929,26 @@ export const machineD = obj<Machine>({
   ),
   appearance: withDefault(
     obj<MachineAppearance>({
-      color: identityColorD,
+      color: Object.assign((v: unknown) => (typeof v === "string" && (MACHINE_COLORS as readonly string[]).includes(v) ? (v as MachineColor) : undefined), { missing: () => undefined }),
       kind: Object.assign(
         (v: unknown) => (typeof v === "string" && ["laptop", "desktop", "server", "cloud", "container"].includes(v) ? (v as MachineKind) : undefined),
         { missing: () => undefined },
       ),
+      role: optional(str),
+      tags: optional(array(str)),
     }),
     () => ({}),
+  ),
+  temporary: optional(
+    obj<MachineTemporary>({
+      lifetime: Object.assign(
+        (v: unknown, p: string, ctx: DecodeCtx): MachineLifetime =>
+          typeof v === "object" && v !== null && "at" in v ? obj<{ at: Millis }>({ at: int })(v, p, ctx) : obj<{ idle_hours: number }>({ idle_hours: int })(v, p, ctx),
+        {},
+      ),
+      expires_at: int,
+      waiting: optional(str),
+    }),
   ),
   created_at: int,
   last_seen: opt(int),

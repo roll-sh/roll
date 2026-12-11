@@ -1536,7 +1536,8 @@ fn machine() -> Machine {
         online: true,
         info: Some(info()),
         sandbox: Some(SandboxInfo { local: false, size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
-        appearance: MachineAppearance { color: Some(IdentityColor::Violet), kind: Some(MachineKind::Cloud) },
+        appearance: MachineAppearance { color: Some(MachineColor::Violet), kind: Some(MachineKind::Cloud), role: Some(MachineRole::Management), tags: vec!["eu".into()] },
+        temporary: Some(Temporary { lifetime: MachineLifetime::IdleHours(24), expires_at: T + 86_400_000, waiting: Some("it hosts the gateway".into()) }),
         created_at: T,
         last_seen: Some(T),
     }
@@ -1554,7 +1555,7 @@ fn asleep() -> Vec<Machine> {
     let vm = SandboxPrice { running: HourlyPrice { price_usd: 0.016438 }, stopped: HourlyPrice { price_usd: 0.000438 } };
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
-        Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), ..machine() },
+        Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), appearance: MachineAppearance { role: Some(MachineRole::Custom("eval box".into())), ..MachineAppearance::default() }, temporary: Some(Temporary { lifetime: MachineLifetime::At(T + 3_600_000), expires_at: T + 3_600_000, waiting: None }), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), ..machine() },
         Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
     ]
@@ -1563,7 +1564,7 @@ fn asleep() -> Vec<Machine> {
 fn stream() -> Vec<StreamEvent> {
     vec![
         StreamEvent::Entity(Box::new(Mirrored { cursor: 7, machine: mch(), entity: Entity::Thread(thread()), private_to: None })),
-        StreamEvent::Machine { cursor: 8, machine: machine() },
+        StreamEvent::Machine { cursor: 8, machine: Box::new(machine()) },
         StreamEvent::MachineRemoved { cursor: 9, machine: mch() },
         StreamEvent::Delta { machine: mch(), delta: deltas().remove(1) },
         StreamEvent::Canvas { cursor: 10, revision: 3, updated_at: 1_762_000_000_000 },

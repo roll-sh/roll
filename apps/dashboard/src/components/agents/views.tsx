@@ -58,6 +58,7 @@ import type { Order } from "@/lib/agents-layout";
 import { Menu, type MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
 import { ShelfControl } from "./project-shelf";
+import { MachineRoleFilter } from "./machine-role-filter";
 import { openShelf } from "@/lib/agents-shelf";
 import { openPalette } from "@/lib/agents-palette";
 import { Popover, PopoverPopup, PopoverTrigger, Segmented, Select, Switch } from "./ui";
@@ -514,6 +515,7 @@ export function ViewsBar({
         <LayoutSwitch layout={layoutOf(shownDisplay)} onChange={setLayout} />
         <ShelfControl data={data} focused={focused?.id ?? null} phone={phone} />
         <DisplayMenu display={v.current.display} phone={phone} onChange={v.setDisplay} />
+        <MachineRoleFilter data={data} filter={v.filter} onChange={v.setFilter} />
         <button
           onClick={() => setEditor((e) => (e ? null : { mode: "edit" }))}
           aria-expanded={!!editor}
@@ -552,7 +554,7 @@ export function ViewsBar({
 }
 
 const threadFilter = (f: ViewFilter) => !!(f.status?.length || f.providers?.length || f.text?.trim());
-const filterCount = (f: ViewFilter) => (f.machines?.length ?? 0) + (f.projects?.length ?? 0) + (f.status?.length ?? 0) + (f.providers?.length ?? 0) + (f.text?.trim() ? 1 : 0);
+const filterCount = (f: ViewFilter) => (f.machines?.length ?? 0) + (f.roles?.length ?? 0) + (f.tags?.length ?? 0) + (f.projects?.length ?? 0) + (f.status?.length ?? 0) + (f.providers?.length ?? 0) + (f.text?.trim() ? 1 : 0);
 
 const HIDE_LABEL: Record<Hideable, { label: string; hint: string }> = {
   idle: { label: "Idle threads", hint: "Not working, not waiting, nothing new" },

@@ -4,7 +4,7 @@ import { ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pa
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Link } from "@/components/link";
-import { viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
+import { sameHome, viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
@@ -272,7 +272,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
 function ModelChip({ bot: b, ctx, edits, onChanged, narrow }: { bot: BotRow; ctx: OwnerContext | null; edits: boolean; onChanged: (b: Partial<BotRow>) => void; narrow: boolean }) {
   const homes = ctx?.options?.homes ?? null;
   const label = modelLabel(b, homes);
-  const home = homes?.find((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const home = homes?.find((h) => sameHome(h.home, b.home));
   const models = home?.providers.find((x) => x.id === b.provider)?.models ?? [];
   const value = b.model ?? models.find((m) => m.default)?.id ?? null;
   const chip = `inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-full border border-line-2 px-2.5 text-[12px] text-muted transition-colors duration-150 ${narrow ? "max-w-[112px] max-sm:hidden" : "max-w-[180px] max-sm:hidden"}`;
