@@ -1,5 +1,5 @@
 import { Check, ChevronRight, LoaderCircle, Plus } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { appsApi, parseEnv, SERVICE_NAME, type Plan, type Quote, type RootCandidate, type Service, type ServiceType, type Source } from "@/lib/apps-api";
 import { codeApi, type Repo } from "@/lib/code-api";
@@ -71,6 +71,7 @@ export function NewServiceSheet({
   // project and per card it was asked from; a made service forgets it. A registry password never.
   const draftAt = `new-service:${project.id}:${preset?.repo ?? ""}:${(preset?.links ?? []).join(",")}:`;
   const draft = (k: string) => draftAt + k;
+  const errId = useId();
   const [view, setView] = useDraft<View>(draft("view"), () => preset?.repo ? "set" : "pick");
   const [from, setFrom] = useDraft<From>(draft("from"), () => "repo");
   const install = useInstallLine();
@@ -450,8 +451,8 @@ export function NewServiceSheet({
                   <Label>
                     Git URL <span className="font-normal">any host, no app to install</span>
                   </Label>
-                  <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={`${field} ${gitOk ? "" : "border-danger/60"}`} spellCheck={false} aria-invalid={!gitOk} aria-label="Git URL" />
-                  {!gitOk && <p className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
+                  <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={`${field} ${gitOk ? "" : "border-danger/60"}`} spellCheck={false} aria-invalid={!gitOk} aria-describedby={gitOk ? undefined : `${errId}-git`} aria-label="Git URL" />
+                  {!gitOk && <p id={`${errId}-git`} className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
                 </>
               )}
               {code && gitOk && (
@@ -515,9 +516,11 @@ export function NewServiceSheet({
                       }}
                       aria-label="Name"
                       aria-invalid={!!name && !SERVICE_NAME.test(name)}
+                      aria-describedby={name && !SERVICE_NAME.test(name) ? `${errId}-name` : undefined}
                       className={`${field} ${name && !SERVICE_NAME.test(name) ? "border-danger/60" : ""}`}
                       spellCheck={false}
                     />
+                    {name && !SERVICE_NAME.test(name) && <p id={`${errId}-name`} className="mt-1.5 text-[11.5px] text-danger">1–32 characters of a-z, 0-9 and -, not starting or ending with -.</p>}
                   </div>
                 )}
                 {code && (

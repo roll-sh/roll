@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Bell, GripVertical, KeyRound, Lock, Pencil, Plus, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ENV_SLUG, KEY_TYPES, LABEL_PART, SECRET_KEY, secretsHealth, type Environment, type EnvironmentBreak, type EnvironmentDeletion, type KeyType, type PasswordClass, type Required } from "@/lib/secrets-api";
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { actorOptions, usePeople } from "./people";
@@ -306,6 +306,7 @@ const CLASS_SHORT: Record<PasswordClass, string> = { lower: "a-z", upper: "A-Z",
 /** Keys every standard environment must set, each with what its value must be (typed keys). */
 function RequiredKeys({ onError }: { onError: (e: string) => void }) {
   const { api, reloadEnvs, required, reloadRequired } = useSecrets();
+  const lengthId = useId();
   const [adding, setAdding] = useState<Required>({ key: "", path: "/", comment: "" });
   const [pwLength, setPwLength] = useState("");
   const [pwClasses, setPwClasses] = useState(CLASS_SETS[0].value);
@@ -389,7 +390,7 @@ function RequiredKeys({ onError }: { onError: (e: string) => void }) {
         </label>
         <label className="w-24">
           <span className={label}>Password ≥</span>
-          <input value={pwLength} onChange={(e) => setPwLength(e.target.value.replace(/\D/g, ""))} inputMode="numeric" placeholder="32" aria-invalid={!lengthOk} className={`${field} h-7 font-mono text-[12px]`} />
+          <input value={pwLength} onChange={(e) => setPwLength(e.target.value.replace(/\D/g, ""))} inputMode="numeric" placeholder="32" aria-invalid={!lengthOk} aria-describedby={lengthOk ? undefined : lengthId} className={`${field} h-7 font-mono text-[12px]`} />
         </label>
         {pwLength && (
           <div>
@@ -404,6 +405,7 @@ function RequiredKeys({ onError }: { onError: (e: string) => void }) {
         <button type="submit" className={button} disabled={!keyOk || busy}>
           <Plus className="size-3.5" /> Require
         </button>
+        {!lengthOk && <p id={lengthId} className="w-full text-[11.5px] text-danger">A password policy&apos;s length is 8 to 256.</p>}
       </form>
     </Section>
   );
@@ -412,6 +414,7 @@ function RequiredKeys({ onError }: { onError: (e: string) => void }) {
 /** A backup sealed to a public key the team holds (`roll secrets keygen`): the browser never sees the secret key. */
 function Backup() {
   const { api, project } = useSecrets();
+  const keyId = useId();
   const [recipient, setRecipient] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -445,11 +448,12 @@ function Backup() {
       >
         <label className="min-w-72 flex-1">
           <span className={label}>Public key (from roll secrets keygen)</span>
-          <input value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="base64url, 43 characters" spellCheck={false} className={`${field} h-7 font-mono text-[12px]`} aria-invalid={recipient.trim() !== "" && !ok} />
+          <input value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="base64url, 43 characters" spellCheck={false} className={`${field} h-7 font-mono text-[12px]`} aria-invalid={recipient.trim() !== "" && !ok} aria-describedby={recipient.trim() !== "" && !ok ? keyId : undefined} />
         </label>
         <button type="submit" className={button} disabled={!ok || busy}>
           {busy ? "Sealing…" : "Download backup"}
         </button>
+        {recipient.trim() !== "" && !ok && <p id={keyId} className="w-full text-[11.5px] text-danger">A public key is 43 characters of base64url.</p>}
       </form>
       <ErrorNote error={error} onDismiss={() => setError(null)} className="mt-2" />
       <p className="mt-1.5 text-[11.5px] text-muted">

@@ -1196,12 +1196,14 @@ function LinesArea({ lines, min, ...rest }: { lines: string; min: number } & Omi
  *  is taken in until every line reads. */
 function RelationsField({ label, relations, onChange }: { label: string; relations: Relation[] | undefined; onChange: (relations: Relation[]) => void }) {
   const [bad, setBad] = useState<string[]>([]);
+  const badId = useId();
   const lines = relationLines(relations);
   return (
     <>
       <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
+        aria-describedby={bad.length > 0 ? badId : undefined}
         key={lines}
         lines={lines}
         min={1}
@@ -1213,7 +1215,7 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
         }}
       />
       {bad.length > 0 && (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
           Not taken in: a line is schema.table(column, …) -&gt; schema.table(column, …); not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}
@@ -1225,12 +1227,14 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
  *  kept as typed: nothing is taken in until every line reads. */
 function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRule | undefined; onChange: (rule: SubsetRule | null) => void }) {
   const [bad, setBad] = useState<string[]>([]);
+  const badId = useId();
   const lines = subsetLines(rule);
   return (
     <>
       <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
+        aria-describedby={bad.length > 0 ? badId : undefined}
         key={lines}
         lines={lines}
         min={2}
@@ -1242,7 +1246,7 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
         }}
       />
       {bad.length > 0 && (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
           Not taken in: a line is schema.table = all, none, a share (5%), where &lt;condition&gt; or with &lt;parent&gt;; not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}
