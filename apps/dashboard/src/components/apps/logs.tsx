@@ -37,6 +37,8 @@ export function RuntimeLogs({
   // A request's trace, opened from its line.
   const [trace, setTrace] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  // Tries that dropped or were refused since the stream was last up: "Connecting…" isn't forever.
+  const [drops, setDrops] = useState(0);
   const [paused, setPaused] = useState(false);
   const [filter, setFilter] = useState(initialFilter ?? "");
   const [instance, setInstance] = useState("");
@@ -103,6 +105,7 @@ export function RuntimeLogs({
     if (!visible) return;
     buffer.current = [];
     setLines([]);
+    setDrops(0);
     let pending = false;
     const flush = () => {
       pending = false;
@@ -112,7 +115,10 @@ export function RuntimeLogs({
       { runtime: { service, env, http: requests, narrow: { instance: instance || undefined, ...(requests ? {} : { level: level || undefined, deployment: deployment || undefined, stream: stream || undefined }) } } },
       {
         tail: 500,
-        onOpen: setOpen,
+        onOpen: (o) => {
+          setOpen(o);
+          setDrops((d) => (o ? 0 : d + 1));
+        },
         onReset: () => {
           buffer.current = [];
           flush();
@@ -355,6 +361,8 @@ export function RuntimeLogs({
         empty={
           lines.length ? (
             "Nothing matches the filter."
+          ) : !open && drops > 0 ? (
+            <span className="text-muted">Can&apos;t reach its log stream just now: trying again{drops > 1 ? ` (${drops} tries)` : ""}…</span>
           ) : !open ? (
             <span className="shimmer">Connecting…</span>
           ) : requests ? (
