@@ -197,7 +197,7 @@ function CommentCard({
         )}
       </header>
       <div className="px-4 pt-1.5 pb-3">
-        <EditableBody value={c.body} canEdit={saved} onSave={(body) => viewerBots.editComment(subject, c.id, body).then(onChanged)} className="text-[13.5px]" />
+        <EditableBody repo={subject.repo} value={c.body} canEdit={saved} onSave={(body) => viewerBots.editComment(subject, c.id, body).then(onChanged)} className="text-[13.5px]" />
       </div>
       {c.failed && (
         <p className="flex items-center gap-3 px-4 pb-3 text-[12.5px] text-danger">
