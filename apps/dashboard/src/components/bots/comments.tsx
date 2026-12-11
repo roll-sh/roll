@@ -1,3 +1,4 @@
+import { useSigninHref } from "@/lib/signin-href";
 import { useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { EditableBody } from "@/components/code/edit-in-place";
@@ -53,6 +54,7 @@ export function ConversationView({
   /** On a lead's goal: the lead's bot id and its team view, which the lead's tracking comment links to. */
   team?: { bot: string; href: string } | null;
 }) {
+  const signin = useSigninHref();
   const { state, mine, post, drop, refresh } = conv;
   const bots = useRef(new Map<string, { owner: string; handle: string }>());
   if (state.status === "absent") return null;
@@ -104,7 +106,7 @@ export function ConversationView({
           <Composer repo={subject.repo} kind={subject.kind} onBots={(m) => (bots.current = m)} onPost={(body) => post(body, bots.current)} />
         ) : (
           <p className="rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
-            <Link href={`/signin?return_to=${encodeURIComponent(typeof location === "undefined" ? "/" : location.pathname)}`} className="text-accent">
+            <Link href={signin} className="text-accent">
               Sign in
             </Link>{" "}
             to comment, or to mention a bot.

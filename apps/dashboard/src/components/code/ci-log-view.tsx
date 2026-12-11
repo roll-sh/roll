@@ -1,3 +1,4 @@
+import { showNotice } from "@/lib/notice";
 import { ArrowDownToLine, ChevronDown, ChevronUp, Copy, Download, Search } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { copyPlain } from "@/lib/clipboard";
@@ -248,7 +249,12 @@ export function LogView({ log, version, cut, live, name, status }: Props) {
   const copyAll = async () => {
     let out = "";
     for (let i = 0; i < log.lines; i++) out += `${plainLine(log.line(i))}\n`;
-    await copyPlain(out, box.current).catch(() => {});
+    // Copied only once it was (a long log goes through the box's own selection over plain http).
+    const ok = await copyPlain(out, box.current).then(
+      () => true,
+      () => (showNotice({ text: "Couldn't copy the log: use Download instead.", error: true }), false),
+    );
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };

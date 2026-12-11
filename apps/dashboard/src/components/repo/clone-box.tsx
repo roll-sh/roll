@@ -1,6 +1,6 @@
+import { copyOrSay } from "@/lib/notice";
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
-import { copyPlain } from "@/lib/clipboard";
 
 /** A command in a hairline box with a copy button. */
 export function CopyLine({ text, label, className = "" }: { text: string; label?: string; className?: string }) {
@@ -12,9 +12,12 @@ export function CopyLine({ text, label, className = "" }: { text: string; label?
       <button
         type="button"
         onClick={() => {
-          copyPlain(text).catch(() => {});
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1200);
+          // "Copied" only once it was; a refused copy says so.
+          void copyOrSay(text).then((ok) => {
+            if (!ok) return;
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          });
         }}
         className="min-h-6 min-w-6 shrink-0 p-0.5 text-subtle transition hover:text-fg"
         title="Copy"
@@ -35,9 +38,12 @@ export function CopyBlock({ text }: { text: string }) {
       <button
         type="button"
         onClick={() => {
-          copyPlain(text).catch(() => {});
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1200);
+          // "Copied" only once it was; a refused copy says so.
+          void copyOrSay(text).then((ok) => {
+            if (!ok) return;
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          });
         }}
         className="absolute top-2.5 right-2.5 p-0.5 text-subtle transition hover:text-fg"
         title="Copy"
