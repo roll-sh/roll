@@ -1335,11 +1335,13 @@ crashes() {
   for id in $ids; do
     echo "  last lines of $id:"
     # The nodes log JSON (ROLL_LOG_FORMAT=json): their events, without the access lines and EMF
-    # metrics (`route`, `_aws`). Dropping every `{` line printed nothing at all (2026-12-11).
-    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 500 --output json 2>/dev/null |
-      jq -r '[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
+    # metrics (`route`, `_aws`). Dropping every `{` line printed nothing at all (2026-12-11). The
+    # last NODE_LOG_LINES (60) of the newest 10,000 lines: access lines are most of them, and 12
+    # showed only a node's last three minutes, not what took it down.
+    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 10000 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_LINES:-60}" '[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
           | "\(.timestamp // "") \(.level // "") \(.target // ""): \(.msg // .message // "") \(del(.timestamp, .level, .target, .msg, .message) | if length > 0 then tojson else "" end)")
-          else . end] | .[-12:][] | "    \(.[0:400])"' || echo "    (no log stream)"
+          else . end] | .[-$n:][] | "    \(.[0:400])"' || echo "    (no log stream)"
   done
 }
 
