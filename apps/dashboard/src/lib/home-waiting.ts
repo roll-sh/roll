@@ -190,3 +190,34 @@ export function useReviewAsks(): ReviewAsk[] {
   }, []);
   return asks;
 }
+
+// ── invites waiting on you ──
+
+/** `GET /v1/workspace/invites`: the invites to projects waiting for the signed-in person. */
+export interface InviteAsk {
+  id: string;
+  project_name: string;
+  role: string;
+  state: string;
+}
+
+/** Home's pill for each invite still to accept (`pending`): it goes to the invites page, where
+ *  the email's link accepts it (the token is only in the email). */
+export function invitePills(invites: InviteAsk[]): Attention[] {
+  return invites
+    .filter((i) => i.state === "pending")
+    .map((i) => ({ key: `invite:${i.id}`, tone: "accent" as const, text: `You're invited to ${i.project_name} as ${i.role}`, href: "/dashboard/invites" }));
+}
+
+/** The person's invites, read when Home opens; nothing for someone signed out or when it fails. */
+export function useInviteAsks(): InviteAsk[] {
+  const [invites, setInvites] = useState<InviteAsk[]>([]);
+  useEffect(() => {
+    let live = true;
+    void callQuiet<InviteAsk[]>("/v1/workspace/invites").then((l) => live && setInvites(l), () => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return invites;
+}

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
-import { NOTHING, pills, reviewPills, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
+import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
@@ -42,7 +42,8 @@ export function Home() {
   const known = ws.status === "ready";
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
-  const waitingOn = known ? [...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)), ...reviewPills(reviews)] : [];
+  const invites = useInviteAsks();
+  const waitingOn = known ? [...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)), ...reviewPills(reviews), ...invitePills(invites)] : [];
   // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
   const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];
