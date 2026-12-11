@@ -57,6 +57,14 @@ function varRef(t: string): string | null {
   return /^\$([A-Z_][A-Z0-9_]{0,63})$/.test(t) ? t.slice(1) : null;
 }
 
+/** A step as a comment names it: what it does, never a value typed (the file is shared; a typed
+ *  value can be a password the flow holds in the clear). */
+function told(s: unknown): string {
+  const step = s as Record<string, unknown>;
+  if (step && typeof step === "object" && Array.isArray(step.type)) return JSON.stringify({ ...step, type: [step.type[0], "…"] });
+  return JSON.stringify(s);
+}
+
 /** A variable name's part from a selector: `#email`, `input[name="email"]`, `[data-testid="card-no"]` → `EMAIL`, `CARD_NO`. */
 function fieldName(selector: string): string {
   const named = selector.match(/^#([\w-]+)$/) ?? selector.match(/\[(?:name|data-testid|data-test)="([^"]+)"\]$/);
@@ -98,7 +106,7 @@ export function flowSpec(flow: FlowToExport, opts: { baseUrl: string | null; sig
       } else if (Array.isArray(step.choose) && typeof step.choose[0] === "string" && typeof step.choose[1] === "number") signInLines.push(`await ${at(step.choose[0])}.selectOption({ index: ${step.choose[1] - 1} });`);
       else if (typeof step.press === "string") signInLines.push(`await page.keyboard.press(${lit(step.press)});`);
       else if (typeof step.wait === "number") signInLines.push(`await page.waitForTimeout(${step.wait});`);
-      else signInLines.push(`// sign-in step ${i + 1}, ${lit(JSON.stringify(s))}: no Playwright equivalent in this export, left out.`);
+      else signInLines.push(`// sign-in step ${i + 1}, ${lit(told(s))}: no Playwright equivalent in this export, left out.`);
     });
   }
 
@@ -109,7 +117,7 @@ export function flowSpec(flow: FlowToExport, opts: { baseUrl: string | null; sig
   flow.steps.forEach((s, i) => {
     const n = i + 1;
     if (i > lastShot) {
-      body.push(`// step ${n}, ${lit(JSON.stringify(s))}: after the last checkpoint, where roll's replay ends; left out.`);
+      body.push(`// step ${n}, ${lit(told(s))}: after the last checkpoint, where roll's replay ends; left out.`);
       return;
     }
     body.push(flowStep(s, n));
