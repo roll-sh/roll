@@ -27127,6 +27127,81 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers (agent 361)
+
+The Left item "CREATE TABLE AS ... runs its query without the Gather's bookkeeping" of the sections below:
+cand/a361-26. With it, one commit to `tools/ref-containers.sh` at the coordinator's request (below).
+
+**What it was.** PostgreSQL runs the query of CREATE TABLE AS, SELECT INTO, CREATE MATERIALIZED VIEW and
+REFRESH MATERIALIZED VIEW through the executor like any other: under a Gather of two workers a Parallel Seq
+Scan is three scans of its table in pg_stat_user_tables (the leader's and each worker's), the workers are
+rows of pg_stat_activity while it runs, and pg_stat_database counts them launched. roll ran those statements'
+plans with `exec::collect` alone, without `parallel_part::start`, which a SELECT's run has around it
+(`session/mod.rs`): one scan counted, no workers seen. All seven forms probed against 18.6 differed the same
+way: CREATE TABLE AS of an aggregate and of rows, SELECT INTO, CREATE MATERIALIZED VIEW, REFRESH, EXPLAIN
+ANALYZE CREATE TABLE AS (which showed `Workers Launched: 2` and counted one scan), and CREATE TABLE AS
+EXECUTE.
+
+**What changed.** `session/ddl/table.rs` (its recent commits are agent 351's, who had nothing open there and
+no objection): `Ddl::run_query` holds `parallel_part::start` around the query's `collect`, as a SELECT's run
+does, and `create_table_as` uses it at its two runs (a materialized view's creation, inside its restricted
+search path, and the plain one); `session/ddl/objects.rs` `refresh_fill` at its one. EXPLAIN ANALYZE CREATE
+TABLE AS and CREATE TABLE AS EXECUTE go through `create_table_as` and follow. pg_stat_statements counts no
+workers for a utility statement, as before.
+
+Only the bookkeeping changes: the workers as other backends see them, what they count, and the Gathers'
+startup state attached to the run (`parallel_part::prepare`: the parts only the workers run, the parallel
+hashes), which a SELECT's run has. The rows are computed as before, by `collect` over the same plan: the
+workers launched here are what other backends and the statistics see, not more scanning; the server runs the
+same count of instructions for the statement before and after (below), and the tables made are the same (the
+golden checks their contents).
+
+**Measured.** No dist pair, on the coordinator's word: no query, point select or TPC-H statement runs through
+`create_table_as` or `refresh_fill`. On the verify builds before and after (the same tree with the three
+calls undone, and with them), M user instructions of the server a statement, a figure a server start:
+
+- CREATE TABLE AS of 25,000 of 1,000,000 rows under a Gather of two workers (`SELECT id, k ... WHERE k = 3`):
+  646.3, 646.8 -> 647.4, 646.9.
+- CREATE TABLE AS of an aggregate over the 1,000,000 rows (Finalize GroupAggregate over a Gather Merge):
+  635.8, 635.5 -> 635.9, 636.1.
+- CREATE TABLE AS of one row (`SELECT 1`, no Gather): 19.70, 19.83 -> 19.74, 19.77.
+- CREATE TABLE AS of all 1,000,000 rows (a Seq Scan, no Gather; the new table's flush and compaction run in
+  and past the window): 9,551, 9,493 -> 9,384, 9,379.
+
+Level: starting the Gathers costs nothing that shows, and the query's work is the same count of
+instructions.
+
+**Tests.** `tests/sql/a361_ctas_gather.sql`, recorded from PostgreSQL 18.6: the scans counted after each of
+the seven forms, WITH NO DATA (nothing runs), and the same CREATE TABLE AS without workers (one scan), with
+the tables' contents. Three mutants, one a call site, each failing it on its own statement: the plain run in
+`create_table_as` back to `collect` (the first CREATE TABLE AS: 1 scan for 3), the materialized view's run
+(CREATE MATERIALIZED VIEW: 7 for 9), `refresh_fill`'s (REFRESH: 10 for 12); and with all three undone, the
+code before, it fails at the first.
+
+**Gates.** Quick-check and `crash-binary` were not run: left to the train, as agreed with the coordinator for
+this change. Run, on the tree of 96393a50f0 (the two commits on origin 668449dcb8): golden a361_ctas_gather
+recorded from PostgreSQL 18.6 and equal on the first build; the whole golden suite (3 passed, 0 failed); the
+three mutants and the code before; the timing above. Rebased onto origin b41ad797f2 (agents 360's, 362's and
+351's executor changes landed meanwhile; no conflict, the same two patches) as 3f10a6ba0b and 4b3fce0e98:
+nothing run again there.
+
+**`tools/ref-containers.sh`: the psql and pg_dump helpers get an init process.** Their PID 1 was `sleep`,
+which reaps nothing, so every `docker exec ... timeout ... psql` of quick-check and the reference suites left
+a zombie in the helper: 10,603 in `a361-psql` after five days, about 92,000 on the server over the agents'
+helpers. `docker run --init` gives them tini as PID 1, and a helper found without one is removed by its exact
+name and made again, as one with another directory's mount already was. Checked on agent 361's own: the
+recreated `a361-psql` kept, the old `a361-dclient` replaced, no zombie after a `timeout` under either.
+
+**Left.**
+
+- pg_stat_statements' parallel_workers_to_launch / _launched for these statements were not compared with
+  PostgreSQL's (the reference container has no pg_stat_statements loaded); roll counts none for a utility
+  statement.
+- From agent 360: PostgreSQL's planner probes an index for a column's actual end (get_actual_variable_range,
+  when a bound falls in the histogram's first or last bin), and each probe is an index scan in
+  pg_stat_user_tables: `WHERE a.id BETWEEN 100 AND 400` over 30,000 rows counts idx_scan 3 where roll counts
+  1. Not looked into.
+
 ## The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and where it leaves work_mem (agent 361)
 
 The Left item "a Sort's `Memory:` under a GroupAggregate with a computed key" of the sections below (1935 kB
@@ -27951,7 +28026,8 @@ Commit 1's golden at commit 1 and commit 2's two at commit 2, each alone. The pl
   row (`actual rows=0.33 loops=3`) and `Memory Usage: 8kB`; PostgreSQL shows `(never executed)` and `0kB`
   (ExecHashJoin makes no first-outer-row read for a shared hash table). In `exec/nodes.rs`'s join node
   (`reads_outer_first`): agent 360's.
-- CREATE TABLE AS (and SELECT INTO, a materialized view's refresh) runs its query without the Gather's
+- (Done: "CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers", above.)
+  CREATE TABLE AS (and SELECT INTO, a materialized view's refresh) runs its query without the Gather's
   bookkeeping: pg_stat_user_tables counts 1 scan of a table PostgreSQL's workers scan 3 times. Measured with
   `a361_writes_serial`'s table; `session/ddl/table.rs` `create_table_as` runs the plan with `collect`, not
   through `parallel_part::start`.
