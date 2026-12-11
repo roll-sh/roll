@@ -153,7 +153,7 @@ impl Gateway {
             // Its own refusal of the credential (or its environment's private gate): the upstream's
             // 401 or 403, as a remote one's.
             if matches!(status, 401 | 403) {
-                return Ok(Posted { status, session: None, retry_after: None, answer: None });
+                return Ok(Posted { status, session: None, retry_after: None, answer: None, scope: (status == 403).then(|| super::oauth::insufficient_scope(resp.headers())).flatten() });
             }
             read_served(resp, msg, bounds, &format!("nothing on roll apps service {} answers {}: it isn't deployed, or its MCP endpoint is another path", target.id, target.path)).await
         };

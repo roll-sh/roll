@@ -242,9 +242,9 @@ function UpstreamRow({
             </>
           ) : (
             <>
-              <span className="text-fg">Needs you to connect again</span>
+              <span className="text-fg">{conn.state === "step_up" ? "Needs more access" : "Needs you to connect again"}</span>
               <button onClick={() => void connect()} disabled={busy} className={btn}>
-                {busy ? <span className="shimmer">Opening…</span> : "Reconnect"}
+                {busy ? <span className="shimmer">Opening…</span> : conn.state === "step_up" ? "Connect again" : "Reconnect"}
               </button>
               <button onClick={() => void disconnect()} disabled={busy} className={btn}>
                 Disconnect
@@ -253,6 +253,11 @@ function UpstreamRow({
           )}
         </span>
         {conn?.state === "reconnect" && conn.why && <p className="basis-full pl-5.5 text-[12px] text-muted">{conn.why}</p>}
+        {conn?.state === "step_up" && conn.wanted_scopes && (
+          <p className="basis-full pl-5.5 text-[12px] text-muted">
+            {u.name} asked for more than you approved. Connecting again asks for <span className="font-mono">{conn.wanted_scopes}</span>; until then, what you approved still works.
+          </p>
+        )}
         {error && (
           <div className="basis-full">
             <ErrorNote error={error} />

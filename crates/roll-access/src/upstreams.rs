@@ -216,6 +216,9 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // and for `ema` the roll session whose sign-in they came through.
     db.add_column("mcp_upstream_connections", "via", "TEXT")?;
     db.add_column("mcp_upstream_connections", "session_id", "TEXT")?;
+    // The scopes a `step_up` connection's person connects again for (docs/mcp.md, "When an
+    // upstream needs more scope"): what it had and what the upstream asked for.
+    db.add_column("mcp_upstream_connections", "wanted_scopes", "TEXT")?;
     // The operator's hook on its calls ([`HookView`]; docs/mcp.md, "Hooks"): where it is, its
     // signing secret sealed to the upstream (never in COLUMNS: never answered), when and by whom.
     db.add_column("mcp_upstreams", "hook_url", "TEXT")?;
@@ -337,11 +340,15 @@ pub struct Connection {
     pub user: String,
     pub handle: String,
     pub issuer: String,
-    /// `connected`, or `reconnect`: its tokens stopped working and the person connects again.
+    /// `connected`; `step_up`: the upstream asked for more scope than its tokens have, and the
+    /// person connects again for `wanted_scopes` (its tokens still go out meanwhile); or
+    /// `reconnect`: its tokens stopped working and the person connects again.
     pub state: String,
     /// Why it needs a reconnect, in roll's words.
     pub why: Option<String>,
     pub scopes: Option<String>,
+    /// For `step_up`: the scopes the person connects again for.
+    pub wanted_scopes: Option<String>,
     pub expires_at: Option<i64>,
     pub connected_at: i64,
     pub refreshed_at: Option<i64>,
@@ -362,7 +369,7 @@ pub struct Connection {
 
 impl Connection {
     pub fn connected(&self) -> bool {
-        self.state == "connected" && self.sealed.is_some()
+        matches!(self.state.as_str(), "connected" | "step_up") && self.sealed.is_some()
     }
 
     /// Its token came through the person's enterprise sign-in.
@@ -371,7 +378,7 @@ impl Connection {
     }
 }
 
-const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version, via, session_id";
+const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version, via, session_id, wanted_scopes";
 
 fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
     Ok(Connection {
@@ -390,7 +397,22 @@ fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
         version: r.get(12)?,
         via: r.get(13)?,
         session: r.get(14)?,
+        wanted_scopes: r.get(15)?,
     })
+}
+
+/// Scopes `had` and `asked`, as one scope string: `had`'s words in order, then `asked`'s it lacks.
+/// `None` past what one sign-in asks for (64 words, 1,024 characters). Both are scope strings
+/// already (words of RFC 6749's characters).
+pub fn scope_union(had: Option<&str>, asked: &str) -> Option<String> {
+    let mut words: Vec<&str> = Vec::new();
+    for w in had.unwrap_or_default().split(' ').chain(asked.split(' ')) {
+        if !w.is_empty() && !words.contains(&w) {
+            words.push(w);
+        }
+    }
+    let joined = words.join(" ");
+    (!joined.is_empty() && words.len() <= 64 && joined.len() <= 1024).then_some(joined)
 }
 
 /// A `state` or a PKCE verifier: 260 bits, in characters both may be written with.
@@ -1506,7 +1528,7 @@ impl Access {
             }
             c.execute(
                 "INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, scopes, state, why, expires_at, connected_at, refreshed_at, version, refreshing_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL, 1, NULL)
-                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL, via = NULL, session_id = NULL",
+                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL, via = NULL, session_id = NULL, wanted_scopes = NULL",
                 params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now],
             )?;
             Ok(())
@@ -1533,7 +1555,7 @@ impl Access {
                     params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now, session],
                 )?,
                 Some(v) => c.execute(
-                    "UPDATE mcp_upstream_connections SET handle = ?, issuer = ?, resource = ?, sealed = ?, scopes = ?, state = 'connected', why = NULL, expires_at = ?, connected_at = ?, refreshed_at = NULL, version = version + 1, refreshing_until = NULL, via = 'ema', session_id = ? WHERE upstream_id = ? AND user_id = ? AND version = ?",
+                    "UPDATE mcp_upstream_connections SET handle = ?, issuer = ?, resource = ?, sealed = ?, scopes = ?, state = CASE WHEN wanted_scopes IS NULL THEN 'connected' ELSE 'step_up' END, why = NULL, expires_at = ?, connected_at = ?, refreshed_at = NULL, version = version + 1, refreshing_until = NULL, via = 'ema', session_id = ? WHERE upstream_id = ? AND user_id = ? AND version = ?",
                     params![handle, issuer, resource, sealed, scopes, expires_at, now, session, upstream, user, v],
                 )?,
             };
@@ -1585,7 +1607,7 @@ impl Access {
         let now = code_sql::now_ms();
         let n = self.store.db.write(|c| {
             Ok::<_, Error>(c.execute(
-                "UPDATE mcp_upstream_connections SET refreshing_until = ? WHERE upstream_id = ? AND user_id = ? AND version = ? AND state = 'connected' AND (refreshing_until IS NULL OR refreshing_until < ?)",
+                "UPDATE mcp_upstream_connections SET refreshing_until = ? WHERE upstream_id = ? AND user_id = ? AND version = ? AND state IN ('connected', 'step_up') AND (refreshing_until IS NULL OR refreshing_until < ?)",
                 params![now + REFRESH_HOLD_MS, upstream, user, version, now],
             )?)
         })?;
@@ -1597,7 +1619,7 @@ impl Access {
         let now = code_sql::now_ms();
         let n = self.store.db.write(|c| {
             Ok::<_, Error>(c.execute(
-                "UPDATE mcp_upstream_connections SET sealed = ?, scopes = COALESCE(?, scopes), expires_at = ?, refreshed_at = ?, version = version + 1, refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ? AND state = 'connected'",
+                "UPDATE mcp_upstream_connections SET sealed = ?, scopes = COALESCE(?, scopes), expires_at = ?, refreshed_at = ?, version = version + 1, refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ? AND state IN ('connected', 'step_up')",
                 params![sealed, scopes, expires_at, now, upstream, user, version],
             )?)
         })?;
@@ -1624,6 +1646,32 @@ impl Access {
         Ok(n == 1)
     }
 
+    /// The upstream answered a person's token 403 `insufficient_scope`, asking for `asked`: the
+    /// connection goes to `step_up`, wanting what it wanted or had (`base` when it says neither)
+    /// and `asked` (docs/mcp.md, "When an upstream needs more scope"). Its tokens stay: they still
+    /// do what they did. The scopes it wants now, and whether that changed (a step-up to audit);
+    /// `None` when there's no connection that's still usable, or the union is too many to ask for.
+    pub fn step_up(&self, upstream: &str, user: &str, asked: &str, base: Option<&str>) -> Result<Option<(String, bool)>> {
+        self.store.db.write(|c| {
+            let row: Option<(String, Option<String>, Option<String>, Option<String>)> = c
+                .query_row("SELECT state, scopes, wanted_scopes, sealed FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?", params![upstream, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()?;
+            let Some((state, scopes, wanted, Some(_))) = row else { return Ok(None) };
+            if !matches!(state.as_str(), "connected" | "step_up") {
+                return Ok(None);
+            }
+            let Some(union) = scope_union(wanted.as_deref().or(scopes.as_deref()).or(base), asked) else { return Ok(None) };
+            if state == "step_up" && wanted.as_deref() == Some(union.as_str()) {
+                return Ok(Some((union, false)));
+            }
+            c.execute(
+                "UPDATE mcp_upstream_connections SET state = 'step_up', wanted_scopes = ?, why = ? WHERE upstream_id = ? AND user_id = ? AND state IN ('connected', 'step_up')",
+                params![union, format!("it asked for {asked}"), upstream, user],
+            )?;
+            Ok::<_, Error>(Some((union, true)))
+        })
+    }
+
     /// Drop a person's connection to an upstream: what it was, for whoever revokes its tokens.
     pub fn disconnect(&self, upstream: &str, user: &str) -> Result<Option<Connection>> {
         self.store.db.write(|c| {
@@ -1634,9 +1682,6 @@ impl Access {
         })
     }
 
-    /// One row of the audit log for what happened to a person's connection (source `gateway`):
-    /// `what` is `connect`, `disconnect`, `drop` (the operator's) or `reconnect` (its tokens
-    /// stopped working); `by` who did it. Never a token.
     /// An operator's change to one pinned tool that the audit log keeps (its argument
     /// constraints): `mcp.tool.<what>`, about the tool (`mcpu_…/<tool>`), by whom, with `detail`.
     pub fn tool_event(&self, what: &str, upstream: &str, tool: &str, by: &str, detail: Value) {
@@ -1669,6 +1714,10 @@ impl Access {
         });
     }
 
+    /// One row of the audit log for what happened to a person's connection (source `gateway`):
+    /// `what` is `connect`, `disconnect`, `drop` (the operator's), `reconnect` (its tokens
+    /// stopped working) or `step_up` (the upstream asked for more scope: scope names, never a
+    /// token); `by` who did it. Never a token.
     pub fn connection_event(&self, what: &str, upstream: &str, user: &str, by: &str, detail: Value) {
         let mut args = serde_json::json!({ "user": user, "by": by });
         if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {

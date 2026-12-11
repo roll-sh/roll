@@ -9,6 +9,10 @@
 //! - **Their tokens are sealed** with rolld's key to the person, the upstream and the
 //!   authorization server that issued them, and opened as exactly those on every use: a row moved
 //!   to another person or upstream doesn't open. They're never answered, logged or printed.
+//! - **Stepped up only by its person.** An upstream that answers their token 403
+//!   `insufficient_scope` puts the connection in `step_up`, wanting what it had and what was
+//!   asked; the call answers 409 `step_up`, and only the person connecting again in their browser
+//!   gets the wider tokens. roll never asks for more scope on its own.
 //! - **Refreshed when they lapse**, one refresh at a time (a refresh token is often good once):
 //!   this node's lock, then the row's hold across nodes. A refresh the authorization server
 //!   refuses ends the connection until its person connects again.
@@ -84,7 +88,7 @@ fn landing_ok(path: &str) -> bool {
 
 /// A person's connection as their own answers show it.
 pub(super) fn own_view(c: &Connection) -> Value {
-    json!({ "state": c.state, "why": c.why, "issuer": c.issuer, "scopes": c.scopes, "expires_at": c.expires_at, "connected_at": c.connected_at, "refreshed_at": c.refreshed_at, "via": c.via })
+    json!({ "state": c.state, "why": c.why, "issuer": c.issuer, "scopes": c.scopes, "wanted_scopes": c.wanted_scopes, "expires_at": c.expires_at, "connected_at": c.connected_at, "refreshed_at": c.refreshed_at, "via": c.via })
 }
 
 /// `POST /v1/mcp/upstreams/{id}/connect {return_to?}` → `{authorize_url, expires_in}`: where the
@@ -130,6 +134,11 @@ async fn start(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
         Err(r) => return Ok(*r),
     };
     let scopes = up.oauth.as_ref().and_then(|o| o.scopes.clone()).or(protected.scopes);
+    // A step-up's: what the connection had and what the upstream asked for, besides.
+    let scopes = match g.connection(&up, &who.user).await.ok().flatten().and_then(|c| c.wanted_scopes) {
+        Some(wanted) => upstreams::scope_union(scopes.as_deref(), &wanted).or(Some(wanted)),
+        None => scopes,
+    };
     let (state, verifier) = (upstreams::new_state(), Secret(upstreams::new_state()));
     let authorize_url = match g.authorize_url(&server, &client.id, &g.redirect(&up.id), &state, &verifier.0, &protected.resource, scopes.as_deref()) {
         Ok(u) => u,
@@ -423,6 +432,38 @@ impl Gateway {
         }
         let now = Connection { state: "reconnect".into(), why: Some(why.to_string()), sealed: None, ..conn.clone() };
         self.unusable(up, Some(&now)).unwrap_or_else(|| Failure::Unreachable(why.to_string()))
+    }
+
+    /// The upstream answered `user`'s token 403 `insufficient_scope`, asking for `asked`: their
+    /// connection goes to `step_up` for the union (audited once per widening: scope names, never a
+    /// token), and the caller is told to have them connect again. Their tokens are left as they
+    /// are: nothing is asked of the authorization server until the person asks for it.
+    pub(super) async fn step_up(&self, up: &Upstream, user: &str, asked: &str) -> Failure {
+        let (a, id, u, ask, base) = (self.access.clone(), up.id.clone(), user.to_string(), asked.to_string(), up.oauth.as_ref().and_then(|o| o.scopes.clone()));
+        let stepped = blocking(move || {
+            let stepped = a.step_up(&id, &u, &ask, base.as_deref())?;
+            if let Some((wanted, true)) = &stepped {
+                a.connection_event("step_up", &id, &u, "roll", json!({ "asked": ask, "scopes": wanted }));
+            }
+            Ok(stepped)
+        })
+        .await;
+        match stepped {
+            Ok(Some((wanted, changed))) => {
+                if changed {
+                    tracing::info!(upstream = %up.id, user = %user, "an upstream MCP server asked for more scope than a person's connection has: it waits for them to connect again");
+                }
+                Failure::Person {
+                    code: "step_up",
+                    message: format!(
+                        "{} needs more of your authorization than your connection grants (it asked for {asked}): connect again signed in to roll (the dashboard's access page) and approve {wanted} there. roll never widens a connection on its own",
+                        up.name
+                    ),
+                }
+            }
+            Ok(None) => Failure::Unreachable(Failure::Scope(asked.to_string()).words()),
+            Err(_) => Failure::Unreachable("the connection couldn't be read".into()),
+        }
     }
 
     /// The person's access token for one request: read, opened as theirs, and refreshed first

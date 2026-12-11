@@ -33,12 +33,18 @@ export function stricterThan(pinned: ToolAction): ToolAction[] {
 
 /** A person's own connection to an `oauth` upstream, never a token. */
 export interface OwnConnection {
-  /** `reconnect`: its tokens stopped working, and the person connects again. */
-  state: "connected" | "reconnect";
+  /**
+   * `step_up`: the server asked for more scope than the connection grants, and the person connects
+   * again to approve `wanted_scopes` (it still works for what it granted). `reconnect`: its tokens
+   * stopped working, and the person connects again.
+   */
+  state: "connected" | "step_up" | "reconnect";
   /** Why it needs a reconnect, in roll's words. */
   why: string | null;
   issuer: string;
   scopes: string | null;
+  /** For `step_up`: what connecting again asks for. Absent from a rolld before it. */
+  wanted_scopes?: string | null;
   expires_at: number | null;
   connected_at: number;
   refreshed_at: number | null;

@@ -1428,7 +1428,7 @@ function Connected({ upstream }: { upstream: Upstream }) {
             <li key={c.user} className="flex flex-wrap items-center gap-3 px-3 py-2">
               <span className="font-mono text-fg">{c.handle}</span>
               <span className={c.state === "connected" ? "text-muted" : "text-fg"}>
-                {c.state === "connected" ? `${c.via === "ema" ? "through enterprise sign-in" : "connected"} ${relative(c.connected_at)}` : "needs to connect again"}
+                {c.state === "connected" ? `${c.via === "ema" ? "through enterprise sign-in" : "connected"} ${relative(c.connected_at)}` : c.state === "step_up" ? "needs to connect again for more scope" : "needs to connect again"}
               </span>
               {c.state === "reconnect" && c.why && <span className="min-w-0 truncate text-subtle">{c.why}</span>}
               <span className="ml-auto flex items-center gap-2">

@@ -1405,6 +1405,12 @@ struct Idp {
     refreshes: u32,
     /// The account behind each `tools/call` the upstream ran.
     calls: Vec<String>,
+    /// The scope a sign-in must ask for (`issues` when `None`), and what each account approved.
+    expect_scope: Option<String>,
+    approved: HashMap<String, String>,
+    /// Each live access token's scopes, and whether `create_issue` needs `write` among them.
+    scopes: HashMap<String, String>,
+    write_needs_scope: bool,
 }
 
 type FakeIdp = Arc<Mutex<Idp>>;
@@ -1416,7 +1422,9 @@ impl Idp {
         let url = url::Url::parse(authorize_url).unwrap();
         let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
         assert_eq!(format!("{}{}", url.origin().ascii_serialization(), url.path()), format!("{}/auth/authorize", self.base));
-        assert_eq!((q["response_type"].as_str(), q["client_id"].as_str(), q["code_challenge_method"].as_str(), q["scope"].as_str()), ("code", "roll-client-1", "S256", "issues"), "{q:?}");
+        let scope = self.expect_scope.clone().unwrap_or_else(|| "issues".into());
+        assert_eq!((q["response_type"].as_str(), q["client_id"].as_str(), q["code_challenge_method"].as_str(), q["scope"].as_str()), ("code", "roll-client-1", "S256", scope.as_str()), "{q:?}");
+        self.approved.insert(account.to_string(), scope);
         assert_eq!(q["resource"], format!("{}/work", self.base), "RFC 8707: the token is for this upstream");
         assert!(q["redirect_uri"].starts_with(&format!("{API}/v1/mcp/upstreams/mcpu_")) && q["redirect_uri"].ends_with("/connect/callback"), "{q:?}");
         let code = format!("code-{account}-{}", self.codes.len() + 1);
@@ -1430,7 +1438,9 @@ impl Idp {
         self.valid.retain(|_, a| a != account);
         self.valid.insert(access.clone(), account.to_string());
         self.refresh.insert(account.to_string(), refresh.clone());
-        json!({ "access_token": access, "token_type": "Bearer", "expires_in": self.expires_in, "refresh_token": refresh, "scope": "issues" })
+        let scope = self.approved.get(account).cloned().unwrap_or_else(|| "issues".into());
+        self.scopes.insert(access.clone(), scope.clone());
+        json!({ "access_token": access, "token_type": "Bearer", "expires_in": self.expires_in, "refresh_token": refresh, "scope": scope })
     }
 }
 
@@ -1525,6 +1535,11 @@ async fn work(axum::extract::State(idp): axum::extract::State<FakeIdp>, headers:
     let result = match method {
         "tools/list" => listed(false),
         "tools/call" => {
+            // RFC 6750's answer to a token that doesn't reach far enough, naming what it needs.
+            if idp.write_needs_scope && msg["params"]["name"] == "create_issue" && !idp.scopes.get(token).is_some_and(|s| s.split(' ').any(|w| w == "write")) {
+                let challenge = format!("Bearer error=\"insufficient_scope\", scope=\"write\", resource_metadata=\"{}/.well-known/oauth-protected-resource/work\"", idp.base);
+                return (StatusCode::FORBIDDEN, [("www-authenticate", challenge)]).into_response();
+            }
             idp.calls.push(account.clone());
             json!({ "content": [{ "type": "text", "text": format!("the issues of {account}") }] })
         }
@@ -1751,6 +1766,54 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice", "bob", "bob"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
+}
+
+/// MCP's scope step-up (docs/mcp.md, "When an upstream needs more scope"): an upstream that
+/// answers a person's token 403 `insufficient_scope` puts their connection in `step_up` for what it
+/// had and what it asked for, audited once with scope names alone; the call answers 409
+/// `step_up`, what the token granted still works, and nothing more is asked of the authorization
+/// server until the person connects again in their browser, for the union, which then works.
+#[tokio::test]
+async fn an_upstream_that_needs_more_scope_waits_for_its_person_to_approve_more() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp: FakeIdp = Arc::new(Mutex::new(Idp { base: base.clone(), expires_in: 3600, write_needs_scope: true, ..Default::default() }));
+    let app = Router::new().route("/work", axum::routing::post(work)).route("/auth/register", axum::routing::post(idp_register)).route("/auth/token", axum::routing::post(idp_token)).fallback(idp_metadata).with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    d.people.add("usr_alice", true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    assert_eq!(d.person("usr_alice", Method::POST, "/v1/mcp/upstreams/work/review", None).await.0, StatusCode::OK);
+    let alice = d.token_of("usr_alice").await;
+    let create = format!("/v1/mcp/upstreams/{id}/tools/create_issue/call");
+
+    let (s, refused) = d.http(&alice, Method::POST, &create, Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("step_up")), "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("connect again") && refused["error"].as_str().unwrap().contains("issues write"), "{refused}");
+    let hers = d.connection("usr_alice").await;
+    assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), hers["wanted_scopes"].as_str()), (Some("step_up"), Some("issues"), Some("issues write")), "{hers}");
+    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice", "what she approved still works");
+    assert_eq!(d.http(&alice, Method::POST, &create, Some(json!({}))).await.1["code"], "step_up");
+    assert_eq!((idp.lock().unwrap().refreshes, idp.lock().unwrap().issued), (0, 1), "nothing asked of the authorization server on its own");
+
+    // She connects again in her browser: roll asks for the union, and the call goes through.
+    idp.lock().unwrap().expect_scope = Some("issues write".into());
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    let hers = d.connection("usr_alice").await;
+    assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), &hers["wanted_scopes"]), (Some("connected"), Some("issues write"), &Value::Null), "{hers}");
+    let (s, done) = d.http(&alice, Method::POST, &create, Some(json!({}))).await;
+    assert_eq!((s, done["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of alice")), "{done}");
+
+    // One step-up row, by roll, naming scopes and never a token.
+    let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
+    let stepped: Vec<&Value> = log.as_array().unwrap().iter().filter(|e| e["decision"] == "step_up").collect();
+    assert_eq!(stepped.len(), 1, "{log}");
+    assert_eq!((stepped[0]["resource"].as_str(), stepped[0]["args"]["user"].as_str(), stepped[0]["args"]["by"].as_str()), (Some(id.as_str()), Some("usr_alice"), Some("roll")), "{log}");
+    assert_eq!((stepped[0]["args"]["asked"].as_str(), stepped[0]["args"]["scopes"].as_str()), (Some("write"), Some("issues write")), "{log}");
+    assert!(!log.to_string().contains("tok-"), "a token in the audit log");
 }
 
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";

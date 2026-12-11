@@ -465,7 +465,7 @@ pub(super) async fn read_served(resp: Response, msg: &Value, bounds: Bounds, not
         };
         return Err(Failure::Unreachable(why));
     }
-    let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None }) };
+    let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None, scope: None }) };
     let mut body = body.into_data_stream();
     let (mut buf, mut from) = (Vec::new(), 0);
     while let Some(chunk) = body.next().await {
@@ -475,9 +475,9 @@ pub(super) async fn read_served(resp: Response, msg: &Value, bounds: Bounds, not
         }
         buf.extend_from_slice(&c);
         if sse && let Some(answer) = sse_answer(&buf, &mut from, id, false) {
-            return Ok(Posted { status, session, retry_after, answer: Some(answer) });
+            return Ok(Posted { status, session, retry_after, answer: Some(answer), scope: None });
         }
     }
     let answer = if sse { sse_answer(&buf, &mut from, id, true) } else { serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object) };
-    Ok(Posted { status, session, retry_after, answer })
+    Ok(Posted { status, session, retry_after, answer, scope: None })
 }

@@ -2104,8 +2104,10 @@ type AuditEvent = {
   workload's token revoked (`workload`).
 - **A person's sign-in to an upstream MCP server** (`source: "gateway"`, docs/mcp.md "A person's
   own sign-in"): `decision` is `connect`, `disconnect` (their own), `drop` (the operator's, or the
-  upstream removed) or `reconnect` (its tokens stopped working), `route` `mcp.connection.<that>`,
-  `resource` the upstream, `args.user` whose connection and `args.by` who did it. Never a token.
+  upstream removed), `reconnect` (its tokens stopped working) or `step_up` (the upstream asked for
+  more scope: `args.asked` and `args.scopes`, the scopes it wants now; docs/mcp.md "When an
+  upstream needs more scope"), `route` `mcp.connection.<that>`, `resource` the upstream,
+  `args.user` whose connection and `args.by` who did it. Never a token.
 - The resource id is recorded (the user needs to know which database was dropped); paths, query
   strings and headers are not.
 - Arguments are redacted before they're stored: any field named like a password, secret, token,

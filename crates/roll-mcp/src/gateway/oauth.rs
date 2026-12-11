@@ -111,6 +111,16 @@ fn challenge_param(header: &str, name: &str) -> Option<String> {
     None
 }
 
+/// What an upstream's 403 asks for when it's RFC 6750's `insufficient_scope`: the scopes its
+/// `Bearer` challenge names (MCP's scope step-up), as scope words. `None` for any other 403, and
+/// for one that names no scope: there's nothing to connect again for.
+pub(super) fn insufficient_scope(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers.get_all(reqwest::header::WWW_AUTHENTICATE).iter().filter_map(|v| v.to_str().ok()).find_map(|h| {
+        let bearer = h.trim_start().get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bearer"));
+        (bearer && challenge_param(h, "error").as_deref() == Some("insufficient_scope")).then(|| challenge_param(h, "scope").as_deref().and_then(scopes)).flatten()
+    })
+}
+
 /// Whether tokens for `resource` are tokens for the upstream at `url`: the same origin, and the
 /// upstream at or under its path.
 fn covers(resource: &str, url: &url::Url) -> bool {
@@ -374,6 +384,14 @@ mod tests {
         assert_eq!(challenge_param(header, "scope").as_deref(), Some("issues:read issues:write"));
         assert_eq!(challenge_param(r#"Bearer xscope="a", scope=b"#, "scope").as_deref(), Some("b"), "a longer name isn't it");
         assert_eq!(challenge_param("Bearer", "scope"), None);
+        let asked = |h: &str| {
+            let mut m = reqwest::header::HeaderMap::new();
+            m.insert(reqwest::header::WWW_AUTHENTICATE, h.parse().unwrap());
+            insufficient_scope(&m)
+        };
+        assert_eq!(asked(r#"Bearer error="insufficient_scope", scope="issues write", error_description="more""#).as_deref(), Some("issues write"));
+        assert_eq!(asked(r#"Bearer error="invalid_token", scope="write""#), None, "only insufficient_scope steps up");
+        assert_eq!(asked(r#"Bearer error="insufficient_scope""#), None, "nothing named to ask for");
 
         let at = |u: &str| url::Url::parse(u).unwrap();
         assert!(covers("https://mcp.example.com/mcp", &at("https://mcp.example.com/mcp")));

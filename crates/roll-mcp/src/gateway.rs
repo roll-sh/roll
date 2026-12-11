@@ -263,6 +263,9 @@ enum Failure {
     Rpc { code: i64, message: String },
     /// It answered 401 to the credential it was sent.
     Refused,
+    /// It answered 403 `insufficient_scope` to the credential it was sent, asking for these
+    /// scopes: a person's connection steps up ([`Gateway::request`]).
+    Scope(String),
     /// The caller has no authorization of their own to use there (an `oauth` upstream): roll's
     /// words, and the `code` the refusal carries.
     Person { code: &'static str, message: String },
@@ -305,7 +308,7 @@ impl Failure {
     /// The upstream itself failed (unreachable, an error, a 401 or a 429), not something roll
     /// found before asking it.
     fn upstreams(&self) -> bool {
-        matches!(self, Failure::Unreachable(_) | Failure::Rpc { .. } | Failure::Refused | Failure::Busy(_))
+        matches!(self, Failure::Unreachable(_) | Failure::Rpc { .. } | Failure::Refused | Failure::Scope(_) | Failure::Busy(_))
     }
 
     fn words(&self) -> String {
@@ -313,6 +316,7 @@ impl Failure {
             Failure::Unreachable(w) => w.clone(),
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
             Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
+            Failure::Scope(asked) => format!("it refused roll's credential (HTTP 403): it needs scope {asked}"),
             Failure::Person { message, .. } | Failure::Credential(message) => message.clone(),
             Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
             Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),
@@ -429,6 +433,8 @@ struct Posted {
     /// Its `Retry-After`, in seconds.
     retry_after: Option<Duration>,
     answer: Option<Value>,
+    /// A 403 `insufficient_scope`'s scopes ([`oauth::insufficient_scope`]).
+    scope: Option<String>,
 }
 
 /// A wait as an answer says it: whole seconds, at least one.
@@ -2331,9 +2337,10 @@ impl Gateway {
         let status = resp.status().as_u16();
         let session = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
         let retry_after = health::retry_after(resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()));
+        let scope = (status == 403).then(|| oauth::insufficient_scope(resp.headers())).flatten();
         let sse = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
         // A notification has no answer to read.
-        let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None }) };
+        let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None, scope }) };
         let mut buf: Vec<u8> = Vec::new();
         let mut from = 0;
         loop {
@@ -2344,7 +2351,7 @@ impl Gateway {
                     }
                     buf.extend_from_slice(&c);
                     if sse && let Some(answer) = sse_answer(&buf, &mut from, id, false) {
-                        return Ok(Posted { status, session, retry_after, answer: Some(answer) });
+                        return Ok(Posted { status, session, retry_after, answer: Some(answer), scope });
                     }
                 }
                 Ok(None) => break,
@@ -2352,7 +2359,7 @@ impl Gateway {
             }
         }
         let answer = if sse { sse_answer(&buf, &mut from, id, true) } else { serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object) };
-        Ok(Posted { status, session, retry_after, answer })
+        Ok(Posted { status, session, retry_after, answer, scope })
     }
 
     fn next_id(&self) -> u64 {
@@ -2371,6 +2378,9 @@ impl Gateway {
             }
             if p.status == 401 {
                 return Err(Failure::Refused);
+            }
+            if let Some(asked) = p.scope {
+                return Err(Failure::Scope(asked));
             }
             if p.status == 403 {
                 return Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into()));
@@ -2396,6 +2406,9 @@ impl Gateway {
         }
         if p.status == 401 {
             return Err(Failure::Refused);
+        }
+        if let Some(asked) = p.scope {
+            return Err(Failure::Scope(asked));
         }
         if p.status == 403 {
             return Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into()));
@@ -2438,6 +2451,8 @@ impl Gateway {
                         None => Failure::Unreachable(why.into()),
                     });
                 }
+                // Its person's tokens don't reach far enough: they connect again for more.
+                (Err(Failure::Scope(asked)), Some(user)) => return Err(self.step_up(up, user, &asked).await),
                 (other, _) => return other,
             }
         }
@@ -2484,6 +2499,7 @@ impl Gateway {
                 Some(a) if (200..300).contains(&p.status) && a["result"].is_object() => Ok(a["result"].take()),
                 Some(a) if a["error"].is_object() => Err(Failure::Rpc { code: a["error"]["code"].as_i64().unwrap_or(0), message: clip(a["error"]["message"].as_str().unwrap_or(""), 2000) }),
                 _ if p.status == 401 => Err(Failure::Refused),
+                _ if p.scope.is_some() => Err(Failure::Scope(p.scope.take().unwrap_or_default())),
                 _ if p.status == 403 => Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into())),
                 _ => Err(Failure::Unreachable(format!("it answered HTTP {} without a JSON-RPC answer", p.status))),
             };
