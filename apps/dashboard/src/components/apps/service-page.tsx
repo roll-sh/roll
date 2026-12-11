@@ -23,6 +23,7 @@ import {
   type Silence,
 } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
+import { confirmAction } from "../confirm-dialog";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
 import { refreshNeedsYou } from "@/lib/home-waiting";
 import { AppShell } from "../app-shell";
@@ -33,7 +34,7 @@ import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark
 import { MetricsTab } from "./metrics";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
-import { absent, clock, DeployBadge, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
@@ -806,7 +807,11 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
               className={btn}
               disabled={busy}
               title="Run the deployment live before this one again (its image: no build, its variables)"
-              onClick={() => runner.run("rollback", () => appsApi.rollbackPrevious(service.id, envName))}
+              onClick={async () => {
+                // What it goes back to, by its commit and message, asked first: its variables come back too.
+                if (await confirmAction(`Roll ${envName} back to ${deployLabel(previous)}? Its image runs again with its variables as they were.`, { action: "Roll back" }))
+                  void runner.run("rollback", () => appsApi.rollbackPrevious(service.id, envName));
+              }}
             >
               <RotateCw className="size-3.5" /> Roll back
             </button>
