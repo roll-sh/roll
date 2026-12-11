@@ -1,3 +1,4 @@
+import { radioArrows } from "../menu-keys";
 import { closeTeammate, isExpandedPage } from "@/lib/bots-panel";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronRight, OctagonX } from "lucide-react";
@@ -714,13 +715,14 @@ export function gone(b: BotRow) {
 /** Read or write on one repo; write only where the person can write. */
 export function LevelToggle({ value, max, onChange, disabled, label }: { value: "read" | "write"; max: "read" | "write"; onChange: (v: "read" | "write") => void; disabled?: boolean; label: string }) {
   return (
-    <span role="radiogroup" aria-label={label} className={`flex shrink-0 rounded-lg border border-line p-0.5 ${disabled ? "opacity-40" : ""}`}>
+    <span role="radiogroup" aria-label={label} onKeyDown={(e) => !disabled && max === "write" && radioArrows(e, ["read", "write"] as const, value, onChange)} className={`flex shrink-0 rounded-lg border border-line p-0.5 ${disabled ? "opacity-40" : ""}`}>
       {(["read", "write"] as const).map((l) => (
         <button
           key={l}
           type="button"
           role="radio"
           aria-checked={value === l}
+          tabIndex={value === l ? 0 : -1}
           disabled={disabled || (l === "write" && max !== "write")}
           title={l === "write" && max !== "write" ? "You can only read this repository, so it can only read it too." : undefined}
           onClick={() => onChange(l)}
