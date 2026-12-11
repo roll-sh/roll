@@ -327,7 +327,7 @@ async fn a_write_dropped_while_it_waits_gives_everything_back() {
     // node's slots and its cluster's write pool to come back, which a leak never does.
     let node = || (writes.running(), writes.waiting(), running.running(), running.waiting());
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut pool = String::new();
+    let mut pool;
     loop {
         // The node's slots first: the `_cat` request takes a running slot of its own.
         let quiet = node() == (0, 0, 0, 0);
