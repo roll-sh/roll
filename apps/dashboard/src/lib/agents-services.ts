@@ -40,7 +40,7 @@ import type { RentStep } from "./pool-host";
 import type { IntegrationsApi } from "./integrations-api";
 import type { LinearApi } from "./linear-api";
 import type { LookupApi } from "./lookup-api";
-import { sandboxesApi, type SandboxesApi } from "./sandboxes-api";
+import { sandboxesApi, type Sandbox, type SandboxesApi } from "./sandboxes-api";
 
 /** A repo to clone onto a machine (only what the picker shows). */
 export type RepoChoice = Pick<Repo, "owner" | "name" | "full_name" | "description" | "visibility" | "updated_at">;
@@ -145,7 +145,8 @@ export interface PoolService {
   /** "+ Add → CLIProxyAPI on a sandbox": a pool is an org's, so it asks what the owner is first. */
   ownerKind?(owner: string): Promise<"org" | "person">;
   /** Rents the smallest sandbox and makes the pool on it (`lib/pool-host.ts`), saying each step. */
-  onNewSandbox?(owner: string, onStep: (s: RentStep) => void, cancelled: () => boolean): Promise<void>;
+  /** `again`: the sandbox an earlier try rented, waited for instead of renting another. */
+  onNewSandbox?(owner: string, onStep: (s: RentStep) => void, cancelled: () => boolean, again?: Sandbox): Promise<void>;
 }
 
 /** An owner's endpoint profiles: oldest first; `save` replaces by id, and its `sandbox_default` takes it off the others. */
@@ -329,7 +330,7 @@ export function httpServices(
       join: async (owner, j) => void (await (await bots()).joinPool(owner, j)),
       leave: async (owner, machine) => void (await (await bots()).leavePool(owner, machine)),
       ownerKind: async (owner) => ((await (await code()).owner(owner)).kind === "org" ? "org" : "person"),
-      onNewSandbox: async (owner, onStep, cancelled) => {
+      onNewSandbox: async (owner, onStep, cancelled, again) => {
         const [{ poolOnNewSandbox }, b] = await Promise.all([import("./pool-host"), bots()]);
         const deps = {
           list: () => sandboxes.list(owner),
@@ -339,7 +340,7 @@ export function httpServices(
           sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
           now: () => Date.now(),
         };
-        await poolOnNewSandbox(deps, onStep, cancelled);
+        await poolOnNewSandbox(deps, onStep, cancelled, again);
       },
     },
   };

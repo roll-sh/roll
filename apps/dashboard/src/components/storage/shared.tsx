@@ -47,14 +47,35 @@ export function useStorage() {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     setBuckets(null);
+    let sleeping = false;
     const loop = async () => {
+      sleeping = false;
+      // A hidden tab reads nothing; shown again, it reads at once.
+      if (document.visibilityState === "hidden") {
+        if (alive) {
+          sleeping = true;
+          timer = setTimeout(loop, POLL_MS * 2);
+        }
+        return;
+      }
       await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS * 2);
+      if (alive) {
+        sleeping = true;
+        timer = setTimeout(loop, POLL_MS * 2);
+      }
     };
     loop();
+    const back = () => {
+      // Only a loop that's waiting: one mid-read goes on as it is.
+      if (document.visibilityState !== "visible" || !sleeping) return;
+      clearTimeout(timer);
+      void loop();
+    };
+    document.addEventListener("visibilitychange", back);
     return () => {
       alive = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", back);
     };
   }, [refresh, scope]);
 

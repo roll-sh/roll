@@ -34,6 +34,7 @@ import { Route as ShareIdRouteImport } from './routes/share/$id'
 import { Route as V2IndexRouteImport } from './routes/v2/index'
 import { Route as V2SplatRouteImport } from './routes/v2/$'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
+import { Route as OwnerRepoBranchesRouteImport } from './routes/$owner/$repo/branches'
 import { Route as OwnerRepoGitReceivePackRouteImport } from './routes/$owner/$repo/git-receive-pack'
 import { Route as OwnerRepoGitUploadPackRouteImport } from './routes/$owner/$repo/git-upload-pack'
 import { Route as OwnerRepoQueueRouteImport } from './routes/$owner/$repo/queue'
@@ -231,6 +232,11 @@ const V2SplatRoute = V2SplatRouteImport.update({
 const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoBranchesRoute = OwnerRepoBranchesRouteImport.update({
+  id: '/branches',
+  path: '/branches',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoGitReceivePackRoute = OwnerRepoGitReceivePackRouteImport.update({
@@ -642,6 +648,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
+  '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -741,6 +748,7 @@ export interface FileRoutesByTo {
   '/dashboard': typeof DashboardIndexRoute
   '/products': typeof ProductsIndexRoute
   '/v2': typeof V2IndexRoute
+  '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -842,6 +850,7 @@ export interface FileRoutesById {
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
+  '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -944,6 +953,7 @@ export interface FileRouteTypes {
     | '/dashboard/'
     | '/products/'
     | '/v2/'
+    | '/$owner/$repo/branches'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -1043,6 +1053,7 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/products'
     | '/v2'
+    | '/$owner/$repo/branches'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -1143,6 +1154,7 @@ export interface FileRouteTypes {
     | '/dashboard/'
     | '/products/'
     | '/v2/'
+    | '/$owner/$repo/branches'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -1473,6 +1485,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/$owner/$repo/'
       preLoaderRoute: typeof OwnerRepoIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/branches': {
+      id: '/$owner/$repo/branches'
+      path: '/branches'
+      fullPath: '/$owner/$repo/branches'
+      preLoaderRoute: typeof OwnerRepoBranchesRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/git-receive-pack': {
@@ -1990,6 +2009,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface OwnerRepoRouteRouteChildren {
+  OwnerRepoBranchesRoute: typeof OwnerRepoBranchesRoute
   OwnerRepoGitReceivePackRoute: typeof OwnerRepoGitReceivePackRoute
   OwnerRepoGitUploadPackRoute: typeof OwnerRepoGitUploadPackRoute
   OwnerRepoQueueRoute: typeof OwnerRepoQueueRoute
@@ -2011,6 +2031,7 @@ interface OwnerRepoRouteRouteChildren {
 }
 
 const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
+  OwnerRepoBranchesRoute: OwnerRepoBranchesRoute,
   OwnerRepoGitReceivePackRoute: OwnerRepoGitReceivePackRoute,
   OwnerRepoGitUploadPackRoute: OwnerRepoGitUploadPackRoute,
   OwnerRepoQueueRoute: OwnerRepoQueueRoute,

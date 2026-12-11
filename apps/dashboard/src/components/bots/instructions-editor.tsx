@@ -1,6 +1,7 @@
 import { ChevronDown, RotateCcw } from "lucide-react";
 import { Collapse } from "@/components/agents/animated-height";
 import { useEffect, useMemo, useState } from "react";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 import { ApiError } from "@/lib/code-call";
 import { diffLines, type Line } from "@/lib/diff";
 import { viewerBots, type Instructions, type InstructionsRevision } from "@/lib/bots-api";
@@ -34,7 +35,8 @@ export function InstructionsEditor({ owner, handle, onSaved }: { owner: string; 
 }
 
 function Editor({ owner, handle, current, onSaved }: { owner: string; handle: string; current: Instructions; onSaved: (i: Instructions) => void }) {
-  const [text, setText] = useState(current.text);
+  // Typed and not saved, it outlives the sheet and the tab switch (a save makes a new revision: a fresh draft).
+  const [text, setText] = useDraft(`bot-instructions:${owner}/${handle}:${current.rev}`, () => current.text);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
@@ -42,6 +44,7 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
   const [versions, setVersions] = useState(false);
   const now = useNow(false, Math.floor(Date.now() / 1000));
   const dirty = text !== current.text;
+  useLeaveGuard(dirty);
   const save = async () => {
     setSaving(true);
     setError(null);

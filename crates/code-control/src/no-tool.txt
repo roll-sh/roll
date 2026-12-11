@@ -24,8 +24,12 @@ GET /v1/code/agents/{owner}/events                                              
 DELETE /v1/code/agents/{owner}/gateway                                          a person's: the gateway runs on one person's machine with their upstream keys
 GET /v1/code/agents/{owner}/gateway                                             a person's: the gateway runs on one person's machine with their upstream keys
 PUT /v1/code/agents/{owner}/gateway                                             a person's: the gateway runs on one person's machine with their upstream keys
+POST /v1/code/agents/{owner}/gateway/keys                                       a credential: a public key, sealed to the person who asked
+DELETE /v1/code/agents/{owner}/gateway/keys/{client}                            a person's: who reaches the gateway from outside
 POST /v1/code/agents/{owner}/gateway/members                                    a credential: a member's client key is sealed to it
 DELETE /v1/code/agents/{owner}/gateway/members/{machine}                        a person's: the gateway's members
+POST /v1/code/agents/{owner}/gateway/move                                       a credential: carries the gateway's sign-ins and keys, sealed host to host
+PUT /v1/code/agents/{owner}/gateway/public                                      a person's: who reaches the gateway from outside
 POST /v1/code/agents/{owner}/install-codes                                      a credential: a one-use code that becomes a machine's token, for a person to paste on their computer
 GET /v1/code/agents/{owner}/integrations                                        a person's: Slack and Discord installs
 POST /v1/code/agents/{owner}/integrations/{platform}/install                    a person's: installing is OAuth in a browser

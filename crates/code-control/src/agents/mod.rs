@@ -15,6 +15,7 @@ pub mod lookup;
 pub mod docs;
 pub mod endpoints;
 pub mod gateway;
+pub mod public;
 mod code;
 pub mod endpoint_refs;
 mod link;
@@ -46,6 +47,9 @@ const LINK_QUEUE: usize = 1024;
 /// Stream frames waiting to go out on one link. Credit keeps what waits within the streams'
 /// windows; a stream whose frame finds it full closes.
 const STREAM_QUEUE: usize = 4096;
+/// Frames of the public address's streams (`public.rs`) waiting to go out on the gateway's
+/// machine's link: a queue of their own, so they never fill the one other streams use.
+const PUBLIC_QUEUE: usize = 512;
 /// Events an owner's channel buffers for slow streams (past it they catch up from the table).
 const OWNER_EVENTS: usize = 4096;
 
@@ -86,6 +90,8 @@ pub struct Agents {
     pub(crate) lookups: lookup::Cache,
     /// Relay-forwarded streams (`tunnel.rs`).
     pub tunnels: tunnel::Tunnels,
+    /// Sources slowed down at the gateways' public addresses after failed keys (`public.rs`).
+    pub(crate) public_failures: public::Failures,
 }
 
 struct LinkHandle {
@@ -94,6 +100,8 @@ struct LinkHandle {
     tx: mpsc::Sender<RelayFrame>,
     /// Forwarded streams' frames (binary messages), in order.
     streams: mpsc::Sender<bytes::Bytes>,
+    /// The public address's streams' frames ([`PUBLIC_QUEUE`]).
+    public: mpsc::Sender<bytes::Bytes>,
     close: Arc<Closer>,
 }
 
@@ -148,6 +156,7 @@ pub(crate) struct Attached {
     pub(crate) conn: u64,
     pub(crate) rx: mpsc::Receiver<RelayFrame>,
     pub(crate) streams: mpsc::Receiver<bytes::Bytes>,
+    pub(crate) public: mpsc::Receiver<bytes::Bytes>,
     pub(crate) close: Arc<Closer>,
 }
 
@@ -283,8 +292,9 @@ impl Agents {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(LINK_QUEUE);
         let (stx, streams) = mpsc::channel(STREAM_QUEUE);
+        let (ptx, public) = mpsc::channel(PUBLIC_QUEUE);
         let close = Arc::new(Closer::default());
-        let old = self.links.lock().insert(machine_id.to_string(), LinkHandle { conn, owner_id: owner_id.into(), tx: tx.clone(), streams: stx, close: close.clone() });
+        let old = self.links.lock().insert(machine_id.to_string(), LinkHandle { conn, owner_id: owner_id.into(), tx: tx.clone(), streams: stx, public: ptx, close: close.clone() });
         if let Some(old) = old {
             old.close.kick(Kick::Replaced);
         }
@@ -294,7 +304,7 @@ impl Agents {
             }
         }
         self.linked.notify_waiters();
-        Attached { conn, rx, streams, close }
+        Attached { conn, rx, streams, public, close }
     }
 
     /// A stream frame to a machine's link, if it has one with room.
@@ -303,6 +313,21 @@ impl Agents {
             Some(l) => l.streams.try_send(bytes::Bytes::from(f.encode())).is_ok(),
             None => false,
         }
+    }
+
+    /// [`Self::send_stream`] for a frame of one of the public address's streams.
+    pub(crate) fn send_public_stream(&self, machine_id: &str, f: &agent_proto::TunnelFrame) -> bool {
+        match self.links.lock().get(machine_id) {
+            Some(l) => l.public.try_send(bytes::Bytes::from(f.encode())).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Waits until the public streams' queue to `machine_id` has room for `n` frames (at once
+    /// when it's gone: the send fails then).
+    pub(crate) async fn public_room(&self, machine_id: &str, n: usize) {
+        let Some(public) = self.links.lock().get(machine_id).map(|l| l.public.clone()) else { return };
+        drop(public.reserve_many(n.min(PUBLIC_QUEUE)).await);
     }
 
     /// The link `conn` ended. True if it was still the machine's link (it's offline now).

@@ -14,6 +14,7 @@
 
 import {
   isBusy,
+  reachable,
   type Checkpoint,
   type Delta,
   type Entity,
@@ -409,6 +410,19 @@ export function nodeTree(data: AgentsData, thread: ThreadId, run: string): NodeT
 
 export function checkpointsOf(data: AgentsData, thread: ThreadId): Checkpoint[] {
   return [...(data.checkpoints.get(thread)?.values() ?? [])].map((r) => r.value).sort((a, b) => a.ordinal - b.ordinal);
+}
+
+/**
+ * A thread whose machine went offline mid-work: its record still says working (or waiting on
+ * someone), but nothing moves until its daemon is back (`roll agent up` there). It isn't counted
+ * as working and reads "Offline · was working". A sandbox asleep or waking is reachable: a command
+ * wakes it.
+ */
+export function stranded(data: AgentsData, thread: ThreadId): boolean {
+  const rec = data.threads.get(thread);
+  // A machine not read yet is no news: only one known to be offline strands its threads.
+  const machine = rec && data.machines.get(rec.machine)?.value;
+  return !!machine && rec.value.archived_at === null && isBusy(rec.value.status) && !reachable(machine);
 }
 
 export function pendingRequests(data: AgentsData, thread?: ThreadId): Request[] {

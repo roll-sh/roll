@@ -75,8 +75,12 @@ GET /v1/code/agents/{owner}/canvas
 PUT /v1/code/agents/{owner}/canvas
 GET /v1/code/agents/{owner}/endpoints
 GET /v1/code/agents/{owner}/events
+POST /v1/code/agents/{owner}/gateway/keys
+DELETE /v1/code/agents/{owner}/gateway/keys/{client}
 POST /v1/code/agents/{owner}/gateway/members
 DELETE /v1/code/agents/{owner}/gateway/members/{machine}
+POST /v1/code/agents/{owner}/gateway/move
+PUT /v1/code/agents/{owner}/gateway/public
 GET /v1/code/agents/{owner}/integrations
 POST /v1/code/agents/{owner}/integrations/{platform}/install
 DELETE /v1/code/agents/{owner}/integrations/{platform}/{id}

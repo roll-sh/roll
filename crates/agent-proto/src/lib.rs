@@ -73,9 +73,11 @@ pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
 };
 pub use gateway::{
-    Attempt, CircuitState, ClientSeen, GatewayClient, GatewayInfo, GatewayJoin, GatewayMember, GatewayPlan, GatewayRun, GatewaySettings, GatewayStatus, GatewayUrl,
-    IssuedClient, LogBody, LogEntry, ModelPrice, RouteSpec, RouteTarget, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy,
-    UsageReport, UsageRow, WireFormat, gateway_limits,
+    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMember, GatewayMove, GatewayMoved,
+    GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
+    RouteSpec, RouteTarget, SigninFlow, SigninState,
+    SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
+    gateway_limits,
 };
 pub use identity::{IdentityColor, MachineAppearance, MachineKind, ProjectIcon, ProjectLogo};
 pub use pool::{
@@ -2494,6 +2496,23 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<MachineId>,
         seal_key: String,
+        /// A key for the public address, sealed with [`gateway::PUBLIC_KEY_CONTEXT`] to the
+        /// browser that asked (roll's relay alone sends one).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        public: bool,
+        #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+        limits: KeyLimits,
+        /// Who asked for it (a roll user id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Change a client key's name or limits; it applies from its next request.
+    #[serde(rename = "gateway.client.limits")]
+    GatewayClientLimits {
+        client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        limits: KeyLimits,
     },
     /// Revoke a client key: its next request is refused.
     #[serde(rename = "gateway.client.revoke")]
@@ -2538,6 +2557,50 @@ pub enum Command {
     /// A logged request's bodies (kept only while `log_bodies` is on).
     #[serde(rename = "gateway.log.body")]
     GatewayLogBody { seq: u64 },
+    /// Start signing a subscription account in on the hosted gateway (docs/code/gateway.md,
+    /// "Subscriptions"): answers `gateway_signin`, a URL (and a device flow's code) for the
+    /// person. Unset `flow`: the provider's default. A device flow is polled by the host until
+    /// the provider says yes; a browser one waits for `gateway.signin.finish`. The tokens never
+    /// leave the host.
+    #[serde(rename = "gateway.signin.start")]
+    GatewaySigninStart {
+        provider: SubscriptionProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<SigninFlow>,
+    },
+    /// Finish a browser sign-in: `sealed` is the address the provider sent the browser to (or the
+    /// code its page showed), sealed to the host with [`gateway::signin_context`]`(id)`. Answers
+    /// `gateway_signin_status` once the account is stored (or why not).
+    #[serde(rename = "gateway.signin.finish")]
+    GatewaySigninFinish { id: String, sealed: SealedSecret },
+    /// Where a sign-in is (answers `gateway_signin_status`).
+    #[serde(rename = "gateway.signin.status")]
+    GatewaySigninStatus { id: String },
+    /// Stop waiting for a sign-in.
+    #[serde(rename = "gateway.signin.cancel")]
+    GatewaySigninCancel { id: String },
+    /// Sign an account out of the gateway: its tokens are deleted on the host.
+    #[serde(rename = "gateway.account.remove")]
+    GatewayAccountRemove { account: String },
+    /// Stop the gateway and open it again from what's stored here: its listeners bound again, its
+    /// circuits, cool-downs and sign-ins in progress forgotten. Settings, keys, accounts, clients
+    /// and history stay.
+    #[serde(rename = "gateway.restart")]
+    GatewayRestart {},
+    /// Moving the gateway (docs/code/gateway.md, "Moving it"), on the machine it runs on: seal
+    /// everything of it that's secret (its upstreams' keys and its accounts' sign-ins) to
+    /// `seal_key` with [`gateway::move_context`]`(move_id)`, for that machine's `gateway.import`.
+    /// Answers only the box (`gateway_exported`); nothing changes here. Only roll's relay sends
+    /// it, with the seal key of the machine the owner moves the gateway to, never one a caller
+    /// names: the sign-ins never leave a daemon in the clear.
+    #[serde(rename = "gateway.export")]
+    GatewayExport { move_id: String, seal_key: String },
+    /// Moving the gateway, on the machine it moves to: run it here with `settings` and what an
+    /// export sealed to this daemon for `move_id` carries (keys kept as `gateway.key` keeps them,
+    /// accounts added as a sign-in adds them, beside any already here). Answers
+    /// `gateway_imported` once stored and applied. Only roll's relay sends it.
+    #[serde(rename = "gateway.import")]
+    GatewayImport { move_id: String, settings: Box<GatewaySettings>, sealed: SealedSecret },
 
     // The org's pool (docs/code/bots.md §6.3; `pool.rs`). Only roll's relay sends these (the
     // commands route refuses them): each maps onto one of the proxy's management endpoints.
@@ -2660,10 +2723,10 @@ impl Command {
         )
     }
 
-    /// Commands only roll's relay sends (the commands route refuses them): the pool's, and
-    /// forwarded ports.
+    /// Commands only roll's relay sends (the commands route refuses them): the pool's, forwarded
+    /// ports, and moving the gateway.
     pub fn is_relay_only(&self) -> bool {
-        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. })
+        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. } | Command::GatewayExport { .. } | Command::GatewayImport { .. })
     }
 
     /// Queries only answer; they never change state. The relay may retry them freely.
@@ -2679,6 +2742,7 @@ impl Command {
                 | Command::GatewayUsage { .. }
                 | Command::GatewayLog { .. }
                 | Command::GatewayLogBody { .. }
+                | Command::GatewaySigninStatus { .. }
                 | Command::PoolSigninStatus { .. }
                 | Command::RegistryList {}
         )
@@ -2727,6 +2791,13 @@ pub enum Reply {
     GatewayUsage(UsageReport),
     GatewayLog { entries: Vec<LogEntry> },
     GatewayLogBody(LogBody),
+    /// `gateway.signin.start`'s sign-in.
+    GatewaySignin(GatewaySignin),
+    GatewaySigninStatus(GatewaySigninStatus),
+    /// `gateway.export`'s box, sealed to the machine the gateway moves to: nothing else.
+    GatewayExported { sealed: SealedSecret },
+    /// What `gateway.import` took.
+    GatewayImported(GatewayImported),
     PoolStatus(PoolStatus),
     PoolSignin(PoolSigninStarted),
     PoolSigninStatus(PoolSigninStatus),

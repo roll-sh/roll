@@ -3,13 +3,13 @@ import { ArrowLeft, Check, Fingerprint, LoaderCircle, Mail } from "lucide-react"
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { acceptSignIn, accountsApi, AccountsError, refreshSession, useSession, type Provider, type Providers, type SignInAnswer } from "@/lib/accounts-api";
+import { acceptSignIn, accountsApi, AccountsError, refreshSession, signOut, useSession, type Provider, type Providers, type SignInAnswer } from "@/lib/accounts-api";
 import { AnimatedHeight } from "./agents/animated-height";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
 import { forgetOperatorToken } from "@/lib/code-token";
-import { safeReturn } from "@/lib/return-to";
+import { peekReturn, safeReturn } from "@/lib/return-to";
 import { credentialJSON, passkeyAutofillSupported, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 
 const ERRORS: Record<string, string> = {
@@ -50,21 +50,26 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const session = useSession();
   const { play, state } = useMarkState();
   const [providers, setProviders] = useState<Providers | null>(null);
+  // The sign-in options couldn't be read (roll is down, or the network): never "none set up".
+  const [unreachable, setUnreachable] = useState(false);
   const [invited, setInvited] = useState<{ email: string } | "invalid" | null>(null);
   const [current, setCurrent] = useState<Step>(link ? { kind: "link" } : step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
   const [problem, setProblem] = useState<string | null>(error ? (ERRORS[error] ?? "That didn't work. Try again.") : null);
   const [busy, setBusy] = useState(false);
   const to = safeReturn(returnTo);
   // Where a sign-in lands: a mail's link remembers where its person was going.
-  const dest = useRef(to);
+  // An OAuth page that sent its person here comes first when the return_to was too long to carry.
+  const dest = useRef(to === "/dashboard" ? (peekReturn() ?? to) : to);
   const reduced = useReducedMotion();
   // A sign-in made on this page moves on by itself, after its beat; one found (already signed in,
   // or made in another tab) moves on at once.
   const arriving = useRef(false);
 
-  useEffect(() => {
-    accountsApi.info().then((i) => setProviders(i.providers), () => setProviders({ email: false, github: false, google: false }));
-  }, []);
+  const readProviders = () => {
+    setUnreachable(false);
+    accountsApi.info().then((i) => setProviders(i.providers), () => setUnreachable(true));
+  };
+  useEffect(readProviders, []);
   useEffect(() => {
     if (invite) accountsApi.peekInvite(invite).then((i) => setInvited({ email: i.email }), () => setInvited("invalid"));
   }, [invite]);
@@ -256,7 +261,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
 
           {current.kind === "start" && (
             <Start
-              providers={providers}
+              providers={unreachable ? "unreachable" : providers}
+              onRetry={readProviders}
               busy={busy}
               defaultEmail={invited && invited !== "invalid" ? invited.email : ""}
               onOauth={oauth}
@@ -344,6 +350,10 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                   Lost your codes too? Ask an admin to reset it
                 </button>
               )}
+              {/* The half-made sign-in ends (signout works at any level), and the page starts again. */}
+              <button disabled={busy} onClick={() => run(async () => (await signOut(), setCurrent({ kind: "start" })))} className="mt-1.5 block text-[12px] text-muted hover:text-fg">
+                Sign in another way
+              </button>
             </>
           )}
           {current.kind === "reset" && (
@@ -434,8 +444,10 @@ function Start({
   onOauth,
   onEmail,
   onPasskey,
+  onRetry,
 }: {
-  providers: Providers | null;
+  providers: Providers | "unreachable" | null;
+  onRetry: () => void;
   busy: boolean;
   defaultEmail: string;
   onOauth: (p: Provider) => void;
@@ -451,6 +463,15 @@ function Start({
     return (
       <div className="grid h-32 place-items-center">
         <LoaderCircle className="size-4 animate-spin text-subtle motion-reduce:animate-none" />
+      </div>
+    );
+  if (providers === "unreachable")
+    return (
+      <div className="space-y-2.5">
+        <p className="text-[12.5px] leading-relaxed text-muted">Can&apos;t reach roll right now, so the ways to sign in aren&apos;t known yet.</p>
+        <button onClick={onRetry} className={button}>
+          Try again
+        </button>
       </div>
     );
   const withPasskey = Boolean(providers.passkey) && passkeysSupported();

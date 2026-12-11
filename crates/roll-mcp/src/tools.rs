@@ -75,6 +75,9 @@ pub enum Hint {
     /// It removes or replaces only what can be put back (a resource off a canvas, a deleted
     /// cluster brought back): never destructive, though its route is a `DELETE` or its name says so.
     Undoable,
+    /// It changes nothing, though its route's action isn't a read (an admin's question: who can,
+    /// what a change would do).
+    ReadOnly,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +275,27 @@ impl Tool {
         found.is_some_and(|f| matches!(f.row.target, catalog::Tgt::AnyGrant))
     }
 
+    /// The wait that follows what this tool starts (`_meta["roll/then"]`, docs/mcp.md "Search
+    /// mode"), read from the waits themselves (a tool with [`Tool::until`]), never from a list: a
+    /// wait follows a tool that isn't a `GET` and makes what it reads one of (`POST …/deploys` for
+    /// `GET …/deploys/{deploy}`), that its arguments name as where their id comes from ("Deploy id
+    /// (from apps_deploy, …)"), or whose description names it ("follow it with previews_wait").
+    fn find_then(&self) -> Option<&'static str> {
+        if self.method == "GET" || self.until.is_some() {
+            return None;
+        }
+        let names = |text: &str, name: &str| text.match_indices(name).any(|(i, _)| {
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            !word(text[..i].chars().next_back()) && !word(text[i + name.len()..].chars().next())
+        });
+        TOOLS.iter().filter(|w| w.until.is_some()).find_map(|w| {
+            let path = w.path.strip_suffix("/wait").unwrap_or(w.path);
+            let made_in = path.rsplit_once('/').filter(|(_, last)| last.starts_with('{')).map(|(c, _)| c);
+            let makes = self.method == "POST" && made_in == Some(self.path);
+            (makes || w.params.iter().any(|p| names(p.desc, self.name)) || names(self.description, w.name)).then_some(w.name)
+        })
+    }
+
     fn build_definition(&self, actions: &[Action]) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
@@ -298,26 +322,37 @@ impl Tool {
             // Every tool takes it: kept short (roll://guide and the server's instructions explain it).
             json!({ "type": "string", "description": "apr_… from an approval_pending answer: waits, then runs" }),
         );
-        // Read-only changes nothing and makes nothing: a reveal that's a POST (a presigned PUT URL,
-        // a share link) makes something someone can use.
-        let read_only = !actions.is_empty() && (actions.iter().all(|a| *a == Action::Read) || (self.method == "GET" && actions.iter().all(|a| matches!(a, Action::Read | Action::Reveal))));
         // A `DELETE` removes something whatever the catalogue calls its action (a drain, a lease,
         // a link are writes or admin there), unless the tool says it can be put back.
         let destructive = self.hint == Hint::Destructive
             || actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy))
             || (self.method == "DELETE" && self.hint != Hint::Undoable);
+        // Read-only changes nothing and makes nothing: a reveal that's a POST (a presigned PUT URL,
+        // a share link) makes something someone can use, and nothing destructive is read-only (a
+        // `DELETE` decided as a read, ending an elevation, still ends it).
+        let read_only = !destructive
+            && (self.hint == Hint::ReadOnly || (!actions.is_empty() && (actions.iter().all(|a| *a == Action::Read) || (self.method == "GET" && actions.iter().all(|a| matches!(a, Action::Read | Action::Reveal))))));
         let idempotent = read_only || self.method == "PUT" || self.method == "DELETE";
+        let then = self.find_then();
+        // What it starts names the tool that follows it to its end, unless it says so already.
+        let description = match then {
+            Some(w) if !self.description.contains(w) => format!("{} Follow it with {w}.", self.description),
+            _ => self.description.to_string(),
+        };
+        let mut meta = json!({ "roll/product": self.product, "roll/route": format!("{} {}", self.method, self.path), "roll/actions": actions });
+        if !self.one_of.is_empty() {
+            meta["roll/one_of"] = json!(self.one_of);
+        }
+        if let Some(w) = then {
+            meta["roll/then"] = json!(w);
+        }
         json!({
             "name": self.name,
             "title": self.title,
-            "description": self.description,
+            "description": description,
             "inputSchema": { "type": "object", "properties": props, "required": required, "additionalProperties": false },
             "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": self.open_world },
-            "_meta": if self.one_of.is_empty() {
-                json!({ "roll/product": self.product, "roll/route": format!("{} {}", self.method, self.path), "roll/actions": actions })
-            } else {
-                json!({ "roll/product": self.product, "roll/route": format!("{} {}", self.method, self.path), "roll/actions": actions, "roll/one_of": self.one_of })
-            },
+            "_meta": meta,
         })
     }
 
@@ -640,6 +675,11 @@ impl Tool {
         self.hint = Hint::Undoable;
         self
     }
+    /// It changes nothing, whatever its route's action ([`Hint::ReadOnly`]).
+    const fn reads(mut self) -> Tool {
+        self.hint = Hint::ReadOnly;
+        self
+    }
     const fn until(mut self, f: fn(&Value) -> bool) -> Tool {
         self.until = Some(f);
         self
@@ -852,7 +892,8 @@ static TOOLS: &[Tool] = &[
             b("days", Ty::Int, "Days of requests to replay (1-90; default 7)"),
             b("max", Ty::Int, "Rows to read at most (default 5,000)"),
         ],
-    ),
+    )
+    .reads(),
     t(
         "access_request_access",
         "Ask for access for a while",
@@ -935,7 +976,8 @@ static TOOLS: &[Tool] = &[
             q("after", Ty::Str, "The id next named: the page after it"),
             q("at", Ty::Str, "Who could at this time (RFC 3339) instead of now: for rules with hours"),
         ],
-    ),
+    )
+    .reads(),
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see, a page at a time, newest first: name, rules, expiry, address limits, who made it, when it was last used and its last 24 hours' requests (never a secret). A person sees their own. Answers {tokens, next}: pass next as after for the next page.", "access", "GET", "/v1/access/tokens", &[
         q("product", Ty::Str, "Only tokens made for this product"),
         q("resource", Ty::Str, "Only tokens made for this resource (with product)"),
@@ -1322,7 +1364,7 @@ static TOOLS: &[Tool] = &[
     t("tasks_pause_function", "Pause a function", "Start no new runs of a function (running ones carry on).", "tasks", "POST", "/v1/tasks/functions/{id}/pause", &[req("id", "Function id")]),
     t("tasks_resume_function", "Resume a function", "Start runs of a paused function again.", "tasks", "POST", "/v1/tasks/functions/{id}/resume", &[req("id", "Function id")]),
     t("tasks_cancel_function_runs", "Cancel a function's runs", "Stop every running run of a function, or those an expression matches.", "tasks", "POST", "/v1/tasks/functions/{id}/cancel", &[req("id", "Function id"), b("if", Ty::Str, "Only runs this matches, e.g. event.data.user == \"u1\"")]),
-    t("tasks_wait_run", "Wait for a run", "A run once it finishes, or as it is when the timeout passes.", "tasks", "GET", "/v1/tasks/runs/{id}/wait", &[req("id", "Run id (run_…)"), q("timeout", Ty::Str, "e.g. 30s (the default), at most a few minutes")]).until(run_over),
+    t("tasks_wait_run", "Wait for a run", "A run once it finishes, or as it is when the timeout passes.", "tasks", "GET", "/v1/tasks/runs/{id}/wait", &[req("id", "Run id (run_…, as tasks_invoke answered it)"), q("timeout", Ty::Str, "e.g. 30s (the default), at most a few minutes")]).until(run_over),
     t("tasks_get_schedule", "Get a schedule", "A schedule, its next run and what it publishes.", "tasks", "GET", "/v1/tasks/schedules/{id}", &[req("id", "Schedule id")]),
     t(
         "tasks_update_schedule",
@@ -1572,7 +1614,7 @@ static TOOLS: &[Tool] = &[
     t("secrets_suggestions", "Suggested links", "Links roll suggests for a project's resources (a database, a bucket…): which keys each would fill and where, for secrets_link.", "secrets", "GET", "/v1/secrets/projects/{project}/suggestions", &[SECRET_PROJECT]),
     t("secrets_versions", "A secret's versions", "A secret's history, newest first (fingerprints, who and when; never values).", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/versions", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder"), q("type", Ty::Choice(&["shared", "personal"]), "personal: your own override instead of the shared value")]),
     t("secrets_compare", "Compare environments", "Which keys differ between two environments (missing, or a different value by fingerprint; never values).", "secrets", "GET", "/v1/secrets/projects/{project}/compare", &[SECRET_PROJECT, qreq("from", "Environment"), qreq("to", "Environment"), q("path", Ty::Str, "Folder")]),
-    t("secrets_rotate", "Rotate a secret", "Make a new value for a secret and switch to it: a generated one, or a managed link's (a database user's password, a cloud key) made where it lives.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/rotate", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder")]).open_world().destructive(),
+    t("secrets_rotate", "Rotate a secret", "Make a new value for a secret and switch to it: a generated one, or a managed link's (a database user's password, a cloud key) made where it lives. One that takes over a minute answers pending and goes on by itself: secrets_list_rotations shows it once it's done (asking again meanwhile answers the same pending and starts none).", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/rotate", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder")]).open_world().destructive(),
     t("secrets_promote", "Promote secrets", "Copy an environment's secrets into this one (all, or some keys; dry_run first to see what it adds and overwrites). Into a protected environment it opens a change request instead, for another person than the one who connected this agent to approve.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/promote", &[SECRET_PROJECT, ENV, qreq("from", "The environment to copy from"), b("keys", Ty::Arr, "Only these keys"), b("path", Ty::Str, "Folder"), b("message", Ty::Str, "Why"), b("dry_run", Ty::Bool, "Only say what it would add and change (fingerprints, and why a key probably differs by design), writing nothing"), b("expect", Ty::Obj, "Each key you checked with its source_stamp from the dry run ({KEY: stamp}; 409 stale if the source moved since: promote what you checked)")]),
     t("secrets_list_requests", "Change requests", "An environment's change requests (proposed changes waiting on review), newest first. With limit or before, the answer is {requests, next}: pass next as before for the page after.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/requests", &[SECRET_PROJECT, ENV, q("state", Ty::Choice(&["open", "approved", "rejected", "applied", "closed", "stale"]), "Only requests in this state"), q("limit", Ty::Int, "At most this many (1-200)"), q("before", Ty::Str, "The page after: the last page's next")]),
     t("secrets_get_request", "Get a change request", "One change request on a protected environment: what it changes (keys, fingerprints, never values), who asked, its reviews and whether its approvals are met.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}", &[SECRET_PROJECT, ENV, req("id", "Request id")]),
@@ -1849,7 +1891,7 @@ static TOOLS: &[Tool] = &[
     t("apps_plan", "Plan a service", "How roll would build and run code (provider, framework, install, build and start commands, port), before making a service: a dry run. Give one of repo (a roll code repo), git (a public Git URL) or files (the files themselves).", "apps", "POST", "/v1/apps/plan", &[b("repo", Ty::Str, "A roll code repo, owner/name"), b("revision", Ty::Str, "With repo: a branch or commit"), b("git", Ty::Str, "Or a public Git URL, read at its branch's head as its deploy would be"), b("branch", Ty::Str, "With git: its branch (default: the default one)"), b("files", Ty::Obj, "Or the files themselves, {path: content}: how an app written in a chat would build"), b("root", Ty::Str, "The app's folder in the repo")]).one_of(&["repo", "git", "files"]).open_world(),
     t("apps_import", "Check a project file", "What a roll.toml, a docker-compose file or another platform's file (Render, Fly, Railway, Heroku) would make, without making anything: the apps with their source, branch, run settings, links and variables, the databases, notes on what isn't carried over, and the file as roll.toml (check it before roll up --all). Give one: a file's text, a roll code repo's root roll.toml, or a public Git repository's.", "apps", "POST", "/v1/apps/import", &[b("roll_toml", Ty::Str, "A roll.toml's text"), b("compose", Ty::Str, "A docker-compose.yml's text"), b("render", Ty::Str, "A Render Blueprint's render.yaml text"), b("fly", Ty::Str, "A fly.toml's text"), b("railway", Ty::Str, "A railway.json or railway.toml's text"), b("heroku", Ty::Str, "A Heroku app.json's text"), b("procfile", Ty::Str, "With heroku: its Procfile's text"), b("repo", Ty::Str, "A roll code repo (owner/name): its root roll.toml"), b("revision", Ty::Str, "With repo: a branch or commit (default: its default branch's head)"), b("git", Ty::Str, "A public Git repository's https URL: its root roll.toml"), b("branch", Ty::Str, "With git: a branch (default: its default branch)")]).open_world(),
     t("apps_export_project", "Export a project file", "A project as a roll.toml: its services (source, branch, run settings that differ from defaults) and the postgres and redis databases they link, variables by name only, never a value. Write it to the repo, check it with apps_import, deploy it with roll up --all.", "apps", "POST", "/v1/apps/projects/{project}/export", &[req("project", "Workspace project"), b("databases", Ty::Obj, "Names for the linked databases, as {\"postgres:<ref>\": \"db\"}")]),
-    t("apps_get_environment", "Get an environment", "One environment: its URL, state (running, asleep), live deploy, branch and size; build_closed (its builds get no secret value) and base_updated (base images that moved since its build).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}", &[SERVICE, ENV]),
+    t("apps_get_environment", "An environment and its health", "One environment and its health: its URL, state (running, asleep), live deploy, branch and size, instances, its uptime checks up or down (check_states) and heartbeats missed; build_closed (its builds get no secret value) and base_updated (base images that moved since its build).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}", &[SERVICE, ENV]),
     t("apps_delete_environment", "Delete an environment", "Delete an environment with its deploys, instances and domains. Irreversible.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}", &[SERVICE, ENV]),
     t("apps_link", "Link a resource", "Give a service a roll resource's connection variables (DATABASE_URL and the like, with prefix if given): kind is postgres, redis, bucket, stream, queue, nosql, service (another service of the project: its private and public URLs; a MySQL template service's DATABASE_URL and MYSQL_*), tasks (a roll tasks tenant: an API key of the link's own and the tenant's signing keys) or search (a search cluster: a data-only key of the link's own, narrowed with indices and access: a SaaS's tenants' indices, a frontend's read-only key, a log shipper's append-only one; changing them makes a new key and revokes the old). Needs reveal on the resource; the next deploy picks it up.", "apps", "PUT", "/v1/apps/services/{service}/links/{kind}/{ref}", &[SERVICE, req_choice("kind", &["postgres", "redis", "bucket", "stream", "queue", "nosql", "search", "service", "tasks"], "Resource kind (service: another service of the project)"), req("ref", "The resource's id or name"), b("prefix", Ty::Str, "Variable name prefix"), b("indices", Ty::Arr, "Search only: the key's index names or patterns (tenant-*)"), b("access", Ty::Str, "Search only: read, or append (create documents on exact names); none: read and write documents")]),
     t("apps_unlink", "Unlink a resource", "Stop giving a service a linked resource's variables (from the next deploy).", "apps", "DELETE", "/v1/apps/services/{service}/links/{kind}/{ref}", &[SERVICE, req_choice("kind", &["postgres", "redis", "bucket", "stream", "queue", "nosql", "search", "service", "tasks"], "Link kind"), req("ref", "The resource's id or name")]),
@@ -1894,7 +1936,7 @@ static TOOLS: &[Tool] = &[
         "apps",
         "GET",
         "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}",
-        &[SERVICE, ENV, req("deploy", "Deploy id (from apps_deploy, apps_redeploy or apps_promote)")],
+        &[SERVICE, ENV, req("deploy", "Deploy id (from apps_deploy, apps_redeploy, apps_promote, apps_rollback or apps_rollback_previous)")],
     )
     .until(deploy_over),
     t("apps_rotate_link", "Rotate a link's credential", "Give a link a new credential of its own (a leaked search key, bucket key, stream or queue user, tasks key; Heroku's pg:credentials:rotate): the environments that use it (or the one named) are redeployed with it, and the old one is revoked once nothing runs with it any more. A redeploy that fails keeps the old one (409, and nothing is revoked that runs). A Postgres link's database role gets a new password. 400 for a link with no credential of its own (redis, nosql, service); 202 while a redeploy is still going or waits for an approval.", "apps", "POST", "/v1/apps/services/{service}/links/{kind}/{ref}/rotate", &[SERVICE, req("kind", "Link kind: one with a credential of its own (postgres, bucket, stream, queue, search, tasks)"), req("ref", "The resource's id or name"), b("environment", Ty::Str, "Only this environment (the others keep the old credential until their next deploy, and it's revoked after)")]).destructive(),
@@ -2017,7 +2059,7 @@ static TOOLS: &[Tool] = &[
     ])
     .destructive(),
     t("apps_data_rollback", "Rollback with data: progress", "The environment's newest rollback with its data (apps_rollback with data: true): its state (maintenance, rewinding, deploying, done, failed), each database with the time it went back to and what keeps what it held, and the rollback's deployment.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/data-rollback", &[SERVICE, ENV]),
-    t("apps_logs", "Service logs", "Recent logs of a service's environment, or with http its requests (method, path, status, ms): the quickest way to find failing or slow ones.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/logs", &[
+    t("apps_logs", "Service logs", "Recent logs of a service's environment, searched for words (an error, a request id) with q, or with http its requests (method, path, status, ms): the quickest way to find failing or slow ones.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/logs", &[
         SERVICE,
         ENV,
         q("since", Ty::Int, "From this time (unix ms)"),

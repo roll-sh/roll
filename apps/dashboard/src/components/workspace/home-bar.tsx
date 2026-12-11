@@ -30,9 +30,10 @@ export function HomeCrumb({ ws, projects, billing, personal }: { ws: WorkspaceSt
   const onProjects = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
   const t = tally([...ws.inventory].filter(([k]) => onProjects.has(k) || (personal && !placed.has(k))).map(([, v]) => v));
-  const estimate = spendOf(ws, projects.flatMap((p) => p.resources)).usd;
+  const sum = spendOf(ws, projects.flatMap((p) => p.resources));
+  const estimate = sum.usd;
   const billed = billing.status === "ready" ? billing.summary : null;
-  const spent = billed ? formatUsd(billed.usage_usd) : usd(estimate);
+  const spent = billed ? formatUsd(billed.usage_usd) : `${sum.unread ? "≥ " : ""}${usd(estimate)}`;
   const heading = billed ? formatUsd(usdOf(monthView(billed, Date.now()).projected)) : usd(projectMonth(estimate, month));
   return (
     <span className="flex min-w-0 items-center gap-3.5">

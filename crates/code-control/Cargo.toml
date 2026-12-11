@@ -40,6 +40,10 @@ getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http-body.workspace = true
+http-body-util.workspace = true
+# The gateway's public address: HTTP/1.1 to the gateway over a relay-forwarded stream.
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 percent-encoding.workspace = true
 pg-storage.workspace = true

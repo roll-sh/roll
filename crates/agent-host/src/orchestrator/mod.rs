@@ -743,7 +743,11 @@ impl Host {
             Command::GatewayConfigure { settings } => self.gateway_configure(*settings).await,
             Command::GatewayKey { upstream, key } => self.gateway_key(&upstream, key).await,
             Command::GatewayUpstreamKey { upstream, key } => self.gateway_upstream_key(&upstream, key).await,
-            Command::GatewayClientIssue { name, machine, seal_key } => self.gateway_client_issue(&name, machine, &seal_key).await,
+            Command::GatewayClientIssue { name, machine, seal_key, public, limits, by } => {
+                let new = model_gateway::store::NewClient { name, machine, public, limits, created_by: by };
+                self.gateway_client_issue(new, &seal_key).await
+            }
+            Command::GatewayClientLimits { client, name, limits } => self.gateway_client_limits(&client, name.as_deref(), limits).await,
             Command::GatewayClientRevoke { client } => self.gateway_client_revoke(&client).await,
             Command::GatewayTest { upstream } => self.gateway_test(upstream.as_deref()).await,
             Command::GatewayRemove {} => self.gateway_remove().await,
@@ -751,6 +755,14 @@ impl Host {
             Command::GatewayUsage { from, to, by, bucket } => self.gateway_usage(from, to, by, bucket).await,
             Command::GatewayLog { after, before, limit, errors } => self.gateway_log(after, before, limit, errors).await,
             Command::GatewayLogBody { seq } => self.gateway_log_body(seq).await,
+            Command::GatewaySigninStart { provider, flow } => self.gateway_signin_start(provider, flow).await,
+            Command::GatewaySigninFinish { id, sealed } => self.gateway_signin_finish(&id, &sealed).await,
+            Command::GatewaySigninStatus { id } => self.gateway_signin_status(&id).await,
+            Command::GatewaySigninCancel { id } => self.gateway_signin_cancel(&id).await,
+            Command::GatewayAccountRemove { account } => self.gateway_account_remove(&account).await,
+            Command::GatewayRestart {} => self.gateway_restart().await,
+            Command::GatewayExport { move_id, seal_key } => self.gateway_export(&move_id, &seal_key).await,
+            Command::GatewayImport { move_id, settings, sealed } => self.gateway_import(&move_id, *settings, &sealed).await,
             Command::PoolSetup { settings } => self.pool_setup(settings).await,
             Command::PoolSettings { settings } => self.pool_settings(settings).await,
             Command::PoolStatus {} => self.pool_status().await,
@@ -940,7 +952,7 @@ impl crate::Daemon for Host {
         let reply = {
             let _held = gate.lock().await;
             match self.store.begin_command(&by, &id, now()) {
-                Ok(Receipt::Done(reply)) => reply,
+                Ok(Receipt::Done(reply)) => *reply,
                 Ok(Receipt::Interrupted) => {
                     let reply = Fail::Conflict(format!(
                         "command {id} was running when this machine's daemon stopped, so it may have partly run: look at the state, and send it again with a new id if it's still needed"

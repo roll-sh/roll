@@ -351,7 +351,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -1807,6 +1807,34 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+       Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
+       seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
+       settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
+       listen addresses, then the plan names `to` with no URLs and every member joins again (as
+       POST …/members with no `url`), and the old host gets `gateway.remove` (`wiped: false`: it
+       forgets the gateway at its next `hello`). `left`: what `to` couldn't take, by name. Until the
+       plan changes, a failure leaves it as it was and `to` drops what it took in. 400 `to` is the
+       host already; 404 no plan, or `to` isn't one of the owner's live machines; 409 the host is
+       gone or doesn't report its gateway, `to` never said a seal key, or the gateway moved
+       meanwhile; a daemon's failure is answered as for members (400, 409, 503, 422). The commands
+       route refuses `gateway.export` and `gateway.import` (403): only this route sends them.
+PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
+       The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
+       plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,
+       every request to it is refused at once and its keys kept. 404 no plan; 409 this roll serves no
+       public addresses (`ROLL_CODE_GATEWAY_URL` empty).
+POST /v1/code/agents/{owner}/gateway/keys GatewayKeyNew {name, seal_key, limits?} → GatewayKeyMade {client, sealed, url}
+       A key for the public address (made if it isn't yet): `gateway.client.issue {name, machine:
+       null, seal_key, public: true, limits, by}` to the host, its box (sealed to `seal_key` with
+       `roll-gateway-public-key`) answered unchanged; the relay keeps the key's hash only. `limits`:
+       `{models?: [pattern], expires_at?, daily_tokens?}`. 400 a name (1 to 64 bytes, one line), a seal
+       key or limits; 404 no plan; 409 no public addresses here, the host is gone, or it's too old to
+       answer the key's hash (the key revoked again); a daemon's failure as for members. The commands
+       route refuses `gateway.client.issue` with `public` (403): only this route sends it.
+DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
+       Revokes a public key: refused at the address at once, and `gateway.client.revoke` to the host
+       now or at its next `hello`. A key that isn't there is revoked already (204). 404 no plan.
        Every gateway route is Code::manages: 401 anonymous, 403 agent tokens, review apps and other
        owners; machine tokens are 401.
 

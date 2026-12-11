@@ -187,7 +187,7 @@ fn codex(path: &Path, url: &str, drop: &[String], dry: bool) -> anyhow::Result<O
         Err(e) => return Err(e.into()),
     };
     let parsed: toml::Table = text.parse().map_err(|e| anyhow::anyhow!("{} isn't TOML ({e}): left as it is", path.display()))?;
-    let text = if drop.is_empty() { text } else { without_sections(&text, drop).ok_or_else(|| anyhow::anyhow!("{} names those servers in a way roll can't take out by its sections: left as it is", path.display()))? };
+    let text = if drop.is_empty() { text } else { without_sections(&text, "mcp_servers", drop).ok_or_else(|| anyhow::anyhow!("{} names those servers in a way roll can't take out by its sections: left as it is", path.display()))? };
     let had_roll = parsed.get("mcp_servers").and_then(|m| m.get("roll")).is_some();
     if had_roll && drop.is_empty() {
         return Ok(Outcome::Already(format!("Codex ({} has [mcp_servers.roll])", path.display())));
@@ -204,9 +204,9 @@ fn codex(path: &Path, url: &str, drop: &[String], dry: bool) -> anyhow::Result<O
     Ok(Outcome::Added(format!("Codex ({}; then: codex mcp login roll)", path.display())))
 }
 
-/// `text` without the `[mcp_servers.<name>]` sections (and their sub-tables) of each of `names`,
-/// or None when the result still names one (an inline table, a dotted key): then nothing changes.
-fn without_sections(text: &str, names: &[String]) -> Option<String> {
+/// `text` without the `[<top>.<name>]` sections (and their sub-tables) of each of `names`, or None
+/// when the result still names one (an inline table, a dotted key): then nothing changes.
+pub fn without_sections(text: &str, top: &str, names: &[String]) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut skipping = false;
     // Comments and blank lines at the end of a dropped section: the next section's, if it stays.
@@ -227,7 +227,7 @@ fn without_sections(text: &str, names: &[String]) -> Option<String> {
                 path.push(k.clone());
                 at = v.as_table().or_else(|| v.as_array().and_then(|a| a.first()).and_then(toml::Value::as_table));
             }
-            skipping = path.len() >= 2 && path[0] == "mcp_servers" && names.contains(&path[1]);
+            skipping = path.len() >= 2 && path[0] == top && names.contains(&path[1]);
         }
         if skipping {
             pending.clear();
@@ -238,7 +238,7 @@ fn without_sections(text: &str, names: &[String]) -> Option<String> {
     }
     out.push_str(&pending);
     let left: toml::Table = out.parse().ok()?;
-    let servers = left.get("mcp_servers");
+    let servers = left.get(top);
     (!names.iter().any(|n| servers.and_then(|m| m.get(n)).is_some())).then_some(out)
 }
 

@@ -973,6 +973,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     mentionable: (repo: string, q: string) => list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`),
     /** Set or clear an issue's delegate (a bot's id); the person stays its assignee. */
     delegate: (work: string, bot: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { delegate: bot }),
+    /** Set or clear the person who answers for an issue (a name that can read the repo); the delegate stays. */
+    assign: (work: string, person: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { assignee: person }),
 
     // ── the app (§8.1, §8.2, §8.4) ──
 
@@ -1014,7 +1016,11 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */
-    botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
+    /** Its work, newest first, 50 a page: `before` is the last row's `updated_at`. */
+    botSessions: (owner: string, handle: string, open = false, before?: number) => {
+      const q = [open ? "open=1" : "", before != null ? `before=${before}` : ""].filter(Boolean).join("&");
+      return list<SessionSummary>(`${botBase(owner, handle)}/sessions${q ? `?${q}` : ""}`);
+    },
     /** A session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
     /** The caller's one chat with it: the newest `limit` turns before the turn `before` (its `seq`). */

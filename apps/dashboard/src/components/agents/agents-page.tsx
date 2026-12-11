@@ -63,6 +63,7 @@ import { OwnerSwitcher } from "./owner-switcher";
 import { NoOwner } from "./no-owner";
 import { PinButtons, pinEntries, PinTools, useCanvasViews, ViewsBar, type CanvasViews } from "./views";
 import { ThreadMenuHost } from "./thread-menu";
+import { GatewayPopupHost } from "./gateway/popup";
 import { BulkBar, SelectionHost, useBulk, type Bulk } from "./bulk-bar";
 import { ThreadCollection, useCollection } from "./thread-list";
 import { needsMe, nextOf, rowsOf } from "@/lib/agents-collection";
@@ -822,6 +823,7 @@ export function AgentsSurface({
         )}
         <CommandPalette host={host} />
         <ThreadMenuHost />
+        <GatewayPopupHost container={rootEl} />
       </div>
     </AgentsContext.Provider></AgentsLayer>
   );
@@ -1394,7 +1396,7 @@ function CanvasViewBody({
             links={links}
             onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}
             onDisconnect={access.ctx.editable ? access.onDisconnect : undefined}
-            tools={onAdd && !readOnly && <AddMenu onMachine={onAdd} onGateway={access.addGateway} hasGateway={access.cards.some((c) => c.kind === "gateway")} onPool={access.addPool} hasPool={access.hasPool} onModelAccess={access.addModelAccess} />}
+            tools={onAdd && !readOnly && <AddMenu onMachine={onAdd} hasGateway={access.cards.some((c) => c.kind === "gateway")} onPool={access.addPool} hasPool={access.hasPool} onModelAccess={access.addModelAccess} />}
             overlay={empty && <EmptyView name={view.id === ALL ? null : view.name} waitingOnly={filter.status?.length === 1 && filter.status[0] === "waiting"} onAll={() => (view.id === ALL ? views.setFilter({}) : views.select(ALL))} />}
           />
           </CanvasFoldsProvider>

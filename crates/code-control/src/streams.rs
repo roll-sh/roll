@@ -74,7 +74,7 @@ pub fn key(caller: &Caller, token: Option<&str>, headers: &HeaderMap, peer: Opti
 /// The client the trusted proxy in front saw: over every `X-Forwarded-For` line, the right-most
 /// entry that isn't the proxy itself (`peer`); entries left of it are whatever the client sent.
 /// Only an address counts: an entry that doesn't parse means none, and the peer counts.
-fn forwarded_client(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> Option<std::net::IpAddr> {
+pub(crate) fn forwarded_client(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> Option<std::net::IpAddr> {
     let all = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
     let peer = peer.map(|p| p.to_canonical());
     for hop in all.split(',').map(str::trim).filter(|h| !h.is_empty()).rev() {

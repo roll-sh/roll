@@ -826,6 +826,7 @@ function ShelfHeader({ label, count, open, onToggle }: { label: string; count: n
 }
 
 const STATUS_DOT: Record<RowStatus, string> = {
+  offline: "bg-subtle",
   working: "bg-accent pulse-dot",
   waiting: "bg-accent",
   failed: "bg-danger",

@@ -5,6 +5,7 @@
  * one click away.
  */
 
+import { copyOrSay } from "@/lib/notice";
 import { ArrowRight, Copy, Link2, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import type { Automation, Catalog, Step } from "@/lib/automations-api";
@@ -60,7 +61,7 @@ export function Overview({ id, list }: { id: string; list?: AutomationsView["lis
               trigger={<MoreHorizontal className="size-4" />}
               items={[
                 { label: "Duplicate", icon: <Copy />, onSelect: () => void actions.duplicate() },
-                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyPlain(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${x.id}`).catch(() => {}) },
+                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyOrSay(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${x.id}`) },
                 { label: "Delete", icon: <Trash2 />, danger: true, confirm: `Delete ${x.name}?`, onSelect: () => void actions.remove(() => sheet?.back()) },
               ]}
             />

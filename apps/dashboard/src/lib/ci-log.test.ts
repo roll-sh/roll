@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isCutMarker, LogText, markMatches, parseLine, plainLine, searchLines, visibleRange } from "./ci-log";
+import { errorLines, isCutMarker, LogText, markMatches, parseLine, plainLine, searchLines, visibleRange } from "./ci-log";
 
 const text = (line: string) =>
   parseLine(line)
@@ -100,4 +100,25 @@ describe("the line index", () => {
     expect(isCutMarker(log, 0, true)).toBe(false);
     expect(isCutMarker(log, 2, false)).toBe(false);
   });
+});
+
+/** A failed run opens at its first error, and "Errors" steps through the lines that read as one:
+ *  compilers, test runners, package managers, panics; never a count of none or the word in prose. */
+it("finds the lines that read as errors", () => {
+  const log = new LogText();
+  log.append(
+    [
+      "Compiling roll v0.1.0",
+      "this step may fail later, and that's fine",
+      "error[E0425]: cannot find value `x` in this scope",
+      "test result: ok. 12 passed; 0 failed",
+      "FAIL src/cart.test.ts",
+      "npm ERR! code ELIFECYCLE",
+      "thread 'main' panicked at src/main.rs:3:5",
+      "errors: 0",
+      "Process exited with code 1",
+      "\u001b[31mError: Cannot find module 'x'\u001b[0m",
+    ].join("\n"),
+  );
+  expect(errorLines(log)).toEqual([2, 4, 5, 6, 8, 9]);
 });

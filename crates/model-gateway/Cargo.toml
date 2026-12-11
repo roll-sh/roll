@@ -29,7 +29,8 @@ toml.workspace = true
 tracing.workspace = true
 url.workspace = true
 roll-net.workspace = true
-zeroize.workspace = true
+roll-auth.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 tempfile.workspace = true

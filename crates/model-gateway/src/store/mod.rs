@@ -2,13 +2,15 @@
 //! request log. One connection behind a mutex; callers on the async side use
 //! `spawn_blocking` or keep calls short (every statement here is indexed and small).
 //!
-//! - **Clients** (`clients.rs`): a key is `rgk_` + 32 random bytes (base64url); the row holds
-//!   its SHA-256, never the key. [`Store::verify`] looks the hash up on every request
+//! - **Clients** (`clients.rs`): a key is `rgk_`, 260 random bits and a checksum; the row holds
+//!   its SHA-256, never the key, with its limits (models, expiry, a daily token budget). [`Store::verify`] looks the hash up on every request
 //!   (revocation is at once, even from another process: `roll gateway client revoke` beside a
 //!   running `serve`); it touches `last_used_at` at most once a minute per client.
 //! - **Usage** (`usage.rs`): one row per (hour, client, machine, project, thread, model asked
-//!   for, upstream, upstream model), summed on insert (`ON CONFLICT … DO UPDATE`), so a busy
+//!   for, upstream, upstream model, subscription account), summed on insert (`ON CONFLICT … DO UPDATE`), so a busy
 //!   gateway writes a bounded number of rows. Days are sums of hours. Kept `retention_days`.
+//! - **Accounts** (`accounts.rs`): subscription sign-ins (their tokens as JSON). Only this host
+//!   reads them; the file's mode is what keeps them, like `agent.db`.
 //! - **Log** (`log.rs`): one row per request, the last 7 days and at most 100,000 rows; bodies
 //!   ([`BODY_CAP`] each) in their own table, kept a day.
 //!
@@ -19,18 +21,21 @@
 //! The store helper owns this module; the signatures below are the contract with `server` and
 //! the daemon.
 
+mod accounts;
 mod clients;
 mod log;
 mod usage;
 
 use crate::{ClientRef, Record, Secret};
-use agent_proto::{GatewayClient, LogBody, LogEntry, MachineId, ModelPrice, UsageBucket, UsageBy, UsageReport};
+use agent_proto::{GatewayClient, KeyLimits, LogBody, LogEntry, MachineId, ModelPrice, UsageBucket, UsageBy, UsageReport};
 use anyhow::Context;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+pub use accounts::StoredAccount;
+pub use clients::{MovingClient, NewClient, key_hash};
 pub use log::{BODY_CAP, keep_body};
 
 const HOUR: u64 = 3_600_000;
@@ -104,6 +109,48 @@ const MIGRATIONS: &[&str] = &[r"
         truncated INTEGER NOT NULL
     );
     CREATE INDEX bodies_at ON bodies (at);
+", r"
+    CREATE TABLE accounts (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        label TEXT,
+        email TEXT,
+        key TEXT,
+        created_at INTEGER NOT NULL,
+        signed_out TEXT,
+        tokens TEXT NOT NULL
+    );
+", r"
+    ALTER TABLE clients ADD COLUMN public INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE clients ADD COLUMN limits TEXT;
+    ALTER TABLE clients ADD COLUMN last4 TEXT;
+    ALTER TABLE clients ADD COLUMN created_by TEXT;
+    ALTER TABLE clients ADD COLUMN tools TEXT;
+
+    CREATE TABLE usage_accounts (
+        hour INTEGER NOT NULL,
+        client TEXT NOT NULL,
+        machine TEXT NOT NULL,
+        project TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        model TEXT NOT NULL,
+        upstream TEXT NOT NULL,
+        upstream_model TEXT NOT NULL,
+        account TEXT NOT NULL,
+        requests INTEGER NOT NULL,
+        errors INTEGER NOT NULL,
+        input INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL,
+        cost INTEGER NOT NULL,
+        PRIMARY KEY (hour, client, machine, project, thread, model, upstream, upstream_model, account)
+    ) WITHOUT ROWID;
+    INSERT INTO usage_accounts
+        SELECT hour, client, machine, project, thread, model, upstream, upstream_model, '', requests, errors, input, output, cache_read, cache_write, cost FROM usage;
+    DROP TABLE usage;
+    ALTER TABLE usage_accounts RENAME TO usage;
+    CREATE INDEX usage_client ON usage (client, hour);
 "];
 
 pub struct Store {
@@ -113,11 +160,13 @@ pub struct Store {
     seen: Mutex<HashMap<String, Seen>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Seen {
     at: u64,
     /// Unset: not written by this process yet (the first use always is).
     written: Option<u64>,
+    /// Tools noted for it by this process (`saw_tool` writes each once).
+    tools: Vec<String>,
 }
 
 impl Store {
@@ -158,7 +207,38 @@ impl Store {
 
     /// Mints a client key; a client for the same machine is revoked first.
     pub fn issue(&self, name: &str, machine: Option<MachineId>, now: u64) -> anyhow::Result<(GatewayClient, Secret)> {
-        clients::issue(self, name, machine, now)
+        let (c, k, _) = clients::issue(self, &NewClient { name: name.into(), machine, ..Default::default() }, now)?;
+        Ok((c, k))
+    }
+
+    /// Mints a client key as `new` says, with its SHA-256 (the relay keeps a public key's).
+    pub fn issue_with(&self, new: &NewClient, now: u64) -> anyhow::Result<(GatewayClient, Secret, String)> {
+        clients::issue(self, new, now)
+    }
+
+    /// Changes a client's name or limits (`false`: no such client).
+    pub fn set_limits(&self, id: &str, name: Option<&str>, limits: KeyLimits) -> anyhow::Result<bool> {
+        clients::set_limits(self, id, name, limits)
+    }
+
+    /// Notes the tool a client's request came from.
+    pub fn saw_tool(&self, client: &str, tool: &str) -> anyhow::Result<()> {
+        clients::saw_tool(self, client, tool)
+    }
+
+    /// The public clients with their hashes (a move carries them).
+    pub fn public_clients(&self) -> anyhow::Result<Vec<MovingClient>> {
+        clients::public(self)
+    }
+
+    /// Takes moved public clients in; how many.
+    pub fn take_clients(&self, moving: &[MovingClient]) -> anyhow::Result<u32> {
+        clients::take(self, moving)
+    }
+
+    /// The tokens `client` used since `from` (input, output and cache, as usage counts them).
+    pub fn tokens_since(&self, client: &str, from: u64) -> anyhow::Result<u64> {
+        usage::tokens_since(&self.db(), client, from)
     }
 
     /// The client `key` belongs to, if it's a live key.
@@ -177,6 +257,20 @@ impl Store {
     /// (client id, last used) for every client that has been used.
     pub fn last_used(&self) -> anyhow::Result<Vec<(String, u64)>> {
         clients::last_used(self)
+    }
+
+    /// Every subscription account, oldest first.
+    pub fn accounts(&self) -> anyhow::Result<Vec<StoredAccount>> {
+        accounts::list(self)
+    }
+
+    /// Stores an account (a new one, or new tokens or state for one already there).
+    pub fn account_put(&self, account: &StoredAccount) -> anyhow::Result<()> {
+        accounts::put(self, account)
+    }
+
+    pub fn account_delete(&self, id: &str) -> anyhow::Result<bool> {
+        accounts::delete(self, id)
     }
 
     /// Adds a finished request to the usage roll-ups and the log; its cost from `prices` (the

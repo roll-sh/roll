@@ -1334,6 +1334,7 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         allow_private: false,
         key_ref: Some(r.into()),
         disabled: false,
+        provider: None,
     };
     let configure = |cid: &str, r: &str| {
         let settings = agent_proto::GatewaySettings { upstreams: vec![upstream(r)], ..Default::default() };
@@ -1364,7 +1365,7 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         git_name: None,
         git_email: None,
     };
-    let gateway = agent_proto::GatewayInfo { settings: *settings, keys: vec![], clients: vec![], run: Default::default() };
+    let gateway = agent_proto::GatewayInfo { settings: *settings, keys: vec![], clients: vec![], run: Default::default(), signins: vec![], accounts: vec![] };
     let config = MachineConfig { set: Default::default(), base, providers: vec![], config_path: "/home/me/config.toml".into(), endpoints: vec![], gateway: Some(Box::new(gateway)), registry: None };
     let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: MachineInfo { settings: Some(Box::new(config)), seal_key: Some(seal.public()), ..info() } };
     d.send(&DaemonFrame::Reply { id: "g2".into(), result: Reply::Ok }).await;
