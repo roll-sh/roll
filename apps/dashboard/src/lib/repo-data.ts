@@ -84,6 +84,12 @@ export async function commits(repo: Repo, rev: string, path?: string, cursor?: s
   return loadCommits({ data: { repo: repo.full_name, rev, path, cursor } });
 }
 
+export async function branches(repo: Repo) {
+  if (inBrowser(repo)) return read.readBranches(viewerCode(), repo.full_name);
+  const { loadBranches } = await import("./repo-server");
+  return loadBranches({ data: { repo: repo.full_name } });
+}
+
 export async function changeset(repo: Repo, id: string) {
   if (inBrowser(repo)) return read.readChangeset(viewerCode(), repo.full_name, id);
   const { loadChangeset } = await import("./repo-server");

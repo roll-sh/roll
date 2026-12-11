@@ -5,6 +5,8 @@ import { codeApi, type Ref } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { Connecting } from "../ui";
 import { useDismiss } from "../menu-keys";
+import { Link } from "@/components/link";
+import { branchesHref } from "./paths";
 
 type Kind = "branches" | "tags";
 
@@ -212,6 +214,11 @@ export function RefPicker({
                 >
                   {elsewhere} {other === "tags" ? (elsewhere === 1 ? "tag matches" : "tags match") : elsewhere === 1 ? "branch matches" : "branches match"}
                 </button>
+              )}
+              {refs && (
+                <Link href={branchesHref(repo, tab === "tags" ? "tags" : undefined)} onClick={() => setOpen(false)} className="flex w-full items-center justify-center border-t border-line py-2 text-[12px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg">
+                  View all {tab}
+                </Link>
               )}
             </>
           )}
