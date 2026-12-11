@@ -633,10 +633,10 @@ impl Engine {
             }
         };
         let out = ready.await;
-        if !matches!(out, Ok(Ok(()))) {
-            if let Err(e) = self.apps.delete_view(&r.id, &svc.name, name).await {
-                warn!(preview = %r.id, error = %e, "previews: deleting a flows' view that didn't come up");
-            }
+        if !matches!(out, Ok(Ok(())))
+            && let Err(e) = self.apps.delete_view(&r.id, &svc.name, name).await
+        {
+            warn!(preview = %r.id, error = %e, "previews: deleting a flows' view that didn't come up");
         }
         out
     }
