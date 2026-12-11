@@ -1,6 +1,7 @@
 import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, offered, SECRET_KEY, TAG, type Action, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
@@ -55,6 +56,24 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   // Last changes and reads (from the audit log): one call per folder view.
   const insights = useLoad(() => api.insights(env.slug, path), [api, env.slug, path]);
   const insightOf = useMemo(() => new Map((insights.data?.keys ?? []).map((k) => [k.key, k])), [insights.data]);
+  // What a teammate, a sync or an approved request changed shows without a reload: read again,
+  // quietly, when the tab comes back and once a minute while it's visible (Vercel's refetch on focus).
+  const quiet = useRef<() => void>(() => {});
+  quiet.current = () => {
+    list.refresh();
+    folders.refresh();
+    open.refresh();
+    imports.refresh();
+  };
+  // The first pass is the loads above: only what follows reads again.
+  const first = useRef(true);
+  usePollLoop(
+    useCallback(async () => {
+      if (first.current) first.current = false;
+      else quiet.current();
+    }, []),
+    60_000,
+  );
   const [unread, setUnread] = useState(false);
   /** The imports panel, open with one import picked out (an imported key's source was clicked). */
   const [importsOpen, setImportsOpen] = useState<{ highlight: Import | null } | null>(null);
@@ -863,7 +882,8 @@ function SecretRow({
   }, [focus]);
 
   const del = () =>
-    onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
+    // The version read here: a value someone changed since isn't deleted unseen (409 stale), as an edit isn't.
+    onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined, s.version), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined, if_version: s.version }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
   const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${credential.length > 1 ? credential.join(", ") : s.key}`).then(() => setRotating(false));
   const grace = Number(s.link?.options?.grace_minutes ?? 60);
   // Config, not a secret (the `plain` tag): never exposed or weak on Health, never a leak.

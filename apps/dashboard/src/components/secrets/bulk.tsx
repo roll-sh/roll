@@ -56,7 +56,7 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
 
   const del = () =>
     run(() => {
-      const ops: Op[] = picked.map((s) => ({ op: "delete", key: s.key, type: owner(s) }));
+      const ops: Op[] = picked.map((s) => ({ op: "delete", key: s.key, type: owner(s), if_version: s.version }));
       const batch: Batch = { path, ops, message: `deleted ${plural(n, "key")}` };
       return onWrite(() => api.batch(env.slug, batch), batch, `Deleted ${plural(n, "key")}`);
     });
