@@ -1346,48 +1346,78 @@ loses it, with Write and Preview (#2470, tested). `#12` was plain text, and an i
 a pull request's address was a 404 although they share a repo's numbers: `#N` links in
 descriptions and comments, and a number opens the kind it is, both ways (#2471, tested).
 
+## Issue paging, templates and the inbox landed (#2465, #2466, #2469, #2474)
+
+All four merged on 2026-12-11 once the disk had room for their Rust gates. Issue paging (#2465):
+each tab asks the server, with Older and a search; its first gate caught a test that assumed
+issue numbers, which a repo shares with its pull requests. Templates (#2466) and the inbox (#2469)
+as described above; a comment's time is its link, and a link to a comment lands on it (#2474),
+which is where an inbox row opens.
+
+Weight: Home was at its 920 KiB budget before the inbox, and the queue bounced #2465 at 921: its
+`loaderDeps` named the issue tabs' table, which put it in the route tree every page loads (it
+names the keys now). The inbox's sidebar row and count, on every page, took Home to 922; the
+budget is 925 for it. What's left on Home is other threads' (agents 25 KiB, bots' sidebar 13,
+provider logos 12, workspace resources 14) or needed (`storage-session`: Home lists buckets
+through it), so the next page that adds to Home pays for itself.
+
+The gates ran at a load of 85 to 180 all evening: cluster, sandbox, bot and two previews tests
+failed by timing in runs and passed alone on the same head (`RUST_TEST_THREADS=2` keeps them
+steady under load). `roll-previews`' `saved_session_filters_are_their_projects` orders two filters
+saved in the same millisecond by time alone: a tie, the previews thread's.
+
+## The inbox finished, and reviewed (#2485, #2490, #2494)
+
+A pull request landing, closing or failing a check reaches whoever opened it (#2485: a change keeps
+`opened_by`, the person through the API or a push's pusher), and a comment on its diff reaches the
+people it mentions, the thread's people and its opener (#2494; roll's own comments, not a host's
+synced ones). An independent review of the merged inbox found six problems, fixed in #2494: anyone
+could fill a person's inbox with mentions from a repo they can't read (rows they could neither see
+nor clear, which emptied their list); a mention now reaches only people who read the repo, and the
+list reads on past rows it can't show. Done listed done rows in the browser and could page forever
+(the server lists them now); closing your own pull request, or a closed one again, was news; an
+automation's token counted as its person; Mark all read marked rows that came after the page; a
+reply hid an unread mention. A deleted repo's rows go with it.
+
+Main was red from #2479 on: `webhooks.rs::a_comments_life_reaches_webhooks` took the first edit it
+saw for the person's, and the bot's own edit of its tracking comment now comes first. #2490 makes
+each wait name its event.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Issues page and search, in roll code** (#2465, draft). `…/work` answers 500 ordered by state
-   and priority, filtered in the browser: past 500, the newest closed issue is missing. Built
-   (`work_page`, the list's tabs, Older and search) and current with main; its Rust gate waits for
-   the 70 GB build floor. Templates for new issues and pull requests are stacked on it (#2466,
-   dashboard-only, tested), and their base moves to main when it lands.
-2. **An inbox: what needs you** (#2469, draft; Rust waits for the build floor). Next in it: a
-   pull request failing, landing or closing reaches its author, which needs who opened it
-   (`opened_by` on a change: `author` is free text), and code review threads on a diff write rows
-   too. With it, **your work across repos**: "my open pull requests" and "issues assigned to me"
-   need a route that reads across the repos a person reads (server). An issue list's "blocked"
-   mark needs `blocked_by` on `WorkItem` (server).
-3. **Suggestions in one revision** (GitHub's "Add suggestion to batch"): each Apply makes its own
+1. **Your work across repos** (GitHub's Pull requests and Issues pages, Linear's My issues): "my
+   open pull requests" (by `opened_by`, #2485) and "issues assigned to me", across the repos a person
+   reads, as views of the inbox (server and dashboard). An issue list's "blocked" mark needs
+   `blocked_by` on `WorkItem` (server).
+2. **Suggestions in one revision** (GitHub's "Add suggestion to batch"): each Apply makes its own
    revision (`POST …/threads/{id}/apply`); several at once needs a route that takes many (server).
-4. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on
+3. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on
    an issue, a pull request or a comment): fields and a route each (server).
-5. **Left from the tenth review:** an issue names no author and its comments aren't in the served
+4. **Left from the tenth review:** an issue names no author and its comments aren't in the served
    page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
    request shows changeset ids, not branch names (the change carries none); no preview image for a
    repo, profile, pull request or issue link (GitHub makes a card); no archive download or
    releases.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
-6. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+5. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-7. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+6. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-8. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+7. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-9. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+8. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-10. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+9. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
