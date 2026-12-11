@@ -296,15 +296,19 @@ function States({ summary, now, manages, onPortal }: { summary: BillingSummary; 
     });
   }
   if (summary.capped) {
+    // Free has no cap to raise: it stops at its included usage, and a paid plan goes past it.
+    const free = summary.plan === "free";
     notes.push({
       key: "capped",
       tone: "quiet",
       icon: <Moon className="size-4" strokeWidth={1.5} />,
-      title: "At the spend cap: machines are asleep",
-      body: "This month's usage reached the included amount plus the cap, so machines went to sleep and nothing new starts. Nothing was deleted. Raise the cap, or wait for the month to turn, and they can wake again.",
+      title: free ? "Free's included usage is used up: machines are asleep" : "At the spend cap: machines are asleep",
+      body: free
+        ? "This month's usage reached what free includes, so machines went to sleep and nothing new starts. Nothing was deleted. A paid plan goes past it at list price, up to a cap you choose; or they wake when the month turns."
+        : "This month's usage reached the included amount plus the cap, so machines went to sleep and nothing new starts. Nothing was deleted. Raise the cap, or wait for the month to turn, and they can wake again.",
       act: manages ? (
-        <a href="#cap" className={btn}>
-          Raise the cap
+        <a href={free ? "#plans" : "#cap"} className={btn}>
+          {free ? "Upgrade" : "Raise the cap"}
         </a>
       ) : undefined,
     });

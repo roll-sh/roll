@@ -169,6 +169,16 @@ describe("an org's billing page", () => {
     expect(billing.statement).not.toHaveBeenCalled();
   });
 
+  // Free stops at its included usage: there's no cap to raise, so it says what's used up and offers a plan.
+  it("tells a free account at its included usage to upgrade, not to raise a cap", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValue(summary("free", { capped: true }));
+    show();
+    expect(await screen.findByText(/Free's included usage is used up/)).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "Upgrade" }).some((l) => l.getAttribute("href") === "#plans")).toBe(true);
+    expect(screen.queryByText("Raise the cap")).toBeNull();
+  });
+
   // roll's own (plan `internal`): free, its usage shown with $0 due; nothing to buy, pay or cap.
   it("shows roll's own account as free, with no upgrade, payment or cap", async () => {
     orgs.get.mockResolvedValue(org("owner"));

@@ -129,7 +129,7 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
       title={
         internal
           ? `${formatUsd(summary.usage_usd)} used on ${planLabel(summary)}, never charged · ≈ ${formatUsd(usdOf(v.projected))} by the month's end`
-          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`
+          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? (summary.plan === "free" ? " · free's included usage used up" : " · at the spend cap") : ""}`
       }
       className={MONTH_CARD}
     >
@@ -151,7 +151,9 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
           : failed
           ? "Payment failed: pay in billing"
           : summary.capped
-            ? "At the spend cap: machines asleep"
+            ? summary.plan === "free"
+              ? "Free's usage used up: machines asleep"
+              : "At the spend cap: machines asleep"
             : over
               ? `${formatUsd(summary.overage_usd)} past included`
               : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}

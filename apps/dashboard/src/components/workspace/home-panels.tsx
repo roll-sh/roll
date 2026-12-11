@@ -211,7 +211,13 @@ function BilledMonthPanel({ summary, href }: { summary: BillingSummary; href: st
             <dd className="font-mono text-[12.5px] text-fg tabular-nums">≈ {formatUsd(usdOf(v.projected))}</dd>
           </div>
         </dl>
-        {summary.capped && <p className="mt-3 text-[11.5px] leading-relaxed text-muted">At the spend cap: machines are asleep and nothing is deleted. Raise the cap on the billing page and they can wake.</p>}
+        {summary.capped && (
+          <p className="mt-3 text-[11.5px] leading-relaxed text-muted">
+            {summary.plan === "free"
+              ? "Free's included usage is used up: machines are asleep and nothing is deleted. A paid plan, on the billing page, lets them wake; or the month turning does."
+              : "At the spend cap: machines are asleep and nothing is deleted. Raise the cap on the billing page and they can wake."}
+          </p>
+        )}
         {summary.past_due_since != null && <p className="mt-3 text-[11.5px] leading-relaxed text-danger">The last payment failed. Billing says how long the plan holds.</p>}
       </div>
     </Panel>
