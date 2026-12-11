@@ -48,7 +48,7 @@ import { setAgentsView } from "@/lib/agents-surface";
 import { confirmAction } from "@/components/confirm-dialog";
 import { field } from "./settings-ui";
 import { closeGatewayPopup, openGatewayPopup } from "./gateway/popup-state";
-import { AccountLogo } from "./provider-logo";
+import { AccountLogo } from "./account-logos";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
 import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";

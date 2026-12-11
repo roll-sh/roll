@@ -11,7 +11,7 @@ import { compact, metricOf, rowsInRange, stackUsage, usageTotals, usd } from "@/
 import { signinName } from "@/lib/model-access";
 import { Monogram, tint } from "../identity";
 import { ProviderMarks } from "../model-access";
-import { AccountLogo, modelLogo } from "../provider-logo";
+import { AccountLogo, modelLogo } from "../account-logos";
 import { cn, Segmented, Select } from "../ui";
 import type { GatewayView } from "./popup";
 import { message, Problem, smallBtn } from "./shared";
