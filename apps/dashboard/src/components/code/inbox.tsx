@@ -9,7 +9,8 @@ import { ago, btn, Connecting, ErrorNote } from "../ui";
 
 const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 
-const href = (i: InboxItem) => `/${i.repo}/${i.subject.kind === "work" ? "work" : "changes"}/${i.subject.number}`;
+// The comment that wrote the row, when one did: its page lands on it.
+const href = (i: InboxItem) => `/${i.repo}/${i.subject.kind === "work" ? "work" : "changes"}/${i.subject.number}${i.comment ? `#${i.comment}` : ""}`;
 
 /** Why it's here, in the words a row reads. */
 function why(i: InboxItem) {

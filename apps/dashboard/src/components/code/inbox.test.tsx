@@ -33,12 +33,13 @@ beforeEach(() => {
 /** The inbox lists the reviews asked of you first, then each pull request and issue with why it's
  *  there; Done takes one away and Mark all read reads the rest (GitHub's Notifications). */
 it("lists what needs you and marks it done or read", async () => {
-  api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { reason: "assigned", subject: { kind: "work", id: "wrk_1", number: 3, title: "Flaky test", state: "open" }, actor: { kind: "person", user: "bo", name: "Bo" } })]);
+  api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { reason: "assigned", comment: null, subject: { kind: "work", id: "wrk_1", number: 3, title: "Flaky test", state: "open" }, actor: { kind: "person", user: "bo", name: "Bo" } })]);
   render(<CodeInbox />);
 
   expect(screen.getByRole("region", { name: "Waiting on your review" }).textContent).toContain("acme/web#7 Retry the upload");
   expect(await screen.findByText("Ana mentioned you")).toBeTruthy();
   expect(screen.getByText("Bo assigned it to you").closest("a")?.getAttribute("href")).toBe("/acme/web/work/3");
+  expect(screen.getByText("Ana mentioned you").closest("a")?.getAttribute("href")).toBe("/acme/web/changes/12#cmt_1");
 
   fireEvent.click(screen.getByRole("button", { name: "Done: acme/web#12" }));
   expect(api.inboxDone).toHaveBeenCalledWith(["ibx_1"]);
