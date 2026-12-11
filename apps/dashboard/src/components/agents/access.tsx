@@ -81,6 +81,7 @@ export const AccessProvider = AccessContext.Provider;
 export const useCanvasAccess = () => useContext(AccessContext);
 
 /** Where machines reach models, loaded for the owner: profiles, the gateway plan, the org's pool. */
+
 function useSources(machines: readonly Machine[]) {
   const { services, owner } = useAgents();
   const [profiles, setProfiles] = useState<EndpointProfile[] | null>(null);
@@ -93,13 +94,16 @@ function useSources(machines: readonly Machine[]) {
     const n = ++live.current;
     const [ps, gp, pl] = await Promise.all([
       services.endpoints.list(owner).catch(() => null),
-      services.gateway ? services.gateway.get(owner).catch(() => null) : null,
+      // A read that failed (undefined) isn't "no gateway": the plan stays as last read (unknown at first).
+      services.gateway ? services.gateway.get(owner).catch(() => undefined) : null,
       services.pool ? services.pool.get(owner).catch(() => null) : null,
     ]);
     if (n !== live.current) return;
     setProfiles(ps);
-    setPlan(gp);
-    setPlanKnown(true);
+    if (gp !== undefined) {
+      setPlan(gp);
+      setPlanKnown(true);
+    }
     setPool(pl);
   }, [services, owner]);
   // Again whenever a machine's endpoints change (a profile applied, a gateway joined anywhere), and
