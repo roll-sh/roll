@@ -1,6 +1,7 @@
 /**
- * The gateway's popup (docs/code/gateway.md, "The popup"): the canvas card opens it on Overview; a
- * new key comes sealed to this browser, is opened here and shown once; revoking a key asks first.
+ * The gateway's popup (docs/code/gateway.md, "The popup"): the canvas card opens it on Overview, over
+ * the whole window (never inside the surface that opened it); a new key comes sealed to this browser,
+ * is opened here and shown once; revoking a key asks first.
  */
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -35,14 +36,17 @@ function Canvas() {
   const data = useAgentsSnapshot(client)!.data;
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
   const a = useAccess(machines);
+  // The surface as the agents popup has it: transformed and clipped, which would trap anything inside.
   return (
     <AccessProvider value={a.ctx}>
-      {a.cards.map((c) => (
-        <div key={c.key} data-card>
-          <AccessNode cardKey={c.key} />
-        </div>
-      ))}
-      <GatewayPopupHost />
+      <div data-testid="surface" style={{ transform: "scale(0.985)", overflow: "hidden" }}>
+        {a.cards.map((c) => (
+          <div key={c.key} data-card>
+            <AccessNode cardKey={c.key} />
+          </div>
+        ))}
+        <GatewayPopupHost />
+      </div>
     </AccessProvider>
   );
 }
@@ -73,9 +77,12 @@ afterEach(() => {
 });
 
 describe("the gateway's popup", () => {
-  it("opens from the canvas card on Overview: where it runs, this week, its accounts", async () => {
+  it("opens from the canvas card on Overview over the whole window: where it runs, this week, its accounts", async () => {
     setup();
     const dialog = await open();
+    // The window's, not the surface's: portaled to <body>, outside the transformed surface.
+    expect(screen.getByTestId("surface").contains(dialog)).toBe(false);
+    expect(document.body.contains(dialog)).toBe(true);
     expect(within(dialog).getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
     expect(dialog).toHaveTextContent("Running");
     expect(dialog).toHaveTextContent("on model-access");

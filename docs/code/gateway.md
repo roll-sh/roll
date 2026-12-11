@@ -115,9 +115,12 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
      the rest go on.
 - **Your accounts, when you want one.** Accounts are the gateway's, which is the owner's: every
   machine on it uses the same ones, and the UI never says they're on a machine or names the host.
-  Per provider (Claude, ChatGPT, GitHub Copilot, Kimi, Grok, Meta AI: `MODEL_PROVIDERS`), "Connect"
-  opens one chooser (a popover): "Sign in with your <X> subscription" first (recommended), then
-  "Use an <Anthropic/OpenAI> API key", then "Custom endpoint…" (the owner's endpoint profiles).
+  Every provider the gateway signs in to (`MODEL_PROVIDERS`: Claude, ChatGPT, Gemini, GitHub
+  Copilot, Grok, Kimi, Meta AI, Antigravity, Devin), each with its mark (`AccountLogo`), is a tile
+  in the picker: connected ones first with their accounts and state, then "Subscription" or "API
+  key", then "Custom endpoint". A tile opens one chooser (a popover): "Sign in with your <X>
+  subscription" first (recommended), then "Use an <Anthropic/OpenAI> API key", then "Custom
+  endpoint…" (the owner's endpoint profiles).
   - A subscription: what the host reports (`GatewayInfo.signins`): a device code, or a browser
     sign-in whose pasted address is sealed in the browser to the host
     (`roll-gateway-signin:<id>`) before it's sent. Several accounts of one provider take turns
@@ -127,12 +130,13 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
   - A host that reports no sign-ins (a roll from before them; a sandbox keeps the image it was
     made with) shows the subscription disabled, saying so and that a new sandbox has it; the API
     key stays. Nothing is shown as signed in that the host didn't report.
-  - They're connected in one place: the gateway's canvas card (a row per provider: "Claude · 2
-    accounts" with Manage, or Connect) and the Gateway settings ("Your accounts"). A machine that
-    sends a provider through the gateway with nothing there to serve it (`accountsNeeded`) says so
-    in one quiet line on its card ("No Claude account yet · Connect", which brings the gateway's
-    card into view); the launcher, where the person is about to use it, offers "Connect <X>"
-    itself.
+  - They're connected in one place: the popup's Accounts and the Gateway settings ("Your
+    accounts", the picker). The gateway's canvas card lists the connected ones ("Claude · 2
+    accounts" with Manage), then the others' marks and Connect. A machine that sends a provider
+    through the gateway with nothing there to serve it (`accountsNeeded`) says so in one quiet line
+    on its card: the providers' marks and "Connect an account", which opens the popup's Accounts;
+    the launcher, where the person is about to use it, offers the same picker in a popover. An empty
+    state is a row of marks and one "Connect an account", never a sentence naming providers.
 - **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
 - **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
   joining instead of asking for a sign-in.
@@ -202,15 +206,16 @@ An account whose token the old machine renews in the seconds of a move may need 
 ## The popup
 
 Clicking the gateway card on the canvas opens its popup (`components/agents/gateway/popup.tsx`);
-the card itself stays small. Its header says what it is and where it runs (state, computer,
+the card itself stays small. The popup is the whole window's: portaled to the page's body, its scrim
+over the dashboard's sidebar and header and the agents popup alike, sized to the viewport. Its header says what it is and where it runs (state, computer,
 accounts, machines and keys, Public), with Move to…, the card's "…" (`gatewayEntries`) and close.
 A nav on the left picks one pane, and its foot says THE NOTICE once: requests go out from the
 gateway's computer.
 
 | Pane | What it shows |
 |---|---|
-| Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's state (resting while it cools down) and its share of the week's tokens through accounts. |
-| Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model; one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
+| Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's provider mark, state (resting while it cools down) and share of the week's tokens through accounts. |
+| Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model (each model's maker's mark in the legend when its name says); one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
 | Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`): the sign-ins, the members, the log, and the computer, upstreams, routes and options. Never a copy. |
 | Connect | The public address: Public on or off, its URL, and its keys (name, the tools it was used from, its last four, its limits, this week's tokens and when it was last used). New key makes one (see "Keys"); a row opens its usage and limits; ⋯ has Copy setup (`roll connect`, which asks for the key), Limits and Revoke (asked first). |
 

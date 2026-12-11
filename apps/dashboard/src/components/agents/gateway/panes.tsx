@@ -10,6 +10,8 @@ import { IDENTITY_COLORS, type GatewayAccount, type IdentityColor, type UsageBuc
 import { compact, metricOf, rowsInRange, stackUsage, usageTotals, usd } from "@/lib/agents-gateway";
 import { signinName } from "@/lib/model-access";
 import { Monogram, tint } from "../identity";
+import { ProviderMarks } from "../model-access";
+import { AccountLogo, modelLogo } from "../account-logos";
 import { cn, Segmented, Select } from "../ui";
 import type { GatewayView } from "./popup";
 import { message, Problem, smallBtn } from "./shared";
@@ -135,7 +137,7 @@ export function OverviewPane({ view, onAccounts }: { view: GatewayView; onAccoun
           </button>
         }
       >
-        <AccountRows accounts={view.info?.accounts ?? []} tokensOf={(id) => tokens(byAccount.get(id) ?? [])} all={viaAccounts} />
+        <AccountRows accounts={view.info?.accounts ?? []} tokensOf={(id) => tokens(byAccount.get(id) ?? [])} all={viaAccounts} onConnect={onAccounts} />
       </Panel>
     </div>
   );
@@ -143,8 +145,17 @@ export function OverviewPane({ view, onAccounts }: { view: GatewayView; onAccoun
 
 const accountState = (a: GatewayAccount) => (a.state === "cooling" ? "bg-accent" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-ok");
 
-function AccountRows({ accounts, tokensOf, all }: { accounts: readonly GatewayAccount[]; tokensOf: (id: string) => number; all: number }) {
-  if (!accounts.length) return <p className="px-4 pt-1 pb-4 text-[12.5px] text-muted">No accounts yet: connect one and every machine on the gateway uses it.</p>;
+function AccountRows({ accounts, tokensOf, all, onConnect }: { accounts: readonly GatewayAccount[]; tokensOf: (id: string) => number; all: number; onConnect: () => void }) {
+  if (!accounts.length)
+    return (
+      <div className="flex flex-col items-center gap-3 px-4 pt-4 pb-6 text-center">
+        <ProviderMarks className="gap-2.5 [&>svg]:size-4" />
+        <p className="text-[12.5px] text-muted">Every machine on the gateway uses the accounts you connect.</p>
+        <button type="button" onClick={onConnect} className={smallBtn}>
+          Connect an account
+        </button>
+      </div>
+    );
   return (
     <ul className="divide-y divide-line px-4 pb-1.5">
       {accounts.map((a) => {
@@ -153,7 +164,10 @@ function AccountRows({ accounts, tokensOf, all }: { accounts: readonly GatewayAc
         const who = a.email ? `${a.email.split("@")[0]}@…` : (a.label ?? "");
         return (
           <li key={a.id} className="flex items-center gap-3 py-3">
-            <span className={cn("size-1.5 shrink-0 rounded-full", accountState(a))} aria-hidden />
+            <span className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-line-2 bg-panel-2 text-fg inset-shadow-highlight" aria-hidden>
+              <AccountLogo provider={a.provider} />
+              <span className={cn("absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-(--panel)", accountState(a))} />
+            </span>
             <div className="min-w-0 flex-1">
               <p className="truncate text-[13px]" title={a.email}>
                 {signinName(a.provider)}
@@ -244,6 +258,7 @@ export function UsagePane({ view }: { view: GatewayView }) {
               {stack.series.map((s) => (
                 <li key={s.key} className="flex items-center gap-1.5">
                   <span className="size-2 rounded-[2px]" style={{ background: colour(s.key) }} aria-hidden />
+                  <ModelMark model={s.key} className="size-3 text-subtle" />
                   <span className="text-muted">{s.key.startsWith("\u0000") ? "Other" : s.key}</span>
                 </li>
               ))}
@@ -267,6 +282,15 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
   if (!rows) return <Panel className="h-24">{null}</Panel>;
   const all = rows.reduce((a, r) => a + r.tokens, 0);
   const clients = view.info?.clients ?? [];
+  /** The mark for a row: its account's provider, or its model's maker. */
+  const mark = (key: string) => {
+    if (group === "account") {
+      const a = view.info?.accounts?.find((x) => x.id === key);
+      return a ? <AccountLogo provider={a.provider} className="size-3.5" /> : null;
+    }
+    if (group === "model") return <ModelMark model={key} className="size-3.5" />;
+    return null;
+  };
   const describe = (key: string): { name: string; line: string } => {
     if (group === "client") {
       const c = clients.find((x) => x.id === key);
@@ -291,7 +315,13 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
           const colour = colourOf(r.key || group);
           return (
             <li key={r.key} className="flex items-center gap-3 py-3" style={tint(colour)}>
-              <Monogram text={(d.name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase()} color={colour} className="size-7" />
+              {mark(r.key) ? (
+                <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-(--tint)/15 text-fg" aria-hidden>
+                  {mark(r.key)}
+                </span>
+              ) : (
+                <Monogram text={(d.name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase()} color={colour} className="size-7" />
+              )}
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[13px]">{d.name}</p>
                 <p className="truncate text-[12px] text-subtle">{[d.line, `${compact(r.requests)} request${r.requests === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}</p>
@@ -306,4 +336,10 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
       </ul>
     </Panel>
   );
+}
+
+/** A model's maker's mark, when its name says who (`claude-*`, `gpt-*`, `gemini-*`); nothing otherwise. */
+function ModelMark({ model, className }: { model: string; className?: string }) {
+  const Logo = modelLogo(model);
+  return Logo ? <Logo className={cn("shrink-0", className)} aria-hidden /> : null;
 }

@@ -8,10 +8,10 @@
  */
 
 import { ArrowRightLeft, MoreHorizontal, Network, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { reachable, type GatewayStatus } from "@/lib/agents-api";
 import { gatewayOn } from "@/lib/agents-gateway";
-import { useOneClick } from "../model-access";
+import { ProviderMarks, useOneClick } from "../model-access";
 import { Menu } from "../menu";
 import { cn } from "../ui";
 import { Connecting } from "../../ui";
@@ -22,29 +22,11 @@ import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
 import { ConnectPane } from "./keys";
 import { OverviewPane, UsagePane } from "./panes";
+import { closeGatewayPopup, setGatewayTab, useGatewayPopup, type GatewayTab } from "./popup-state";
 
-export type GatewayTab = "overview" | "usage" | "accounts" | "machines" | "connect" | "log" | "settings";
+export { closeGatewayPopup, openGatewayPopup, type GatewayTab } from "./popup-state";
 
-// ── open and closed, from anywhere on the surface (the card, a test) ──
-
-let state: { open: boolean; tab: GatewayTab } = { open: false, tab: "overview" };
-const listeners = new Set<() => void>();
-const set = (next: typeof state) => {
-  state = next;
-  for (const f of listeners) f();
-};
-const subscribe = (f: () => void) => (listeners.add(f), () => void listeners.delete(f));
-
-/** Open the gateway's popup on `tab`. */
-export function openGatewayPopup(tab: GatewayTab = "overview") {
-  set({ open: true, tab });
-}
-
-export function closeGatewayPopup() {
-  if (state.open) set({ ...state, open: false });
-}
-
-const setTab = (tab: GatewayTab) => set({ ...state, tab });
+const setTab = setGatewayTab;
 
 /** Its tabs that are Gateway settings' rows. */
 const ROWS: Partial<Record<GatewayTab, GatewayPart[]>> = {
@@ -54,18 +36,21 @@ const ROWS: Partial<Record<GatewayTab, GatewayPart[]>> = {
   settings: ["computer", "upstreams", "routes", "options"],
 };
 
-/** Mounted once in the agents surface (`container`: its root, so the surface's tokens apply). */
-export function GatewayPopupHost({ container }: { container?: HTMLElement | null }) {
-  const now = useSyncExternalStore(subscribe, () => state, () => state);
+/**
+ * Mounted once in the agents surface. It's the whole window's, not the surface's: portaled to
+ * <body> (carrying the agents tokens, `useLayer`) at the dialogs' layer, its scrim over the
+ * dashboard's sidebar and header and the agents popup alike, never inside a transformed or clipped
+ * ancestor. It grows from what opened it (`DialogSheet`), still under reduced motion.
+ */
+export function GatewayPopupHost() {
+  const now = useGatewayPopup();
   return (
     <DialogSheet
       open={now.open}
       onClose={closeGatewayPopup}
       label="Model gateway"
-      container={container}
-      backdropClassName={`${container ? "absolute" : "fixed"} inset-0 z-40 bg-(--scrim) backdrop-blur-[2px]`}
-      viewportClassName={`${container ? "absolute" : "fixed"} inset-0 z-40 grid place-items-center p-2 sm:p-4`}
-      className="flex h-[min(780px,100%)] w-[min(1120px,100%)] min-w-0 flex-col overflow-hidden rounded-2xl border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight"
+      viewportClassName="fixed inset-0 z-[125] grid place-items-center p-2 sm:p-6"
+      className="flex h-[min(820px,100%)] w-[min(1180px,100%)] min-w-0 flex-col overflow-hidden rounded-2xl border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight"
     >
       <GatewayPopup tab={now.tab} />
     </DialogSheet>
@@ -241,6 +226,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
 function NoGateway({ onSetup }: { onSetup: () => void }) {
   return (
     <div className="grid place-items-center px-6 py-16 text-center">
+      <ProviderMarks className="mb-4 gap-3 [&>svg]:size-5" />
       <p className="text-[14px] font-medium">There's no gateway yet</p>
       <p className="mt-1 max-w-sm text-[12.5px] text-muted">Set up model access and every machine of yours reaches its models through one computer.</p>
       <button type="button" onClick={onSetup} className={cn(smallBtn, "mt-4")}>

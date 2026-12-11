@@ -29,6 +29,7 @@ import {
   type UsageRow,
   type WireFormat,
   PUBLIC_KEY_CONTEXT,
+  SUBSCRIPTION_PROVIDERS,
 } from "./agents-api";
 import { checkSettings, loopbackUrl, memberEndpointName } from "./agents-gateway";
 import type { GatewayApi } from "./agents-gateway-api";
@@ -158,6 +159,7 @@ export class DemoGateway {
         { id: "gwa_demo_claude1", provider: "claude", email: "matthew@acme.dev", label: "Max", state: "ready", created_at: t - 60 * day },
         { id: "gwa_demo_claude2", provider: "claude", email: "ada@acme.dev", label: "Max", state: "cooling", cooling_until: t + 4 * 60_000, created_at: t - 50 * day },
         { id: "gwa_demo_codex01", provider: "codex", email: "matthew@acme.dev", label: "Pro", state: "ready", created_at: t - 45 * day },
+        { id: "gwa_demo_gemini1", provider: "gemini-cli", email: "matthew@acme.dev", label: "AI Pro", state: "ready", created_at: t - 20 * day },
         { id: "gwa_demo_copilot", provider: "copilot", email: "lin@acme.dev", state: "ready", created_at: t - 6 * day },
       ];
     for (const [i, { machine: m, providers }] of members.entries()) {
@@ -705,7 +707,7 @@ type SigninCommand = Extract<
 >;
 
 /** The subscriptions the demo's gateway reports it can sign in to. */
-const DEMO_SIGNINS: SubscriptionProvider[] = ["claude", "codex", "copilot"];
+const DEMO_SIGNINS: readonly SubscriptionProvider[] = SUBSCRIPTION_PROVIDERS;
 
 /** The page asked for a gateway host that predates sign-ins (`&old-gateway`). */
 const oldHost = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("old-gateway");

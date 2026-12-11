@@ -86,8 +86,8 @@ describe("connecting a provider", () => {
     const gw = host(gateway());
     const h = agentsHarness({ machines: [gw], reply: (c) => (sent.push(c), { type: "ok" }), ctx: { services: fakeServices() } });
     renderAgents(<ProviderList host={gw} />, h);
-    // Only what the host reports: no Copilot, Kimi, Grok or Meta without its sign-ins.
-    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["ClaudeConnect", "ChatGPTConnect"]);
+    // Only what the host reports: no provider that has only a subscription, and an API key for the two that take one.
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["ClaudeAPI key", "ChatGPTAPI key", "Custom endpointAny URL and key"]);
     macClick(screen.getByRole("button", { name: "Connect Claude" }));
     const pop = await screen.findByRole("dialog", { name: "Connect Claude" });
     const sub = within(pop).getByRole("button", { name: /Sign in with your Claude subscription/ });
