@@ -3868,6 +3868,33 @@ service's: "Notes on every preview", below).
     parses in that grammar, has no other attribute and is 200 bytes at most
     (`recording::selector_ok`), so a selector can't carry typed text or anything the page didn't
     mark up itself.
+  - **Exported as a Playwright test** (Meticulous's and Chromatic's tests a team keeps in its own
+    repo). An opened flow in the previews settings has "Export as Playwright test", which saves
+    `<name>.spec.ts` for `@playwright/test` (1.51 or later), made in the dashboard from the flow's
+    saved steps (`lib/flow-playwright.ts`; no route of its own). It holds:
+    - its page, loaded from `BASE_URL` (`process.env.BASE_URL`, else the plain address of the
+      service it was recorded on, while that preview is still there: never the address carrying
+      the preview's access token), then its steps in roll's order with the selectors it recorded:
+      a click, typing (`fill`), a key on its element, the window's scroll and a wait, each line
+      saying its step's number as roll counts it;
+    - its checks as `expect`: words on the page (`toContainText` on the body's rendered text), an
+      element shown or none shown (only visible ones count), the URL's path; each waits up to 5 s,
+      as roll's does;
+    - each checkpoint as `await expect(page).toHaveScreenshot('<name>-<n>.png')`, compared with the
+      pictures the test saves on its first run (roll's baseline is main's preview, which a file
+      can't hold);
+    - the sign-in roll takes first on its service ("Signed in on every service": its
+      `github.logins` entry, else `github.login` on the first service) as a `test.beforeEach`.
+
+    A typed value is never written in it, even for an editor who reads it: a given value becomes a
+    variable the test reads (`process.env.CHECKOUT_EMAIL`, the flow's name and the field's), as
+    does a value a sign-in types of its own (`SIGN_IN_PASSWORD`), and a sign-in's `$NAME` reads
+    `process.env.NAME`; the file's header names each variable and where it's typed. It leaves out
+    what it can't say: a step with no Playwright equivalent and a step after the last checkpoint
+    (where roll's replay ends) stay as comments saying what they were, so the file always runs;
+    roll's copies of the data, its masks, its other engines and its `replay_login` aren't in it
+    (it runs against whatever `BASE_URL` serves). A flow's sign-in whose service roll can't tell is
+    the first (its preview gone) is left out.
   - **Where it runs.** In a browser run of its own beside the first service's screenshot run
     (`shot.js`, its checks' world, its budgets), on a copy of the preview's data run by the
     service its recording came from again (below), against each new head of every preview of the
@@ -6244,8 +6271,9 @@ sessions it read reached each, and a project keeps named filters of it.
    repo's paths through the build's source maps) kept per flow and per head; a flow whose covered
    paths a push didn't touch would then keep its result too. Until then a project's 200
    checkpoints run side by side, about 90 s a push.
-2. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
-   tests).
+2. **Flows made from Playwright tests** (Meticulous, Chromatic's interaction tests): importing a
+   spec's steps, selectors and screenshots as a flow. Exporting one is done (since 2026-12-11:
+   "Exported as a Playwright test").
 3. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
    PostHog keep those too): a picture past 1 MiB is kept only shrunk to the size it was shown at,
    which needs a sandbox that decodes it outside rolld (roll keeps pictures and fonts from the
