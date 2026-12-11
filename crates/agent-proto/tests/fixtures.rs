@@ -565,6 +565,9 @@ fn commands() -> Vec<Command> {
         Command::GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into() },
         Command::GatewaySigninCancel { id: "gws_7a1c2e9f0b3d4c58".into() },
         Command::GatewayAccountRemove { account: "gwa_3e8f1a2b9c0d7e64".into() },
+        Command::GatewayRestart {},
+        Command::GatewayExport { move_id: "gwm_5c2e8a1f9b3d7064".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into() },
+        Command::GatewayImport { move_id: "gwm_5c2e8a1f9b3d7064".into(), settings: Box::new(gateway_settings()), sealed: sealed() },
         Command::PoolSetup { settings: PoolSettings { strategy: PoolStrategy::FillFirst } },
         Command::PoolSettings { settings: PoolSettings { strategy: PoolStrategy::Weighted } },
         Command::PoolStatus {},
@@ -651,6 +654,9 @@ fn covered_command(c: &Command) {
         | Command::GatewaySigninStatus { .. }
         | Command::GatewaySigninCancel { .. }
         | Command::GatewayAccountRemove { .. }
+        | Command::GatewayRestart {}
+        | Command::GatewayExport { .. }
+        | Command::GatewayImport { .. }
         | Command::PoolSetup { .. }
         | Command::PoolSettings { .. }
         | Command::PoolStatus {}
@@ -801,6 +807,9 @@ fn replies() -> Vec<Reply> {
         Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into(), state: SigninState::Done, account: Some("gwa_3e8f1a2b9c0d7e64".into()), error: None }),
         Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_0c9d8e7f6a5b4c3d".into(), state: SigninState::Failed, account: None, error: Some("the code was refused".into()) }),
         Reply::GatewayLogBody(LogBody { seq: 42, request: "{\"model\":\"fast\"}".into(), response: "event: message_start\n".into(), truncated: true }),
+        Reply::GatewayExported { sealed: sealed() },
+        Reply::GatewayImported(GatewayImported { accounts: 2, keys: 1, left: move_left() }),
+        Reply::GatewayImported(GatewayImported { accounts: 0, keys: 0, left: vec![] }),
         Reply::PoolStatus(PoolStatus {
             running: true,
             version: "v8.4.2".into(),
@@ -899,6 +908,8 @@ fn covered_reply(r: &Reply) {
         | Reply::GatewayLogBody(_)
         | Reply::GatewaySignin(_)
         | Reply::GatewaySigninStatus(_)
+        | Reply::GatewayExported { .. }
+        | Reply::GatewayImported(_)
         | Reply::PoolStatus(_)
         | Reply::PoolSignin(_)
         | Reply::PoolSigninStatus(_)
@@ -1321,6 +1332,24 @@ fn gateway_plans() -> Vec<GatewayPlan> {
     }]
 }
 
+fn move_left() -> Vec<MoveLeft> {
+    vec![
+        MoveLeft { what: "Claude (ada@example.com)".into(), why: "signed out: sign in again".into() },
+        MoveLeft { what: "Amazon Bedrock's key".into(), why: "a 1Password reference the new machine couldn't read: op isn't signed in".into() },
+    ]
+}
+
+fn gateway_moves() -> Vec<GatewayMove> {
+    vec![GatewayMove { to: MachineId::from_suffix("00000000000000bb") }]
+}
+
+fn gateway_moved() -> Vec<GatewayMoved> {
+    let mut plan = gateway_plans().remove(0);
+    plan.host = MachineId::from_suffix("00000000000000bb");
+    plan.urls.clear();
+    vec![GatewayMoved { plan: plan.clone(), left: move_left(), wiped: true }, GatewayMoved { plan, left: vec![], wiped: false }]
+}
+
 fn gateway_joins() -> Vec<GatewayJoin> {
     vec![
         GatewayJoin { machine: mch(), url: None, providers: vec![] },
@@ -1549,6 +1578,8 @@ fn fixtures() {
     );
     check("gateway_plans", gateway_plans());
     check("gateway_joins", gateway_joins());
+    check("gateway_moves", gateway_moves());
+    check("gateway_moved", gateway_moved());
     check(
         "shares",
         vec![Share {
@@ -1586,8 +1617,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 78, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 27, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 81, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 29, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

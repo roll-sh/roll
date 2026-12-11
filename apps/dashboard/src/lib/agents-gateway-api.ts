@@ -4,7 +4,7 @@
  * the screens that show them.
  */
 
-import { gatewayPlanD, type GatewayJoin, type GatewayPlan, type MachineId } from "./agents-api";
+import { gatewayMovedD, gatewayPlanD, type GatewayJoin, type GatewayMoved, type GatewayPlan, type MachineId } from "./agents-api";
 import type { Call } from "./automations-api";
 import { decode } from "./decode";
 
@@ -21,6 +21,11 @@ export interface GatewayApi {
   join(owner: string, join: GatewayJoin): Promise<void>;
   /** The machine stops using it: its endpoint goes and its client key is revoked. */
   leave(owner: string, machine: MachineId): Promise<void>;
+  /**
+   * Run the gateway on `to` from now on, with its settings, accounts and keys (sealed from the old
+   * machine to `to`; docs/code/gateway.md, "Moving it"). Members join again; the old machine forgets it.
+   */
+  move(owner: string, to: MachineId): Promise<GatewayMoved>;
 }
 
 /** `GatewayApi` over the relay. */
@@ -41,5 +46,6 @@ export function createGatewayApi(call: Call): GatewayApi {
     leave: async (owner, machine) => {
       await call("DELETE", `${base(owner)}/members/${enc(machine)}`);
     },
+    move: async (owner, to) => decode(gatewayMovedD, await call("POST", `${base(owner)}/move`, { to })),
   };
 }

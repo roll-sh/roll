@@ -615,7 +615,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       a 429 moves the request to the next account. Add no gate refusing it.
     - **Sign-ins live only on the host machine.** They stay in its 0600 `gateway.db` (like
       `agent.db`), never in roll's control plane, relay, database, logs, errors or `Debug`. A
-      sign-in's tokens never leave the host daemon.
+      sign-in's tokens never leave the host daemon in the clear. The one way they leave is a move
+      (gateway.md "Moving it"): `gateway.export` seals them, with the upstream keys, to the new
+      host's `seal_key` from its own `hello` (`roll-gateway-move:<move_id>`), the relay passes the
+      box to `gateway.import` in memory without opening, storing or logging it, and the old host
+      forgets them once the new one took them in. Both commands come from the relay only (the
+      commands route refuses them): never seal a host's sign-ins to a key a caller chose.
     - **Never** a client presented as another: no spoofed headers, user agents, device profiles or
       system prompts. A client's own identifying headers pass only when it sent them.
     - **Never** another API key of the same provider after a 429. A subscription's own accounts,

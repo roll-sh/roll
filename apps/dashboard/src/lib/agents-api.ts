@@ -1139,6 +1139,32 @@ export interface GatewayPlan {
   updated_at: Millis;
 }
 
+/** Something a move couldn't carry, by name, with why: it's signed in or set again on the new machine. */
+export interface MoveLeft {
+  what: string;
+  why: string;
+}
+
+/** `gateway.import`'s answer: what the new machine took in. */
+export interface GatewayImported {
+  accounts: number;
+  keys: number;
+  left?: MoveLeft[];
+}
+
+/** `POST …/gateway/move`: the machine the gateway runs on from now on. */
+export interface GatewayMove {
+  to: MachineId;
+}
+
+/** The move's answer: the plan on its new machine, what stayed behind, and whether the old machine forgot it already. */
+export interface GatewayMoved {
+  plan: GatewayPlan;
+  left?: MoveLeft[];
+  /** false: the old machine forgets the gateway as it next connects. */
+  wiped: boolean;
+}
+
 /** `POST …/gateway/members`. */
 export interface GatewayJoin {
   machine: MachineId;
@@ -1628,6 +1654,15 @@ export type Command =
   | { type: "gateway.signin.cancel"; id: string }
   /** Signs the account out there (its tokens are deleted). */
   | { type: "gateway.account.remove"; account: string }
+  /** Stop the gateway and start it again with the same settings, accounts and keys. */
+  | { type: "gateway.restart" }
+  /**
+   * A move (docs/code/gateway.md, "Moving it"): only roll's relay sends these (the commands route
+   * refuses them with 403). The old machine seals its keys and sign-ins to the new machine's
+   * `seal_key` (answers `gateway_exported`); the new one opens them (answers `gateway_imported`).
+   */
+  | { type: "gateway.export"; move_id: string; seal_key: string }
+  | { type: "gateway.import"; move_id: string; settings: GatewaySettings; sealed: SealedSecret }
   /**
    * An org's pool (docs/code/bots.md §6.3): only roll's relay sends these (the commands route
    * refuses them with 403); each maps onto one of the proxy's management endpoints.
@@ -1747,6 +1782,8 @@ export type Reply =
   | ({ type: "gateway_log_body" } & LogBody)
   | ({ type: "gateway_signin" } & GatewaySignin)
   | ({ type: "gateway_signin_status" } & GatewaySigninStatus)
+  | { type: "gateway_exported"; sealed: SealedSecret }
+  | ({ type: "gateway_imported" } & GatewayImported)
   | ({ type: "pool_status" } & PoolStatus)
   | ({ type: "pool_signin" } & PoolSigninStarted)
   | ({ type: "pool_signin_status" } & PoolSigninStatus)
@@ -2594,6 +2631,9 @@ export const gatewayPlanD = obj<GatewayPlan>({
   acknowledged_at: withDefault(int, () => 0),
   updated_at: withDefault(int, () => 0),
 });
+const moveLeftD = obj<MoveLeft>({ what: str, why: str });
+export const gatewayMoveD = obj<GatewayMove>({ to: str });
+export const gatewayMovedD = obj<GatewayMoved>({ plan: gatewayPlanD, left: optional(array(moveLeftD)), wiped: bool });
 export const gatewayJoinD = obj<GatewayJoin>({ machine: str, url: optional(str), providers: optional(array(str)) });
 const machineConfigD = obj<MachineConfig>({
   set: machineSettingsD,
@@ -2759,6 +2799,9 @@ export const commandD: Decoder<Command> = tagged("type", {
   "gateway.signin.status": cmd<"gateway.signin.status">(obj({ id: str })),
   "gateway.signin.cancel": cmd<"gateway.signin.cancel">(obj({ id: str })),
   "gateway.account.remove": cmd<"gateway.account.remove">(obj({ account: str })),
+  "gateway.restart": cmd<"gateway.restart">(obj({})),
+  "gateway.export": cmd<"gateway.export">(obj({ move_id: str, seal_key: str })),
+  "gateway.import": cmd<"gateway.import">(obj({ move_id: str, settings: gatewaySettingsD, sealed: sealedSecretD })),
   "pool.setup": cmd<"pool.setup">(obj({ settings: poolSettingsD })),
   "pool.settings": cmd<"pool.settings">(obj({ settings: poolSettingsD })),
   "pool.status": cmd<"pool.status">(obj({})),
@@ -2819,6 +2862,8 @@ export const replyD: Decoder<Reply> = tagged("type", {
   gateway_log_body: logBodyD,
   gateway_signin: gatewaySigninD,
   gateway_signin_status: gatewaySigninStatusD,
+  gateway_exported: obj<{ sealed: SealedSecret }>({ sealed: sealedSecretD }),
+  gateway_imported: obj<GatewayImported>({ accounts: int, keys: int, left: optional(array(moveLeftD)) }),
   pool_status: poolStatusD,
   pool_signin: obj<PoolSigninStarted>({ url: str, state: str }),
   pool_signin_status: obj<PoolSigninStatus>({ state: literal("wait", "ok", "error"), error: opt(str), account: opt(str) }),

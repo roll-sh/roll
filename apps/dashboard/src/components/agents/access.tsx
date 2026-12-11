@@ -35,6 +35,7 @@ import { joinProviders, joinUrl, listNames, reachLine } from "@/lib/agents-gatew
 import { accountsNeeded, ONE_CLICK_LINE } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
+import { GatewayMenu, ManageLine } from "./gateway/manage";
 import { GatewayNotice } from "./gateway/notice";
 import { OneClickLine, ProviderList, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
@@ -388,6 +389,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
           </p>
         )}
         {c.kind === "gateway" && <OneClickLine className="[&_span]:text-[11.5px]" />}
+        {c.kind === "gateway" && <ManageLine className="[&_span]:text-[11.5px]" />}
         {c.kind === "gateway" && c.host && <GatewayAccounts host={c.host} editable={a.editable} />}
         {c.kind === "gateway" && host && users.some((u) => u.machine !== c.host) && (
           <GatewayNotice
@@ -414,6 +416,9 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
           <Tool label={c.kind === "gateway" ? "Gateway settings" : "Endpoint profiles"} onClick={open}>
             <Settings2 />
           </Tool>
+          {c.kind === "gateway" && a.editable && a.plan && (
+            <GatewayMenu className="[&>button]:size-6" plan={a.plan} host={a.gatewayHost} machines={[...client.data.machines.values()].map((r) => r.value)} />
+          )}
         </HoverActions>
       )}
     </Card>

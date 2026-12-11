@@ -1,0 +1,116 @@
+/**
+ * Managing the gateway from its card's "…" (docs/code/gateway.md, "Managing it"): Move to… lists
+ * the owner's machines (one that can't take it says why) and a new sandbox, and runs without a
+ * dialog, one line saying how it goes, what it left to do once it's done, and Try again when it
+ * failed, the gateway staying where it was. Removing asks first, saying what's deleted, then
+ * offers to delete the sandbox one click rented for it.
+ */
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Command, GatewayInfo, GatewayMoved, GatewayPlan } from "@/lib/agents-api";
+import type { GatewayApi } from "@/lib/agents-gateway-api";
+import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
+import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
+import { GatewayMenu, ManageLine, resetGatewayManage } from "./manage";
+
+const running: GatewayInfo = { settings: { enabled: true, port: 8790 }, keys: [], clients: [], run: { state: "running", addresses: ["127.0.0.1:8790"], since: 1 } };
+const info = (name: string, gateway?: GatewayInfo) => ({ hostname: name, os: "linux" as const, arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider()], settings: machineConfig({}, gateway ? { gateway } : {}), seal_key: SEAL_KEY });
+const HOST = machine({ id: "mch_gw", name: "model-access", sandbox: { size: "small", tier: "shared", status: "running" }, info: info("model-access", running) });
+const LAPTOP = machine({ id: "mch_mbp", name: "ada-mbp", info: info("ada-mbp") });
+const OLD = machine({ id: "mch_old", name: "old-box" });
+const PLAN: GatewayPlan = { host: HOST.id, members: [{ machine: LAPTOP.id, url: "http://127.0.0.1:41875", relay: true, client: "gwc_1", joined_at: 1 }], new_sandboxes: true, acknowledged_at: 1, updated_at: 1 };
+
+function setup(gw: Partial<GatewayApi>, over: NonNullable<Parameters<typeof fakeServices>[0]> = {}) {
+  const sent: Command[] = [];
+  const api: GatewayApi = { get: vi.fn(async () => PLAN), save: vi.fn(), remove: vi.fn(async () => {}), join: vi.fn(), leave: vi.fn(async () => {}), move: vi.fn(), ...gw };
+  const h = agentsHarness({ machines: [HOST, LAPTOP, OLD], reply: (c) => (sent.push(c), { type: "ok" }), ctx: { services: fakeServices({ gateway: api, ...over }) } });
+  renderAgents(
+    <>
+      <GatewayMenu plan={PLAN} host={HOST} machines={[HOST, LAPTOP, OLD]} />
+      <ManageLine />
+    </>,
+    h,
+  );
+  return { api, sent };
+}
+
+async function pick(...path: string[]) {
+  await userEvent.click(screen.getByRole("button", { name: "Manage the gateway" }));
+  let menu = await screen.findByRole("menu", { name: "Manage the gateway" });
+  for (const [i, name] of path.entries()) {
+    await userEvent.click(within(menu).getByRole("menuitem", { name: new RegExp(`^${name}`) }));
+    if (i < path.length - 1) menu = await screen.findByRole("menu", { name });
+  }
+}
+
+afterEach(() => {
+  resetGatewayManage();
+  vi.restoreAllMocks();
+});
+
+describe("the gateway card's menu", () => {
+  it("moves the gateway in one click, quietly, and says what's left to do", async () => {
+    let done: (m: GatewayMoved) => void = () => {};
+    const move = vi.fn(() => new Promise<GatewayMoved>((r) => (done = r)));
+    setup({ move });
+    await userEvent.click(screen.getByRole("button", { name: "Manage the gateway" }));
+    const menu = await screen.findByRole("menu", { name: "Manage the gateway" });
+    expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Move to…", "Restart", "Stop", "Settings", "Remove model access…"]);
+    await userEvent.click(within(menu).getByRole("menuitem", { name: /^Move to/ }));
+    const targets = await screen.findByRole("menu", { name: "Move to…" });
+    const rows = within(targets).getAllByRole("menuitem");
+    expect(rows.map((r) => r.textContent)).toEqual(["ada-mbpYour machines' AI requests go out from it.", "old-boxUpdate roll on it first.", "A new sandboxroll rents a small one for it, billed to you. Requests go out from it."]);
+    expect(rows[1]).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(rows[0]);
+
+    expect(move).toHaveBeenCalledWith("acme", LAPTOP.id);
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Moving the gateway…");
+    expect(status).toHaveTextContent("Moving its accounts and keys to ada-mbp");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await act(async () => done({ plan: { ...PLAN, host: LAPTOP.id }, left: [{ what: "Claude (ada@example.com)", why: "signed out: sign in again" }], wiped: false }));
+    const after = await screen.findByText("The gateway runs on ada-mbp now.");
+    expect(after.parentElement).toHaveTextContent("Claude (ada@example.com): signed out: sign in again");
+    expect(after.parentElement).toHaveTextContent("model-access forgets the gateway as it next connects.");
+  });
+
+  it("keeps the gateway where it was when the move fails, with Try again", async () => {
+    const move = vi.fn(async () => {
+      throw new Error("ada-mbp: the gateway's box: not for this machine");
+    });
+    setup({ move });
+    await pick("Move to…", "ada-mbp");
+    expect(await screen.findByRole("alert")).toHaveTextContent("not for this machine");
+    expect(screen.getByText(/It keeps running on model-access, with everything it had/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(move).toHaveBeenCalledTimes(2));
+    expect(move).toHaveBeenLastCalledWith("acme", LAPTOP.id);
+  });
+
+  it("removes model access only after asking, then offers the sandbox rented for it", async () => {
+    const asked: string[] = [];
+    vi.spyOn(window, "confirm").mockImplementation((q) => (asked.push(String(q)), true));
+    const remove = vi.fn(async () => null);
+    const list = vi.fn(async () => ({ sandboxes: [{ id: "sbx_1", machine: HOST.id }], sizes: [], max: 5, unlimited: false, enabled: true, local: true }));
+    const { api, sent } = setup({}, { sandboxes: { list: list as never, remove } });
+    await pick("Remove model access");
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("acme", "sbx_1"));
+    expect(asked[0]).toMatch(/^Remove model access\? ada-mbp stops using it.*model-access stops the gateway and signs out of every account on it/);
+    expect(asked[1]).toMatch(/^Delete the sandbox model-access too\?/);
+    expect(api.leave).toHaveBeenCalledWith("acme", LAPTOP.id);
+    expect(sent.map((c) => c.type)).toEqual(["gateway.remove"]);
+    expect(api.remove).toHaveBeenCalledWith("acme");
+  });
+
+  it("removes nothing when the person keeps it", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { api, sent } = setup({});
+    await pick("Remove model access");
+    await waitFor(() => expect(window.confirm).toHaveBeenCalled());
+    expect(api.leave).not.toHaveBeenCalled();
+    expect(api.remove).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+});

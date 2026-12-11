@@ -69,6 +69,8 @@ export function gatewayOn(client: AgentsClient, host: Machine) {
     body: (seq: number) => run({ type: "gateway.log.body", seq }, "gateway_log_body"),
     revoke: (clientId: string) => run({ type: "gateway.client.revoke", client: clientId }, "ok"),
     remove: () => run({ type: "gateway.remove" }, "ok"),
+    /** Stop it and start it again with what it has: accounts, keys and clients kept. */
+    restart: () => run({ type: "gateway.restart" }, "ok"),
   };
 }
 

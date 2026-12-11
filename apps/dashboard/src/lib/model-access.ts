@@ -121,35 +121,7 @@ export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineI
     const why = hostProblem(host);
     if (why) throw new Error(`${host.name} can't run it: ${why}`);
   } else {
-    let sandbox: { name: string };
-    let machine: { id: MachineId };
-    const again = opts.rented ? (await deps.machines()).find((m) => m.id === opts.rented && m.sandbox && m.sandbox.status !== "failed" && m.sandbox.status !== "deleting") : undefined;
-    if (again) {
-      // An earlier try rented it: wait for that one again, never a second.
-      sandbox = { name: again.name };
-      machine = again;
-    } else {
-      const list = await deps.list();
-      if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server: pick one of your machines instead.");
-      const size = smallestSize(list.sizes);
-      if (!size) throw new Error("This roll server offers no sandbox sizes: pick one of your machines instead.");
-      const price = size.hourly?.running ? formatHourly(size.hourly) : "";
-      onStep({ step: "renting", size: size.name, ...(price ? { price } : {}) });
-      ({ sandbox, machine } = await deps.create({ name: "model-access", size: size.name }));
-    }
-    onStep({ step: "starting", name: sandbox.name, id: machine.id });
-    const until = deps.now() + HELLO_WAIT_MS;
-    for (;;) {
-      if (cancelled()) throw new Error(`Stopped waiting: ${sandbox.name} stays in Sandboxes, and model access can be set up on it once it's up.`);
-      const m = (await deps.machines()).find((x) => x.id === machine.id);
-      if (m?.sandbox?.status === "failed" || m?.sandbox?.status === "deleting") throw new Error(`${sandbox.name} didn't start. Delete it from Sandboxes and try again.`);
-      if (ready(m)) {
-        host = m;
-        break;
-      }
-      if (deps.now() >= until) throw new Error(`${sandbox.name} didn't connect within ${HELLO_WAIT_MS / 60_000} minutes: it stays in Sandboxes, and model access can be set up on it once it's up.`);
-      await deps.sleep(HELLO_EVERY_MS);
-    }
+    host = await rentHost(deps, opts.rented, onStep, cancelled, "model access can be set up on it once it's up");
   }
   onStep({ step: "configuring", host: host.name, id: host.id });
   const settings: GatewaySettings = { ...(host.info?.settings?.gateway?.settings ?? { port: GATEWAY_PORT }), enabled: true };
@@ -184,6 +156,51 @@ export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineI
   onStep({ step: "done", host, plan });
   return { host, plan };
 }
+
+/** The sandbox steps' deps: the offer, renting, and the owner's machines. */
+export type RentDeps = Pick<AccessDeps, "list" | "create" | "machines" | "sleep" | "now">;
+
+/**
+ * The smallest sandbox (named "model-access"), rented and waited for until its daemon says hello
+ * with a seal key; or `rented`, the one an earlier try rented, waited for again (never a second).
+ * `later` ends what a stop or a timeout says ("… once it's up").
+ */
+export async function rentHost(
+  deps: RentDeps,
+  rented: MachineId | undefined,
+  onStep: (s: Extract<AccessStep, { step: "renting" | "starting" }>) => void,
+  cancelled: () => boolean,
+  later: string,
+): Promise<Machine> {
+  let sandbox: { name: string };
+  let machine: { id: MachineId };
+  const again = rented ? (await deps.machines()).find((m) => m.id === rented && m.sandbox && m.sandbox.status !== "failed" && m.sandbox.status !== "deleting") : undefined;
+  if (again) {
+    sandbox = { name: again.name };
+    machine = again;
+  } else {
+    const list = await deps.list();
+    if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server: pick one of your machines instead.");
+    const size = smallestSize(list.sizes);
+    if (!size) throw new Error("This roll server offers no sandbox sizes: pick one of your machines instead.");
+    const price = size.hourly?.running ? formatHourly(size.hourly) : "";
+    onStep({ step: "renting", size: size.name, ...(price ? { price } : {}) });
+    ({ sandbox, machine } = await deps.create({ name: RENTED_NAME, size: size.name }));
+  }
+  onStep({ step: "starting", name: sandbox.name, id: machine.id });
+  const until = deps.now() + HELLO_WAIT_MS;
+  for (;;) {
+    if (cancelled()) throw new Error(`Stopped waiting: ${sandbox.name} stays in Sandboxes, and ${later}.`);
+    const m = (await deps.machines()).find((x) => x.id === machine.id);
+    if (m?.sandbox?.status === "failed" || m?.sandbox?.status === "deleting") throw new Error(`${sandbox.name} didn't start. Delete it from Sandboxes and try again.`);
+    if (ready(m)) return m;
+    if (deps.now() >= until) throw new Error(`${sandbox.name} didn't connect within ${HELLO_WAIT_MS / 60_000} minutes: it stays in Sandboxes, and ${later}.`);
+    await deps.sleep(HELLO_EVERY_MS);
+  }
+}
+
+/** The name of the sandbox one click rents for the gateway. */
+export const RENTED_NAME = "model-access";
 
 /** The step running, in a few words: the detail beside "Setting up model access…". */
 export function stepWords(s: AccessStep): string {

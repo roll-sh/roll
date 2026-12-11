@@ -34,10 +34,12 @@
 //! - [`store`]: `gateway.db`: client keys (hashes), subscription accounts, usage roll-ups, the
 //!   request log.
 //! - [`subscription`]: sign-ins, accounts, renewal and each provider's requests.
+//! - [`moving`]: the accounts as a move to another machine carries them.
 //! - [`price`]: list prices and cost.
 //! - [`config`]: the standalone config file and its hot reload.
 
 pub mod config;
+pub mod moving;
 pub mod net;
 pub mod price;
 pub mod route;

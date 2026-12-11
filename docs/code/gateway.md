@@ -132,6 +132,66 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
 - **Sign in on this machine only** stays a quiet link on a machine card's offer: the provider's own
   login on that one machine, never the default.
 
+## Managing it
+
+Everything an owner does to the gateway as a whole is one click on the gateway card's "…"
+(`GatewayMenu`, `components/agents/gateway/manage.tsx`), and the same in Gateway settings' "Gateway
+computer" row. Each runs quietly, like one click: one line on the card and in settings says what's
+going, a failure is one line with Try again. Only removing asks first.
+
+| Item | What it does |
+|---|---|
+| Move to… | Each of the owner's other machines (one that can't take it says why: `hostProblem`), and "A new sandbox" (rented and waited for as one click does). Each row says THE NOTICE in brief: picking it is choosing where requests go out from. See "Moving it". |
+| Restart | `gateway.restart`: stopped and opened again from what's stored. Accounts, keys, clients and `roll://` keys stay; circuits, cool-downs and sign-ins in progress don't. |
+| Stop / Start | `gateway.configure` with `enabled` off or on: it stops listening, everything kept. |
+| Settings | The owner's Gateway settings. |
+| Remove model access… | Asks first, saying what goes. Every machine leaves (its endpoint removed, its key revoked), the gateway's machine stops it and signs out of every account (`gateway.remove`: sign-ins, keys, usage and log deleted; a machine that's away forgets it as it next connects), and the plan goes. When the gateway ran on the sandbox one click rented (`model-access`), it then asks whether to delete that sandbox too. |
+
+### Moving it
+
+`POST /v1/code/agents/{owner}/gateway/move {to}` → `GatewayMoved {plan, left?, wiped}`
+(`agents/gateway.rs`, `move_gateway`). The owner's only (agents get a 403). The gateway keeps its
+settings (port, upstreams, routes, aliases, prices, options), every account's sign-in and every
+upstream key; nothing secret is ever readable outside the two daemons:
+
+1. The relay reads `to`'s seal key from `to`'s own `hello`, never from the caller, and binds
+   `to`'s `roll://` upstream keys as `gateway.configure` does.
+2. **`gateway.export {move_id, seal_key}`** to the gateway's machine: it seals its upstreams' keys
+   and its accounts' tokens (with what can't move, below) to that key with the context
+   `roll-gateway-move:<move_id>` and answers only the box (`gateway_exported`; at most 2 MiB).
+   Nothing changes there.
+3. **`gateway.import {move_id, settings, sealed}`** to `to`, with the box exactly as it came: `to`
+   opens it (only it can, and only for that move), stores the keys as `gateway.key` does, takes the
+   accounts in beside any it has, starts the gateway, and answers what it took and what it
+   couldn't (`gateway_imported`). The settings are the old machine's without its listen addresses
+   (its tailnet, its LAN).
+4. Once `to` took it in, the plan names `to` without URLs (they were the old machine's network),
+   and every member joins again: `to` itself on loopback, the others through roll's relay (a
+   forwarded port; the owner can add addresses of `to`'s in Gateway settings later). A member
+   that's offline joins as it next connects (`member_hello`).
+5. The old machine forgets the gateway (`gateway.remove`): its sign-ins, keys, usage and log are
+   deleted, so two machines never use one sign-in's rotating tokens. When it doesn't answer, it's
+   noted (`agent_gateway_retired`) and it forgets the gateway as it next connects, unless it's the
+   gateway's machine again by then (`wiped: false` says so).
+
+`gateway.export` and `gateway.import` come from roll's relay only: `…/commands` refuses them (403),
+so no browser can have a gateway's sign-ins sealed to a key of its own. The relay keeps the box
+only in memory, for the one request, and never logs it.
+
+Until step 4, a failure changes nothing: the old machine keeps serving with everything it had, and
+`to` removes what it took in (when it had no gateway before). A move that fails is said in one
+line with Try again; a move to a new sandbox waits for the sandbox it rented rather than renting
+another.
+
+What doesn't move, said by name in `left` (the line after the move lists each):
+
+- an account that was signed out ("sign in again");
+- a 1Password key (`op://`) the new machine can't read: it's read where the gateway runs;
+- the usage and the request log, which start fresh on the new machine (the old machine's go with
+  it).
+
+An account whose token the old machine renews in the seconds of a move may need signing in again.
+
 ## THE NOTICE
 
 When a machine uses the gateway, every AI request from it goes out from the gateway's computer:
@@ -537,6 +597,9 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.signin.status {id}` | Whether a sign-in finished (query) |
 | `gateway.signin.cancel {id}` | Stop waiting for a sign-in |
 | `gateway.account.remove {account}` | Sign an account out (its tokens are deleted) |
+| `gateway.restart {}` | Stop it and open it again from what's stored ("Managing it") |
+| `gateway.export {move_id, seal_key}` | Its keys and sign-ins sealed to `seal_key` with `roll-gateway-move:<move_id>` (`gateway_exported`; roll's relay only) |
+| `gateway.import {move_id, settings, sealed}` | Run the gateway here with `settings` and what the box carries (`gateway_imported`: what it took, what it couldn't; roll's relay only) |
 
 The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway"):
 
@@ -545,5 +608,7 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `GET/PUT/DELETE /v1/code/agents/{owner}/gateway` | Read, set or remove the plan |
 | `POST …/gateway/members` | Join a machine |
 | `DELETE …/gateway/members/{machine}` | Leave |
+| `POST …/gateway/move` | Move it to another of the owner's machines ("Moving it") |
 
-Changing the host while machines use it is refused: remove them first.
+Changing the host while machines use it is refused (remove them first); moving it is how it
+changes machines with them.
