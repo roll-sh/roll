@@ -1466,7 +1466,8 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   disconnect it sent is a dashed line ("connecting…", "disconnecting…"), and after 90 s without an
   answer it is given up with a notice. A machine card says "via <name>" for each card it goes
   through.
-- **Connect** by dragging the port on a machine card's right edge onto a card, or from the card's
+- **Connect** by dragging the port on a machine card's left edge onto a card (the access cards
+  stand in a column left of the machines), or from the card's
   ⋯ menu ("Connect to…"). Both open a small popover offering the providers the card can serve and
   the machine has, each one it can't serve shown with the reason. It asks for a key only when the
   profile has no key reference and the machine has none for it. It sends what the settings send:

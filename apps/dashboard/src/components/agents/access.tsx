@@ -340,7 +340,7 @@ function KindTile({ kind, className }: { kind: AccessCard["kind"]; className?: s
 
 const settingsOf = (c: AccessCard) => (c.kind === "gateway" ? () => openSettings("owner", "Gateway") : c.kind === "pool" ? undefined : () => openSettings("owner", "Endpoints"));
 
-/** An access card: what it is, where it runs, who uses it, and its port on the left where lines come in. */
+/** An access card: what it is, where it runs, who uses it, and its port on the right where lines come in. */
 export function AccessNode({ cardKey }: { cardKey: string }) {
   const a = useCanvasAccess();
   const { client, owner } = useAgents();
@@ -352,7 +352,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
   const open = settingsOf(c);
   return (
     <Card width={272} label={`${c.label} ${c.name}`} className={c.readOnly ? "" : "[[data-connecting]_&]:border-accent/45 [[data-connecting]_&]:shadow-card-hover"}>
-      <span aria-hidden data-port className={cn("absolute top-[24.5px] -left-[3.5px] size-[7px] rounded-full border transition-colors duration-150 [[data-greek]_&]:hidden", users.length ? "border-subtle bg-subtle" : "border-line-3 bg-panel")} />
+      <span aria-hidden data-port className={cn("absolute top-[24.5px] -right-[3.5px] size-[7px] rounded-full border transition-colors duration-150 [[data-greek]_&]:hidden", users.length ? "border-subtle bg-subtle" : "border-line-3 bg-panel")} />
       <div className="space-y-2 px-3 pt-2.5 pb-3">
         <div className="flex items-center gap-2.5">
           <KindTile kind={c.kind} />
@@ -472,7 +472,7 @@ export function MachinePort({ machine }: { machine: Machine }) {
       aria-hidden
       className={cn(
         // Small and quiet; a wider invisible ring keeps it easy to grab. The accent only under the pointer.
-        "absolute top-[max(50%,52px)] -right-[3.5px] z-[1] size-[7px] -translate-y-1/2 cursor-crosshair rounded-full border transition-[scale,background-color,border-color] duration-150 before:absolute before:-inset-[5px] before:content-[''] hover:scale-150 hover:border-accent motion-reduce:hover:scale-100 [[data-greek]_&]:hidden",
+        "absolute top-[max(50%,52px)] -left-[3.5px] z-[1] size-[7px] -translate-y-1/2 cursor-crosshair rounded-full border transition-[scale,background-color,border-color] duration-150 before:absolute before:-inset-[5px] before:content-[''] hover:scale-150 hover:border-accent motion-reduce:hover:scale-100 [[data-greek]_&]:hidden",
         on ? "border-subtle bg-subtle" : "border-line-3 bg-panel",
       )}
     />

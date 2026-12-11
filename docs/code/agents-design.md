@@ -130,24 +130,27 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
 
 ## Model access (`access.tsx`)
 
-- **Column:** access cards stand in a column of their own, `ACCESS_GAP` (168px) right of everything
-  laid out (`placeAccess`), never among threads or projects. Each one sits as near as the column
-  lets it to the middle of the machines connected to it.
+- **Column:** the canvas reads left to right: where models come from, the machines, their projects
+  and agents. Access cards stand in a column of their own, `ACCESS_GAP` (168px) left of everything
+  laid out (`placeAccess`), never among threads or projects: the gateway, then the org's pool, then
+  endpoints, each as near as the column lets it to the middle of the machines connected to it.
+  While there are any, every machine keeps to the first column (one to a row growing down; the
+  idle ones in the left-most spot, `CanvasShape.left`), so no line crosses a card.
 - **Card:** the plain card frame (no tint), a 24px tile with the kind's icon, the kind as a mono
   uppercase label in `text-subtle`, the name, then mono address meta, "Runs on <machine>", and who
   uses it. While a port is being dragged, every card that can be connected gets a firmer border
   (`[data-connecting]`).
-- **Ports:** a 7px dot on a machine card's right edge, at `max(50%, 52px)`, below where its
-  project edges leave (an invisible ring around it keeps it easy to grab). It is filled
+- **Ports:** a 7px dot on a machine card's left edge, at `max(50%, 52px)`, in line with where its
+  project edges leave the other side (an invisible ring around it keeps it easy to grab). It is filled
   `subtle` while the machine goes through anything, hollow otherwise, and takes the accent only
-  under the pointer. An access card has the same dot on its left edge, in line with its header.
+  under the pointer. An access card has the same dot on its right edge, in line with its header.
 - **Lines:** a Bézier curve from port to port, drawn by the engine under the cards and following
   them as they ease. A line that's on is a hairline in the edges' colour (1.25px), firmer ink
   under the pointer. The accent is only for one that's busy: pending dashed at 60%, disconnecting
   dashed at 25%; one that failed is dashed `danger`. A host's line is dotted ink at 50%. These are
   curves, not the layout's orthogonal edges: they join two columns, they aren't part of the tree.
 - **Labels:** only for what needs attention ("connecting…", "disconnecting…", "couldn't join"): in
-  the gap before the column, a mono 11px pill on `bg-canvas` with a hairline, pushed apart where
+  the gap between the column and the machines, a mono 11px pill on `bg-canvas` with a hairline, pushed apart where
   two meet and hidden when the canvas is zoomed out (`data-brief`). Pending ones shimmer. A line
   that's on has none: what it carries ("claude and codex", "claude, codex and 3 more", whole words
   only) shows on hover beside its Disconnect.
