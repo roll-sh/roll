@@ -81,7 +81,7 @@
   node's log events (not its access lines or metrics), a deploy waits until ECS counts every node
   HEALTHY (read now, not through an alarm), and `report.sh` retries GitHub four times; closing
   the issue never fails a deploy that went out (a warning, and the next green deploy closes it),
-  and a create that errored is retried only if no issue appeared (#PR_NUMBER).
+  and a create that errored is retried only if no issue appeared (#2491).
 - **A build that hung after its push** (2026-12-10, ea4ccfec4, issue #2340). Its "Build and push"
   step pushed the fetch image at 18:04 UTC, then logged nothing until the step's 75-minute limit
   (19:17): the next call, making the build's release for swaps (`ensure_release`: export the
