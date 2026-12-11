@@ -6778,14 +6778,14 @@ mod tests {
     fn a_flows_coverage_keeps_its_newest_heads_within_the_projects_bytes() {
         use crate::coverage::{Covered, HEADS_KEPT, PROJECT_BYTES};
         let (_dir, s) = store();
-        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], unmapped: vec![] };
+        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], ..Default::default() };
         for n in 0..=HEADS_KEPT {
             s.keep_flow_coverage("prj_1", "checkout", "web", &format!("cs_{n}"), "d", &one(n)).unwrap();
         }
         let at = |flow: &str, rev: &str| s.flow_coverage("prj_1", "web", rev).unwrap().into_iter().any(|(f, ..)| f == flow);
         assert!(!at("checkout", "cs_0") && (1..=HEADS_KEPT).all(|n| at("checkout", &format!("cs_{n}"))), "the oldest head's went");
         // Flows of about a MiB each at one head: past the project's bytes the oldest go.
-        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), unmapped: vec![] };
+        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), ..Default::default() };
         let n = PROJECT_BYTES / serde_json::to_string(&big).unwrap().len() + 2;
         for f in 0..n {
             s.keep_flow_coverage("prj_1", &format!("f{f}"), "web", "cs_big", "d", &big).unwrap();

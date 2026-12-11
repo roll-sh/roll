@@ -301,6 +301,7 @@ impl Engine {
         let mut run: Vec<(FlowsUnit, String)> = Vec::new();
         // (where, the flows, the head whose results they keep, none of their code is in the push)
         let mut kept: Vec<(String, Vec<String>, String, bool)> = Vec::new();
+        let mut shapes = HashMap::new();
         for u in units {
             let fp = u.fingerprint(&inputs);
             let pages: Vec<String> = u.flows.iter().flat_map(|f| f.pages_in(u.engine.as_deref())).collect();
@@ -312,7 +313,7 @@ impl Engine {
                 _ => None,
             };
             let not_its_code = match rebuilt {
-                Some((p, globs)) => match self.code_unreached(r, &u, p, globs).await {
+                Some((p, globs)) => match self.code_unreached(r, &u, p, globs, &mut shapes).await {
                     Ok(()) => Some(p),
                     Err(why) => {
                         let names: Vec<&str> = u.flows.iter().map(|f| f.name.as_str()).collect();
@@ -341,7 +342,7 @@ impl Engine {
         }
         for (on, names, head, coverage) in &kept {
             let why = if *coverage {
-                format!("their code isn't in this change: none of the files it touches since {} is one their scripts ran on main, and roll could see every one", short(head))
+                format!("their code isn't in this change: nothing it changes since {} is code their scripts ran on main, and roll could see all of it", short(head))
             } else {
                 format!("nothing their runs start from changed since {} (the service's build, the release, the data's branches, the flows' steps and the rules)", short(head))
             };
@@ -531,22 +532,63 @@ impl Engine {
     /// preview at an earlier revision of `u`'s service, where only the service's code changed
     /// since (docs/previews.md, "Flows picked by what a change's code reaches"): by what main's
     /// replays ran at the change's merge base ([`crate::coverage::pick`]), against every file that
-    /// differs between the two revisions (a revert of a file the run ran, or main's changes a
-    /// rebase brought in, are this run's too), with `globs` the paths only the service's browser
-    /// runs (`github.browser_paths`).
-    async fn code_unreached(&self, r: &Row, u: &FlowsUnit, p: &FlowsPassed, globs: &[String]) -> std::result::Result<(), crate::coverage::Why> {
+    /// differs between the merge base and either revision (main's coverage is the merge base's:
+    /// what the change did before the kept run is that run's code too, and a revert, or main's
+    /// changes a rebase brought in, differ there too), with `globs` the paths only the service's
+    /// browser runs (`github.browser_paths`). `shapes` keeps the files read for one push's runs.
+    async fn code_unreached(&self, r: &Row, u: &FlowsUnit, p: &FlowsPassed, globs: &[String], shapes: &mut HashMap<String, Option<crate::coverage::Shape>>) -> std::result::Result<(), crate::coverage::Why> {
         use crate::coverage::{Covered, Why};
         let (Some(from), Some(to)) = (p.revision.as_deref(), u.svc.revision.as_deref()) else { return Err(Why::PathsUnknown) };
-        let files = self.source.files_between(&u.svc.repo, from, to).await.unwrap_or_else(|e| {
-            warn!(preview = %r.id, error = %e, "previews: reading what a push changed for its flows");
-            None
-        });
-        let at = self.source.merge_base(&u.svc.repo, to).await.ok().flatten();
-        let rows = at.map(|b| self.store.flow_coverage(&r.project_id, &u.svc.name, &b).unwrap_or_default()).unwrap_or_default();
+        let repo = u.svc.repo.as_str();
+        let Some(at) = self.source.merge_base(repo, to).await.ok().flatten() else { return Err(Why::PathsUnknown) };
+        let between = |a: String, b: String| async move {
+            self.source.files_between(repo, &a, &b).await.unwrap_or_else(|e| {
+                warn!(preview = %r.id, error = %e, "previews: reading what a push changed for its flows");
+                None
+            })
+        };
+        let (Some(to_files), Some(from_files)) = (between(at.clone(), to.to_string()).await, between(at.clone(), from.to_string()).await) else { return Err(Why::PathsUnknown) };
+        // Each file once, in place only where it is in both.
+        let mut files: Vec<(String, bool)> = to_files.clone();
+        for (path, in_place) in &from_files {
+            match files.iter_mut().find(|(p, _)| p == path) {
+                Some((_, m)) => *m &= *in_place,
+                None => files.push((path.clone(), *in_place)),
+            }
+        }
+        let rows = self.store.flow_coverage(&r.project_id, &u.svc.name, &at).unwrap_or_default();
         let ran: Vec<(&str, Option<&Covered>)> = u.flows.iter().map(|f| (f.name.as_str(), rows.iter().find(|(n, s, _)| *n == f.name && *s == flows_digest(std::slice::from_ref(f))).map(|(.., c)| c))).collect();
         let seen: Vec<&Covered> = rows.iter().map(|(.., c)| c).collect();
         let browser: Vec<code_control::review::pattern::Pattern> = globs.iter().filter_map(|g| code_control::review::pattern::Pattern::new(g)).collect();
-        crate::coverage::pick(&ran, &seen, files.as_deref(), &browser)
+        let mut read = std::collections::BTreeMap::new();
+        if files.len() <= crate::coverage::MAX_CHANGED {
+            for path in crate::coverage::wanted(&ran, &files, &browser) {
+                let key = format!("{repo}\n{at}\n{from}\n{to}\n{path}");
+                if !shapes.contains_key(&key) {
+                    let at_from = from_files.iter().any(|(p, _)| *p == path);
+                    let shape = self.shape(repo, &at, &path, to, at_from.then_some(from)).await;
+                    shapes.insert(key.clone(), shape);
+                }
+                if let Some(Some(shape)) = shapes.get(&key) {
+                    read.insert(path, shape.clone());
+                }
+            }
+        }
+        crate::coverage::pick(&ran, &seen, Some(&files), &browser, &read)
+    }
+
+    /// File `path` of `repo` read where a push changed it since merge base `at` (to `to`, and to
+    /// `from` where that changed it too) and where its functions are ([`crate::coverage::shape`]):
+    /// none where it can't be read whole, within [`crate::coverage::SHAPE_BYTES`].
+    async fn shape(&self, repo: &str, at: &str, path: &str, to: &str, from: Option<&str>) -> Option<crate::coverage::Shape> {
+        let read = |rev: String| async move { self.source.file_at(repo, &rev, path, crate::coverage::SHAPE_BYTES).await.ok().flatten() };
+        let base = read(at.to_string()).await?;
+        let mut revisions = vec![read(to.to_string()).await?];
+        if let Some(from) = from {
+            revisions.push(read(from.to_string()).await?);
+        }
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || crate::coverage::shape(&path, &base, &revisions.iter().map(Vec::as_slice).collect::<Vec<_>>())).await.ok().flatten()
     }
 
     /// The flows of `shot` (a flows' run on `svc`, in `opts.engine`) that failed on timing,
