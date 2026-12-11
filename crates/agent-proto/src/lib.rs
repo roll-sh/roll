@@ -2785,6 +2785,13 @@ pub enum Reply {
     Ok,
     /// The command made a record (a project, thread, run or terminal).
     Created { id: String },
+    /// `bot.start`'s thread, and the bots' keys on the model gateway this machine stopped keeping
+    /// to make room for the turn's (it keeps at most 64): the relay revokes those.
+    BotStarted {
+        id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
+    },
     Diff(Diff),
     Entries { entries: Vec<FsEntry> },
     File(FileContent),
@@ -2881,6 +2888,9 @@ pub enum ErrorCode {
     /// The daemon didn't answer in time (from the relay).
     Timeout,
     Internal,
+    /// `bot.start`: the bot's key on the model gateway isn't kept on this machine, or can't be
+    /// opened here (sealed to a key it no longer has). The relay revokes it and issues another.
+    KeyGone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

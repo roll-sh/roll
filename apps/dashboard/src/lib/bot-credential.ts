@@ -5,7 +5,7 @@
  * The server decides for real on every turn; this only ever predicts.
  */
 
-import type { Bot, CredentialMode, DecidedBy, OwnerBotSettings, Pool, TurnCredential } from "./bots-api";
+import type { Bot, BotBudget, CredentialMode, DecidedBy, OwnerBotSettings, Pool, TurnCredential } from "./bots-api";
 import { providerName } from "./bot-state";
 
 export interface CredentialContext {
@@ -31,7 +31,10 @@ export interface TurnAsk {
   poolLimited?: boolean;
 }
 
-export type BotForCredential = Pick<Bot, "handle" | "state" | "personal" | "owner_user" | "credential" | "endpoint_id" | "teammates" | "provider" | "estop">;
+export type BotForCredential = Pick<Bot, "handle" | "state" | "personal" | "owner_user" | "credential" | "endpoint_id" | "teammates" | "provider" | "estop"> & {
+  /** Its monthly budget: an org's bot does unattended work on `auto`'s gateway only with one. */
+  budget?: Pick<BotBudget, "monthly_usd">;
+};
 
 export type Decision =
   | { kind: "run"; credential: TurnCredential }
@@ -84,13 +87,19 @@ export function decideCredential(bot: BotForCredential, ctx: CredentialContext, 
       if (!poolReady) return { kind: "hold", reason: "no_unattended", text: `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`, decided_by: decided };
       return resolve(bot, ctx, ask, "pool", decided, null, null);
     }
-    // The owner's model gateway: its accounts are the owner's, never an asker's.
-    if (u === "gateway" || (u === "auto" && ctx.gateway)) return resolve(bot, ctx, ask, "gateway", decided, null, null);
+    // The owner's model gateway: its accounts are the owner's, never an asker's. On `auto`, an
+    // org's bot takes it only with a monthly budget of its own: never unattended and unbounded.
+    const bounded = !ctx.org || (bot.budget?.monthly_usd ?? 0) > 0;
+    if (u === "gateway" || (u === "auto" && ctx.gateway && bounded)) return resolve(bot, ctx, ask, "gateway", decided, null, null);
     const key = u === "endpoint" ? (ctx.settings.unattended_endpoint ?? ctx.settings.default_endpoint) : ctx.settings.default_endpoint;
     if (key) return resolve(bot, ctx, ask, "endpoint", decided, null, key);
     // A person's own bot may do their unattended work on their own plan (paced at 80%, §5.8).
     if (u === "auto" && bot.personal && bot.owner_user) return resolve(bot, ctx, ask, "owner_plan", decided, bot.owner_user, null);
-    return { kind: "hold", reason: "no_unattended", text: `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`, decided_by: decided };
+    const text =
+      u === "auto" && ctx.gateway
+        ? `@${bot.handle} has no monthly budget for work no one is waiting for on the model gateway. ${canSet(ctx)} set one in @${bot.handle} → Budget, or choose the gateway for unattended work in Settings → Bots.`
+        : `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`;
+    return { kind: "hold", reason: "no_unattended", text, decided_by: decided };
   }
 
   // 4. Someone other than its person asks a personal bot.

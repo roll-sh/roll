@@ -558,7 +558,7 @@ fn commands() -> Vec<Command> {
             machine: None,
             seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(),
             public: true,
-            limits: KeyLimits { models: vec!["claude-*".into()], expires_at: Some(T + 30 * 86_400_000), daily_tokens: Some(2_000_000), per_person: false },
+            limits: KeyLimits { models: vec!["claude-*".into()], expires_at: Some(T + 30 * 86_400_000), daily_tokens: Some(2_000_000), per_person: false, person: None },
             by: Some("ada".into()),
         },
         Command::GatewayClientLimits { client: "gwc_5f1d2c3b4a596877".into(), name: Some("Ada's laptop".into()), limits: KeyLimits::default() },
@@ -705,6 +705,7 @@ fn replies() -> Vec<Reply> {
     vec![
         Reply::Ok,
         Reply::Created { id: thr().0 },
+        Reply::BotStarted { id: thr().0, dropped: vec!["gwc_0123456789abcdef".into()] },
         Reply::Diff(Diff { stat: DiffStat { files: 1, additions: 1, deletions: 0 }, files: vec![change.clone()], truncated: false }),
         Reply::Entries { entries: vec![FsEntry { name: "src".into(), dir: true, size: 0 }, FsEntry { name: "Cargo.toml".into(), dir: false, size: 812 }] },
         Reply::File(FileContent { path: "README.md".into(), text: Some("hi\n".into()), size: 3 }),
@@ -900,6 +901,7 @@ fn replies() -> Vec<Reply> {
         Reply::Registry(RegistryList { agents: vec![], fetched_at: 0, error: Some("couldn't fetch the ACP registry: timed out".into()) }),
         Reply::Forward(ForwardInfo { forward: "roll-pool".into(), target: TunnelTarget::Pool, port: 41873, endpoint: Some("roll-pool".into()) }),
         Reply::Error(ReplyError { code: ErrorCode::MachineOffline, message: "the machine isn't connected".into() }),
+        Reply::Error(ReplyError { code: ErrorCode::KeyGone, message: "the model gateway's key gwc_0123456789abcdef isn't kept on this machine".into() }),
     ]
 }
 
@@ -907,6 +909,7 @@ fn covered_reply(r: &Reply) {
     match r {
         Reply::Ok
         | Reply::Created { .. }
+        | Reply::BotStarted { .. }
         | Reply::Diff(_)
         | Reply::Entries { .. }
         | Reply::File(_)
@@ -1290,7 +1293,7 @@ fn public_client() -> GatewayClient {
         machine: None,
         created_at: T,
         public: true,
-        limits: KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(2_000_000), per_person: true },
+        limits: KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(2_000_000), per_person: true, person: Some("own_ana".into()) },
         last4: Some("k3qa".into()),
         created_by: Some("ada".into()),
         tools: vec!["Claude Code".into(), "Codex".into()],
@@ -1685,7 +1688,7 @@ fn fixtures() {
         "gateway_key_news",
         vec![
             GatewayKeyNew { name: "Ada's laptop".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits::default() },
-            GatewayKeyNew { name: "CI".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits { models: vec!["claude-sonnet-4-5".into()], expires_at: Some(T), daily_tokens: None, per_person: false } },
+            GatewayKeyNew { name: "CI".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits { models: vec!["claude-sonnet-4-5".into()], expires_at: Some(T), daily_tokens: None, per_person: false, person: None } },
         ],
     );
     check("gateway_keys_made", vec![GatewayKeyMade { client: public_client(), sealed: sealed(), url: "https://acme-kqvz.gateway.roll.sh".into() }]);
@@ -1735,7 +1738,7 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 83, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 29, "replies");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 30, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

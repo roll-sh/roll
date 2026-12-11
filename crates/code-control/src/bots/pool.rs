@@ -1042,7 +1042,7 @@ fn refused(who: &str, reply: Reply) -> Error {
     let why = format!("{who}: {message}");
     match code_ {
         ErrorCode::Invalid => Error::Invalid(why),
-        ErrorCode::NotFound | ErrorCode::Conflict => Error::Conflict(why),
+        ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::KeyGone => Error::Conflict(why),
         ErrorCode::MachineOffline | ErrorCode::Timeout => unreachable(why),
         ErrorCode::Provider | ErrorCode::Internal => Error::Unprocessable(why),
     }

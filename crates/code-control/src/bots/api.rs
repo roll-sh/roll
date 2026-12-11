@@ -1256,11 +1256,23 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
             let kind = if a.bot.id == b.id { "self.updated" } else { "bot.updated" };
             super::manage::receipt(c, a, kind, &b.id, &super::manage::edit_text(a, &b, &changed), &undo)?;
         }
-        Ok::<_, Error>(())
+        // A new way to pay or a new home: its keys on the model gateway end (§6.1).
+        let rekey = changed.iter().any(|f| matches!(*f, "credential" | "home"));
+        Ok::<_, Error>(rekey && super::gateway::revoke_on(c, super::gateway::Keys::Bot(&b.id))?)
+    })
+    .map(|revoked| {
+        if revoked {
+            code.send_gateway_revokes(&o.id);
+        }
     })?;
     // A raised budget: turns held on it look again now (§7.4).
     if changed.contains(&"budget") {
         code.wake_held(&o.id)?;
+        // Its gateway keys' daily tokens follow its monthly budget.
+        if let Some(r) = super::gateway::running(&code, &o.id) {
+            let (code, owner_id) = (code.clone(), o.id.clone());
+            tokio::spawn(async move { super::gateway::sync_limits(&code, &owner_id, &r.host).await });
+        }
     }
     let bot = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {}", b.id)))?;
     if let Some(a) = &acting {
@@ -1284,16 +1296,15 @@ pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle))
     let b = bot_or_404(&code, &o, &handle)?;
     let actor = code.bot_actor(&caller);
     delete_bot(&code, &b, &actor)?;
-    // Its keys on the owner's model gateway go too (the host may need waking: not in the request).
-    let (code, bot, owner_id) = (code.clone(), b.id.clone(), b.owner_id.clone());
-    tokio::spawn(async move { super::gateway::revoke_keys(&code, &bot, &owner_id).await });
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Delete `b` for `actor` in one write: its sessions stop, its tokens go, its audit stays.
-pub(crate) fn delete_bot(code: &Code, b: &BotRow, actor: &str) -> Result<()> {
+/// Its keys on the owner's model gateway are revoked in the same write (sent to the gateway's host
+/// now, or as it next connects).
+pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()> {
     let o_id = b.owner_id.clone();
-    code.db.sql().write(|c| {
+    let revoked = code.db.sql().write(|c| {
         let t = now();
         c.execute(
             &format!("UPDATE bot_turns SET state = 'stopped', reason = 'bot_deleted', reason_text = 'Its bot was deleted.', resume_at = NULL, ended_at = ? WHERE state IN ({ACTIVE_TURNS}) AND session_id IN (SELECT id FROM bot_sessions WHERE bot_id = ?)"),
@@ -1312,9 +1323,13 @@ pub(crate) fn delete_bot(code: &Code, b: &BotRow, actor: &str) -> Result<()> {
         }
         c.execute("UPDATE bots SET reports_to = NULL WHERE reports_to = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
+        let revoked = super::gateway::revoke_on(c, super::gateway::Keys::Bot(&b.id))?;
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
-        Ok::<_, Error>(())
+        Ok::<_, Error>(revoked)
     })?;
+    if revoked {
+        code.send_gateway_revokes(&o_id);
+    }
     Ok(())
 }
 

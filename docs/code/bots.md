@@ -507,7 +507,7 @@ CREATE TABLE owner_bot_settings (
 | Setting | API field | Default | Who may change it | Where in the dashboard |
 | --- | --- | --- | --- | --- |
 | Default credential for the owner's bots | `default_credential`, `default_endpoint` | `auto`: an org with a pool uses `pool`; else an owner running a model gateway uses `gateway`; else an org uses `asker_plan` and a person `owner_plan` | owner admins (`Code::manages`) | Owner page → Settings → Bots → "How bots pay" ("Auto: the model gateway") |
-| Credential for unattended work | `unattended`, `unattended_endpoint` | `auto`: the pool, else the model gateway, else `default_endpoint`, else hold | owner admins | the same section, "When no one is waiting" |
+| Credential for unattended work | `unattended`, `unattended_endpoint` | `auto`: the pool, else the model gateway (an org's bot only with a monthly budget of its own), else `default_endpoint`, else hold | owner admins | the same section, "When no one is waiting" |
 | A key offered to an asker with no plan set up | `asker_fallback` | none | owner admins | the same section |
 | Whether the org has a pool at all | a `bot_pools` row exists | no pool | org admins | Settings → Bots → "Pool" → Create pool |
 | Who may use the pool | `bot_pools.pool_for` | `bots` | org admins | Pool → "Who can use it" |
@@ -601,8 +601,12 @@ CREATE TABLE bot_member_homes (
 
 Unattended turns (step 3) take the model gateway too: `unattended: auto` is the pool, else the
 gateway, else the default key. The gateway's accounts are the owner's, never an asker's, so this
-keeps "unattended work never runs on an asker's plan". A turn on the gateway is labelled "the model
-gateway", and its chip says "Model gateway".
+keeps "unattended work never runs on an asker's plan". On an org's gateway, `auto` takes it only
+for a bot with a monthly budget of its own (`budget.monthly_usd`): the org's paid accounts never
+run unattended unbounded unless an admin chose `unattended: gateway`. Without either the turn holds
+(`no_unattended`, "@rev has no monthly budget for work no one is waiting for on the model gateway.
+…"). A person's own bots on their own gateway take it as their default. A turn on the gateway is
+labelled "the model gateway", and its chip says "Model gateway".
 
 What's stored:
 
@@ -1123,18 +1127,45 @@ owner's: a person's bot runs on that person's, an org's on the org's. Once the h
   member uses the URL it already reaches the gateway by. Otherwise it's one of the plan's URLs,
   or, where neither reaches (a sandbox), a port the home forwards over the relay
   (`forward.listen`, target `gateway`, no endpoint). The relay lets those streams through for a
-  home holding a bot's key (`bot_gateway_keys`). This works whether or not the home is itself on
-  the gateway.
-- **The bot's own key.** There's one client per bot and home, named `@<handle>` and made by the
-  bot (`created_by` is its id, so the gateway popup's usage shows the bot, with its face). The
-  host mints it with `gateway.client.issue` and seals it straight to the home as an endpoint key
-  (`roll-endpoint:roll-gateway`).
+  home holding a bot's key (`bot_gateway_clients`). This works whether or not the home is itself
+  on the gateway.
+- **Whose limits.** A turn a person asked who doesn't manage the bot's owner (an org's member)
+  runs under the members' limits (`member_limits`, docs/code/gateway.md "Members' limits"), in
+  that person's day. Before anything is issued (§6.6, 12c), a bot model outside the members'
+  models is refused (`gateway_model`), and so is a day whose tokens they've used, counting their
+  own keys and the bots' keys for their turns as the host counts them (`gateway_limit`). The
+  gateway holds to both on every request as well. The owner's turns, its admins' turns and work
+  no one waits for run under the bot's own key and are bounded by the bot's budget.
+- **The bot's keys.** There's one client per bot, home and person whose limits it runs under
+  (`bot_gateway_clients`: `person` is `''` for the bot's own). Each is named `@<handle>` (or
+  `@<handle> for @<person>`) and made by the bot (`created_by` is its id, so the gateway popup's
+  usage shows the bot, with its face). The host mints it with `gateway.client.issue` for no
+  machine (a machine's own key on the gateway is never replaced) and seals it straight to the home
+  as an endpoint key (`roll-endpoint:roll-gateway`).
+  - **Their limits.** A member's key has the members' limits, its daily budget theirs:
+    `KeyLimits.person` puts its tokens in their day, with their own keys, while its usage stays
+    the bot's. The bot's own key has the members' models on an org's gateway, and, when the bot
+    has a monthly budget, daily tokens of `monthly_usd × 10,000,000` (what the month buys at the
+    cheapest listed token), counted across every key the bot made. Members' limits and the bot's
+    budget change them on the host as they change (`gateway::sync_limits`, with the members' keys
+    and at the host's next `hello`), and a turn reusing a key sets them first.
   - `bot.start {gateway: {base_url, client, sealed}}` carries the box once.
-  - The home keeps it in `agent.db` (`bot_gateway_keys`), and later turns name the client
-    alone.
-  - A home that lost it answers `NotFound`, and the next try issues another.
-  - The relay keeps only the client's id, and the key's hash beside the gateway's other keys.
-  - Deleting the bot revokes its keys.
+  - The home keeps it in `agent.db` (`bot_gateway_keys`, at most 64), and later turns name the
+    client alone. `bot.start` answers `bot_started {id, dropped}`, naming the keys it stopped
+    keeping to make room, and the relay revokes those.
+  - A home that doesn't have it, or can't open it (its seal key changed), answers `key_gone`: the
+    relay revokes it and the next try issues another. A key sealed to a seal key the home no
+    longer has is replaced before it's sent.
+  - The relay keeps the client's id, the seal key it went to, and the key's hash beside the
+    gateway's other keys.
+- **Ending them.** A key that stops being used is revoked like a person's: forgotten and marked
+  (`agent_gateway_keys.revoked_at`, `revoke_pending`) in the same write, sent to the gateway's
+  computer now, or with its next `hello` when it's away. That's deleting the bot; changing its
+  credential or home; its e-stop or the owner's; pausing it; a member who asked it leaving the
+  org (their keys); `key_gone`; and a key the home dropped.
+- **Money.** A gateway turn reserves its estimate like a key's, before anything is issued for it
+  (§7.4). The bot's month is the more of roll's turns and what the gateway counts for every key
+  the bot made (its agents' requests too). A turn's cost is recorded as the CLI reports it.
 - **The agents.** The turn's provider, and every agent it starts (§5.13, "Agents a bot
   starts"), run with the gateway as their endpoint and the bot's key, in place of the home's
   own endpoints and logins. They have no MCP server of their own. No provider login and no key
@@ -1497,6 +1528,7 @@ labelled "API keys only" (§6.8).
 | 12 | Pool unreachable | hold | `pool_unreachable` | §6.2 | [roll] |
 | 12a | `gateway` and the owner runs no gateway, or it can't be reached | hold | `no_gateway` / `gateway_unreachable` | "acme has no model gateway running. An admin can start it, or choose another way to pay in Settings → Bots." | [roll] |
 | 12b | `gateway` and it has no account for the bot's provider | hold | `gateway_no_account` | "Connect Claude to the model gateway: @rev runs on it, and it has no Claude account." | [roll] |
+| 12c | `gateway`, asked by a member, and the bot's model is outside the members' limits, or the member's day is used | refuse | `gateway_model` / `gateway_limit` | "@ana has used their 1000 tokens for today on acme's model gateway, so @rev can't run this for them until tomorrow (UTC)." | [roll] |
 | 13 | Home offline | hold | `home_offline` | §6.2 | [roll] |
 | 14 | Provider not signed in on the home (`AuthStatus::Missing`) | hold, and a `credential` request to the home's person | `signed_out` | "@rev's Claude sign-in on @ana's Mac has ended. @ana can sign in again from the machine card." | [roll] |
 | 15 | The model isn't on the home | refuse | `no_model` | "claude-opus-5-5 isn't available on @ana's Mac. Pick another model in @rev's settings." | [roll] |
@@ -1679,6 +1711,9 @@ On a person's own computer nothing changes: the person already trusts their own 
   `bot_reservations` row for the turn's estimate. That's the bot's last 10 turns' median, at
   least $0.50. The row is renewed while the turn runs, and it lapses at `expires_at` if the
   daemon goes away. The turn's real cost replaces it at the end.
+- **On the owner's model gateway** it's the same, before anything is issued for the turn (§6.1,
+  "Money"): the bot's month is the more of roll's count and the gateway's own for every key the
+  bot made, and its own key's daily tokens follow `monthly_usd`.
 - Budgets are checked in this order: the turn's goal (`work_plans.budget_usd`), the session
   (`budget.session_usd`), the bot's month (`budget.monthly_usd`), the owner's month
   (`owner_billing.monthly_cap_usd`, existing), and the pool's fallback (`bot_pools.monthly_usd`).

@@ -208,7 +208,6 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
                 mode(code, bot, t, repo, "asker_plan", &by, None, Some(&who))?
             }
             Some("endpoint") => mode(code, bot, t, repo, "endpoint", &by, choice["endpoint_id"].as_str().map(str::to_string), None)?,
-            Some("gateway") => mode(code, bot, t, repo, "gateway", &by, None, None)?,
             _ => mode(code, bot, t, repo, "owner_plan", &by, None, None)?,
         });
     }
@@ -219,8 +218,11 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
         if unattended_pool {
             return mode(code, bot, t, repo, "pool", by, None, None);
         }
-        // The owner's model gateway: its accounts are the owner's, never an asker's (§6.1).
-        if owner.unattended == "gateway" || (owner.unattended == "auto" && has_gateway(code, &bot.owner_id)) {
+        // The owner's model gateway: its accounts are the owner's, never an asker's (§6.1). `auto`
+        // takes it for an org's bot only with a monthly budget of the bot's own: the org's paid
+        // accounts never run unattended unbounded unless an admin chose the gateway for it.
+        let gateway = has_gateway(code, &bot.owner_id);
+        if owner.unattended == "gateway" || (owner.unattended == "auto" && gateway && unattended_bounded(code, bot)) {
             return mode(code, bot, t, repo, "gateway", by, None, None);
         }
         let endpoint = match owner.unattended.as_str() {
@@ -239,11 +241,16 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
             }
         }
         let credential = json!({ "mode": null, "decided_by": by, "label": "nothing set for unattended work", "provider": bot.provider, "endpoint_id": null, "plan_of": null, "pool_account": null });
-        return Ok(Decision::Hold {
-            credential: Some(credential),
-            reason: "no_unattended",
-            text: format!("No credential for work no one is waiting for. {} can set one in Settings → Bots.", code.fixer(&bot.owner_id, true)),
-        });
+        let text = match gateway && owner.unattended == "auto" {
+            true => format!(
+                "@{} has no monthly budget for work no one is waiting for on the model gateway. {} can set one in @{} → Budget, or choose the gateway for unattended work in Settings → Bots.",
+                bot.handle,
+                code.fixer(&bot.owner_id, true),
+                bot.handle
+            ),
+            false => format!("No credential for work no one is waiting for. {} can set one in Settings → Bots.", code.fixer(&bot.owner_id, true)),
+        };
+        return Ok(Decision::Hold { credential: Some(credential), reason: "no_unattended", text });
     }
     // 4. A personal bot asked by someone else: `teammates` decides.
     if let (Some(p), Some(a)) = (person_of_bot, asker)
@@ -269,6 +276,14 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
     // 5. and 6. The bot's override, else the owner's default.
     let (m, by, e) = attended_choice(code, bot, &owner);
     mode(code, bot, t, repo, m, by, e, asker)
+}
+
+/// Whether `auto` runs a bot's unattended work on its owner's gateway (§3.4, step 3): a person's
+/// own bot on their own gateway, or a bot with a monthly budget set (the turn's reservation holds
+/// to it, and the bot's key's daily tokens follow it).
+fn unattended_bounded(code: &Code, bot: &BotRow) -> bool {
+    let person = code.db.owner_by_id(&bot.owner_id).ok().flatten().is_some_and(|o| o.kind != OwnerKind::Org);
+    person || super::parse_json(&bot.budget, json!({}))["monthly_usd"].as_f64().is_some_and(|u| u > 0.0)
 }
 
 /// Steps 5 and 6: the bot's own `credential`, else the owner's `default_credential` (`auto`

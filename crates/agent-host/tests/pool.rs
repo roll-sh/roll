@@ -342,7 +342,7 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
     let mut wrong = pool.clone();
     wrong.client = "mch_other".into();
     assert!(matches!(w.run(start(wrong)).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
-    assert!(matches!(w.run(start(pool)).await, Reply::Created { .. }));
+    assert!(matches!(w.run(start(pool)).await, Reply::BotStarted { .. }));
     let session = claude.session(0).await;
     let cfg = session.config.provider.clone().expect("the turn's own provider config");
     let env: std::collections::BTreeMap<_, _> = cfg.env.iter().cloned().collect();

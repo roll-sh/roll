@@ -1531,7 +1531,7 @@ async fn a_leads_turn_gets_no_checkout() {
         private_to: None,
     };
     assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
-    let Reply::Created { id } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
+    let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
     let t = w.wait_thread(&ThreadId(id), |_| true).await;
     assert!(t.worktree.is_none(), "{t:?}");
     let cwd = Path::new(&t.cwd);

@@ -1070,25 +1070,37 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             }
         }
     }
-    // On the owner's model gateway (§6.1): its host now, an account for the bot's provider, and the
-    // bot's own key on this home.
+    // Caps (§7.5), then money on a key or the gateway reserved in the write that checks the
+    // budgets (§7.4): before anything is issued for the turn. The gateway's own count of the bot's
+    // month goes in with roll's.
+    if let Some(text) = super::limits::cap(code, &bot, &t).map_err(retry)? {
+        return refused(code, &t, "cap", text);
+    }
+    let on_gateway = credential["mode"] == "gateway";
+    let gateway_month = if on_gateway { super::gateway::month_usd(code, &bot).await } else { None };
+    if let Some(text) = super::limits::reserve(code, &bot, &t, &credential, gateway_month).map_err(retry)? {
+        code.hold_turn(&t, &s, "budget", &text).map_err(retry)?;
+        return Ok(StepOutcome::Wait { after: BUDGET_RETRY });
+    }
+    // On the owner's model gateway (§6.1): a member who asked runs it under the members' limits
+    // and in their own day; then its host now, an account for the bot's provider, and the bot's
+    // key for them on this home.
     let mut gateway = None;
-    if credential["mode"] == "gateway" {
-        match super::gateway::dispatch(code, &bot, &t.id, &m).await.map_err(retry)? {
+    if on_gateway {
+        let person = super::gateway::limited_asker(code, &bot, &t).map_err(retry)?;
+        if let Some(p) = &person
+            && let Some((reason, text)) = super::gateway::over_member_limits(code, &bot, p).await.map_err(retry)?
+        {
+            return refused(code, &t, reason, text);
+        }
+        match super::gateway::dispatch(code, &bot, &t.id, &m, person.as_deref().unwrap_or_default()).await.map_err(retry)? {
             super::gateway::OnGateway::Run(g) => gateway = Some(g),
             super::gateway::OnGateway::Hold { reason, text, after } => {
                 code.hold_turn(&t, &s, reason, &text).map_err(retry)?;
                 return Ok(StepOutcome::Wait { after });
             }
+            super::gateway::OnGateway::Again(after) => return Ok(StepOutcome::Wait { after }),
         }
-    }
-    // Caps (§7.5), then money on a key reserved in the write that checks the budgets (§7.4).
-    if let Some(text) = super::limits::cap(code, &bot, &t).map_err(retry)? {
-        return refused(code, &t, "cap", text);
-    }
-    if let Some(text) = super::limits::reserve(code, &bot, &t, &credential).map_err(retry)? {
-        code.hold_turn(&t, &s, "budget", &text).map_err(retry)?;
-        return Ok(StepOutcome::Wait { after: BUDGET_RETRY });
     }
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
@@ -1165,7 +1177,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         None => format!("@{} in {}", bot.handle, repo.full_name()),
     };
     let api = code.config.api_url.trim_end_matches('/');
-    let reused_key = gateway.as_ref().is_some_and(|g| g.sealed.is_none());
+    let gateway_client = gateway.as_ref().map(|g| g.client.clone());
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
@@ -1186,10 +1198,16 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, None).await {
         Reply::Created { id } => id,
+        // The gateway's keys it dropped to make room for this one are revoked.
+        Reply::BotStarted { id, dropped } => {
+            super::gateway::dropped(code, &bot.owner_id, &m.id, &dropped);
+            id
+        }
         Reply::Error(e) if matches!(e.code, ErrorCode::MachineOffline | ErrorCode::Timeout | ErrorCode::Internal) => return Err(StepOutcome::Retry(e.message)),
-        // The home no longer keeps the bot's key on the gateway: the next try issues another.
-        Reply::Error(e) if reused_key && e.code == ErrorCode::NotFound => {
-            super::gateway::forget_key(code, &bot, &m.id).map_err(retry)?;
+        // The home no longer has the bot's key on the gateway, or can't open it: it's revoked, and
+        // the next try issues another.
+        Reply::Error(e) if e.code == ErrorCode::KeyGone && gateway_client.is_some() => {
+            super::gateway::forget_key(code, &bot, &m.id, gateway_client.as_deref().unwrap_or_default()).map_err(retry)?;
             return Err(StepOutcome::Retry(e.message));
         }
         Reply::Error(e) => return failed(code, &t, "home_refused", format!("@{}'s home refused the turn: {}", bot.handle, e.message)),

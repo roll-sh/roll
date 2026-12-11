@@ -407,7 +407,7 @@ fn record_failure(code: &Code, owner_id: &str, machine: &str, url: &str, provide
     }
     match code_ {
         ErrorCode::Invalid => Error::Invalid(why),
-        ErrorCode::NotFound | ErrorCode::Conflict => Error::Conflict(why),
+        ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::KeyGone => Error::Conflict(why),
         ErrorCode::MachineOffline | ErrorCode::Timeout => Error::Unavailable(why),
         ErrorCode::Provider | ErrorCode::Internal => Error::Unprocessable(why),
     }
@@ -538,7 +538,7 @@ pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
 
 /// The host's revoke of `client`: done, it's no longer pending; else it's sent again as the host
 /// next connects. Whether the host has it revoked now.
-pub(super) async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, client: &str, by: &str) -> bool {
+pub(crate) async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, client: &str, by: &str) -> bool {
     let revoke = Command::GatewayClientRevoke { client: client.to_string() };
     let done = match code.machine_command(host, format!("gw-revoke-{client}-{}", super::api::random_hex(6)), by.to_string(), revoke, None).await {
         Reply::Ok => true,
@@ -560,7 +560,7 @@ pub(super) async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, 
     done
 }
 
-pub(super) fn pending_revocations(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<String>> {
+pub(crate) fn pending_revocations(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<String>> {
     db.query("SELECT DISTINCT client_id FROM agent_gateway_keys WHERE owner_id = ? AND revoke_pending = 1", [owner_id], |r| r.get(0))
 }
 
@@ -1024,7 +1024,7 @@ pub(super) fn command_error(who: &str, reply: Reply) -> Error {
             let why = format!("{who}: {}", e.message);
             match e.code {
                 ErrorCode::Invalid => Error::Invalid(why),
-                ErrorCode::NotFound | ErrorCode::Conflict => Error::Conflict(why),
+                ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::KeyGone => Error::Conflict(why),
                 ErrorCode::MachineOffline | ErrorCode::Timeout => Error::Unavailable(why),
                 ErrorCode::Provider | ErrorCode::Internal => Error::Unprocessable(why),
             }
