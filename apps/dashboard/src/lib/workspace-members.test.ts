@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GroupRole, Member, Role } from "./workspace-api";
-import { controlsFor, describeEnvironments, developerReach, grantable, groupControlsFor, groupGrantable, parseEnvironments } from "./workspace-members";
+import { controlsFor, describeEnvironments, developerReach, grantable, groupControlsFor, groupGrantable, parseEnvironments, toggleEnvironment } from "./workspace-members";
 
 const member = (user: string, role: Role): Member => ({ project: "prj_a", user, handle: user.slice(4), role, environments: null, added_by: "usr_ada", added_at: 0 });
 
@@ -39,6 +39,9 @@ describe("the members page offers what each role may do", () => {
   it("reads environments as the server takes them", () => {
     expect(parseEnvironments(" staging, production ,")).toEqual(["staging", "production"]);
     expect(parseEnvironments("  ")).toBeNull();
+    // Picking one adds it; picking it again takes it out; a typed pattern stays.
+    expect(toggleEnvironment("pv-*", "staging")).toBe("pv-*, staging");
+    expect(toggleEnvironment("pv-*, staging", "staging")).toBe("pv-*");
     expect(describeEnvironments({ role: "developer", environments: null })).toBe("unprotected");
     expect(describeEnvironments({ role: "developer", environments: ["production"] })).toBe("production");
     expect(describeEnvironments({ role: "admin", environments: null })).toBe("all");
