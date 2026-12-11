@@ -284,9 +284,17 @@ pub(crate) async fn undo(State(code): S, caller: Caller, Path((owner, handle, id
         }
         "bot.paused" | "bot.resumed" => {
             let state = if kind == "bot.paused" { "active" } else { "paused" };
-            code.db.sql().execute("UPDATE bots SET state = ?, updated_at = ? WHERE id = ?", params![state, now(), target])?;
+            code.db.sql().write(|c| -> code_sql::Result<()> {
+                c.execute("UPDATE bots SET state = ?, updated_at = ? WHERE id = ?", params![state, now(), target])?;
+                if state != "active" {
+                    super::gateway::revoke_on(c, super::gateway::Keys::Bot(&target))?;
+                }
+                Ok(())
+            })?;
             if state == "active" {
                 code.wake_held(&o.id)?;
+            } else {
+                code.send_gateway_revokes(&o.id);
             }
         }
         "routine.created" | "routine.updated" => super::schedules::undo(&code, &kind, &target, &undo)?,

@@ -562,6 +562,14 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_machines", "size", "INTEGER NOT NULL DEFAULT 0"),
     // Agents databases from before machines had a colour and a kind.
     ("agent_machines", "appearance", "TEXT"),
+    // Agents databases from before temporary machines (docs/code/agents.md, "Roles"): the
+    // lifetime (MachineLifetime JSON), when it was last used, the end its owner was warned of,
+    // why it waits past it, and when its expiry was claimed.
+    ("agent_machines", "lifetime", "TEXT"),
+    ("agent_machines", "used_at", "INTEGER"),
+    ("agent_machines", "expiry_warned", "INTEGER"),
+    ("agent_machines", "expiry_waiting", "TEXT"),
+    ("agent_machines", "expired_at", "INTEGER"),
     // Sandboxes from before they slept when idle.
     ("agent_sandboxes", "last_active_at", "INTEGER"),
     // Sandboxes from before they recorded who copied a secrets environment into them.
@@ -671,6 +679,7 @@ impl Db {
             crate::inbox::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
+            crate::bots::gateway::SCHEMA,
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,

@@ -1008,7 +1008,11 @@ that person could (docs/code/bots.md §4.4: "a bot's turn" below).
 
 ```
 Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
+            | {kind: "role", role, id /* the machine with it now, or null */, label /* "The Management machine (ada-mbp)" */}
 HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size? /* one of the server's sandbox sizes; none: its first */}
+            | {kind: "role", role /* a machine role (docs/code/agents.md, "Roles"): each turn runs on the machine with it then */}
+            A bot made with no home gets {kind: "role", role: "management"} when one of the owner's machines has that role;
+            GET …/bots/options lists that home first.
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
 BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
                goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
@@ -1711,18 +1715,25 @@ POST /v1/code/agents/{owner}/login/deny {user_code} → 204
 GET    /v1/code/agents/{owner}/machines → [Machine]   oldest first; owner's tokens (agents too), else 404
 POST   /v1/code/agents/{owner}/machines {name?} → 201 {machine: Machine, token /* rlm_…, shown once */}
        ("Add machine", sandboxes); 422 past 200 machines
-PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?} → Machine
-       renames it or changes how it shows (Machine.appearance): at least one key, each one there
-       changes that field; `color` is an IdentityColor (slate | violet | purple | pink | rose |
-       teal | cyan | green), `kind` a MachineKind (laptop | desktop | server | cloud | container),
-       `null` clears either (the dashboard then makes a colour from the id, a kind from the OS);
-       none of the three, an empty name or an unknown colour or kind → 400
+PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?, role?, tags?, temporary?} → Machine
+       renames it, changes how it shows (Machine.appearance) or marks it (docs/code/agents.md, "Roles"):
+       at least one key, each one there changes that field; `color` is a MachineColor (blue | sky |
+       teal | green | lime | yellow | red | pink | violet | slate; the old cyan, rose and purple read
+       as sky, red and violet), `kind` a MachineKind (laptop | desktop | server | cloud | container),
+       `role` management | gateway | development | checks | temporary or 1 to 32 characters of the
+       owner's own on one line, `tags` up to 16 of up to 32 characters (trimmed, each once in any
+       case), `temporary` a MachineLifetime ({idle_hours: 1…8784} | {at: ms in the future}); `null`
+       clears any (the dashboard then makes a colour from the id, a kind from the OS; `temporary:
+       null` is Keep). None of them, an empty name or an unknown colour, kind, role, tag or lifetime
+       → 400; changing the lifetime of a machine that already expired → 409
 DELETE /v1/code/agents/{owner}/machines/{machine} → 204: the token stops working, the live link closes now
        (close code 4401), the machine's mirrored records are dropped, and streams get machine_removed.
        POST, PATCH and DELETE need Code::manages: 401 anonymous, 403 agent tokens and other owners.
 
 Machine = {id, name, online: bool /* its link is up */, info?: MachineInfo /* from its last hello */,
-           sandbox?: SandboxInfo, created_at, last_seen?}
+           sandbox?: SandboxInfo, appearance: {color?, kind?, role?, tags?},
+           temporary?: {lifetime: MachineLifetime, expires_at /* ms */, waiting? /* why it hasn't gone: "it hosts
+           the model gateway", "a thread is running on it" */}, created_at, last_seen?}
            A name is trimmed, one line, 1–64 characters.
 
 GET /v1/code/agents/{owner}/state?threads=thr_a,thr_b → State {cursor, machines: [Machine], entities: [Mirrored]}
@@ -2052,7 +2063,8 @@ GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest fir
        Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
-       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
+       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */,
+       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),

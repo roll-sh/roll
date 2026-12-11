@@ -1705,17 +1705,18 @@ async fn a_comments_life_reaches_webhooks() {
     let got = rx.wait("comment", |g| g.body["data"]["comment"]["id"] == cid.as_str()).await;
     assert_eq!(got.body["data"], json!({ "action": "created", "comment": c, "subject": c["subject"] }));
     assert_eq!(c["acks"][0]["handle"], "rev", "{c}");
-    let tracking = rx.wait("comment", |g| g.body["data"]["comment"]["tracking"] == true).await;
+    // The bot's tracking comment as made; its own edits (a turn that can't start) can come first.
+    let tracking = rx.wait("comment", |g| g.body["data"]["comment"]["tracking"] == true && g.body["data"]["action"] == "created").await;
     assert_eq!(tracking.body["data"]["comment"]["author"], json!({ "kind": "bot", "bot": c["acks"][0]["bot"], "handle": "rev", "owner": "ada" }));
     assert_eq!(tracking.body["data"]["comment"]["body"], "Queued.");
 
     let (s, e) = signed_in(&a, &ada, "PATCH", &format!("{path}/{cid}"), Some(json!({ "body": "never mind" }))).await;
     assert_eq!(s, StatusCode::OK, "{e}");
-    let got = rx.wait("comment", |g| g.body["data"]["action"] == "edited").await;
+    let got = rx.wait("comment", |g| g.body["data"]["action"] == "edited" && g.body["data"]["comment"]["id"] == cid.as_str()).await;
     assert_eq!(got.body["data"]["comment"], e);
     let (s, _) = signed_in(&a, &ada, "DELETE", &format!("{path}/{cid}"), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    let got = rx.wait("comment", |g| g.body["data"]["action"] == "deleted").await;
+    let got = rx.wait("comment", |g| g.body["data"]["action"] == "deleted" && g.body["data"]["comment"]["id"] == cid.as_str()).await;
     assert_eq!((got.body["data"]["comment"]["id"].as_str(), got.body["data"]["comment"]["body"].as_str()), (Some(cid.as_str()), Some("")));
     let (_, list) = signed_in(&a, &ada, "GET", &path, None).await;
     assert_eq!(list.as_array().map(Vec::len), Some(1), "the bot's tracking comment stays: {list}");

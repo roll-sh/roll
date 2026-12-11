@@ -1,7 +1,7 @@
 import { ArrowUpRight, CircleAlert, CornerDownRight, FolderGit2, FolderPlus, GitBranch, GitFork, GitPullRequest, LogIn, MoreHorizontal, Plus, RefreshCw, Settings2, SquareTerminal } from "lucide-react";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useToolsArmed } from "./card-tools";
-import { coming, isBusy, isRunning, machineState, osName, reachable, type IdentityColor, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
+import { coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import { hideAgents, setAgentsView } from "@/lib/agents-surface";
@@ -18,7 +18,8 @@ import { ago, DeliveredText, modelName, providerName, shortPath, StatusDot, Thre
 import { orchestration, OrchestratorChip, StatusPill, threadDone, threadPill } from "./thread-status";
 import { useCanvasFolds } from "./canvas-folds";
 import { MachineIcon, ProjectIcon, tint as tintStyle } from "./identity";
-import { machineColor, projectColor } from "@/lib/agents-identity";
+import { LifetimeLine, RoleChip } from "./machine-role";
+import { machineTint, projectColor, type Tint } from "@/lib/agents-identity";
 import { useAgents } from "./use-agents";
 import { MoreProjects } from "./machine-projects";
 import { useMachineActions } from "./machine-actions";
@@ -62,7 +63,7 @@ export function Card({
   /** A fixed height (a thread's card: every cell of a grid the same, rows aligned). */
   height?: number;
   tone?: "busy" | "waiting" | "error" | "muted" | "offline";
-  tint?: IdentityColor;
+  tint?: Tint;
   edge?: boolean;
   children: ReactNode;
   className?: string;
@@ -211,11 +212,13 @@ export function MachineNode({ machine }: { machine: Machine }) {
       focus(`x:${r.id}`);
     });
   return (
-    <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineColor(machine)} label={`Machine ${machine.name}`}>
+    <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineTint(machine)} label={`Machine ${machine.name}`}>
       <MachinePort machine={machine} />
       <TintedHeader>
         <MachineIcon machine={machine} tile className="size-6" />
-        <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
+        <span data-title className="min-w-0 flex-auto truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
+        {/* Its role gives way before its name does. */}
+        <RoleChip machine={machine} className="shrink-[4]" />
         <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
           <StatusDot status={machine.online ? "online" : "offline"} />
           <span className={coming(state) ? "shimmer" : ""}>{state}</span>
@@ -259,6 +262,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
           </p>
         )}
         {sandbox && <SandboxPanel machine={machine} />}
+        <LifetimeLine machine={machine} />
         {setup ? (
           // No provider, or none logged in: an agent can't run here yet; say what to do next.
           <ProviderSetup machine={machine} />
