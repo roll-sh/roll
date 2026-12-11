@@ -1887,10 +1887,11 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
-/// Views are roll previews' plumbing for its flows runs (in process, as the operator): no grant,
-/// token or person makes one.
+/// Views are roll previews' plumbing for its flows runs (in process, as the operator): no grant
+/// or token makes one, and of people only an admin, who acts as the operator.
 fn only_operator(apps: &Apps, ext: &Extensions) -> Result<(), Error> {
-    let operator = roll_auth::Grant::on(ext).is_none() && ext.get::<roll_auth::SignedIn>().is_none() && (roll_auth::Operator::on(ext) || apps.cfg.open);
+    let person_ok = ext.get::<roll_auth::SignedIn>().is_none_or(|s| s.admin);
+    let operator = roll_auth::Grant::on(ext).is_none() && person_ok && (roll_auth::Operator::on(ext) || apps.cfg.open);
     if !operator {
         return Err(Error::Forbidden("views are roll previews' (the operator's), for its flows runs".into()));
     }
