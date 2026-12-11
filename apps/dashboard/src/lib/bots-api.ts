@@ -973,6 +973,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     mentionable: (repo: string, q: string) => list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`),
     /** Set or clear an issue's delegate (a bot's id); the person stays its assignee. */
     delegate: (work: string, bot: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { delegate: bot }),
+    /** Set or clear the person who answers for an issue (a name that can read the repo); the delegate stays. */
+    assign: (work: string, person: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { assignee: person }),
 
     // ── the app (§8.1, §8.2, §8.4) ──
 

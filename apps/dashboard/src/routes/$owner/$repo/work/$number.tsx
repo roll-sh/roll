@@ -121,6 +121,8 @@ function IssuePage() {
               delegate={w.delegate ?? null}
               sessions={sessions}
               writer={writer && bots}
+              canAssign={writer}
+              me={handle}
               onChanged={() => {
                 conv.refresh();
                 void router.invalidate();
