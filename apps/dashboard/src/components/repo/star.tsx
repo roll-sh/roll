@@ -1,3 +1,5 @@
+import { noticeFailed } from "@/lib/notice";
+import { useSigninHref } from "@/lib/signin-href";
 import { Star } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
@@ -18,6 +20,7 @@ export function StarMark({ on, className = "size-3.5" }: { on: boolean; classNam
  */
 export function StarButton({ repo }: { repo: Repo }) {
   const viewer = useViewer();
+  const signin = useSigninHref();
   const [star, setStar] = useState({ on: repo.viewer_starred ?? false, count: repo.stars_count ?? 0 });
   // The page is read again as the viewer once the browser knows them: that answer says whether they starred it.
   useEffect(() => setStar({ on: repo.viewer_starred ?? false, count: repo.stars_count ?? 0 }), [repo.viewer_starred, repo.stars_count]);
@@ -32,7 +35,7 @@ export function StarButton({ repo }: { repo: Repo }) {
   );
   if (viewer.status === "anonymous") {
     return (
-      <Link href="/signin" className={BUTTON}>
+      <Link href={signin} className={BUTTON}>
         {inside}
       </Link>
     );
@@ -42,8 +45,9 @@ export function StarButton({ repo }: { repo: Repo }) {
     setStar({ on: !was.on, count: Math.max(0, was.count + (was.on ? -1 : 1)) });
     try {
       await (was.on ? codeApi.unstar(repo.full_name) : codeApi.star(repo.full_name));
-    } catch {
+    } catch (e) {
       setStar(was);
+      noticeFailed(was.on ? `Couldn't unstar ${repo.full_name}` : `Couldn't star ${repo.full_name}`, e);
     }
   };
   return (
