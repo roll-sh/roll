@@ -283,6 +283,8 @@ export function JobsTab({ service, env, runner, cron = false, schedules, states 
 function ScheduledRuns({ service, env, runner }: { service: string; env: string; runner: Runner }) {
   const [runs, setRuns] = useState<CronRun[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  // The newest 10, then every run the page read.
+  const [allRuns, setAllRuns] = useState(false);
   const [lines, setLines] = useState<LogLine[]>([]);
   const visible = usePageVisible();
   const [failed, setFailed] = useState<string | null>(null);
@@ -350,7 +352,7 @@ function ScheduledRuns({ service, env, runner }: { service: string; env: string;
       ) : (
         <>
           <ul className="divide-y divide-line">
-            {runs.slice(0, 10).map((r) => (
+            {(allRuns ? runs : runs.slice(0, 10)).map((r) => (
               <li key={r.id}>
                 <button
                   type="button"
@@ -368,6 +370,11 @@ function ScheduledRuns({ service, env, runner }: { service: string; env: string;
               </li>
             ))}
           </ul>
+          {runs.length > 10 && (
+            <button type="button" onClick={() => setAllRuns((a) => !a)} className="w-full border-t border-line px-5 py-2 text-left text-[12.5px] text-muted transition-colors hover:bg-fg/[0.03] hover:text-fg">
+              {allRuns ? "Show the newest 10" : `Show all ${runs.length}`}
+            </button>
+          )}
           {open && <LogView lines={lines} empty={<span className="text-muted">No output from this run.</span>} className="h-[320px] border-t border-line" />}
         </>
       )}

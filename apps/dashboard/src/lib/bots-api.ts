@@ -1016,7 +1016,11 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */
-    botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
+    /** Its work, newest first, 50 a page: `before` is the last row's `updated_at`. */
+    botSessions: (owner: string, handle: string, open = false, before?: number) => {
+      const q = [open ? "open=1" : "", before != null ? `before=${before}` : ""].filter(Boolean).join("&");
+      return list<SessionSummary>(`${botBase(owner, handle)}/sessions${q ? `?${q}` : ""}`);
+    },
     /** A session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
     /** The caller's one chat with it: the newest `limit` turns before the turn `before` (its `seq`). */

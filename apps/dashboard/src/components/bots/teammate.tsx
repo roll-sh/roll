@@ -594,11 +594,30 @@ function WorkLine({ bot: b }: { bot: BotRow }) {
 function WorkList({ bot: b }: { bot: BotRow }) {
   const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
   const now = useNow(true, Math.floor(Date.now() / 1000));
+  // Pages past the first 50, asked for with Older; `end` once a page brings nothing new.
+  const [older, setOlder] = useState<{ rows: SessionSummary[]; end: boolean; busy: boolean; error: string | null }>({ rows: [], end: false, busy: false, error: null });
+  useEffect(() => setOlder({ rows: [], end: false, busy: false, error: null }), [b.owner, b.handle]);
   if (list.status === "loading") return <Rows n={4} className="pt-3" />;
   if (list.status === "error") return <Failed what="its work" error={list.error} onRetry={() => void list.reload()} />;
-  const rows = (list.status === "ready" ? (list.data ?? []) : []).filter((s) => s.subject.kind !== "chat");
+  const first = list.status === "ready" ? (list.data ?? []) : [];
+  const seen = new Set(first.map((s) => s.id));
+  const all = [...first, ...older.rows.filter((s) => !seen.has(s.id))];
+  const rows = all.filter((s) => s.subject.kind !== "chat");
+  const more = first.length >= 50 && !older.end;
+  const loadOlder = async () => {
+    const last = all.at(-1);
+    if (!last) return;
+    setOlder((o) => ({ ...o, busy: true, error: null }));
+    try {
+      const page = (await viewerBots.botSessions(b.owner, b.handle, false, last.updated_at)) ?? [];
+      setOlder((o) => ({ rows: [...o.rows, ...page], end: page.length === 0, busy: false, error: null }));
+    } catch (e) {
+      setOlder((o) => ({ ...o, busy: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+  };
   if (!rows.length) return <p className="py-10 text-center text-[13px] text-muted">No work on issues or pull requests yet. Mention @{b.handle} on one, or hand it an issue.</p>;
   return (
+    <>
     <ul className="space-y-px py-3">
       {rows.map((s) => {
         const line = sessionLine(s, now);
@@ -616,5 +635,14 @@ function WorkList({ bot: b }: { bot: BotRow }) {
         );
       })}
     </ul>
+    {more && (
+      <div className="flex items-center gap-3 pb-3">
+        <button type="button" disabled={older.busy} onClick={() => void loadOlder()} className="h-7 rounded-md border border-line-2 px-2.5 text-[12.5px] text-muted transition-colors hover:bg-fg/[0.04] hover:text-fg disabled:opacity-40">
+          {older.busy ? "Loading…" : "Older"}
+        </button>
+        {older.error && <span className="text-[12px] text-danger">{older.error}</span>}
+      </div>
+    )}
+    </>
   );
 }
