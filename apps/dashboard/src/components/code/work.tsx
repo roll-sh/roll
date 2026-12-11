@@ -1,9 +1,10 @@
-import { Bot, GitPullRequest, Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Bot, FileText, GitPullRequest, Plus, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { FIND_FROM, found } from "@/lib/find";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
+import { loadIssueTemplates, type IssueTemplate } from "@/lib/issue-templates";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Connecting, input, panel, primary } from "../ui";
 import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
@@ -29,6 +30,15 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
   const [showClosed, setShowClosed] = useState(false);
   const [version, setVersion] = useState(0);
   const now = useNow();
+  // The repo's issue templates, read once the New issue button is near (hover, focus or a click).
+  const [templates, setTemplates] = useState<{ repo: string; list: IssueTemplate[] } | null>(null);
+  const asked = useRef<string | null>(null);
+  const readTemplates = () => {
+    if (asked.current === repo.full_name || !repo.default_branch) return;
+    const name = (asked.current = repo.full_name);
+    loadIssueTemplates(name, repo.default_branch).then((list) => setTemplates({ repo: name, list }));
+  };
+  const repoTemplates = !repo.default_branch ? [] : templates?.repo === repo.full_name ? templates.list : undefined;
 
   useEffect(() => {
     let alive = true;
@@ -62,7 +72,15 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           expired lease puts the issue back.{" "}
           {repo.remote && HOSTS[repo.remote.kind]?.issues && `Issues on ${remoteHost(repo.remote)} sync in both directions.`}
         </p>
-        <button onClick={() => setCreating((c) => !c)} className={primary}>
+        <button
+          onClick={() => {
+            readTemplates();
+            setCreating((c) => !c);
+          }}
+          onPointerEnter={readTemplates}
+          onFocus={readTemplates}
+          className={primary}
+        >
           <Plus className="size-3.5" /> New issue
         </button>
       </div>
@@ -70,6 +88,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
       {creating && (
         <NewWork
           known={[...new Set((items ?? []).flatMap((i) => i.labels))].sort()}
+          templates={repoTemplates}
           busy={busy === "work-create"}
           onCancel={() => setCreating(false)}
           onCreate={async (body) => {
@@ -224,12 +243,15 @@ function WorkCard({
 
 function NewWork({
   known,
+  templates,
   busy,
   onCreate,
   onCancel,
 }: {
   /** Labels the repo's work items carry now (picked first; a new one is typed). */
   known: string[];
+  /** The repo's issue templates (undefined while they're read): one fills the form, several are offered first. */
+  templates: IssueTemplate[] | undefined;
   busy: boolean;
   onCreate: (body: { title: string; body: string; labels: string[]; priority: number }) => void;
   onCancel: () => void;
@@ -238,6 +260,58 @@ function NewWork({
   const [body, setBody] = useState("");
   const [labels, setLabels] = useState<string[]>([]);
   const [priority, setPriority] = useState(2);
+  // The template the form started from ("blank": none); typing keeps what's there when templates arrive late.
+  const [from, setFrom] = useState<IssueTemplate | "blank" | null>(null);
+  const [touched, setTouched] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const start = (t: IssueTemplate | "blank") => {
+    setFrom(t);
+    setTitle(t === "blank" ? "" : t.title);
+    setBody(t === "blank" ? "" : t.body);
+    setLabels(t === "blank" ? [] : t.labels);
+    // The caret after a template's title prefix ("[Bug]: "), ready to type.
+    requestAnimationFrame(() => {
+      const el = titleRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+  useEffect(() => {
+    if (from || touched || !templates) return;
+    if (templates.length === 1) start(templates[0]);
+    else if (templates.length === 0) setFrom("blank");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [templates]);
+  const choosing = !from && !touched && templates !== undefined && templates.length > 1;
+
+  if (choosing) {
+    return (
+      <div className={`${panel} rise p-2`}>
+        <p className="px-3 pt-2 pb-1.5 text-[12px] text-muted">Start from one of the repo's templates</p>
+        <ul>
+          {[...templates, "blank" as const].map((t) => (
+            <li key={t === "blank" ? "" : t.path}>
+              <button type="button" onClick={() => start(t)} className="flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-fg/[0.04]">
+                <span className="text-[13px] text-fg">{t === "blank" ? "Blank issue" : t.name}</span>
+                <span className="text-[12px] text-muted">{t === "blank" ? "Start with an empty title and description" : t.about || t.path}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        <div className="px-3 pt-1 pb-2">
+          <button type="button" onClick={onCancel} className={btn}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const edit = <T,>(set: (v: T) => void) => (v: T) => {
+    setTouched(true);
+    set(v);
+  };
   return (
     <form
       className={`${panel} rise space-y-3 p-5`}
@@ -252,23 +326,35 @@ function NewWork({
         });
       }}
     >
+      {from && from !== "blank" && (
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
+          <FileText className="size-3.5" strokeWidth={1.5} />
+          <span title={from.path}>{from.name}</span>
+          {!touched && (
+            <button type="button" onClick={() => (templates && templates.length > 1 ? setFrom(null) : start("blank"))} className="rounded px-1 text-accent hover:underline">
+              {templates && templates.length > 1 ? "Choose another" : "Start blank"}
+            </button>
+          )}
+        </p>
+      )}
       <input
+        ref={titleRef}
         autoFocus
         value={title}
-        onChange={(e) => setTitle(e.target.value)}
+        onChange={(e) => edit(setTitle)(e.target.value)}
         placeholder="What needs doing?"
         className={`${input} w-full`}
       />
       <textarea
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => edit(setBody)(e.target.value)}
         placeholder="Context for the agent: acceptance criteria, files, links…"
         rows={4}
         className={`${input} w-full resize-y`}
       />
       <div className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <Field label="Labels" hint="agents can claim by label; type a new one to add it">
-          <Picker label="Labels" multiple value={labels} onChange={setLabels} options={known.map((l) => ({ id: l, label: l, icon: "label" }))} custom placeholder="bug, frontend" recents="code/work-labels" />
+          <Picker label="Labels" multiple value={labels} onChange={edit(setLabels)} options={[...new Set([...known, ...labels])].map((l) => ({ id: l, label: l, icon: "label" }))} custom placeholder="bug, frontend" recents="code/work-labels" />
         </Field>
         <Field label="Priority">
           <select value={priority} onChange={(e) => setPriority(Number(e.target.value))} className={`${input} w-full`}>
