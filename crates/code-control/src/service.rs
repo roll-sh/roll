@@ -954,6 +954,7 @@ impl Code {
                 branch,
                 trusted,
                 draft,
+                opened_by: crate::inbox::person(self, caller)?.as_deref(),
             },
         )?;
         if let Some(mut wi) = work

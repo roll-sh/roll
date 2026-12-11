@@ -25,7 +25,8 @@ type S = State<Arc<Code>>;
 
 pub(crate) const SCHEMA: &str = r#"
 -- A person's inbox: one row per person (`owner_id`, a user owner) per pull request or issue
--- (`subject_kind` 'change' or 'work'). `reason`: mention | reply | assigned. `actor`: the owner or
+-- (`subject_kind` 'change' or 'work'). `reason`: mention | reply | assigned, or a change's outcome
+-- for whoever opened it: landed | closed | failed (`actor` 'roll'). `actor`: the owner or
 -- bot whose act wrote it; `comment_id` the comment it was, if one. `updated_at` in unix
 -- milliseconds (rows a second apart in the order they came, and an exact page cursor); `read_at` and
 -- `done_at` in unix seconds.
@@ -120,6 +121,16 @@ pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, autho
     Ok(())
 }
 
+/// How a change ended, for the person who opened it (`opened_by`): `landed`, `closed`, or
+/// `failed` (a check turned to failure). roll did it; nobody's told who opened nothing.
+pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str) -> code_sql::Result<()> {
+    let to: Option<String> = c.query("SELECT opened_by FROM changes WHERE id = ?", [change], |r| r.get(0))?.into_iter().next().flatten();
+    match to {
+        Some(to) if to.starts_with("own_") => put(c, &to, reason, "change", change, repo, "roll", None),
+        _ => Ok(()),
+    }
+}
+
 pub fn routes() -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/inbox", get(list))
@@ -129,7 +140,7 @@ pub fn routes() -> Router<Arc<Code>> {
 }
 
 /// The signed-in person's owner id, or none (an agent's or the operator's token has no inbox).
-fn person(code: &Code, caller: &Caller) -> Result<Option<String>> {
+pub(crate) fn person(code: &Code, caller: &Caller) -> Result<Option<String>> {
     Ok(match caller {
         Caller::Owner { id, .. } if caller.bot().is_none() && code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Some(id.clone()),
         _ => None,

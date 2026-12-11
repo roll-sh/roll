@@ -15,6 +15,9 @@ const href = (i: InboxItem) => `/${i.repo}/${i.subject.kind === "work" ? "work" 
 /** Why it's here, in the words a row reads. */
 function why(i: InboxItem) {
   const who = i.actor.kind === "bot" ? `@${i.actor.handle || "a bot"}` : i.actor.name || i.actor.user;
+  if (i.reason === "landed") return "Your pull request landed";
+  if (i.reason === "closed") return "Your pull request was closed";
+  if (i.reason === "failed") return "A check failed on your pull request";
   if (i.reason === "mention") return `${who} mentioned you`;
   if (i.reason === "assigned") return `${who} assigned it to you`;
   return `${who} replied`;

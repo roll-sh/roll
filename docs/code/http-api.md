@@ -740,12 +740,13 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned", read: bool, done: bool,
+GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; an issue
-      assigned to them by someone else), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
+      assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
+      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
       the last row's `cursor` (the next page); `all=true` keeps done rows. Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
