@@ -471,25 +471,33 @@ fn efforts(options: &[ModelOption]) -> Vec<String> {
 /// manage the owner's bots.
 async fn options(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = member_owner(&code, &caller, &owner)?;
+    let providers_of = |m: &crate::agents::store::MachineRow| -> Vec<Value> {
+        m.info
+            .as_ref()
+            .map(|i| i.providers.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|p| p.installed)
+            .map(|p| {
+                let models: Vec<Value> = p.models.iter().map(|md| json!({ "id": md.id, "name": md.name, "default": md.default, "efforts": efforts(&md.options) })).collect();
+                json!({ "id": p.id.0, "name": p.name, "auth": auth_word(&p.auth), "models": models })
+            })
+            .collect()
+    };
     let mut homes: Vec<Value> = crate::agents::store::machines(code.db.sql(), &o.id)?
         .into_iter()
         .filter(|m| !m.revoked && m.sandbox.is_none())
-        .map(|m| {
-            let providers: Vec<Value> = m
-                .info
-                .as_ref()
-                .map(|i| i.providers.as_slice())
-                .unwrap_or_default()
-                .iter()
-                .filter(|p| p.installed)
-                .map(|p| {
-                    let models: Vec<Value> = p.models.iter().map(|md| json!({ "id": md.id, "name": md.name, "default": md.default, "efforts": efforts(&md.options) })).collect();
-                    json!({ "id": p.id.0, "name": p.name, "auth": auth_word(&p.auth), "models": models })
-                })
-                .collect();
-            json!({ "home": { "kind": "machine", "id": m.id }, "label": m.name, "online": code.agents.online(&m.id), "providers": providers })
-        })
+        .map(|m| json!({ "home": { "kind": "machine", "id": m.id }, "label": m.name, "online": code.agents.online(&m.id), "providers": providers_of(&m) }))
         .collect();
+    // The Management role first, when a machine has it: a home that follows the role, read at each
+    // turn (docs/code/agents.md, "Roles"), described by the machine it stands for now.
+    let management = agent_proto::MachineRole::Management;
+    if let Some(m) = crate::agents::roles::pick(&code, &o.id, &management)? {
+        homes.insert(
+            0,
+            json!({ "home": { "kind": "role", "role": management.as_str() }, "label": format!("The {} machine ({})", management.label(), m.name), "online": code.agents.online(&m.id), "providers": providers_of(&m) }),
+        );
+    }
     if code.sandboxes.backend.is_some() {
         // The sandbox image carries these two CLIs (deploy/agent/Dockerfile). A new sandbox has no
         // sign-in, and its models are known only once its daemon says hello.

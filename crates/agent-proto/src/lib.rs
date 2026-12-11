@@ -83,7 +83,7 @@ pub use gateway::{
     SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
     gateway_limits,
 };
-pub use identity::{IdentityColor, MachineAppearance, MachineKind, ProjectIcon, ProjectLogo};
+pub use identity::{IdentityColor, MachineAppearance, MachineColor, MachineKind, MachineLifetime, MachineRole, ProjectIcon, ProjectLogo, Temporary};
 pub use pool::{
     BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
     PoolStatus, PoolStrategy, PoolWindow, pool_limits,
@@ -3081,9 +3081,12 @@ pub struct Machine {
     /// Set for roll-hosted sandboxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxInfo>,
-    /// Its colour and kind, as its owner set them (the relay's, like its name).
+    /// Its colour, kind, role and tags, as its owner set them (the relay's, like its name).
     #[serde(default, skip_serializing_if = "MachineAppearance::is_empty")]
     pub appearance: MachineAppearance,
+    /// Set when it's temporary: deleted (a sandbox) or unlinked (a computer) when its lifetime ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<Temporary>,
     pub created_at: Millis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<Millis>,
@@ -3198,7 +3201,7 @@ pub enum StreamEvent {
     /// A record changed (SSE `id:` is its cursor).
     Entity(Box<Mirrored>),
     /// A machine was added, renamed, connected or disconnected (SSE `id:` is its cursor).
-    Machine { cursor: u64, machine: Machine },
+    Machine { cursor: u64, machine: Box<Machine> },
     /// A machine was revoked.
     MachineRemoved { cursor: u64, machine: MachineId },
     /// Ephemeral (no SSE `id:`).

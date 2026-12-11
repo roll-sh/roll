@@ -1279,6 +1279,17 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
     let machine = |id: &str| crate::agents::store::machine(code.db.sql(), id).map(|m| m.filter(|m| m.owner_id == bot.owner_id && !m.revoked)).map_err(retry);
     match h["kind"].as_str() {
         Some("machine") => machine(h["id"].as_str().unwrap_or_default()),
+        // Whichever machine has the role now (docs/code/agents.md, "Roles"), read every turn.
+        Some("role") => {
+            let role = agent_proto::MachineRole::from(h["role"].as_str().unwrap_or("management").to_string());
+            match crate::agents::roles::pick(code, &bot.owner_id, &role).map_err(retry)? {
+                Some(m) => Ok(Some(m)),
+                None => {
+                    let text = format!("@{}'s home is the {} machine, and no machine has that role now: {} can give one the role, or the bot another home.", bot.handle, role.as_str(), code.fixer(&bot.owner_id, false));
+                    Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o))
+                }
+            }
+        }
         _ => {
             if let Some(m) = h["machine"].as_str()
                 && let Some(m) = machine(m)?

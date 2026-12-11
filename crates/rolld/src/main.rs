@@ -1632,6 +1632,8 @@ async fn start_code(
         info!(backend = b, "roll code: sandboxes on");
     }
     code.start_sandboxes();
+    // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
+    code.start_machine_expiry();
     // Linear: roll's OAuth app (ROLL_LINEAR_CLIENT_ID, ROLL_LINEAR_CLIENT_SECRET,
     // ROLL_LINEAR_WEBHOOK_SECRET; docs/code/automations.md "Linear"). API keys work without it.
     let linear = code_control::agents::linear::LinearConfig::from_env();

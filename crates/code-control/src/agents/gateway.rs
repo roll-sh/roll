@@ -153,6 +153,7 @@ pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path
     }
     let host = live_machine(&code, &o, &wanted.host.0)?;
     wanted.updated_at = now();
+    let had_host = plan(code.db.sql(), &o.id)?.map(|p| p.host);
     let (saved, before) = code.db.sql().write(|c| -> Result<(GatewayPlan, KeyLimits)> {
         let mut next = wanted.clone();
         let mut before = KeyLimits::default();
@@ -171,6 +172,9 @@ pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path
         unretire_on(c, &next.host.0)?;
         Ok((next, before))
     })?;
+    if had_host.as_ref() != Some(&saved.host) {
+        code.follow_gateway(&o.id, &saved.host.0).await;
+    }
     if saved.member_limits != before {
         // Members' keys take them now (the host is woken for it), or as it next connects.
         let (code, owner_id, by) = (code.clone(), o.id.clone(), sender(&caller));
@@ -940,6 +944,7 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
             return Err(e);
         }
     };
+    code.follow_gateway(&o.id, &to.id).await;
     // Streams through roll went to the old machine; members open them again to the new one.
     code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, None, "the gateway moved to another machine");
     // The gateway's own machine first (it reaches it on loopback), then the rest by name.

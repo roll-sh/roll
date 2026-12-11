@@ -7,7 +7,7 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Select } from "@/components/agents/ui/select";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
-import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
+import { sameHome, viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
 import { botColor, faceSeeds, type BotColor } from "@/lib/bot-color";
 import { KEY_MONTHLY_USD, modelLabel, providerName, runsOn } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
@@ -259,7 +259,7 @@ function ModelForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext | n
   const homes = useMemo(() => ctx?.options?.homes ?? [], [ctx]);
   const s = useSave();
   if (!ctx) return <Rows n={2} />;
-  const at = homes.findIndex((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const at = homes.findIndex((h) => sameHome(h.home, b.home));
   const home = homes[at] ?? null;
   const providers = home?.providers.length ? home.providers : [{ id: b.provider, name: providerName(b.provider), auth: "unknown" as const, models: [] }];
   const prov = providers.find((p) => p.id === b.provider) ?? providers[0];

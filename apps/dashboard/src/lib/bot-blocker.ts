@@ -4,7 +4,7 @@
  * problem: a bot that can run says nothing here. Pure: the panel and its test read it.
  */
 
-import type { BotRow, HomeOption } from "./bots-api";
+import { sameHome, type BotRow, type HomeOption } from "./bots-api";
 import type { Decision } from "./bot-credential";
 import { heldWhy, providerName } from "./bot-state";
 
@@ -31,7 +31,7 @@ export interface BlockerContext {
   admin: boolean;
 }
 
-const sameHome = (o: HomeOption, b: BotRow) => (b.home.kind === "machine" ? o.home.kind === "machine" && o.home.id === b.home.id : o.home.kind === "sandbox");
+const isHome = (o: HomeOption, b: BotRow) => sameHome(o.home, b.home);
 
 export function blockerOf(b: BotRow, c: BlockerContext): Blocker | null {
   const say = (text: string, fix: Blocker["fix"] = null, until: number | null = null): Blocker => ({ text, fix, until });
@@ -40,8 +40,9 @@ export function blockerOf(b: BotRow, c: BlockerContext): Blocker | null {
   if (b.state === "paused") return say("Paused.", c.pauses ? { label: "Resume", kind: "resume" } : null);
   const model = c.admin || b.personal ? { label: "Change", kind: "model" as const } : null;
   if (c.homes && !c.homes.length) return say("Nothing is set up to run it yet.", { label: "Set up a computer", kind: "setup" });
-  const home = c.homes?.find((o) => sameHome(o, b)) ?? null;
+  const home = c.homes?.find((o) => isHome(o, b)) ?? null;
   if (b.home.kind === "machine" && (!b.home_online || (home && !home.online))) return say(`Its computer, ${b.home.label}, is offline.`, model);
+  if (b.home.kind === "role" && !b.home.id) return say("No machine has its role now.", model);
   if (home && home.providers.length) {
     const p = home.providers.find((x) => x.id === b.provider);
     if (!p) return say(`${providerName(b.provider)} isn't on ${home.label}.`, model);
