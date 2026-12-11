@@ -622,6 +622,29 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
     return () => window.removeEventListener("keydown", onKey);
   }, [order, focused, setFocus]);
 
+  // A pull request's review keys (GitHub's): j / k to the next or previous file, v to mark the one
+  // at the top Viewed. Not while typing, and only where files are marked (a pull request's diff).
+  useEffect(() => {
+    if (!viewedScope || !files.length) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || !["j", "k", "v"].includes(e.key)) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]"))) return;
+      // The file at the top: the last whose header has reached the top of the window.
+      const tops = files.map((f) => document.getElementById(`diff-${f.path}`)?.getBoundingClientRect().top ?? Infinity);
+      const at = Math.max(0, tops.reduce((last, t, i) => (t <= 96 ? i : last), -1));
+      e.preventDefault();
+      if (e.key === "v") return markFile(files[at], viewedState(viewed, files[at]) !== "viewed");
+      // Before the first file reaches the top, j goes to it.
+      const to = e.key === "j" ? (tops[0] > 96 ? 0 : Math.min(at + 1, files.length - 1)) : Math.max(at - 1, 0);
+      document.getElementById(`diff-${files[to].path}`)?.scrollIntoView({ block: "start" });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // `markFile` reads the latest marks through its setter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewedScope, files, viewed]);
+
   // Threads on files this diff doesn't show (renamed away, or gone).
   const elsewhere = useMemo(() => {
     if (!review) return [];
@@ -703,6 +726,7 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
             <span>
               {" "}
               · {viewedCount} / {files.length} viewed
+              <span className="text-line-2 max-sm:hidden"> · j / k files · v viewed</span>
             </span>
           )}
         </p>
