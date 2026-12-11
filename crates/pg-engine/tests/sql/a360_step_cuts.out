@@ -1,0 +1,319 @@
+> CREATE TABLE a360_sc_a (id int PRIMARY KEY, k int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sc_a SELECT i, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 500 END, i % 23 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE TABLE a360_sc_b (id int PRIMARY KEY, k int, w int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sc_b SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 700 END, i % 19 FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE TABLE a360_sc_e (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> VACUUM ANALYZE a360_sc_a
+-- VACUUM
+
+> VACUUM ANALYZE a360_sc_b
+-- VACUUM
+
+> VACUUM ANALYZE a360_sc_e
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k
+QUERY PLAN:text
+Aggregate
+  ->  Hash Right Join
+        Hash Cond: (a.k = b.k)
+        ->  Seq Scan on a360_sc_a a
+        ->  Hash
+              ->  Seq Scan on a360_sc_b b
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k
+count:int8 | count:int8 | sum:int8
+74848 | 73848 | 1609208
+-- SELECT 1
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k AND a.v < b.w
+count:int8 | count:int8 | sum:int8
+30113 | 29007 | 1759347
+-- SELECT 1
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k AND a.v + b.w > 38
+count:int8 | count:int8 | sum:int8
+3302 | 512 | 4199049
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0
+QUERY PLAN:text
+Aggregate
+  ->  Hash Full Join
+        Hash Cond: (a.k = b.k)
+        Join Filter: (((a.v + b.w) % 5) <> 0)
+        ->  Seq Scan on a360_sc_a a
+        ->  Hash
+              ->  Seq Scan on a360_sc_b b
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), count(b.id), sum(b.id) FILTER (WHERE a.id IS NULL), sum(a.id) FILTER (WHERE b.id IS NULL)
+> FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0
+count:int8 | count:int8 | count:int8 | sum:int8 | sum:int8
+61696 | 60696 | 60158 | 1609208 | 15385383
+-- SELECT 1
+
+> SELECT count(*), sum(a.v + b.w) FROM a360_sc_a a JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w
+count:int8 | sum:int8
+29007 | 523233
+-- SELECT 1
+
+> SELECT count(*), count(b.id), sum(b.w) FROM a360_sc_a a LEFT JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w
+count:int8 | count:int8 | sum:int8
+36745 | 29007 | 358467
+-- SELECT 1
+
+> SELECT count(*), sum(a.v) FROM a360_sc_a a WHERE EXISTS (SELECT 1 FROM a360_sc_b b WHERE b.k = a.k AND b.w > a.v)
+count:int8 | sum:int8
+12262 | 90439
+-- SELECT 1
+
+> SELECT count(*), sum(a.v) FROM a360_sc_a a WHERE NOT EXISTS (SELECT 1 FROM a360_sc_b b WHERE b.k = a.k AND b.w > a.v)
+count:int8 | sum:int8
+7738 | 129509
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a360_sc_before AS
+>   SELECT relname, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a360_sc_%'
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a.v) FROM a360_sc_a a JOIN a360_sc_e e ON e.k = a.k
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.k = e.k)
+        ->  Seq Scan on a360_sc_a a
+        ->  Hash
+              ->  Seq Scan on a360_sc_e e
+-- EXPLAIN
+
+> SELECT count(*), sum(a.v) FROM a360_sc_a a JOIN a360_sc_e e ON e.k = a.k
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(a.v) FROM a360_sc_a a WHERE EXISTS (SELECT 1 FROM a360_sc_e e WHERE e.k = a.k)
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), count(e.id) FROM a360_sc_e e LEFT JOIN a360_sc_a a ON a.k = e.k
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(e.id) FROM a360_sc_a a LEFT JOIN a360_sc_e e ON e.k = a.k
+count:int8 | count:int8
+20000 | 0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_sc_a a WHERE NOT EXISTS (SELECT 1 FROM a360_sc_e e WHERE e.k = a.k)
+count:int8
+20000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_tup_read - b.seq_tup_read AS seq_read
+> FROM pg_stat_user_tables s JOIN a360_sc_before b USING (relname) ORDER BY s.relname
+relname:name | seq_read:int8
+a360_sc_a | 40000
+a360_sc_b | 0
+a360_sc_e | 0
+-- SELECT 3
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k
+QUERY PLAN:text
+Aggregate
+  ->  Merge Full Join
+        Merge Cond: (b.k = a.k)
+        ->  Sort
+              Sort Key: b.k
+              ->  Seq Scan on a360_sc_b b
+        ->  Sort
+              Sort Key: a.k
+              ->  Seq Scan on a360_sc_a a
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), count(b.id), sum(b.id) FILTER (WHERE a.id IS NULL), sum(a.id) FILTER (WHERE b.id IS NULL)
+> FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k
+count:int8 | count:int8 | count:int8 | sum:int8 | sum:int8
+76386 | 75386 | 74848 | 1609208 | 15385383
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k
+QUERY PLAN:text
+Aggregate
+  ->  Merge Left Join
+        Merge Cond: (b.k = a.k)
+        ->  Sort
+              Sort Key: b.k
+              ->  Seq Scan on a360_sc_b b
+        ->  Sort
+              Sort Key: a.k
+              ->  Seq Scan on a360_sc_a a
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k
+count:int8 | count:int8 | sum:int8
+74848 | 73848 | 1609208
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a RIGHT JOIN a360_sc_b b ON a.k = b.k AND a.v < b.w
+QUERY PLAN:text
+Aggregate
+  ->  Merge Left Join
+        Merge Cond: (b.k = a.k)
+        Join Filter: (a.v < b.w)
+        ->  Sort
+              Sort Key: b.k
+              ->  Seq Scan on a360_sc_b b
+        ->  Sort
+              Sort Key: a.k
+              ->  Seq Scan on a360_sc_a a
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_a a RIGHT JOIN a360_sc_b b ON a.k = b.k AND a.v < b.w
+count:int8 | count:int8 | sum:int8
+30113 | 29007 | 1759347
+-- SELECT 1
+
+> SELECT count(*), sum(a.v + b.w) FROM a360_sc_a a JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w
+count:int8 | sum:int8
+29007 | 523233
+-- SELECT 1
+
+> SELECT count(*), count(b.id) FROM a360_sc_a a LEFT JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w
+count:int8 | count:int8
+36745 | 29007
+-- SELECT 1
+
+> SELECT count(*) FROM a360_sc_a a JOIN a360_sc_e e ON e.k = a.k
+count:int8
+0
+-- SELECT 1
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0
+QUERY PLAN:text
+Aggregate
+  ->  Hash Full Join
+        Hash Cond: (a.k = b.k)
+        Join Filter: (((a.v + b.w) % 5) <> 0)
+        ->  Seq Scan on a360_sc_a a
+        ->  Hash
+              ->  Seq Scan on a360_sc_b b
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), count(b.id), sum(b.id) FILTER (WHERE a.id IS NULL), sum(a.id) FILTER (WHERE b.id IS NULL)
+> FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0
+count:int8 | count:int8 | count:int8 | sum:int8 | sum:int8
+61696 | 60696 | 60158 | 1609208 | 15385383
+-- SELECT 1
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k AND a.v < b.w
+count:int8 | count:int8 | sum:int8
+30113 | 29007 | 1759347
+-- SELECT 1
+
+> SELECT count(*), sum(a.v + b.w) FROM a360_sc_a a JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w
+count:int8 | sum:int8
+29007 | 523233
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Full Join
+                    Hash Cond: (a.k = b.k)
+                    Join Filter: (((a.v + b.w) % 5) <> 0)
+                    ->  Parallel Seq Scan on a360_sc_a a
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a360_sc_b b
+-- EXPLAIN
+
+> SELECT count(*), count(a.id), count(b.id), sum(b.id) FILTER (WHERE a.id IS NULL), sum(a.id) FILTER (WHERE b.id IS NULL)
+> FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0
+count:int8 | count:int8 | count:int8 | sum:int8 | sum:int8
+61696 | 60696 | 60158 | 1609208 | 15385383
+-- SELECT 1
+
+> SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k AND a.v < b.w
+count:int8 | count:int8 | sum:int8
+30113 | 29007 | 1759347
+-- SELECT 1
+
+> SELECT count(*), sum(a.v + b.w) FROM a360_sc_a a JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w
+count:int8 | sum:int8
+29007 | 523233
+-- SELECT 1
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_sc_a, a360_sc_b, a360_sc_e
+-- DROP TABLE
+
