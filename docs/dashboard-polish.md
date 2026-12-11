@@ -1254,6 +1254,16 @@ client's methods against every other file). The ones a person reaches for first:
 - A protected environment's All change requests page back with Older: they stopped at the newest
   200 (#2445, tested).
 
+## Routes no client had (#2447)
+
+The second scan read every route in the products' contracts (docs/code/http-api.md,
+docs/apps/http-api.md, docs/packages/http-api.md, docs/queues/http-api.md, docs/secrets.md,
+docs/workspace.md, docs/members.md, docs/billing.md) against every dashboard client. One a person
+reaches for had none: an issue's blockers. An issue's sidebar says what it's blocked by, each with
+its state; writers add one by number and take one off, a refused cycle said (#2447, tested). The
+rest are wire protocols (OCI's `/v2`, ACME, OCSP, the queues' consumer API, the platforms secrets
+syncs call), webhooks and runners' calls, the operator's quotas and an email's unsubscribe link.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1272,8 +1282,8 @@ Ranked by what a person notices first. The top item is in progress.
 3. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
-   or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Next: routes in
-   the products' HTTP contracts that no dashboard client has at all.
+   or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
+   route a person reaches for has a client now (#2447).
 4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
 5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
