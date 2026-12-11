@@ -137,7 +137,7 @@ function IssuePage() {
             <PriorityField priority={w.priority} canEdit={writer} onSave={(priority) => update({ priority })} />
           </Side>
           <Side title="Blocked by">
-            <BlockedByField work={w.id} repo={repo.full_name} canEdit={writer} />
+            <BlockedByField work={w.id} number={w.number} repo={repo.full_name} canEdit={writer} />
           </Side>
           <Side title="Pull requests">
             {w.linked?.length ? (
