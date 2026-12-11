@@ -148,7 +148,7 @@ export function TagsField({ value, onChange }: { value: readonly string[]; onCha
           </span>
         ))}
         <span className="inline-flex items-center gap-1">
-          <input aria-label="Add a tag" value={text} maxLength={MAX_TAG} placeholder={value.length ? "Add…" : "eu, gpu, team-a…"} onChange={(e) => setText(e.target.value)} onKeyDown={keys} onBlur={add} className={`${field} h-6 w-28 px-2 text-[12px]`} />
+          <input aria-label="Add a tag" value={text} maxLength={MAX_TAG} placeholder={value.length ? "Add…" : "eu, gpu, team-a…"} onChange={(e) => setText(e.target.value)} onKeyDown={keys} onBlur={add} className={`${field} h-6 w-36 px-2 text-[12px]`} />
           {text.trim() && (
             <button type="button" aria-label="Add the tag" onMouseDown={(e) => e.preventDefault()} onClick={add} className="grid size-6 place-items-center rounded-md text-subtle hover:text-fg">
               <Plus className="size-3.5" />

@@ -15,7 +15,7 @@ export function RoleChip({ machine, className = "" }: { machine: Pick<Machine, "
   const role = machine.appearance.role;
   if (!role) return null;
   return (
-    <span data-role={role} className={`inline-flex max-w-28 shrink-0 items-center truncate rounded-[5px] border border-line-2 px-1.5 py-px text-[10.5px] leading-4 font-medium text-muted ${className}`} title={`Role: ${roleLabel(role)}`}>
+    <span data-role={role} className={`block min-w-0 max-w-28 truncate rounded-[5px] border border-line-2 px-1.5 py-px text-[10.5px] leading-4 font-medium text-muted ${className || "shrink-0"}`} title={`Role: ${roleLabel(role)}`}>
       {roleLabel(role)}
     </span>
   );

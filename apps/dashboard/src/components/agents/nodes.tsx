@@ -216,8 +216,9 @@ export function MachineNode({ machine }: { machine: Machine }) {
       <MachinePort machine={machine} />
       <TintedHeader>
         <MachineIcon machine={machine} tile className="size-6" />
-        <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
-        <RoleChip machine={machine} />
+        <span data-title className="min-w-0 flex-auto truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
+        {/* Its role gives way before its name does. */}
+        <RoleChip machine={machine} className="shrink-[4]" />
         <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
           <StatusDot status={machine.online ? "online" : "offline"} />
           <span className={coming(state) ? "shimmer" : ""}>{state}</span>
