@@ -138,8 +138,17 @@ impl Planner<'_, '_> {
                     }
                     _ => Vec::new(),
                 };
+                // (Over windows: an entry that is one of their PARTITION BY / ORDER BY keys is
+                // a sort / group clause's entry, which remove_unused_subquery_outputs keeps;
+                // a resjunk one nothing above reads is still computed and returned.)
+                let window_key = |e: &Expr| match &**input {
+                    Plan::Window { calls, .. } => {
+                        calls.iter().any(|w| w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|k| k.same_as(e)))
+                    }
+                    _ => false,
+                };
                 for (i, e) in exprs.iter_mut().enumerate() {
-                    if unused(i) && droppable(e) && !e.columns().iter().any(|c| srf_cols.contains(c)) {
+                    if unused(i) && droppable(e) && !e.columns().iter().any(|c| srf_cols.contains(c)) && !window_key(e) {
                         *e = Expr::Const(Value::Null, e.ty());
                     }
                 }

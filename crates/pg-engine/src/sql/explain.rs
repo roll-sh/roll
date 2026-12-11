@@ -7551,6 +7551,22 @@ impl Builder<'_, '_> {
                     .collect();
                 // (Only the columns read above count.)
                 let mask = self.needed.get(&addr(p));
+                // (And, over windows, the entries that are their PARTITION BY / ORDER BY keys:
+                // sort / group clause entries of the level's target list, resjunk ones too,
+                // which the WindowAgg returns whether or not anything above reads them.)
+                let win_keep: Vec<bool> = match &**input {
+                    Plan::Window { calls, .. } => exprs
+                        .iter()
+                        .map(|e| {
+                            !crate::sql::binder::optimize::pseudo_constant(e)
+                                && calls.iter().any(|w| {
+                                    w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|k| k.same_as(e))
+                                })
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let win_kept = |i: usize| win_keep.get(i).copied().unwrap_or(false);
                 // (Over a grouping, its target list holds the group keys the select list
                 // doesn't, as resjunk entries.)
                 // (Grouping sets' too: the processed target list's resjunk GROUP BY entries.)
@@ -7603,7 +7619,7 @@ impl Builder<'_, '_> {
                     c.node.width = cols
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| mask.is_none_or(|m| m.get(*i).copied().unwrap_or(true)))
+                        .filter(|(i, _)| mask.is_none_or(|m| m.get(*i).copied().unwrap_or(true)) || win_kept(*i))
                         .map(|(_, c)| c.width)
                         .sum::<u32>()
                         + junk_keys;
@@ -7663,7 +7679,7 @@ impl Builder<'_, '_> {
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| {
-                            mask.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true))
+                            mask.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true)) || win_kept(*i)
                         })
                         .map(|(_, n)| self.pick(n, Cx::Output))
                         .collect();
