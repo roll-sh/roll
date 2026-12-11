@@ -151,6 +151,10 @@ pub struct Org {
     pub code_owner: Option<String>,
     pub base_repo_permission: String,
     pub base_project_role: String,
+    /// Members' own machines (their personal agents' machines and sandboxes) can work on the
+    /// org's repos, as far as each member reaches them (docs/code/agents.md, "Agents in roll
+    /// code"). Off: only the org's own machines get its repos. Default on.
+    pub member_machines: bool,
     pub created_by: String,
     pub created_at: i64,
     /// The caller's role, when they're a member.
@@ -232,6 +236,8 @@ pub struct OrgReach {
     pub role: OrgRole,
     /// `none`, `read`, `write` or `admin`.
     pub base_repo: String,
+    /// [`Org::member_machines`].
+    pub member_machines: bool,
 }
 
 /// Whose a namespace is, for billing (docs/orgs.md, "The billing seam"): a project's `owner` as
@@ -288,6 +294,7 @@ pub struct OrgChange {
     pub display_name: Option<String>,
     pub base_repo_permission: Option<String>,
     pub base_project_role: Option<String>,
+    pub member_machines: Option<bool>,
 }
 
 /// 1–39 characters of `[a-z0-9-]`, not starting or ending with `-`, no `--` (a roll code owner's
@@ -318,10 +325,10 @@ fn no_org(r: &str) -> Error {
     Error::NotFound(format!("no org {r}"))
 }
 
-const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id)";
+const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id), o.member_machines";
 
 fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
-    let role: Option<String> = r.get(9)?;
+    let role: Option<String> = r.get(10)?;
     Ok(Org {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -330,6 +337,7 @@ fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
         code_owner: r.get(3)?,
         base_repo_permission: r.get(4)?,
         base_project_role: r.get(5)?,
+        member_machines: r.get::<_, i64>(9)? != 0,
         created_by: r.get(6)?,
         created_at: r.get(7)?,
         role: role.as_deref().map(OrgRole::stored),
@@ -734,6 +742,10 @@ impl Workspace {
             if let Some(b) = &change.base_project_role {
                 c.execute("UPDATE orgs SET base_project = ? WHERE id = ?", [b.as_str(), id.as_str()])?;
                 fields.insert("base_project_role".into(), json!(b));
+            }
+            if let Some(on) = change.member_machines {
+                c.execute("UPDATE orgs SET member_machines = ? WHERE id = ?", params![on, id.as_str()])?;
+                fields.insert("member_machines".into(), json!(on));
             }
             if !fields.is_empty() {
                 record(c, now, "org.update", &id, actor, None, Value::Object(fields))?;
@@ -1322,14 +1334,21 @@ impl Workspace {
     pub fn org_reach(&self, user: &str) -> Result<Vec<OrgReach>> {
         self.db.read(|c| {
             Ok(c.query(
-                "SELECT o.id, o.code_owner, m.role, o.base_repo FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ? AND o.code_owner IS NOT NULL ORDER BY o.id",
+                "SELECT o.id, o.code_owner, m.role, o.base_repo, o.member_machines FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ? AND o.code_owner IS NOT NULL ORDER BY o.id",
                 [user],
                 |r| {
                     let role: String = r.get(2)?;
-                    Ok(OrgReach { org: r.get(0)?, code_owner: r.get(1)?, role: OrgRole::stored(&role), base_repo: r.get(3)? })
+                    Ok(OrgReach { org: r.get(0)?, code_owner: r.get(1)?, role: OrgRole::stored(&role), base_repo: r.get(3)?, member_machines: r.get::<_, i64>(4)? != 0 })
                 },
             )?)
         })
+    }
+
+    /// Whether the org whose roll code owner is `code_owner` lets its members' own machines work
+    /// on its repos ([`Org::member_machines`]); `None` when no org has that owner. Read on every
+    /// grant and every use of one (never cached).
+    pub fn member_machines(&self, code_owner: &str) -> Result<Option<bool>> {
+        self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT member_machines FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get::<_, i64>(0)).optional()?.map(|on| on != 0)))
     }
 
     /// The org whose roll code owner is `code_owner` (the billing seam's answer for a repo).

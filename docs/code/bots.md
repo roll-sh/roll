@@ -2169,8 +2169,8 @@ Where the build differs from this design, both here and in `http-api.md`:
 - From the dashboard's first run against a real server:
   - A bot's turn clones another owner's repo onto a person's machine only when that person is the
     turn's asker (on their own plan) or the personal bot's own person, and they can read the repo
-    now (`persons_machine` in `agents/code.rs`): an agent grant is otherwise for the machine's own
-    owner's repos.
+    now (`granted_repo` in `agents/code.rs`, checked again with the bot as it is now on every use
+    of the grant: `agents::grant`): an agent grant is otherwise for the machine's own owner's repos.
   - A stopped session's `display` is `stopped` (it was `done`); a stopped held or queued turn's
     `reason_text` is "Stopped by @name." and its `resume_at` is cleared.
   - Public activity and stats count only changes and work items, never chats.

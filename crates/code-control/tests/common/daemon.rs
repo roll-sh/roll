@@ -31,11 +31,16 @@ impl Daemon {
 
     /// Connect and say hello with `info`.
     pub async fn connect_with(url: &str, bearer: &str, info: MachineInfo) -> (Daemon, u64) {
+        Daemon::connect_to(url, bearer, info, "acme").await
+    }
+
+    /// Connect and say hello with `info` as a machine of `owner`.
+    pub async fn connect_to(url: &str, bearer: &str, info: MachineInfo, owner: &str) -> (Daemon, u64) {
         let mut d = dial(url, bearer).await.unwrap();
         d.send(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info }).await;
         match d.recv().await {
-            Some(RelayFrame::Welcome { resume_from, owner, .. }) => {
-                assert_eq!(owner, "acme");
+            Some(RelayFrame::Welcome { resume_from, owner: o, .. }) => {
+                assert_eq!(o, owner);
                 (d, resume_from)
             }
             other => panic!("expected welcome, got {other:?}"),
