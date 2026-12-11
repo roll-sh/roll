@@ -7,7 +7,8 @@ import { showAgents } from "@/lib/agents-surface";
 import { askBot, usePaletteBots } from "@/lib/bots-palette";
 import { openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { useInbox } from "@/lib/bots-inbox";
-import { botJumps, findJumps, jumpTargets, type BotJump, type JumpAction } from "@/lib/jump";
+import { botJumps, findJumps, jumpTargets, orgJumps, type BotJump, type JumpAction } from "@/lib/jump";
+import { setScope, useOrgs } from "@/lib/org-scope";
 import { useKnownEnvs } from "@/lib/known-envs";
 import { recentJumps, useRecentPlaces } from "@/lib/recent-places";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -31,10 +32,11 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
   const bots = usePaletteBots(true);
   const inbox = useInbox(session.status === "signed_in");
   const waiting = inbox.items.length;
+  const orgs = useOrgs();
   const targets = useMemo(() => {
-    const all = jumpTargets(ws.projects, ws.inventory, ws.kinds, envs);
+    const all = [...jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), ...orgJumps(orgs.orgs, orgs.scope)];
     return bots.status === "ready" ? [...all, ...botJumps(bots.bots, waiting)] : all;
-  }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting]);
+  }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting, orgs.orgs, orgs.scope]);
   const places = useRecentPlaces();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const owner = useShownOwner()?.owner ?? null;
@@ -98,6 +100,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
           return setAsking(j.bot);
         }
         onClose();
+        if ("scope" in j) return setScope(j.scope);
         // Needs you (and anything else the teammate panel shows) opens beside the page.
         const panel = "href" in j ? panelViewOf(j.href) : null;
         if (panel) openTeammate(panel);
