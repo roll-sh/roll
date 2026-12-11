@@ -1483,12 +1483,11 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   lists the host's accounts and has "Add account". Machine settings › Endpoints leads the same
   way, with every other endpoint behind "Custom endpoint".
 - **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
-  dialog on that tab), model access in one click (first under Model access, while there's no
-  gateway), the gateway (its setup, or its settings once there is one), an endpoint
-  profile (the owner's settings with a new profile open), or "CLIProxyAPI on a sandbox": for an org
-  with no pool, a sandbox rented for it and the pool made there (`lib/pool-host.ts`), then its
-  sign-ins open; with one, its settings. A person's own owner is told that a pool is an org's, with a
-  link to making one.
+  dialog on that tab), Model access (one click while there's no gateway, its settings once there
+  is one; first, the way in), a custom endpoint profile (the owner's settings with a new profile
+  open), or, last, "CLIProxyAPI pool": for an org with no pool, a sandbox rented for it and the
+  pool made there (`lib/pool-host.ts`), then its sign-ins open; with one, its settings. A person's
+  own owner is told that a pool is an org's, with a link to making one.
 
 ## Owner settings
 

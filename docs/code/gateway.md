@@ -74,9 +74,12 @@ alone with `roll gateway serve --config gateway.toml` ("Standalone").
 
 ## One click
 
-A machine whose providers need a login is offered model access before a sign-in: the card's
-"nothing can run yet" state, the canvas's "+ Add" (Model access, first), and the top of machine
-settings › Endpoints. Signing in on that machine alone stays, as a quiet link ("Sign in on this
+One click is the only way to set the gateway up: a machine whose providers need a login is offered
+it before a sign-in (the card's "nothing can run yet" state), and so are the canvas's "+ Add"
+(Model access; its settings once there's a gateway), the owner's Gateway settings ("Set up model
+access", and "Set up again" where it was), machine settings › Gateway ("Model access on this
+computer": the same steps on that machine) and the top of machine settings › Endpoints. There's
+no separate setup wizard: API keys, routes and addresses are the gateway's settings afterwards. Signing in on that machine alone stays, as a quiet link ("Sign in on this
 machine only"); every other endpoint is behind "Custom endpoint" there.
 
 - **No gateway yet: "Set up model access".** One press runs every step, each said as it happens
@@ -168,9 +171,9 @@ A member machine has an ordinary endpoint (agents.md, "Endpoints"):
   relay spawns the join on the node holding the owner's agents lease. A sandbox roll hosts elsewhere
   (a backend other than `docker`) joins through a relay-forwarded port ("Reachability").
 - **Providers on another endpoint.** A provider uses one endpoint on a machine, so joining with it
-  takes it from the endpoint it uses (a CLIProxyAPI, say). The setup wizard lists those per machine
-  and joins without them unless the owner ticks them (`GatewayJoin.providers`); a machine whose
-  every provider stays where it is doesn't join. The daemon remembers which endpoint each provider
+  takes it from the endpoint it uses (a CLIProxyAPI, say). Setting up joins a machine without them
+  (`GatewayJoin.providers`, `joinProviders`); connecting it on the canvas lists them to tick; a
+  machine whose every provider stays where it is doesn't join. The daemon remembers which endpoint each provider
   came from (`Stored.taken`): leaving (or removing the gateway) puts it back there, if that endpoint
   is still on the machine and nothing else took the provider since.
 

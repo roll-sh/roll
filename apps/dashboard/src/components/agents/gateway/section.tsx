@@ -24,7 +24,8 @@ import { RoutesList } from "./routes";
 import { dangerBtn, iconBtn, message, Problem, RunState, smallBtn, useGatewayPlan, usePoll, useVisible } from "./shared";
 import { UpstreamEditor, UpstreamItem } from "./upstreams";
 import { UsageCharts } from "./usage";
-import { Addresses, GatewaySetup, type Address } from "./wizard";
+import { Addresses, type Address } from "./addresses";
+import { ModelAccessSetup } from "../model-access";
 import { useEscapeLayer } from "../escape-layers";
 import { Connecting } from "../../ui";
 
@@ -35,7 +36,7 @@ export const GATEWAY_SETTINGS = {
     id: "gateway",
     title: "Model gateway",
     section: "Gateway",
-    description: "One of your computers sends your machines' model requests on to your own API keys: failover between upstreams, one key per machine, usage and cost in one place.",
+    description: "roll's gateway, on a small sandbox or one of your computers: sign in once, and every machine of yours reaches its models through it, with failover, one key per machine, and usage and cost in one place.",
     terms: TERMS,
   },
   upstreams: { id: "gateway.upstreams", title: "Upstreams", section: "Gateway", description: "Where requests go, in priority order. Keys are sealed to the gateway's computer and never shown.", terms: [...TERMS, "provider", "key", "health", "circuit"] },
@@ -52,8 +53,9 @@ const RETENTION = [30, 90, 180, 400, 730, 1825];
 
 export function GatewaySection() {
   const g = useGatewayPlan();
-  const [setup, setSetup] = useState(false);
-  const wizard = useKept(setup);
+  // "Set up": model access in one click (`ModelAccessSetup`); `host` to set it up again where it was.
+  const [setup, setSetup] = useState<{ host?: string } | null>(null);
+  const oneClick = useKept(setup);
   const { plan } = g;
   return (
     <SettingsSection title="Gateway" ids={GATEWAY_SETTING_IDS}>
@@ -69,8 +71,8 @@ export function GatewaySection() {
           shownFor={GATEWAY_SETTING_IDS}
           note={<Network className="size-3 text-subtle" aria-hidden />}
           control={
-            <button type="button" onClick={() => setSetup(true)} className={smallBtn}>
-              Set up…
+            <button type="button" onClick={() => setSetup({})} className={smallBtn}>
+              Set up model access
             </button>
           }
         >
@@ -81,9 +83,9 @@ export function GatewaySection() {
           )}
         </SettingRow>
       ) : (
-        <GatewayRows g={g} onSetup={() => setSetup(true)} />
+        <GatewayRows g={g} onSetup={() => setSetup(plan.host ? { host: plan.host } : {})} />
       )}
-      {wizard.value && <GatewaySetup key={wizard.key} open={wizard.open} onExited={wizard.onExited} machines={g.machines} onClose={() => (setSetup(false), void g.reload())} onDone={(p) => g.setPlan(p)} />}
+      {oneClick.value && <ModelAccessSetup key={oneClick.key} open={oneClick.open} onExited={oneClick.onExited} host={oneClick.value.host} onClose={() => (setSetup(null), void g.reload())} />}
     </SettingsSection>
   );
 }
