@@ -364,7 +364,15 @@ export const streams = {
     call<{ offsets: { partition: number; offset: number }[] }>("POST", `${tp(id, topic)}/records`, record),
   usage: (id: string, hours = 168) => call<StreamUsage>("GET", `${st(id)}/usage?hours=${hours}`),
   /** Server-Sent Events URL for new records (`record` events). */
-  tailUrl: (id: string, topic: string) => `${ROLL_API}${tp(id, topic)}/tail`,
+  /** The tail from where it's asked to start (its `from`; `offset` is a plain read's): `latest`
+   *  (the server's default), `earliest`, `-N` (the last N of each partition) or a time (epoch ms). */
+  tailUrl: (id: string, topic: string, start?: { from?: string; timestamp?: number }) => {
+    const q = new URLSearchParams();
+    if (start?.from) q.set("from", start.from);
+    if (start?.timestamp != null) q.set("timestamp", String(start.timestamp));
+    const s = q.toString();
+    return `${ROLL_API}${tp(id, topic)}/tail${s ? `?${s}` : ""}`;
+  },
 };
 
 export const CU_STEPS = [0.25, 0.5, 1, 2, 3, 4, 6, 8, 16, 32];
