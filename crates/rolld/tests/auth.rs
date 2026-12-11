@@ -860,10 +860,17 @@ async fn sign_in(http: &reqwest::Client, api: &str, outbox: &std::path::Path, em
 
 /// [`sign_in`], as an admin when `admin`.
 async fn sign_in_as(http: &reqwest::Client, api: &str, outbox: &std::path::Path, email: &str, admin: bool) -> String {
+    sign_in_invited(http, api, outbox, serde_json::json!({ "email": email, "admin": admin })).await
+}
+
+/// [`sign_in`] with the operator's invite `body` (`{email, admin?, handle?}`).
+async fn sign_in_invited(http: &reqwest::Client, api: &str, outbox: &std::path::Path, body: serde_json::Value) -> String {
+    let email = body["email"].as_str().unwrap().to_string();
+    let email = email.as_str();
     let invite: serde_json::Value = http
         .post(format!("{api}/v1/accounts/invites"))
         .bearer_auth(TOKEN)
-        .json(&serde_json::json!({ "email": email, "admin": admin }))
+        .json(&body)
         .send()
         .await
         .unwrap()
@@ -1847,6 +1854,57 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     // Again: nothing more, still 200.
     let (s, again) = cut().await;
     assert_eq!((s, &again["ended"]["code_tokens"], &again["ended"]["machine_links"]), (200, &serde_json::json!(0), &serde_json::json!(0)), "{again}");
+}
+
+/// The operator's token made roll code owner `meszmate` and worked in it; nobody's account held it
+/// (docs/accounts.md, "Claiming an owner"). An invite naming it makes the person who signs in
+/// with that address hold it: their session is that owner in roll code, its token made before
+/// still theirs, and no second owner is made. An org's owner, or one held now, can't be claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invite_hands_the_operators_owner_to_a_person() {
+    let home = tempfile::tempdir().unwrap();
+    let outbox = home.path().join("outbox");
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", outbox.display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let operator = |method: reqwest::Method, path: &str, body: serde_json::Value| {
+        let req = http.request(method, format!("{api}{path}")).bearer_auth(TOKEN).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    for (name, kind) in [("meszmate", "user"), ("acme", "org")] {
+        assert_eq!(operator(reqwest::Method::POST, "/v1/code/owners", serde_json::json!({ "name": name, "kind": kind })).await.0, 201);
+    }
+    let (s, minted) = operator(reqwest::Method::POST, "/v1/code/owners/meszmate/tokens", serde_json::json!({ "name": "ci" })).await;
+    assert_eq!(s, 201, "{minted}");
+    let (s, v) = operator(reqwest::Method::POST, "/v1/accounts/invites", serde_json::json!({ "email": "eve@example.com", "handle": "acme" })).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("owner_org")), "{v}");
+
+    let cookie = sign_in_invited(&http, &api, &outbox, serde_json::json!({ "email": "mate@example.com", "handle": "meszmate" })).await;
+    let code: serde_json::Value = http.get(format!("{api}/v1/code")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!((code["auth"]["caller"]["kind"].as_str(), code["auth"]["caller"]["owner"].as_str()), (Some("owner"), Some("meszmate")), "{code}");
+    let owners: serde_json::Value = http.get(format!("{api}/v1/code/owners")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(owners.as_array().unwrap().iter().filter(|o| o["kind"] == "user").count(), 1, "no second owner: {owners}");
+    let tokens = http.get(format!("{api}/v1/code/owners/meszmate/tokens")).header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(tokens.status(), 200, "the owner's tokens are the person's to manage");
+    let (s, v) = operator(reqwest::Method::POST, "/v1/accounts/invites", serde_json::json!({ "email": "eve@example.com", "handle": "meszmate" })).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("owner_held")), "{v}");
 }
 
 /// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in

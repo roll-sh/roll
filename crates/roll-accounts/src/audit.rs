@@ -115,7 +115,7 @@ pub(crate) fn status_of(e: &Error) -> u16 {
         Error::Unauthorized(_) => 401,
         Error::Forbidden(..) => 403,
         Error::NotFound(_) => 404,
-        Error::Conflict(_) => 409,
+        Error::Conflict(_) | Error::ConflictCode(..) => 409,
         Error::Unavailable(..) => 503,
         Error::Db(_) | Error::Internal(_) => 500,
     }
@@ -194,6 +194,13 @@ impl Accounts {
             "linked" => ("identity.link", user.to_string()),
             _ => ("user.create", if new == "provisioned" { clean_id(method) } else { user.to_string() }),
         };
+        let mut detail = json!({ "method": clean_id(method), "via": new });
+        // An invite that gave them an existing roll code owner: which.
+        if new == "invite"
+            && let Ok(Some((id, handle))) = self.claimed_owner(user)
+        {
+            detail["owner"] = json!({ "id": id, "name": handle });
+        }
         self.record(AccountEvent {
             actor,
             action: action.into(),
@@ -203,7 +210,7 @@ impl Accounts {
             status: 200,
             ip: who.ip,
             user_agent: who.user_agent.clone(),
-            detail: json!({ "method": clean_id(method), "via": new }),
+            detail,
         });
     }
 }

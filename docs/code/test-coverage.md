@@ -596,6 +596,16 @@ Open mode: `contract.rs::open_mode_makes_everyone_admin`.
 - A signed-in user's session (docs/accounts.md, rolld's gate) is their own user owner, made on
   first sign-in; an admin's is the admin: `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token`,
   `roll-accounts/tests/flows.rs::an_invite_becomes_a_session_by_email_code`.
+- An invite that claims an owner the operator's token made (docs/accounts.md, "Claiming an
+  owner"): the person who proves its address holds that owner (its handle, `SignedIn.code_owner`,
+  roll code's caller, the tokens made before), no second owner is made, `user.create` names it;
+  an org's owner, one held, or one whose account is off is a 409 (`owner_org`, `owner_held`,
+  `owner_suspended`), a second claim used later too, and turning the account off cuts the owner
+  off: `roll-accounts/tests/flows.rs::an_invite_claims_an_owner_no_account_holds`,
+  `rolld/tests/auth.rs::an_invite_hands_the_operators_owner_to_a_person`,
+  `roll-cli/tests/accounts.rs::the_operator_invites_the_first_person_from_the_cli` (`--handle`);
+  the dashboard's way there for the operator's token (the sidebar's line, the flow on People):
+  `apps/dashboard/src/components/bots/sidebar-bots.test.tsx`, `apps/dashboard/src/components/sign-in-yourself.test.tsx`.
 - Anonymous writes are 401 (the dashboard opens its sign-in prompt), never 403, including owner
   create, owner patch and token create: `api.rs::repos_rename_and_visibility`, `routes.rs::every_repo_route_follows_the_auth_matrix`.
 
