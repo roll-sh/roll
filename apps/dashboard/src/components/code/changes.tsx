@@ -461,7 +461,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               <div className="min-w-0 space-y-5">
                 {(c.body.trim() || writer) && (
                   <section className={`${sheet} px-5 py-4`}>
-                    <EditableBody value={c.body} canEdit={writer && c.state !== "landed"} onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())} className="text-[13.5px]" />
+                    <EditableBody repo={r.full_name} value={c.body} canEdit={writer && c.state !== "landed"} onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())} className="text-[13.5px]" />
                   </section>
                 )}
                 <RepoConversation repo={r} kind="change" id={c.id} />
