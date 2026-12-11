@@ -469,7 +469,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
-                    <DiffViewer files={diff.files} review={diffReview} />
+                    <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} />
                   ) : (
                     <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
                   )}

@@ -97,3 +97,18 @@ describe("DiffViewer: find", () => {
     expect(screen.queryByRole("textbox", { name: "Find in diff" })).toBeNull();
   });
 });
+
+describe("DiffViewer: Viewed", () => {
+  it("folds a file marked Viewed, counts it, and remembers it for the pull request", async () => {
+    localStorage.clear();
+    const { unmount } = render(<DiffViewer files={[fileDiff()]} viewedScope="chg_1" />);
+    expect(screen.getByText(/0 \/ 1 viewed/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("checkbox", { name: /^Viewed / }));
+    expect(screen.getByText(/1 \/ 1 viewed/)).toBeTruthy();
+    expect(screen.queryByText("const c = 4;")).toBeNull();
+    unmount();
+    render(<DiffViewer files={[fileDiff()]} viewedScope="chg_1" />);
+    expect(screen.getByRole("checkbox", { name: /^Viewed / })).toBeChecked();
+    expect(screen.queryByText("const c = 4;")).toBeNull();
+  });
+});
