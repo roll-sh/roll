@@ -985,6 +985,26 @@ with the project's id. Only its admins and owners arrange the canvas now: everyo
 locked board (`Board`'s `locked`), no Remove, no Add, and one line naming their role; settings
 offer rename to admins and Delete to owners. Driven as Ada, a developer, and as an admin.
 
+## A token's limits from its page (#2354)
+
+The checkup's "Give it an expiry", "Limit addresses" and "Limit its rate" opened a token page that
+could do none of them. It has a Limits panel now (`token-limits.tsx`): when it ends (a new length
+from now within the token policy), the addresses it's used from and its requests a minute, only
+what moved sent. Driven: 30 days, one address and 120 a minute read back from the server.
+
+## Irreversible actions confirm (#2355)
+
+Turning a person off (their handle typed), making them admin, a preview environment's secrets (its
+slug typed), a passkey, an SSH key, an identity provider and an audit sink each say what ends
+before they go. Not driven: People shows only to a signed-in admin account.
+
+## A secrets environment keeps up, and its deletes check the version (#2356)
+
+Its keys, folders, open requests and imports are read again quietly when the tab comes back and
+once a minute, and a row's and a batch's delete carry `if_version` as edits do. Driven: a
+teammate's new key showed on return, and deleting a key changed underneath was refused with the
+server's "changed since version 2" words.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -992,27 +1012,18 @@ Ranked by what a person notices first. The top item is in progress.
 1. **Issues page and search, in roll code.** `…/work` answers 500 ordered by state and priority,
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests.
-2. **A token's expiry, addresses and rate from its page.** The checkup's "Give it an expiry",
-   "Limit addresses" and "Limit its rate" open the token page, which has none of them (Edit sends
-   name and rules only); the server takes `expires_at`, `ip_allow` and `rate_per_minute`.
-3. **A secrets environment keeps up, and its deletes check the version.** The list never re-reads
-   (a teammate's key, an approved request), and a row's Delete sends no `if_version` though
-   edits do (409 `stale` exists).
-4. **Six one-click irreversible actions confirm:** turning a person off or making them admin (two
-   places), a preview environment's secrets, a passkey, an SSH key, an identity provider and an
-   audit sink.
-5. Smaller, verified: a new token's page says "ready" for one waiting on approval; Approvals
+2. Smaller, verified: a new token's page says "ready" for one waiting on approval; Approvals
    loads the inventory once per card; a service's log filters only filter what's loaded; a
    pending invite shows only in ⌘K; NoSQL's console drops typed CQL on a tab switch.
-6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
