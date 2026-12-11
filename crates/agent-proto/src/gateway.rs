@@ -2,11 +2,12 @@
 //! `crates/model-gateway` inside its daemon, and the owner's other machines send their providers'
 //! model requests to it with a client key of their own.
 //!
-//! The gateway is for API keys and compatible upstreams the owner pays for. It never stores,
-//! proxies or rotates consumer-subscription logins (Claude.ai or ChatGPT sign-ins), never presents
-//! one client as another, and never moves between keys of one provider to get around that
-//! provider's rate limits: it fails over between upstreams on errors and outages, by the owner's
-//! priority.
+//! Its upstreams are API keys and compatible base URLs the owner pays for, and the owner's own
+//! subscription sign-ins (`subscription` upstreams, [`SubscriptionProvider`]): signed in on the
+//! host (`gateway.signin.*`), kept only there, and taken in turn, the next after a 429 (the
+//! owner's choice). It never presents one client as another, and never moves between API keys of
+//! one provider to get around that provider's rate limits: it fails over between upstreams on
+//! errors and outages, by the owner's priority.
 //!
 //! - **Settings** ([`GatewaySettings`]) hold no secret: upstream keys arrive sealed to the gateway
 //!   daemon (`gateway.key`, the endpoints' `roll-seal-v1` box with the context
@@ -50,6 +51,23 @@ pub mod gateway_limits {
     pub const USAGE_ROWS: usize = 5000;
     /// The members' endpoint id (`EndpointSpec::id`) on every machine that uses the gateway.
     pub const ENDPOINT_ID: &str = "roll-gateway";
+    /// A move's box (`gateway.export` → `gateway.import`), base64url: every upstream key and
+    /// account sign-in at once.
+    pub const MOVE_SEALED: usize = 2 << 20;
+    /// A move's id (`gwm_` and hex).
+    pub const MOVE_ID: usize = 64;
+    /// Model patterns one key may name.
+    pub const KEY_MODELS: usize = 32;
+    /// Client keys one `gateway.usage` may be narrowed to (a person's own, "Your model access").
+    pub const USAGE_CLIENTS: usize = 64;
+    /// Public keys one person may hold on a gateway they don't manage.
+    pub const PERSON_KEYS: usize = 16;
+    /// Accounts one person may connect to a gateway they don't manage.
+    pub const PERSON_ACCOUNTS: usize = 16;
+    /// A roll user id (`added_by`, `created_by`).
+    pub const USER_ID: usize = 128;
+    /// Models one person's page lists.
+    pub const ME_ROWS: usize = 8;
 }
 
 /// The associated data an upstream's key is sealed with (`gateway.key`), so a box made for one
@@ -62,6 +80,33 @@ pub fn upstream_key_context(upstream: &str) -> String {
 /// (`gateway.upstream_key`): not [`upstream_key_context`], so one never opens as the other.
 pub fn upstream_ref_context(upstream: &str) -> String {
     format!("roll-gateway-upstream-ref:{upstream}")
+}
+
+/// Why a move from a gateway too old to export (a roll from before moves) left an upstream's key
+/// behind, word for word: the dashboard counts them ("2 API keys need adding again").
+pub const MOVE_OLD_KEY: &str = "the old machine's roll was too old to move it: add it again";
+/// The same for an account's sign-in.
+pub const MOVE_OLD_SIGNIN: &str = "the old machine's roll was too old to move it: sign in again";
+
+/// The associated data a move's box is sealed with (`gateway.export` on the gateway's machine,
+/// `gateway.import` on the one it moves to): it opens only on the machine it was sealed to, and
+/// only for that move, never as any other key.
+pub fn move_context(move_id: &str) -> String {
+    format!("roll-gateway-move:{move_id}")
+}
+
+/// A move's id: 1 to [`gateway_limits::MOVE_ID`] of `a-z`, `0-9` and `_`.
+pub fn check_move_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > gateway_limits::MOVE_ID || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return Err(format!("a move's id is 1 to {} of a-z, 0-9 and _", gateway_limits::MOVE_ID));
+    }
+    Ok(())
+}
+
+/// A move's box: its shape, at most [`gateway_limits::MOVE_SEALED`] (only its recipient can tell
+/// whether it opens).
+pub fn check_move_box(sealed: &SealedSecret) -> Result<(), String> {
+    roll_seal::Sealed::from(sealed).check_shape(gateway_limits::MOVE_SEALED).map(|_| ()).map_err(|_| "a move's box isn't a roll-seal-v1 or roll-seal-v2-p256 box of at most 2 MiB".into())
 }
 
 /// An API a request or an upstream speaks.
@@ -101,6 +146,233 @@ pub enum UpstreamKind {
     /// Any base URL that speaks Chat (`<base>/chat/completions`, `base_url` includes `/v1`), and
     /// Responses too when `responses` is set.
     OpenaiCompatible,
+    /// The owner's subscription sign-ins of `provider` (docs/code/gateway.md, "Subscriptions"):
+    /// the accounts signed in on this gateway (`gateway.signin.*`), one per request, moving to
+    /// the next after a 429. No key and no base URL: each provider's hosts are fixed.
+    Subscription,
+}
+
+/// A provider whose subscription sign-ins the gateway holds (docs/code/gateway.md,
+/// "Subscriptions"): CLIProxyAPI's sign-ins (v8.1.20 and its own Gemini CLI plugin). Every one
+/// goes out as roll except Antigravity and Devin, which work only as their own clients and
+/// present roll as them at the owner's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SubscriptionProvider {
+    /// Claude Pro/Max: Claude Code's OAuth (a browser sign-in, its code pasted back).
+    #[serde(rename = "claude")]
+    Claude,
+    /// ChatGPT plans through Codex's OAuth (a device code, or a browser sign-in).
+    #[serde(rename = "codex")]
+    Codex,
+    /// GitHub Copilot: GitHub's device flow, then Copilot's own token.
+    #[serde(rename = "copilot")]
+    Copilot,
+    /// Kimi Code on kimi.com (a device code).
+    #[serde(rename = "kimi")]
+    Kimi,
+    /// Kimi Code on kimi.ai (a device code).
+    #[serde(rename = "kimi-ai")]
+    KimiAi,
+    /// xAI's Grok CLI sign-in (a device code).
+    #[serde(rename = "xai")]
+    Xai,
+    /// Meta's Muse Code sign-in (a device code; the key it mints).
+    #[serde(rename = "meta")]
+    Meta,
+    /// A Google account's Gemini Code Assist (Gemini CLI's OAuth: a browser sign-in, the address
+    /// pasted back; requests to Code Assist's `v1internal` API).
+    #[serde(rename = "gemini-cli")]
+    GeminiCli,
+    /// A Google account's Antigravity (the Antigravity IDE's OAuth: a browser sign-in, the
+    /// address pasted back; requests to Code Assist's `v1internal` API as the IDE).
+    #[serde(rename = "antigravity")]
+    Antigravity,
+    /// Devin (Windsurf/Codeium) through `devin-cli`'s sign-in: a browser sign-in, its code pasted
+    /// back; requests to Codeium's Connect-RPC API as `devin-cli`.
+    #[serde(rename = "devin")]
+    Devin,
+}
+
+impl SubscriptionProvider {
+    pub const ALL: [SubscriptionProvider; 10] = [
+        SubscriptionProvider::Claude,
+        SubscriptionProvider::Codex,
+        SubscriptionProvider::Copilot,
+        SubscriptionProvider::Kimi,
+        SubscriptionProvider::KimiAi,
+        SubscriptionProvider::Xai,
+        SubscriptionProvider::Meta,
+        SubscriptionProvider::GeminiCli,
+        SubscriptionProvider::Antigravity,
+        SubscriptionProvider::Devin,
+    ];
+
+    /// Its id (`claude`, `kimi-ai`): what `gateway.signin.start` names.
+    pub fn id(self) -> &'static str {
+        match self {
+            SubscriptionProvider::Claude => "claude",
+            SubscriptionProvider::Codex => "codex",
+            SubscriptionProvider::Copilot => "copilot",
+            SubscriptionProvider::Kimi => "kimi",
+            SubscriptionProvider::KimiAi => "kimi-ai",
+            SubscriptionProvider::Xai => "xai",
+            SubscriptionProvider::Meta => "meta",
+            SubscriptionProvider::GeminiCli => "gemini-cli",
+            SubscriptionProvider::Antigravity => "antigravity",
+            SubscriptionProvider::Devin => "devin",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubscriptionProvider::Claude => "Claude",
+            SubscriptionProvider::Codex => "ChatGPT (Codex)",
+            SubscriptionProvider::Copilot => "GitHub Copilot",
+            SubscriptionProvider::Kimi => "Kimi (kimi.com)",
+            SubscriptionProvider::KimiAi => "Kimi (kimi.ai)",
+            SubscriptionProvider::Xai => "xAI Grok",
+            SubscriptionProvider::Meta => "Meta Muse",
+            SubscriptionProvider::GeminiCli => "Gemini (Google account)",
+            SubscriptionProvider::Antigravity => "Antigravity",
+            SubscriptionProvider::Devin => "Devin",
+        }
+    }
+
+    /// The sign-in flows it has, the default first.
+    pub fn flows(self) -> &'static [SigninFlow] {
+        match self {
+            SubscriptionProvider::Claude | SubscriptionProvider::GeminiCli | SubscriptionProvider::Antigravity | SubscriptionProvider::Devin => &[SigninFlow::Browser],
+            SubscriptionProvider::Codex => &[SigninFlow::Device, SigninFlow::Browser],
+            _ => &[SigninFlow::Device],
+        }
+    }
+
+    /// The models an upstream of it serves when its settings name none.
+    pub fn default_models(self) -> &'static [&'static str] {
+        match self {
+            SubscriptionProvider::Claude => &["claude-*"],
+            SubscriptionProvider::Codex => &["gpt-*", "codex-*"],
+            SubscriptionProvider::Copilot => &["gpt-*", "claude-*", "gemini-*", "grok-*"],
+            SubscriptionProvider::Kimi | SubscriptionProvider::KimiAi => &["kimi-*"],
+            SubscriptionProvider::Xai => &["grok-*"],
+            SubscriptionProvider::Meta => &["muse-*"],
+            SubscriptionProvider::GeminiCli => &["gemini-*"],
+            SubscriptionProvider::Antigravity => &["gemini-*", "claude-*"],
+            // Devin's own model ids (`swe-2-high`), or any of its ids behind `devin/`.
+            SubscriptionProvider::Devin => &["swe-*", "devin/*"],
+        }
+    }
+
+    /// The upstream id a first sign-in adds for it (`claude-subscription`).
+    pub fn upstream_id(self) -> String {
+        format!("{}-subscription", self.id())
+    }
+
+    pub fn parse(id: &str) -> Option<SubscriptionProvider> {
+        SubscriptionProvider::ALL.into_iter().find(|p| p.id() == id)
+    }
+}
+
+/// How a person signs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninFlow {
+    /// They open `url`, enter `code` there, and the gateway polls until the provider says yes.
+    Device,
+    /// They open `url` and sign in; the provider sends their browser to a `localhost` address
+    /// that doesn't load, and they paste that address (or the code the page shows) back
+    /// (`gateway.signin.finish`).
+    Browser,
+}
+
+/// The associated data the pasted address (or code) of a browser sign-in is sealed with
+/// (`gateway.signin.finish`), so it opens only on the gateway's host, for that sign-in.
+pub fn signin_context(signin: &str) -> String {
+    format!("roll-gateway-signin:{signin}")
+}
+
+/// `gateway.signin.start`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySignin {
+    /// `gws_…`: what `finish`, `status` and `cancel` name.
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    pub flow: SigninFlow,
+    /// Where the person goes: the provider's sign-in page, or its device page.
+    pub url: String,
+    /// A device flow's code, to type in at `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// When the sign-in stops waiting.
+    pub expires_at: Millis,
+}
+
+/// Where a sign-in is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninState {
+    Waiting,
+    Done,
+    Failed,
+    Expired,
+}
+
+/// `gateway.signin.status`'s (and `finish`'s) answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySigninStatus {
+    pub id: String,
+    pub state: SigninState,
+    /// The account it made (or signed in again), once `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Who started it (a roll user id, as `gateway.signin.start` said): the relay lets only them,
+    /// or someone who manages the gateway, finish or cancel it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+}
+
+/// An account's health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    /// In use.
+    Ready,
+    /// Its token is being renewed.
+    Refreshing,
+    /// The provider asked to wait (a 429), until `cooling_until`.
+    Cooling,
+    /// Its last requests failed; it's tried again shortly.
+    Failed,
+    /// The provider no longer takes its sign-in (its refresh was refused): sign in again.
+    SignedOut,
+    /// Whoever connected it (or someone who manages the gateway) paused it: no request goes to it
+    /// until it's resumed (`gateway.account.pause`).
+    Paused,
+}
+
+/// A subscription account signed in on the gateway (never a token).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayAccount {
+    /// `gwa_…`.
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    /// What the provider calls it (a GitHub login, an organisation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub state: AccountState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_until: Option<Millis>,
+    pub created_at: Millis,
+    /// Who connected it (a roll user id): only they, or someone who manages the gateway, pause or
+    /// remove it. Unset: connected before roll kept it, or on a standalone gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
 }
 
 impl UpstreamKind {
@@ -114,6 +386,7 @@ impl UpstreamKind {
             UpstreamKind::Openrouter => "OpenRouter",
             UpstreamKind::AnthropicCompatible => "Anthropic-compatible",
             UpstreamKind::OpenaiCompatible => "OpenAI-compatible",
+            UpstreamKind::Subscription => "Subscription",
         }
     }
 
@@ -126,6 +399,8 @@ impl UpstreamKind {
             // Built from `region` (and `project`).
             UpstreamKind::Bedrock | UpstreamKind::Vertex => None,
             UpstreamKind::AzureOpenai | UpstreamKind::AnthropicCompatible | UpstreamKind::OpenaiCompatible => None,
+            // Each provider's own hosts (`model-gateway/src/subscription`).
+            UpstreamKind::Subscription => None,
         }
     }
 
@@ -174,6 +449,9 @@ pub struct UpstreamSpec {
     /// Kept but not used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// `subscription`: whose sign-ins it uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<SubscriptionProvider>,
 }
 
 /// One step of a route: an upstream, and the model name to ask it for (unset: the client's).
@@ -397,6 +675,17 @@ impl UpstreamSpec {
         if self.responses && self.kind != UpstreamKind::OpenaiCompatible {
             return Err("only an OpenAI-compatible upstream says whether it speaks Responses".into());
         }
+        match (self.kind, self.provider) {
+            (UpstreamKind::Subscription, None) => return Err("a subscription upstream names its provider (claude, codex, …)".into()),
+            (UpstreamKind::Subscription, Some(_)) => {
+                // Its hosts are the provider's own, and its sign-ins are kept on the host.
+                if self.base_url.is_some() || self.key_ref.is_some() || self.allow_private {
+                    return Err("a subscription upstream has no base URL, key or private address: its provider's hosts are fixed".into());
+                }
+            }
+            (_, Some(_)) => return Err("only a subscription upstream names a provider".into()),
+            (_, None) => {}
+        }
         if self.models.len() > l::MODELS {
             return Err(format!("at most {} models per upstream", l::MODELS));
         }
@@ -487,9 +776,10 @@ pub struct UpstreamKey {
     pub key: KeyState,
 }
 
-/// A client key (`rgk_…`): one per machine that uses the gateway, and any made by hand. The
-/// gateway keeps only its hash; nothing can show it again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A client key (`rgk_…`): one per machine that uses the gateway, one per person or computer
+/// on its public address, and any made by hand. The gateway keeps only its hash; nothing can show
+/// it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayClient {
     /// `gwc_…`.
     pub id: String,
@@ -498,6 +788,242 @@ pub struct GatewayClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineId>,
     pub created_at: Millis,
+    /// A key for the gateway's public address (docs/code/gateway.md, "The public address"):
+    /// made by a person on the relay, for a person or a computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+    /// What it may do.
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub limits: KeyLimits,
+    /// The key's last 4 characters, to tell keys apart (they're part of its checksum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last4: Option<String>,
+    /// Who made it (a roll user id), for usage by person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// The tools it was used from ("Claude Code", "Codex"), read from their user agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// What a client key may do. Unset parts don't limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyLimits {
+    /// The models it may ask for, as patterns (`claude-*`; a route's name is a model); empty:
+    /// every model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// When it stops working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Millis>,
+    /// The tokens (input, output and cache) it may use in a UTC day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_tokens: Option<u64>,
+    /// `daily_tokens` is its maker's (`created_by`), not its own: every key they made on the
+    /// gateway counts against it together, revoked ones too, so a new key never starts a fresh
+    /// day. Set on a member's keys ([`GatewayPlan::member_limits`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_person: bool,
+}
+
+impl KeyLimits {
+    pub fn is_none(&self) -> bool {
+        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none() && !self.per_person
+    }
+
+    /// A member's key's limits from the members' limits: a daily budget is the person's.
+    pub fn for_member(&self) -> KeyLimits {
+        KeyLimits { per_person: self.daily_tokens.is_some(), ..self.clone() }
+    }
+
+    pub fn check(mut self) -> Result<KeyLimits, String> {
+        if self.models.len() > gateway_limits::KEY_MODELS {
+            return Err(format!("a key names at most {} models", gateway_limits::KEY_MODELS));
+        }
+        for m in &mut self.models {
+            *m = m.trim().to_string();
+            if m.is_empty() || m.len() > gateway_limits::MODEL || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err("a key's model is a name or a pattern ending in *".into());
+            }
+        }
+        self.models.sort();
+        self.models.dedup();
+        if self.daily_tokens == Some(0) {
+            return Err("a daily token budget is at least 1".into());
+        }
+        Ok(self)
+    }
+
+    /// Whether the key may ask for `model`.
+    pub fn allows(&self, model: &str) -> bool {
+        self.models.is_empty() || self.models.iter().any(|p| pattern_matches(p, model))
+    }
+}
+
+/// What a public key is sealed with for the browser that asked for it (it opens it once, shows
+/// it, and drops it).
+pub const PUBLIC_KEY_CONTEXT: &str = "roll-gateway-public-key";
+
+/// The gateway's public address (docs/code/gateway.md, "The public address"): one per gateway,
+/// `https://<slug>.gateway.roll.sh`, the same wherever the gateway runs. Kept by the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPublic {
+    /// `<owner>-<4 random lowercase characters>`: readable, not a secret.
+    pub slug: String,
+    /// It takes requests (off: every request through it is refused, keys kept).
+    pub on: bool,
+    /// The address, as the relay serves it (filled in on reads).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
+/// `PUT …/gateway/public`: turn the public address on or off (the first time makes its slug).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPublicSet {
+    pub on: bool,
+}
+
+/// `POST …/gateway/keys`: a key for the public address, sealed to the browser's one-time
+/// `seal_key` with [`PUBLIC_KEY_CONTEXT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeyNew {
+    pub name: String,
+    pub seal_key: String,
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub limits: KeyLimits,
+}
+
+/// `POST …/gateway/keys`' answer: the key's client, the key sealed to the asker, and the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeyMade {
+    pub client: GatewayClient,
+    pub sealed: SealedSecret,
+    pub url: String,
+}
+
+/// `GET /v1/connect` on the public domain: where a key's gateway is (`roll connect`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayConnect {
+    pub url: String,
+    /// The key's name ("Matthew's laptop").
+    pub name: String,
+}
+
+/// Someone's place in the owner whose gateway it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayRole {
+    /// The owner is this person (a personal gateway).
+    Owner,
+    /// One of the org's owners or admins: they manage the gateway.
+    Admin,
+    /// One of the org's members: they use it, and manage only what they connected and made.
+    Member,
+}
+
+/// `GET …/gateway/me`: one person's page on the owner's gateway ("Your model access",
+/// docs/code/gateway.md). What's theirs in full; of everyone else's, only totals and, per
+/// account, a provider and a state. Never another person's email, key or usage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMe {
+    /// The owner whose gateway it is.
+    pub owner: String,
+    /// The person: a roll user id, and their name.
+    pub person: String,
+    pub name: String,
+    pub role: GatewayRole,
+    /// They manage the gateway: its settings, and everyone's accounts and keys.
+    pub manages: bool,
+    /// The computer it runs on, by name.
+    pub host: String,
+    /// The host's seal key, to seal a sign-in's pasted address to it in the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_key: Option<String>,
+    /// The providers the host signs in to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signins: Vec<SubscriptionProvider>,
+    /// The host answered just now: account states and usage are live.
+    pub live: bool,
+    /// The public address, while it's on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The accounts this person connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GatewayAccount>,
+    /// Everyone else's accounts, which this person's requests share: nothing that says whose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<SharedAccount>,
+    /// This person's keys for the public address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<GatewayClient>,
+    /// When each of those keys last sent a request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys_seen: Vec<ClientSeen>,
+    /// This week's usage (unset: the host didn't answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<GatewayMeUsage>,
+}
+
+/// Another person's account on the gateway, as a person who doesn't manage it sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedAccount {
+    pub provider: SubscriptionProvider,
+    pub state: AccountState,
+}
+
+/// A person's week on the gateway: `[from, to)`, whole UTC days, and the week before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMeUsage {
+    pub from: Millis,
+    pub to: Millis,
+    /// Theirs this week.
+    pub tokens: u64,
+    pub requests: u64,
+    /// What it's worth at list prices (micro-dollars): an estimate, not a bill.
+    pub cost_micros: u64,
+    /// The part of it that went through API keys, not subscriptions.
+    pub api_key_cost_micros: u64,
+    /// Theirs the week before.
+    pub last_week_requests: u64,
+    /// Everyone's this week (a total: nobody's own).
+    pub everyone_tokens: u64,
+    /// The models they used this week, most first (at most [`gateway_limits::ME_ROWS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<UsageShare>,
+    /// Each of their accounts' tokens this week (everyone's requests through it), and every
+    /// account's together: how much of the week each one carried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<UsageShare>,
+    pub accounts_tokens: u64,
+}
+
+/// Tokens by a model or an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageShare {
+    pub key: String,
+    pub tokens: u64,
+}
+
+/// `POST …/gateway/signins`: start signing an account of `provider` in on the gateway's host, as
+/// the person asking (it's theirs to pause and remove).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySigninNew {
+    pub provider: SubscriptionProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<SigninFlow>,
+}
+
+/// `POST …/gateway/signins/{id}/finish`: the address the browser landed on (or the code its page
+/// showed), sealed in the browser to the host with [`signin_context`]`(id)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySigninPaste {
+    pub sealed: SealedSecret,
+}
+
+/// `PATCH …/gateway/accounts/{account}`: pause an account or resume it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayAccountSet {
+    pub paused: bool,
 }
 
 /// Whether the gateway is serving.
@@ -529,6 +1055,12 @@ pub struct GatewayInfo {
     pub clients: Vec<GatewayClient>,
     #[serde(default)]
     pub run: GatewayRun,
+    /// The providers this host can sign into (unset: an older host, API keys only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signins: Vec<SubscriptionProvider>,
+    /// The subscription accounts signed in here (never a token).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GatewayAccount>,
 }
 
 /// An upstream's circuit (closed: in use).
@@ -579,6 +1111,9 @@ pub struct GatewayStatus {
     /// list, at most 500.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// Every subscription account and its health.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GatewayAccount>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,6 +1146,10 @@ pub enum UsageBy {
     Project,
     Thread,
     Upstream,
+    /// The client key (`gwc_…`): a machine's, or a public key's.
+    Client,
+    /// The subscription account that answered (`gwa_…`; empty for an API key's upstream).
+    Account,
 }
 
 /// The bucket usage is summed over.
@@ -666,6 +1205,9 @@ pub struct Attempt {
     pub ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A subscription upstream's account (`gwa_…`) it went to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// A request in the log (the last 7 days; bodies only when `log_bodies` is on).
@@ -728,6 +1270,10 @@ pub struct LogBody {
 pub struct IssuedClient {
     pub client: GatewayClient,
     pub sealed: SealedSecret,
+    /// The key's SHA-256 (hex): the relay keeps it to refuse unknown keys at the public address
+    /// and to revoke a key found leaked. It opens nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hash: Option<String>,
 }
 
 /// A way the owner's machines reach the gateway: a URL the host listens on (`http://<a listen
@@ -782,6 +1328,15 @@ pub struct GatewayPlan {
     /// The owner read the notice (every AI request from the members goes out from the host).
     #[serde(default)]
     pub acknowledged_at: Millis,
+    /// Its public address, once it was turned on (the relay's: a `PUT` keeps what's there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<GatewayPublic>,
+    /// What every key of someone who doesn't manage the gateway may do (docs/code/gateway.md,
+    /// "Members' limits"): set by whoever manages it, applied to each member's keys, new and old,
+    /// with a daily budget counted per person. Unset: their keys have no limits of their own. A
+    /// `PUT` without it keeps what's there.
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub member_limits: KeyLimits,
     #[serde(default)]
     pub updated_at: Millis,
 }
@@ -802,6 +1357,8 @@ impl GatewayPlan {
         if self.members.len() > gateway_limits::CLIENTS {
             return Err(format!("at most {} machines use one gateway", gateway_limits::CLIENTS));
         }
+        // Whose a daily budget is, is each member key's own (`KeyLimits::for_member`).
+        self.member_limits = KeyLimits { per_person: false, ..self.member_limits }.check()?;
         Ok(self)
     }
 
@@ -821,6 +1378,41 @@ pub struct GatewayJoin {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ProviderId>,
+}
+
+/// Something a move couldn't carry, and why (docs/code/gateway.md, "Moving it"): a signed-out
+/// account, a 1Password key the new machine can't read. Names and reasons only, never a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveLeft {
+    /// "Claude (ada@example.com)", "Amazon Bedrock's key".
+    pub what: String,
+    pub why: String,
+}
+
+/// `gateway.import`'s answer: how many accounts and upstream keys the new machine took, and what
+/// it couldn't (the old machine's `left` too).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayImported {
+    pub accounts: u32,
+    pub keys: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<MoveLeft>,
+}
+
+/// `POST …/gateway/move`: run the gateway on another of the owner's machines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMove {
+    pub to: MachineId,
+}
+
+/// The move's answer: the plan on its new machine, what couldn't move, and whether the old
+/// machine forgot its copy (`false`: it was away, and forgets it as it next connects).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayMoved {
+    pub plan: GatewayPlan,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<MoveLeft>,
+    pub wiped: bool,
 }
 
 /// The gateway commands' key changes for upstreams reuse the endpoints' [`KeyChange`].
@@ -844,6 +1436,21 @@ mod tests {
             allow_private: false,
             key_ref: None,
             disabled: false,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn subscription_upstreams_name_a_provider_and_nothing_else() {
+        let sub = UpstreamSpec { kind: UpstreamKind::Subscription, ..upstream(UpstreamKind::Subscription) };
+        assert!(sub.clone().check().unwrap_err().contains("provider"));
+        let claude = UpstreamSpec { provider: Some(SubscriptionProvider::Claude), ..sub.clone() };
+        assert!(claude.clone().check().is_ok());
+        assert!(UpstreamSpec { base_url: Some("https://x.example".into()), ..claude.clone() }.check().unwrap_err().contains("fixed"));
+        assert!(UpstreamSpec { provider: Some(SubscriptionProvider::Codex), ..upstream(UpstreamKind::Anthropic) }.check().unwrap_err().contains("only a subscription"));
+        for p in SubscriptionProvider::ALL {
+            assert_eq!(SubscriptionProvider::parse(p.id()), Some(p));
+            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::Value::from(p.id()));
         }
     }
 

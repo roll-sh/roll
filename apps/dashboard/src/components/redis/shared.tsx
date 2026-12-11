@@ -117,13 +117,13 @@ export function SettingsFields({
   );
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+export function Field({ label, hint, hintId, children }: { label: string; hint?: string; /** The hint's id, when its field names it as its reason (`aria-describedby`). */ hintId?: string; children: ReactNode }) {
   return (
     <label className="block min-w-0 space-y-1">
       <span className="block text-[11px] text-subtle">{label}</span>
       {children}
       {/* What to type, in a sentence: it wraps (cut off, the end of the guidance was lost). */}
-      {hint && <span className="block text-[11px] leading-snug text-pretty text-subtle">{hint}</span>}
+      {hint && <span id={hintId} className="block text-[11px] leading-snug text-pretty text-subtle">{hint}</span>}
     </label>
   );
 }

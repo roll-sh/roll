@@ -148,7 +148,7 @@ test("dry run plans and changes nothing; a run converges; the next run plans not
     assert.equal(cloud.settings.security_header.strict_transport_security.enabled, true);
     const site = fake.zones["roll.site"];
     assert.equal(site.settings.min_tls_version, "1.2");
-    assert.deepEqual(site.routes.map((r) => `${r.pattern} ${r.script ?? "-"}`).sort(), ["*.roll.site/* roll-cdn", "other.roll.site/* someone-else"]);
+    assert.deepEqual(site.routes.map((r) => `${r.pattern} ${r.script ?? "-"}`).sort(), ["*.roll.site/* roll-cdn", "other.roll.site/* someone-else", "roll.site/* roll-cdn"]);
 
     fake.writes.length = 0;
     const again = await run(api, origin, false);
@@ -196,7 +196,7 @@ test("a second region's file manages only its own records", () =>
     assert.equal(conflicts, 0);
     const names = fake.zones["roll.sh"].records.map((r) => r.name);
     for (const name of ["*.pg.eu-west-1.roll.sh", "origin.eu-west-1.roll.sh", "*.pg.us-east-1.roll.sh", "api.roll.sh"]) assert.ok(names.includes(name), name);
-    // origin and the six regional names in roll.sh
-    assert.equal(fake.zones["roll.sh"].records.length, before + 7);
+    // origin and the other regional names in roll.sh
+    assert.equal(fake.zones["roll.sh"].records.length, before + eu.zones["roll.sh"].records.length);
     assert.ok(!lines.some((l) => l.includes("- delete")), lines.join("\n"));
   }));

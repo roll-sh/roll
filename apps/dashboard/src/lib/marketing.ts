@@ -662,13 +662,13 @@ export const PRODUCTS: Product[] = [
     insteadOf: "LiteLLM-style proxies, keys on every laptop",
     connect: "the Messages, Chat or Responses API",
     headline: "Point every agent at one URL.",
-    tagline: "Your model keys, behind one gateway you run.",
-    blurb: "Anthropic Messages, OpenAI Responses and Chat Completions in; Anthropic, OpenAI, Azure, Bedrock, Vertex, OpenRouter or any compatible URL out.",
+    tagline: "Your team's model access, behind one gateway you run.",
+    blurb: "Anthropic Messages, OpenAI Responses and Chat Completions in; your team's subscriptions, Anthropic, OpenAI, Azure, Bedrock, Vertex, OpenRouter or any compatible URL out.",
     features: [
       { icon: Shuffle, title: "Failover", body: "Move to the next upstream when one fails, translating between APIs on the way." },
       { icon: KeyRound, title: "Keys per machine", body: "Each member's machine gets its own client key, revocable on its own." },
       { icon: Receipt, title: "Usage and cost", body: "Every request is recorded with its tokens and its cost." },
-      { icon: Scale, title: "Honest by design", body: "It takes API keys only, never a consumer-subscription login, and never presents itself as another client." },
+      { icon: Scale, title: "Sign-ins stay put", body: "Subscription sign-ins live only on the gateway's machine; roll never holds them, and each person manages their own." },
     ],
     scenes: [
       {

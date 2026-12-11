@@ -17,6 +17,9 @@
 //!   endpoint for other models; an access token from the service account's JWT ([`vertex`]),
 //!   cached until a minute before it expires.
 //!
+//! - Subscription: the provider's own API on one of its accounts' tokens
+//!   ([`crate::subscription::providers::request`]); never through [`Upstream::generate`].
+//!
 //! A `base_url` set on Bedrock or Vertex replaces the regional host (a VPC endpoint, or a mock
 //! in tests). Nothing here reads the client's headers beyond what [`Forward`] carries.
 //!
@@ -46,7 +49,14 @@ pub struct Forward {
     /// Messages upstreams only.
     pub anthropic_version: Option<String>,
     pub anthropic_beta: Option<String>,
+    /// Headers the client itself sent that a subscription's provider reads (Claude Code's
+    /// `x-app`, Codex's `originator`, `version` and `session_id`), passed on as they came and
+    /// only when they came: the gateway never makes one up ([`FORWARDED`]).
+    pub client: Vec<(String, String)>,
 }
+
+/// The client's own headers [`Forward::client`] may carry.
+pub const FORWARDED: &[&str] = &["x-app", "originator", "version", "session_id"];
 
 /// How an upstream's answer is framed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +65,12 @@ pub enum Framing {
     Http,
     /// Bedrock's event stream: each `chunk` is one Messages stream event.
     EventStream,
+    /// Gemini's `generateContent` JSON, or its SSE chunks: read as a Messages answer
+    /// ([`crate::wire::gemini_to_messages`], [`crate::wire::GeminiStream`]).
+    Gemini,
+    /// Devin's Connect-RPC frames: read as a Messages answer ([`crate::wire::devin_to_messages`],
+    /// [`crate::wire::DevinStream`]).
+    Devin,
 }
 
 /// A request ready to send.
@@ -123,6 +139,7 @@ impl Upstream {
             UpstreamKind::Vertex | UpstreamKind::Openrouter => &[Chat],
             UpstreamKind::OpenaiCompatible if !self.spec.responses => &[Chat],
             UpstreamKind::Openai | UpstreamKind::AzureOpenai | UpstreamKind::OpenaiCompatible => &[Chat, Responses],
+            UpstreamKind::Subscription => self.spec.provider.map_or(&[Chat], |p| crate::subscription::providers::speaks(p, model)),
         }
     }
 
@@ -188,6 +205,8 @@ impl Upstream {
             UpstreamKind::Vertex => headers.push(("authorization".into(), format!("Bearer {}", self.vertex_token(ctx).await?.expose()))),
             // Signed (or a bearer key) once the body is final: see `bedrock_auth`.
             UpstreamKind::Bedrock => {}
+            // An account's token, per request: `subscription::providers::request`.
+            UpstreamKind::Subscription => return Err("a subscription upstream is sent through its accounts".into()),
         }
         Ok(())
     }
@@ -334,7 +353,7 @@ impl Upstream {
             }
             UpstreamKind::AzureOpenai => self.url("/openai/v1/models")?,
             UpstreamKind::Openai | UpstreamKind::Openrouter | UpstreamKind::OpenaiCompatible => self.url("/models")?,
-            UpstreamKind::Bedrock | UpstreamKind::Vertex => return Ok(None),
+            UpstreamKind::Bedrock | UpstreamKind::Vertex | UpstreamKind::Subscription => return Ok(None),
         };
         let mut headers = vec![("user-agent".to_string(), crate::server::user_agent(None))];
         if matches!(self.spec.kind, UpstreamKind::Anthropic | UpstreamKind::AnthropicCompatible) {
@@ -396,14 +415,19 @@ impl Upstream {
 
     /// The request, on the client its address allows.
     pub fn send(&self, net: &Net, out: Outgoing) -> Result<reqwest::RequestBuilder, String> {
-        let client = net.client(&out.url, self.spec.allow_private)?;
-        let mut req = client.request(out.method, out.url);
-        for (k, v) in out.headers {
-            req = req.header(k, v);
-        }
-        if let Some(b) = out.body {
-            req = req.body(b);
-        }
-        Ok(req)
+        send_on(net, out, self.spec.allow_private)
     }
+}
+
+/// `out` on the client its address allows (a private one only with `allow_private`).
+pub fn send_on(net: &Net, out: Outgoing, allow_private: bool) -> Result<reqwest::RequestBuilder, String> {
+    let client = net.client(&out.url, allow_private)?;
+    let mut req = client.request(out.method, out.url);
+    for (k, v) in out.headers {
+        req = req.header(k, v);
+    }
+    if let Some(b) = out.body {
+        req = req.body(b);
+    }
+    Ok(req)
 }

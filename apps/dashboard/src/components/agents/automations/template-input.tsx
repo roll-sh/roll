@@ -49,6 +49,7 @@ export function TemplateInput({
   const [index, setIndex] = useState(0);
   const caretAfter = useRef<number | null>(null);
   const list = useId();
+  const errId = useId();
   const options = useMemo(() => (pick ? matchVariables(variables, pick.query).slice(0, 40) : []), [pick, variables]);
   // An open picker sits under the field: bring it into the panel's view (jsdom has no scrolling).
   const listEl = useRef<HTMLUListElement>(null);
@@ -127,6 +128,7 @@ export function TemplateInput({
     value,
     "aria-label": label,
     "aria-invalid": error ? true : undefined,
+    "aria-describedby": error && !open ? errId : undefined,
     "aria-autocomplete": "list" as const,
     "aria-expanded": !!pick && options.length > 0,
     "aria-controls": pick ? list : undefined,
@@ -223,7 +225,7 @@ export function TemplateInput({
         })}
       </Pop>
       {error && !open ? (
-        <p className="mt-1 text-[11.5px] text-danger">{error}</p>
+        <p id={errId} className="mt-1 text-[11.5px] text-danger">{error}</p>
       ) : preview != null ? (
         <p className="mt-1 line-clamp-2 font-mono text-[11px] break-all text-subtle" title={preview}>
           <span className="text-faint">→ </span>

@@ -213,6 +213,28 @@ it("a label holds one control; several are a group, not a label around labels", 
   expect(found, "Make it a group: `<Field group …>` (a div with role=group named by its heading), or a `<fieldset>` with a `<legend>`, so each control keeps its own label's name.").toEqual([]);
 });
 
+// "Invalid" alone tells a screen reader nothing to fix: the field names the element that says why,
+// so the reason is read with it (GitHub's and Linear's forms). Checked in the element's own
+// attributes, or in the object literal a spread hands them from (template-input.tsx).
+it("a field marked invalid names what says why (aria-describedby)", () => {
+  const found: string[] = [];
+  for (const path of sources(srcRoot)) {
+    if (!path.endsWith(".tsx")) continue;
+    const src = readFileSync(path, "utf8");
+    if (!src.includes("aria-invalid")) continue;
+    const rel = relative(srcRoot, path);
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const name = (p: ts.Node) => (ts.isJsxAttribute(p) ? p.name.getText(s) : ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) ? (ts.isStringLiteral(p.name) ? p.name.text : p.name.getText(s)) : "");
+    walk(s, (n) => {
+      if (name(n) !== "aria-invalid") return;
+      const props = (n.parent as ts.JsxAttributes | ts.ObjectLiteralExpression).properties;
+      if (props.some((p) => ["aria-describedby", "aria-errormessage"].includes(name(p)))) return;
+      found.push(`${rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Say why with the field: give the element that shows its error an id from `useId()` and add `aria-describedby={bad ? id : undefined}` beside `aria-invalid` (if nothing says why, add one sentence in `text-[11.5px] text-danger`).").toEqual([]);
+}, 20_000);
+
 // ⌘K is how people jump (Linear's): billing, invites and a new org weren't in it until #2279.
 // Every app route without a parameter is one of its pages, or says here why not.
 const NOT_IN_PALETTE: Record<string, string> = {

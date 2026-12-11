@@ -1,5 +1,5 @@
 import { Database, KeyRound } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { SECRET_KEY, type Environment, type LinkTarget, type NewDecoy, type Secret } from "@/lib/secrets-api";
 import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
@@ -31,6 +31,7 @@ const KINDS: Record<Kind, { value: string; suggest: string[]; ends: string }> = 
  */
 export function DecoyDialog({ open, onClose, env, path, taken, onPlanted }: { open: boolean; onClose: () => void; env: Environment; path: string; taken: Set<string>; onPlanted: (s: Secret) => void }) {
   const { api } = useSecrets();
+  const problemId = useId();
   const [kind, setKind] = useState<Kind>("rlt");
   const [picked, setPicked] = useState<string | null>(null);
   // The project's Postgres databases, as the links dialog lists them (`GET …/links`): what the API lets a decoy's role be made in.
@@ -109,9 +110,10 @@ export function DecoyDialog({ open, onClose, env, path, taken, onPlanted }: { op
             spellCheck={false}
             autoFocus
             aria-invalid={problem !== null}
+            aria-describedby={problem !== null ? problemId : undefined}
           />
         </label>
-        {problem && <p className="text-[11.5px] text-danger">{problem}</p>}
+        {problem && <p id={problemId} className="text-[11.5px] text-danger">{problem}</p>}
         <div className="flex flex-wrap gap-1.5">
           {about.suggest.filter((s) => !taken.has(s)).map((s) => (
             <button key={s} className="min-h-6 rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-accent/50 hover:text-fg" onClick={() => setKey(s)}>

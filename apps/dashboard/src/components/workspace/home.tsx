@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
-import { NOTHING, pills, reviewPills, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
+import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
@@ -20,6 +20,7 @@ import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
 import { useShortcuts } from "@/lib/shortcuts";
+import { takeReturn } from "@/lib/return-to";
 
 /**
  * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
@@ -30,6 +31,12 @@ import { useShortcuts } from "@/lib/shortcuts";
  * didn't load are a dash, never "$0.00".
  */
 export function Home() {
+  // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
+  // address the provider's return couldn't carry: back to it.
+  useEffect(() => {
+    const to = takeReturn();
+    if (to) window.location.replace(to);
+  }, []);
   const ws = useWorkspace();
   const orgs = useOrgs();
   // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
@@ -42,7 +49,8 @@ export function Home() {
   const known = ws.status === "ready";
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
-  const waitingOn = known ? [...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)), ...reviewPills(reviews)] : [];
+  const invites = useInviteAsks();
+  const waitingOn = known ? [...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)), ...reviewPills(reviews), ...invitePills(invites)] : [];
   // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
   const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];

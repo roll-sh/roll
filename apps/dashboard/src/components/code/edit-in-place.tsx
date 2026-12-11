@@ -1,4 +1,4 @@
-import { Pencil } from "lucide-react";
+import { Pencil, Plus } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Markdown } from "./markdown";
 
@@ -77,7 +77,7 @@ export function EditableTitle({ value, canEdit, onSave, children }: { value: str
 }
 
 /** A description in Markdown, with an Edit for its writers: the text as typed while editing. */
-export function EditableBody({ value, canEdit, onSave, className = "" }: { value: string; canEdit: boolean; onSave: (body: string) => Promise<unknown>; className?: string }) {
+export function EditableBody({ value, canEdit, onSave, className = "", repo }: { value: string; canEdit: boolean; onSave: (body: string) => Promise<unknown>; className?: string; /** Links `#N` in it to the repo's issue or pull request. */ repo?: string }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(value);
   const [busy, setBusy] = useState(false);
@@ -85,7 +85,7 @@ export function EditableBody({ value, canEdit, onSave, className = "" }: { value
   if (!editing)
     return (
       <div className="group/body relative">
-        {value.trim() ? <Markdown source={value} className={className} /> : <p className="text-[13px] text-subtle">No description.</p>}
+        {value.trim() ? <Markdown source={value} className={className} repo={repo} /> : <p className="text-[13px] text-subtle">No description.</p>}
         {canEdit && (
           <button type="button" aria-label="Edit the description" title="Edit the description" className={`${editBtn} absolute -top-1 -right-2`} onClick={() => (setText(value), setError(null), setEditing(true))}>
             <Pencil className="size-3.5" strokeWidth={1.5} />
@@ -143,11 +143,19 @@ export function parseLabels(text: string): string[] {
 }
 
 /** Labels, set where they're shown (GitHub's side rail): chips, and for its writers an Edit that takes them as text. */
-export function LabelsField({ labels, canEdit, onSave }: { labels: string[]; canEdit: boolean; onSave: (labels: string[]) => Promise<unknown> }) {
+/** `inline`: under a title, with no heading to say what it is: none reads "Add labels" (to a writer). */
+export function LabelsField({ labels, canEdit, onSave, inline = false }: { labels: string[]; canEdit: boolean; onSave: (labels: string[]) => Promise<unknown>; inline?: boolean }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const edit = () => (setText(labels.join(", ")), setError(null), setEditing(true));
+  if (!editing && inline && !labels.length)
+    return canEdit ? (
+      <button type="button" onClick={edit} className="inline-flex min-h-6 items-center gap-1 text-subtle transition-colors hover:text-fg">
+        <Plus className="size-3.5" strokeWidth={1.5} /> Add labels
+      </button>
+    ) : null;
   if (!editing)
     return (
       <span className="flex flex-wrap items-center gap-1.5">
@@ -161,7 +169,7 @@ export function LabelsField({ labels, canEdit, onSave }: { labels: string[]; can
           <span className="text-subtle">None</span>
         )}
         {canEdit && (
-          <button type="button" aria-label="Edit the labels" title="Edit the labels" className={editBtn} onClick={() => (setText(labels.join(", ")), setError(null), setEditing(true))}>
+          <button type="button" aria-label="Edit the labels" title="Edit the labels" className={editBtn} onClick={edit}>
             <Pencil className="size-3.5" strokeWidth={1.5} />
           </button>
         )}

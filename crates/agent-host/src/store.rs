@@ -51,7 +51,7 @@ pub enum Receipt {
     /// Never seen: it is recorded as started now, and runs.
     New,
     /// It ran: its reply.
-    Done(Reply),
+    Done(Box<Reply>),
     /// It started and never finished: the daemon stopped while it ran. It doesn't run again.
     Interrupted,
 }
@@ -191,7 +191,7 @@ impl Store {
             .query_row("SELECT reply FROM receipts WHERE sender = ?1 AND id = ?2", params![sender, id], |r| r.get(0))
             .optional()?;
         let receipt = match found {
-            Some(Some(json)) => Receipt::Done(serde_json::from_str(&json)?),
+            Some(Some(json)) => Receipt::Done(Box::new(serde_json::from_str(&json)?)),
             Some(None) => Receipt::Interrupted,
             None => {
                 tx.execute("INSERT INTO receipts (sender, id, reply, at) VALUES (?1, ?2, NULL, ?3)", params![sender, id, at as i64])?;

@@ -1,5 +1,5 @@
 import { Lock, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { formatCount } from "@/lib/redis-api";
 import { formatBytes } from "@/lib/roll-api";
 import {
@@ -152,6 +152,7 @@ const COMMON_TYPES = ["image/*", "video/*", "audio/*", "application/pdf", "text/
 
 /** The developer API's upload limits (Supabase's bucket settings), enforced on every write path. */
 function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | null; run: Run }) {
+  const errId = useId();
   const savedSize = (): { value: string; unit: SizeUnit } =>
     bucket.file_size_limit == null ? { value: "", unit: "MB" } : splitSize(bucket.file_size_limit);
   const savedTypes = bucket.allowed_mime_types ?? [];
@@ -212,7 +213,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
           Refuse objects that are too large or of the wrong type, on every write: the developer API, the S3 API and uploads here.
         </p>
         <div className="grid gap-x-3 gap-y-4 sm:grid-cols-2">
-          <Field label="Max file size" hint={parsed.error ?? (parsed.bytes == null ? "empty: no limit" : `${parsed.bytes.toLocaleString("en-US")} bytes · decimal units`)}>
+          <Field label="Max file size" hint={parsed.error ?? (parsed.bytes == null ? "empty: no limit" : `${parsed.bytes.toLocaleString("en-US")} bytes · decimal units`)} hintId={`${errId}-size`}>
             <span className="flex gap-2">
               <input
                 value={size.value}
@@ -220,6 +221,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                 inputMode="decimal"
                 placeholder="no limit"
                 aria-invalid={!!parsed.error}
+                aria-describedby={parsed.error ? `${errId}-size` : undefined}
                 className={`${input} min-w-0 flex-1 font-mono text-[12px] ${parsed.error ? "border-danger/50" : ""}`}
               />
               <select
@@ -268,10 +270,11 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                 spellCheck={false}
                 aria-label="Add an allowed MIME type"
                 aria-invalid={!!draftErr}
+                aria-describedby={draftErr ? `${errId}-type` : undefined}
                 className="min-h-6 min-w-24 flex-1 bg-transparent px-1 py-0.5 font-mono text-[12px] outline-none placeholder:text-subtle"
               />
             </div>
-            <span className={`block text-[11px] ${draftErr ? "text-danger" : "text-subtle"}`}>
+            <span id={`${errId}-type`} className={`block text-[11px] ${draftErr ? "text-danger" : "text-subtle"}`}>
               {draftErr ?? "Enter or comma to add; wildcards like image/* work; empty: any type"}
             </span>
             <span className="flex flex-wrap gap-1 pt-1">

@@ -21,7 +21,7 @@ interface Shape {
   tone?: boolean;
 }
 
-const logo = (viewBox: string, shapes: Shape[]) =>
+export const logo = (viewBox: string, shapes: Shape[]) =>
   function Logo({ strokeWidth: _s, ...props }: Props) {
     return (
       <svg viewBox={viewBox} fill="currentColor" aria-hidden preserveAspectRatio="xMidYMid meet" {...props}>

@@ -1,3 +1,4 @@
+import { copyOrSay } from "@/lib/notice";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
@@ -153,7 +154,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
           type="button"
           className={button}
           onClick={() => {
-            void copyPlain(stored.replacement).catch(() => {});
+            void copyOrSay(stored.replacement);
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           }}

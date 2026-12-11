@@ -403,6 +403,8 @@ export interface ScheduleRequest {
   label?: string;
 }
 
+export type ScheduleUpdate = Partial<Omit<ScheduleRequest, "id" | "tz" | "label">> & { tz?: string | null; label?: string | null };
+
 export interface MessageFilter {
   state?: MsgState | "all";
   queue?: string;
@@ -521,7 +523,8 @@ export const tasks = {
   // schedules
   schedules: () => call<Schedule[]>("GET", "/schedules"),
   createSchedule: (req: ScheduleRequest) => call<Schedule>("POST", "/schedules", req),
-  updateSchedule: (id: string, u: Partial<ScheduleRequest>) => call<Schedule>("PATCH", `/schedules/${enc(id)}`, u),
+  /** What's left out stays; `tz` or `label` null clears it. */
+  updateSchedule: (id: string, u: ScheduleUpdate) => call<Schedule>("PATCH", `/schedules/${enc(id)}`, u),
   deleteSchedule: (id: string) => call<null>("DELETE", `/schedules/${enc(id)}`),
   pauseSchedule: (id: string) => call<Schedule>("POST", `/schedules/${enc(id)}/pause`),
   resumeSchedule: (id: string) => call<Schedule>("POST", `/schedules/${enc(id)}/resume`),

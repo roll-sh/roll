@@ -1,5 +1,7 @@
+import { Download } from "lucide-react";
 import { useEffect, useState } from "react";
-import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
+import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
+import { flowSignIn, flowSpec, specFileName } from "@/lib/flow-playwright";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { FIND_FROM, found } from "@/lib/find";
@@ -121,7 +123,10 @@ export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
     .map(({ f }) => f);
 }
 
-export function Flows({ projectId }: { projectId: string }) {
+/** The project's sign-ins, as its settings answer them: what an exported flow signs in with first. */
+type SignIns = Pick<PreviewSettings["github"], "login" | "logins">;
+
+export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?: SignIns }) {
   const [flows, setFlows] = useState<PreviewFlow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -200,7 +205,7 @@ export function Flows({ projectId }: { projectId: string }) {
                   Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
                 </span>
               )}
-              {open === f.id && <FlowEditor projectId={projectId} flow={f} others={used - checkpoints(f.steps)} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
+              {open === f.id && <FlowEditor projectId={projectId} flow={f} signIns={signIns} others={used - checkpoints(f.steps)} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
             </li>
           ))}
         </ul>
@@ -249,7 +254,7 @@ function lastRun(f: PreviewFlow): string {
 /** One flow opened: read again with its typed values (the list only says one is set), which only
  * the project's admins may; roll says so to anyone else. `others`: the checkpoints the project's
  * other flows take. */
-function FlowEditor({ projectId, flow, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+function FlowEditor({ projectId, flow, signIns, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; signIns: SignIns; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [full, setFull] = useState<PreviewFlow | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -264,13 +269,13 @@ function FlowEditor({ projectId, flow, others, onSaved, onDeleted }: { projectId
   }, [projectId, flow.id, flow.version]);
   if (error) return <span role="alert" className="mt-2 block text-[11px] text-danger">{error}</span>;
   if (!full) return <span className="mt-2 block text-[11px] text-subtle">Reading its steps…</span>;
-  return <FlowSteps key={full.version} projectId={projectId} flow={full} others={others} onSaved={onSaved} onDeleted={onDeleted} />;
+  return <FlowSteps key={full.version} projectId={projectId} flow={full} signIns={signIns} others={others} onSaved={onSaved} onDeleted={onDeleted} />;
 }
 
 /** One flow's steps, editable within its recording's: values given, checkpoints (within the
  * project's 200, beside the `others`' checkpoints), checks added anywhere, steps taken out. The step
  * its last run failed at says so. */
-function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; signIns: SignIns; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [name, setName] = useState(flow.name);
   const [steps, setSteps] = useState<FlowStep[]>(flow.steps);
   const [busy, setBusy] = useState(false);
@@ -372,6 +377,10 @@ function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId:
         >
           Delete
         </button>
+        <button type="button" disabled={busy} className={`${btn} inline-flex items-center gap-1.5`} title="Its saved steps as a @playwright/test spec: typed values and sign-in values are read from the environment, never written" onClick={() => act(() => exportFlow(flow, signIns))}>
+          <Download size={14} strokeWidth={1.5} aria-hidden />
+          Export as Playwright test
+        </button>
         {shots < 1 && <span className="text-[11px] text-subtle">A flow takes at least one checkpoint.</span>}
         {(over || (full && shots < FLOW_CHECKPOINTS)) && (
           <span className="text-[11px] text-subtle">
@@ -384,6 +393,22 @@ function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId:
       {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
     </div>
   );
+}
+
+/** Saves a flow's saved steps as `<name>.spec.ts` (`lib/flow-playwright.ts`). Its service's address
+ * and which service is first come from the preview it was recorded on, while that's still there
+ * (its plain URL: never the one carrying the preview's access token). */
+async function exportFlow(flow: PreviewFlow, signIns: SignIns) {
+  const preview = await previewsApi.get(flow.from.preview).catch(() => null);
+  const first = preview?.services[0]?.name;
+  const service = flow.from.service ?? first;
+  const spec = flowSpec(
+    { name: flow.name, page: flow.page, steps: flow.steps, service },
+    { baseUrl: preview?.services.find((s) => s.name === service)?.url ?? null, signIn: flowSignIn(flow.from.service, first, signIns) },
+  );
+  const url = URL.createObjectURL(new Blob([spec], { type: "text/plain;charset=utf-8" }));
+  Object.assign(document.createElement("a"), { href: url, download: specFileName(flow.name) }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** An assertion step in the editor: what it checks, and the words, selector or path. */

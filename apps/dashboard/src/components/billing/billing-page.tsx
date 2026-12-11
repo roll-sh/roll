@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowUpRight, CreditCard, Moon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
+import { useSigninHref } from "@/lib/signin-href";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
 import { refreshBilling } from "@/lib/billing-summary";
 import { graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, planLabel, planRows } from "@/lib/billing-view";
@@ -10,6 +11,7 @@ import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { ApiError } from "@/lib/roll-api";
 import { useAction } from "../code/shared";
 import { Portrait } from "../repo/avatar";
+import { LoadFailed } from "../loading";
 import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
 import { Statements } from "./billing-statements";
@@ -41,6 +43,7 @@ type Loaded =
  */
 export function BillingPage({ owner }: { owner: BillingOwner }) {
   const session = useSession();
+  const signin = useSigninHref();
   const [state, setState] = useState<Loaded>({ status: "loading" });
   const key = owner === "me" ? "me" : owner.org;
 
@@ -65,7 +68,16 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
   useFollowScope(state.status !== "ready" ? null : owner === "me" ? "me" : (state.org?.id ?? null));
 
   if (owner === "me" && (session.status === "anonymous" || session.status === "offline")) {
-    return <Frame title="Billing" lead="Your own plan and usage.">{<EmptyPanel>Sign in to see your billing.</EmptyPanel>}</Frame>;
+    return (
+      <Frame title="Billing" lead="Your own plan and usage.">
+        <EmptyPanel>
+          <Link href={signin} className="text-accent hover:underline">
+            Sign in
+          </Link>{" "}
+          to see your billing.
+        </EmptyPanel>
+      </Frame>
+    );
   }
   if (state.status === "loading") return <Frame title="Billing">{<Connecting shape="detail" label="Loading billing…" />}</Frame>;
   if (state.status === "off") return <Frame title="Billing">{<NotSetUp />}</Frame>;
@@ -98,7 +110,11 @@ function Ready({
 }) {
   const [now] = useState(() => Date.now());
   const [current, setCurrent] = useState<Statement | null>(null);
+  const [currentError, setCurrentError] = useState<string | null>(null);
   const [past, setPast] = useState<Statement[] | null>(null);
+  /** Past months whose read failed: the list says so rather than reading as fewer months. */
+  const [pastFailed, setPastFailed] = useState(0);
+  const [reads, setReads] = useState(0);
   const { busy, error, run } = useAction(async () => {});
   // Back from Stripe's Checkout (`?checkout=done`): Stripe's webhook can land after the person
   // does, so until the plan says subscribed it's read again for a while. Said either way.
@@ -122,20 +138,24 @@ function Ready({
   useEffect(() => {
     if (!manages) return;
     let live = true;
+    // A month with nothing in it is a 200 with no lines: an error is a read that failed, said as one.
     billingApi.statement(owner, summary.period).then(
-      (s) => live && setCurrent(s),
-      () => live && setCurrent(null),
+      (s) => live && (setCurrent(s), setCurrentError(null)),
+      (e) => live && (setCurrent(null), setCurrentError(e instanceof Error ? e.message : String(e))),
     );
     // Months the account has anything for: settled ones, or ones with lines.
-    Promise.all(monthsBefore(summary.period, PAST_MONTHS).map((p) => billingApi.statement(owner, p).catch(() => null))).then(
-      (all) => live && setPast(all.filter((s): s is Statement => !!s && hasStatement(s))),
-    );
+    Promise.all(monthsBefore(summary.period, PAST_MONTHS).map((p) => billingApi.statement(owner, p).then((s): Statement | undefined => s, () => undefined))).then((all) => {
+      if (!live) return;
+      setPast(all.filter((s): s is Statement => !!s && hasStatement(s)));
+      setPastFailed(all.filter((s) => !s).length);
+    });
     return () => {
       live = false;
     };
     // A change of cap or plan reads the month again (`summary`).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manages, summary]);
+  }, [manages, summary, reads]);
+  const readAgain = () => setReads((n) => n + 1);
 
   const plan = plans.plans.find((p) => p.id === summary.plan);
   const checkout = (p: CheckoutPlan) => void run(`checkout:${p}`, async () => leave.to((await billingApi.checkout(owner, p)).url));
@@ -166,8 +186,14 @@ function Ready({
           <ThisMonth summary={summary} now={now} />
           {manages ? (
             <>
-              <SpendBreakdown statement={current} />
-              <Statements statements={past} />
+              {currentError ? (
+                <Card title="Spend">
+                  <LoadFailed what="This month's spend" error={currentError} onRetry={readAgain} className="mx-4 mb-4" />
+                </Card>
+              ) : (
+                <SpendBreakdown statement={current} />
+              )}
+              <Statements statements={past} failed={pastFailed} onRetry={readAgain} />
             </>
           ) : (
             <p className="rounded-xl border border-line px-4 py-3 text-[12.5px] text-muted">
@@ -296,15 +322,19 @@ function States({ summary, now, manages, onPortal }: { summary: BillingSummary; 
     });
   }
   if (summary.capped) {
+    // Free has no cap to raise: it stops at its included usage, and a paid plan goes past it.
+    const free = summary.plan === "free";
     notes.push({
       key: "capped",
       tone: "quiet",
       icon: <Moon className="size-4" strokeWidth={1.5} />,
-      title: "At the spend cap: machines are asleep",
-      body: "This month's usage reached the included amount plus the cap, so machines went to sleep and nothing new starts. Nothing was deleted. Raise the cap, or wait for the month to turn, and they can wake again.",
+      title: free ? "Free's included usage is used up: machines are asleep" : "At the spend cap: machines are asleep",
+      body: free
+        ? "This month's usage reached what free includes, so machines went to sleep and nothing new starts. Nothing was deleted. A paid plan goes past it at list price, up to a cap you choose; or they wake when the month turns."
+        : "This month's usage reached the included amount plus the cap, so machines went to sleep and nothing new starts. Nothing was deleted. Raise the cap, or wait for the month to turn, and they can wake again.",
       act: manages ? (
-        <a href="#cap" className={btn}>
-          Raise the cap
+        <a href={free ? "#plans" : "#cap"} className={btn}>
+          {free ? "Upgrade" : "Raise the cap"}
         </a>
       ) : undefined,
     });

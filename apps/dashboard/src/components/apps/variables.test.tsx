@@ -83,4 +83,15 @@ describe("VariablesTab", () => {
     expect(await screen.findByText("prod")).toBeInTheDocument();
     expect(screen.queryByText("sk_live_1")).not.toBeInTheDocument();
   });
+  /** The service page remounts this tab on every tab switch: a variable added and not saved is
+   *  still there when its person comes back from Logs (#2320's promise; a reload had wiped it). */
+  it("keeps a staged variable through a remount", async () => {
+    const tab = () => <VariablesTab service="svc_keep" project="prj_1" env={env} runner={runner} onRedeploy={() => {}} />;
+    const first = render(tab());
+    await userEvent.click(await screen.findByRole("button", { name: /^Add$/ }));
+    await userEvent.type(screen.getByPlaceholderText("NAME"), "API_URL");
+    first.unmount();
+    render(tab());
+    expect(((await screen.findByPlaceholderText("NAME")) as HTMLInputElement).value).toBe("API_URL");
+  });
 });

@@ -1,8 +1,10 @@
+import { copyOrSay } from "@/lib/notice";
 import { HorizonMark } from "@roll/brand";
 import { Check, Copy, ExternalLink, Eye, Moon, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
 import { codeApi, type PreviewRead } from "@/lib/code-api";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
@@ -137,6 +139,12 @@ export function PreviewSheet({
     } finally {
       setBusy(null);
     }
+  };
+  /** Every resource branched again from its parent: what this preview wrote is gone, so it asks
+   *  for the preview's name, as its Delete does. */
+  const resetAll = async () => {
+    if (await confirmAction(`Reset every resource of ${p.slug} from its parent? What this preview wrote to its data is gone.`, { action: "Reset all", danger: true, word: p.slug }))
+      await run("reset", () => previewsApi.reset(p.id));
   };
 
   return (
@@ -373,7 +381,7 @@ export function PreviewSheet({
             <Label>
               <span>Data branches</span>
               {p.resources.length > 1 && !gone && (
-                <button disabled={busy !== null} onClick={() => run("reset", () => previewsApi.reset(p.id))} className="text-muted hover:text-fg disabled:opacity-40">
+                <button disabled={busy !== null} onClick={() => void resetAll()} className="text-muted hover:text-fg disabled:opacity-40">
                   {busy === "reset" ? <span className="shimmer">Resetting…</span> : "Reset all"}
                 </button>
               )}
@@ -432,7 +440,10 @@ export function PreviewSheet({
                       {!gone && (
                         <button
                           disabled={busy !== null}
-                          onClick={() => run(`reset:${id}`, () => previewsApi.reset(p.id, [id]))}
+                          onClick={async () => {
+                            if (await confirmAction(`Reset ${names.get(id) ?? r.parent} from its parent? What this preview wrote to it is gone.`, { action: "Reset", danger: true }))
+                              run(`reset:${id}`, () => previewsApi.reset(p.id, [id]));
+                          }}
                           aria-label={`Reset ${names.get(id) ?? r.parent}`}
                           title="Branch it again from its parent"
                           className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
@@ -777,7 +788,7 @@ export function PreviewSheet({
               <RefreshCw className="size-3.5" /> Refresh
             </button>
             {p.resources.length > 0 && (
-              <button className={small} disabled={busy !== null} onClick={() => run("reset", () => previewsApi.reset(p.id))} title="Branch every resource again from its parent">
+              <button className={small} disabled={busy !== null} onClick={() => void resetAll()} title="Branch every resource again from its parent">
                 <RotateCcw className="size-3.5" /> Reset data
               </button>
             )}
@@ -892,7 +903,7 @@ function Shares({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
             Copy
           </button>
         </div>
@@ -974,7 +985,7 @@ function Webhooks({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
             Copy
           </button>
         </div>
@@ -2271,7 +2282,10 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             </div>
             <button
               disabled={busy !== null || working !== null}
-              onClick={() => run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id))}
+              onClick={async () => {
+                if (await confirmAction(`Put the data back as "${pt.label || "this restore point"}" left it? What it holds now is replaced.`, { action: "Restore", danger: true }))
+                  run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id));
+              }}
               title="Put the data back as this point left it: its services sleep meanwhile, and the seed doesn't run again"
               className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
@@ -2279,7 +2293,9 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             </button>
             <button
               disabled={working !== null}
-              onClick={() => act(`delete:${pt.id}`, () => previewsApi.deletePoint(previewId, pt.id))}
+              onClick={async () => {
+                if (await confirmAction(`Delete the restore point "${pt.label || pt.id}"?`)) act(`delete:${pt.id}`, () => previewsApi.deletePoint(previewId, pt.id));
+              }}
               aria-label={`Delete ${pt.label || pt.id}`}
               className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
@@ -2643,6 +2659,12 @@ function Logs({ preview: p }: { preview: Preview }) {
       abort.abort();
     };
   }, [p.id, service, running, visible, n]);
+  // It follows the newest line, as a log view does, unless its person scrolled up to read.
+  const box = useRef<HTMLPreElement>(null);
+  const stuck = useRef(true);
+  useLayoutEffect(() => {
+    if (stuck.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [lines]);
   const filter = logFilter(q);
   const shown = (lines ?? []).map(({ text, stderr }) => ({ line: text, stderr, level: logLevel(text) })).filter((l) => (filter ? filter(l.line) : true) && (!problems || isProblem(l.level)) && (!stderrOnly || l.stderr));
   if (!p.services.length) return <p className="text-[11.5px] text-subtle">No services, so no logs.</p>;
@@ -2695,7 +2717,13 @@ function Logs({ preview: p }: { preview: Preview }) {
               {filter ? `${shown.length} of ${lines.length} lines` : "That regex doesn't read: fix it to filter."}
             </p>
           )}
-          <pre className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
+          <pre
+            ref={box}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+            }}
+            className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
             {!lines.length
               ? "No output yet."
               : !shown.length

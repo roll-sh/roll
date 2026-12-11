@@ -9,9 +9,17 @@
 //!   for a `roll://` `key_ref` is sent by roll's relay from roll secrets, sealed with
 //!   `upstream_ref_context` (`gateway.upstream_key`, memory only; never read here). A refusal
 //!   leaves the upstream with no key and bars its provider (`Gateway::refuse_keys`).
-//!   The gateway's own data (client key hashes, usage, the request log) is `<home>/gateway/gateway.db`.
+//!   The gateway's own data (client key hashes, subscription sign-ins, usage, the request log) is
+//!   `<home>/gateway/gateway.db` (mode 0600). A subscription sign-in (`gateway.signin.*`) runs
+//!   here: the gateway asks the provider and keeps the tokens in that file, and nothing of them
+//!   ever leaves this daemon (`hello` and `gateway.status` list accounts, never a token). A
+//!   pasted browser address arrives sealed to this daemon with [`signin_context`].
 //!   Management is daemon commands only (`orchestrator/gateway.rs`): the gateway has no management
 //!   HTTP API, so nothing can download a key.
+//! - **Moving it** (`gateway.export`, `gateway.import`; roll's relay alone sends them): the
+//!   upstreams' keys and the accounts' sign-ins ([`Moving`]) leave this daemon only sealed to the
+//!   daemon of the machine the owner moves the gateway to, with [`move_context`], and that daemon
+//!   takes them in.
 //! - **Using it** (a member: any machine whose `roll-gateway` endpoint points at a gateway). Its
 //!   client key is an ordinary endpoint key. Two things are the gateway's own: a fallback, when
 //!   the owner turned it on, checks `<base>/health` ([`Health`]) as a provider's process starts
@@ -26,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub use agent_proto::gateway::{upstream_key_context, upstream_ref_context};
+pub use agent_proto::gateway::{move_context, signin_context, upstream_key_context, upstream_ref_context};
 
 /// A `roll://` key's state until roll's relay sends it.
 pub const WAITING: &str = "waiting for roll's relay to send this key from roll secrets";
@@ -59,6 +67,33 @@ pub struct Stored {
 impl std::fmt::Debug for Stored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Stored").field("settings", &self.settings).field("keys", &self.keys.keys().collect::<Vec<_>>()).finish()
+    }
+}
+
+/// What a move carries in its box (docs/code/gateway.md, "Moving it"): the upstreams' sealed keys,
+/// the accounts' sign-ins, and what the old machine couldn't carry. Serialized only into a box
+/// sealed to the machine the gateway moves to (`move_context`); `Debug` shows no key or token.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Moving {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, Zeroizing<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<model_gateway::moving::MovingAccount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<agent_proto::MoveLeft>,
+    /// The public address's keys (their hashes and limits): they keep working where it goes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<model_gateway::store::MovingClient>,
+}
+
+impl std::fmt::Debug for Moving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Moving")
+            .field("keys", &self.keys.keys().collect::<Vec<_>>())
+            .field("accounts", &self.accounts)
+            .field("left", &self.left)
+            .field("clients", &self.clients)
+            .finish()
     }
 }
 
@@ -122,7 +157,14 @@ impl Hosted {
                 },
             })
             .collect();
-        GatewayInfo { settings: self.stored.settings.clone(), keys, clients: self.gateway.clients(), run: self.gateway.run_state() }
+        GatewayInfo {
+            settings: self.stored.settings.clone(),
+            keys,
+            clients: self.gateway.clients(),
+            run: self.gateway.run_state(),
+            signins: self.gateway.signin_providers(),
+            accounts: self.gateway.accounts(),
+        }
     }
 }
 

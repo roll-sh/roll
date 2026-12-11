@@ -1,6 +1,9 @@
-import { useRef, useState } from "react";
+import { useSigninHref } from "@/lib/signin-href";
+import { useEffect, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { EditableBody } from "@/components/code/edit-in-place";
+import { Markdown } from "@/components/code/markdown";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
@@ -53,8 +56,21 @@ export function ConversationView({
   /** On a lead's goal: the lead's bot id and its team view, which the lead's tracking comment links to. */
   team?: { bot: string; href: string } | null;
 }) {
+  const signin = useSigninHref();
   const { state, mine, post, drop, refresh } = conv;
   const bots = useRef(new Map<string, { owner: string; handle: string }>());
+  // A link to one comment (`#cmt_…`, its time's link; the inbox's) lands on it once the comments
+  // are in: the browser's own jump came before they were.
+  const loaded = state.status !== "absent" && state.status !== "loading" && state.status !== "error";
+  const [target, setTarget] = useState<string | null>(null);
+  useEffect(() => {
+    if (!loaded) return;
+    const id = decodeURIComponent(window.location.hash.slice(1));
+    const el = id.startsWith("cmt_") ? document.getElementById(id) : null;
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    setTarget(id);
+  }, [loaded]);
   if (state.status === "absent") return null;
   if (state.status === "loading") return null;
   if (state.status === "error")
@@ -84,7 +100,7 @@ export function ConversationView({
             </li>
           ) : (
             <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
-              <CommentCard comment={c} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
+              <CommentCard comment={c} target={c.id === target} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
             </li>
           ),
         )}
@@ -101,10 +117,10 @@ export function ConversationView({
       )}
       <div className="mt-4">
         {signedIn ? (
-          <Composer repo={subject.repo} kind={subject.kind} onBots={(m) => (bots.current = m)} onPost={(body) => post(body, bots.current)} />
+          <Composer repo={subject.repo} kind={subject.kind} id={subject.id} onBots={(m) => (bots.current = m)} onPost={(body) => post(body, bots.current)} />
         ) : (
           <p className="rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
-            <Link href={`/signin?return_to=${encodeURIComponent(typeof location === "undefined" ? "/" : location.pathname)}`} className="text-accent">
+            <Link href={signin} className="text-accent">
               Sign in
             </Link>{" "}
             to comment, or to mention a bot.
@@ -137,6 +153,7 @@ function CommentCard({
   onDrop,
   subject,
   mine,
+  target,
   onChanged,
 }: {
   comment: Shown;
@@ -146,13 +163,15 @@ function CommentCard({
   subject: ConvSubject;
   /** The viewer wrote it: they edit and delete it where it is (GitHub's). */
   mine: boolean;
+  /** The comment the page's link named: marked as `:target` marks one clicked to. */
+  target?: boolean;
   onChanged: () => void;
 }) {
   const bot = c.author.kind === "bot" ? c.author : null;
   const saved = mine && !c.pending && !c.failed;
   const person = c.author.kind === "person" ? c.author.name : "";
   return (
-    <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`rounded-xl border bg-panel transition-opacity duration-200 ${c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
+    <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`scroll-mt-20 rounded-xl border bg-panel transition-opacity duration-200 target:border-accent/60 ${target ? "border-accent/60" : c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
       <header className="flex min-w-0 items-center gap-2 px-4 pt-3 text-[13px]">
         {bot ? (
           <>
@@ -171,7 +190,17 @@ function CommentCard({
           </>
         )}
         <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle">
-          {c.pending ? "sending…" : c.failed ? "not sent" : `${ago(c.created_at, now)}${c.edited_at ? " · edited" : ""}`}
+          {c.pending ? (
+            "sending…"
+          ) : c.failed ? (
+            "not sent"
+          ) : (
+            // Its time is its link (GitHub's): copy it to point someone at this comment.
+            <a href={`#${c.id}`} title={new Date(c.created_at * 1000).toLocaleString()} className="outline-none hover:text-muted hover:underline focus-visible:underline">
+              {ago(c.created_at, now)}
+              {c.edited_at ? " · edited" : ""}
+            </a>
+          )}
         </span>
         {saved && (
           <button
@@ -193,7 +222,7 @@ function CommentCard({
         )}
       </header>
       <div className="px-4 pt-1.5 pb-3">
-        <EditableBody value={c.body} canEdit={saved} onSave={(body) => viewerBots.editComment(subject, c.id, body).then(onChanged)} className="text-[13.5px]" />
+        <EditableBody repo={subject.repo} value={c.body} canEdit={saved} onSave={(body) => viewerBots.editComment(subject, c.id, body).then(onChanged)} className="text-[13.5px]" />
       </div>
       {c.failed && (
         <p className="flex items-center gap-3 px-4 pb-3 text-[12.5px] text-danger">
@@ -214,9 +243,26 @@ function CommentCard({
   );
 }
 
-/** The box at the end: markdown, mentions with their list, ⌘↵ to send. */
-function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change" | "work"; onBots: (m: Map<string, { owner: string; handle: string }>) => void; onPost: (body: string) => Promise<true | false | string> }) {
-  const [body, setBody] = useState("");
+/** The box at the end: markdown with a preview, mentions with their list, ⌘↵ to send. What's typed
+ *  stays with its issue or pull request for the tab's life (GitHub keeps an unsent comment): away
+ *  and back finds it, and closing the tab with it unsent asks first. */
+export function Composer({
+  repo,
+  kind,
+  id,
+  onBots,
+  onPost,
+}: {
+  repo: string;
+  kind: "change" | "work";
+  id: string;
+  onBots: (m: Map<string, { owner: string; handle: string }>) => void;
+  onPost: (body: string) => Promise<true | false | string>;
+}) {
+  const draft = `comment:${kind}:${id}`;
+  const [body, setBody] = useDraft(draft, () => "");
+  const [preview, setPreview] = useState(false);
+  useLeaveGuard(body.trim().length > 0);
   const [sending, setSending] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const ready = body.trim().length > 0 && body.length <= MAX && !sending;
@@ -226,8 +272,10 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
     setSending(true);
     setNote(null);
     setBody("");
+    setPreview(false);
     const ok = await onPost(text);
     setSending(false);
+    // Sent: the draft is the "" it was set to above.
     if (ok !== true) setBody((b) => b || text);
     if (typeof ok === "string") setNote(ok);
   };
@@ -239,6 +287,30 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
       }}
       className="rounded-xl border border-line bg-panel transition-colors focus-within:border-line-2"
     >
+      <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5" role="tablist" aria-label="Write or preview">
+        {(
+          [
+            ["Write", false],
+            ["Preview", true],
+          ] as const
+        ).map(([label, p]) => (
+          <button
+            key={label}
+            type="button"
+            role="tab"
+            aria-selected={preview === p}
+            onClick={() => setPreview(p)}
+            className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {preview ? (
+        <div className="min-h-[84px] px-4 py-3" role="tabpanel" aria-label="Preview">
+          {body.trim() ? <Markdown source={body} className="text-[13.5px]" /> : <p className="text-[13px] text-subtle">Nothing to preview.</p>}
+        </div>
+      ) : (
       <MentionTextarea
         value={body}
         onValue={setBody}
@@ -253,8 +325,9 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
             void send();
           }
         }}
-        className="block min-h-[84px] w-full resize-y rounded-t-xl bg-transparent px-4 py-3 text-[13.5px] leading-[1.5] outline-none placeholder:text-subtle"
+        className="block min-h-[84px] w-full resize-y bg-transparent px-4 py-3 text-[13.5px] leading-[1.5] outline-none placeholder:text-subtle"
       />
+      )}
       <div className="flex items-center justify-between gap-3 border-t border-line px-3 py-2">
         {note ? (
           <p role="alert" className="min-w-0 text-[12px] text-danger">
