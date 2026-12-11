@@ -1,5 +1,5 @@
 import { ArrowDown, Pause, Play, Search, X } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, useMemo } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, useMemo } from "react";
 import { deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployAnswer, type DeployStatus, type InstanceState, type LogLine, type Tone, type VariablesMove } from "@/lib/apps-api";
 import { Link } from "@/components/link";
 import { ApiError } from "@/lib/roll-api";
@@ -150,6 +150,12 @@ export function clock(t: number, withDate = false) {
   const d = new Date(t);
   const time = d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
   return withDate ? `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${time}` : time;
+}
+
+/** A line's day, as a log view heads it: "Wed, Dec 10" (the year when it isn't this one's). */
+export function dayOf(t: number): string {
+  const d = new Date(t);
+  return d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", ...(d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
 }
 
 export function since(t: number, now = Date.now()) {
@@ -343,9 +349,22 @@ export function LogView({
                 {hidden.toLocaleString()} earlier {hidden === 1 ? "line" : "lines"}: show {Math.min(hidden, SHOWN).toLocaleString()} more
               </button>
             )}
-            {shown.map(({ line, more }, i) => (
-              <LogRow key={keys[i]} line={line} more={more} columns={columns} onGroup={onGroup} onBlock={onBlock} onTrace={onTrace} onContext={onContext} />
-            ))}
+            {shown.map(({ line, more }, i) => {
+              // A day's lines under its date (Railway's and Vercel's log views): a search reads
+              // back days, and a time alone reads the same on each of them. Today's need none.
+              const day = dayOf(line.t);
+              const divider = (i === 0 ? day !== dayOf(Date.now()) : day !== dayOf(shown[i - 1]!.line.t)) ? day : null;
+              return (
+                <Fragment key={keys[i]}>
+                  {divider && (
+                    <div role="separator" aria-label={divider} className="sticky top-0 z-[1] bg-inherit px-3 pt-2 pb-0.5 font-sans text-[11px] font-medium text-muted select-none">
+                      {divider}
+                    </div>
+                  )}
+                  <LogRow line={line} more={more} columns={columns} onGroup={onGroup} onBlock={onBlock} onTrace={onTrace} onContext={onContext} />
+                </Fragment>
+              );
+            })}
           </>
         )}
       </div>
@@ -381,7 +400,9 @@ const LogRow = memo(function LogRow({ line: l, more, columns, onGroup, onBlock, 
     // On a phone its time, source and level are a row above it (beside, the text had a third of
     // the width: an nginx error took twenty lines).
     <div className="group/row flex gap-3 px-3 hover:bg-fg/[0.03] max-sm:flex-wrap max-sm:gap-y-0 max-sm:pb-1.5">
-      <span className="shrink-0 text-subtle tabular-nums select-none">{clock(l.t)}</span>
+      <span className="shrink-0 text-subtle tabular-nums select-none" title={new Date(l.t).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZoneName: "short" })}>
+        {clock(l.t)}
+      </span>
       {columns && (
         <span className="w-24 shrink-0 truncate text-subtle select-none" title={l.instance ?? l.stream}>
           {l.stream === "stdout" || l.stream === "stderr" ? (l.instance ?? l.stream) : l.stream}
