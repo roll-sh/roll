@@ -3350,6 +3350,23 @@ impl Node for GateNode {
 
 
 impl Node for ProjectNode {
+    /// count(*) over a projection of plain columns (or of none, a360-17's narrowed count): its
+    /// input's count, none of its rows made (`AggNode::run`). An expression that isn't a column
+    /// is evaluated for each row (an unread `nextval`), so a projection with one counts nothing
+    /// here. Not under EXPLAIN ANALYZE (each node's rows counted there), nor once it has started.
+    fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
+        if ctx.instrumented()
+            || self.tried
+            || self.computed.is_some()
+            || self.piped
+            || self.run.is_some()
+            || !self.exprs.iter().all(|e| matches!(e, Expr::Col(..)))
+        {
+            return Ok(None);
+        }
+        self.input.count_rest(ctx)
+    }
+
     /// (What the first row decided stays: the input rescanned is the same node, making the
     /// same columns; not when a parallel scan below computes its expressions.)
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
@@ -9526,6 +9543,26 @@ impl Node for HashJoinNode {
             Some(super::pipe::Item::Row(r, _)) => Ok(Some(r)),
             Some(super::pipe::Item::Part(_)) => Err(crate::error::internal("parts from a join")),
         }
+    }
+
+    /// count(*) over the join: its rows counted as `step` makes them, so every join qual and
+    /// filter is applied for each candidate pair, an outer join's unmatched rows counted, and its
+    /// batches, scans and counters as for its rows; none of them is handed up through the nodes
+    /// above (`AggNode::run`: a chain of twelve joins' count spent 41% of its instructions on its
+    /// rows, the projection over them 7%). Not under EXPLAIN ANALYZE (each node's rows counted
+    /// there), nor once it has started.
+    fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
+        if ctx.instrumented() || self.tried || self.table.is_some() || self.cur.is_some() || self.first.is_some() {
+            return Ok(None);
+        }
+        let mut n = 0u64;
+        while let Some(it) = self.step(ctx)? {
+            match it {
+                super::pipe::Item::Row(..) => n += 1,
+                super::pipe::Item::Part(_) => return Err(crate::error::internal("parts from a join")),
+            }
+        }
+        Ok(Some(n))
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
