@@ -2551,7 +2551,7 @@ async fn a_previews_data_reset_empties_its_template_previews() {
         get_until(&wr.api, pvr, |e| e["preview_seed"]["status"] == "succeeded").await;
     };
     deploy().await;
-    let values = format!("/v1/apps/services/{id}/environments/pv-1/variables/values");
+    let values = format!("{pv}/variables/values");
     let vr = &values;
     let password = || async move { call(&wr.api, "GET", vr, None).await.1["MYSQL_PASSWORD"].clone() };
     let before = password().await;
