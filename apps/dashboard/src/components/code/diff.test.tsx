@@ -126,3 +126,24 @@ describe("DiffViewer: Files", () => {
     expect(to).toHaveBeenCalledOnce();
   });
 });
+
+describe("DiffViewer: review keys", () => {
+  it("marks the file at the top Viewed with v, and steps files with j", async () => {
+    localStorage.clear();
+    const files = ["src/a.ts", "src/b.ts", "src/c.ts"].map((path) => ({ ...fileDiff(), path }));
+    const to = vi.fn();
+    Element.prototype.scrollIntoView = to;
+    // Headers down the page: a.ts at the top, b.ts and c.ts below the fold.
+    const real = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function (this: Element) {
+      const at = ["diff-src/a.ts", "diff-src/b.ts", "diff-src/c.ts"].indexOf(this.id);
+      return at < 0 ? real.call(this) : ({ top: at * 900 } as DOMRect);
+    };
+    render(<DiffViewer files={files} viewedScope="chg_2" />);
+    await userEvent.keyboard("v");
+    expect(screen.getByRole("checkbox", { name: "Viewed src/a.ts" })).toBeChecked();
+    await userEvent.keyboard("j");
+    expect(to.mock.contexts.at(-1)).toHaveProperty("id", "diff-src/b.ts");
+    Element.prototype.getBoundingClientRect = real;
+  });
+});
