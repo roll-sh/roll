@@ -10,7 +10,7 @@
 //! repo's default-branch head is asked to pull. Once per head, and again after [`RETRY`] while it
 //! still isn't there (the checkout may have had local changes).
 
-use super::code::{mint, repo_of};
+use super::code::{Granted, mint, repo_of};
 use super::store;
 use crate::Code;
 use agent_proto::{Command, Entity, Project, Reply};
@@ -84,10 +84,11 @@ fn ask(code: &Arc<Code>, owner_id: &str) {
     for (machine_id, p) in projects {
         let Some(asked) = &p.repo else { continue };
         let Ok(r) = repo_of(code, asked) else { continue };
-        if r.owner_id != owner_id {
-            continue;
-        }
-        let head = match code.head(&r) {
+        // Another owner's repo is pulled on a person's own machine while that person reads it now
+        // and its org lets members' machines work on it; the grant stands on them, as theirs would.
+        let Ok(granted) = pullable(code, owner_id, r) else { continue };
+        let r = &granted.repo;
+        let head = match code.head(r) {
             Ok(Some(cs)) => match code.store.derive_git(&r.id, &cs) {
                 Ok((commit, _)) => commit.hex(),
                 Err(e) => {
@@ -109,7 +110,7 @@ fn ask(code: &Arc<Code>, owner_id: &str) {
             sent.insert(key, (head.clone(), Instant::now()));
         }
         let Ok(Some(m)) = store::machine(code.db.sql(), &machine_id) else { continue };
-        let grant = match mint(code, &m, &r, asked, None, None) {
+        let grant = match mint(code, &m, &granted, asked, None, None) {
             Ok(g) => g,
             Err(e) => {
                 tracing::warn!(repo = %r.id, error = %e, "agents: a grant to pull with");
@@ -126,4 +127,17 @@ fn ask(code: &Arc<Code>, owner_id: &str) {
             }
         });
     }
+}
+
+/// `r` as a pull's grant on `owner_id`'s machines has it: their own repo, or one their person
+/// reads now ([`super::code::Granted::via`]).
+fn pullable(code: &Code, owner_id: &str, r: crate::model::RepoRow) -> crate::Result<Granted> {
+    if r.owner_id == owner_id {
+        return Ok(Granted { repo: r, via: None });
+    }
+    let person = code.person_caller(owner_id)?.ok_or(crate::Error::Unauthorized)?;
+    if !Code::can_read(&person, &r) || !code.member_machines(&r.owner_id)? {
+        return Err(crate::Error::Unauthorized);
+    }
+    Ok(Granted { repo: r, via: Some(owner_id.to_string()) })
 }

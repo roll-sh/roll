@@ -952,9 +952,27 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
     whose branch is the repo's default branch is refused (400). The one exception is **the first
     commit** (below): a grant that names an empty repo's default branch, which it pushes only as a
     create while that branch is still absent (`git.rs` checks again at push time).
-  - The repo must be the machine's owner's. A grant never exceeds the command's sender: a clone
-    needs read access, a publish needs `check_write` (`owns`), and nothing in it ever needs
-    `manages`. A machine of an owner can't reach another owner's repos, public or not.
+  - A grant never exceeds the command's sender: a clone (or a pull) needs read access, a publish
+    needs `check_write`, and nothing in it ever needs `manages`. A bot's turn acts at the least of
+    its own, its asker's and its person's rights (`BotCaller`), never more.
+  - **Another owner's repos.** Like a laptop cloning its person's org's repos on GitHub, a machine
+    works on any repo the command's sender reaches, not only its owner's: ada's own machine clones
+    `roll/roll` (to `<clone dir>/roll/roll`) when she reads it, and publishes to it when she may
+    write it. Such a grant needs a person behind the command: a signed-in person (or their roll
+    token), a bot's turn (its asker, else its person), or the operator (an open daemon, the admin
+    token), which reaches what it always did. An org's own token, or an `rlc_` token of an owner
+    that is no person, gets the machine's owner's repos only (400). The grant records whose rights
+    it stands on (`agent_grants.via`: the person's `own_…`, or `operator`), and every git request
+    with it checks again that the person still reads the repo (and may write it, for a push), so a
+    member removed or a base permission lowered ends it at once, as revoking the machine does.
+    Auto-pull follows such a project on a person's own machine while they read the repo.
+  - **An org can keep its repos to its own machines.** Its setting "Members' own machines"
+    (`member_machines`, docs/orgs.md, default on) decides whether a machine that isn't the org's
+    (a member's laptop or sandbox) gets grants for the org's repos. Off, only the org's own
+    machines and sandboxes do; anything else is 403 `member_machines` ("roll keeps its repos to its
+    own machines, and laptop is ada's. An admin of roll can let members' own machines work on its
+    repos in the org's settings"), at grant time and on every use of a grant made before. The
+    operator's command is refused too: the setting is the org's.
   - Why not let machine tokens open git as `agent:<machine name>` on all the owner's repos? A
     machine token is long-lived and sits on disk on a laptop; a grant is scoped to the repo the
     user just asked about, lives minutes, and is only in memory. The relay already sees every
@@ -1922,12 +1940,15 @@ The surface has three views:
   can reach: connected ones, and sandboxes asleep or stopped (adding a project wakes one; the
   dialog says so). One that's offline is never swapped for another: the dialog says it's offline
   and how to bring it back, or offers another machine. Then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
-  them; the home folder itself isn't a project), a clone of one of the owner's roll code repos
-  (searchable; one already on the machine goes to its project), or a new roll code repo (its
-  name checked as it's typed). The person's roll projects (the workspace's, `services.projects`:
-  those holding the owner's repos) come first, each with a link to its page: one with a single
-  repo clones it, one with several opens to them, and their repos aren't listed again under
-  "Other repos on roll". A project card whose repo is in exactly one roll project says "In
+  them; the home folder itself isn't a project), a clone of a roll code repo (searchable, `roll/`
+  finding all of roll's; one already on the machine goes to its project), or a new roll code repo
+  (its name checked as it's typed). The repos are grouped by owner, each under its name and mark
+  (`services.repoGroups`): the machine's owner's, then every org the viewer is in (every org, for
+  the operator), as far as the viewer reads them; an org that keeps its repos to its own machines
+  shows one quiet line saying so instead of its repos. The person's roll projects (the
+  workspace's, `services.projects`: those holding a repo of those groups, only those repos kept)
+  come first, each with a link to its page: one with a single repo clones it, one with several
+  opens to them, and their repos aren't listed again below. A project card whose repo is in exactly one roll project says "In
   <project>", linking to its page (`roll-projects.ts`). A clone or a create shows its steps with their time (the daemon
   answers `project.add` when the clone is done; there is no finer progress on the wire). It ends
   on the project: Start an agent there, Open settings, or Add another. Pull merged changes is

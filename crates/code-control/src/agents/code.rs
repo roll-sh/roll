@@ -26,7 +26,7 @@
 //!   item goes to `review` and is done when the change lands.
 
 use super::store::{self, LinkUpdate, MachineRow};
-use crate::model::{Change, ChangeState, CheckStatus, LandPolicy, Owner, RepoRow, WorkState};
+use crate::model::{Change, ChangeState, CheckStatus, LandPolicy, Owner, OwnerKind, RepoRow, WorkState};
 use crate::{Caller, Code, Error, Result, hash_token};
 use agent_proto::{ChangeStatus, CodeGrant, Command, EntityKind, Landing, LandingStatus, RepoRef, Reply, StreamEvent, ThreadChange, WorkRef};
 use axum::Router;
@@ -128,9 +128,30 @@ fn passed(status: StatusCode, v: &Value) -> Error {
 
 // ── grants ──
 
-/// The live grant a git password is, if it is one.
+/// A grant's `via` when the operator's command asked for it.
+const VIA_OPERATOR: &str = "operator";
+
+/// The live grant a git password is, if it is one. One on a repo that isn't the machine's
+/// owner's is checked again here, on every use: the person it stands on still reaches the repo
+/// (reads it; writes it, for a push), and the repo's org still lets members' machines work on it.
 pub(crate) fn grant(code: &Code, token: &str) -> Result<Option<store::GrantRow>> {
-    Ok(store::grant_by_token(code.db.sql(), &hash_token(token))?)
+    let Some(g) = store::grant_by_token(code.db.sql(), &hash_token(token))? else { return Ok(None) };
+    if let Some(via) = &g.via {
+        let r = code.repo_by_id(&g.repo_id)?;
+        if via != VIA_OPERATOR {
+            let person = code.person_caller(via)?.ok_or(Error::Unauthorized)?;
+            if !Code::can_read(&person, &r) {
+                return Err(Error::NotFound(format!("repository {}", r.full_name())));
+            }
+            if g.push {
+                code.check_write(&person, &r)?;
+            }
+        }
+        if r.owner_id != g.owner_id {
+            members_machines(code, &g.owner_id, &g.machine_name, &r)?;
+        }
+    }
+    Ok(Some(g))
 }
 
 /// A repo by the name a project knows it by, following a rename.
@@ -144,44 +165,77 @@ pub(super) fn repo_of(code: &Code, r: &RepoRef) -> Result<RepoRow> {
     }
 }
 
-/// The repo a command works on, checked: one of the machine's owner's, or (a bot's turn on its
-/// asker's plan, docs/code/bots.md §6.2) one the machine's person can read now, when the turn
-/// acts within that person's rights; and `push` only for a sender who may write it. The bot's own
-/// rights (the least of the bot's, its asker's and its person's) are checked after.
-fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, push: bool) -> Result<RepoRow> {
+/// A checked repo for a grant, and whose rights a grant on another owner's repo stands on.
+pub(super) struct Granted {
+    pub repo: RepoRow,
+    /// [`store::GrantRow::via`].
+    pub via: Option<String>,
+}
+
+/// The repo a command works on, checked against the command's sender, like a laptop cloning its
+/// person's org's repos: it reads it (a clone, a pull), and writes it for a publish. A bot's
+/// sender acts at the least of the bot's, its asker's and its person's rights (`BotCaller`). The
+/// machine's owner's own repos are as they were; another owner's need a person behind the command
+/// (a person, a bot's asker, or the operator), and its org's leave for members' machines
+/// ([`members_machines`]). Such a grant names who it stands on, checked again on every use.
+fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, push: bool) -> Result<Granted> {
     let r = repo_of(code, asked).map_err(|_| Error::NotFound(format!("repository {}/{}", asked.owner, asked.repo)))?;
-    if r.owner_id != m.owner_id && !persons_machine(code, caller, m, &r)? {
-        return Err(Error::Invalid(format!("{}/{} isn't the machine's owner's: only their own repos open on their machines", asked.owner, asked.repo)));
-    }
     if !Code::can_read(caller, &r) {
         return Err(Error::NotFound(format!("repository {}/{}", asked.owner, asked.repo)));
     }
     if push {
         code.check_write(caller, &r)?;
     }
-    Ok(r)
-}
-
-/// A bot's turn on a person's machine, the person being the one it acts for (its asker, on their
-/// own plan) or a personal bot's own person: the repo is one that person reads now, looked up on
-/// this request. The turn's own rights still decide what the grant reaches.
-fn persons_machine(code: &Code, caller: &Caller, m: &MachineRow, r: &RepoRow) -> Result<bool> {
-    let Some(b) = caller.bot() else { return Ok(false) };
-    let theirs = |who: &Option<String>| who.as_deref() == Some(m.owner_id.as_str());
-    if b.turn.is_none() || !(theirs(&b.principal) || theirs(&b.owner_user)) {
-        return Ok(false);
+    if r.owner_id == m.owner_id {
+        return Ok(Granted { repo: r, via: None });
     }
-    Ok(code.person_caller(&m.owner_id)?.is_some_and(|person| Code::can_read(&person, r)))
+    let via = match caller {
+        Caller::Admin => Some(VIA_OPERATOR.to_string()),
+        Caller::Owner { bot: Some(b), .. } => b.principal.clone().or_else(|| b.owner_user.clone()),
+        Caller::Owner { id, bot: None, .. } => code.db.owner_by_id(id)?.filter(|o| o.kind == OwnerKind::User).map(|o| o.id),
+        _ => None,
+    };
+    let Some(via) = via else {
+        return Err(Error::Invalid(format!(
+            "{} isn't {}'s: another owner's repo opens on a machine for a person, as far as they reach it, never for an org's or a service's token",
+            r.full_name(),
+            owner_name(code, &m.owner_id)
+        )));
+    };
+    members_machines(code, &m.owner_id, &m.name, &r)?;
+    Ok(Granted { repo: r, via: Some(via) })
 }
 
-/// A grant for `r`; with `push`, it may push that one branch (`refs/heads/<push>`).
-pub(super) fn mint(code: &Code, m: &MachineRow, r: &RepoRow, asked: &RepoRef, push: Option<&str>, bot_id: Option<&str>) -> Result<CodeGrant> {
+fn owner_name(code: &Code, owner_id: &str) -> String {
+    code.db.owner_by_id(owner_id).ok().flatten().map_or_else(|| owner_id.to_string(), |o| o.name)
+}
+
+/// Refused when `r`'s org keeps its repos to its own machines and the machine (`machine`, of
+/// `machine_owner`) isn't one of them.
+fn members_machines(code: &Code, machine_owner: &str, machine: &str, r: &RepoRow) -> Result<()> {
+    if code.member_machines(&r.owner_id)? {
+        return Ok(());
+    }
+    let org = owner_name(code, &r.owner_id);
+    Err(Error::Coded(
+        403,
+        "member_machines",
+        format!(
+            "{org} keeps its repos to its own machines, and {machine} is {}'s. An admin of {org} can let members' own machines work on its repos in the org's settings",
+            owner_name(code, machine_owner)
+        ),
+    ))
+}
+
+/// A grant for `g`'s repo; with `push`, it may push that one branch (`refs/heads/<push>`).
+pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, push: Option<&str>, bot_id: Option<&str>) -> Result<CodeGrant> {
+    let r = &g.repo;
     let mut b = [0u8; 24];
     getrandom::fill(&mut b).expect("system randomness");
     let token = format!("{GRANT_PREFIX}{}", hex::encode(b));
     let expires_at = code_sql::now_ms() + GRANT_TTL.as_millis() as i64;
     let push_ref = push.map(code_store::full_ref);
-    store::insert_grant(code.db.sql(), &hash_token(&token), &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id)?;
+    store::insert_grant(code.db.sql(), &hash_token(&token), &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id, g.via.as_deref())?;
     // A connected repo's GitHub side, for a publish's fallback while roll can't be reached.
     let github = crate::github::link_of(r).filter(|l| l.connected && push.is_some()).map(|l| agent_proto::GrantGithub {
         owner: l.owner.clone(),
@@ -222,22 +276,23 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
                 // a change when nothing lands on it directly (a queue repo, required reviews).
                 None if t.cwd == p.path && p.git.as_ref().is_some_and(|g| g.head.is_none()) => {
                     Code::refuse_lead_code(caller)?;
-                    let r = granted_repo(code, caller, m, &repo, true)?;
+                    let g = granted_repo(code, caller, m, &repo, true)?;
+                    let r = &g.repo;
                     if let Some(b) = caller.bot() {
                         return Err(Error::Coded(403, "bot_ref", crate::bots::authority::bot_ref_refusal(&b.bot.handle)));
                     }
-                    if code.head(&r)?.is_some() {
+                    if code.head(r)?.is_some() {
                         return Err(Error::Invalid(format!(
                             "{} has commits now: pull the project, then fork this thread into a worktree to publish it",
                             r.full_name()
                         )));
                     }
-                    let branch = if r.land_policy == LandPolicy::Queue || code.direct_lands_need_review(&r).await? {
+                    let branch = if r.land_policy == LandPolicy::Queue || code.direct_lands_need_review(r).await? {
                         FIRST_COMMIT_BRANCH.to_string()
                     } else {
                         r.default_branch.clone()
                     };
-                    return Ok(Some((mint(code, m, &r, &repo, Some(&branch), None)?, r)));
+                    return Ok(Some((mint(code, m, &g, &repo, Some(&branch), None)?, g.repo)));
                 }
                 // The daemon refuses the rest: only a thread in its own worktree publishes.
                 None => return Ok(None),
@@ -246,7 +301,8 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
         _ => return Ok(None),
     };
     Code::refuse_lead_code(caller)?;
-    let r = granted_repo(code, caller, m, &asked, branch.is_some())?;
+    let g = granted_repo(code, caller, m, &asked, branch.is_some())?;
+    let r = &g.repo;
     let push_ref = match branch {
         Some(b) if b.trim().is_empty() || b.starts_with("refs/") => return Err(Error::Invalid(format!("the thread's branch {b:?} can't be published"))),
         Some(b) if b == r.default_branch => {
@@ -257,11 +313,12 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
     // A bot's publish pushes only its own branches or the change it was asked on (bots.md §4.2).
     let bot = caller.bot();
     if let (Some(b), Some(branch)) = (bot, push_ref.as_deref())
-        && !b.may_push(code, &r, &code_store::full_ref(branch))
+        && !b.may_push(code, r, &code_store::full_ref(branch))
     {
         return Err(Error::Coded(403, "bot_ref", crate::bots::authority::bot_ref_refusal(&b.bot.handle)));
     }
-    Ok(Some((mint(code, m, &r, &asked, push_ref.as_deref(), bot.map(|b| b.bot.id.as_str()))?, r)))
+    let grant = mint(code, m, &g, &asked, push_ref.as_deref(), bot.map(|b| b.bot.id.as_str()))?;
+    Ok(Some((grant, g.repo)))
 }
 
 // ── a thread's change ──

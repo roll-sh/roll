@@ -73,7 +73,20 @@ async fn world() -> World {
     assert_eq!(s, StatusCode::CREATED, "{m}");
     let machine = m["machine"]["id"].as_str().unwrap().to_string();
     let token = m["token"].as_str().unwrap().to_string();
+    let Daemon { home, clones, manual, stop } = daemon(url, token).await;
+    World { a, owner, machine, git_url, clones, manual, _home: home, stop: Some(stop) }
+}
 
+struct Daemon {
+    home: tempfile::TempDir,
+    clones: tempfile::TempDir,
+    manual: Arc<FakeProvider>,
+    stop: oneshot::Sender<()>,
+}
+
+/// A daemon whose clone directory is a temp dir, connected to `url` with machine token `token`,
+/// with an echoing `codex` and a `claude` whose turns the test ends.
+async fn daemon(url: String, token: String) -> Daemon {
     let home = tempfile::tempdir().unwrap();
     let clones = tempfile::tempdir().unwrap();
     let config = HostConfig { home: home.path().to_path_buf(), clone_dir: Some(clones.path().to_path_buf()), ..HostConfig::default() };
@@ -93,7 +106,7 @@ async fn world() -> World {
             None => panic!("the link stopped"),
         }
     }
-    World { a, owner, machine, git_url, clones, manual, _home: home, stop: Some(stop) }
+    Daemon { home, clones, manual, stop }
 }
 
 static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -226,8 +239,8 @@ async fn repos_clone_onto_machines_and_new_repos_start_as_projects() {
     // Only the owner's repos, and only ones that exist.
     let (s, v) = w.cmd(json!({ "type": "project.add", "path": "", "clone": { "owner": "acme", "repo": "nope" } })).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
-    // Another owner's repo, even one the sender reads, doesn't open on acme's machine (a bot's turn
-    // on its asker's own machine is the one exception: `bots.rs`).
+    // Another owner's repo, even a public one, doesn't open on acme's machine for an org's token:
+    // only for a person, as far as they reach it (`a_persons_machine_works_on_their_orgs_repos`).
     assert!(w.a.req("POST", "/v1/code/owners", Some(json!({ "name": "other", "kind": "org" })), Some(ADMIN)).await.0.is_success());
     let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "other", "name": "lib", "visibility": "public" })), Some(ADMIN)).await;
     assert!(s.is_success(), "{v}");
@@ -614,4 +627,141 @@ async fn the_first_publish_of_an_empty_repo_starts_its_default_branch() {
     assert_eq!(t.change.map(|c| c.number), Some(n));
     let (_, repo) = w.req("GET", "/v1/code/repos/acme/reviewed", None).await;
     assert!(repo["head_git"].is_null(), "{repo}");
+}
+
+/// Orgs' reach as rolld's workspace answers it, changed between requests: each person's
+/// [`code_control::OrgAccess`] into acme, and acme's "members' own machines" setting.
+struct Reach {
+    acme: String,
+    /// By `usr_…` and by `own_…` (a grant's person is known to roll code by their owner).
+    people: std::sync::Mutex<std::collections::BTreeMap<String, code_control::Orgs>>,
+    machines: std::sync::atomic::AtomicBool,
+}
+
+impl code_control::OrgReach for Reach {
+    fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
+        Ok(self.people.lock().unwrap().get(user).cloned().unwrap_or_default())
+    }
+
+    fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        self.orgs(code_owner)
+    }
+
+    fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {
+        Ok((code_owner == self.acme).then(|| self.machines.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+}
+
+/// Like a laptop cloning its person's org's repos: ada's own machine works on `acme/app` as far as
+/// she reaches it, read on every request. Writing, she clones it to `<clone dir>/acme/app` and
+/// publishes a thread as a change; with read only she still clones but doesn't publish; out of
+/// the org she's refused; and when acme keeps its repos to its own machines she's refused saying so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_machine_works_on_their_orgs_repos() {
+    use code_control::{OrgAccess, Orgs, RepoPermission};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gu = format!("{url}/git");
+    let a = app_with(move |c| {
+        c.admin_token = Some(ADMIN.to_string());
+        c.git_url = gu;
+    });
+    let router = a.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "app", "visibility": "private" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = a.req("POST", &format!("{APP}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "# app\n" } } })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let reach = Arc::new(Reach { acme: acme.clone(), people: Default::default(), machines: true.into() });
+    a.code.set_org_reach(reach.clone());
+    let set = |repos: Option<RepoPermission>| {
+        let orgs = match repos {
+            Some(p) => Orgs(Arc::new(std::collections::BTreeMap::from([(acme.clone(), OrgAccess { repos: Some(p), manages: false })]))),
+            None => Orgs::default(),
+        };
+        let mut people = reach.people.lock().unwrap();
+        people.insert("usr_ada".into(), orgs.clone());
+        people.insert(ada.clone(), orgs);
+    };
+    set(Some(RepoPermission::Write));
+
+    // Ada, signed in.
+    let as_ada = |method: &'static str, path: String, body: Option<Value>| {
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: Some(ada.clone()), session: "ses_ada".into() });
+        let a = &a;
+        async move {
+            let r = a.send(req).await;
+            let s = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (s, serde_json::from_slice::<Value>(&bytes).unwrap_or_default())
+        }
+    };
+    let (s, m) = as_ada("POST", "/v1/code/agents/ada/machines".into(), Some(json!({ "name": "laptop" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{m}");
+    let machine = m["machine"]["id"].as_str().unwrap().to_string();
+    let d = daemon(url, m["token"].as_str().unwrap().to_string()).await;
+    let cmd = |command: Value| {
+        let id = format!("c{}", IDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        as_ada("POST", format!("/v1/code/agents/ada/machines/{machine}/commands"), Some(json!({ "id": id, "command": command })))
+    };
+    let clone = json!({ "type": "project.add", "path": "", "clone": { "owner": "acme", "repo": "app" } });
+
+    // Writing: it clones under the org's name and publishes as a change of acme/app.
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!((s, v["type"].as_str()), (StatusCode::OK, Some("created")), "{v}");
+    let project = v["id"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(d.clones.path().join("acme/app/README.md")).unwrap(), "# app\n");
+    let (s, v) = cmd(json!({ "type": "thread.create", "project": project, "provider": "codex", "worktree": true, "title": "Fix" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let thread = v["id"].as_str().unwrap().to_string();
+    let mut worktree = None;
+    for _ in 0..500 {
+        let (_, state) = as_ada("GET", "/v1/code/agents/ada/state".into(), None).await;
+        let state: agent_proto::State = serde_json::from_value(state).unwrap();
+        worktree = state.entities.into_iter().find_map(|m| match m.entity {
+            Entity::Thread(t) if t.id.0 == thread => t.worktree,
+            _ => None,
+        });
+        if worktree.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let worktree = worktree.expect("the thread's worktree reaches the relay");
+    std::fs::write(Path::new(&worktree.path).join("fix.txt"), "fixed\n").unwrap();
+    let publish = json!({ "type": "thread.publish", "thread": thread, "message": "Fix", "land": false });
+    let (s, v) = cmd(publish.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let published: agent_proto::Published = match serde_json::from_value(v.clone()).unwrap() {
+        Reply::Published(p) => p,
+        other => panic!("expected published, got {other:?}"),
+    };
+    let change = published.change.expect("a change of acme/app");
+    let (s, c) = a.req("GET", &format!("{APP}/changes/{change}"), None, Some(ADMIN)).await;
+    assert_eq!((s, c["branch"].as_str()), (StatusCode::OK, Some(worktree.branch.as_str())), "{c}");
+
+    // Read only: it still clones, but doesn't publish.
+    set(Some(RepoPermission::Read));
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!((s, v["id"].as_str()), (StatusCode::OK, Some(project.as_str())), "{v}");
+    std::fs::write(Path::new(&worktree.path).join("fix.txt"), "fixed again\n").unwrap();
+    let (s, v) = cmd(publish.clone()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "read isn't write: {v}");
+
+    // Out of the org: the private repo is a 404, as anywhere else.
+    set(None);
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+
+    // acme keeps its repos to its own machines: refused, saying so, however much she reaches.
+    set(Some(RepoPermission::Write));
+    reach.machines.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (s, v) = cmd(clone.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("member_machines")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("acme keeps its repos to its own machines, and laptop is ada's"), "{v}");
+    drop(d.stop);
 }

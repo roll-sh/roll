@@ -1936,8 +1936,10 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `bot.start` (a bot's turn, Bots) is roll's own: this route answers it 403.
        Commands on a roll code repo (docs/code/agents.md, "Agents in roll code"): `project.add` with
        `clone: {owner, repo}` and `thread.publish` in a project that is a roll code repo carry a grant
-       for that repo to the daemon. The repo must be the machine's owner's (400 otherwise, 404 when it
-       doesn't exist or the caller can't read it); publishing needs write access to it (403). A
+       for that repo to the daemon. The repo is the machine's owner's, or another owner's the sender
+       reaches (a person, a bot's asker, the operator; 400 for an org's own token): 404 when it doesn't
+       exist or the caller can't read it; publishing needs write access to it (403); 403 `member_machines`
+       when its org keeps its repos to its own machines (docs/code/agents.md, "Agents in roll code"). A
        clone's grant only fetches; a publish's pushes only the thread's worktree branch (400 when that
        is the repo's default branch; a thread without a worktree gets none). `project.pull`, and
        `project.update` with `settings.auto_pull` (it pulls at once), in a roll code project carry a
