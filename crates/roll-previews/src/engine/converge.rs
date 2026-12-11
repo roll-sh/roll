@@ -556,6 +556,19 @@ impl Engine {
         if self.snapshot_for_earlier(r).await? {
             self.store.mark_step(&r.id, &r.head, "copies")?;
         }
+        // The whole preview's data reset (asked for all of it, or the project's schedule): what
+        // the backend holds for a service besides its branches goes too (roll apps' template
+        // previews), before this head's seed, and its own first-deploy seed runs again after the
+        // redeploy (docs/previews.md, "Seeds").
+        if reset_due || asked.iter().any(|a| a == "*") {
+            for svc in self.store.services(&r.id)? {
+                match self.apps.reset_data(&r.id, &svc.name).await {
+                    Ok(Some(emptied)) if !emptied.is_empty() => self.store.log(&r.id, &format!("{}: its own databases emptied too ({}), and its first-deploy seed runs again after the deploy", svc.name, emptied.join(", ")))?,
+                    Ok(_) => {}
+                    Err(e) => self.store.log(&r.id, &format!("{}: its own databases weren't emptied: {e:#}", svc.name))?,
+                }
+            }
+        }
         if reset_any || reset_due || !asked.is_empty() {
             self.store.update(&r.id, |row| {
                 // Only what this converge did: a reset asked for meanwhile stays asked.

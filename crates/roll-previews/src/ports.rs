@@ -1391,6 +1391,14 @@ pub trait Apps: Send + Sync {
     async fn drain_from(&self, _preview: &str, _service: &str, _since: &str) -> Option<tokio::sync::mpsc::Receiver<(bool, String)>> {
         None
     }
+    /// After a reset of the whole preview's data: empty the data the backend holds for the service
+    /// itself, apart from the preview's branches (roll apps' template previews: MySQL, MongoDB,
+    /// RabbitMQ), and set its own first-deploy seed (`run.preview_seed`) due again for the next
+    /// deploy that goes live. `Ok(Some(what was emptied))`; `Ok(None)` where the backend holds
+    /// none for it (roll's runtime) or can't (an older roll apps).
+    async fn reset_data(&self, _preview: &str, _service: &str) -> anyhow::Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     /// Run a project's seed command to its end: `Ok((exit code, the output's tail))`.
     async fn seed(&self, _job: &SeedJob) -> anyhow::Result<(i32, String)> {
         anyhow::bail!("this server can't run seed commands")

@@ -607,6 +607,28 @@ forward its hosts, and its `sleep`, `wake` and `logs`, to that holder, and a nod
 preview's lease stops its containers. Only the reconciler writes a preview's resources and
 services. The API writes only the desired state (and asks the reconciler to run).
 
+### Seeds
+
+Two seeds fill a preview, one job each:
+
+- **The project's `seed`** (step 4b above) fills roll's branched data: it runs on the fresh
+  branches before any service deploys, in the change's tree, with the preview's secrets as services
+  get them. It reaches what previews branches (Postgres, Redis, search, buckets…).
+- **roll apps' `run.preview_seed`** (`[app.run] preview_seed` in the service's `roll.toml`, read
+  from the default branch's, never the change's; Heroku's `postdeploy`, Render's
+  `initialDeployHook`) is the app's own first-deploy command: it runs in the app's image after
+  the `pv-` environment's first deploy goes live, and reaches what only the app reaches, its
+  template previews (MySQL, MongoDB, RabbitMQ: an empty volume and sealed passwords of their own,
+  never production's). On a fork's preview it runs against those empty template previews only.
+
+So a first run goes: previews' branches, the project's `seed`, the deploy, then
+`run.preview_seed`. A reset of the whole preview's data (asked for all of it, or the project's
+`reset_every_hours`) goes: branched again, roll apps' own data reset (`POST …/environments/pv-…/
+data/reset`: its template previews emptied, `run.preview_seed` due again; asked again while it
+answers 409, nothing on an older roll apps), the project's `seed`, the redeploy, then
+`run.preview_seed` once that deploy is live. A reset of one resource leaves the template previews
+as they are. The activity says what was emptied, or why it wasn't.
+
 ## Branches per product
 
 Branch names are `pv-<preview id>` (a bucket's is `<parent>-pv-<preview id>`, since bucket names

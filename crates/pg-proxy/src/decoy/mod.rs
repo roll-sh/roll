@@ -587,7 +587,7 @@ fn b64_decoded_len(src: &[u8]) -> Option<usize> {
 }
 
 /// `parse_bool`: what `replication` takes besides `database`.
-fn parse_bool(v: &str) -> Option<bool> {
+pub(crate) fn parse_bool(v: &str) -> Option<bool> {
     let l = v.to_ascii_lowercase();
     let prefix = |word: &str, min: usize| l.len() >= min.max(1) && word.starts_with(&l);
     match *l.as_bytes().first()? {

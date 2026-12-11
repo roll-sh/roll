@@ -129,9 +129,11 @@ pub(crate) fn start_import(code: &Arc<Code>, repo_id: &str) {
                     start_reconcile(&code, &repo_id, !listed);
                 }
                 Some(Err(e)) => {
+                    // The whole chain: "reading fetched pack" alone says nothing of why.
+                    let e = format!("{e:#}");
                     tracing::warn!(repo = %repo_id, error = %e, "importing from the host failed");
                     let commits = code.db.repo_by_id(&repo_id).ok().flatten().and_then(|r| r.import).and_then(|i| i["commits"].as_u64()).unwrap_or(0);
-                    set_import(&code, &repo_id, "error", commits as usize, None, Some(&e.to_string()));
+                    set_import(&code, &repo_id, "error", commits as usize, None, Some(&e));
                 }
             }
         }

@@ -311,8 +311,12 @@ impl Hosts {
     }
 }
 
-/// How long a request to a host may take.
+/// How long a request to a host's API may take.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long git waits to connect to a host, and for the next bytes of an answer. A fetch has no
+/// limit on the whole: a big history's batch takes as long as it takes, but never stalls.
+pub(crate) const GIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const GIT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Code {
     /// Tests: the hosts' tunables.
@@ -340,12 +344,14 @@ impl Code {
         if let Some(c) = c.as_ref() {
             return Ok(c.clone());
         }
-        let mut b = reqwest::Client::builder().timeout(HTTP_TIMEOUT).redirect(reqwest::redirect::Policy::none()).user_agent("roll-code");
-        if !self.private_hosts_allowed() {
-            b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
-        }
-        let http = b.build().map_err(|e| Error::Internal(e.into()))?;
-        let git = code_git::Client::with_http(http.clone(), code_git::Limits::default());
+        let guarded = |b: reqwest::ClientBuilder| {
+            let b = b.redirect(reqwest::redirect::Policy::none()).user_agent("roll-code");
+            let b = if self.private_hosts_allowed() { b } else { b.dns_resolver(roll_net::PublicOnly).no_proxy() };
+            b.build().map_err(|e| Error::Internal(e.into()))
+        };
+        let http = guarded(reqwest::Client::builder().timeout(HTTP_TIMEOUT))?;
+        let git_http = guarded(reqwest::Client::builder().connect_timeout(GIT_CONNECT_TIMEOUT).read_timeout(GIT_IDLE_TIMEOUT))?;
+        let git = code_git::Client::with_http(git_http, code_git::Limits::default());
         *c = Some((http.clone(), git.clone()));
         Ok((http, git))
     }
@@ -634,6 +640,38 @@ impl Code {
             resume(self, &r);
         }
         self.repo_by_id(&r.id)
+    }
+}
+
+impl Code {
+    /// `POST /v1/code/repos/{owner}/{repo}/import`: import a connected repo's history again after
+    /// its import failed (GitHub's App or another host). It goes on from what the last attempt
+    /// stored ([`ingest::import_history`]). One that's running is left to run; one that's done
+    /// is a 409.
+    pub async fn retry_import(self: &Arc<Self>, caller: &Caller, owner: &str, name: &str) -> Result<RepoRow> {
+        let r = self.writable(caller, owner, name)?;
+        self.check_manage(caller, &r)?;
+        let connected = crate::github::link_of(&r).map(|l| l.connected).or_else(|| remote_of(&r).map(|m| m.connected));
+        match connected {
+            None => return Err(Error::Invalid(format!("{} isn't imported from a host", r.full_name()))),
+            Some(false) => return Err(Error::Conflict(format!("{} is disconnected from its host: connect it again first", r.full_name()))),
+            Some(true) => {}
+        }
+        match r.import.as_ref().and_then(|i| i.get("state")).and_then(serde_json::Value::as_str) {
+            Some("error") => {}
+            Some("importing") => return Ok(r),
+            _ => return Err(Error::Conflict(format!("{}'s import isn't failed", r.full_name()))),
+        }
+        let commits = r.import.as_ref().and_then(|i| i["commits"].as_u64()).unwrap_or(0) as usize;
+        crate::github::set_import(self, &r.id, "importing", commits, None, None);
+        let r = self.repo_by_id(&r.id)?;
+        if self.cluster().is_some() && !self.owns_repo(&r.id) {
+            self.kick_owner(&r.id);
+        } else {
+            crate::github::resume(self, &r);
+            resume(self, &r);
+        }
+        Ok(r)
     }
 }
 

@@ -532,6 +532,7 @@ struct OrgPatch {
     display_name: Option<String>,
     base_repo_permission: Option<String>,
     base_project_role: Option<String>,
+    member_machines: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -573,8 +574,8 @@ async fn org(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result
 }
 
 async fn update_org(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes) -> crate::Result<Response> {
-    let OrgPatch { name, display_name, base_repo_permission, base_project_role } = body(&b)?;
-    let change = crate::OrgChange { name, display_name, base_repo_permission, base_project_role };
+    let OrgPatch { name, display_name, base_repo_permission, base_project_role, member_machines } = body(&b)?;
+    let change = crate::OrgChange { name, display_name, base_repo_permission, base_project_role, member_machines };
     let actor = me.actor();
     Ok(Json(blocking(ws, move |ws| ws.update_org(&actor, &org, &change)).await?).into_response())
 }
