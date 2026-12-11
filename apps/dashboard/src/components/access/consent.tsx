@@ -28,6 +28,7 @@ import { requestSignIn, subscribeToken } from "@/lib/code-token";
 import { SignIn } from "../code/sign-in";
 import { btn, Connecting, ErrorNote, input, primary } from "../ui";
 import { Builder } from "./builder";
+import { takeReturn } from "@/lib/return-to";
 
 /**
  * `/oauth/authorize`: roll's OAuth consent screen for MCP clients (docs/mcp.md, "Authorization").
@@ -38,6 +39,8 @@ import { Builder } from "./builder";
  */
 export function Consent({ search }: { search: Record<string, unknown> }) {
   const req = parseAuthorize(search);
+  // Back here: the address kept while signing in is used up.
+  useEffect(() => void takeReturn(), []);
   return (
     <LucideProvider strokeWidth={1.5}>
       <div className="flex min-h-svh flex-col bg-bg">

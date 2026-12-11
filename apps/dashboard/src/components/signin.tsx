@@ -9,7 +9,7 @@ import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
 import { forgetOperatorToken } from "@/lib/code-token";
-import { safeReturn } from "@/lib/return-to";
+import { peekReturn, safeReturn } from "@/lib/return-to";
 import { credentialJSON, passkeyAutofillSupported, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 
 const ERRORS: Record<string, string> = {
@@ -56,7 +56,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const [busy, setBusy] = useState(false);
   const to = safeReturn(returnTo);
   // Where a sign-in lands: a mail's link remembers where its person was going.
-  const dest = useRef(to);
+  // An OAuth page that sent its person here comes first when the return_to was too long to carry.
+  const dest = useRef(to === "/dashboard" ? (peekReturn() ?? to) : to);
   const reduced = useReducedMotion();
   // A sign-in made on this page moves on by itself, after its beat; one found (already signed in,
   // or made in another tab) moves on at once.
