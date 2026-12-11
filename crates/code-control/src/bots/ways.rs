@@ -198,6 +198,8 @@ impl Code {
             _ => assignee,
         };
         let key = format!("delegate:{}:{}", w.id, new_id("dlg"));
+        // Who an assignment's inbox row says did it: the bot asking, or the person.
+        let actor = caller.bot().map(|b| b.bot.id.clone()).or_else(|| me.clone());
         let answers = |id: &Option<String>| id.as_deref().map(|i| self.owner_name_of(i));
         let mut promised = Promises::default();
         let (stopped, queued, stop_kept) = self.db.sql().write(|c| -> code_sql::Result<(Option<String>, Option<Queued>, Vec<Kept>)> {
@@ -205,6 +207,13 @@ impl Code {
             let t = now();
             if let Some(a) = &assignee {
                 c.execute("UPDATE work_items SET assignee = ?, updated_at = ? WHERE id = ?", params![a, t, w.id])?;
+            }
+            // A person given the issue by someone else hears about it (their inbox).
+            if let (Some(Some(to)), Some(by)) = (&assignee, &actor)
+                && w.assignee_id.as_deref() != Some(to.as_str())
+                && to != by
+            {
+                crate::inbox::put(c, to, "assigned", "work", &w.id, &r.id, by, None, t)?;
             }
             let Some(d) = &delegate else { return Ok((None, None, stop_kept)) };
             let new_id = d.as_ref().map(|b| b.id.clone());

@@ -72,7 +72,7 @@ fn author(code: &Code, caller: &Caller, r: &RepoRow) -> Result<Author> {
 }
 
 /// A comment's `author` as the API shows it.
-fn author_json(code: &Code, author: &str) -> Value {
+pub(crate) fn author_json(code: &Code, author: &str) -> Value {
     if author.starts_with("bot_")
         && let Ok(Some(b)) = super::bot_by_id(code.db.sql(), author)
     {
@@ -243,6 +243,8 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
         _ => None,
     };
     let acks = if stop.is_some() { Vec::new() } else { acks_for(code, caller, &author, &r, &text)? };
+    // The people it mentions, told in the comment's own write with the rest of the conversation.
+    let mentioned = crate::inbox::mentioned(code, &r, &text)?;
     let comment_id = new_id("cmt");
     let author_id = author.id().to_string();
     let author_v = match &author {
@@ -345,6 +347,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
         )?;
         let comment = comment_value(&comment_id, kind, &sid, &repo, author_v.clone(), &text, false, shown(&stored_acks, &acks), t, None);
         promised.promise(c, &r.id, "comment", &comment_id, Some(&event("created", &comment)))?;
+        crate::inbox::comment(c, kind, &sid, &r.id, &author_id, &comment_id, &mentioned, t)?;
         for (tid, bot) in &tracking {
             let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
             promised.promise(c, &r.id, "comment", tid, Some(&event("created", &tc)))?;

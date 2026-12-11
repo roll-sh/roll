@@ -219,3 +219,7 @@ GET /v1/code/work/{id}/comments                                                 
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
 GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change
+GET /v1/code/inbox                                                              a person's own inbox, read by the dashboard; an agent token has none
+GET /v1/code/inbox/count                                                        the dashboard's unread count of a person's own inbox
+POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
+POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard

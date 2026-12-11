@@ -180,6 +180,10 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/changes/{id}/threads` | 201, 400, 401, 404, 409 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `GET /v1/code/changes/{id}/review-status` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `GET /v1/code/review-requests` | 200 | `review.rs::review_requests_and_pending_reviews`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/inbox` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/inbox/count` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/inbox/read` | 204, 403 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/inbox/done` | 204, 403 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/changes/{id}/review-requests` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status`, `review.rs::review_requests_and_pending_reviews` |
 | `POST /v1/code/changes/{id}/review-requests` | 201 (a bot reviewer's session and `review` turn in the same write), 400, 401, 403, 403 `cannot_summon`, 404 | `reviewer.rs::a_bot_reviewer_never_approves`, `review.rs::every_review_route_answers_every_status`, `review.rs::review_requests_and_pending_reviews`, `review.rs::review_apps_events_scopes_requests_and_failed_deliveries` |
 | `GET /v1/code/threads/{id}` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
