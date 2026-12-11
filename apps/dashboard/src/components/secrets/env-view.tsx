@@ -14,6 +14,7 @@ import { misfit } from "@/lib/secrets-required";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "../agents/ui/menu";
 import { Segmented } from "../agents/ui/toggle-group";
 import { FolderCrumbs } from "./folders";
+import { TotpCheck } from "./totp-check";
 import { FolderPolicyChip } from "./folder-policy";
 import { useSlashFocus } from "./grid";
 import type { Drawer } from "./history";
@@ -1004,6 +1005,7 @@ function SecretRow({
               {/* The shared value under your override: its stored text (a reveal of the key would answer yours). */}
               <Reveal className="flex-1" may={can("reveal")} load={s.overridden ? () => api.versionValue(env.slug, s.key, s.version, path, "shared") : () => api.value(env.slug, s.key, path)} />
               {totp && can("reveal") && <TotpCode load={() => api.totp(env.slug, s.key, path)} />}
+              {totp && can("write") && <TotpCheck name={s.key} check={(code) => api.verifyTotp(env.slug, s.key, code, path)} />}
             </>
           )}
         </div>
