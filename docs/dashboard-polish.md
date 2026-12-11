@@ -1005,6 +1005,23 @@ once a minute, and a row's and a batch's delete carry `if_version` as edits do. 
 teammate's new key showed on return, and deleting a key changed underneath was refused with the
 server's "changed since version 2" words.
 
+## A new token says what it is; approvals read names once; the CQL console keeps its text (#2358)
+
+A new token's page said "ready" for a decoy and for one waiting on an admin; it says which now.
+Approval cards share one read of the resources they name (each read the whole inventory), and
+NoSQL's console keeps what was typed across a tab switch.
+
+## A service's log filters ask the server (#2359)
+
+Level, Stream, Deployment and Instance thinned the last 500 lines in the browser. They follow the
+log narrowed on the server now (the route takes them, followed too). Driven: stderr re-followed as
+`?follow=1&tail=500&stream=stderr`.
+
+## An invite waiting on you is on Home (#2360)
+
+A pending invite showed only in ⌘K. Home says "You're invited to shop as developer", going to the
+invites page (the email's link accepts it). docs/members.md's Not yet loses the badge.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1012,18 +1029,15 @@ Ranked by what a person notices first. The top item is in progress.
 1. **Issues page and search, in roll code.** `…/work` answers 500 ordered by state and priority,
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests.
-2. Smaller, verified: a new token's page says "ready" for one waiting on approval; Approvals
-   loads the inventory once per card; a service's log filters only filter what's loaded; a
-   pending invite shows only in ⌘K; NoSQL's console drops typed CQL on a tab switch.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
