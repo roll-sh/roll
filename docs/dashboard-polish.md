@@ -1302,6 +1302,16 @@ stargazers card costs the repo frame a shared 5.4 KB chunk (`follow`) and the ho
 A pull request's diff takes GitHub's review keys: j / k between files, v to mark the one at the
 top Viewed (#2456, tested).
 
+## Weight since 12-07, and asking a reviewer again (#2459)
+
+Both scans again on main after the other threads' day: no new call or route without a client. The
+weight against main of 12-07 (986ba54680; its dashboard routes were `routes/app/`), both built
+with `--sourcemap --manifest` and counted by source: the entry went 533 → 468 KiB and Home 893 →
+876 (`automations-ui` off Home, −20.9; `ask.tsx`, −6.1; the brand marks moved, not grew). Code
+browsing next to GitHub's has the permalink, raw, download, blame, line links and an outline
+already. A reviewer asked about an older revision dropped out of the review panel after a push:
+they're listed apart now, with a ↻ that asks them again about this revision (#2459, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
