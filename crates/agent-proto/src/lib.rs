@@ -74,7 +74,7 @@ pub use endpoint::{
 };
 pub use gateway::{
     AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMember, GatewayMove, GatewayMoved,
-    GatewayPlan, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, LogBody, LogEntry, ModelPrice, MoveLeft,
+    GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
     RouteSpec, RouteTarget, SigninFlow, SigninState,
     SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
     gateway_limits,
@@ -2496,6 +2496,23 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<MachineId>,
         seal_key: String,
+        /// A key for the public address, sealed with [`gateway::PUBLIC_KEY_CONTEXT`] to the
+        /// browser that asked (roll's relay alone sends one).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        public: bool,
+        #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+        limits: KeyLimits,
+        /// Who asked for it (a roll user id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Change a client key's name or limits; it applies from its next request.
+    #[serde(rename = "gateway.client.limits")]
+    GatewayClientLimits {
+        client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        limits: KeyLimits,
     },
     /// Revoke a client key: its next request is refused.
     #[serde(rename = "gateway.client.revoke")]

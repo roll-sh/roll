@@ -24,8 +24,10 @@ and inside roll:
   - Priority order, and failover between upstreams on errors and outages.
   - Circuit breaking and session affinity.
 - **Client keys.** Each machine gets its own key, which can be revoked.
+- **A public address.** `https://<owner>-<four letters>.gateway.roll.sh` reaches it from any
+  computer, with a key of its own per person or computer ("The public address").
 - **Records.**
-  - Usage and cost history by machine, project, thread, model and upstream.
+  - Usage and cost history by machine, key, account, project, thread, model and upstream.
   - A request log.
 
 ## Limits
@@ -197,6 +199,21 @@ What doesn't move, said by name in `left` (the line after the move lists each):
 
 An account whose token the old machine renews in the seconds of a move may need signing in again.
 
+## The popup
+
+Clicking the gateway card on the canvas opens its popup (`components/agents/gateway/popup.tsx`);
+the card itself stays small. Its header says what it is and where it runs (state, computer,
+accounts, machines and keys, Public), with Move to…, the card's "…" (`gatewayEntries`) and close.
+A nav on the left picks one pane, and its foot says THE NOTICE once: requests go out from the
+gateway's computer.
+
+| Pane | What it shows |
+|---|---|
+| Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's state (resting while it cools down) and its share of the week's tokens through accounts. |
+| Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model; one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
+| Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`): the sign-ins, the members, the log, and the computer, upstreams, routes and options. Never a copy. |
+| Connect | The public address: Public on or off, its URL, and its keys (name, the tools it was used from, its last four, its limits, this week's tokens and when it was last used). New key makes one (see "Keys"); a row opens its usage and limits; ⋯ has Copy setup (`roll connect`, which asks for the key), Limits and Revoke (asked first). |
+
 ## THE NOTICE
 
 When a machine uses the gateway, every AI request from it goes out from the gateway's computer:
@@ -308,6 +325,103 @@ Members reach the gateway over a network the owner already has, or through roll:
 
    Every token of such a member's requests goes through roll's relay, in frames it doesn't read.
 
+## The public address
+
+Machines roll runs agents on reach the gateway as members. Any other computer (a person's laptop,
+a CI runner, a script) reaches it through its public address, with a key of its own.
+
+- **One address per gateway**, `https://<owner>-<four letters>.gateway.roll.sh`
+  (`ROLL_CODE_GATEWAY_URL`'s host, `gateway.roll.sh` behind roll's edge): readable, not a
+  secret, made the first time it's turned on (`agent_gateway_slugs`), and the same after the
+  gateway moves. Turned off, every request to it is refused at once and the keys are kept. A
+  self-hosted rolld (not behind the edge, `ROLL_EDGE`) serves no public addresses unless
+  `ROLL_CODE_GATEWAY_URL` is set.
+- **One key per person or computer**, named, with optional limits (`KeyLimits`): the models it may
+  use (every model, a family like `claude-*`, or a pick), an expiry, and a daily token budget
+  (UTC days). The gateway checks them where it counts usage: a model outside the list is a 403
+  (and missing from `/v1/models`), a spent day a 429 with `Retry-After`, an expired key a 401.
+  The models hold for what's asked of an upstream too: a route's target (a wildcard's, an alias's)
+  naming a model the key can't use is dropped, and a request left with none is a 403. Each
+  request holds what it could use (its input, about four bytes a token, plus its `max_tokens`, or
+  4,096 when it names none) against the day's budget while it runs (`model-gateway/src/budget.rs`),
+  let go once its real usage is in the store, so requests in parallel can't go past it together:
+  one that doesn't fit is a 429 saying how many tokens are left. Revoking a key stops only it.
+- **The route.** The name resolves to roll's edge (DNS only, not proxied, so streams and 32 MiB
+  bodies pass; `gateway.roll.sh` and `*.gateway.roll.sh` in `deploy/cloud/cloudflare/zones.json`). rolld's API router has a layer in front of its gate
+  (`code_control::agents::public::route`) that decides by `Host` alone, through the slug lookup:
+  nothing in a request but its host names the gateway. In a cluster the request runs where the
+  owner's agents are (lease `agents:<owner id>`); the hop keeps the client's `Host` and the owner
+  reads the slug from it again (no header names it). There the relay opens a stream to the
+  gateway's machine over the link its daemon keeps (the frames, windows and limits of
+  "Reachability"), as it does for a member through roll: the host opens no port, and an `open` from
+  roll's own end goes to the gateway's loopback listener. The request goes on over HTTP/1.1 in that
+  stream and its answer, SSE too, comes back as it comes.
+- **Streams of their own.** At most 32 public streams at once per owner and 8 per key (the host
+  takes 128 in all), a 429 past them. Their frames go on a queue of their own on the host's link
+  and wait for room there, so they never fill the queue members' streams use. A stream that moves
+  nothing either way for 16 minutes closes, and so does one whose client stops reading the answer
+  for a minute.
+- **What passes.** The five APIs of "Inbound" (`/health` and anything else is a 404), bodies up to
+  32 MiB (413), and a request's headers less roll's own (`x-roll-*`), cookies, `Forwarded`,
+  `X-Forwarded-*`, `CF-*` and hop-by-hop ones.
+- **Logs** say the route pattern, the status and the time; never the slug, a key or a header.
+  roll's edge logs the host as `gateway`.
+
+### Keys
+
+A public key is the gateway's own client key, not a roll token. **Why not a roll-access grant:**
+what a key may do is the gateway's (models, a day's tokens, an expiry, counted where the tokens
+are), which scope rules (product × resource × action) can't say, and the gateway already checks a
+key on every request where its usage is. A grant beside it would be a second permission system for
+the same requests. The relay keeps only what it needs to refuse at the edge.
+
+- **Made on the host.** `gateway.client.issue {public: true, machine: null, limits, by}` mints
+  `rgk_` + 260 random bits + a CRC-32 checksum (`roll_auth::credentials`, like roll's tokens), keeps
+  its SHA-256 only, and answers it sealed to the asker's one-time browser key with
+  `roll-gateway-public-key` (never as an endpoint's key), with its hash. The dashboard opens it and
+  shows it once. The relay keeps the hash (`agent_gateway_keys`), never the key; a host too old to
+  answer the hash has the key revoked again (409).
+- **Checked twice, every request, never cached.** The relay refuses a key that isn't a live public
+  key of this owner (the hash looked up now) before anything reaches the host; the host checks it
+  again in constant time with its limits. A revoke takes effect at the relay at once and on the
+  host now or as it next connects (`revoke_pending`, sent with its `hello`).
+- **Leaked keys are revoked.** The checksum lets roll's scans find them
+  (`Access::on_leaked("rgk_")`: a key landed in a roll repo, or GitHub's secret scanning), and
+  `Code::revoke_leaked_gateway_key` revokes it like Revoke does; a member machine's leaked key is
+  replaced when the machine next connects.
+- **Failures are counted per source address** (each node its own; an IPv6 address by its /64, and
+  past 100,000 sources the least recently seen is forgotten): after 20 in 10 minutes the source's
+  failures wait, twice as long each time up to 15 minutes (429). The key is looked up first: a
+  live key is never refused for its address, so one bad client behind an office's, a CI's or a
+  carrier's address doesn't lock out the others there. A key never goes in a log, an error, the
+  request log, a `Debug` or a command line roll runs.
+- **Moving** the gateway carries its public keys (their hashes, inside the sealed box) and keeps
+  their ids, so the relay's records stay right and every key keeps working.
+
+### `roll connect`
+
+`roll connect` (`crates/roll-cli/src/connect.rs`) asks for the key without showing it (or reads it
+from stdin when it's piped: `roll connect < key.txt`); it never takes it as an argument, so the key
+stays out of the shell's history and the process list. It asks
+`GET https://gateway.roll.sh/v1/connect` (the bare domain, the key as a bearer token) for the key's
+address and name, then sets up what it finds: Claude Code (`ANTHROPIC_BASE_URL` and
+`ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`, readable by its owner only), Codex
+(`[model_providers.roll]`, Responses at `<address>/v1`, its key from `ROLL_GATEWAY_KEY`) and
+opencode (a `roll` provider with the gateway's Claude models). The variable is set from
+`~/.roll/gateway.env` (0600) by a marked block in the shell's startup file.
+
+- **Files** are written whole through a new file made 0600 before anything is in it, then moved
+  into place, so a key is never in a file others can read, even for a moment. A file that's a link
+  (dotfiles) is written through to where it points and stays a link; a link to nothing is left
+  alone. A file that was there is copied to `~/.roll/connect-backups/` (0600) first.
+- **Undo.** Each change is written down first (`~/.roll/connect-undo.json`, 0600, with what each
+  value held before and a hash of what roll set). `roll connect --undo` puts a value back only
+  where it's still what `roll connect` set; anything changed since is left as it is, and it says
+  which. Connecting again undoes the last connect first.
+
+The New key dialog shows `$ roll connect` (with `--gateway` off roll's own domain) beside the URL
+and the key, each with Copy; it asks for the key. The keys list's Copy setup copies the same.
+
 ## Routing
 
 For a request asking for model `m`:
@@ -343,7 +457,9 @@ For a request asking for model `m`:
 **Which API goes upstream:**
 
 - the client's own API when the upstream speaks it (passed through: only the model name changes,
-  and streams are byte-exact);
+  and streams are byte-exact). A Chat stream is always asked for its usage
+  (`stream_options.include_usage`), so its tokens count; the extra usage chunk is kept from a client
+  that didn't ask for it;
 - else Messages for the Anthropic family;
 - else Responses for an OpenAI-family upstream when the client sent Responses;
 - else Chat.
@@ -585,12 +701,16 @@ from the file's directory. Unlike the daemon's settings, `enabled` defaults to o
 
 Every finished request adds to an hourly roll-up for each combination of:
 
-- client (machine), project and thread;
+- client (a machine's key or a public key), machine, project and thread;
 - the model asked for;
-- the upstream and its model.
+- the upstream, its model and the account that answered (a subscription's, by its id).
 
-It also adds a log row. `gateway.usage` sums the roll-ups by model, machine, project, thread or
-upstream, in hours or days.
+It also adds a log row. `gateway.usage` sums the roll-ups by model, machine, client, account,
+project, thread or upstream, in hours or days. A key's daily budget is read from the same roll-ups.
+
+A stream that ends before its final usage (the client left, the upstream broke off, or it never
+said) still counts: at least a token for each event passed on, and its input at about four bytes a
+token.
 
 Cost is an estimate from list prices (`model-gateway/src/price.rs`, dated) or the owner's
 `prices`. It is in micro-dollars, and it is not a bill: the bill is each provider's own.
@@ -605,7 +725,8 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.configure {settings}` | Replace the settings, apply them live, and send `hello` with `MachineConfig.gateway` |
 | `gateway.key {upstream, key}` | Set or clear an upstream's sealed key |
 | `gateway.upstream_key {upstream, key}` | An upstream's `roll://` key from roll secrets, sealed, or why it's refused (roll's relay only) |
-| `gateway.client.issue {name, machine, seal_key}` | Mint a client key and answer it sealed to `seal_key` (`IssuedClient`) |
+| `gateway.client.issue {name, machine, seal_key, public?, limits?, by?}` | Mint a client key and answer it sealed to `seal_key` (`IssuedClient`; a public key with no machine, sealed with `roll-gateway-public-key`, its hash too; a public one is roll's relay's only) |
+| `gateway.client.limits {client, name?, limits}` | Change a key's name and limits |
 | `gateway.client.revoke {client}` | Revoke a client key |
 | `gateway.test {upstream?}` | Check one upstream, or all of them |
 | `gateway.remove {}` | Stop, and forget settings, keys, clients and history |
@@ -630,6 +751,9 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `POST …/gateway/members` | Join a machine |
 | `DELETE …/gateway/members/{machine}` | Leave |
 | `POST …/gateway/move` | Move it to another of the owner's machines ("Moving it") |
+| `PUT …/gateway/public` | Turn the public address on or off ("The public address") |
+| `POST …/gateway/keys` | A key for the public address, sealed to the asker |
+| `DELETE …/gateway/keys/{client}` | Revoke one |
 
 Changing the host while machines use it is refused (remove them first); moving it is how it
 changes machines with them.

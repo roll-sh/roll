@@ -2582,6 +2582,7 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.key":
       case "gateway.client.issue":
       case "gateway.client.revoke":
+      case "gateway.client.limits":
       case "gateway.test":
       case "gateway.remove":
       case "gateway.status":

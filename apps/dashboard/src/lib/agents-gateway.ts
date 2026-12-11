@@ -24,6 +24,7 @@ import {
   type GatewaySettings,
   type GatewayUrl,
   type KeyChange,
+  type KeyLimits,
   type LogEntry,
   type Machine,
   type MachineId,
@@ -68,6 +69,8 @@ export function gatewayOn(client: AgentsClient, host: Machine) {
       ),
     body: (seq: number) => run({ type: "gateway.log.body", seq }, "gateway_log_body"),
     revoke: (clientId: string) => run({ type: "gateway.client.revoke", client: clientId }, "ok"),
+    /** A key's limits (and name) from now on: the next request with it is held to them. */
+    limits: (clientId: string, limits: KeyLimits, name?: string) => run({ type: "gateway.client.limits", client: clientId, limits, ...(name ? { name } : {}) }, "ok"),
     remove: () => run({ type: "gateway.remove" }, "ok"),
     /** Stop it and start it again with what it has: accounts, keys and clients kept. */
     restart: () => run({ type: "gateway.restart" }, "ok"),

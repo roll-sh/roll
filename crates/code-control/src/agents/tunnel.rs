@@ -11,14 +11,36 @@
 //!   than its streams' windows.
 //! - **Ends**: a link that ends closes its streams on the other side; leaving the pool or the
 //!   gateway, or either going, closes the machine's or the owner's streams to it.
+//! - **The relay's own end** ([`open_local`]): the gateway's public address (`public.rs`) opens a
+//!   stream to the gateway's machine itself, as a machine's forwarded port would; its frames go to
+//!   a task here instead of a link ([`LOCAL`]), under the same credit and limits, and more of
+//!   their own: at most [`PUBLIC_PER_OWNER`] at once per owner and [`PUBLIC_PER_KEY`] per key
+//!   (well under [`tunnel_limits::TO_HOST`]), a queue of their own on the host's link (they wait
+//!   for room there; they never fill the one other streams use), and closed when nothing moves
+//!   for [`PUBLIC_IDLE`] or the client doesn't read for [`PUBLIC_STALL`].
 
 use super::store::{self as machines, MachineRow};
 use crate::Code;
 use agent_proto::{TunnelFrame, TunnelOpen, TunnelTarget, tunnel_limits};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// The machine id of the relay's own ends ([`open_local`]): no machine is named so.
+pub(crate) const LOCAL: &str = "@relay";
+/// The public address's streams open at once, per owner and per key.
+pub const PUBLIC_PER_OWNER: usize = 32;
+pub const PUBLIC_PER_KEY: usize = 8;
+/// A public stream that moves nothing either way for this long closes (just past the gateway's own
+/// wait for an upstream's first byte).
+pub const PUBLIC_IDLE: Duration = Duration::from_secs(16 * 60);
+/// A public stream whose client doesn't take what the gateway answers for this long closes.
+pub const PUBLIC_STALL: Duration = Duration::from_secs(60);
+/// Frames of room a public stream waits for on the host's link before it sends one.
+const PUBLIC_ROOM: usize = 4;
 
 /// A stream's end on one machine's link: `(machine, stream id on that link)`.
 type End = (String, u32);
@@ -46,6 +68,30 @@ struct Leg {
 pub struct Tunnels {
     legs: Mutex<HashMap<End, Leg>>,
     next: AtomicU32,
+    /// The relay's own ends: frames for each go to its task.
+    local: Mutex<HashMap<u32, LocalEnd>>,
+    next_local: AtomicU32,
+    /// The host's ends of the relay's own streams: their frames take the link's public queue.
+    public_hosts: Mutex<HashSet<End>>,
+}
+
+/// One of the relay's own ends.
+struct LocalEnd {
+    tx: mpsc::UnboundedSender<TunnelFrame>,
+    owner: String,
+    /// The key it's for (its hash).
+    key: String,
+    /// The host's end.
+    host: End,
+}
+
+/// Why [`open_local`] opened nothing.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// As many streams as may be are open (the owner's, the key's or the host's): try again soon.
+    Busy(String),
+    /// The host can't be reached.
+    Unavailable(String),
 }
 
 /// Frames to send once the lock is let go.
@@ -55,6 +101,13 @@ impl Tunnels {
     /// Streams open now (tests).
     pub fn open_streams(&self) -> usize {
         self.legs.lock().len() / 2
+    }
+
+    /// The relay's own end `id` is gone.
+    fn forget_local(&self, id: u32) {
+        if let Some(e) = self.local.lock().remove(&id) {
+            self.public_hosts.lock().remove(&e.host);
+        }
     }
 
     /// Takes both ends of `end`'s stream away; `tell` gets a close on each end but `except`.
@@ -110,15 +163,34 @@ impl Tunnels {
     }
 }
 
+/// Sends `f` to `machine`'s end: a link's queue (the public one for the host's end of the relay's
+/// own stream), or the relay's own end's task.
+fn send(code: &Code, machine: &str, f: &TunnelFrame) -> bool {
+    let t = &code.agents.tunnels;
+    if machine == LOCAL {
+        let id = f.stream();
+        let sent = t.local.lock().get(&id).is_some_and(|e| e.tx.send(f.clone()).is_ok());
+        if matches!(f, TunnelFrame::Close { .. }) {
+            t.forget_local(id);
+        }
+        return sent;
+    }
+    if t.public_hosts.lock().contains(&(machine.to_string(), f.stream())) {
+        code.agents.send_public_stream(machine, f)
+    } else {
+        code.agents.send_stream(machine, f)
+    }
+}
+
 /// Sends what was decided; an end whose link is gone or full has its stream closed.
 fn flush(code: &Code, out: Out) {
     for (machine, f) in out {
-        if !code.agents.send_stream(&machine, &f) && !matches!(f, TunnelFrame::Close { .. }) {
+        if !send(code, &machine, &f) && !matches!(f, TunnelFrame::Close { .. }) {
             let end = (machine, f.stream());
             let mut more = Out::new();
             Tunnels::cut(&mut code.agents.tunnels.legs.lock(), &end, "the link is too busy", &mut more, Some(&end));
             for (m, f) in more {
-                code.agents.send_stream(&m, &f);
+                send(code, &m, &f);
             }
         }
     }
@@ -144,26 +216,29 @@ pub(crate) fn from_daemon(code: &Arc<Code>, machine: &MachineRow, conn: u64, byt
         }
     };
     let end: End = (me.clone(), f.stream());
+    let TunnelFrame::Open { stream, open } = f else { return on_frame(code, end, f) };
+    {
+        let mut legs = t.legs.lock();
+        let busy = legs.iter().filter(|(k, l)| k.0 == me && l.opener).count() >= tunnel_limits::PER_MACHINE;
+        if legs.contains_key(&end) || busy {
+            drop(legs);
+            let why = if busy { "this machine has as many streams open as it may" } else { "that stream is open already" };
+            return flush(code, vec![(me, TunnelFrame::close(stream, why))]);
+        }
+        legs.insert(end, Leg { owner: machine.owner_id.clone(), conn, peer: None, opener: true, target: open.target, host: String::new(), opened: false, ended: false, unacked: 0 });
+    }
+    let (code, machine) = (code.clone(), machine.clone());
+    tokio::spawn(async move { splice(code, machine, stream, open.target).await });
+}
+
+/// A frame from an end that's open (or opening): credit, data, ends and closes, the same for a
+/// machine's link and the relay's own end.
+fn on_frame(code: &Code, end: End, f: TunnelFrame) {
+    let t = &code.agents.tunnels;
     let mut out = Out::new();
     let mut touch = None;
     match f {
-        TunnelFrame::Open { stream, open } => {
-            {
-                let mut legs = t.legs.lock();
-                let busy = legs.iter().filter(|(k, l)| k.0 == me && l.opener).count() >= tunnel_limits::PER_MACHINE;
-                if legs.contains_key(&end) || busy {
-                    drop(legs);
-                    let why = if busy { "this machine has as many streams open as it may" } else { "that stream is open already" };
-                    return flush(code, vec![(me, TunnelFrame::close(stream, why))]);
-                }
-                let target = open.target;
-                legs.insert(end, Leg { owner: machine.owner_id.clone(), conn, peer: None, opener: true, target, host: String::new(), opened: false, ended: false, unacked: 0 });
-            }
-            let (code, machine) = (code.clone(), machine.clone());
-            let target = open.target;
-            tokio::spawn(async move { splice(code, machine, stream, target).await });
-            return;
-        }
+        TunnelFrame::Open { stream, .. } => out.push((end.0.clone(), TunnelFrame::close(stream, "that stream is open already"))),
         TunnelFrame::Opened { stream: _ } => {
             let mut legs = t.legs.lock();
             match legs.get(&end).filter(|l| !l.opener && !l.opened).and_then(|l| l.peer.clone()) {
@@ -346,4 +421,157 @@ async fn splice(code: Arc<Code>, opener: MachineRow, stream: u32, target: Tunnel
             flush(&code, vec![(host.id.clone(), TunnelFrame::Open { stream: id, open: TunnelOpen { target, from: Some(agent_proto::MachineId(opener.id.clone())) } })]);
         }
     }
+}
+
+/// Gives `n` bytes of credit back to the waiting reader.
+struct Credit(tokio::sync::Semaphore);
+
+/// A stream from the relay itself to the gateway on `host` (the public address, `public.rs`), for
+/// the key whose hash is `key`: the host's loopback listener at the other end, as for a member's
+/// forwarded port. Checked against what's stored by the caller; here the host is woken when it's
+/// an asleep sandbox, and the stream waits for the host to say it's open. The returned end reads
+/// and writes the gateway's bytes.
+pub(crate) async fn open_local(code: &Arc<Code>, owner_id: &str, key: &str, host: &MachineRow) -> Result<tokio::io::DuplexStream, OpenError> {
+    let target = TunnelTarget::Gateway;
+    if !code.agents.online(&host.id) && host.sandbox.is_some() {
+        code.wake_for_stream(host).await.map_err(OpenError::Unavailable)?;
+    }
+    let Some(host_conn) = code.agents.link_conn(&host.id) else { return Err(OpenError::Unavailable(format!("the gateway's machine, {}, is offline", host.name))) };
+    let t = &code.agents.tunnels;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mine, peer) = {
+        let mut legs = t.legs.lock();
+        if legs.iter().filter(|(k, l)| k.0 == host.id && !l.opener).count() >= tunnel_limits::TO_HOST {
+            return Err(OpenError::Busy("the gateway's machine has as many streams as it takes".into()));
+        }
+        let mut local = t.local.lock();
+        if local.values().filter(|e| e.owner == owner_id).count() >= PUBLIC_PER_OWNER {
+            return Err(OpenError::Busy("this gateway is answering as many requests from its public address as it takes".into()));
+        }
+        if local.values().filter(|e| e.key == key).count() >= PUBLIC_PER_KEY {
+            return Err(OpenError::Busy(format!("this key has {PUBLIC_PER_KEY} requests open, as many as it may")));
+        }
+        let mut mine = t.next_local.fetch_add(1, Ordering::Relaxed);
+        while mine == 0 || local.contains_key(&mine) {
+            mine = t.next_local.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut id = t.next.fetch_add(1, Ordering::Relaxed);
+        while id == 0 || legs.contains_key(&(host.id.clone(), id)) {
+            id = t.next.fetch_add(1, Ordering::Relaxed);
+        }
+        let (me, peer): (End, End) = ((LOCAL.to_string(), mine), (host.id.clone(), id));
+        let leg = |conn, peer: &End, opener| Leg { owner: owner_id.to_string(), conn, peer: Some(peer.clone()), opener, target, host: host.id.clone(), opened: false, ended: false, unacked: 0 };
+        legs.insert(me.clone(), leg(0, &peer, true));
+        legs.insert(peer.clone(), leg(host_conn, &me, false));
+        local.insert(mine, LocalEnd { tx, owner: owner_id.to_string(), key: key.to_string(), host: peer.clone() });
+        t.public_hosts.lock().insert(peer.clone());
+        (me, peer)
+    };
+    code.agents.touch(&host.id);
+    flush(code, vec![(peer.0.clone(), TunnelFrame::Open { stream: peer.1, open: TunnelOpen { target, from: None } })]);
+    let wait = Duration::from_secs(tunnel_limits::OPEN_WAIT_S);
+    match tokio::time::timeout(wait, rx.recv()).await {
+        Ok(Some(TunnelFrame::Opened { .. })) => {}
+        Ok(Some(TunnelFrame::Close { reason, .. })) => return Err(OpenError::Unavailable(reason)),
+        other => {
+            let mut out = Out::new();
+            Tunnels::cut(&mut t.legs.lock(), &mine, "the gateway didn't open the stream", &mut out, Some(&mine));
+            flush(code, out);
+            t.forget_local(mine.1);
+            return Err(OpenError::Unavailable(match other {
+                Err(_) => "the gateway's machine didn't answer in time".into(),
+                _ => "the gateway's machine closed the stream".into(),
+            }));
+        }
+    }
+    let (app, pump) = tokio::io::duplex(tunnel_limits::WINDOW as usize);
+    let (mut rd, mut wr) = tokio::io::split(pump);
+    let credit = Arc::new(Credit(tokio::sync::Semaphore::new(tunnel_limits::WINDOW as usize)));
+    // When a byte last moved, either way.
+    let moved = Arc::new(Mutex::new(tokio::time::Instant::now()));
+    let host_id = peer.0;
+    let reader = {
+        let (code, mine, credit, moved, host_id) = (code.clone(), mine.clone(), credit.clone(), moved.clone(), host_id.clone());
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; tunnel_limits::DATA];
+            loop {
+                // At least a byte of credit, then as much more as there is (up to a frame).
+                let Ok(first) = credit.0.acquire().await else { return };
+                first.forget();
+                let more = credit.0.available_permits().min(tunnel_limits::DATA - 1);
+                if let Ok(p) = credit.0.try_acquire_many(more as u32) {
+                    p.forget();
+                }
+                let allowed = 1 + more;
+                let n = rd.read(&mut buf[..allowed]).await.unwrap_or(0);
+                credit.0.add_permits(allowed - n);
+                code.agents.public_room(&host_id, PUBLIC_ROOM).await;
+                if n == 0 {
+                    on_frame(&code, mine.clone(), TunnelFrame::End { stream: mine.1 });
+                    return;
+                }
+                *moved.lock() = tokio::time::Instant::now();
+                on_frame(&code, mine.clone(), TunnelFrame::Data { stream: mine.1, bytes: buf[..n].to_vec() });
+            }
+        })
+    };
+    let (code, me) = (code.clone(), mine);
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut reader = reader;
+        let (mut read_done, mut host_done) = (false, false);
+        let mut why = "the stream was closed";
+        loop {
+            let idle_at = *moved.lock() + PUBLIC_IDLE;
+            tokio::select! {
+                f = rx.recv() => match f {
+                    Some(TunnelFrame::Data { bytes, .. }) => {
+                        *moved.lock() = tokio::time::Instant::now();
+                        let n = bytes.len() as u32;
+                        match tokio::time::timeout(PUBLIC_STALL, wr.write_all(&bytes)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                why = "the client stopped reading";
+                                break;
+                            }
+                        }
+                        code.agents.public_room(&host_id, PUBLIC_ROOM).await;
+                        on_frame(&code, me.clone(), TunnelFrame::Window { stream: me.1, bytes: n });
+                    }
+                    Some(TunnelFrame::Window { bytes, .. }) => credit.0.add_permits(bytes as usize),
+                    Some(TunnelFrame::End { .. }) => {
+                        let _ = wr.shutdown().await;
+                        host_done = true;
+                        if read_done {
+                            break;
+                        }
+                    }
+                    Some(TunnelFrame::Close { .. }) | None => break,
+                    Some(TunnelFrame::Opened { .. } | TunnelFrame::Open { .. }) => {}
+                },
+                _ = &mut reader, if !read_done => {
+                    read_done = true;
+                    if host_done {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(idle_at) => {
+                    if moved.lock().elapsed() >= PUBLIC_IDLE {
+                        why = "nothing moved for too long";
+                        break;
+                    }
+                }
+            }
+        }
+        // Done with it (or one side broke): both ends go.
+        reader.abort();
+        let mut out = Out::new();
+        Tunnels::cut(&mut code.agents.tunnels.legs.lock(), &me, why, &mut out, Some(&me));
+        // The host's close goes on its stream's own queue, after what's waiting there.
+        flush(&code, out);
+        code.agents.tunnels.forget_local(me.1);
+    });
+    Ok(app)
 }

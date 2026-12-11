@@ -81,11 +81,19 @@ pub struct Moving {
     pub accounts: Vec<model_gateway::moving::MovingAccount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<agent_proto::MoveLeft>,
+    /// The public address's keys (their hashes and limits): they keep working where it goes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<model_gateway::store::MovingClient>,
 }
 
 impl std::fmt::Debug for Moving {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Moving").field("keys", &self.keys.keys().collect::<Vec<_>>()).field("accounts", &self.accounts).field("left", &self.left).finish()
+        f.debug_struct("Moving")
+            .field("keys", &self.keys.keys().collect::<Vec<_>>())
+            .field("accounts", &self.accounts)
+            .field("left", &self.left)
+            .field("clients", &self.clients)
+            .finish()
     }
 }
 

@@ -550,13 +550,24 @@ fn commands() -> Vec<Command> {
             upstream: "anthropic".into(),
             key: RefKey::Refused { reason: "maker unreachable: usr_ada, who chose it, can no longer reveal production:/ or can no longer sign in".into() },
         },
-        Command::GatewayClientIssue { name: "Ada's sandbox".into(), machine: Some(mch()), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into() },
+        Command::GatewayClientIssue { name: "Ada's sandbox".into(), machine: Some(mch()), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), public: false, limits: KeyLimits::default(), by: None },
+        Command::GatewayClientIssue {
+            name: "Ada's laptop".into(),
+            machine: None,
+            seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(),
+            public: true,
+            limits: KeyLimits { models: vec!["claude-*".into()], expires_at: Some(T + 30 * 86_400_000), daily_tokens: Some(2_000_000) },
+            by: Some("ada".into()),
+        },
+        Command::GatewayClientLimits { client: "gwc_5f1d2c3b4a596877".into(), name: Some("Ada's laptop".into()), limits: KeyLimits::default() },
         Command::GatewayClientRevoke { client: "gwc_5f1d2c3b4a596877".into() },
         Command::GatewayTest { upstream: None },
         Command::GatewayTest { upstream: Some("anthropic".into()) },
         Command::GatewayRemove {},
         Command::GatewayStatus {},
         Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Machine, bucket: UsageBucket::Day },
+        Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Client, bucket: UsageBucket::Day },
+        Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Account, bucket: UsageBucket::Hour },
         Command::GatewayLog { after: Some(41), before: None, limit: 50, errors: true },
         Command::GatewayLogBody { seq: 42 },
         Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None },
@@ -643,6 +654,7 @@ fn covered_command(c: &Command) {
         | Command::GatewayUpstreamKey { .. }
         | Command::GatewayClientIssue { .. }
         | Command::GatewayClientRevoke { .. }
+        | Command::GatewayClientLimits { .. }
         | Command::GatewayTest { .. }
         | Command::GatewayRemove {}
         | Command::GatewayStatus {}
@@ -729,7 +741,8 @@ fn replies() -> Vec<Reply> {
         Reply::Scrollback { data: "JCBscwo=".into() },
         Reply::EndpointChecked(EndpointCheck { ok: true, models: 42, ms: 180, error: None }),
         Reply::EndpointChecked(EndpointCheck { ok: false, models: 0, ms: 10_000, error: Some("the endpoint answered 401 Unauthorized".into()) }),
-        Reply::GatewayClient(IssuedClient { client: gateway_client(), sealed: sealed() }),
+        Reply::GatewayClient(IssuedClient { client: gateway_client(), sealed: sealed(), key_hash: None }),
+        Reply::GatewayClient(IssuedClient { client: public_client(), sealed: sealed(), key_hash: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into()) }),
         Reply::GatewayTested {
             checks: vec![
                 UpstreamCheck { upstream: "anthropic".into(), ok: true, ms: 210, models: 9, error: None },
@@ -1250,7 +1263,21 @@ fn gateway_accounts() -> Vec<GatewayAccount> {
 }
 
 fn gateway_client() -> GatewayClient {
-    GatewayClient { id: "gwc_5f1d2c3b4a596877".into(), name: "Ada's sandbox".into(), machine: Some(mch()), created_at: T }
+    GatewayClient { id: "gwc_5f1d2c3b4a596877".into(), name: "Ada's sandbox".into(), machine: Some(mch()), created_at: T, ..Default::default() }
+}
+
+fn public_client() -> GatewayClient {
+    GatewayClient {
+        id: "gwc_0a1b2c3d4e5f6071".into(),
+        name: "Ada's laptop".into(),
+        machine: None,
+        created_at: T,
+        public: true,
+        limits: KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(2_000_000) },
+        last4: Some("k3qa".into()),
+        created_by: Some("ada".into()),
+        tools: vec!["Claude Code".into(), "Codex".into()],
+    }
 }
 
 fn log_entry() -> LogEntry {
@@ -1329,6 +1356,7 @@ fn gateway_plans() -> Vec<GatewayPlan> {
         fallback: true,
         acknowledged_at: T,
         updated_at: T,
+        public: Some(GatewayPublic { slug: "acme-kqvz".into(), on: true, url: "https://acme-kqvz.gateway.roll.sh".into() }),
     }]
 }
 
@@ -1580,6 +1608,16 @@ fn fixtures() {
     check("gateway_joins", gateway_joins());
     check("gateway_moves", gateway_moves());
     check("gateway_moved", gateway_moved());
+    check("gateway_public_sets", vec![GatewayPublicSet { on: true }]);
+    check(
+        "gateway_key_news",
+        vec![
+            GatewayKeyNew { name: "Ada's laptop".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits::default() },
+            GatewayKeyNew { name: "CI".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits { models: vec!["claude-sonnet-4-5".into()], expires_at: Some(T), daily_tokens: None } },
+        ],
+    );
+    check("gateway_keys_made", vec![GatewayKeyMade { client: public_client(), sealed: sealed(), url: "https://acme-kqvz.gateway.roll.sh".into() }]);
+    check("gateway_connects", vec![GatewayConnect { url: "https://acme-kqvz.gateway.roll.sh".into(), name: "Ada's laptop".into() }]);
     check(
         "shares",
         vec![Share {
@@ -1617,7 +1655,7 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 81, "commands");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 82, "commands");
     assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 29, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()

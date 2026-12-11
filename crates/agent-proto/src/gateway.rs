@@ -56,6 +56,8 @@ pub mod gateway_limits {
     pub const MOVE_SEALED: usize = 2 << 20;
     /// A move's id (`gwm_` and hex).
     pub const MOVE_ID: usize = 64;
+    /// Model patterns one key may name.
+    pub const KEY_MODELS: usize = 32;
 }
 
 /// The associated data an upstream's key is sealed with (`gateway.key`), so a box made for one
@@ -747,9 +749,10 @@ pub struct UpstreamKey {
     pub key: KeyState,
 }
 
-/// A client key (`rgk_…`): one per machine that uses the gateway, and any made by hand. The
-/// gateway keeps only its hash; nothing can show it again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A client key (`rgk_…`): one per machine that uses the gateway, one per person or computer
+/// on its public address, and any made by hand. The gateway keeps only its hash; nothing can show
+/// it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayClient {
     /// `gwc_…`.
     pub id: String,
@@ -758,6 +761,115 @@ pub struct GatewayClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineId>,
     pub created_at: Millis,
+    /// A key for the gateway's public address (docs/code/gateway.md, "The public address"):
+    /// made by a person on the relay, for a person or a computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+    /// What it may do.
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub limits: KeyLimits,
+    /// The key's last 4 characters, to tell keys apart (they're part of its checksum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last4: Option<String>,
+    /// Who made it (a roll user id), for usage by person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// The tools it was used from ("Claude Code", "Codex"), read from their user agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// What a client key may do. Unset parts don't limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyLimits {
+    /// The models it may ask for, as patterns (`claude-*`; a route's name is a model); empty:
+    /// every model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// When it stops working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Millis>,
+    /// The tokens (input, output and cache) it may use in a UTC day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_tokens: Option<u64>,
+}
+
+impl KeyLimits {
+    pub fn is_none(&self) -> bool {
+        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none()
+    }
+
+    pub fn check(mut self) -> Result<KeyLimits, String> {
+        if self.models.len() > gateway_limits::KEY_MODELS {
+            return Err(format!("a key names at most {} models", gateway_limits::KEY_MODELS));
+        }
+        for m in &mut self.models {
+            *m = m.trim().to_string();
+            if m.is_empty() || m.len() > gateway_limits::MODEL || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err("a key's model is a name or a pattern ending in *".into());
+            }
+        }
+        self.models.sort();
+        self.models.dedup();
+        if self.daily_tokens == Some(0) {
+            return Err("a daily token budget is at least 1".into());
+        }
+        Ok(self)
+    }
+
+    /// Whether the key may ask for `model`.
+    pub fn allows(&self, model: &str) -> bool {
+        self.models.is_empty() || self.models.iter().any(|p| pattern_matches(p, model))
+    }
+}
+
+/// What a public key is sealed with for the browser that asked for it (it opens it once, shows
+/// it, and drops it).
+pub const PUBLIC_KEY_CONTEXT: &str = "roll-gateway-public-key";
+
+/// The gateway's public address (docs/code/gateway.md, "The public address"): one per gateway,
+/// `https://<slug>.gateway.roll.sh`, the same wherever the gateway runs. Kept by the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPublic {
+    /// `<owner>-<4 random lowercase characters>`: readable, not a secret.
+    pub slug: String,
+    /// It takes requests (off: every request through it is refused, keys kept).
+    pub on: bool,
+    /// The address, as the relay serves it (filled in on reads).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
+/// `PUT …/gateway/public`: turn the public address on or off (the first time makes its slug).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPublicSet {
+    pub on: bool,
+}
+
+/// `POST …/gateway/keys`: a key for the public address, sealed to the browser's one-time
+/// `seal_key` with [`PUBLIC_KEY_CONTEXT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeyNew {
+    pub name: String,
+    pub seal_key: String,
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub limits: KeyLimits,
+}
+
+/// `POST …/gateway/keys`' answer: the key's client, the key sealed to the asker, and the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeyMade {
+    pub client: GatewayClient,
+    pub sealed: SealedSecret,
+    pub url: String,
+}
+
+/// `GET /v1/connect` on the public domain: where a key's gateway is (`roll connect`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayConnect {
+    pub url: String,
+    /// The key's name ("Matthew's laptop").
+    pub name: String,
 }
 
 /// Whether the gateway is serving.
@@ -880,6 +992,10 @@ pub enum UsageBy {
     Project,
     Thread,
     Upstream,
+    /// The client key (`gwc_…`): a machine's, or a public key's.
+    Client,
+    /// The subscription account that answered (`gwa_…`; empty for an API key's upstream).
+    Account,
 }
 
 /// The bucket usage is summed over.
@@ -1000,6 +1116,10 @@ pub struct LogBody {
 pub struct IssuedClient {
     pub client: GatewayClient,
     pub sealed: SealedSecret,
+    /// The key's SHA-256 (hex): the relay keeps it to refuse unknown keys at the public address
+    /// and to revoke a key found leaked. It opens nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hash: Option<String>,
 }
 
 /// A way the owner's machines reach the gateway: a URL the host listens on (`http://<a listen
@@ -1054,6 +1174,9 @@ pub struct GatewayPlan {
     /// The owner read the notice (every AI request from the members goes out from the host).
     #[serde(default)]
     pub acknowledged_at: Millis,
+    /// Its public address, once it was turned on (the relay's: a `PUT` keeps what's there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<GatewayPublic>,
     #[serde(default)]
     pub updated_at: Millis,
 }

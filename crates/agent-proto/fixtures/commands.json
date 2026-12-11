@@ -612,6 +612,26 @@
     "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
   },
   {
+    "type": "gateway.client.issue",
+    "name": "Ada's laptop",
+    "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+    "public": true,
+    "limits": {
+      "models": [
+        "claude-*"
+      ],
+      "expires_at": 1764592000000,
+      "daily_tokens": 2000000
+    },
+    "by": "ada"
+  },
+  {
+    "type": "gateway.client.limits",
+    "client": "gwc_5f1d2c3b4a596877",
+    "name": "Ada's laptop",
+    "limits": {}
+  },
+  {
     "type": "gateway.client.revoke",
     "client": "gwc_5f1d2c3b4a596877"
   },
@@ -634,6 +654,20 @@
     "to": 1762000000000,
     "by": "machine",
     "bucket": "day"
+  },
+  {
+    "type": "gateway.usage",
+    "from": 1761395200000,
+    "to": 1762000000000,
+    "by": "client",
+    "bucket": "day"
+  },
+  {
+    "type": "gateway.usage",
+    "from": 1761395200000,
+    "to": 1762000000000,
+    "by": "account",
+    "bucket": "hour"
   },
   {
     "type": "gateway.log",

@@ -80,6 +80,31 @@ impl Daemon {
         }
     }
 
+    /// A stream frame, as the relay's binary messages carry them.
+    pub async fn send_tunnel(&mut self, f: &agent_proto::TunnelFrame) {
+        self.send_binary(&f.encode()).await;
+    }
+
+    /// The next frame of either kind (pings answered): a stream frame is `Err`.
+    pub async fn recv_any(&mut self) -> Result<RelayFrame, agent_proto::TunnelFrame> {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(10), self.ws.next()).await.expect("a frame within 10 s");
+            match m {
+                Some(Ok(Message::Text(t))) => {
+                    let f: RelayFrame = serde_json::from_str(t.as_str()).unwrap();
+                    if f == RelayFrame::Ping {
+                        self.send(&DaemonFrame::Pong).await;
+                        continue;
+                    }
+                    return Ok(f);
+                }
+                Some(Ok(Message::Binary(b))) => return Err(agent_proto::TunnelFrame::decode(&b).unwrap()),
+                Some(Ok(_)) => continue,
+                other => panic!("the link closed: {other:?}"),
+            }
+        }
+    }
+
     /// Send records and wait for their ack.
     pub async fn upsert(&mut self, items: Vec<Stamped>) -> u64 {
         self.send(&DaemonFrame::Entities { items }).await;

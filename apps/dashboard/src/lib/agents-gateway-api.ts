@@ -4,7 +4,7 @@
  * the screens that show them.
  */
 
-import { gatewayMovedD, gatewayPlanD, type GatewayJoin, type GatewayMoved, type GatewayPlan, type MachineId } from "./agents-api";
+import { gatewayKeyMadeD, gatewayMovedD, gatewayPlanD, type GatewayJoin, type GatewayKeyMade, type GatewayKeyNew, type GatewayMoved, type GatewayPlan, type MachineId } from "./agents-api";
 import type { Call } from "./automations-api";
 import { decode } from "./decode";
 
@@ -26,6 +26,12 @@ export interface GatewayApi {
    * machine to `to`; docs/code/gateway.md, "Moving it"). Members join again; the old machine forgets it.
    */
   move(owner: string, to: MachineId): Promise<GatewayMoved>;
+  /** The public address on or off (docs/code/gateway.md, "The public address"); the first time makes its slug. */
+  setPublic(owner: string, on: boolean): Promise<GatewayPlan>;
+  /** A key for the public address, sealed to the browser's one-time `seal_key`: opened here, shown once. */
+  newKey(owner: string, key: GatewayKeyNew): Promise<GatewayKeyMade>;
+  /** Revoke a public key: refused at the address from the next request. */
+  revokeKey(owner: string, client: string): Promise<void>;
 }
 
 /** `GatewayApi` over the relay. */
@@ -47,5 +53,10 @@ export function createGatewayApi(call: Call): GatewayApi {
       await call("DELETE", `${base(owner)}/members/${enc(machine)}`);
     },
     move: async (owner, to) => decode(gatewayMovedD, await call("POST", `${base(owner)}/move`, { to })),
+    setPublic: async (owner, on) => decode(gatewayPlanD, await call("PUT", `${base(owner)}/public`, { on })),
+    newKey: async (owner, key) => decode(gatewayKeyMadeD, await call("POST", `${base(owner)}/keys`, key)),
+    revokeKey: async (owner, client) => {
+      await call("DELETE", `${base(owner)}/keys/${enc(client)}`);
+    },
   };
 }

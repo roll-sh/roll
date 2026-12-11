@@ -40,7 +40,7 @@ fn attempt(upstream: &str, model: &str, status: u16) -> Attempt {
 }
 
 fn client(id: &str, machine: &str) -> Option<ClientRef> {
-    Some(ClientRef { id: id.into(), machine: Some(MachineId(machine.into())) })
+    Some(ClientRef { id: id.into(), machine: Some(MachineId(machine.into())), public: false, limits: Default::default() })
 }
 
 /// A price in micro-dollars per million that makes cost easy to check: $1 per token kind.
@@ -55,12 +55,13 @@ fn keys_verify_until_revoked_and_a_machine_has_one() {
     let (a, key_a) = store.issue("laptop", Some(mch.clone()), T0).unwrap();
     assert!(a.id.starts_with("gwc_") && a.id.len() == 4 + 16 && a.id[4..].bytes().all(|b| b.is_ascii_hexdigit()), "{}", a.id);
     let k = key_a.expose();
-    assert!(k.starts_with("rgk_") && k.len() == 4 + 43, "{} bytes", k.len());
-    assert!(k[4..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    // 260 random bits and a checksum: a scanner can tell a real key (and revoke a leaked one).
+    assert!(k.starts_with("rgk_") && k.len() == 4 + 52 + 6, "{} bytes", k.len());
+    assert!(roll_auth::credentials::checksum_ok(k));
     assert_eq!(format!("{key_a:?}"), "Secret(…)");
 
     let got = store.verify(k, T0).unwrap().unwrap();
-    assert_eq!(got, ClientRef { id: a.id.clone(), machine: Some(mch.clone()) });
+    assert_eq!(got, ClientRef { id: a.id.clone(), machine: Some(mch.clone()), public: false, limits: Default::default() });
     // Near misses are nobody's.
     assert_eq!(store.verify(&k[..k.len() - 1], T0).unwrap(), None);
     assert_eq!(store.verify(&format!("{k}x"), T0).unwrap(), None);
@@ -79,7 +80,7 @@ fn keys_verify_until_revoked_and_a_machine_has_one() {
     assert!(store.revoke(&b.id).unwrap());
     assert!(!store.revoke(&b.id).unwrap());
     assert_eq!(store.verify(key_b.expose(), T0 + 4).unwrap(), None);
-    assert_eq!(store.verify(key_c.expose(), T0 + 4).unwrap().unwrap(), ClientRef { id: c.id.clone(), machine: None });
+    assert_eq!(store.verify(key_c.expose(), T0 + 4).unwrap().unwrap(), ClientRef { id: c.id.clone(), machine: None, public: false, limits: Default::default() });
     assert_eq!(store.clients().unwrap().len(), 1);
 
     assert!(store.issue("  ", None, T0).unwrap_err().to_string().contains("name"));
@@ -136,7 +137,7 @@ fn the_database_is_private_and_holds_only_hashes() {
     for i in 0..5 {
         let (c, key) = store.issue(&format!("m{i}"), Some(MachineId(format!("mch_{i}"))), T0).unwrap();
         store.verify(key.expose(), T0 + 70_000).unwrap().unwrap();
-        store.record(&Record { client: Some(ClientRef { id: c.id, machine: None }), ..record(T0) }, &[], false).unwrap();
+        store.record(&Record { client: Some(ClientRef { id: c.id, machine: None, public: false, limits: Default::default() }), ..record(T0) }, &[], false).unwrap();
         keys.push(key.expose().to_string());
     }
     let files: Vec<_> = ["", "-wal", "-shm"].iter().map(|s| dir.path().join("data").join(format!("gateway.db{s}"))).collect();

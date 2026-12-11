@@ -66,7 +66,7 @@ export function Card({
   edge?: boolean;
   children: ReactNode;
   className?: string;
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
   /** Its menu on a right-click (a thread's: thread-menu.tsx). */
   onContextMenu?: (e: React.MouseEvent) => void;
   /** A touch screen's long press (a thread's menu). */

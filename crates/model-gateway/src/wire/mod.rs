@@ -442,6 +442,15 @@ impl StreamTranslator {
     }
 }
 
+/// Whether a Chat stream's event is the usage chunk `stream_options.include_usage` adds (no
+/// choices, a usage object).
+pub fn chat_usage_chunk(event: &sse::Event) -> bool {
+    if !event.data.contains("usage") {
+        return false;
+    }
+    serde_json::from_str::<Value>(&event.data).is_ok_and(|v| v.get("usage").is_some_and(Value::is_object) && v.get("choices").and_then(Value::as_array).is_some_and(Vec::is_empty))
+}
+
 /// Reads the usage of a stream passed through untouched.
 pub struct UsageTap {
     format: WireFormat,

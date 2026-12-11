@@ -1819,6 +1819,22 @@ POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {pla
        gone or doesn't report its gateway, `to` never said a seal key, or the gateway moved
        meanwhile; a daemon's failure is answered as for members (400, 409, 503, 422). The commands
        route refuses `gateway.export` and `gateway.import` (403): only this route sends them.
+PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
+       The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
+       plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,
+       every request to it is refused at once and its keys kept. 404 no plan; 409 this roll serves no
+       public addresses (`ROLL_CODE_GATEWAY_URL` empty).
+POST /v1/code/agents/{owner}/gateway/keys GatewayKeyNew {name, seal_key, limits?} → GatewayKeyMade {client, sealed, url}
+       A key for the public address (made if it isn't yet): `gateway.client.issue {name, machine:
+       null, seal_key, public: true, limits, by}` to the host, its box (sealed to `seal_key` with
+       `roll-gateway-public-key`) answered unchanged; the relay keeps the key's hash only. `limits`:
+       `{models?: [pattern], expires_at?, daily_tokens?}`. 400 a name (1 to 64 bytes, one line), a seal
+       key or limits; 404 no plan; 409 no public addresses here, the host is gone, or it's too old to
+       answer the key's hash (the key revoked again); a daemon's failure as for members. The commands
+       route refuses `gateway.client.issue` with `public` (403): only this route sends it.
+DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
+       Revokes a public key: refused at the address at once, and `gateway.client.revoke` to the host
+       now or at its next `hello`. A key that isn't there is revoked already (204). 404 no plan.
        Every gateway route is Code::manages: 401 anonymous, 403 agent tokens, review apps and other
        owners; machine tokens are 401.
 
