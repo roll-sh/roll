@@ -4,7 +4,7 @@ import { FIND_FROM, found } from "@/lib/find";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
-import { loadIssueTemplates, type IssueTemplate } from "@/lib/issue-templates";
+import { loadIssueTemplates, type IssueTemplate } from "@/lib/repo-templates";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Connecting, input, panel, primary } from "../ui";
 import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fromForm, fromMarkdown, loadIssueTemplates } from "./issue-templates";
+import { fromForm, fromMarkdown, loadIssueTemplates, loadPullRequestTemplate } from "./repo-templates";
 import type { Tree, TreeEntry } from "./code-api";
 
 const BUG_MD = `---
@@ -99,6 +99,10 @@ describe("issue templates", () => {
     expect(single.map((t) => [t.path, t.body])).toEqual([["docs/issue_template.md", "Steps:"]]);
 
     expect(await loadIssueTemplates("o/r", "main", fake({ "README.md": "hi" }))).toEqual([]);
+
+    expect(await loadPullRequestTemplate("o/r", "main", fake({ ".github/PULL_REQUEST_TEMPLATE.md": "## Summary" }))).toBe("## Summary");
+    expect(await loadPullRequestTemplate("o/r", "main", fake({ "pull_request_template.md": "Why:" }))).toBe("Why:");
+    expect(await loadPullRequestTemplate("o/r", "main", fake({ "README.md": "hi" }))).toBeNull();
   });
 });
 

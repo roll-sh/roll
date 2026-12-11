@@ -17,6 +17,27 @@ const MAX_BYTES = 64 * 1024;
 
 type Read = Pick<typeof codeApi, "tree" | "blob">;
 
+/** The repo's files on `rev` as templates need them: a read that fails is nothing there. */
+function files(repo: string, rev: string, read: Read) {
+  const tree = (path: string) => read.tree(repo, rev, path).catch((): Tree | null => null);
+  const text = async (path: string) => {
+    const blob = await read.blob(repo, rev, path).catch(() => null);
+    return blob && blob.bytes.length <= MAX_BYTES ? new TextDecoder().decode(blob.bytes) : null;
+  };
+  /** The one file called `name` (any case) in `.github/`, the root or `docs/`, the first GitHub finds. */
+  const single = async (name: string, github?: Tree | null) => {
+    for (const [path, listing] of [[".github", github], ["", null], ["docs", null]] as const) {
+      const entries = (listing ?? (await tree(path)))?.entries ?? [];
+      const file = entries.find((e) => e.kind === "file" && e.name.toLowerCase() === name);
+      if (!file) continue;
+      const body = await text(file.path);
+      return body == null ? null : { path: file.path, text: body };
+    }
+    return null;
+  };
+  return { tree, text, single };
+}
+
 /**
  * The issue templates on `rev` (the default branch: GitHub reads them there), in GitHub's places:
  * every `.md`, `.yml` and `.yaml` file in `.github/ISSUE_TEMPLATE/` (by file name; `config.yml`
@@ -24,20 +45,15 @@ type Read = Pick<typeof codeApi, "tree" | "blob">;
  * any case. Nothing to read, or a read that fails, is no templates: a new issue then starts blank.
  */
 export async function loadIssueTemplates(repo: string, rev: string, read: Read = codeApi): Promise<IssueTemplate[]> {
-  const tree = (path: string) => read.tree(repo, rev, path).catch((): Tree | null => null);
-  const text = async (path: string) => {
-    const blob = await read.blob(repo, rev, path).catch(() => null);
-    return blob && blob.bytes.length <= MAX_BYTES ? new TextDecoder().decode(blob.bytes) : null;
-  };
-
+  const { tree, text, single } = files(repo, rev, read);
   const github = await tree(".github");
   const dir = github?.entries.find((e) => e.kind === "dir" && e.name.toLowerCase() === "issue_template");
   if (dir) {
-    const files = ((await tree(dir.path))?.entries ?? [])
+    const listed = ((await tree(dir.path))?.entries ?? [])
       .filter((e) => e.kind === "file" && /\.(md|ya?ml)$/i.test(e.name) && !/^config\.ya?ml$/i.test(e.name) && (e.size ?? 0) <= MAX_BYTES)
       .sort((a, b) => a.name.localeCompare(b.name))
       .slice(0, MAX_TEMPLATES);
-    const texts = await Promise.all(files.map(async (f) => ({ path: f.path, text: await text(f.path) })));
+    const texts = await Promise.all(listed.map(async (f) => ({ path: f.path, text: await text(f.path) })));
     const out: IssueTemplate[] = [];
     for (const f of texts) {
       if (f.text == null) continue;
@@ -46,16 +62,17 @@ export async function loadIssueTemplates(repo: string, rev: string, read: Read =
     }
     if (out.length) return out;
   }
+  const one = await single("issue_template.md", github);
+  return one ? [fromMarkdown(one.path, one.text)] : [];
+}
 
-  for (const [path, listing] of [[".github", github], ["", null], ["docs", null]] as const) {
-    const entries = (listing ?? (await tree(path)))?.entries ?? [];
-    const file = entries.find((e) => e.kind === "file" && e.name.toLowerCase() === "issue_template.md");
-    if (!file) continue;
-    const body = await text(file.path);
-    const t = body == null ? null : fromMarkdown(file.path, body);
-    return t ? [t] : [];
-  }
-  return [];
+/**
+ * The repo's pull request template on `rev`: `PULL_REQUEST_TEMPLATE.md` in `.github/`, the root or
+ * `docs/`, any case (GitHub's places; the several in `.github/PULL_REQUEST_TEMPLATE/` it only
+ * offers by a link's query, so they aren't read). Null when there's none.
+ */
+export async function loadPullRequestTemplate(repo: string, rev: string, read: Read = codeApi): Promise<string | null> {
+  return (await files(repo, rev, read).single("pull_request_template.md"))?.text ?? null;
 }
 
 /** A Markdown template: front matter (`name`, `about`, `title`, `labels`) and the body after it. */
