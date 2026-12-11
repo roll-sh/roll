@@ -212,22 +212,24 @@ struct Known {
     name: String,
 }
 
-/// The live public key `key` is, looked up now.
+/// The live public key `key` is, looked up now: one whose maker left the owner's org is no key
+/// (`gateway_people::maker_in`, asked every time).
 fn known(code: &Code, key: &str) -> Option<Known> {
     if !roll_auth::credentials::checksum_ok(key) || !key.starts_with(roll_auth::credentials::GATEWAY_KEY_PREFIX) {
         return None;
     }
     let hash = super::gateway::model_hash(key);
-    let row: Option<(String, String)> = code
+    let row: Option<(String, String, Option<String>)> = code
         .db
         .sql()
-        .query_row("SELECT owner_id, name FROM agent_gateway_keys WHERE key_hash = ? AND public = 1 AND revoked_at IS NULL", [&hash], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT owner_id, name, created_by FROM agent_gateway_keys WHERE key_hash = ? AND public = 1 AND revoked_at IS NULL", [&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "looking a gateway key up");
             None
         });
-    row.map(|(owner_id, name)| Known { owner_id, name })
+    let (owner_id, name, maker) = row?;
+    super::gateway_people::maker_in(code, &owner_id, maker.as_deref()).then_some(Known { owner_id, name })
 }
 
 /// The owner whose gateway `slug` is, and its plan.

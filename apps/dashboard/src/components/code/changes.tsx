@@ -462,6 +462,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 {(c.body.trim() || writer) && (
                   <section className={`${sheet} px-5 py-4`}>
                     <EditableBody
+                      repo={r.full_name}
                       value={c.body}
                       canEdit={writer && c.state !== "landed"}
                       onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())}

@@ -59,7 +59,7 @@ import { DemoAutomations } from "./automations-demo";
 import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
 import { checkEndpoint, demoModels, incompatible, setEndpoint, withEndpoints } from "./agents-endpoints";
-import { DemoGateway } from "./agents-gateway-demo";
+import { DemoGateway, oldHost } from "./agents-gateway-demo";
 import { PLAN_IMPLEMENTATION_PREFIX, planTitle } from "./agents-plan";
 import { ApiError } from "./code-api";
 import { memoryLinear, type LinearStatus, type LinearTeam } from "./linear-api";
@@ -1433,6 +1433,11 @@ export class DemoOwner implements AgentsTransport {
       created_at: t0,
       last_seen: now(),
     });
+    // `&old-gateway`: the gateway's computer is a sandbox made before sign-ins (`=machine`: the person's own).
+    if (oldHost() && new URLSearchParams(location.search).get("old-gateway") !== "machine") {
+      this.machines.set(SRV, { ...this.machines.get(SRV)!, sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly } });
+      this.sandboxes.set("sbx_demo_srv", { ...this.sandboxes.get("sbx_demo_box")!, id: "sbx_demo_srv", name: "ai-server", machine: SRV, created_at: t0 - 30 * 86_400_000 });
+    }
     this.machines.set(DOCK, {
       id: DOCK,
       name: "ai-sandbox",
@@ -2594,6 +2599,7 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.signin.status":
       case "gateway.signin.cancel":
       case "gateway.account.remove":
+      case "gateway.account.pause":
       case "gateway.restart":
       case "gateway.export":
       case "gateway.import":

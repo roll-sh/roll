@@ -38,6 +38,10 @@ import {
   gatewayKeyNewD,
   gatewayKeyMadeD,
   gatewayConnectD,
+  gatewayAccountSetD,
+  gatewayMeD,
+  gatewaySigninNewD,
+  gatewaySigninPasteD,
 } from "./agents-api";
 import { httpTransport } from "./agents-client";
 import { decode, type Decoder } from "./decode";
@@ -60,6 +64,10 @@ const decoders: Record<string, Decoder<unknown>> = {
   "gateway_key_news.json": gatewayKeyNewD,
   "gateway_keys_made.json": gatewayKeyMadeD,
   "gateway_connects.json": gatewayConnectD,
+  "gateway_mes.json": gatewayMeD,
+  "gateway_signin_news.json": gatewaySigninNewD,
+  "gateway_signin_pastes.json": gatewaySigninPasteD,
+  "gateway_account_sets.json": gatewayAccountSetD,
   "entities.json": entityD,
   "login_polls.json": loginPollD,
   "machine_logins.json": machineLoginD,
@@ -168,6 +176,7 @@ describe("agent-proto fixtures", () => {
       "gateway.signin.status": true,
       "gateway.signin.cancel": true,
       "gateway.account.remove": true,
+      "gateway.account.pause": true,
       "gateway.restart": true,
       "gateway.export": true,
       "gateway.import": true,

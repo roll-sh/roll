@@ -17,7 +17,8 @@
 //! - **Move** (`POST …/gateway/move`, [`move_gateway`]): the host seals its keys and sign-ins to
 //!   the new machine's seal key (`gateway.export`), the relay passes the box on unchanged
 //!   (`gateway.import`), then the plan names the new machine, members join again, and the old host
-//!   forgets it (`gateway.remove`, or at its next `hello`: `agent_gateway_retired`).
+//!   forgets it (`gateway.remove`, or at its next `hello`: `agent_gateway_retired`). A host too old
+//!   to export moves its settings alone (`gateway.configure`), `left` naming what stayed ([`not_moved`]).
 //! - **Hello** ([`member_hello`], spawned from the link, which runs on the node holding the
 //!   owner's `agents:` lease): with `new_sandboxes`, a sandbox's first `hello` joins it; a member a
 //!   move left without a key joins again; a machine the gateway moved away from forgets it.
@@ -29,7 +30,10 @@
 //!   too) to refuse unknown keys at the address before anything reaches the host, and to revoke a
 //!   key found leaked ([`Code::revoke_leaked_gateway_key`]). `public.rs` serves the address.
 //!
-//! Every route is the owner's (`Code::manages`): agent tokens get 403. Commands go through
+//! Every route is the owner's (`Code::manages`): agent tokens get 403. The keys' routes take the
+//! owner's people too (`gateway_me::person`), for their own keys; the rest of a person's page,
+//! their accounts and sign-ins, is `gateway_me.rs`, and their caps, members' limits and leaving
+//! are `gateway_people.rs`. Commands go through
 //! [`Code::machine_command`] (a sleeping sandbox is woken) as the owner, or as `roll` for a sandbox's
 //! automatic join.
 
@@ -39,7 +43,7 @@ use crate::api::Body;
 use crate::{Caller, Code, Error, Result};
 use agent_proto::{
     Command, EndpointKind, EndpointSpec, ErrorCode, GatewayJoin, GatewayKeyMade, GatewayKeyNew, GatewayMember, GatewayMove, GatewayMoved, GatewayPlan, GatewayPublic, GatewayPublicSet, KeyChange,
-    MachineId, ProviderId, Reply, TunnelTarget, gateway_limits, tunnel_limits,
+    KeyLimits, MachineId, ProviderId, Reply, TunnelTarget, gateway_limits, tunnel_limits,
 };
 use axum::extract::{Path, State};
 use axum::Json;
@@ -80,15 +84,17 @@ CREATE TABLE IF NOT EXISTS agent_gateway_keys (
     created_at INTEGER NOT NULL,
     revoked_at INTEGER,
     -- Revoked here but not yet on the gateway's machine (it was away): sent as it next connects.
-    revoke_pending INTEGER NOT NULL DEFAULT 0
+    revoke_pending INTEGER NOT NULL DEFAULT 0,
+    -- Who made it (a roll user id): they may revoke it, as may whoever manages the gateway.
+    created_by TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_gateway_keys_client ON agent_gateway_keys (owner_id, client_id);
 "#;
 
-/// Who a sandbox's automatic join is sent as.
-const RELAY: &str = "roll";
+/// Who a sandbox's automatic join, and what the relay does on its own, is sent as.
+pub(super) const RELAY: &str = "roll";
 
-pub fn plan(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Option<GatewayPlan>> {
+pub(crate) fn plan(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Option<GatewayPlan>> {
     let json: Option<String> = db.query_row("SELECT json FROM agent_gateway_plans WHERE owner_id = ?", [owner_id], |r| r.get(0)).optional()?;
     Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
 }
@@ -112,7 +118,7 @@ fn now() -> u64 {
     code_sql::now_ms().max(0) as u64
 }
 
-fn no_plan() -> Error {
+pub(super) fn no_plan() -> Error {
     Error::NotFound("the gateway (set it up first)".into())
 }
 
@@ -135,6 +141,8 @@ fn with_url(code: &Code, mut p: GatewayPlan) -> GatewayPlan {
 /// Another host while machines use the gateway is refused.
 pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<GatewayPlan>> {
     let o = manageable(&code, &caller, &owner)?;
+    // A plan sent without the members' limits keeps them (a client that doesn't know them).
+    let keep_limits = b.get("member_limits").is_none();
     let mut wanted: GatewayPlan = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid gateway: {e}")))?;
     wanted.members.clear();
     // The public address is the relay's (`…/gateway/public`).
@@ -143,21 +151,31 @@ pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path
     if wanted.acknowledged_at == 0 {
         return Err(Error::Invalid("read and acknowledge the notice first: every AI request from the machines that use the gateway goes out from its host".into()));
     }
-    live_machine(&code, &o, &wanted.host.0)?;
+    let host = live_machine(&code, &o, &wanted.host.0)?;
     wanted.updated_at = now();
-    let saved = code.db.sql().write(|c| -> Result<GatewayPlan> {
+    let (saved, before) = code.db.sql().write(|c| -> Result<(GatewayPlan, KeyLimits)> {
         let mut next = wanted.clone();
+        let mut before = KeyLimits::default();
         if let Some(old) = plan_on(c, &o.id)? {
             if old.host != next.host && !old.members.is_empty() {
                 return Err(Error::Conflict("machines use the gateway on its current host: remove the machines first".into()));
             }
             next.members = old.members;
             next.public = old.public;
+            if keep_limits {
+                next.member_limits = old.member_limits.clone();
+            }
+            before = old.member_limits;
         }
         save_on(c, &o.id, &next)?;
         unretire_on(c, &next.host.0)?;
-        Ok(next)
+        Ok((next, before))
     })?;
+    if saved.member_limits != before {
+        // Members' keys take them now (the host is woken for it), or as it next connects.
+        let (code, owner_id, by) = (code.clone(), o.id.clone(), sender(&caller));
+        tokio::spawn(async move { super::gateway_people::apply_member_limits(&code, &owner_id, &host, &by).await });
+    }
     Ok(Json(with_url(&code, saved)))
 }
 
@@ -268,7 +286,7 @@ pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRo
             return Err(record_failure(code, owner_id, &member.id, &url, &providers, "the gateway's host", other));
         }
     };
-    if let Err(e) = remember_key(code, owner_id, &issued, false) {
+    if let Err(e) = remember_key(code, owner_id, &issued, false, None, None) {
         tracing::warn!(machine = %member.id, error = %e, "keeping a gateway key's hash");
     }
     // Its streams are let through from now: the endpoint checks the gateway's models as it's set.
@@ -472,17 +490,17 @@ pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
         }),
         false => Vec::new(),
     };
-    if !retired && join.is_none() && pending.is_empty() {
+    if !retired && join.is_none() && !hosts {
         return;
     }
     let (code, id, owner_id) = (code.clone(), machine.id.clone(), machine.owner_id.clone());
     tokio::spawn(async move {
-        if !pending.is_empty()
-            && let Ok(Some(host)) = store::machine(code.db.sql(), &id)
-        {
+        if hosts && let Ok(Some(host)) = store::machine(code.db.sql(), &id) {
             for client in pending {
                 send_revoke(&code, &owner_id, &host, &client, RELAY).await;
             }
+            // People who left, and members' keys' limits.
+            super::gateway_people::host_hello(&code, &owner_id, &host).await;
         }
         // The row as this hello left it (its seal key, providers and gateway).
         let m = match store::machine(code.db.sql(), &id) {
@@ -520,7 +538,7 @@ pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
 
 /// The host's revoke of `client`: done, it's no longer pending; else it's sent again as the host
 /// next connects. Whether the host has it revoked now.
-async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, client: &str, by: &str) -> bool {
+pub(super) async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, client: &str, by: &str) -> bool {
     let revoke = Command::GatewayClientRevoke { client: client.to_string() };
     let done = match code.machine_command(host, format!("gw-revoke-{client}-{}", super::api::random_hex(6)), by.to_string(), revoke, None).await {
         Reply::Ok => true,
@@ -542,18 +560,27 @@ async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, client: &st
     done
 }
 
-fn pending_revocations(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<String>> {
+pub(super) fn pending_revocations(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<String>> {
     db.query("SELECT DISTINCT client_id FROM agent_gateway_keys WHERE owner_id = ? AND revoke_pending = 1", [owner_id], |r| r.get(0))
 }
 
 /// Keeps an issued key's hash (a host from before hashes answers none: its keys aren't taken at
 /// the public address, and aren't found when they leak).
-fn remember_key(code: &Code, owner_id: &str, issued: &agent_proto::IssuedClient, public: bool) -> Result<bool> {
-    let Some(hash) = issued.key_hash.as_deref().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(false) };
+/// A place held for it (`hold`) is given back in the same write.
+fn remember_key(code: &Code, owner_id: &str, issued: &agent_proto::IssuedClient, public: bool, by: Option<&str>, hold: Option<&str>) -> Result<bool> {
+    let Some(hash) = issued.key_hash.as_deref().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        if let Some(h) = hold {
+            super::gateway_people::release(code, h);
+        }
+        return Ok(false);
+    };
     code.db.sql().write(|c| -> Result<()> {
+        if let Some(h) = hold {
+            super::gateway_people::release_on(c, h)?;
+        }
         c.execute(
-            "INSERT INTO agent_gateway_keys (key_hash, owner_id, client_id, name, public, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (key_hash) DO NOTHING",
-            params![hash.to_ascii_lowercase(), owner_id, issued.client.id, issued.client.name, i64::from(public), now() as i64],
+            "INSERT INTO agent_gateway_keys (key_hash, owner_id, client_id, name, public, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key_hash) DO NOTHING",
+            params![hash.to_ascii_lowercase(), owner_id, issued.client.id, issued.client.name, i64::from(public), now() as i64, by],
         )?;
         Ok(())
     })?;
@@ -641,38 +668,67 @@ pub(super) async fn set_public(State(code): State<Arc<Code>>, caller: Caller, Pa
 
 /// `POST …/gateway/keys GatewayKeyNew` → [`GatewayKeyMade`]: a key for the public address, for a
 /// person or a computer, minted by the host and sealed there to the asker's one-time `seal_key`;
-/// the relay keeps its hash only.
+/// the relay keeps its hash and who made it. Any of the owner's people makes their own; someone
+/// who doesn't manage the gateway holds at most [`gateway_limits::PERSON_KEYS`] (a place held for
+/// each key being made, in the write that counts them), and their keys take the members' limits
+/// (`GatewayPlan::member_limits`): limits they send are refused.
 pub(super) async fn new_key(State(code): State<Arc<Code>>, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<GatewayKeyMade>> {
-    let o = manageable(&code, &caller, &owner)?;
+    let (o, person) = super::gateway_me::person(&code, &caller, &owner)?;
     let want: GatewayKeyNew = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid key: {e}")))?;
     super::api::check_seal_key(&want.seal_key)?;
     let name = want.name.trim().to_string();
     if name.is_empty() || name.len() > gateway_limits::NAME || name.chars().any(char::is_control) {
         return Err(Error::Invalid(format!("a key's name is one line of 1 to {} bytes", gateway_limits::NAME)));
     }
-    let limits = want.limits.check().map_err(Error::Invalid)?;
+    let asked = want.limits.check().map_err(Error::Invalid)?;
+    if !person.manages && !asked.is_none() {
+        return Err(Error::Forbidden(format!("only {}'s admins set limits: your keys take the members' limits", o.name)));
+    }
     if code.config.gateway_public_url.is_none() {
         return Err(Error::Conflict("this roll doesn't serve gateways' public addresses".into()));
     }
     let db = code.db.sql();
-    let p = db.write(|c| -> Result<GatewayPlan> {
+    let (p, hold) = db.write(|c| -> Result<(GatewayPlan, Option<String>)> {
         let Some(mut p) = plan_on(c, &o.id)? else { return Err(no_plan()) };
+        let hold = if person.manages {
+            None
+        } else {
+            let held: i64 = c.query_row(
+                "SELECT count(*) FROM agent_gateway_keys WHERE owner_id = ? AND created_by = ? AND public = 1 AND revoked_at IS NULL",
+                params![o.id, person.id],
+                |r| r.get(0),
+            )?;
+            let full = || Error::Conflict(format!("you hold {} keys already: revoke one first", gateway_limits::PERSON_KEYS));
+            Some(super::gateway_people::hold_on(c, &o.id, &person.id, super::gateway_people::Hold::Key, usize::try_from(held).unwrap_or(usize::MAX), gateway_limits::PERSON_KEYS, full)?)
+        };
         if p.public.is_none() {
             ensure_slug_on(c, &o, &mut p)?;
             save_on(c, &o.id, &p)?;
         }
-        Ok(p)
+        Ok((p, hold))
     })?;
+    let give_back = || {
+        if let Some(h) = &hold {
+            super::gateway_people::release(&code, h);
+        }
+    };
     let host = match store::machine(db, &p.host.0)? {
         Some(h) if h.owner_id == o.id && !h.revoked => h,
-        _ => return Err(Error::Conflict("the gateway's machine is gone: set model access up again".into())),
+        _ => {
+            give_back();
+            return Err(Error::Conflict("the gateway's machine is gone: set model access up again".into()));
+        }
     };
-    let issue = Command::GatewayClientIssue { name, machine: None, seal_key: want.seal_key, public: true, limits, by: caller.identity() };
+    let limits = super::gateway_people::key_limits(&p, person.manages, asked);
+    let issue = Command::GatewayClientIssue { name, machine: None, seal_key: want.seal_key, public: true, limits, by: Some(person.id.clone()) };
     let issued = match code.machine_command(&host, format!("gw-key-{}", super::api::random_hex(8)), sender(&caller), issue, None).await {
         Reply::GatewayClient(i) => i,
-        other => return Err(command_error(&host.name, other)),
+        other => {
+            give_back();
+            return Err(command_error(&host.name, other));
+        }
     };
-    if !remember_key(&code, &o.id, &issued, true)? {
+    if !remember_key(&code, &o.id, &issued, true, Some(&person.id), hold.as_deref())? {
         send_revoke(&code, &o.id, &host, &issued.client.id, &sender(&caller)).await;
         return Err(Error::Conflict(format!("{} runs a roll from before public keys: update roll there", host.name)));
     }
@@ -681,11 +737,20 @@ pub(super) async fn new_key(State(code): State<Arc<Code>>, caller: Caller, Path(
 }
 
 /// `DELETE …/gateway/keys/{client}`: the key stops at the public address at once, and the host
-/// revokes it (as it next connects, when it's away).
+/// revokes it (as it next connects, when it's away). Someone who doesn't manage the gateway
+/// revokes only a key they made.
 pub(super) async fn revoke_key(State(code): State<Arc<Code>>, caller: Caller, Path((owner, client)): Path<(String, String)>) -> Result<axum::http::StatusCode> {
-    let o = manageable(&code, &caller, &owner)?;
+    let (o, person) = super::gateway_me::person(&code, &caller, &owner)?;
     let db = code.db.sql();
     let p = plan(db, &o.id)?.ok_or_else(no_plan)?;
+    if !person.manages {
+        let by: Option<Option<String>> = db.query_row("SELECT created_by FROM agent_gateway_keys WHERE owner_id = ? AND client_id = ? AND public = 1", params![o.id, client], |r| r.get(0)).optional()?;
+        match by {
+            None => return Err(Error::NotFound(format!("key {client}"))),
+            Some(by) if by.as_deref() != Some(person.id.as_str()) => return Err(Error::Forbidden(format!("only whoever made it, or {}'s admins, revoke a key", o.name))),
+            Some(_) => {}
+        }
+    }
     db.write(|c| -> Result<()> {
         c.execute(
             "UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND client_id = ?",
@@ -814,19 +879,32 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     super::endpoint_refs::bind_upstreams(&code, &o, &to, Some(&settings), &asker).await?;
     let export = Command::GatewayExport { move_id: move_id.clone(), seal_key };
     let sealed = match code.machine_command(&from, format!("{move_id}-export"), by.clone(), export, None).await {
-        Reply::GatewayExported { sealed } => sealed,
+        Reply::GatewayExported { sealed } => Some(sealed),
+        // A roll from before moves: its settings go, nothing sealed does (`not_moved` names it).
+        Reply::Error(e) if e.code == ErrorCode::Invalid && e.message == agent_proto::UNKNOWN_COMMAND => None,
         other => {
             undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, false).await;
             return Err(command_error(&from.name, other));
         }
     };
-    let import = Command::GatewayImport { move_id: move_id.clone(), settings: Box::new(settings), sealed };
-    let imported = match code.machine_command(&to, format!("{move_id}-import"), by.clone(), import, None).await {
-        Reply::GatewayImported(i) => i,
-        other => {
-            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
-            return Err(command_error(&to.name, other));
+    let imported = match sealed {
+        Some(sealed) => {
+            let import = Command::GatewayImport { move_id: move_id.clone(), settings: Box::new(settings), sealed };
+            match code.machine_command(&to, format!("{move_id}-import"), by.clone(), import, None).await {
+                Reply::GatewayImported(i) => i,
+                other => {
+                    undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+                    return Err(command_error(&to.name, other));
+                }
+            }
         }
+        None => match code.machine_command(&to, format!("{move_id}-configure"), by.clone(), Command::GatewayConfigure { settings: Box::new(settings) }, None).await {
+            Reply::Ok => agent_proto::GatewayImported { accounts: 0, keys: 0, left: not_moved(&from) },
+            other => {
+                undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+                return Err(command_error(&to.name, other));
+            }
+        },
     };
 
     // 3.
@@ -894,6 +972,31 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     Ok(Json(GatewayMoved { plan, left: imported.left, wiped }))
 }
 
+/// What a gateway too old to export keeps when it moves (docs/code/gateway.md, "Moving it"): its
+/// upstreams' sealed keys, its accounts' sign-ins and its public address's keys, by name. A
+/// `roll://` key moves (the relay binds it to the new machine); a 1Password one is read there.
+fn not_moved(from: &MachineRow) -> Vec<agent_proto::MoveLeft> {
+    use agent_proto::{KeyState, MoveLeft};
+    let Some(info) = from.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()) else { return vec![] };
+    let mut left: Vec<MoveLeft> = info
+        .keys
+        .iter()
+        .filter(|k| k.key == KeyState::Sealed)
+        .map(|k| {
+            let name = info.settings.upstream(&k.upstream).map_or(k.upstream.as_str(), |u| u.name.as_str());
+            MoveLeft { what: format!("{name}'s key"), why: agent_proto::gateway::MOVE_OLD_KEY.into() }
+        })
+        .collect();
+    left.extend(info.accounts.iter().map(|a| {
+        let who = a.email.as_deref().or(a.label.as_deref()).map(|w| format!(" ({w})")).unwrap_or_default();
+        MoveLeft { what: format!("{}{who}", a.provider.label()), why: agent_proto::gateway::MOVE_OLD_SIGNIN.into() }
+    }));
+    if info.clients.iter().any(|c| c.public) {
+        left.push(MoveLeft { what: "the public address's keys".into(), why: "the old machine's roll was too old to move them: make new ones".into() });
+    }
+    left
+}
+
 /// A move that didn't happen: `to` drops what it took in when it had no gateway of its own before
 /// (as it next connects, when it doesn't answer now), and its `roll://` keys are unbound.
 #[allow(clippy::too_many_arguments)]
@@ -914,8 +1017,8 @@ async fn undo_import(code: &Code, o: &crate::model::Owner, to: &MachineRow, had_
     }
 }
 
-/// A daemon's refusal as the move's answer, naming the machine.
-fn command_error(who: &str, reply: Reply) -> Error {
+/// A daemon's refusal as the route's answer, naming the machine.
+pub(super) fn command_error(who: &str, reply: Reply) -> Error {
     match reply {
         Reply::Error(e) => {
             let why = format!("{who}: {}", e.message);

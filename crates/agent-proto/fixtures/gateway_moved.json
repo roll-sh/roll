@@ -38,6 +38,12 @@
         "on": true,
         "url": "https://acme-kqvz.gateway.roll.sh"
       },
+      "member_limits": {
+        "models": [
+          "claude-*"
+        ],
+        "daily_tokens": 2000000
+      },
       "updated_at": 1762000000000
     },
     "left": [
@@ -90,6 +96,12 @@
         "slug": "acme-kqvz",
         "on": true,
         "url": "https://acme-kqvz.gateway.roll.sh"
+      },
+      "member_limits": {
+        "models": [
+          "claude-*"
+        ],
+        "daily_tokens": 2000000
       },
       "updated_at": 1762000000000
     },

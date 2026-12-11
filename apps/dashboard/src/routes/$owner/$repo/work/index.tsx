@@ -6,18 +6,19 @@ import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { WORK_PAGE } from "@/lib/repo-read";
+import { WORK_PAGE, type WorkTab } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
 import { input } from "@/components/ui";
 import { Markdown } from "@/components/code/markdown";
 
+// The server filters each tab (`readWork`); these are its names.
 const FILTERS = [
-  { key: "active", label: "Active", match: (w: WorkItem) => w.state === "open" || w.state === "claimed" || w.state === "review" },
-  { key: "done", label: "Done", match: (w: WorkItem) => w.state === "done" },
-  { key: "closed", label: "Closed", match: (w: WorkItem) => w.state === "closed" },
-  { key: "all", label: "All", match: () => true },
+  { key: "active", label: "Active" },
+  { key: "done", label: "Done" },
+  { key: "closed", label: "Closed" },
+  { key: "all", label: "All" },
 ] as const;
 
 const stateLabel: Record<WorkItem["state"], string> = {
@@ -34,7 +35,9 @@ export const Route = createFileRoute("/$owner/$repo/work/")({
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; q?: string };
     const before = Number(s.before);
-    return { tab: (FILTERS.find((f) => f.key === s.state) ?? FILTERS[0]).key, before: Number.isInteger(before) && before > 0 ? before : undefined, q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined };
+    // The tabs' keys as literals: `FILTERS` here would put its labels in the route tree every page loads.
+    const tab: WorkTab = (["done", "closed", "all"] as const).find((k) => k === s.state) ?? "active";
+    return { tab, before: Number.isInteger(before) && before > 0 ? before : undefined, q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined };
   },
   loader: async ({ context: { repo }, deps: { tab, before, q } }) => {
     const data = await import("@/lib/repo-data");

@@ -13,7 +13,7 @@
  * dashed line until it is.
  */
 
-import { ArrowLeftRight, Cable, Cloud, Laptop, Link2, Network, Plus, Settings2, Sparkles, UsersRound, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Cable, Cloud, Laptop, Link2, Network, Plus, Settings2, Sparkles, UserRound, UsersRound, type LucideIcon } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { GATEWAY_PORT, reachable, type EndpointProfile, type GatewayPlan, type Machine, type MachineId, type ProviderId } from "@/lib/agents-api";
@@ -36,9 +36,9 @@ import { accountsNeeded, ONE_CLICK_LINE } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayMenu, ManageLine } from "./gateway/manage";
-import { openGatewayPopup } from "./gateway/popup";
+import { openGatewayMe, openGatewayPopup } from "./gateway/popup";
 import { GatewayNotice } from "./gateway/notice";
-import { OneClickLine, ProviderList, useOneClick } from "./model-access";
+import { OneClickLine, ProviderList, ProviderMarks, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
 import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
 import { Card, HoverActions, Tool } from "./nodes";
@@ -375,6 +375,18 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
               {c.name}
             </p>
           </div>
+          {c.kind === "gateway" && a.plan && (
+            <button
+              data-nodrag
+              type="button"
+              onClick={() => openGatewayMe(owner)}
+              aria-label="Your model access"
+              title="Your model access: your accounts, keys and usage"
+              className="grid size-6 shrink-0 place-items-center rounded-md text-subtle outline-none transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-1 focus-visible:ring-accent/50"
+            >
+              <UserRound className="size-3.5" strokeWidth={1.75} />
+            </button>
+          )}
         </div>
         {c.kind !== "gateway" && (
           <p data-line className="truncate font-mono text-[11px] text-subtle" title={c.detail}>
@@ -454,21 +466,19 @@ function GatewayAccounts({ host: hostId, editable }: { host: MachineId; editable
 
 /**
  * A machine card's one quiet line when it goes through the gateway with nothing there for what it
- * sends: "No Claude account yet · Connect", which brings the gateway card (its "Your accounts")
- * into view. The accounts are the gateway's, connected in one place.
+ * sends: every provider's mark and "Connect an account", which opens the gateway's Accounts. The
+ * accounts are the gateway's, connected in one place.
  */
 export function CardAccountNeeded({ machine }: { machine: Machine }) {
   const a = useCanvasAccess();
-  const { focus } = useAgents();
   if (!a?.editable || !a.gatewayHost) return null;
-  const needs = accountsNeeded(machine, a.plan, a.gatewayHost);
-  if (!needs.length) return null;
+  if (!accountsNeeded(machine, a.plan, a.gatewayHost).length) return null;
   return (
-    <p data-line data-nodrag className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle">
-      <span className="min-w-0 truncate">No {listNames(needs.map((p) => p.name)).replace(" and ", " or ")} account yet</span>
-      <span aria-hidden>·</span>
-      <button type="button" onClick={() => focus(GATEWAY_CARD)} className="shrink-0 text-accent hover:underline" aria-label="Connect an account on your gateway">
-        Connect
+    <p data-line data-nodrag className="flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
+      <ProviderMarks max={5} className="text-subtle" />
+      <span className="sr-only">Your gateway has no account yet.</span>
+      <button type="button" onClick={() => openGatewayPopup("accounts")} className="min-w-0 truncate text-accent hover:underline">
+        Connect an account
       </button>
     </p>
   );

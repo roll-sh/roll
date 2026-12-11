@@ -115,24 +115,44 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
      the rest go on.
 - **Your accounts, when you want one.** Accounts are the gateway's, which is the owner's: every
   machine on it uses the same ones, and the UI never says they're on a machine or names the host.
-  Per provider (Claude, ChatGPT, GitHub Copilot, Kimi, Grok, Meta AI: `MODEL_PROVIDERS`), "Connect"
-  opens one chooser (a popover): "Sign in with your <X> subscription" first (recommended), then
-  "Use an <Anthropic/OpenAI> API key", then "Custom endpoint…" (the owner's endpoint profiles).
+  Every provider the gateway signs in to (`MODEL_PROVIDERS`: Claude, ChatGPT, Gemini, GitHub
+  Copilot, Grok, Kimi, Meta AI, Antigravity, Devin), each with its mark (`AccountLogo`), is a tile
+  in the picker: connected ones first with their accounts and state, then "Subscription" or "API
+  key", then "Custom endpoint". A tile opens one chooser (a popover): "Sign in with your <X>
+  subscription" first (recommended), then "Use an <Anthropic/OpenAI> API key", then "Custom
+  endpoint…" (the owner's endpoint profiles).
   - A subscription: what the host reports (`GatewayInfo.signins`): a device code, or a browser
     sign-in whose pasted address is sealed in the browser to the host
     (`roll-gateway-signin:<id>`) before it's sent. Several accounts of one provider take turns
     (see Subscriptions); "Add another <X> account" goes through the same chooser.
   - An API key: sealed to the host the same way (`roll-gateway-upstream:<id>`). The field is
     emptied before anything is sent.
-  - A host that reports no sign-ins (a roll from before them; a sandbox keeps the image it was
-    made with) shows the subscription disabled, saying so and that a new sandbox has it; the API
-    key stays. Nothing is shown as signed in that the host didn't report.
-  - They're connected in one place: the gateway's canvas card (a row per provider: "Claude · 2
-    accounts" with Manage, or Connect) and the Gateway settings ("Your accounts"). A machine that
-    sends a provider through the gateway with nothing there to serve it (`accountsNeeded`) says so
-    in one quiet line on its card ("No Claude account yet · Connect", which brings the gateway's
-    card into view); the launcher, where the person is about to use it, offers "Connect <X>"
-    itself.
+  - Every provider is always a tile, whatever the host reports. One the host's roll can't sign in
+    to (a roll from before sign-ins, or from before that provider; a sandbox keeps the image it was
+    made with) says "Needs a gateway update" on its tile, and its subscription row in the chooser
+    carries the update instead of a disabled row; its API key and a custom endpoint stay. Nothing
+    is shown as signed in that the host didn't report.
+  - **Update the gateway.** While the host's roll is behind (`gatewayBehind`), one quiet line at the
+    top of Overview and Accounts (and Gateway settings' accounts) says so, once, never on each tile
+    (`UpdateGatewayLine`, `components/agents/gateway/manage.tsx`):
+    - On a sandbox: "Update the gateway" is Move to › A new sandbox (the current roll), run the same
+      quiet way with Stop while the sandbox starts. When the old sandbox has threads, it asks first,
+      saying only the gateway moves. From a roll too old to export, the relay moves the settings
+      and nothing sealed (see "Moving it"), and the line after counts what to add again ("2 API keys
+      need adding again: Anthropic and OpenAI"), or says nothing when nothing was left. Members join
+      again as in any move. Then it offers to delete the old sandbox, as Remove does, saying its
+      threads go with it.
+    - On the person's own machine: "Update roll on <machine>" with the install line, which updates
+      roll in place; once it restarts and its `hello` reports `signins`, the tiles unlock by
+      themselves.
+    - Move to › A new sandbox from a sandbox whose roll is behind is the same update.
+  - They're connected in one place: the popup's Accounts and the Gateway settings ("Your
+    accounts", the picker). The gateway's canvas card lists the connected ones ("Claude · 2
+    accounts" with Manage), then the others' marks and Connect. A machine that sends a provider
+    through the gateway with nothing there to serve it (`accountsNeeded`) says so in one quiet line
+    on its card: the providers' marks and "Connect an account", which opens the popup's Accounts;
+    the launcher, where the person is about to use it, offers the same picker in a popover. An empty
+    state is a row of marks and one "Connect an account", never a sentence naming providers.
 - **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
 - **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
   joining instead of asking for a sign-in.
@@ -148,7 +168,7 @@ going, a failure is one line with Try again. Only removing asks first.
 
 | Item | What it does |
 |---|---|
-| Move to… | Each of the owner's other machines (one that can't take it says why: `hostProblem`), and "A new sandbox" (rented and waited for as one click does). Each row says THE NOTICE in brief: picking it is choosing where requests go out from. See "Moving it". |
+| Move to… | Each of the owner's other machines (one that can't take it says why: `hostProblem`), and "A new sandbox" (rented and waited for as one click does; from a sandbox whose roll is behind, it's "Update the gateway"). Each row says THE NOTICE in brief: picking it is choosing where requests go out from. See "Moving it". |
 | Restart | `gateway.restart`: stopped and opened again from what's stored. Accounts, keys, clients and `roll://` keys stay; circuits, cool-downs and sign-ins in progress don't. |
 | Stop / Start | `gateway.configure` with `enabled` off or on: it stops listening, everything kept. |
 | Settings | The owner's Gateway settings. |
@@ -181,6 +201,14 @@ upstream key; nothing secret is ever readable outside the two daemons:
    noted (`agent_gateway_retired`) and it forgets the gateway as it next connects, unless it's the
    gateway's machine again by then (`wiped: false` says so).
 
+**A gateway too old to export** (a roll from before moves answers `gateway.export` as every roll
+answers a command it doesn't know, `agent_proto::UNKNOWN_COMMAND`) still moves: `to` gets
+`gateway.configure` with the same settings instead of step 3, and nothing sealed goes. `left` names
+what stayed, word for word so the dashboard can count it: each upstream's sealed key
+(`MOVE_OLD_KEY`: add it again), each account (`MOVE_OLD_SIGNIN`: sign in again) and the public
+address's keys. A `roll://` key moves anyway (the relay binds it to `to`); a 1Password one is read
+on `to`. Steps 4 and 5 are the same.
+
 `gateway.export` and `gateway.import` come from roll's relay only: `…/commands` refuses them (403),
 so no browser can have a gateway's sign-ins sealed to a key of its own. The relay keeps the box
 only in memory, for the one request, and never logs it.
@@ -202,17 +230,99 @@ An account whose token the old machine renews in the seconds of a move may need 
 ## The popup
 
 Clicking the gateway card on the canvas opens its popup (`components/agents/gateway/popup.tsx`);
-the card itself stays small. Its header says what it is and where it runs (state, computer,
+the card itself stays small. The popup is the whole window's: portaled to the page's body, its scrim
+over the dashboard's sidebar and header and the agents popup alike, sized to the viewport. Its header says what it is and where it runs (state, computer,
 accounts, machines and keys, Public), with Move to…, the card's "…" (`gatewayEntries`) and close.
 A nav on the left picks one pane, and its foot says THE NOTICE once: requests go out from the
 gateway's computer.
 
 | Pane | What it shows |
 |---|---|
-| Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's state (resting while it cools down) and its share of the week's tokens through accounts. |
-| Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model; one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
+| Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's provider mark, state (resting while it cools down) and share of the week's tokens through accounts. |
+| Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model (each model's maker's mark in the legend when its name says); one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
 | Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`): the sign-ins, the members, the log, and the computer, upstreams, routes and options. Never a copy. |
 | Connect | The public address: Public on or off, its URL, and its keys (name, the tools it was used from, its last four, its limits, this week's tokens and when it was last used). New key makes one (see "Keys"); a row opens its usage and limits; ⋯ has Copy setup (`roll connect`, which asks for the key), Limits and Revoke (asked first). |
+
+## Your model access
+
+Everyone who uses the gateway gets a page of their own in the same popup (`components/agents/
+gateway/me.tsx`, loaded when it opens): the owner, its org's admins and its org's members, signed
+in. Its header switches between **You** and **Whole gateway**; only whoever manages the gateway
+sees the switch (a member sees only You). The gateway card's "…" opens Whole gateway for a manager,
+and every way in that's about the person (the account menu's "Your model access", the You button on
+the card and in the popup's header) opens You.
+
+| Part | What it shows |
+|---|---|
+| Header | Their avatar, "Your model access", and who they are on it: name, role and org, and the gateway's computer. |
+| Numbers | Their tokens this week (and their share of everyone's), their requests (against last week), and what that's worth at list prices ("you paid $0" when subscriptions carried it all). |
+| Your accounts | The subscription accounts they connected: provider, name and email, plan, how much of the week's tokens it carried, its state (resting while it cools down, paused). ⋯ has Sign in again, Pause or Resume, Remove. They manage them alone; everyone on the gateway shares them. Connect another is a tile per provider (connected ones say how many), and, for a manager, API key. |
+| Your computers | Their keys for the public address: name, the tools seen, last four, last used. New key makes one ("Keys"); ⋯ has Limits (a member reads them) and Revoke. Then the address, and `roll connect` to set one up. |
+| What you used | This week's models through their keys, each with its maker's mark. |
+| Your limits | What their keys allow, or unlimited for whoever manages the gateway. |
+
+**What's theirs.** Every account and key records who added or made it: `added_by` on an account
+(the host keeps it, `gateway.signin.start {added_by}`), `created_by` on a key (the relay's
+`agent_gateway_keys` and the host). The relay sets it to the person asking, never from a body. A
+person pauses, removes and signs in again only what they connected, and revokes only the keys they
+made; whoever manages the gateway does it to anyone's. Each check reads the host's own answer on the
+request (`gateway.status`, `gateway.signin.status`), never a copy.
+
+**What they see of others.** `GET …/gateway/me` (`GatewayMe`) has their accounts and keys in full
+and their week, asked of the host narrowed to their own keys (`gateway.usage {clients}`); of
+everyone else only totals (everyone's tokens, all accounts' tokens) and each account's provider and
+state. Never another person's email, key or usage, whoever asks: the Whole gateway view is where a
+manager sees those.
+
+**Bounds.** Someone who doesn't manage the gateway connects at most 16 accounts and makes at most 16
+keys; `gateway.usage` narrows to at most 64 keys; the page lists at most 8 models. Requests side
+by side never pass a cap together: each key being made and each sign-in started takes a place in
+the relay's write that counts them (`agent_gateway_holds`), a key's given back as its hash is kept,
+a sign-in's when it's cancelled or could no longer make an account (its expiry), so a person who
+just finished one may wait out its sign-in window at the cap.
+
+**Asleep or away.** The page never wakes the gateway's computer and never counts as its activity
+(it polls every 20 s, and a sandbox must still go to sleep): it asks the host only while it's
+connected, with commands that leave its idle window alone, and otherwise answers from its last
+`hello` with `live: false`, saying quietly that it isn't connected.
+
+### Members' limits
+
+What a key may do (models, an expiry, tokens a day) is a manager's call, never the key's maker's
+when they don't manage the gateway. The plan carries **members' limits** (`member_limits`, set in
+the popup's Machines and people by whoever manages it), and every key of someone who doesn't manage
+the gateway has exactly those:
+
+- **Made with them.** `POST …/gateway/keys` gives a member's key the members' limits; limits a member
+  sends are refused (403).
+- **Per person.** A daily budget in them is the person's, not each key's (`KeyLimits::per_person`):
+  the host counts every key the person ever made on it, revoked ones too (`client_people`), so
+  revoking a key and making another never starts a fresh day, and more keys never mean more tokens.
+- **Changed with them.** A manager changing them sends `gateway.client.limits` for every member's
+  key the host reports, now and again as it next connects, so an older key never keeps looser
+  limits. Limits set on one member's key by hand are put back to the members' at the next one.
+- **None set** (the default): members' keys have no limits of their own, like a manager's; the
+  gateway's routes and the 16-key cap still hold. A manager sets them to tighten that.
+
+A manager's own keys keep the limits they choose.
+
+### Leaving
+
+What a person made acts only at their rights now:
+
+- **Their keys** work at the public address only while they're the owner or in its org, asked on
+  every request with no cache (`gateway_people::maker_in`): out of it, a key is answered as an
+  unknown one. Leaving also revokes them (`revoke_pending`, sent to the host now or with its next
+  `hello`), so the host's own addresses refuse them too. A key from before makers were recorded is
+  the owner's admins'.
+- **Their accounts** are paused on the host (`gateway.account.pause`), not removed: the
+  subscription is the person's, so it stays theirs to remove. rolld calls
+  `Code::gateway_person_left` on `org.lost`, `org.remove` and `org.leave`; roll code asks whether
+  they're still in the org (a demotion changes nothing here) and records them in
+  `agent_gateway_departed`, settled now or as the host next connects.
+- **Out of the org**, they still pause, resume or remove an account they connected
+  (`PATCH`/`DELETE …/gateway/accounts/{id}`, signed in as themselves), and nothing else of the
+  gateway: another account is a 404, told from the host's last `hello` before it's woken.
 
 ## THE NOTICE
 
@@ -382,8 +492,9 @@ the same requests. The relay keeps only what it needs to refuse at the edge.
   shows it once. The relay keeps the hash (`agent_gateway_keys`), never the key; a host too old to
   answer the hash has the key revoked again (409).
 - **Checked twice, every request, never cached.** The relay refuses a key that isn't a live public
-  key of this owner (the hash looked up now) before anything reaches the host; the host checks it
-  again in constant time with its limits. A revoke takes effect at the relay at once and on the
+  key of this owner (the hash looked up now), or whose maker is out of the owner's org now
+  ("Leaving"), before anything reaches the host; the host checks it again in constant time with its
+  limits. A revoke takes effect at the relay at once and on the
   host now or as it next connects (`revoke_pending`, sent with its `hello`).
 - **Leaked keys are revoked.** The checksum lets roll's scans find them
   (`Access::on_leaked("rgk_")`: a key landed in a roll repo, or GitHub's secret scanning), and
@@ -731,13 +842,14 @@ These are daemon commands on the gateway's machine, all owner-only. Agent tokens
 | `gateway.test {upstream?}` | Check one upstream, or all of them |
 | `gateway.remove {}` | Stop, and forget settings, keys, clients and history |
 | `gateway.status {}` | Health of the gateway and its upstreams (query) |
-| `gateway.usage {from, to, by, bucket}` | Usage (query) |
+| `gateway.usage {from, to, by, bucket, clients?}` | Usage (query), narrowed to some keys when `clients` names them (at most 64) |
 | `gateway.log {after?, before?, limit, errors}` | The request log (query) |
 | `gateway.log.body {seq}` | A logged request's bodies (query) |
-| `gateway.signin.start {provider, flow?}` | Start signing a plan's account in on the host (`GatewaySignin`: URL, code) |
+| `gateway.signin.start {provider, flow?, added_by?}` | Start signing a plan's account in on the host (`GatewaySignin`: URL, code), for `added_by` (a roll user id, set by the relay: the person asking) |
 | `gateway.signin.finish {id, sealed}` | A browser sign-in's pasted address, sealed with `roll-gateway-signin:<id>` (`GatewaySigninStatus`) |
 | `gateway.signin.status {id}` | Whether a sign-in finished (query) |
 | `gateway.signin.cancel {id}` | Stop waiting for a sign-in |
+| `gateway.account.pause {account, paused}` | Rest an account (no request goes to it; it stays signed in) or put it back in the turn |
 | `gateway.account.remove {account}` | Sign an account out (its tokens are deleted) |
 | `gateway.restart {}` | Stop it and open it again from what's stored ("Managing it") |
 | `gateway.export {move_id, seal_key}` | Its keys and sign-ins sealed to `seal_key` with `roll-gateway-move:<move_id>` (`gateway_exported`; roll's relay only) |
@@ -753,7 +865,10 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `POST …/gateway/move` | Move it to another of the owner's machines ("Moving it") |
 | `PUT …/gateway/public` | Turn the public address on or off ("The public address") |
 | `POST …/gateway/keys` | A key for the public address, sealed to the asker |
-| `DELETE …/gateway/keys/{client}` | Revoke one |
+| `DELETE …/gateway/keys/{client}` | Revoke one (a member: one they made) |
+| `GET …/gateway/me` | The person's own page ("Your model access") |
+| `POST …/gateway/signins`, `GET/DELETE …/gateway/signins/{id}`, `POST …/gateway/signins/{id}/finish` | A sign-in of the person's own, started, read, cancelled and finished on the host |
+| `PATCH/DELETE …/gateway/accounts/{account}` | Pause, resume or remove an account (a member: one they connected) |
 
 Changing the host while machines use it is refused (remove them first); moving it is how it
 changes machines with them.

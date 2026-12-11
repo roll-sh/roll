@@ -15,6 +15,8 @@ pub mod lookup;
 pub mod docs;
 pub mod endpoints;
 pub mod gateway;
+pub mod gateway_me;
+pub(crate) mod gateway_people;
 pub mod public;
 mod code;
 pub mod endpoint_refs;
@@ -149,6 +151,8 @@ pub(crate) struct OwnerHub {
 struct Pending {
     frame: RelayFrame,
     waiters: Vec<oneshot::Sender<Reply>>,
+    /// Not the machine's activity (a page reading it): a sandbox isn't kept up for it.
+    quiet: bool,
 }
 
 /// A link as its task sees it.
@@ -372,12 +376,13 @@ impl Agents {
 
     /// A daemon's reply: to everyone waiting for that command.
     pub(crate) fn replied(&self, machine_id: &str, id: &str, reply: Reply) {
+        let p = self.pending.lock().remove(&(machine_id.to_string(), id.to_string()));
         // A command's reply is activity too (a sandbox stays up a window after it).
-        self.touch(machine_id);
-        if let Some(p) = self.pending.lock().remove(&(machine_id.to_string(), id.to_string())) {
-            for w in p.waiters {
-                let _ = w.send(reply.clone());
-            }
+        if !p.as_ref().is_some_and(|p| p.quiet) {
+            self.touch(machine_id);
+        }
+        for w in p.into_iter().flat_map(|p| p.waiters) {
+            let _ = w.send(reply.clone());
         }
     }
 
@@ -386,6 +391,17 @@ impl Agents {
     /// it again (another sender's is a conflict); a link that
     /// drops and comes back within the wait gets the command again (the daemon runs an id once).
     pub(crate) async fn command(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, timeout: Duration) -> Reply {
+        self.command_as(machine_id, id, by, command, grant, timeout, false).await
+    }
+
+    /// [`Self::command`] that isn't the machine's activity: a sandbox's idle window goes on (a
+    /// page that polls never keeps it up).
+    pub(crate) async fn command_quiet(&self, machine_id: &str, id: String, by: String, command: Command) -> Reply {
+        self.command_as(machine_id, id, by, command, None, self.command_timeout(), true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn command_as(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, timeout: Duration, quiet: bool) -> Reply {
         let tx = match self.links.lock().get(machine_id) {
             Some(l) => l.tx.clone(),
             None => return error(ErrorCode::MachineOffline, "the machine isn't connected"),
@@ -406,7 +422,7 @@ impl Agents {
                 }
                 None => {
                     let frame = RelayFrame::Command { id, by, command: Box::new(command), grant: grant.map(Box::new) };
-                    pending.insert(key.clone(), Pending { frame: frame.clone(), waiters: vec![wtx] });
+                    pending.insert(key.clone(), Pending { frame: frame.clone(), waiters: vec![wtx], quiet });
                     Some(frame)
                 }
             }
@@ -419,7 +435,9 @@ impl Agents {
         }
         // Activity when it goes out, not only when it was asked for: a woken sandbox's command
         // waited for its daemon.
-        self.touch(machine_id);
+        if !quiet {
+            self.touch(machine_id);
+        }
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => error(ErrorCode::MachineOffline, "the machine went away"),

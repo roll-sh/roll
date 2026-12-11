@@ -64,6 +64,7 @@ import { NoOwner } from "./no-owner";
 import { PinButtons, pinEntries, PinTools, useCanvasViews, ViewsBar, type CanvasViews } from "./views";
 import { ThreadMenuHost } from "./thread-menu";
 import { GatewayPopupHost } from "./gateway/popup";
+import { GatewayMeHost } from "./gateway/me-host";
 import { BulkBar, SelectionHost, useBulk, type Bulk } from "./bulk-bar";
 import { ThreadCollection, useCollection } from "./thread-list";
 import { needsMe, nextOf, rowsOf } from "@/lib/agents-collection";
@@ -72,6 +73,8 @@ import { layoutOf } from "@/lib/agents-views";
 import { agentsSurface } from "@/lib/agents-surface";
 import { showInboxToast } from "./threads-sidebar";
 import { useSignInTerminals } from "./sign-in";
+
+const loadMe = () => import("./gateway/me");
 
 /** Threads whose detail the canvas follows besides the open one, so their subagents show. */
 const MAX_FOLLOWED_BUSY = 12;
@@ -823,7 +826,8 @@ export function AgentsSurface({
         )}
         <CommandPalette host={host} />
         <ThreadMenuHost />
-        <GatewayPopupHost container={rootEl} />
+        <GatewayPopupHost />
+        <GatewayMeHost api={services.gateway} agentsOwner={client.owner} load={loadMe} />
       </div>
     </AgentsContext.Provider></AgentsLayer>
   );

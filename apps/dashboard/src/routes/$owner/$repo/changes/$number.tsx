@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, notFound, redirect } from "@tanstack/react-router";
 import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-react";
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
@@ -16,7 +16,6 @@ import type { Change, ReviewStatus } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows, type CheckRow } from "@/lib/ci";
 import { repoHead } from "@/lib/code-meta";
-import { or404 } from "@/lib/public-pages";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
@@ -27,9 +26,15 @@ import { lazy, Suspense } from "react";
  * knows them; the read-only page stays on screen until it's ready.
  */
 export const Route = createFileRoute("/$owner/$repo/changes/$number")({
-  loader: async ({ context: { repo }, params: { number } }) => {
+  loader: async ({ context: { repo }, params }) => {
     const data = await import("@/lib/repo-data");
-    return or404(await data.change(repo, number));
+    const c = await data.change(repo, params.number);
+    if (c) return c;
+    // A repo's issues and pull requests share its numbers: #N that's an issue opens the issue
+    // (GitHub sends /pull/N to /issues/N and back), so a `#N` link needs no kind.
+    const n = Number(params.number);
+    if (Number.isSafeInteger(n) && n > 0 && (await data.workItem(repo, n)).item) throw redirect({ to: "/$owner/$repo/work/$number", params, statusCode: 308 });
+    throw notFound();
   },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
@@ -108,7 +113,7 @@ function ChangeView() {
         <div className="min-w-0 space-y-8">
           {c.body.trim() && (
             <section className="rounded-xl border border-line bg-panel px-6 py-5">
-              <Markdown source={c.body} className="text-[14px]" />
+              <Markdown source={c.body} className="text-[14px]" repo={c.repo} />
             </section>
           )}
           <RepoConversation repo={repoRecord} kind="change" id={c.id} />

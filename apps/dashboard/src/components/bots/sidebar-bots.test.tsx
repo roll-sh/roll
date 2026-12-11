@@ -6,7 +6,9 @@ import { liveOf, publicBot, request, session, step, T0, turn } from "@/test/bots
 
 const bots = vi.hoisted(() => ({ inbox: vi.fn(), answer: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
-vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => ({ status: "signed_in", handle: "ada" }) }));
+const who = vi.hoisted(() => ({ viewer: {} as Record<string, unknown>, operator: false }));
+vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => who.viewer }));
+vi.mock("@/lib/code-token", async (orig) => ({ ...(await orig()), useOperatorToken: () => who.operator }));
 
 const { SidebarBots } = await import("./sidebar-bots");
 const { RequestChoices, useAnswer } = await import("./request-answer");
@@ -26,6 +28,8 @@ function Card({ r }: { r: BotRequest }) {
 }
 
 beforeEach(() => {
+  who.viewer = { status: "signed_in", user: null, handle: "ada" };
+  who.operator = false;
   bots.inbox.mockReset().mockResolvedValue([]);
   bots.answer.mockReset().mockResolvedValue({});
   resetInbox();
@@ -33,6 +37,14 @@ beforeEach(() => {
 });
 
 describe("the sidebar's bots", () => {
+  it("tells the operator's token that bots are a person's, and leads it to signing in as one", () => {
+    who.viewer = { status: "signed_in", user: null, handle: null };
+    who.operator = true;
+    render(<SidebarBots />);
+    expect(screen.queryByRole("region", { name: "Bots" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Sign in as yourself" })).toHaveAttribute("href", "/dashboard/people?yourself=1");
+  });
+
   it("follows each bot live: what it's doing, asking first, off last", async () => {
     render(<SidebarBots />);
     await waitFor(() => expect(order()).toEqual(["Fixer", "Rev", "Scribe"]));

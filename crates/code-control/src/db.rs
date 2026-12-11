@@ -485,6 +485,8 @@ pub struct NewChange<'a> {
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
 /// when missing; idempotent, so several nodes may start at once.
 const COLUMNS: &[(&str, &str, &str)] = &[
+    // Gateway keys from before a person's own keys (docs/code/gateway.md, "Your model access").
+    ("agent_gateway_keys", "created_by", "TEXT"),
     // CI records from before a log said why it stops short, and a run why it was free as a kind.
     ("ci_runs", "log_short_why", "TEXT"),
     ("ci_runs", "free_kind", "TEXT"),
@@ -652,6 +654,7 @@ impl Db {
             crate::agents::endpoints::SCHEMA,
             crate::agents::endpoint_refs::SCHEMA,
             crate::agents::gateway::SCHEMA,
+            crate::agents::gateway_people::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,
             crate::trackers::SCHEMA,
