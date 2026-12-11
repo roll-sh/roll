@@ -1,3 +1,4 @@
+import { useCopy } from "./ui";
 import { DotField, HorizonMark } from "@roll/brand";
 import { useTitle } from "@/lib/use-title";
 import { Check, Copy, KeyRound, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
@@ -22,7 +23,6 @@ import { AppShell } from "./app-shell";
 import { Connecting, Offline as SharedOffline, pressable, StaleNote, AdminsOnly, adminsOnly } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
-import { copyPlain } from "@/lib/clipboard";
 import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
@@ -37,15 +37,7 @@ const input =
 
 type Run = (key: string, fn: () => Promise<unknown>) => Promise<void>;
 
-function useCopy() {
-  const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    copyPlain(text).catch(() => {});
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
-  return { copied, copy };
-}
+// Copies through the shell's one hook: "Copied" only once it was (a topic's secret is shown once).
 
 function rate(bytesPerS: number | null) {
   return bytesPerS == null ? "—" : `${formatBytes(bytesPerS)}/s`;

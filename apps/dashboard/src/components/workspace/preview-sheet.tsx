@@ -1,3 +1,4 @@
+import { copyOrSay } from "@/lib/notice";
 import { HorizonMark } from "@roll/brand";
 import { Check, Copy, ExternalLink, Eye, Moon, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -902,7 +903,7 @@ function Shares({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
             Copy
           </button>
         </div>
@@ -984,7 +985,7 @@ function Webhooks({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
             Copy
           </button>
         </div>

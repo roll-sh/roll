@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { copyPlain } from "./clipboard";
 
 /**
  * One short notice at a time for the whole dashboard (Linear's and Vercel's toast): what an action
@@ -25,6 +26,14 @@ export function showNotice(n: Notice | null) {
 /** What failed, in the page's words, then the error's own. */
 export function noticeFailed(what: string, e: unknown) {
   showNotice({ text: `${what}: ${e instanceof Error ? e.message : String(e)}`, error: true });
+}
+
+/** Copies `text`; when the browser refused (or there's no clipboard), says so and how, rather than nothing. */
+export function copyOrSay(text: string): Promise<boolean> {
+  return copyPlain(text).then(
+    () => true,
+    () => (showNotice({ text: "Couldn't copy it: select the text and copy it yourself.", error: true }), false),
+  );
 }
 
 export function useNotice() {
