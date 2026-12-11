@@ -22,6 +22,11 @@ export function useDraft<T>(key: string, initial: () => T): [T, Dispatch<SetStat
   return [value, set];
 }
 
+/** Drop every draft under `prefix`: what was typed has been saved, and a fresh form starts empty. */
+export function forgetDrafts(prefix: string) {
+  for (const k of [...drafts.keys()]) if (k.startsWith(prefix)) drafts.delete(k);
+}
+
 /** While `dirty`, closing or reloading the tab asks first (the browser's own words). */
 export function useLeaveGuard(dirty: boolean) {
   useEffect(() => {
