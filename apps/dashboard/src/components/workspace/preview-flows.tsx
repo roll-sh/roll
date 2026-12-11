@@ -526,7 +526,7 @@ function ImportFlow({ projectId, others, onMade, onClose }: { projectId: string;
                 return (
                   <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="w-5 shrink-0 text-right font-mono text-[11px] text-subtle">{i + 1}</span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{"type" in (s as object) && g ? `type ${g.selector}` : stepWords(s)}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g ? `type ${g.selector}` : stepWords(s)}</span>
                     {g && (
                       <input
                         value={values[g.step] ?? givenDefault(g)}
