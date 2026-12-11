@@ -11,6 +11,8 @@ export interface MenuItem {
   confirm?: string;
   /** A submenu of these in place of `onSelect` ("Connect to…" → each access card). */
   items?: { label: string; hint?: string; /** A second line under it: what it is, or why it's off. */ line?: string; disabled?: boolean; onSelect: () => void }[];
+  /** One quiet line under the submenu's choices, said once for all of them. */
+  note?: string;
 }
 
 /**
@@ -77,6 +79,7 @@ export function Menu({
                         {s.hint && <span className="ms-3 shrink-0 font-mono text-[10.5px] tracking-[0.04em] text-subtle uppercase">{s.hint}</span>}
                       </Item>
                     ))}
+                    {i.note && <p className="mt-1 border-t border-line px-2 pt-1.5 pb-1 text-[11.5px] leading-snug text-subtle">{i.note}</p>}
                   </MenuSubPopup>
                 </MenuSub>
               );

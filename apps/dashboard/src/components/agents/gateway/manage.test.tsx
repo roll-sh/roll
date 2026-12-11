@@ -60,7 +60,8 @@ describe("the gateway card's menu", () => {
     await userEvent.click(within(menu).getByRole("menuitem", { name: /^Move to/ }));
     const targets = await screen.findByRole("menu", { name: "Move to…" });
     const rows = within(targets).getAllByRole("menuitem");
-    expect(rows.map((r) => r.textContent)).toEqual(["ada-mbpYour machines' AI requests go out from it.", "old-boxUpdate roll on it first.", "A new sandboxroll rents a small one for it, billed to you. Requests go out from it."]);
+    expect(rows.map((r) => r.textContent)).toEqual(["ada-mbp", "old-boxUpdate roll on it first.", "A new sandboxroll rents a small one, billed to you."]);
+    expect(targets).toHaveTextContent("Your machines' AI requests go out from the one you pick.");
     expect(rows[1]).toHaveAttribute("aria-disabled", "true");
     await userEvent.click(rows[0]);
 

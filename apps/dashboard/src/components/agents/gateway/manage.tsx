@@ -224,10 +224,11 @@ export function gatewayEntries(m: ReturnType<typeof useGatewayManage>, plan: Gat
       disabled: busy,
       onSelect: () => {},
       items: [
-        // THE NOTICE, in brief, on each choice: picking one is choosing where requests go out from.
-        ...targets.map((t) => ({ label: t.machine.name, line: t.problem ?? "Your machines' AI requests go out from it.", disabled: !!t.problem, onSelect: () => m.move(t.machine.id) })),
-        { label: "A new sandbox", line: "roll rents a small one for it, billed to you. Requests go out from it.", onSelect: () => m.move() },
+        ...targets.map((t) => ({ label: t.machine.name, line: t.problem ?? undefined, disabled: !!t.problem, onSelect: () => m.move(t.machine.id) })),
+        { label: "A new sandbox", line: "roll rents a small one, billed to you.", onSelect: () => m.move() },
       ],
+      // THE NOTICE, in brief, once: picking a machine is choosing where requests go out from.
+      note: "Your machines' AI requests go out from the one you pick.",
     },
     { label: "Restart", icon: <RotateCw />, disabled: busy || !live, onSelect: m.restart },
     serving ? { label: "Stop", icon: <Square />, disabled: busy || !live, onSelect: () => m.serve(false) } : { label: "Start", icon: <Play />, disabled: busy || !live, onSelect: () => m.serve(true) },
