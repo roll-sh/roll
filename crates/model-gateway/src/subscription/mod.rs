@@ -1,6 +1,6 @@
 //! Subscription upstreams (docs/code/gateway.md, "Subscriptions"): the owner's own plan
-//! sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta), held by the gateway
-//! on its host and used one per request.
+//! sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, and Gemini through
+//! a Google account's Code Assist), held by the gateway on its host and used one per request.
 //!
 //! - **Sign-ins** ([`signin`]): `gateway.signin.start` asks the provider for a device code (the
 //!   gateway then polls until the person says yes) or makes a browser sign-in's address (the
@@ -16,8 +16,9 @@
 //!   signs in again.
 //! - **Choosing an account**: a session goes back to the account it started on (prompt caches),
 //!   else the accounts take turns (round robin). One that answered 429 cools down for its
-//!   `retry-after` ([`COOL_DEFAULT`] without one, at most [`COOL_MAX`]) and the request moves to
-//!   the next account: the owner chose to pool their sign-ins. One that answered 401/403 is
+//!   `retry-after` or Google's `RetryInfo` ([`COOL_DEFAULT`] without one, at most
+//!   [`COOL_MAX`]) and the request moves to the next account: the owner chose to pool their
+//!   sign-ins. One that answered 401/403 is
 //!   renewed before its next use; [`FAIL_AFTER`] other failures in a row rest it [`FAIL_FOR`].
 //!   Only when every account is cooling does the upstream itself cool down, and then (as for a
 //!   key) no other upstream of its provider takes over.

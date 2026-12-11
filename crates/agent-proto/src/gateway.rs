@@ -109,7 +109,8 @@ pub enum UpstreamKind {
 }
 
 /// A provider whose subscription sign-ins the gateway holds (docs/code/gateway.md,
-/// "Subscriptions"), as CLIProxyAPI v8.1.4 supports them.
+/// "Subscriptions"): CLIProxyAPI's sign-ins (v8.1.20 and its own Gemini CLI plugin) that roll can
+/// use without presenting itself as another client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SubscriptionProvider {
     /// Claude Pro/Max: Claude Code's OAuth (a browser sign-in, its code pasted back).
@@ -133,10 +134,14 @@ pub enum SubscriptionProvider {
     /// Meta's Muse Code sign-in (a device code; the key it mints).
     #[serde(rename = "meta")]
     Meta,
+    /// A Google account's Gemini Code Assist (Gemini CLI's OAuth: a browser sign-in, the address
+    /// pasted back; requests to Code Assist's `v1internal` API).
+    #[serde(rename = "gemini-cli")]
+    GeminiCli,
 }
 
 impl SubscriptionProvider {
-    pub const ALL: [SubscriptionProvider; 7] = [
+    pub const ALL: [SubscriptionProvider; 8] = [
         SubscriptionProvider::Claude,
         SubscriptionProvider::Codex,
         SubscriptionProvider::Copilot,
@@ -144,6 +149,7 @@ impl SubscriptionProvider {
         SubscriptionProvider::KimiAi,
         SubscriptionProvider::Xai,
         SubscriptionProvider::Meta,
+        SubscriptionProvider::GeminiCli,
     ];
 
     /// Its id (`claude`, `kimi-ai`): what `gateway.signin.start` names.
@@ -156,6 +162,7 @@ impl SubscriptionProvider {
             SubscriptionProvider::KimiAi => "kimi-ai",
             SubscriptionProvider::Xai => "xai",
             SubscriptionProvider::Meta => "meta",
+            SubscriptionProvider::GeminiCli => "gemini-cli",
         }
     }
 
@@ -168,13 +175,14 @@ impl SubscriptionProvider {
             SubscriptionProvider::KimiAi => "Kimi (kimi.ai)",
             SubscriptionProvider::Xai => "xAI Grok",
             SubscriptionProvider::Meta => "Meta Muse",
+            SubscriptionProvider::GeminiCli => "Gemini (Google account)",
         }
     }
 
     /// The sign-in flows it has, the default first.
     pub fn flows(self) -> &'static [SigninFlow] {
         match self {
-            SubscriptionProvider::Claude => &[SigninFlow::Browser],
+            SubscriptionProvider::Claude | SubscriptionProvider::GeminiCli => &[SigninFlow::Browser],
             SubscriptionProvider::Codex => &[SigninFlow::Device, SigninFlow::Browser],
             _ => &[SigninFlow::Device],
         }
@@ -189,6 +197,7 @@ impl SubscriptionProvider {
             SubscriptionProvider::Kimi | SubscriptionProvider::KimiAi => &["kimi-*"],
             SubscriptionProvider::Xai => &["grok-*"],
             SubscriptionProvider::Meta => &["muse-*"],
+            SubscriptionProvider::GeminiCli => &["gemini-*"],
         }
     }
 

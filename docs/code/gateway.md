@@ -15,7 +15,8 @@ and inside roll:
   OpenAI Responses (Codex) and OpenAI Chat Completions (most ACP agents).
 - **Upstreams.** It sends requests to Anthropic, OpenAI, Azure OpenAI, Amazon Bedrock, Google Vertex
   AI, OpenRouter, or any Anthropic- or OpenAI-compatible base URL. It also uses the owner's own plan
-  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta; "Subscriptions").
+  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, and Gemini through a
+  Google account's Code Assist; "Subscriptions").
 - **Translation.** Where an upstream speaks another API, it translates the request, the response and
   the stream.
 - **Routing.**
@@ -312,8 +313,8 @@ For a request asking for model `m`:
 
 A subscription upstream (`kind: subscription`, `provider`) serves requests on the owner's own plan
 sign-ins, the way CLIProxyAPI's logins do. Pooling several of them is the owner's call. Code:
-`model-gateway/src/subscription/` (`providers.rs` names the CLIProxyAPI v8.1.4 file each provider
-is ported from, MIT).
+`model-gateway/src/subscription/` (`providers.rs` names the CLIProxyAPI file each provider is
+ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI plugin).
 
 - **Signing in** runs on the gateway's machine:
   - `gateway.signin.start {provider, flow?}` answers a URL, and a code for a device sign-in
@@ -321,8 +322,8 @@ is ported from, MIT).
   - **Device.** The gateway polls the provider until the person approves (honouring its interval
     and `slow_down`), then keeps the account. `gateway.signin.status {id}` says `waiting`, `done`,
     `failed` or `expired`.
-  - **Browser** (Claude, and Codex's other flow). The person pastes back the address their browser
-    was sent to, or the `code#state` the page shows. It is sealed to the host with
+  - **Browser** (Claude, Gemini CLI, and Codex's other flow). The person pastes back the address
+    their browser was sent to, or the `code#state` the page shows. It is sealed to the host with
     `roll-gateway-signin:<id>` (`signin_context`, `gatewaySigninContext`). `gateway.signin.finish`
     checks its state against the sign-in's and exchanges the PKCE code.
   - **Limits.** At most 16 sign-ins wait at once. A device sign-in waits until its code expires (at
@@ -342,10 +343,11 @@ is ported from, MIT).
   - A renewal the provider refuses (`invalid_grant`, 400/401/403) signs the account out
     (`signed_out`, kept across restarts) until the person signs in again.
   - A renewal that only failed leaves an unexpired token in use.
+  - A renewal that answers no new refresh token (Google's) keeps the old one.
 - **Several accounts.** A session goes back to the account it started on; otherwise accounts take
   turns.
-  - A 429 cools that account for its `retry-after` (60 s without one, at most 6 hours), and the
-    request moves to the next account.
+  - A 429 cools that account for its `retry-after`, or the `retryDelay` of Google's `RetryInfo` in
+    the body (60 s without one, at most 6 hours), and the request moves to the next account.
   - A 401/403 renews that account before its next use and moves on.
   - An outage or 5xx goes to the next upstream, as for a key. Three in a row rest that account for
     a minute.
@@ -360,16 +362,19 @@ is ported from, MIT).
 - **Honest identity** (see Limits). Requests go out as `roll-gateway/<version> (<client's user
   agent>)`, with the provider's documented auth (bearer, Claude's `oauth-2025-04-20` beta, Codex's
   `chatgpt-account-id`, Copilot's API version, Kimi's `X-Msh-Platform: roll-gateway` and a device
-  id roll made per account).
+  id roll made per account, Code Assist's project in its envelope).
   - A client's own identifying headers (Claude Code's `x-app`; Codex's `originator`, `version` and
     `session_id`) go on only when that client sent them.
-  - Nothing CLIProxyAPI adds to present a request as another client is ported: user agents,
-    editor and integration ids, device profiles, system prompts.
+  - Nothing CLIProxyAPI adds to present a request as another client is ported: user agents
+    (Gemini CLI's `GeminiCLI/<version>/<model>` too), SDK headers (the Node SDK's
+    `X-Goog-Api-Client`), editor and integration ids, device profiles, system prompts.
   - A provider that refuses an honest request refuses it.
 - **Testing** (`gateway.test`). A subscription is never asked to generate (that spends the plan).
   It's ready when one of its accounts is.
 
-What CLIProxyAPI v8.1.4 signs into, and what roll built:
+What CLIProxyAPI v8.1.20 (and its Gemini CLI plugin) signs into, and what roll built. Every
+provider keeps several accounts, takes turns between them and moves to the next on a 429; removing
+one leaves the others serving (`Accounts`, the same code for all of them).
 
 | CLIProxyAPI login | Provider | Sign-in | Renewal | Requests go to | Speaks | Built |
 |---|---|---|---|---|---|---|
@@ -379,17 +384,33 @@ What CLIProxyAPI v8.1.4 signs into, and what roll built:
 | `kimi` (`internal/auth/kimi`) | `kimi`, `kimi-ai` (`kimi.com`, `kimi.ai`) | Device | Refresh token | `api.kimi.{com,ai}/coding` | Messages, Chat, Responses | Yes |
 | `xai` (`internal/auth/xai`) | `xai` | Discovery, then device | Refresh token at the discovered endpoint | `api.x.ai/v1` | Responses, Chat | Yes |
 | `meta` (`internal/auth/meta`) | `meta` | Device, then a key Meta mints | None (the key doesn't expire) | The base URL Meta names (under `meta.ai`) | Responses | Yes |
-| `devin` (`internal/auth/devin`) | n/a | n/a | n/a | n/a | n/a | No. Its upstream is a private Connect-RPC protobuf protocol (`server.codeium.com`, `exa.*`, about 8,000 lines in CLIProxyAPI) with a device fingerprint and a suppressed user agent. That is a protocol of its own, not a sign-in, and its client identity is the part roll doesn't copy. |
-| `antigravity` (`internal/auth/antigravity`) | n/a | n/a | n/a | n/a | n/a | No. It needs Gemini's wire format (the gateway speaks Messages, Chat and Responses) and Code Assist's `v1internal` envelope (`loadCodeAssist`, `onboardUser`). CLIProxyAPI presents its requests as the Antigravity IDE (its user agent, a `userAgent` body field), which roll won't do, and whether an honest client is served is unknown. |
+| `gemini-cli` (the plugin `router-for-me/CLIProxyAPIPlugins/geminicli`: `internal/auth/oauth.go`, `internal/executor/request.go`) | `gemini-cli` | Google's browser sign-in (Gemini CLI's installed-app client), PKCE, the pasted loopback address; then Code Assist's `loadCodeAssist` and `onboardUser` find or make the account's project (a Cloud project of the person's own when the tier needs one) | Google's refresh grant (the refresh token is kept) | `cloudcode-pa.googleapis.com/v1internal:generateContent` and `:streamGenerateContent?alt=sse`, in the `{model, project, request}` envelope | Gemini's `generateContent` (`wire/gemini.rs`; every client API is translated to it and back) | Yes. Not ported: the plugin's `GeminiCLI/…` user agent and `X-Goog-Api-Client`, its several projects per account, and its switch to the `EXPERIMENTAL` release channel. |
+| `antigravity` (`internal/auth/antigravity`) | n/a | n/a | n/a | n/a | n/a | No: it works only as the Antigravity IDE. Its sign-in is the IDE's OAuth client (`internal/auth/antigravity/constants.go:8-9`), and every request says it's the IDE: a `userAgent: "antigravity"` body field (`internal/runtime/executor/antigravity_executor_request.go:2030`) and the IDE's user agent (`:396`, `:1872-1876`, `antigravity_executor.go:1227`, from `internal/misc/antigravity_version.go:250-303`). |
+| `devin` (`internal/auth/devin`) | n/a | n/a | n/a | n/a | n/a | No: it works only as `devin-cli`. A private Connect-RPC protobuf protocol (`server.codeium.com`) whose every request carries devin-cli's client metadata (client name "chisel", version 3000.10.21: `internal/runtime/executor/helps/devin_wire.go:43-45`, `:254-286`), a 732-hex device fingerprint shaped like its (`devin_wire.go:46-47`, `:132-151`), Sentry's trace header (`internal/runtime/executor/devin_executor.go:110-113`) and an emptied user agent (`:115-117`), each commented there as matching native devin-cli. |
+| `google-ultra` (`internal/auth/googleultra`) | n/a | n/a | n/a | n/a | n/a | No, not yet: it has no client of its own. The operator brings a Google OAuth client cleared for the restricted `generative-language.peruserquota` scope (`constants.go`, `config.go`); requests are DPoP-bound (`dpop.go`) to the Gemini API's Interactions endpoints. roll would need a verified Google client of its own and the Interactions wire. |
 | `vertex` (a service account import) | n/a | n/a | n/a | n/a | n/a | Already built: the `vertex` kind is an API credential. |
-| AI Studio (a websocket relay) | n/a | n/a | n/a | n/a | n/a | No. It's a tunnel to a browser tab, not an account. |
-| Gemini API keys | n/a | n/a | n/a | n/a | n/a | An API key, not a subscription: an `openai_compatible` upstream. CLIProxyAPI v8.1.4 has no Gemini CLI sign-in. |
+| AI Studio (a websocket relay, `internal/wsrelay`) | n/a | n/a | n/a | n/a | n/a | No. It's a tunnel to a browser tab, not an account. |
+| Gemini API keys | n/a | n/a | n/a | n/a | n/a | An API key, not a subscription: an `openai_compatible` upstream. |
+| `qwen`, `iflow` | n/a | n/a | n/a | n/a | n/a | Removed from CLIProxyAPI in April 2026; nothing to port. |
+
+Third-party plugins for CLIProxyAPI (outside its repo, not CLIProxyAPI's code) aren't in this
+table: each would be looked at on its own, by the same rule.
 
 **Translation.** The gateway translates where CLIProxyAPI does. Each request goes in the first API
 its provider speaks when the client's isn't one of them, and `wire` translates every pair. A
 Messages or Chat client reaches Codex and Meta (Responses), and a Responses client reaches a
 Copilot `claude-*` model (Messages). Codex's always-streamed answer is collected for a client that
 asked for no stream.
+
+Gemini CLI is the one upstream no client speaks: every client's request becomes Gemini's
+`generateContent` (`wire::gemini_request`: system instruction, function calls and responses with
+their ids, tools as `functionDeclarations` with the JSON Schema keywords Gemini refuses taken out,
+`thinkingConfig` from the request's effort), and its answer and stream become a Messages answer
+(`wire::gemini_to_messages`, `GeminiStream`), which the client's own API is made from as for any
+Messages upstream. A part's `thoughtSignature` rides back to the client as a `roll-gem:` thinking
+signature and goes back on its part next turn; a function call that came with none is sent with
+`skip_thought_signature_validator`, as CLIProxyAPI does. Another upstream never sees a Gemini
+signature.
 
 ## Standalone
 

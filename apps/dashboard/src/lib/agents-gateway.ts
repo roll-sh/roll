@@ -183,6 +183,7 @@ export const SUBSCRIPTION_HOSTS: Record<SubscriptionProvider, string> = {
   "kimi-ai": "api.kimi.ai",
   xai: "api.x.ai",
   meta: "api.meta.ai",
+  "gemini-cli": "cloudcode-pa.googleapis.com",
 };
 
 /** The base URL an upstream is reached at, for its row. */

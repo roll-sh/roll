@@ -1,4 +1,6 @@
-//! The three APIs the gateway speaks and the translation between them (no I/O).
+//! The three APIs the gateway speaks and the translation between them (no I/O), plus Gemini's
+//! `generateContent`, which only an upstream speaks ([`gemini_request`], [`gemini_to_messages`],
+//! [`GeminiStream`]: its answers come back as Messages, then go on like any Messages upstream's).
 //!
 //! Requests and responses in the same API as the upstream pass through untouched apart from
 //! the model name (byte-exact streams), and [`UsageTap`] reads their usage on the way. Between
@@ -15,6 +17,7 @@
 //! The wire helper owns this module; the signatures below are the contract with `server`.
 
 mod chat;
+mod gemini;
 mod ir;
 mod messages;
 mod responses;
@@ -85,6 +88,57 @@ pub fn translate_request(from: WireFormat, to: WireFormat, body: Value, model: &
         WireFormat::Chat => chat::encode_request(&req, model),
         WireFormat::Responses => responses::encode_request(&req, model),
     })
+}
+
+/// `body` (in `from`'s shape) as a Gemini `generateContent` request for `model`, the model
+/// named in it as `model` (an envelope moves it; Gemini's own API takes it in the path).
+pub fn gemini_request(from: WireFormat, body: &Value, model: &str) -> Result<Value, WireError> {
+    let mut req = decode_request(from, body)?;
+    if req.tools.is_empty() && !req.hosted.is_empty() {
+        return Err(WireError::Unsupported(format!(
+            "the request's only tools ({}) are hosted by its own provider and can't run on this upstream",
+            req.hosted.join(", ")
+        )));
+    }
+    let map = ToolMap::build(&req);
+    ir::flatten_tools(&mut req, &map);
+    let mut out = gemini::encode_request(&req, model);
+    out["model"] = Value::from(model);
+    Ok(out)
+}
+
+/// A whole Gemini answer (inside Code Assist's `{"response": …}` or not) as a Messages response
+/// naming `model`.
+pub fn gemini_to_messages(body: &Value, model: &str) -> Result<Value, WireError> {
+    Ok(messages::encode_response(&gemini::decode_response(body)?, model))
+}
+
+/// A Gemini stream's events as a Messages stream's.
+pub struct GeminiStream {
+    dec: gemini::Decoder,
+    enc: messages::Encoder,
+}
+
+impl GeminiStream {
+    pub fn new(model: &str) -> GeminiStream {
+        GeminiStream { dec: gemini::Decoder::default(), enc: messages::Encoder::new(model) }
+    }
+
+    pub fn push(&mut self, event: &sse::Event) -> Result<Vec<sse::Event>, WireError> {
+        let mut out = Vec::new();
+        for ev in self.dec.push(event)? {
+            self.enc.push(ev, &mut out);
+        }
+        Ok(out)
+    }
+
+    pub fn finish(&mut self) -> Vec<sse::Event> {
+        let mut out = Vec::new();
+        for ev in self.dec.finish() {
+            self.enc.push(ev, &mut out);
+        }
+        out
+    }
 }
 
 /// A whole (non-stream) response from an upstream speaking `from`, for a client speaking `to`.
