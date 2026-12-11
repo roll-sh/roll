@@ -11,24 +11,34 @@
  *   another), a finished move with what it left to do (a sign-in to make again, the old machine
  *   forgetting it later).
  *
+ * - **Updating it** (`UpdateGatewayLine`, `UpdateGateway`): a gateway whose roll can't sign in to
+ *   every provider says so in one quiet line. On a sandbox, "Update the gateway" is a move to a new
+ *   sandbox (the current roll), saying first what else runs on the old one (only the gateway
+ *   moves), then counting what didn't move and offering the old sandbox for deletion. On the
+ *   person's own machine, the command that updates roll there: its tiles unlock once it reports.
+ *
  * Nothing secret passes through here: a move's accounts and keys go sealed from the old machine to
  * the new one through the relay (`POST …/gateway/move`).
  */
 
-import { ArrowRightLeft, MoreHorizontal, Play, RotateCw, Settings2, Square, Trash2 } from "lucide-react";
-import { useSyncExternalStore } from "react";
+import { ArrowRightLeft, Check, ClipboardCopy, MoreHorizontal, Play, RotateCw, Settings2, Square, Trash2 } from "lucide-react";
+import { useState, useSyncExternalStore } from "react";
 import { reachable, type GatewayPlan, type Machine, type MachineId } from "@/lib/agents-api";
 import { accessChanged } from "@/lib/agents-access";
 import { gatewayOn } from "@/lib/agents-gateway";
-import { moveGateway, movedNotes, moveTargets, moveWords, removeModelAccess, removeQuestion, rentedForIt, type MoveDeps } from "@/lib/gateway-move";
+import { copyPlain } from "@/lib/clipboard";
+import { deleteOldQuestion, moveGateway, movedNotes, moveTargets, moveWords, otherWork, removeModelAccess, removeQuestion, rentedForIt, updateQuestion, updateRoute, type MoveDeps } from "@/lib/gateway-move";
+import { useInstallLine } from "@/lib/install-line";
+import { gatewayBehind, ONE_CLICK_LINE } from "@/lib/model-access";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Menu, type MenuItem } from "../menu";
 import { openSettings } from "../provider-setup";
 import { cn } from "../ui";
 import { useAgents } from "../use-agents";
-import { message } from "./shared";
+import { message, primaryBtn } from "./shared";
+import { openGatewayPopup } from "./popup-state";
 
-export type ManageAct = { kind: "move"; to?: MachineId; rented?: MachineId } | { kind: "restart" } | { kind: "serve"; on: boolean } | { kind: "remove" };
+export type ManageAct = { kind: "move"; to?: MachineId; rented?: MachineId; /** "Update the gateway": a move to a new sandbox for its roll. */ update?: boolean } | { kind: "restart" } | { kind: "serve"; on: boolean } | { kind: "remove" };
 
 export type ManageState =
   | { phase: "idle" }
@@ -53,7 +63,7 @@ export function resetGatewayManage() {
 }
 
 const WORDS: Record<ManageAct["kind"], string> = { move: "Moving the gateway", restart: "Restarting the gateway", serve: "", remove: "Removing model access" };
-const wordsOf = (act: ManageAct) => (act.kind === "serve" ? (act.on ? "Starting the gateway" : "Stopping the gateway") : WORDS[act.kind]);
+const wordsOf = (act: ManageAct) => (act.kind === "serve" ? (act.on ? "Starting the gateway" : "Stopping the gateway") : act.kind === "move" && act.update ? "Updating the gateway" : WORDS[act.kind]);
 
 /** One thing at a time, shared by the card's menu and Gateway settings. */
 export function useGatewayManage() {
@@ -75,6 +85,9 @@ export function useGatewayManage() {
     const host = machines().find((m) => m.id === plan.host);
     const from = host?.name ?? "its machine";
     if (act.kind === "remove" && !(await confirmAction(removeQuestion(plan, host, (id) => machines().find((m) => m.id === id)?.name ?? id), { action: "Remove", keep: "Keep it" }))) return;
+    // Only the gateway moves: what else runs on the old sandbox is said first (not again on a retry).
+    const work = act.kind === "move" && act.update && host ? otherWork(host, client.data.threads.values()) : null;
+    if (work && act.kind === "move" && !act.rented && !(await confirmAction(updateQuestion(host!, work), { action: "Update", keep: "Not now" }))) return;
     stopped = false;
     const gen = ++runs;
     const mine = () => gen === runs;
@@ -104,7 +117,9 @@ export function useGatewayManage() {
           () => stopped || !mine(),
         );
         const to = machines().find((m) => m.id === moved.plan.host)?.name ?? "its new machine";
-        if (mine()) set({ phase: "done", title: `The gateway runs on ${to} now.`, notes: movedNotes(moved, from) });
+        if (mine()) set({ phase: "done", title: act.update ? `The gateway is up to date, on ${to}.` : `The gateway runs on ${to} now.`, notes: movedNotes(moved, from) });
+        accessChanged();
+        if (act.update && host?.sandbox) await offerSandbox(host, deleteOldQuestion(host, work));
         return;
       }
       if (act.kind === "remove") {
@@ -116,7 +131,7 @@ export function useGatewayManage() {
         });
         if (mine()) set({ phase: "idle" });
         accessChanged();
-        if (rentedForIt(host)) await offerSandbox(host!);
+        if (rentedForIt(host)) await offerSandbox(host!, `Delete the sandbox ${host!.name} too? It was rented for the gateway; deleting it stops what it costs.`);
         return;
       }
       if (!host || !reachable(host) || !host.info?.settings?.gateway) throw new Error(`${from} isn't connected: it can't be ${act.kind === "restart" ? "restarted" : act.kind === "serve" && act.on ? "started" : "stopped"} from here now.`);
@@ -131,9 +146,9 @@ export function useGatewayManage() {
     }
   };
 
-  /** A sandbox one click rented for it: deleted too, if the person says so. */
-  const offerSandbox = async (host: Machine) => {
-    if (!(await confirmAction(`Delete the sandbox ${host.name} too? It was rented for the gateway; deleting it stops what it costs.`, { action: "Delete", keep: "Keep it" }))) return;
+  /** A sandbox the gateway ran on: deleted too, if the person says so. */
+  const offerSandbox = async (host: Machine, question: string) => {
+    if (!(await confirmAction(question, { action: "Delete", keep: "Keep it" }))) return;
     try {
       const sandbox = (await services!.sandboxes.list(owner)).sandboxes.find((s) => s.machine === host.id);
       if (sandbox) await services!.sandboxes.remove(owner, sandbox.id);
@@ -146,6 +161,8 @@ export function useGatewayManage() {
     state: now,
     /** To `to`, or to a new sandbox. */
     move: (to?: MachineId) => void run({ kind: "move", ...(to ? { to } : {}) }),
+    /** To a new sandbox, for the current roll. */
+    update: () => void run({ kind: "move", update: true }),
     restart: () => void run({ kind: "restart" }),
     serve: (on: boolean) => void run({ kind: "serve", on }),
     remove: () => void run({ kind: "remove" }),
@@ -225,7 +242,8 @@ export function gatewayEntries(m: ReturnType<typeof useGatewayManage>, plan: Gat
       onSelect: () => {},
       items: [
         ...targets.map((t) => ({ label: t.machine.name, line: t.problem ?? undefined, disabled: !!t.problem, onSelect: () => m.move(t.machine.id) })),
-        { label: "A new sandbox", line: "roll rents a small one, billed to you.", onSelect: () => m.move() },
+        // From a sandbox whose roll is behind, it's the update (its old sandbox offered for deletion after).
+        { label: "A new sandbox", line: "roll rents a small one, billed to you.", onSelect: () => (host?.sandbox && gatewayBehind(host) ? m.update() : m.move()) },
       ],
       // THE NOTICE, in brief, once: picking a machine is choosing where requests go out from.
       note: "Your machines' AI requests go out from the one you pick.",
@@ -241,4 +259,77 @@ export function gatewayEntries(m: ReturnType<typeof useGatewayManage>, plan: Gat
 export function GatewayMenu({ plan, host, machines, className }: { plan: GatewayPlan; host: Machine | undefined; machines: readonly Machine[]; className?: string }) {
   const m = useGatewayManage();
   return <Menu label="Manage the gateway" className={className} trigger={<MoreHorizontal className="size-3.5" />} items={gatewayEntries(m, plan, host, machines)} />;
+}
+
+const quietLink = "text-[12px] text-accent underline-offset-2 hover:underline";
+
+/**
+ * One quiet line when the gateway's roll can't sign in to every provider (`gatewayBehind`), at the
+ * top of Overview, Accounts and Gateway settings' accounts: "Update the gateway" on a sandbox, the
+ * command on the person's own machine. Nothing while something else is going on (`ManageLine`).
+ */
+export function UpdateGatewayLine({ host, className }: { host: Machine | undefined; className?: string }) {
+  const m = useGatewayManage();
+  if (!host || !gatewayBehind(host) || m.state.phase !== "idle") return null;
+  const route = updateRoute(host);
+  if (route.kind === "machine") return <UpdateCommand name={route.name} className={className} />;
+  return (
+    <p data-nodrag className={cn("flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[12px] text-subtle", className)}>
+      <span>Some sign-ins need a newer gateway.</span>
+      <button type="button" onClick={m.update} className={quietLink}>
+        Update the gateway
+      </button>
+      <span className="text-[11.5px]">A new sandbox, billed to you.</span>
+    </p>
+  );
+}
+
+/** "Update roll on <machine>": the install line (it updates roll in place), to run there. */
+function UpdateCommand({ name, className }: { name: string; className?: string }) {
+  const line = useInstallLine();
+  const [copied, setCopied] = useState(false);
+  return (
+    <div data-nodrag className={cn("min-w-0 space-y-1 text-[12px] text-subtle", className)}>
+      <p>Update roll on {name} for every sign-in, then restart it there. Its tiles unlock by themselves.</p>
+      <p className="flex min-w-0 items-center gap-1.5">
+        <code className="min-w-0 truncate rounded-md border border-line-2 bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-fg">{line}</code>
+        <button
+          type="button"
+          aria-label="Copy the command"
+          onClick={() => void copyPlain(line).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1200)))}
+          className="grid size-6 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
+        >
+          {copied ? <Check className="size-3.5" /> : <ClipboardCopy className="size-3.5" />}
+        </button>
+      </p>
+    </div>
+  );
+}
+
+/**
+ * A provider's sign-in on a gateway too old for it (its chooser's subscription row): the update in
+ * one click on a sandbox (its progress in the gateway's popup), or the command on a machine.
+ */
+export function UpdateGateway({ host, provider, onStarted }: { host: Machine; provider: string; onStarted?: () => void }) {
+  const m = useGatewayManage();
+  const route = updateRoute(host);
+  if (route.kind === "machine") return <UpdateCommand name={route.name} className="px-1.5 pb-1" />;
+  return (
+    <div className="space-y-2 px-1.5 pb-1">
+      <p className="text-[12px] leading-snug text-muted">Signing in to {provider} needs a newer gateway. It moves to a new sandbox with the current roll; its settings come along.</p>
+      <button
+        type="button"
+        disabled={m.state.phase === "busy"}
+        onClick={() => {
+          m.update();
+          onStarted?.();
+          openGatewayPopup("accounts");
+        }}
+        className={primaryBtn}
+      >
+        Update the gateway
+      </button>
+      <p className="text-[11.5px] leading-snug text-subtle">{ONE_CLICK_LINE}</p>
+    </div>
+  );
 }

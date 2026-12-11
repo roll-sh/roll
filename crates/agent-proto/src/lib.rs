@@ -14,6 +14,10 @@ use serde_json::Value;
 /// Version of the daemon ↔ relay protocol. The relay refuses a `hello` with a different major.
 pub const PROTOCOL: u32 = 1;
 
+/// What a daemon answers (`invalid`) to a command its roll doesn't know, word for word in every
+/// release: the relay tells an older roll by it (a move from a gateway too old to export).
+pub const UNKNOWN_COMMAND: &str = "this machine's roll doesn't understand that command; update it";
+
 /// Milliseconds since the Unix epoch.
 pub type Millis = u64;
 
@@ -73,8 +77,8 @@ pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
 };
 pub use gateway::{
-    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMember, GatewayMove, GatewayMoved,
-    GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
+    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayAccountSet, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMe, GatewayMeUsage,
+    GatewayMember, GatewayMove, GatewayMoved, GatewayRole, GatewaySigninNew, GatewaySigninPaste, SharedAccount, UsageShare, GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
     RouteSpec, RouteTarget, SigninFlow, SigninState,
     SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
     gateway_limits,
@@ -2539,6 +2543,10 @@ pub enum Command {
         by: UsageBy,
         #[serde(default)]
         bucket: UsageBucket,
+        /// Only these client keys' requests (at most [`gateway_limits::USAGE_CLIENTS`]); empty:
+        /// everyone's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clients: Vec<String>,
     },
     /// The request log, newest first: entries after `after` (live tail) or before `before`
     /// (paging back), at most `limit` ([`gateway_limits::LOG_PAGE`]).
@@ -2567,6 +2575,10 @@ pub enum Command {
         provider: SubscriptionProvider,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flow: Option<SigninFlow>,
+        /// Who it's for (a roll user id): the account it makes is theirs to pause and remove.
+        /// roll's relay sets it to the person who asked, whatever a caller sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_by: Option<String>,
     },
     /// Finish a browser sign-in: `sealed` is the address the provider sent the browser to (or the
     /// code its page showed), sealed to the host with [`gateway::signin_context`]`(id)`. Answers
@@ -2582,6 +2594,9 @@ pub enum Command {
     /// Sign an account out of the gateway: its tokens are deleted on the host.
     #[serde(rename = "gateway.account.remove")]
     GatewayAccountRemove { account: String },
+    /// Pause an account (no request goes to it; it stays signed in) or resume it.
+    #[serde(rename = "gateway.account.pause")]
+    GatewayAccountPause { account: String, paused: bool },
     /// Stop the gateway and open it again from what's stored here: its listeners bound again, its
     /// circuits, cool-downs and sign-ins in progress forgotten. Settings, keys, accounts, clients
     /// and history stay.

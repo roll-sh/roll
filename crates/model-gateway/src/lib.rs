@@ -373,8 +373,9 @@ impl Gateway {
         futures_util::future::join_all(checks).await
     }
 
-    pub fn usage(&self, from: u64, to: u64, by: UsageBy, bucket: UsageBucket) -> anyhow::Result<UsageReport> {
-        self.inner.store.usage(from, to, by, bucket)
+    /// Usage summed by `by`; `clients` narrows it to those client keys' requests (empty: all).
+    pub fn usage(&self, from: u64, to: u64, by: UsageBy, bucket: UsageBucket, clients: &[String]) -> anyhow::Result<UsageReport> {
+        self.inner.store.usage(from, to, by, bucket, clients)
     }
 
     pub fn log(&self, after: Option<u64>, before: Option<u64>, limit: u16, errors: bool) -> anyhow::Result<Vec<LogEntry>> {

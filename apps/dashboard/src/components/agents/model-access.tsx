@@ -8,8 +8,9 @@
  *   THE NOTICE (`ONE_CLICK_LINE`): pressing it is the acknowledgement.
  * - **Your accounts** (`ProviderList`, `ConnectProvider`): the gateway's, which every machine on it
  *   uses. Per provider, a chooser (a `pop` popover): its subscription first, then its API key,
- *   then a custom endpoint. Several accounts of one provider take turns. A host that reports no
- *   sign-ins (an older roll) shows the subscription disabled with why; the API key stays.
+ *   then a custom endpoint. Several accounts of one provider take turns. Every provider shows
+ *   whatever the host reports: one its roll can't sign in to says "Needs a gateway update", and its
+ *   subscription row carries the update (`UpdateGateway`); the API key stays.
  * - **What a machine needs** (`AccountNeeded`): a machine that sends a provider through the gateway
  *   with nothing there to serve it gets "Connect <provider>" on its card and in the launcher.
  *
@@ -31,6 +32,8 @@ import {
   gatewaySigninsOn,
   hostProblem,
   KEY_NAMES,
+  MODEL_PROVIDERS,
+  NEEDS_UPDATE,
   ONE_CLICK_LINE,
   served,
   setUpModelAccess,
@@ -41,11 +44,15 @@ import {
   type AccessStep,
   type ModelProvider,
   type ProviderAccounts,
+  type SigninDriver,
 } from "@/lib/model-access";
 import { copyPlain } from "@/lib/clipboard";
 import { setAgentsView } from "@/lib/agents-surface";
 import { confirmAction } from "@/components/confirm-dialog";
 import { field } from "./settings-ui";
+import { closeGatewayPopup, openGatewayPopup } from "./gateway/popup-state";
+import { AccountLogo } from "./account-logos";
+import { UpdateGateway } from "./gateway/manage";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
 import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";
@@ -301,7 +308,7 @@ export function MachineModelAccess({ machine, uses }: { machine: Machine; uses: 
 
 // ── your accounts ──
 
-const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out" };
+export const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out", paused: "paused" };
 
 /** A provider's state in a few words: "2 accounts", "API key", "Not connected". */
 export function accountsWords(p: ProviderAccounts): string {
@@ -310,40 +317,236 @@ export function accountsWords(p: ProviderAccounts): string {
   return parts.length ? parts.join(" · ") : "Not connected";
 }
 
+/** Every account it has is failed or signed out, and nothing else serves it. */
+const failing = (p: ProviderAccounts) => p.accounts.length > 0 && p.accounts.every((a) => a.state === "failed" || a.state === "signed_out") && !p.key && !p.others.length;
+
+/** Connected ones first, each group in `MODEL_PROVIDERS`' order. */
+const connectedFirst = (rows: ProviderAccounts[]) => [...rows.filter(served), ...rows.filter((p) => !served(p))];
+
+/** What a provider's tile says under its name: its accounts and their state, or how it connects. */
+function tileLine(p: ProviderAccounts, host: Machine): { text: string; dot?: string } {
+  if (failing(p)) return { text: p.accounts.length === 1 ? "Signed out" : `${p.accounts.length} accounts, signed out`, dot: "bg-danger" };
+  if (served(p)) {
+    // Short enough for a tile: the accounts and how many rest, or what else serves it (its chooser has the rest).
+    const n = p.accounts.length;
+    const resting = p.accounts.filter((a) => a.state === "cooling").length;
+    const text = n ? [`${n} ${n === 1 ? "account" : "accounts"}`, resting ? `${resting} resting` : ""].filter(Boolean).join(" · ") : accountsWords(p);
+    return { text, dot: resting ? "bg-accent" : "bg-ok" };
+  }
+  if (signinBlocked(host, p.provider)) return { text: NEEDS_UPDATE };
+  return { text: ["Subscription", p.provider.key && "API key"].filter(Boolean).join(" or ") };
+}
+
 /**
- * Your accounts on the gateway, a row per provider: what's connected, and Connect (or the accounts
- * and "Add another") in a popover. `compact`: the canvas card's rows.
+ * A row of small marks for "every provider" (an empty state, a card's "and more"): each mark once
+ * (both Kimis share one), never a sentence naming them.
+ */
+export function ProviderMarks({ providers = MODEL_PROVIDERS, className, max = 8 }: { providers?: readonly ModelProvider[]; className?: string; max?: number }) {
+  const seen = new Set<string>();
+  const ids = providers.filter((p) => {
+    const k = p.id.replace(/-ai$/, "");
+    return !seen.has(k) && (seen.add(k), true);
+  });
+  return (
+    <span aria-hidden className={cn("inline-flex shrink-0 items-center gap-1.5 text-muted", className)}>
+      {ids.slice(0, max).map((p) => (
+        <AccountLogo key={p.id} provider={p.id} className="size-3.5" />
+      ))}
+    </span>
+  );
+}
+
+/** A provider's mark on a small raised tile (a tile, a chooser's row). */
+export function MarkChip({ provider, className }: { provider: ModelProvider["id"]; className?: string }) {
+  return (
+    <span aria-hidden className={cn("grid size-8 shrink-0 place-items-center rounded-lg border border-line-2 bg-panel-2 text-fg inset-shadow-highlight", className)}>
+      <AccountLogo provider={provider} className="size-4" />
+    </span>
+  );
+}
+
+export const tileClass =
+  "flex w-full min-w-0 items-center gap-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 text-left outline-none inset-shadow-highlight transition-colors duration-150 hover:border-line-3 hover:bg-fg/[0.03] focus-visible:ring-1 focus-visible:ring-accent/50 data-popup-open:border-line-3 data-popup-open:bg-fg/[0.05] disabled:cursor-default";
+
+/** A provider's tile: its mark, its name, and its accounts or how it connects. */
+function ProviderTile({ p, host, ...button }: { p: ProviderAccounts; host: Machine } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const line = tileLine(p, host);
+  return (
+    <button type="button" {...button} className={tileClass}>
+      <MarkChip provider={p.provider.id} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-[510] tracking-[-0.01em]">{p.provider.name}</span>
+        <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle">
+          {line.dot && <span className={cn("size-1.5 shrink-0 rounded-full", line.dot)} aria-hidden />}
+          <span className="truncate">{line.text}</span>
+        </span>
+      </span>
+    </button>
+  );
+}
+
+/** The last tile: any URL and key (the owner's endpoint profiles). */
+function CustomEndpointTile({ onPick }: { onPick: () => void }) {
+  return (
+    <button type="button" onClick={onPick} className={tileClass}>
+      <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-dashed border-line-3 text-muted">
+        <Cable className="size-4" strokeWidth={1.5} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-[510] tracking-[-0.01em]">Custom endpoint</span>
+        <span className="mt-0.5 block truncate text-[11.5px] text-subtle">Any URL and key</span>
+      </span>
+    </button>
+  );
+}
+
+/**
+ * Your accounts on the gateway, a provider at a time. `compact` (the canvas card): the connected
+ * ones, each with Manage, then every other provider's mark and one Connect. Otherwise (the popup's
+ * Accounts, Gateway settings) the picker: a tile per provider, connected ones first with their
+ * accounts and state, each opening its chooser, and a custom endpoint last.
  */
 export function ProviderList({ host, compact = false, editable = true }: { host: Machine; compact?: boolean; editable?: boolean }) {
-  const rows = gatewayProviders(host);
+  const rows = connectedFirst(gatewayProviders(host));
+  if (compact) return <CardAccounts host={host} rows={rows} editable={editable} />;
   return (
-    <ul aria-label="Your accounts" className={cn(compact ? "-mx-1 space-y-px" : "divide-y divide-line overflow-hidden rounded-lg border border-line-2")}>
+    <ul aria-label="Your accounts" className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-2">
       {rows.map((p) => {
-        const on = served(p);
-        const words = accountsWords(p);
-        const failing = p.accounts.length > 0 && p.accounts.every((a) => a.state === "failed" || a.state === "signed_out") && !p.key && !p.others.length;
+        const label = served(p) ? `${p.provider.name} accounts` : `Connect ${p.provider.name}`;
         return (
-          <li key={p.provider.id} className={cn("flex min-w-0 items-center gap-2", compact ? "rounded-md px-1 py-0.5 text-[11.5px]" : "px-2.5 py-1.5 text-[12.5px]")}>
-            <span className={cn("size-1.5 shrink-0 rounded-full", failing ? "bg-danger" : on ? "bg-ok" : "bg-faint")} aria-hidden />
-            <span className="min-w-0 flex-1 truncate">
-              <span className={on ? "text-fg" : "text-muted"}>{p.provider.name}</span>
-              {on && <span className="text-subtle"> · {words}</span>}
-            </span>
-            {editable && (
-              <ConnectProvider
-                host={host}
-                provider={p.provider}
-                trigger={
-                  <button data-nodrag type="button" className={cn("shrink-0 rounded px-1 text-accent outline-none hover:underline focus-visible:ring-1 focus-visible:ring-accent/50", compact ? "text-[11.5px]" : "text-[12px]")} aria-label={on ? `${p.provider.name} accounts` : `Connect ${p.provider.name}`}>
-                    {on ? "Manage" : "Connect"}
-                  </button>
-                }
-              />
+          <li key={p.provider.id} className="min-w-0">
+            {editable ? (
+              <ConnectProvider host={host} provider={p.provider} side="bottom" trigger={<ProviderTile p={p} host={host} aria-label={label} />} />
+            ) : (
+              <ProviderTile p={p} host={host} disabled aria-label={label} />
             )}
           </li>
         );
       })}
+      {editable && (
+        <li className="min-w-0">
+          <CustomEndpointTile onPick={openCustomEndpoint} />
+        </li>
+      )}
     </ul>
+  );
+}
+
+/** The canvas card's accounts: the connected ones, then the others' marks and Connect (the popup's Accounts). */
+function CardAccounts({ host, rows, editable }: { host: Machine; rows: ProviderAccounts[]; editable: boolean }) {
+  const on = rows.filter(served);
+  const off = rows.filter((p) => !served(p));
+  const connect = (
+    <button data-nodrag type="button" onClick={() => openGatewayPopup("accounts")} className="shrink-0 rounded px-1 text-[11.5px] text-accent outline-none hover:underline focus-visible:ring-1 focus-visible:ring-accent/50">
+      {on.length ? "Connect" : "Connect an account"}
+    </button>
+  );
+  return (
+    <div className="space-y-1">
+      {on.length > 0 && (
+        <ul aria-label="Your accounts" className="-mx-1 space-y-px">
+          {on.map((p) => (
+            <li key={p.provider.id} className="flex min-w-0 items-center gap-2 rounded-md px-1 py-0.5 text-[11.5px]">
+              <AccountLogo provider={p.provider.id} className={cn("size-3.5", failing(p) ? "text-danger" : "text-fg")} />
+              <span className="min-w-0 flex-1 truncate">
+                <span className="text-fg">{p.provider.name}</span>
+                <span className={failing(p) ? "text-danger" : "text-subtle"}> · {failing(p) ? "signed out" : accountsWords(p)}</span>
+              </span>
+              {editable && (
+                <ConnectProvider
+                  host={host}
+                  provider={p.provider}
+                  trigger={
+                    <button data-nodrag type="button" className="shrink-0 rounded px-1 text-[11.5px] text-muted outline-none hover:text-fg hover:underline focus-visible:ring-1 focus-visible:ring-accent/50" aria-label={`${p.provider.name} accounts`}>
+                      Manage
+                    </button>
+                  }
+                />
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {off.length > 0 && (
+        <p className="flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
+          <ProviderMarks providers={off.map((p) => p.provider)} max={6} className="text-subtle" />
+          <span className="sr-only">{on.length ? "More providers" : "No account yet"}</span>
+          <span className="flex-1" />
+          {editable && connect}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * "Connect an account": a popover from `trigger` with the picker (a row per provider, connected ones
+ * first) and, once one's picked, its chooser, with Back to the list. Where a person is about to use
+ * the gateway (the launcher), so it never leaves them.
+ */
+export function ConnectAccount({ host, trigger, side = "bottom", align = "start" }: { host: Machine; trigger: ReactElement; side?: "right" | "bottom" | "top" | "left"; align?: "start" | "center" | "end" }) {
+  const { client } = useAgents();
+  const [open, setOpen] = useState(false);
+  const [picked, setPicked] = useState<ModelProvider | null>(null);
+  const live = client.data.machines.get(host.id)?.value ?? host;
+  const rows = connectedFirst(gatewayProviders(live));
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(o) => {
+        setOpen(o);
+        if (o) setPicked(null);
+      }}
+    >
+      <PopoverTrigger render={trigger} />
+      <PopoverPopup side={side} align={align} sideOffset={8} aria-label={picked ? `Connect ${picked.name}` : "Connect an account"} className="w-[340px] flex-col p-1.5 text-[12.5px]">
+        {picked ? (
+          <ProviderPanel key={picked.id} host={live} provider={picked} onBack={() => setPicked(null)} onClose={() => setOpen(false)} />
+        ) : (
+          <div className="space-y-1">
+            <p className="px-1.5 pt-1 text-[13px] font-[590] tracking-[-0.01em]">Connect an account</p>
+            <p className="px-1.5 pb-0.5 text-[11.5px] leading-snug text-subtle">Every machine on your gateway uses it.</p>
+            <ul aria-label="Providers" className="max-h-[min(360px,60vh)] space-y-px overflow-y-auto">
+              {rows.map((p) => {
+                const line = tileLine(p, live);
+                return (
+                  <li key={p.provider.id}>
+                    <button type="button" onClick={() => setPicked(p.provider)} className={cn(choiceRow, "items-center")}>
+                      <MarkChip provider={p.provider.id} className="size-7 rounded-md" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[12.5px] font-[510]">{p.provider.name}</span>
+                        <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle">
+                          {line.dot && <span className={cn("size-1.5 shrink-0 rounded-full", line.dot)} aria-hidden />}
+                          <span className="truncate">{line.text}</span>
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+              <li>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    openCustomEndpoint();
+                  }}
+                  className={cn(choiceRow, "items-center")}
+                >
+                  <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-md border border-dashed border-line-3 text-muted">
+                    <Cable className="size-3.5" strokeWidth={1.5} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[12.5px] font-[510]">Custom endpoint…</span>
+                    <span className="block text-[11.5px] text-subtle">Any URL and key: OpenRouter, a proxy…</span>
+                  </span>
+                </button>
+              </li>
+            </ul>
+          </div>
+        )}
+      </PopoverPopup>
+    </Popover>
   );
 }
 
@@ -370,10 +573,10 @@ export function ConnectProvider({ host, provider, trigger, side = "right", align
   );
 }
 
-type Stage = "accounts" | "choose" | "signin" | "key";
+type Stage = "accounts" | "choose" | "signin" | "key" | "update";
 
 /** The chooser's content: the accounts, the three ways, then the one picked. */
-export function ProviderPanel({ host, provider, onClose }: { host: Machine; provider: ModelProvider; onClose?: () => void }) {
+export function ProviderPanel({ host, provider, onClose, onBack }: { host: Machine; provider: ModelProvider; onClose?: () => void; /** Back to the picker it came from. */ onBack?: () => void }) {
   const { client } = useAgents();
   // Live: what the host reports changes as accounts are added.
   const live = client.data.machines.get(host.id)?.value ?? host;
@@ -381,16 +584,18 @@ export function ProviderPanel({ host, provider, onClose }: { host: Machine; prov
   const has = state.accounts.length > 0 || state.key;
   const [stage, setStage] = useState<Stage>(has ? "accounts" : "choose");
   const blocked = signinBlocked(live, provider);
+  const inner = stage === "signin" || stage === "key" || stage === "update" || (stage === "choose" && has);
   const back = (
-    <button type="button" onClick={() => setStage(has ? "accounts" : "choose")} className="flex items-center gap-0.5 rounded px-1 text-[11.5px] text-muted hover:text-fg">
+    <button type="button" onClick={() => (inner ? setStage(has ? "accounts" : "choose") : onBack?.())} className="flex items-center gap-0.5 rounded px-1 text-[11.5px] text-muted hover:text-fg">
       <ChevronLeft className="size-3.5" /> Back
     </button>
   );
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2 px-1.5 pt-1">
+        <AccountLogo provider={provider.id} className="size-4 text-fg" />
         <p className="min-w-0 flex-1 truncate text-[13px] font-[590] tracking-[-0.01em]">{stage === "accounts" ? `Your ${provider.name} accounts` : has ? `Add another ${provider.name} account` : `Connect ${provider.name}`}</p>
-        {(stage === "signin" || stage === "key" || (stage === "choose" && has)) && back}
+        {(inner || onBack) && back}
       </div>
       {stage === "accounts" ? (
         <>
@@ -412,9 +617,8 @@ export function ProviderPanel({ host, provider, onClose }: { host: Machine; prov
               icon={<LogIn />}
               title={`Sign in with your ${provider.name} subscription`}
               line={blocked ?? `Your ${provider.name} plan, once, for every machine.`}
-              badge="Recommended"
-              disabled={!!blocked}
-              onClick={() => setStage("signin")}
+              {...(blocked ? {} : { badge: "Recommended" })}
+              onClick={() => setStage(blocked ? "update" : "signin")}
             />
           </li>
           {provider.key && (
@@ -434,8 +638,10 @@ export function ProviderPanel({ host, provider, onClose }: { host: Machine; prov
             />
           </li>
         </ul>
+      ) : stage === "update" ? (
+        <UpdateGateway host={live} provider={provider.name} onStarted={onClose} />
       ) : stage === "signin" ? (
-        <SubscriptionSignIn host={live} provider={provider} onAgain={() => setStage("choose")} />
+        <SubscriptionSignIn signins={gatewaySigninsOn(client, live)} provider={provider} onAgain={() => setStage("choose")} />
       ) : (
         <ApiKey host={live} kind={provider.key!} />
       )}
@@ -462,6 +668,7 @@ function Choice({ icon, title, line, badge, disabled, onClick }: { icon: ReactEl
 
 /** The owner's endpoint profiles with a new one open. */
 function openCustomEndpoint() {
+  closeGatewayPopup();
   setAgentsView({ kind: "settings", target: "owner" });
   if (typeof document === "undefined") return;
   let tries = 0;
@@ -485,7 +692,10 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
       <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line-2" aria-label="Accounts">
         {accounts.map((a) => (
           <li key={a.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]">
-            <span className={cn("size-1.5 shrink-0 rounded-full", a.state === "ready" ? "bg-ok" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-subtle")} aria-hidden />
+            <span className="relative shrink-0" aria-hidden>
+              <AccountLogo provider={a.provider} className="size-3.5 text-fg" />
+              <span className={cn("absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-(--popover)", a.state === "ready" ? "bg-ok" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-subtle")} />
+            </span>
             <span className="min-w-0 flex-1 truncate">{a.label ?? a.email ?? signinName(a.provider)}</span>
             <span className={cn("shrink-0 text-[11.5px]", a.state === "failed" ? "text-danger" : "text-subtle")} title={a.error}>
               {ACCOUNT_STATE[a.state]}
@@ -522,11 +732,10 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
 
 /**
  * A subscription's sign-in, started as it shows: a device flow shows its code and waits; a browser
- * flow takes the address the browser lands on, sealed here to the gateway.
+ * flow takes the address the browser lands on, sealed here to the gateway. `signins`: the host's
+ * commands (the gateway's settings) or the relay's routes (a person's own, "Your model access").
  */
-function SubscriptionSignIn({ host, provider, onAgain }: { host: Machine; provider: ModelProvider; onAgain: () => void }) {
-  const { client } = useAgents();
-  const s = gatewaySigninsOn(client, host);
+export function SubscriptionSignIn({ signins: s, provider, onAgain, who = "Every machine on your gateway uses it from its next session." }: { signins: SigninDriver; provider: ModelProvider; onAgain: () => void; who?: string }) {
   const [started, setStarted] = useState<GatewaySignin | null>(null);
   const [phase, setPhase] = useState<"starting" | "open" | "sending" | "waiting" | "done" | "failed">("starting");
   const [error, setError] = useState<string | null>(null);
@@ -617,7 +826,7 @@ function SubscriptionSignIn({ host, provider, onAgain }: { host: Machine; provid
           <p className="flex items-center gap-1.5">
             <Check className="size-3.5 text-ok" /> {provider.name} account added.
           </p>
-          <p className="text-[11.5px] text-subtle">Every machine on your gateway uses it from its next session.</p>
+          <p className="text-[11.5px] text-subtle">{who}</p>
           <button type="button" onClick={onAgain} className="text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline">
             Add another
           </button>
@@ -754,34 +963,28 @@ function ApiKey({ host, kind }: { host: Machine; kind: "anthropic" | "openai" })
 // ── what a machine needs ──
 
 /**
- * A machine whose agents go through the gateway for a provider it has nothing for: one line and
- * "Connect <provider>" (the chooser). Nothing otherwise.
+ * A machine whose agents go through the gateway for a provider it has nothing for: every
+ * provider's mark and one "Connect an account" (the picker, here, so the launcher stays). Nothing
+ * otherwise. It names no provider: any account the gateway can route there will do.
  */
 export function AccountNeeded({ machine, plan, host, className }: { machine: Machine; plan: GatewayPlan | null | undefined; host: Machine | undefined; className?: string }) {
   const { readOnly } = useAgents();
   const needs = host ? accountsNeeded(machine, plan, host) : [];
   if (readOnly || !host || !needs.length) return null;
-  const names = needs.map((p) => p.name);
   return (
-    <div data-nodrag role="group" aria-label="Connect an account" className={cn("space-y-2 rounded-lg border border-line-2 px-3 py-2.5", className)}>
-      <p data-line className="text-[12px] text-muted">
-        {machine.name} uses your gateway, which has no {names.join(" or ")} account yet.
+    <div data-nodrag role="group" aria-label="Connect an account" className={cn("flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line-2 px-3 py-2", className)}>
+      <ProviderMarks />
+      <p data-line className="min-w-0 flex-1 text-[12px] text-muted">
+        Your gateway has no account yet.
       </p>
-      <div className="flex flex-wrap gap-1.5">
-        {needs.map((p) => (
-          <ConnectProvider
-            key={p.id}
-            host={host}
-            provider={p}
-            side="bottom"
-            trigger={
-              <button type="button" className={cn(smallBtn, "data-popup-open:bg-fg/[0.06]")}>
-                <LogIn className="size-3.5" /> Connect {p.name}
-              </button>
-            }
-          />
-        ))}
-      </div>
+      <ConnectAccount
+        host={host}
+        trigger={
+          <button type="button" className={cn(smallBtn, "data-popup-open:bg-fg/[0.06]")}>
+            <LogIn className="size-3.5" /> Connect an account
+          </button>
+        }
+      />
     </div>
   );
 }

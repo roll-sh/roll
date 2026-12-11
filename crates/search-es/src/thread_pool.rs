@@ -77,9 +77,14 @@ pub struct Pool {
     pub name: PoolName,
     /// `<node name>/<pool>`, as the executor names itself.
     executor: String,
+    /// The size the pool reports (Elasticsearch's for the node's processors).
     pub size: usize,
     /// `None`: unbounded (`-1`).
     pub queue_size: Option<usize>,
+    /// One permit a request the pool runs at once: its size, or more on a shared node's write
+    /// pool ([`ClusterConfig::write_processors`]), which reports its size all the same (the
+    /// host's cores stay hidden, as [`ClusterConfig::host_metrics`] wants) and counts at most
+    /// that many threads active.
     slots: tokio::sync::Semaphore,
     active: AtomicUsize,
     queued: AtomicUsize,
@@ -110,14 +115,14 @@ pub struct PoolStats {
 const EWMA_ALPHA: f64 = 0.3;
 
 impl Pool {
-    fn new(name: PoolName, node: &str, size: usize, queue_size: Option<usize>, tracked: bool) -> Arc<Pool> {
-        let size = size.max(1);
+    fn new(name: PoolName, node: &str, size: usize, gate: usize, queue_size: Option<usize>, tracked: bool) -> Arc<Pool> {
+        let (size, gate) = (size.max(1), gate.max(1));
         Arc::new(Pool {
             name,
             executor: format!("{node}/{}", name.as_str()),
             size,
             queue_size,
-            slots: tokio::sync::Semaphore::new(size),
+            slots: tokio::sync::Semaphore::new(gate),
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             largest: AtomicUsize::new(0),
@@ -131,12 +136,12 @@ impl Pool {
     }
 
     pub fn stats(&self) -> PoolStats {
-        let largest = self.largest.load(Ordering::Relaxed);
+        let largest = self.largest.load(Ordering::Relaxed).min(self.size);
         PoolStats {
             // A fixed executor keeps the threads it started.
             threads: largest,
             queue: self.queued.load(Ordering::Relaxed),
-            active: self.active.load(Ordering::Relaxed),
+            active: self.active.load(Ordering::Relaxed).min(self.size),
             rejected: self.rejected.load(Ordering::Relaxed),
             largest,
             completed: self.completed.load(Ordering::Relaxed),
@@ -309,13 +314,17 @@ impl ThreadPools {
         let p = allocated_processors(config);
         let pool = |name: PoolName, tracked: bool| {
             let (mut size, mut queue) = default_size(config.dialect, name, p);
+            let mut gate = match name {
+                PoolName::Write => config.write_processors.unwrap_or(size),
+                _ => size,
+            };
             if let Some(s) = config.node_setting(&format!("thread_pool.{}.size", name.as_str())).and_then(|v| v.trim().parse::<usize>().ok()) {
-                size = s.max(1);
+                (size, gate) = (s.max(1), s.max(1));
             }
             if let Some(q) = config.node_setting(&format!("thread_pool.{}.queue_size", name.as_str())).and_then(|v| v.trim().parse::<i64>().ok()) {
                 queue = usize::try_from(q).ok();
             }
-            Pool::new(name, &config.node_name, size, queue, tracked)
+            Pool::new(name, &config.node_name, size, gate, queue, tracked)
         };
         ThreadPools {
             search: pool(PoolName::Search, true),
@@ -446,6 +455,14 @@ mod tests {
         let pools = ThreadPools::new(&config(&[("node.processors", "2"), ("thread_pool.search.size", "3"), ("thread_pool.search.queue_size", "-1")]));
         assert_eq!((pools.search.size, pools.search.queue_size), (3, None));
         assert_eq!((pools.write.size, pools.write.queue_size), (2, Some(10_000)));
+        // A shared node lets the write pool run more at once than it reports: the host stays hidden.
+        let mut c = config(&[]);
+        c.write_processors = Some(16);
+        let pools = ThreadPools::new(&c);
+        let runs = |p: &Pool| p.slots.available_permits();
+        assert_eq!((pools.write.size, runs(&pools.write), pools.write.queue_size, runs(&pools.search)), (1, 16, Some(10_000), 2));
+        c.node_settings.push(("thread_pool.write.size".into(), "1".into()));
+        assert_eq!(runs(&ThreadPools::new(&c).write), 1);
     }
 
     #[tokio::test]

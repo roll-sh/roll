@@ -9,7 +9,7 @@
 
 import { MoreHorizontal } from "lucide-react";
 import { useMemo, useState } from "react";
-import { IDENTITY_COLORS, PUBLIC_KEY_CONTEXT, type GatewayClient, type IdentityColor, type KeyLimits } from "@/lib/agents-api";
+import { IDENTITY_COLORS, PUBLIC_KEY_CONTEXT, type GatewayClient, type GatewayKeyMade, type GatewayKeyNew, type IdentityColor, type KeyLimits } from "@/lib/agents-api";
 import { oneTimeKey } from "@/lib/agents-seal";
 import { compact } from "@/lib/agents-gateway";
 import { copyPlain, copySecret } from "@/lib/clipboard";
@@ -52,7 +52,7 @@ export function limitsWords(l: KeyLimits | undefined, now = Date.now()): string[
   if (!l) return [];
   const models = l.models?.length ? (l.models.length === 1 && l.models[0] === "claude-*" ? "Claude only" : l.models.join(", ")) : null;
   const ends = l.expires_at ? (l.expires_at <= now ? "expired" : `until ${day(l.expires_at)}`) : null;
-  const daily = l.daily_tokens ? `${compact(l.daily_tokens).replace(/K$/, "k")} a day` : null;
+  const daily = l.daily_tokens ? `${compact(l.daily_tokens).replace(/K$/, "k")} a day${l.per_person ? " per person" : ""}` : null;
   return [models, ends, daily].filter((x): x is string => !!x);
 }
 
@@ -133,7 +133,7 @@ export function ConnectPane({ view }: { view: GatewayView }) {
             Public
             <Switch checked={!!pub?.on} disabled={busy || !services?.gateway} onCheckedChange={(on) => void setPublic(on)} aria-label="Its public address answers" />
           </label>
-          <button type="button" disabled={!view.live} onClick={() => setMaking((m) => ({ n: m.n + 1, open: true }))} className={primaryBtn} title={view.live ? undefined : `${view.hostName} makes keys: it isn't connected`}>
+          <button type="button" disabled={!view.live || !services?.gateway} onClick={() => setMaking((m) => ({ n: m.n + 1, open: true }))} className={primaryBtn} title={view.live ? undefined : `${view.hostName} makes keys: it isn't connected`}>
             New key
           </button>
         </div>
@@ -185,13 +185,13 @@ export function ConnectPane({ view }: { view: GatewayView }) {
         <p className="rounded-xl border border-dashed border-line-2 px-4 py-6 text-center text-[12.5px] text-muted">No keys yet. Make one for each person or computer that uses it.</p>
       )}
       <p className="text-[12px] text-subtle">{note ?? "Tokens are this week's. Click a row for its usage and limits."}</p>
-      <NewKeyDialog key={making.n} open={making.open} onClose={() => setMaking((m) => ({ ...m, open: false }))} url={url} />
+      <NewKeyDialog key={making.n} open={making.open} onClose={() => setMaking((m) => ({ ...m, open: false }))} url={url} make={(k) => services!.gateway!.newKey(owner, k)} />
       {limits && <LimitsDialog key={limits.id} open={limitsOpen} client={limits} view={view} tokens={used.get(limits.id) ?? 0} last={seen.get(limits.id)} onClose={() => setLimitsOpen(false)} onExited={() => setLimits(null)} />}
     </div>
   );
 }
 
-function CopyButton({ text, secret = false, label = "Copy" }: { text: string; secret?: boolean; label?: string }) {
+export function CopyButton({ text, secret = false, label = "Copy" }: { text: string; secret?: boolean; label?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -228,22 +228,21 @@ function CopyBox({ label, value, shown, secret, prompt }: { label: string; value
   );
 }
 
-/** Make a key: a name, then the key once, its URL and the command that sets a computer up. */
-function NewKeyDialog({ open, onClose, url }: { open: boolean; onClose: () => void; url: string | undefined }) {
-  const { services, owner } = useAgents();
+/** Make a key: a name, then the key once, its URL and the command that sets a computer up. `make`: the relay's `POST …/gateway/keys`. */
+export function NewKeyDialog({ open, onClose, url, make }: { open: boolean; onClose: () => void; url: string | undefined; make: (key: GatewayKeyNew) => Promise<GatewayKeyMade> }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [made, setMade] = useState<{ name: string; key: string; url: string; limits?: KeyLimits } | null>(null);
   const create = async () => {
     const n = name.trim();
-    if (!n || !services?.gateway) return;
+    if (!n) return;
     setBusy(true);
     setProblem(null);
     try {
       // A key pair for this one answer: the key comes sealed to it and is opened only here.
       const one = await oneTimeKey();
-      const answer = await services.gateway.newKey(owner, { name: n, seal_key: one.public });
+      const answer = await make({ name: n, seal_key: one.public });
       setMade({ name: answer.client.name, key: await one.open(PUBLIC_KEY_CONTEXT, answer.sealed), url: answer.url || url || "", limits: answer.client.limits });
     } catch (e) {
       setProblem(message(e));
@@ -332,27 +331,70 @@ function NewKeyDialog({ open, onClose, url }: { open: boolean; onClose: () => vo
 
 type ModelChoice = "all" | "claude" | "pick";
 
-/** A key's usage this week and its limits: models, an end date, tokens a day. */
-function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: { open: boolean; client: GatewayClient; view: GatewayView; tokens: number; last?: number; onClose: () => void; onExited: () => void }) {
-  const l = client.limits ?? {};
-  const [name, setName] = useState(client.name);
+const box = "h-9 rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none placeholder:text-subtle focus:border-accent/60";
+const field = cn(box, "w-full");
+
+/** The fields that say what a key may do (models, an end date, tokens a day), and what they say
+ *  as limits, or why they can't. A per-person budget stays one. */
+function useLimitFields(l: KeyLimits) {
   const [models, setModels] = useState<ModelChoice>(!l.models?.length ? "all" : l.models.length === 1 && l.models[0] === "claude-*" ? "claude" : "pick");
   const [patterns, setPatterns] = useState((l.models ?? []).join(", "));
   const [ends, setEnds] = useState(l.expires_at ? new Date(l.expires_at).toISOString().slice(0, 10) : "");
   const [daily, setDaily] = useState(l.daily_tokens ? String(l.daily_tokens) : "");
+  const read = (): KeyLimits | string => {
+    const picked = patterns.split(/[\s,]+/).filter(Boolean);
+    if (models === "pick" && !picked.length) return "Name a model or a pattern (claude-sonnet-*), or pick Every model.";
+    const n = daily.trim() ? Number(daily.replace(/[_,\s]/g, "")) : 0;
+    if (daily.trim() && (!Number.isInteger(n) || n <= 0)) return "Tokens a day is a whole number, or empty for no limit.";
+    return {
+      ...(models === "claude" ? { models: ["claude-*"] } : models === "pick" ? { models: picked } : {}),
+      ...(ends ? { expires_at: Date.parse(`${ends}T00:00:00Z`) } : {}),
+      ...(n ? { daily_tokens: n, ...(l.per_person ? { per_person: true } : {}) } : {}),
+    };
+  };
+  const fields = (
+    <>
+      <Labeled label="Models">
+        <Segmented
+          label="Models"
+          value={models}
+          onChange={setModels}
+          options={[
+            { value: "all", label: "Every model" },
+            { value: "claude", label: "Claude only" },
+            { value: "pick", label: "Pick" },
+          ]}
+        />
+        {models === "pick" && <input value={patterns} onChange={(e) => setPatterns(e.target.value)} placeholder="claude-sonnet-*, gpt-5.5" aria-label="Models it may use" className={cn(field, "font-mono text-[12.5px]")} />}
+      </Labeled>
+      <Labeled label="Ends" hint="It stops working at the start of that day (UTC).">
+        <div className="flex items-center gap-2">
+          <input type="date" value={ends} onChange={(e) => setEnds(e.target.value)} aria-label="Ends on" className={cn(box, "w-44")} />
+          {ends && (
+            <button type="button" onClick={() => setEnds("")} className={textBtn}>
+              No end date
+            </button>
+          )}
+        </div>
+      </Labeled>
+      <Labeled label="Tokens a day" hint={l.per_person ? "In, out and cache, counted by the UTC day across every key of its person. Empty: no limit." : "In, out and cache, counted by the UTC day. Empty: no limit."}>
+        <input inputMode="numeric" value={daily} onChange={(e) => setDaily(e.target.value)} placeholder="No limit" aria-label="Tokens a day" className={cn(box, "w-44 font-mono")} />
+      </Labeled>
+    </>
+  );
+  return { fields, read };
+}
+
+/** A key's usage this week and its limits: models, an end date, tokens a day. */
+function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: { open: boolean; client: GatewayClient; view: GatewayView; tokens: number; last?: number; onClose: () => void; onExited: () => void }) {
+  const [name, setName] = useState(client.name);
+  const limits = useLimitFields(client.limits ?? {});
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const save = async () => {
     if (!view.gw) return;
-    const picked = patterns.split(/[\s,]+/).filter(Boolean);
-    if (models === "pick" && !picked.length) return setProblem("Name a model or a pattern (claude-sonnet-*), or pick Every model.");
-    const n = daily.trim() ? Number(daily.replace(/[_,\s]/g, "")) : 0;
-    if (daily.trim() && (!Number.isInteger(n) || n <= 0)) return setProblem("Tokens a day is a whole number, or empty for no limit.");
-    const next: KeyLimits = {
-      ...(models === "claude" ? { models: ["claude-*"] } : models === "pick" ? { models: picked } : {}),
-      ...(ends ? { expires_at: Date.parse(`${ends}T00:00:00Z`) } : {}),
-      ...(n ? { daily_tokens: n } : {}),
-    };
+    const next = limits.read();
+    if (typeof next === "string") return setProblem(next);
     setBusy(true);
     setProblem(null);
     try {
@@ -364,8 +406,6 @@ function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: {
       setBusy(false);
     }
   };
-  const box = "h-9 rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none placeholder:text-subtle focus:border-accent/60";
-  const field = cn(box, "w-full");
   return (
     <Dialog
       open={open}
@@ -389,32 +429,81 @@ function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: {
         <Labeled label="Name">
           <input value={name} maxLength={64} onChange={(e) => setName(e.target.value)} aria-label="Name" className={field} />
         </Labeled>
-        <Labeled label="Models">
-          <Segmented
-            label="Models"
-            value={models}
-            onChange={setModels}
-            options={[
-              { value: "all", label: "Every model" },
-              { value: "claude", label: "Claude only" },
-              { value: "pick", label: "Pick" },
-            ]}
-          />
-          {models === "pick" && <input value={patterns} onChange={(e) => setPatterns(e.target.value)} placeholder="claude-sonnet-*, gpt-5.5" aria-label="Models it may use" className={cn(field, "font-mono text-[12.5px]")} />}
-        </Labeled>
-        <Labeled label="Ends" hint="It stops working at the start of that day (UTC).">
-          <div className="flex items-center gap-2">
-            <input type="date" value={ends} onChange={(e) => setEnds(e.target.value)} aria-label="Ends on" className={cn(box, "w-44")} />
-            {ends && (
-              <button type="button" onClick={() => setEnds("")} className={textBtn}>
-                No end date
-              </button>
-            )}
-          </div>
-        </Labeled>
-        <Labeled label="Tokens a day" hint="In, out and cache, counted by the UTC day. Empty: no limit.">
-          <input inputMode="numeric" value={daily} onChange={(e) => setDaily(e.target.value)} placeholder="No limit" aria-label="Tokens a day" className={cn(box, "w-44 font-mono")} />
-        </Labeled>
+        {limits.fields}
+        {problem && <Problem>{problem}</Problem>}
+      </div>
+    </Dialog>
+  );
+}
+
+/** Members' limits (docs/code/gateway.md, "Members' limits"): what every key of someone who
+ *  doesn't manage the gateway may do. Members never set their own; a change reaches their keys on
+ *  the gateway's computer, and a daily budget is each person's, across all their keys. */
+export function MemberLimits({ view }: { view: GatewayView }) {
+  const { services, owner } = useAgents();
+  const [editing, setEditing] = useState({ n: 0, open: false });
+  const plan = view.plan;
+  if (!plan) return null;
+  const words = limitsWords(plan.member_limits);
+  return (
+    <div className="flex items-center gap-3 px-3.5 py-3">
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13px]">Members&apos; keys</span>
+        <span className="block truncate text-[12px] text-subtle">{words.length ? `${words.join(" · ")}${plan.member_limits?.daily_tokens ? " per person" : ""}` : "No limits: every model, no daily cap"}</span>
+      </span>
+      <button type="button" disabled={!services?.gateway} onClick={() => setEditing((e) => ({ n: e.n + 1, open: true }))} className={smallBtn}>
+        Limits
+      </button>
+      <MemberLimitsDialog
+        key={editing.n}
+        open={editing.open}
+        limits={plan.member_limits ?? {}}
+        onClose={() => setEditing((e) => ({ ...e, open: false }))}
+        save={async (member_limits) => services?.gateway && view.setPlan(await services.gateway.save(owner, { ...plan, member_limits }))}
+      />
+    </div>
+  );
+}
+
+function MemberLimitsDialog({ open, limits, onClose, save }: { open: boolean; limits: KeyLimits; onClose: () => void; save: (l: KeyLimits) => Promise<unknown> }) {
+  const fields = useLimitFields({ ...limits, per_person: true });
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const submit = async () => {
+    const next = fields.read();
+    if (typeof next === "string") return setProblem(next);
+    setBusy(true);
+    setProblem(null);
+    try {
+      // The relay makes a budget each person's on their keys.
+      await save({ ...next, per_person: undefined });
+      onClose();
+    } catch (e) {
+      setProblem(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      busy={busy}
+      title="Members' keys"
+      lead="What every key of someone who doesn't manage the gateway may do. Members can't change it."
+      footer={
+        <>
+          <button type="button" onClick={onClose} className={textBtn}>
+            Cancel
+          </button>
+          <button type="button" disabled={busy} onClick={() => void submit()} className={primaryBtn}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {fields.fields}
         {problem && <Problem>{problem}</Problem>}
       </div>
     </Dialog>

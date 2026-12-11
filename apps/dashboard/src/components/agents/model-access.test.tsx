@@ -1,8 +1,9 @@
 /**
  * Model access (docs/code/gateway.md, "One click"): the one click runs without a dialog, one line
  * saying how it goes and, when it fails, Try again; connecting a provider offers its subscription
- * first, then its API key, then a custom endpoint, and on a host that reports no sign-ins the
- * subscription is disabled with why while the key stays. A key, and a pasted callback address, are
+ * first, then its API key, then a custom endpoint, and on a host that reports no sign-ins every
+ * provider still shows, saying it needs a gateway update, its subscription carrying the update
+ * while the key stays. A key, and a pasted callback address, are
  * sealed to the gateway before they're sent and leave their field first; the sign-in never names
  * the machine the gateway runs on.
  */
@@ -13,6 +14,7 @@ import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
 import { macClick } from "@/test/mac-click";
+import { MODEL_PROVIDERS } from "@/lib/model-access";
 import { MachineModelAccess, ProviderList, resetOneClick } from "./model-access";
 
 const gateway = (over: Partial<GatewayInfo> = {}): GatewayInfo => ({ settings: { enabled: true, port: 8790 }, keys: [], clients: [], run: { state: "running", addresses: ["127.0.0.1:8790"], since: 1 }, ...over });
@@ -26,7 +28,7 @@ describe("model access in one click, quietly", () => {
     const laptop = machine({ id: "mch_mbp", name: "ada-mbp" });
     let fail: (e: Error) => void = () => {};
     const create = vi.fn(() => new Promise<never>((_, reject) => (fail = reject)));
-    const gw: GatewayApi = { get: vi.fn(async () => null), save: vi.fn(), remove: vi.fn(), join: vi.fn(), leave: vi.fn(), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn() };
+    const gw: GatewayApi = { get: vi.fn(async () => null), save: vi.fn(), remove: vi.fn(), join: vi.fn(), leave: vi.fn(), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn(), me: vi.fn(async () => null), signinStart: vi.fn(), signinStatus: vi.fn(), signinFinish: vi.fn(), signinCancel: vi.fn(), pauseAccount: vi.fn(), removeAccount: vi.fn() };
     const h = agentsHarness({ machines: [laptop], ctx: { services: fakeServices({ sandboxes: { create }, gateway: gw }) } });
     renderAgents(<MachineModelAccess machine={laptop} uses={false} />, h);
     // THE NOTICE is the button's own line: pressing it is the acknowledgement.
@@ -81,23 +83,33 @@ describe("connecting a provider", () => {
     expect(pop).not.toHaveTextContent("model-access");
   });
 
-  it("on a host too old to sign in, disables the subscription with why and takes an API key", async () => {
+  it("on a host too old to sign in, still lists every provider, carries the update, and takes an API key", async () => {
     const sent: Command[] = [];
     const gw = host(gateway());
     const h = agentsHarness({ machines: [gw], reply: (c) => (sent.push(c), { type: "ok" }), ctx: { services: fakeServices() } });
     renderAgents(<ProviderList host={gw} />, h);
-    // Only what the host reports: no Copilot, Kimi, Grok or Meta without its sign-ins.
-    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["ClaudeConnect", "ChatGPTConnect"]);
-    macClick(screen.getByRole("button", { name: "Connect Claude" }));
-    const pop = await screen.findByRole("dialog", { name: "Connect Claude" });
-    const sub = within(pop).getByRole("button", { name: /Sign in with your Claude subscription/ });
-    expect(sub).toBeDisabled();
-    expect(sub).toHaveTextContent(/too old for subscription sign-in.*A new sandbox has it/);
+    // Every provider, whatever the host reports, each saying what it needs; a custom endpoint last.
+    const tiles = screen.getAllByRole("listitem").map((li) => li.textContent);
+    expect(tiles).toEqual([...MODEL_PROVIDERS.map((p) => `${p.name}Needs a gateway update`), "Custom endpointAny URL and key"]);
+    macClick(screen.getByRole("button", { name: "Connect Antigravity" }));
+    const pop = await screen.findByRole("dialog", { name: "Connect Antigravity" });
+    const sub = within(pop).getByRole("button", { name: /Sign in with your Antigravity subscription/ });
+    expect(sub).toBeEnabled();
+    expect(sub).toHaveTextContent("Needs a gateway update");
+    // On the person's own machine, the update is the command to run there.
+    macClick(sub);
+    expect(await within(pop).findByText(/Update roll on model-access/)).toBeInTheDocument();
+    expect(within(pop).getByText(/install\.sh \| sh$/)).toBeInTheDocument();
+    fireEvent.keyDown(pop, { key: "Escape" });
 
-    macClick(within(pop).getByRole("button", { name: /Use an Anthropic API key/ }));
-    const field = await within(pop).findByLabelText("Anthropic API key");
+    macClick(screen.getByRole("button", { name: "Connect Claude" }));
+    const claude = await screen.findByRole("dialog", { name: "Connect Claude" });
+    expect(within(claude).getByRole("button", { name: /Sign in with your Claude subscription/ })).toHaveTextContent("Needs a gateway update");
+
+    macClick(within(claude).getByRole("button", { name: /Use an Anthropic API key/ }));
+    const field = await within(claude).findByLabelText("Anthropic API key");
     fireEvent.change(field, { target: { value: "sk-ant-typed-here" } });
-    macClick(within(pop).getByRole("button", { name: "Add key" }));
+    macClick(within(claude).getByRole("button", { name: "Add key" }));
     expect(field).toHaveValue("");
     await waitFor(() => expect(sent.map((c) => c.type)).toEqual(["gateway.configure", "gateway.key"]));
     expect(sent[0]).toMatchObject({ settings: { upstreams: [{ id: "anthropic", kind: "anthropic" }] } });

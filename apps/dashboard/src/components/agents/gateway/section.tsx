@@ -20,7 +20,7 @@ import { useAgents } from "../use-agents";
 import { RequestLog } from "./log";
 import { MembersList } from "./members";
 import { RoutesList } from "./routes";
-import { gatewayEntries, ManageLine, useGatewayManage } from "./manage";
+import { gatewayEntries, ManageLine, UpdateGatewayLine, useGatewayManage } from "./manage";
 import { Menu } from "../menu";
 import { message, Problem, RunState, smallBtn, useGatewayPlan, usePoll, useVisible } from "./shared";
 import { UpstreamEditor, UpstreamItem } from "./upstreams";
@@ -285,7 +285,8 @@ export function GatewayRows({ g, onSetup, parts }: { g: ReturnType<typeof useGat
       )}
       {has("accounts") && host && info && (
         <SettingRow s={GATEWAY_SETTINGS.accounts} shownFor={GATEWAY_SETTING_IDS}>
-          <div className="mt-2">
+          <div className="mt-2 space-y-2">
+            {live && <UpdateGatewayLine host={host} />}
             <ProviderList host={host} editable={live} />
           </div>
         </SettingRow>
