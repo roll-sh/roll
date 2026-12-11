@@ -57,6 +57,8 @@ export interface ResourceView {
   facts: [string, string][];
   /** A service's environments (not previews) with changes their live deployment doesn't run with: a redeploy applies them. */
   toDeploy?: string[];
+  /** A service's newest deploy failed: `first` with nothing serving, `live` while an older one keeps serving. */
+  deployFailed?: "first" | "live";
 }
 
 export const KIND_LABEL: Record<ResourceKind, string> = {
@@ -330,8 +332,11 @@ export function service(s: Service): ResourceView {
   const st = env?.state ?? "none";
   const latest = env?.latest ? deployStatus(env.latest.status) : null;
   const pending = latest?.tone === "busy";
-  // A first deploy that failed: nothing serves, and why is in its deploy log.
-  const failedFirst = !pending && latest?.tone === "error" && !env?.active;
+  // A first deploy that failed: nothing serves, and why is in its deploy log. One that failed while
+  // an older deployment keeps serving is said too (Railway's card), never read as all well.
+  const failed = !pending && (latest?.tone === "error" || (env?.attention ?? []).includes("deploy_failed"));
+  const failedFirst = failed && !env?.active;
+  const failedLive = failed && !!env?.active;
   // What wants its owner's eye, over the instances' state: crashing reads failed even between
   // restarts, a capped project paused, maintenance said.
   const attention = env?.attention ?? [];
@@ -344,7 +349,8 @@ export function service(s: Service): ResourceView {
     sub: hostOf(env?.url) || sourceLabel(s.source),
     // A deploy on its way is busy whatever the instances are doing.
     state: pending ? "starting" : failedFirst ? "failed" : (flagged?.state ?? instanceTone(st)),
-    stateLabel: pending ? `${latest.label}…` : failedFirst ? "Deploy failed" : (flagged?.label ?? instanceStateLabel(st)),
+    stateLabel: pending ? `${latest.label}…` : failedFirst ? "Deploy failed" : `${flagged?.label ?? instanceStateLabel(st)}${failedLive ? " · last deploy failed" : ""}`,
+    ...(failedFirst ? { deployFailed: "first" as const } : failedLive ? { deployFailed: "live" as const } : {}),
     // Asleep or frozen meters nothing: say so where the state is.
     note: !pending && (st === "stopped" || st === "suspended") ? "$0.00/h" : undefined,
     meta: latest && !pending ? latest.label : `${instances} ${instances === "1" ? "instance" : "instances"}`,

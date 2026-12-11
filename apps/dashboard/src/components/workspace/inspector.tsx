@@ -273,13 +273,13 @@ export function ResourceSheet({
           </p>
         ) : (
           <>
-            {view.kind === "service" && view.href && (view.state === "starting" || view.stateLabel === "Deploy failed") && (
+            {view.kind === "service" && view.href && (view.state === "starting" || view.deployFailed) && (
               <Link
                 href={view.href}
                 className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[12px] inset-shadow-highlight transition-colors hover:border-line-3"
               >
                 <i className={`size-1.5 shrink-0 rounded-full ${view.state === "starting" ? "pulse-dot bg-accent" : "bg-danger"}`} />
-                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} this card follows it` : "The deploy failed: its log says why"}</span>
+                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} this card follows it` : view.deployFailed === "live" ? "The last deploy failed; the one before keeps serving" : "The deploy failed: its log says why"}</span>
                 <span className="shrink-0 text-accent">{view.state === "starting" ? "Follow the build" : "Open the log"}</span>
               </Link>
             )}
