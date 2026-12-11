@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { EditableBody, EditableTitle } from "./edit-in-place";
@@ -47,4 +47,21 @@ it("starts an empty description from the repo's template", async () => {
   await userEvent.click(screen.getByRole("button", { name: "Edit the description" }));
   expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Fixes the login");
   expect(template).not.toHaveBeenCalled();
+});
+
+/** A slow template read belongs to the Edit that asked for it: it never lands on words typed and
+ *  saved meanwhile, nor on a later Edit. */
+it("drops a template that arrives after the description was written", async () => {
+  let arrive: (t: string) => void = () => {};
+  const template = vi.fn(() => new Promise<string | null>((r) => (arrive = r)));
+  const save = vi.fn().mockResolvedValue(undefined);
+  const { rerender } = render(<EditableBody value="" canEdit onSave={save} template={template} />);
+  await userEvent.click(screen.getByRole("button", { name: "Edit the description" }));
+  await userEvent.type(screen.getByLabelText("Description"), "Fixes #12");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  rerender(<EditableBody value="Fixes #12" canEdit onSave={save} template={template} />);
+  await userEvent.click(screen.getByRole("button", { name: "Edit the description" }));
+  await act(async () => arrive("## Summary\n"));
+  expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Fixes #12");
+  expect(screen.queryByText(/from the repo's template/)).toBeNull();
 });

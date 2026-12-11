@@ -1,10 +1,10 @@
-import { Bot, FileText, GitPullRequest, Plus, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Bot, ExternalLink, FileText, GitPullRequest, Plus, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { FIND_FROM, found } from "@/lib/find";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
-import { loadIssueTemplates, type IssueTemplate } from "@/lib/repo-templates";
+import { loadIssueTemplates, type IssueTemplate, type IssueTemplates } from "@/lib/repo-templates";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Connecting, input, panel, primary } from "../ui";
 import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
@@ -15,6 +15,9 @@ const COLUMNS: { state: WorkState; label: string; hint: string }[] = [
   { state: "review", label: "Review", hint: "pull request open" },
   { state: "done", label: "Done", hint: "landed" },
 ];
+
+/** A repo with nothing on its default branch has no templates to read. */
+const NO_TEMPLATES: IssueTemplates = { templates: [], blank: true, links: [] };
 
 const PRIORITIES = [
   { value: 0, label: "P0" },
@@ -31,14 +34,18 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
   const [version, setVersion] = useState(0);
   const now = useNow();
   // The repo's issue templates, read once the New issue button is near (hover, focus or a click).
-  const [templates, setTemplates] = useState<{ repo: string; list: IssueTemplate[] } | null>(null);
-  const asked = useRef<string | null>(null);
+  // Kept per repo: a read that lands after the page moved to another repo files itself under its own.
+  const [templates, setTemplates] = useState<Record<string, IssueTemplates>>({});
+  const asked = useRef(new Set<string>());
   const readTemplates = () => {
-    if (asked.current === repo.full_name || !repo.default_branch) return;
-    const name = (asked.current = repo.full_name);
-    loadIssueTemplates(name, repo.default_branch).then((list) => setTemplates({ repo: name, list }));
+    const name = repo.full_name;
+    if (!repo.default_branch || asked.current.has(name)) return;
+    asked.current.add(name);
+    void loadIssueTemplates(name, repo.default_branch).then((t) => setTemplates((m) => ({ ...m, [name]: t })));
   };
-  const repoTemplates = !repo.default_branch ? [] : templates?.repo === repo.full_name ? templates.list : undefined;
+  const repoTemplates = repo.default_branch ? templates[repo.full_name] : NO_TEMPLATES;
+  // A half-written issue belongs to the repo it was started in.
+  useEffect(() => setCreating(false), [repo.full_name]);
 
   useEffect(() => {
     let alive = true;
@@ -87,6 +94,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
 
       {creating && (
         <NewWork
+          key={repo.full_name}
           known={[...new Set((items ?? []).flatMap((i) => i.labels))].sort()}
           templates={repoTemplates}
           busy={busy === "work-create"}
@@ -250,8 +258,9 @@ function NewWork({
 }: {
   /** Labels the repo's work items carry now (picked first; a new one is typed). */
   known: string[];
-  /** The repo's issue templates (undefined while they're read): one fills the form, several are offered first. */
-  templates: IssueTemplate[] | undefined;
+  /** The repo's issue templates (undefined while they're read): one fills the form, several (or
+   *  `config.yml`'s links) are offered first. */
+  templates: IssueTemplates | undefined;
   busy: boolean;
   onCreate: (body: { title: string; body: string; labels: string[]; priority: number }) => void;
   onCancel: () => void;
@@ -277,25 +286,42 @@ function NewWork({
       el.setSelectionRange(el.value.length, el.value.length);
     });
   };
+  const options: (IssueTemplate | "blank")[] = templates ? [...templates.templates, ...(templates.blank ? (["blank"] as const) : [])] : [];
+  // GitHub's chooser: more than one way to start, or links elsewhere to show.
+  const chooser = !!templates && (options.length > 1 || templates.links.length > 0);
   useEffect(() => {
-    if (from || touched || !templates) return;
-    if (templates.length === 1) start(templates[0]);
-    else if (templates.length === 0) setFrom("blank");
+    if (from || touched || !templates || chooser) return;
+    start(options[0] ?? "blank");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [templates]);
-  const choosing = !from && !touched && templates !== undefined && templates.length > 1;
+  const choosing = chooser && !from && !touched;
+  const heading = useId();
 
   if (choosing) {
+    const row = "flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-fg/[0.04]";
     return (
-      <div className={`${panel} rise p-2`}>
-        <p className="px-3 pt-2 pb-1.5 text-[12px] text-muted">Start from one of the repo's templates</p>
-        <ul>
-          {[...templates, "blank" as const].map((t) => (
+      <section aria-labelledby={heading} className={`${panel} rise p-2`}>
+        <p id={heading} className="px-3 pt-2 pb-1.5 text-[12px] text-muted">
+          Start from one of the repo's templates
+        </p>
+        <ul aria-labelledby={heading}>
+          {options.map((t, n) => (
             <li key={t === "blank" ? "" : t.path}>
-              <button type="button" onClick={() => start(t)} className="flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-fg/[0.04]">
+              {/* Focus lands on the first choice: the chooser can replace a form that just had it. */}
+              <button type="button" autoFocus={n === 0} onClick={() => start(t)} className={row}>
                 <span className="text-[13px] text-fg">{t === "blank" ? "Blank issue" : t.name}</span>
                 <span className="text-[12px] text-muted">{t === "blank" ? "Start with an empty title and description" : t.about || t.path}</span>
               </button>
+            </li>
+          ))}
+          {templates.links.map((l) => (
+            <li key={l.url}>
+              <a href={l.url} target="_blank" rel="noopener noreferrer" className={row}>
+                <span className="flex items-center gap-1.5 text-[13px] text-fg">
+                  {l.name} <ExternalLink className="size-3.5 text-subtle" strokeWidth={1.5} />
+                </span>
+                {l.about && <span className="text-[12px] text-muted">{l.about}</span>}
+              </a>
             </li>
           ))}
         </ul>
@@ -304,7 +330,7 @@ function NewWork({
             Cancel
           </button>
         </div>
-      </div>
+      </section>
     );
   }
 
@@ -330,9 +356,9 @@ function NewWork({
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
           <FileText className="size-3.5" strokeWidth={1.5} />
           <span title={from.path}>{from.name}</span>
-          {!touched && (
-            <button type="button" onClick={() => (templates && templates.length > 1 ? setFrom(null) : start("blank"))} className="rounded px-1 text-accent hover:underline">
-              {templates && templates.length > 1 ? "Choose another" : "Start blank"}
+          {!touched && (chooser || templates?.blank) && (
+            <button type="button" onClick={() => (chooser ? setFrom(null) : start("blank"))} className="rounded px-1 text-accent hover:underline">
+              {chooser ? "Choose another" : "Start blank"}
             </button>
           )}
         </p>

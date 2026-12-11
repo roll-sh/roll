@@ -96,22 +96,27 @@ export function EditableBody({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [templated, setTemplated] = useState(false);
-  // Whether anything was typed since Edit: a template that arrives after the first keys is dropped.
-  const typed = useRef(false);
+  // Which Edit this is, and whether anything was typed in it: a template fills only the session
+  // that asked for it, before its first keys (a slow read can't land on a later one, or a save).
+  const session = useRef({ n: 0, typed: false, open: false });
   const edit = () => {
     setText(value);
     setError(null);
     setTemplated(false);
     setEditing(true);
-    typed.current = false;
+    const mine = (session.current = { n: session.current.n + 1, typed: false, open: true });
     if (value.trim() || !template) return;
     void template()
       .catch(() => null)
       .then((t) => {
-        if (!t?.trim() || typed.current) return;
+        if (!t?.trim() || session.current !== mine || mine.typed || !mine.open) return;
         setText(t);
         setTemplated(true);
       });
+  };
+  const close = () => {
+    session.current.open = false;
+    setEditing(false);
   };
   if (!editing)
     return (
@@ -129,7 +134,7 @@ export function EditableBody({
       className="space-y-2"
       onSubmit={(e) => {
         e.preventDefault();
-        void attempt(() => onSave(text), setBusy, setError).then((ok) => ok && setEditing(false));
+        void attempt(() => onSave(text), setBusy, setError).then((ok) => ok && close());
       }}
     >
       <textarea
@@ -138,7 +143,7 @@ export function EditableBody({
         aria-label="Description"
         rows={Math.min(20, Math.max(6, text.split("\n").length + 1))}
         onChange={(e) => {
-          typed.current = true;
+          session.current.typed = true;
           setText(e.target.value);
         }}
         className="w-full resize-y rounded-lg border border-line-2 bg-bg px-3 py-2 font-mono text-[12.5px] leading-relaxed text-fg outline-none focus:border-accent/60"
@@ -147,7 +152,7 @@ export function EditableBody({
         <button type="submit" disabled={busy || text === value} className={primary}>
           {busy ? "Saving…" : "Save"}
         </button>
-        <button type="button" onClick={() => setEditing(false)} className={btn}>
+        <button type="button" onClick={close} className={btn}>
           Cancel
         </button>
         <span className="text-[11.5px] text-subtle">{templated ? "Markdown · from the repo's template" : "Markdown"}</span>

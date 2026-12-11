@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fromForm, fromMarkdown, loadIssueTemplates, loadPullRequestTemplate } from "./repo-templates";
+import { fromForm, fromMarkdown, loadIssueTemplates, loadPullRequestTemplate, yaml } from "./repo-templates";
 import type { Tree, TreeEntry } from "./code-api";
 
 const BUG_MD = `---
@@ -67,7 +67,9 @@ describe("issue templates", () => {
     });
     const plain = fromMarkdown("ISSUE_TEMPLATE.md", "## Steps\n");
     expect(plain).toMatchObject({ name: "ISSUE_TEMPLATE", title: "", body: "## Steps\n", labels: [] });
-    expect(fromMarkdown("x.md", "---\nlabels:\n  - one\n  - 'two'\n---\nhi").labels).toEqual(["one", "two"]);
+    expect(fromMarkdown("x.md", "---\nlabels:\n  - one\n  - 'two'\n---\nhi")!.labels).toEqual(["one", "two"]);
+    // In the templates folder GitHub lists a Markdown template only with a name.
+    expect(fromMarkdown(".github/ISSUE_TEMPLATE/notes.md", "## Notes\n", true)).toBeNull();
   });
 
   it("turns an issue form into the sections GitHub writes from it", () => {
@@ -78,27 +80,66 @@ describe("issue templates", () => {
       title: "[Bug]: ",
       labels: ["bug", "triage"],
       body:
-        "### What happened?\n\nA bug happened!\n\n### Version\n\n### Steps\n\n1. Go to\n2. Click\n\n" +
+        "### What happened?\n\nA bug happened!\n\n### Version\n\n<!-- One of: 1.0.2 (Default), 1.0.3 (Edge) -->\n\n### Steps\n\n1. Go to\n2. Click\n\n" +
         "### Code of Conduct\n\n- [ ] I agree to follow this project's Code of Conduct\n",
     });
     expect(fromForm("config.yml", "blank_issues_enabled: false\n")).toBeNull();
     expect(fromForm("bad.yml", "body: [unclosed\n")).toBeNull();
   });
 
+  /** What real templates do that broke the first reader: wrapped values, escapes, comments. */
+  it("reads wrapped values, escapes and comments as YAML does", () => {
+    const form = fromForm(
+      "f.yml",
+      [
+        'name: "\\U0001F41B Bug report"',
+        "description: Please search the open issues",
+        "  before filing a new one.",
+        'title: "[Bug]: " # the prefix',
+        "body: # the fields",
+        "  - type: input",
+        "    attributes:",
+        '      label: "What',
+        '        happened?"',
+        "  - type: dropdown",
+        "    attributes:",
+        "      label: OS",
+        "      options: [Linux,",
+        "        macOS]",
+        "labels: [bug]",
+      ].join("\n"),
+    );
+    expect(form).toEqual({
+      path: "f.yml",
+      name: "🐛 Bug report",
+      about: "Please search the open issues before filing a new one.",
+      title: "[Bug]: ",
+      body: "### What happened?\n\n### OS\n\n<!-- One of: Linux, macOS -->\n",
+      labels: ["bug"],
+    });
+    // A pushed file is anyone's: one long line reads in linear time.
+    const started = performance.now();
+    yaml(`a${" ".repeat(60_000)}b\n`.repeat(20));
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
   it("finds a repo's templates where GitHub looks, and none when there are none", async () => {
     const files: Record<string, string> = {
       ".github/ISSUE_TEMPLATE/b_feature.md": "---\nname: Feature\n---\nIdea",
       ".github/ISSUE_TEMPLATE/a_bug.yml": BUG_FORM,
-      ".github/ISSUE_TEMPLATE/config.yml": "blank_issues_enabled: true\n",
+      ".github/ISSUE_TEMPLATE/config.yml":
+        "blank_issues_enabled: false\ncontact_links:\n  - name: Ask a question\n    url: https://example.com/discussions\n    about: Questions go here\n  - name: Bad\n    url: javascript:alert(1)\n",
     };
-    const read = fake(files);
-    const found = await loadIssueTemplates("o/r", "main", read);
-    expect(found.map((t) => t.name)).toEqual(["Bug Report", "Feature"]);
+    const found = await loadIssueTemplates("o/r", "main", fake(files));
+    expect(found.templates.map((t) => t.name)).toEqual(["Bug Report", "Feature"]);
+    expect(found.blank).toBe(false);
+    expect(found.links).toEqual([{ name: "Ask a question", url: "https://example.com/discussions", about: "Questions go here" }]);
 
     const single = await loadIssueTemplates("o/r", "main", fake({ "docs/issue_template.md": "Steps:" }));
-    expect(single.map((t) => [t.path, t.body])).toEqual([["docs/issue_template.md", "Steps:"]]);
+    expect(single.templates.map((t) => [t.path, t.body])).toEqual([["docs/issue_template.md", "Steps:"]]);
+    expect(single.blank).toBe(true);
 
-    expect(await loadIssueTemplates("o/r", "main", fake({ "README.md": "hi" }))).toEqual([]);
+    expect(await loadIssueTemplates("o/r", "main", fake({ "README.md": "hi" }))).toEqual({ templates: [], blank: true, links: [] });
 
     expect(await loadPullRequestTemplate("o/r", "main", fake({ ".github/PULL_REQUEST_TEMPLATE.md": "## Summary" }))).toBe("## Summary");
     expect(await loadPullRequestTemplate("o/r", "main", fake({ "pull_request_template.md": "Why:" }))).toBe("Why:");
