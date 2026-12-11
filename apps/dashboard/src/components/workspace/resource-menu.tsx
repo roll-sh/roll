@@ -1,6 +1,7 @@
 import { MoreHorizontal } from "lucide-react";
 import { KIND_LABEL, type ResourceView } from "@/lib/workspace-resources";
 import { useSession } from "@/lib/accounts-session";
+import { noticeFailed } from "@/lib/notice";
 import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
@@ -27,7 +28,7 @@ export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove?
       </MenuTrigger>
       <MenuPopup align="end" className="w-60">
         {pinnable && (
-          <MenuItem onClick={() => void (pinned ? unpin(view.kind, view.ref) : pin(view.kind, view.ref)).catch(() => {})}>
+          <MenuItem onClick={() => void (pinned ? unpin(view.kind, view.ref) : pin(view.kind, view.ref)).catch((e) => noticeFailed(`Couldn't ${pinned ? "unpin" : "pin"} ${view.name}`, e))}>
             <span className="leading-tight">
               {pinned ? "Unpin from your view" : "Pin to your view"}
               <span className="block text-[11px] text-subtle">{pinned ? "It stays on the organisation's canvas" : "A shortcut in your own; it stays the organisation's"}</span>
