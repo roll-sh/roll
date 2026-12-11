@@ -824,11 +824,22 @@ pub struct KeyLimits {
     /// day. Set on a member's keys ([`GatewayPlan::member_limits`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub per_person: bool,
+    /// With `per_person`, whose day `daily_tokens` is when it isn't the key's maker's: a bot's key
+    /// for the turns a member asks it (docs/code/bots.md §6.1) counts in that member's day,
+    /// together with their own keys, while its usage stays the bot's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
 }
 
 impl KeyLimits {
     pub fn is_none(&self) -> bool {
-        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none() && !self.per_person
+        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none() && !self.per_person && self.person.is_none()
+    }
+
+    /// Whose day `daily_tokens` is counted in across keys, made by `maker`: `None` when it's the
+    /// key's own.
+    pub fn budget_person<'a>(&'a self, maker: Option<&'a str>) -> Option<&'a str> {
+        self.per_person.then(|| self.person.as_deref().or(maker)).flatten()
     }
 
     /// A member's key's limits from the members' limits: a daily budget is the person's.
@@ -850,6 +861,9 @@ impl KeyLimits {
         self.models.dedup();
         if self.daily_tokens == Some(0) {
             return Err("a daily token budget is at least 1".into());
+        }
+        if self.person.as_ref().is_some_and(|p| p.is_empty() || p.len() > gateway_limits::USER_ID || p.chars().any(|c| c.is_control() || c.is_whitespace())) {
+            return Err("a key's person is a roll user id".into());
         }
         Ok(self)
     }
@@ -1276,6 +1290,26 @@ pub struct IssuedClient {
     pub key_hash: Option<String>,
 }
 
+/// `bot.start`'s model gateway (docs/code/bots.md §6.1, `gateway`): the turn's provider goes
+/// through the owner's gateway as an endpoint of the `gateway` kind for this turn only, with the
+/// bot's own client key on this home (`client`, sealed to it like a member's endpoint key,
+/// `roll-endpoint:roll-gateway`). The relay sends `sealed` once, when it issues the key; the home
+/// keeps it, and later turns name `client` alone. `Debug` never prints the box.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotGateway {
+    pub base_url: String,
+    /// The bot's client on the gateway (`gwc_…`).
+    pub client: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<SealedSecret>,
+}
+
+impl std::fmt::Debug for BotGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotGateway").field("base_url", &self.base_url).field("client", &self.client).finish_non_exhaustive()
+    }
+}
+
 /// A way the owner's machines reach the gateway: a URL the host listens on (`http://<a listen
 /// address or a name for it>:<port>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1358,7 +1392,7 @@ impl GatewayPlan {
             return Err(format!("at most {} machines use one gateway", gateway_limits::CLIENTS));
         }
         // Whose a daily budget is, is each member key's own (`KeyLimits::for_member`).
-        self.member_limits = KeyLimits { per_person: false, ..self.member_limits }.check()?;
+        self.member_limits = KeyLimits { per_person: false, person: None, ..self.member_limits }.check()?;
         Ok(self)
     }
 

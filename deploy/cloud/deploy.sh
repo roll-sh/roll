@@ -419,6 +419,16 @@ fleet_nodes() {
     jq -r --argjson t "$json" '(map({(.[0]): .[1]}) | add) as $i | $t[] | "\($i[.[0]]) \(.[1])"' | sort
 }
 
+# How many of the node service's running tasks ECS doesn't count HEALTHY (a node failing its health
+# checks, or one still starting).
+sick_nodes() {
+  local tasks
+  tasks=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --query 'taskArns' --output text)
+  [ -n "$tasks" ] && [ "$tasks" != None ] || { echo 0; return; }
+  # shellcheck disable=SC2086 # one ARN per word
+  aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query "length(tasks[?healthStatus!='HEALTHY'])" --output text
+}
+
 # Node $1's report for component $2 (rolld, dashboard), or {}.
 node_report() { aws s3 cp --only-show-errors "s3://$BUCKET/fleet/nodes/$1/$2.json" - 2>/dev/null || echo '{}'; }
 
@@ -947,6 +957,13 @@ cmd_deploy() {
       [ "$(jq -r '.runningCount' <<<"$s")" -ge "$(jq -r '.desiredCount' <<<"$s")" ] ||
         current="$SERVICE is starting nodes: $(jq -r '"\(.runningCount) of \(.desiredCount) running"' <<<"$s")"
     fi
+    # Every node healthy to ECS, read now (CloudWatch's alarms trail a node going bad by minutes):
+    # e0efe7dee's canary started beside a node already failing its health checks (2026-12-11).
+    if [ -z "$current" ]; then
+      local sick
+      sick=$(sick_nodes)
+      [ "$sick" = 0 ] || current="$sick node(s) of $SERVICE not healthy to ECS"
+    fi
     # A stack update rolls the service itself: never beside one (31692c858's swap and rollback
     # ran into one on 2026-12-10). Pause deploys for an update all the same (README, "Stack updates").
     if [ -z "$current" ]; then
@@ -1317,8 +1334,14 @@ crashes() {
   ids=$(jq -r '[.events[].message | fromjson | .detail.taskArn | split("/")[-1]] | unique | .[-3:][]' <<<"$events")
   for id in $ids; do
     echo "  last lines of $id:"
-    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 200 --output json 2>/dev/null |
-      jq -r '[.events[].message | select(startswith("{") | not)] | .[-8:][] | "    \(.[0:300])"' || echo "    (no log stream)"
+    # The nodes log JSON (ROLL_LOG_FORMAT=json): their events, without the access lines and EMF
+    # metrics (`route`, `_aws`). Dropping every `{` line printed nothing at all (2026-12-11). The
+    # last NODE_LOG_LINES (60) of the newest 10,000 lines: access lines are most of them, and 12
+    # showed only a node's last three minutes, not what took it down.
+    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 10000 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_LINES:-60}" '[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
+          | "\(.timestamp // "") \(.level // "") \(.target // ""): \(.msg // .message // "") \(del(.timestamp, .level, .target, .msg, .message) | if length > 0 then tojson else "" end)")
+          else . end] | .[-$n:][] | "    \(.[0:400])"' || echo "    (no log stream)"
   done
 }
 

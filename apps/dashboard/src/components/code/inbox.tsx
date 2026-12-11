@@ -1,0 +1,192 @@
+import { Check, CircleDot, GitPullRequest } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link } from "@/components/link";
+import { codeApi, type InboxItem } from "@/lib/code-api";
+import { useReviewAsks } from "@/lib/home-waiting";
+import { refreshInboxCount } from "@/lib/inbox-count";
+import { CodeShell } from "./shell";
+import { ago, btn, Connecting, ErrorNote } from "../ui";
+
+const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
+
+// The comment that wrote the row, when one did: its page lands on it.
+const href = (i: InboxItem) => `/${i.repo}/${i.subject.kind === "work" ? "work" : "changes"}/${i.subject.number}${i.comment ? `#${i.comment}` : ""}`;
+
+/** Why it's here, in the words a row reads. */
+function why(i: InboxItem) {
+  const who = i.actor.kind === "bot" ? `@${i.actor.handle || "a bot"}` : i.actor.name || i.actor.user;
+  if (i.reason === "landed") return "Your pull request landed";
+  if (i.reason === "closed") return "Your pull request was closed";
+  if (i.reason === "failed") return "A check failed on your pull request";
+  if (i.reason === "mention") return `${who} mentioned you`;
+  if (i.reason === "assigned") return `${who} assigned it to you`;
+  return `${who} replied`;
+}
+
+/**
+ * The signed-in person's inbox (GitHub's Notifications, Linear's Inbox): the pull requests waiting
+ * on their review first, then every pull request and issue where they were mentioned, answered or
+ * given an issue, newest first. Opening one marks it read; Done takes it away until something new
+ * happens there.
+ */
+export function CodeInbox() {
+  const asks = useReviewAsks();
+  const [items, setItems] = useState<InboxItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  const [more, setMore] = useState(false);
+  const PAGE = 50;
+
+  useEffect(() => {
+    let live = true;
+    setItems(null);
+    codeApi.inbox({ all: done, limit: PAGE }).then(
+      (list) => live && (setItems(done ? list.filter((i) => i.done) : list), setMore(list.length === PAGE), setError(null)),
+      (e) => live && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [done]);
+
+  const older = async () => {
+    const last = items?.[items.length - 1];
+    if (!last) return;
+    try {
+      const list = await codeApi.inbox({ all: done, before: last.cursor, limit: PAGE });
+      setItems((cur) => [...(cur ?? []), ...(done ? list.filter((i) => i.done) : list)]);
+      setMore(list.length === PAGE);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  /** Marks rows as the server will have them, then tells it (and the sidebar's count). */
+  const mark = async (kind: "read" | "done", ids?: string[]) => {
+    const hit = (i: InboxItem) => !ids || ids.includes(i.id);
+    setItems((cur) => cur && (kind === "done" && !done ? cur.filter((i) => !hit(i)) : cur.map((i) => (hit(i) ? { ...i, read: true } : i))));
+    try {
+      await (kind === "read" ? codeApi.inboxRead(ids) : codeApi.inboxDone(ids));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    refreshInboxCount();
+  };
+
+  const unread = items?.filter((i) => !i.read).length ?? 0;
+  return (
+    <CodeShell crumb="Inbox">
+      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold tracking-[-0.04em]">Inbox</h1>
+          <p className="mt-1 text-[13px] text-muted">Reviews asked of you, mentions, replies and issues given to you, across your repositories.</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {!done && unread > 0 && (
+            <button type="button" onClick={() => void mark("read")} className={btn}>
+              Mark all read
+            </button>
+          )}
+          <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Show">
+            {(
+              [
+                ["Inbox", false],
+                ["Done", true],
+              ] as const
+            ).map(([label, d]) => (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={done === d}
+                onClick={() => setDone(d)}
+                className={`h-6 rounded-md px-2 text-[11.5px] transition-colors duration-150 ${done === d ? "bg-raised text-fg inset-shadow-highlight" : "text-muted hover:text-fg"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <ErrorNote error={error} />
+
+      {!done && asks.length > 0 && (
+        <section aria-label="Waiting on your review" className={`${sheet} mt-6`}>
+          <h2 className="px-4 pt-3 pb-1 text-[12px] font-medium text-muted">Waiting on your review</h2>
+          <ul>
+            {asks.map((a) => (
+              <li key={a.change}>
+                <Link href={`/${a.repo}/changes/${a.number}`} className="flex items-center gap-3 px-4 py-2 transition-colors hover:bg-fg/[0.03]">
+                  <GitPullRequest className="size-4 shrink-0 text-accent" strokeWidth={1.5} />
+                  <span className="min-w-0 flex-1 truncate text-[13px] text-fg">
+                    <span className="font-mono text-[12px] text-muted">
+                      {a.repo}#{a.number}
+                    </span>{" "}
+                    {a.title}
+                  </span>
+                  {a.required && <span className="text-[11.5px] text-muted">required</span>}
+                  <span className="shrink-0 text-[11.5px] text-subtle">{ago(a.requested_at)}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {items === null && !error ? (
+        <div className="mt-6">
+          <Connecting shape="lines" rows={3} label="Loading your inbox…" />
+        </div>
+      ) : items && items.length === 0 ? (
+        <p className="mt-10 text-center text-[13px] text-subtle">
+          {done ? "Nothing marked done yet." : "Nothing new. Mentions, replies and issues given to you show up here."}
+        </p>
+      ) : (
+        items && (
+          <ul className={`${sheet} mt-6 divide-y divide-line`}>
+            {items.map((i) => {
+              const Icon = i.subject.kind === "work" ? CircleDot : GitPullRequest;
+              return (
+                <li key={i.id} className="group flex items-center gap-3 px-4 py-2.5">
+                  <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${i.read ? "bg-transparent" : "bg-accent"}`} />
+                  <Icon className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
+                  <Link href={href(i)} onClick={() => !i.read && void mark("read", [i.id])} className="min-w-0 flex-1">
+                    <span className={`block truncate text-[13px] ${i.read ? "text-muted" : "font-medium text-fg"}`}>
+                      <span className="font-mono text-[12px] font-normal text-muted">
+                        {i.repo}#{i.subject.number}
+                      </span>{" "}
+                      {i.subject.title}
+                    </span>
+                    <span className="block truncate text-[12px] text-subtle">
+                      {why(i)}
+                      {!i.read && <span className="sr-only"> (unread)</span>}
+                    </span>
+                  </Link>
+                  <span className="shrink-0 text-[11.5px] text-subtle">{ago(i.updated_at)}</span>
+                  {!i.done && (
+                    <button
+                      type="button"
+                      onClick={() => void mark("done", [i.id])}
+                      aria-label={`Done: ${i.repo}#${i.subject.number}`}
+                      title="Done"
+                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
+                    >
+                      <Check className="size-3.5" strokeWidth={1.5} />
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )
+      )}
+      {more && items && items.length > 0 && (
+        <div className="mt-3 flex justify-center">
+          <button type="button" onClick={() => void older()} className={btn}>
+            Older
+          </button>
+        </div>
+      )}
+    </CodeShell>
+  );
+}

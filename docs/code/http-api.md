@@ -740,6 +740,19 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
+GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+      comment: string | null}]
+      a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
+      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; an issue
+      assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
+      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
+      the last row's `cursor` (the next page); `all=true` keeps done rows. Only rows in repos the caller
+      reads now; anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/read {ids?: string[]} · /done {ids?: string[]} → 204    the caller's rows (all of them without
+      `ids`, at most 200 named); done marks read too and leaves the list until something new happens there; ids that
+      aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
@@ -995,7 +1008,11 @@ that person could (docs/code/bots.md §4.4: "a bot's turn" below).
 
 ```
 Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
+            | {kind: "role", role, id /* the machine with it now, or null */, label /* "The Management machine (ada-mbp)" */}
 HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size? /* one of the server's sandbox sizes; none: its first */}
+            | {kind: "role", role /* a machine role (docs/code/agents.md, "Roles"): each turn runs on the machine with it then */}
+            A bot made with no home gets {kind: "role", role: "management"} when one of the owner's machines has that role;
+            GET …/bots/options lists that home first.
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
 BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
                goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
@@ -1698,18 +1715,25 @@ POST /v1/code/agents/{owner}/login/deny {user_code} → 204
 GET    /v1/code/agents/{owner}/machines → [Machine]   oldest first; owner's tokens (agents too), else 404
 POST   /v1/code/agents/{owner}/machines {name?} → 201 {machine: Machine, token /* rlm_…, shown once */}
        ("Add machine", sandboxes); 422 past 200 machines
-PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?} → Machine
-       renames it or changes how it shows (Machine.appearance): at least one key, each one there
-       changes that field; `color` is an IdentityColor (slate | violet | purple | pink | rose |
-       teal | cyan | green), `kind` a MachineKind (laptop | desktop | server | cloud | container),
-       `null` clears either (the dashboard then makes a colour from the id, a kind from the OS);
-       none of the three, an empty name or an unknown colour or kind → 400
+PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?, role?, tags?, temporary?} → Machine
+       renames it, changes how it shows (Machine.appearance) or marks it (docs/code/agents.md, "Roles"):
+       at least one key, each one there changes that field; `color` is a MachineColor (blue | sky |
+       teal | green | lime | yellow | red | pink | violet | slate; the old cyan, rose and purple read
+       as sky, red and violet), `kind` a MachineKind (laptop | desktop | server | cloud | container),
+       `role` management | gateway | development | checks | temporary or 1 to 32 characters of the
+       owner's own on one line, `tags` up to 16 of up to 32 characters (trimmed, each once in any
+       case), `temporary` a MachineLifetime ({idle_hours: 1…8784} | {at: ms in the future}); `null`
+       clears any (the dashboard then makes a colour from the id, a kind from the OS; `temporary:
+       null` is Keep). None of them, an empty name or an unknown colour, kind, role, tag or lifetime
+       → 400; changing the lifetime of a machine that already expired → 409
 DELETE /v1/code/agents/{owner}/machines/{machine} → 204: the token stops working, the live link closes now
        (close code 4401), the machine's mirrored records are dropped, and streams get machine_removed.
        POST, PATCH and DELETE need Code::manages: 401 anonymous, 403 agent tokens and other owners.
 
 Machine = {id, name, online: bool /* its link is up */, info?: MachineInfo /* from its last hello */,
-           sandbox?: SandboxInfo, created_at, last_seen?}
+           sandbox?: SandboxInfo, appearance: {color?, kind?, role?, tags?},
+           temporary?: {lifetime: MachineLifetime, expires_at /* ms */, waiting? /* why it hasn't gone: "it hosts
+           the model gateway", "a thread is running on it" */}, created_at, last_seen?}
            A name is trimmed, one line, 1–64 characters.
 
 GET /v1/code/agents/{owner}/state?threads=thr_a,thr_b → State {cursor, machines: [Machine], entities: [Mirrored]}
@@ -2039,7 +2063,8 @@ GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest fir
        Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
-       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
+       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */,
+       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
