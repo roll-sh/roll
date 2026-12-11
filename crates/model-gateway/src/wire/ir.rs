@@ -77,10 +77,13 @@ pub(crate) enum Sig {
     /// A Gemini part's `thoughtSignature`. With no thinking text it's a carrier: the signature of
     /// the part after it (a function call, a text) or, at the end of a turn, the part before.
     Gemini(String),
+    /// A Devin turn's thinking signature: `<type>:<the bytes, base64>` (its fields 12 and 18).
+    Devin(String),
 }
 
 const SIG_OPENAI: &str = "roll-oai:";
 pub(crate) const SIG_GEMINI: &str = "roll-gem:";
+pub(crate) const SIG_DEVIN: &str = "roll-dvn:";
 const SIG_ANTHROPIC: &str = "roll-ant:";
 const SIG_REDACTED: &str = "roll-ant-r:";
 
@@ -89,6 +92,9 @@ impl Sig {
     pub fn from_anthropic(sig: &str) -> Sig {
         if let Some(g) = sig.strip_prefix(SIG_GEMINI) {
             return if g.is_empty() { Sig::None } else { Sig::Gemini(g.to_string()) };
+        }
+        if let Some(d) = sig.strip_prefix(SIG_DEVIN) {
+            return if d.is_empty() { Sig::None } else { Sig::Devin(d.to_string()) };
         }
         match sig.strip_prefix(SIG_OPENAI) {
             Some(rest) => match rest.split_once(':') {
@@ -107,6 +113,7 @@ impl Sig {
             Sig::Anthropic(s) => s.clone(),
             Sig::OpenAi { id, encrypted } => format!("{SIG_OPENAI}{}:{encrypted}", id.as_deref().unwrap_or("")),
             Sig::Gemini(s) => format!("{SIG_GEMINI}{s}"),
+            Sig::Devin(s) => format!("{SIG_DEVIN}{s}"),
         }
     }
 
@@ -119,6 +126,8 @@ impl Sig {
                     Sig::Redacted(s.to_string())
                 } else if let Some(s) = e.strip_prefix(SIG_GEMINI) {
                     if s.is_empty() { Sig::None } else { Sig::Gemini(s.to_string()) }
+                } else if let Some(s) = e.strip_prefix(SIG_DEVIN) {
+                    if s.is_empty() { Sig::None } else { Sig::Devin(s.to_string()) }
                 } else if let Some(s) = e.strip_prefix(SIG_ANTHROPIC) {
                     Sig::Anthropic(s.to_string())
                 } else {
@@ -136,6 +145,7 @@ impl Sig {
             Sig::Redacted(s) => Some(format!("{SIG_REDACTED}{s}")),
             Sig::OpenAi { encrypted, .. } => Some(encrypted.clone()),
             Sig::Gemini(s) => Some(format!("{SIG_GEMINI}{s}")),
+            Sig::Devin(s) => Some(format!("{SIG_DEVIN}{s}")),
         }
     }
 }

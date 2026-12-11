@@ -584,3 +584,198 @@ async fn a_refused_renewal_signs_the_account_out() {
     assert!(g.gw.remove_account(&a.id).unwrap());
     assert!(g.gw.accounts().is_empty());
 }
+
+/// Antigravity's sign-in mock: Google's token endpoint on the IDE's client (`code-<n>` is account
+/// n, a refresh gives `aa-<n>-r`), the user, and Code Assist making the project as the IDE asks.
+/// `answer` serves the generate calls.
+fn antigravity(answer: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> impl Fn(&Seen) -> Response + Send + Sync {
+    move |s| match path(s) {
+        "/token" => {
+            let f = form(s);
+            assert!(f["client_id"].starts_with("1071006060591-"), "the IDE's client");
+            assert!(f.contains_key("client_secret"));
+            match f.get("grant_type").map(String::as_str) {
+                Some("authorization_code") => {
+                    let n = f["code"].trim_start_matches("code-").to_string();
+                    json(200, json!({ "access_token": format!("aa-{n}"), "refresh_token": format!("ar-{n}"), "expires_in": 3599 }))
+                }
+                Some("refresh_token") => json(200, json!({ "access_token": format!("{}-r", f["refresh_token"].replace("ar-", "aa-")), "expires_in": 3599 })),
+                _ => json(400, json!({ "error": "invalid_grant" })),
+            }
+        }
+        "/oauth2/v2/userinfo" => {
+            let n = bearer(s).trim_start_matches("aa-").to_string();
+            json(200, json!({ "id": format!("g-{n}"), "email": format!("ag{n}@example.com") }))
+        }
+        "/v1internal:loadCodeAssist" => {
+            assert!(s.header("user-agent").unwrap().starts_with("antigravity/hub/"), "as the IDE");
+            let b = s.json();
+            assert_eq!((b["metadata"]["ideType"].as_str(), b["mode"].as_str()), (Some("ANTIGRAVITY"), Some("FULL_ELIGIBILITY_CHECK")));
+            json(200, json!({ "allowedTiers": [{ "id": "free-tier", "isDefault": true }], "currentTier": { "id": "free-tier", "name": "Antigravity free" } }))
+        }
+        "/v1internal:onboardUser" => {
+            assert_eq!(s.json()["tierId"], "free-tier");
+            let n = bearer(s).trim_start_matches("aa-").to_string();
+            json(200, json!({ "done": true, "response": { "cloudaicompanionProject": { "id": format!("proj-{n}") } } }))
+        }
+        _ => answer(s),
+    }
+}
+
+async fn sign_antigravity(gw: &Gateway, code: &str) -> GatewaySigninStatus {
+    let s = gw.signin_start(P::Antigravity, None).await.unwrap();
+    assert_eq!(s.flow, SigninFlow::Browser);
+    let q: HashMap<String, String> = url::Url::parse(&s.url).unwrap().query_pairs().into_owned().collect();
+    assert!(q["client_id"].starts_with("1071006060591-") && q["scope"].contains("auth/aicode"), "the IDE's sign-in");
+    gw.signin_finish(&s.id, &Secret::new(format!("http://localhost:51121/oauth-callback?code={code}&state={}", q["state"]))).await.unwrap()
+}
+
+/// Antigravity, as the IDE (at the owner's request): the IDE's Google sign-in and project, its
+/// user agent and envelope on every request (Gemini's API inside), two accounts with a 429 moving
+/// the request to the other, and renewal on the IDE's client.
+#[tokio::test]
+async fn antigravity_signs_in_as_the_ide_and_moves_past_a_429() {
+    let mock = Mock::start(antigravity(|s| match (path(s), bearer(s).as_str()) {
+        ("/v1internal:streamGenerateContent", "aa-1") => json(429, json!({ "error": { "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [{ "retryDelay": "60s" }] } })),
+        ("/v1internal:streamGenerateContent", _) => {
+            let chunk = |v: Value| format!("data: {}\n\n", json!({ "response": v }));
+            sse(&[chunk(json!({ "candidates": [{ "content": { "role": "model", "parts": [{ "text": "hello" }] }, "finishReason": "STOP" }], "usageMetadata": { "promptTokenCount": 4, "candidatesTokenCount": 1 } }))])
+        }
+        _ => status(404),
+    }))
+    .await;
+    let g = gateway(P::Antigravity, &mock).await;
+    assert_eq!(sign_antigravity(&g.gw, "code-1").await.state, SigninState::Done);
+    assert_eq!(sign_antigravity(&g.gw, "code-2").await.state, SigninState::Done);
+    let accounts = g.gw.accounts();
+    assert_eq!(accounts.len(), 2);
+    assert!(accounts.iter().all(|a| a.label.as_deref() == Some("Antigravity free")));
+
+    for _ in 0..2 {
+        let r = g.post("/v1/messages", &messages("claude-sonnet-4-6", true)).await;
+        assert_eq!(r.status(), 200);
+        let text = r.text().await.unwrap();
+        assert!(text.contains("hello") && text.contains("message_stop"), "{text}");
+    }
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1internal:streamGenerateContent").unwrap();
+    assert!(sent.header("user-agent").unwrap().starts_with("antigravity/hub/2.37.0 (aidev_client;"), "the IDE's user agent");
+    let b = sent.json();
+    assert_eq!((b["userAgent"].as_str(), b["requestType"].as_str(), b["model"].as_str()), (Some("antigravity"), Some("agent"), Some("claude-sonnet-4-6")));
+    assert_eq!(b["project"], "proj-2");
+    assert!(b["requestId"].as_str().unwrap().starts_with("agent/"));
+    assert_eq!(b["request"]["sessionId"], b["request"]["labels"]["cascade_id"]);
+    assert_eq!(b["request"]["contents"][0]["parts"][0]["text"], "hi");
+    let first = g.gw.accounts().into_iter().find(|a| a.email.as_deref() == Some("ag1@example.com")).unwrap();
+    assert_eq!(first.state, AccountState::Cooling);
+
+    // Renewal on the IDE's client.
+    g.gw.sweep_accounts_for_tests(Duration::from_secs(7200)).await;
+    assert_eq!(g.post("/v1/messages", &messages("claude-sonnet-4-6", true)).await.status(), 200);
+    assert_eq!(bearer(&mock.seen().into_iter().rfind(|s| path(s) == "/v1internal:streamGenerateContent").unwrap()), "aa-2-r");
+}
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// A protobuf message of length-delimited `fields` and varint `numbers`.
+fn pb(fields: &[(u64, &[u8])], numbers: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (f, b) in fields {
+        varint(&mut out, (f << 3) | 2);
+        varint(&mut out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+    for (f, v) in numbers {
+        varint(&mut out, f << 3);
+        varint(&mut out, *v);
+    }
+    out
+}
+
+fn connect(flag: u8, m: &[u8]) -> Vec<u8> {
+    let mut out = vec![flag];
+    out.extend_from_slice(&(m.len() as u32).to_be_bytes());
+    out.extend_from_slice(m);
+    out
+}
+
+/// Devin, as `devin-cli` (at the owner's request): the CLI's sign-in with its code pasted back,
+/// the session token as its Connect-RPC auth with no user agent and a Sentry trace, the request
+/// carrying `devin-cli`'s metadata, an out-of-credits trailer moving the request to the next
+/// account, and an answer's frames read back as Messages and as a Chat stream.
+#[tokio::test]
+async fn devin_signs_in_as_devin_cli_and_a_rate_limit_moves_on() {
+    let mock = Mock::start(|s| match path(s) {
+        "/auth/cli/token" => {
+            let b = s.json();
+            assert!(b["code_verifier"].as_str().is_some_and(|v| !v.is_empty()));
+            let n = b["code"].as_str().unwrap().trim_start_matches("code-").to_string();
+            json(200, json!({ "token": format!("eyJ-{n}") }))
+        }
+        "/v3/self" => {
+            let n = bearer(s).trim_start_matches("devin-session-token$eyJ-").to_string();
+            json(200, json!({ "user_name": format!("dev{n}"), "user_id": format!("u-{n}"), "org_id": "o" }))
+        }
+        "/exa.api_server_pb.ApiServerService/GetChatMessage" => {
+            let auth = s.header("authorization").unwrap_or_default().to_string();
+            if auth.contains("eyJ-1") {
+                let err = br#"{"error":{"code":"resource_exhausted","message":"out of credits"}}"#;
+                return bytes(200, "application/connect+proto", connect(2, err));
+            }
+            let mut body = connect(0, &pb(&[(3, b"hel")], &[]));
+            body.extend(connect(0, &pb(&[(3, b"lo")], &[(5, 2)])));
+            body.extend(connect(0, &pb(&[(7, &pb(&[], &[(2, 6), (3, 2)]))], &[])));
+            body.extend(connect(2, b"{}"));
+            bytes(200, "application/connect+proto", body)
+        }
+        _ => status(404),
+    })
+    .await;
+    let g = gateway(P::Devin, &mock).await;
+    for n in ["1", "2"] {
+        let s = g.gw.signin_start(P::Devin, None).await.unwrap();
+        let q: HashMap<String, String> = url::Url::parse(&s.url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!((q["cli_pkce_marker"].as_str(), q["code_challenge_method"].as_str()), ("1", "S256"));
+        // The page shows a code; it's pasted back as it is.
+        let done = g.gw.signin_finish(&s.id, &Secret::new(format!("code-{n}"))).await.unwrap();
+        assert_eq!(done.state, SigninState::Done, "{done:?}");
+    }
+    let accounts = g.gw.accounts();
+    assert_eq!(accounts.iter().filter_map(|a| a.label.clone()).collect::<std::collections::BTreeSet<_>>(), ["dev1".to_string(), "dev2".to_string()].into());
+
+    for _ in 0..2 {
+        let r = g.post("/v1/messages", &messages("swe-2-high", false)).await;
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["content"][0]["text"], "hello", "{v}");
+        assert_eq!((v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()), (Some(6), Some(2)));
+    }
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/exa.api_server_pb.ApiServerService/GetChatMessage").unwrap();
+    assert_eq!(sent.header("authorization"), Some("Basic devin-session-token$eyJ-2-devin-session-token$eyJ-2"));
+    assert_eq!(sent.header("content-type"), Some("application/connect+proto"));
+    assert!(sent.header("user-agent").is_none(), "devin-cli sends none");
+    assert!(sent.header("sentry-trace").is_some_and(|t| t.len() == 32 + 1 + 16 + 2));
+    let body = &sent.body[..];
+    assert_eq!(body[0], 0);
+    assert_eq!(u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize, body.len() - 5);
+    let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+    assert!(has(b"chisel") && has(b"3000.10.21") && has(b"swe-2-high") && has(b"devin-session-token$eyJ-2"), "devin-cli's metadata and the model");
+    let one = g.gw.accounts().into_iter().find(|a| a.label.as_deref() == Some("dev1")).unwrap();
+    assert_eq!(one.state, AccountState::Cooling, "out of credits cools that account");
+
+    // A Chat client's stream.
+    let chat = json!({ "model": "devin/swe-2-high", "stream": true, "messages": [{ "role": "user", "content": "hi" }] });
+    let r = g.post("/v1/chat/completions", &chat).await;
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("hel") && text.contains("lo") && text.contains(r#""finish_reason":"stop""#) && text.trim_end().ends_with("[DONE]"), "{text}");
+
+    // No renewal: the session token doesn't expire.
+    g.gw.sweep_accounts_for_tests(Duration::from_secs(4_000_000_000)).await;
+    assert!(g.gw.accounts().iter().all(|a| a.state != AccountState::SignedOut));
+}

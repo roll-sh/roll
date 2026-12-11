@@ -15,8 +15,8 @@ and inside roll:
   OpenAI Responses (Codex) and OpenAI Chat Completions (most ACP agents).
 - **Upstreams.** It sends requests to Anthropic, OpenAI, Azure OpenAI, Amazon Bedrock, Google Vertex
   AI, OpenRouter, or any Anthropic- or OpenAI-compatible base URL. It also uses the owner's own plan
-  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, and Gemini through a
-  Google account's Code Assist; "Subscriptions").
+  sign-ins (Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta, Gemini through a
+  Google account's Code Assist, Antigravity and Devin; "Subscriptions").
 - **Translation.** Where an upstream speaks another API, it translates the request, the response and
   the stream.
 - **Routing.**
@@ -44,6 +44,11 @@ These are the user's and roll's rules, not settings:
 - **No disguised clients.** Requests go out as `roll-gateway/<version>`, followed by the client's
   own user agent. The gateway never presents a request as Claude Code or Codex, the "cloaking"
   CLIProxyAPI does by default.
+  - **The one exception: Antigravity and Devin** (the owner's request). Neither works as anything
+    but its own client, so those two subscriptions go out as the Antigravity IDE and as
+    `devin-cli`, as CLIProxyAPI sends them. Every faked value is in
+    `model-gateway/src/subscription/disguise.rs`, one block per provider, to update when those
+    clients change version. No other provider, and nothing else, is presented as another client.
 - **No working around rate limits with keys.** A 429 cools that upstream down for its
   `retry-after`, and only an upstream of another provider may take over. The gateway never tries
   another API key of the same provider to get around that provider's limits (OpenAI's Terms: no
@@ -343,8 +348,9 @@ ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI
   - **Device.** The gateway polls the provider until the person approves (honouring its interval
     and `slow_down`), then keeps the account. `gateway.signin.status {id}` says `waiting`, `done`,
     `failed` or `expired`.
-  - **Browser** (Claude, Gemini CLI, and Codex's other flow). The person pastes back the address
-    their browser was sent to, or the `code#state` the page shows. It is sealed to the host with
+  - **Browser** (Claude, Gemini CLI, Antigravity, Devin, and Codex's other flow). The person
+    pastes back the address their browser was sent to, or the `code#state` (Devin: the code) the
+    page shows. It is sealed to the host with
     `roll-gateway-signin:<id>` (`signin_context`, `gatewaySigninContext`). `gateway.signin.finish`
     checks its state against the sign-in's and exchanges the PKCE code.
   - **Limits.** At most 16 sign-ins wait at once. A device sign-in waits until its code expires (at
@@ -390,6 +396,8 @@ ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI
     (Gemini CLI's `GeminiCLI/<version>/<model>` too), SDK headers (the Node SDK's
     `X-Goog-Api-Client`), editor and integration ids, device profiles, system prompts.
   - A provider that refuses an honest request refuses it.
+  - **Except Antigravity and Devin** (Limits): their requests carry the IDE's and `devin-cli`'s
+    identity from `subscription/disguise.rs` and nothing else does.
 - **Testing** (`gateway.test`). A subscription is never asked to generate (that spends the plan).
   It's ready when one of its accounts is.
 
@@ -406,8 +414,8 @@ one leaves the others serving (`Accounts`, the same code for all of them).
 | `xai` (`internal/auth/xai`) | `xai` | Discovery, then device | Refresh token at the discovered endpoint | `api.x.ai/v1` | Responses, Chat | Yes |
 | `meta` (`internal/auth/meta`) | `meta` | Device, then a key Meta mints | None (the key doesn't expire) | The base URL Meta names (under `meta.ai`) | Responses | Yes |
 | `gemini-cli` (the plugin `router-for-me/CLIProxyAPIPlugins/geminicli`: `internal/auth/oauth.go`, `internal/executor/request.go`) | `gemini-cli` | Google's browser sign-in (Gemini CLI's installed-app client), PKCE, the pasted loopback address; then Code Assist's `loadCodeAssist` and `onboardUser` find or make the account's project (a Cloud project of the person's own when the tier needs one) | Google's refresh grant (the refresh token is kept) | `cloudcode-pa.googleapis.com/v1internal:generateContent` and `:streamGenerateContent?alt=sse`, in the `{model, project, request}` envelope | Gemini's `generateContent` (`wire/gemini.rs`; every client API is translated to it and back) | Yes. Not ported: the plugin's `GeminiCLI/…` user agent and `X-Goog-Api-Client`, its several projects per account, and its switch to the `EXPERIMENTAL` release channel. |
-| `antigravity` (`internal/auth/antigravity`) | n/a | n/a | n/a | n/a | n/a | No: it works only as the Antigravity IDE. Its sign-in is the IDE's OAuth client (`internal/auth/antigravity/constants.go:8-9`), and every request says it's the IDE: a `userAgent: "antigravity"` body field (`internal/runtime/executor/antigravity_executor_request.go:2030`) and the IDE's user agent (`:396`, `:1872-1876`, `antigravity_executor.go:1227`, from `internal/misc/antigravity_version.go:250-303`). |
-| `devin` (`internal/auth/devin`) | n/a | n/a | n/a | n/a | n/a | No: it works only as `devin-cli`. A private Connect-RPC protobuf protocol (`server.codeium.com`) whose every request carries devin-cli's client metadata (client name "chisel", version 3000.10.21: `internal/runtime/executor/helps/devin_wire.go:43-45`, `:254-286`), a 732-hex device fingerprint shaped like its (`devin_wire.go:46-47`, `:132-151`), Sentry's trace header (`internal/runtime/executor/devin_executor.go:110-113`) and an emptied user agent (`:115-117`), each commented there as matching native devin-cli. |
+| `antigravity` (`internal/auth/antigravity`, `internal/runtime/executor/antigravity_executor*.go`) | `antigravity` | Google's browser sign-in on the IDE's OAuth client and scopes, the pasted loopback address; then `loadCodeAssist` and `onboardUser` as the IDE (`ideType: ANTIGRAVITY`) find or make the project | Google's refresh grant on the IDE's client | `daily-cloudcode-pa.googleapis.com/v1internal:generateContent` and `:streamGenerateContent?alt=sse`, as the IDE: its user agent and the `{model, project, userAgent: "antigravity", requestType: "agent", requestId, request: {…, sessionId, labels}}` envelope | Gemini's `generateContent` (`wire/gemini.rs`, as Gemini CLI) | Yes, as the IDE (Limits). Not ported: replaying the IDE's session state, and CLIProxyAPI's updater fetching the IDE's latest version (the version is a constant in `disguise.rs`). |
+| `devin` (`internal/auth/devin`, `internal/runtime/executor/devin_executor.go`, `helps/devin_wire.go`) | `devin` | `devin-cli`'s manual browser flow (PKCE, `cli_pkce_marker=1`): the code the page shows is pasted back and exchanged for a session token (a pasted session token is kept as it is) | None (the session token doesn't expire) | `server.codeium.com/…/GetChatMessage`, Connect-RPC protobuf, as `devin-cli`: its client metadata ("chisel"), a fingerprint per request, Sentry's trace header, no user agent | Its own protobuf (`wire/devin.rs`; every client API is translated to it, and its frames to a Messages answer) | Yes, as `devin-cli` (Limits). Not ported: CLIProxyAPI's rewriting of system prompts and tool descriptions, and its catalogue of model names (a model id goes through as it's named, `devin/` taken off). |
 | `google-ultra` (`internal/auth/googleultra`) | n/a | n/a | n/a | n/a | n/a | No, not yet: it has no client of its own. The operator brings a Google OAuth client cleared for the restricted `generative-language.peruserquota` scope (`constants.go`, `config.go`); requests are DPoP-bound (`dpop.go`) to the Gemini API's Interactions endpoints. roll would need a verified Google client of its own and the Interactions wire. |
 | `vertex` (a service account import) | n/a | n/a | n/a | n/a | n/a | Already built: the `vertex` kind is an API credential. |
 | AI Studio (a websocket relay, `internal/wsrelay`) | n/a | n/a | n/a | n/a | n/a | No. It's a tunnel to a browser tab, not an account. |
@@ -431,7 +439,20 @@ their ids, tools as `functionDeclarations` with the JSON Schema keywords Gemini 
 Messages upstream. A part's `thoughtSignature` rides back to the client as a `roll-gem:` thinking
 signature and goes back on its part next turn; a function call that came with none is sent with
 `skip_thought_signature_validator`, as CLIProxyAPI does. Another upstream never sees a Gemini
-signature.
+signature. Antigravity is the same Gemini wire inside the IDE's envelope.
+
+Devin speaks only its own Connect-RPC protobuf (`wire/devin.rs`, ported from CLIProxyAPI's
+`devin_wire.go`): every client's request becomes `GetChatMessage` (the system prompt, the turns
+with their tool calls and results, tools with their JSON Schema as text, the conversation's id
+from the account and the session), and its frames become a Messages answer or stream. Its errors
+come in the end-of-stream frame of a 200; `resource_exhausted` (out of credits) is a 429 there, so
+the request moves to the next account before anything reaches the client. A thinking block's
+signature rides back as a `roll-dvn:` signature; another upstream never sees one.
+
+**Other ways to Antigravity.** T3 Code drives Google's own Antigravity CLI over ACP, so its sign-in
+stays on the machine that runs it: that's roll's agents' ACP providers ("Logging providers in",
+agents.md), not a gateway sign-in. pi dropped Antigravity in v0.71.0 (April 2026). Neither offers a
+gateway sign-in that isn't the IDE's.
 
 ## Standalone
 

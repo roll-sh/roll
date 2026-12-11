@@ -677,22 +677,22 @@ fn message_of(body: &[u8]) -> String {
 /// Drops reasoning another provider signed from a pass-through body: a thinking block whose
 /// `signature` [`crate::wire`] gave an Anthropic client for an OpenAI reasoning item
 /// (`roll-oai:`), or a reasoning item whose `encrypted_content` it gave a Responses client for
-/// an Anthropic thinking block (`roll-ant:`, `roll-ant-r:`), or either for a Gemini signature
-/// (`roll-gem:`). Each is only valid to the provider that made it, and a conversation may come
-/// back here after a failover.
+/// an Anthropic thinking block (`roll-ant:`, `roll-ant-r:`), or either for a Gemini or Devin
+/// signature (`roll-gem:`, `roll-dvn:`). Each is only valid to the provider that made it, and a
+/// conversation may come back here after a failover.
 fn drop_foreign_reasoning(format: WireFormat, body: &mut Value) {
     match format {
         WireFormat::Messages => {
             for m in body.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) {
-                    blocks.retain(|b| !(b["type"] == "thinking" && b["signature"].as_str().is_some_and(|s| s.starts_with("roll-oai:") || s.starts_with("roll-gem:"))));
+                    blocks.retain(|b| !(b["type"] == "thinking" && b["signature"].as_str().is_some_and(|s| s.starts_with("roll-oai:") || s.starts_with("roll-gem:") || s.starts_with("roll-dvn:"))));
                 }
             }
         }
         WireFormat::Responses => {
             if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
                 items.retain(|i| {
-                    !(i["type"] == "reasoning" && i["encrypted_content"].as_str().is_some_and(|s| s.starts_with("roll-ant:") || s.starts_with("roll-ant-r:") || s.starts_with("roll-gem:")))
+                    !(i["type"] == "reasoning" && i["encrypted_content"].as_str().is_some_and(|s| s.starts_with("roll-ant:") || s.starts_with("roll-ant-r:") || s.starts_with("roll-gem:") || s.starts_with("roll-dvn:")))
                 });
             }
         }
@@ -782,15 +782,24 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     let mut tried = |req: &mut Req, status: u16, error: Option<String>| {
         req.attempts.push(Attempt { upstream: t.upstream.clone(), model: t.model.clone(), status, ms: started.elapsed().as_millis() as u32, error, account: account_id.clone() });
     };
-    // A Gemini upstream takes Gemini's own request, and answers as Messages (`Framing::Gemini`).
-    let gemini = up.spec.kind == UpstreamKind::Subscription && up.spec.provider.is_some_and(providers::speaks_gemini);
-    let body = if pass && !gemini {
+    // A Gemini upstream takes Gemini's own request, and answers as Messages (`Framing::Gemini`);
+    // Devin takes its own (`Framing::Devin`).
+    let subscription = up.spec.kind == UpstreamKind::Subscription;
+    let gemini = subscription && up.spec.provider.is_some_and(providers::speaks_gemini);
+    let devin = subscription && up.spec.provider == Some(agent_proto::SubscriptionProvider::Devin);
+    let body = if pass && !gemini && !devin {
         let mut b = req.body.clone();
         b["model"] = Value::from(t.model.as_str());
         drop_foreign_reasoning(req.format, &mut b);
         b
     } else {
-        let translated = if gemini { wire::gemini_request(req.format, &req.body, &t.model) } else { wire::translate_request(req.format, upfmt, req.body.clone(), &t.model) };
+        let translated = if gemini {
+            wire::gemini_request(req.format, &req.body, &t.model)
+        } else if devin {
+            wire::devin_request(req.format, &req.body, &t.model)
+        } else {
+            wire::translate_request(req.format, upfmt, req.body.clone(), &t.model)
+        };
         match translated {
             Ok(b) => b,
             Err(wire::WireError::Invalid(e)) => {
@@ -817,7 +826,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
                     return Step::Next(Failure { account: true, status: 0, error, rate_limited: false, retry_after: None, body: None });
                 }
             };
-            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd).and_then(|(out, c)| {
+            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd, req.session.as_deref()).and_then(|(out, c)| {
                 collect = c;
                 let framing = out.framing;
                 crate::upstream::send_on(net, out, hosts.allow_private()).map(|r| (r, framing))
@@ -851,8 +860,8 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         let body = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
         let wait = wait.or_else(|| retry_delay(&body));
         let why = format!("{}: {status}: {}", up.spec.name, message_of(&body));
-        // Gemini's error isn't in the shape of the API its answers are read as.
-        let body = (framing != Framing::Gemini).then_some((upfmt, body));
+        // Gemini's and Devin's errors aren't in the shape of the API their answers are read as.
+        let body = (!matches!(framing, Framing::Gemini | Framing::Devin)).then_some((upfmt, body));
         let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body };
         if status == 429 {
             match account {
@@ -912,7 +921,13 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
             Err((false, e)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
         };
-        let body = if framing == Framing::Gemini {
+        let body = if framing == Framing::Devin {
+            match wire::devin_to_messages(&body, &req.model) {
+                Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
+                Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
+                Err((false, m)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {m}", up.spec.name)),
+            }
+        } else if framing == Framing::Gemini {
             let as_messages = serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()).and_then(|v| wire::gemini_to_messages(&v, &req.model).map_err(|e| e.to_string()));
             match as_messages {
                 Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
@@ -1052,6 +1067,8 @@ enum Frames {
     Bedrock(BedrockFrames),
     /// Gemini's chunks, turned into Messages events as they come.
     Gemini(SseFrames, Box<wire::GeminiStream>),
+    /// Devin's frames, likewise.
+    Devin(Box<wire::DevinStream>),
 }
 
 /// Messages events as the raw events a Messages upstream would have sent.
@@ -1066,6 +1083,7 @@ impl Reader {
             Framing::Http => Frames::Sse(SseFrames::new()),
             Framing::EventStream => Frames::Bedrock(BedrockFrames::new()),
             Framing::Gemini => Frames::Gemini(SseFrames::new(), Box::new(wire::GeminiStream::new(model))),
+            Framing::Devin => Frames::Devin(Box::new(wire::DevinStream::new(model))),
         };
         Reader { resp, idle, frames, queue: Default::default(), done: false }
     }
@@ -1096,6 +1114,7 @@ impl Reader {
                         Frames::Sse(f) => f.feed(&c).map_err(|e| e.to_string())?,
                         Frames::Bedrock(f) => f.feed(&c).map_err(|e| e.to_string())?,
                         Frames::Gemini(f, g) => Self::gemini(f.feed(&c).map_err(|e| e.to_string())?, g)?,
+                        Frames::Devin(d) => as_raw(d.push(&c).map_err(|e| e.to_string())?).collect(),
                     };
                     self.queue.extend(events);
                 }
@@ -1108,6 +1127,7 @@ impl Reader {
                             self.queue.extend(rest);
                             self.queue.extend(as_raw(g.finish()));
                         }
+                        Frames::Devin(d) => self.queue.extend(as_raw(d.finish())),
                         Frames::Bedrock(_) => {}
                     }
                 }
