@@ -1331,6 +1331,21 @@ chat ops); an
 issue closes with no reason (GitHub's completed / not planned / duplicate); and nothing takes a
 reaction.
 
+## The conversation as GitHub's, and an inbox built (#2469, #2470, #2471)
+
+The inbox is built as a draft (#2469): one row per person per pull request or issue, written in
+the same transaction as the comment that mentions or answers them or the assignment that gives
+them an issue; read and done are theirs, and a row in a repo they can't read now is never shown.
+The dashboard has it at `/dashboard/inbox` (the reviews waiting on you first), a row in the
+sidebar with the unread count, and `G N`. Its Rust waits for the 70 GB build floor, in a gate
+checkout of its own.
+
+A comment box kept nothing: switching to another issue and back, or a reload, lost what was
+typed. It keeps it per issue or pull request for the tab's life now and asks before a reload
+loses it, with Write and Preview (#2470, tested). `#12` was plain text, and an issue's number in
+a pull request's address was a 404 although they share a repo's numbers: `#N` links in
+descriptions and comments, and a number opens the kind it is, both ways (#2471, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1340,17 +1355,12 @@ Ranked by what a person notices first. The top item is in progress.
    (`work_page`, the list's tabs, Older and search) and current with main; its Rust gate waits for
    the 70 GB build floor. Templates for new issues and pull requests are stacked on it (#2466,
    dashboard-only, tested), and their base moves to main when it lands.
-2. **An inbox: what needs you** (GitHub's Notifications, Linear's Inbox). Review requests reach
-   Home (`GET /v1/code/review-requests`, #2335), and bots' requests their Needs you page; nobody
-   hears about a mention, a reply on what they opened or commented on, an issue assigned to them,
-   or their pull request failing or landing, unless the repo is wired to chat. Those need a
-   per-person feed the server writes in the same transaction as the event (`bots/mentions.rs`
-   already parses `@handle`; comments post in `bots/comments.rs::post`, assignment is
-   `bots/ways.rs::assign_work`, checks `put_check`, landing `mark_landed_as`), read and marked done
-   (server, then one inbox with the review requests and a count in the sidebar).
-   With it, **your work across repos**: "my open pull requests" and "issues assigned to me" need a
-   route that reads across the repos a person reads (server). An issue list's "blocked" mark needs
-   `blocked_by` on `WorkItem` (server).
+2. **An inbox: what needs you** (#2469, draft; Rust waits for the build floor). Next in it: a
+   pull request failing, landing or closing reaches its author, which needs who opened it
+   (`opened_by` on a change: `author` is free text), and code review threads on a diff write rows
+   too. With it, **your work across repos**: "my open pull requests" and "issues assigned to me"
+   need a route that reads across the repos a person reads (server). An issue list's "blocked"
+   mark needs `blocked_by` on `WorkItem` (server).
 3. **Suggestions in one revision** (GitHub's "Add suggestion to batch"): each Apply makes its own
    revision (`POST …/threads/{id}/apply`); several at once needs a route that takes many (server).
 4. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on
