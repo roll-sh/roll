@@ -2160,6 +2160,10 @@ export function createCodeApi(
     /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
     inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
       call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** The caller's open pull requests across the repos they read (the ones they opened). */
+    myChanges: () => call<Change[]>("GET", "/v1/code/me/changes"),
+    /** The open issues given to the caller across the repos they read. */
+    myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
     /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
     inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */

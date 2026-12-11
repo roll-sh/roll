@@ -2703,6 +2703,9 @@ static ROWS: &[Row] = &[
     // A person's inbox: each row by its repo, as the grant reads it; the count and the marks are
     // the person's own state, no repo named.
     row("GET", "/v1/code/inbox", "code", R, list("repo")),
+    // A person's own pull requests and issues across repos: each by its repo.
+    row("GET", "/v1/code/me/changes", "code", R, list("repo")),
+    row("GET", "/v1/code/me/work", "code", R, list("repo")),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
