@@ -128,75 +128,6 @@ pub fn pooled(endpoint: &str) -> (&str, bool) {
     }
 }
 
-/// A message's type and body length (without its own four), once its header has arrived.
-/// A length under 4 (or `i32::MIN`) comes back negative: never a panic, the caller refuses it.
-pub fn header(buf: &[u8]) -> Option<(u8, i32)> {
-    let h = buf.get(..5)?;
-    Some((h[0], i32::from_be_bytes([h[1], h[2], h[3], h[4]]).checked_sub(4).unwrap_or(-1)))
-}
-
-/// Read whole messages off a peer: each at most `max` bytes, and nothing kept that hasn't
-/// arrived (a length is never trusted for an allocation).
-#[derive(Default)]
-pub struct Inbox {
-    pub buf: BytesMut,
-}
-
-/// How much one read asks for: never what a peer's length says.
-const READ_CHUNK: usize = 16 * 1024;
-
-impl Inbox {
-    /// The next whole message (type, then body without its header).
-    pub async fn next<R: AsyncRead + Unpin>(&mut self, r: &mut R, max: usize) -> io::Result<(u8, BytesMut)> {
-        loop {
-            if let Some((tag, len)) = header(&self.buf) {
-                let len = usize::try_from(len).map_err(|_| invalid("message length too small"))?;
-                if len > max {
-                    return Err(invalid("message too long"));
-                }
-                if self.buf.len() >= 5 + len {
-                    let mut m = self.buf.split_to(5 + len);
-                    return Ok((tag, m.split_off(5)));
-                }
-            }
-            self.buf.reserve(READ_CHUNK);
-            if r.read_buf(&mut self.buf).await? == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-        }
-    }
-}
-
-/// `ReadyForQuery` with `status` (`I` idle, `T` in a transaction, `E` in a failed one).
-pub fn ready(status: u8) -> BytesMut {
-    message(b'Z', &[status])
-}
-
-/// `ParameterStatus`.
-pub fn parameter_status(name: &str, value: &str) -> BytesMut {
-    let mut body = BytesMut::with_capacity(name.len() + value.len() + 2);
-    body.put_slice(name.as_bytes());
-    body.put_u8(0);
-    body.put_slice(value.as_bytes());
-    body.put_u8(0);
-    message(b'S', &body)
-}
-
-/// A simple `Query`.
-pub fn query(sql: &str) -> BytesMut {
-    let mut body = BytesMut::with_capacity(sql.len() + 1);
-    body.put_slice(sql.as_bytes());
-    body.put_u8(0);
-    message(b'Q', &body)
-}
-
-/// A `ParameterStatus` body's name and value.
-pub fn parameter(body: &[u8]) -> (String, String) {
-    let mut parts = body.split(|&b| b == 0);
-    let mut next = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
-    (next(), next())
-}
-
 /// The code and message of an ErrorResponse's fields.
 pub fn error_fields(body: &[u8]) -> (String, String) {
     let (mut code, mut text) = (String::new(), String::new());
@@ -299,25 +230,5 @@ mod tests {
         assert_eq!(pooled("ep_a"), ("ep_a", false));
         assert_eq!(pooled("-pooler"), ("-pooler", false));
         assert_eq!(pooled("ep_a-pooler-pooler"), ("ep_a-pooler", true));
-    }
-
-    #[tokio::test]
-    async fn an_inbox_reads_only_what_arrived() {
-        // A header that claims a gigabyte, with three bytes behind it: refused, nothing sized from it.
-        let mut bytes = vec![b'Q'];
-        bytes.extend_from_slice(&(1i32 << 30).to_be_bytes());
-        bytes.extend_from_slice(b"abc");
-        let mut inbox = Inbox::default();
-        assert!(inbox.next(&mut &bytes[..], 1024).await.is_err());
-        assert!(inbox.buf.capacity() < 1 << 20);
-        // The most negative length is an error, not an overflow.
-        let mut low = Inbox::default();
-        assert!(low.next(&mut &[b'R', 0x80, 0, 0, 0][..], 1024).await.is_err());
-        let mut two = query("SELECT 1");
-        two.extend_from_slice(&ready(b'I'));
-        let mut inbox = Inbox::default();
-        let mut r = &two[..];
-        assert_eq!(inbox.next(&mut r, 1024).await.unwrap(), (b'Q', BytesMut::from(&b"SELECT 1\0"[..])));
-        assert_eq!(inbox.next(&mut r, 1024).await.unwrap(), (b'Z', BytesMut::from(&b"I"[..])));
     }
 }

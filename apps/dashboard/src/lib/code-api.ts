@@ -2237,6 +2237,8 @@ export function createCodeApi(
       call<Omit<HostConnection, "repos">>("POST", `/v1/code/owners/${enc(owner)}/hosts`, input),
     /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
     reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
+    /** Import a connected repo's history again after its import failed: it goes on from what's stored. */
+    retryImport: (repo: string) => call<Repo>("POST", `${rp(repo)}/import`),
     deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
     /** A connection's token replaced in place: the host must take it, as the same account. */
     replaceHostToken: (owner: string, id: string, input: { token: string; username?: string; scheme?: string }) =>

@@ -1,5 +1,6 @@
 //! Control-plane state in SQLite. Small, synchronous queries behind a mutex.
 
+use crate::compute::Ports;
 use crate::ids::now;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
@@ -98,6 +99,10 @@ pub struct Endpoint {
     pub cu: f64,
     pub suspend_timeout_s: i64,
     pub host_port: Option<u16>,
+    /// Where its compute's pooler is published, while it runs one (the pooled URL's port;
+    /// docs/postgres/pooled-url.md, "Phase 2b").
+    #[serde(skip)]
+    pub pooled_port: Option<u16>,
     pub last_active: i64,
     pub created_at: i64,
     /// Replicas: name of the current local data directory.
@@ -247,6 +252,10 @@ CREATE TABLE compute_answers (
 -- Who is learning an image ahead of any login, until when (one node at a time).
 CREATE TABLE compute_answer_claims (image TEXT PRIMARY KEY, holder TEXT NOT NULL, until INTEGER NOT NULL) WITHOUT ROWID;
 "#,
+    // The compute's pooler port, beside its Postgres port (the pooled URL).
+    r#"
+ALTER TABLE endpoints ADD COLUMN pooled_port INTEGER;
+"#,
 ];
 
 fn project_row(r: &Row) -> rusqlite::Result<Project> {
@@ -291,6 +300,7 @@ fn endpoint_row(r: &Row) -> rusqlite::Result<Endpoint> {
         last_active: r.get(10)?,
         created_at: r.get(11)?,
         data_dir: r.get(12)?,
+        pooled_port: r.get(13)?,
     })
 }
 
@@ -313,7 +323,7 @@ const PROJECT_COLS: &str = "id, name, pg_version, region, password, created_at, 
 const BRANCH_COLS: &str =
     "id, project_id, name, parent_id, created_at, local_state, pending_recovery, parent_at, data_dir, app_password";
 const ENDPOINT_COLS: &str = "id, project_id, branch_id, kind, state, min_cu, max_cu, cu, suspend_timeout_s, host_port, \
-     last_active, created_at, data_dir";
+     last_active, created_at, data_dir, pooled_port";
 const BASE_COLS: &str = "id, branch_id, kind, key, timeline, start_lsn, end_lsn, flush_lsn, created_at, bytes";
 
 impl Store {
@@ -595,7 +605,7 @@ impl Store {
         self.with(|c| {
             c.execute(
                 &format!(
-                    "INSERT INTO endpoints ({ENDPOINT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    "INSERT INTO endpoints ({ENDPOINT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
                 ),
                 params![
                     e.id,
@@ -610,7 +620,8 @@ impl Store {
                     e.host_port,
                     e.last_active,
                     e.created_at,
-                    e.data_dir
+                    e.data_dir,
+                    e.pooled_port
                 ],
             )
             .map(drop)
@@ -663,11 +674,12 @@ impl Store {
         self.with(|c| c.execute("DELETE FROM endpoints WHERE id = ?1", [id]).map(drop))
     }
 
-    pub fn set_endpoint_state(&self, id: &str, state: EndpointState, host_port: Option<u16>) -> anyhow::Result<()> {
+    /// The endpoint's state, and where its compute is published while it runs (`None`: not).
+    pub fn set_endpoint_state(&self, id: &str, state: EndpointState, ports: Option<Ports>) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE endpoints SET state = ?2, host_port = ?3 WHERE id = ?1",
-                params![id, state.as_str(), host_port],
+                "UPDATE endpoints SET state = ?2, host_port = ?3, pooled_port = ?4 WHERE id = ?1",
+                params![id, state.as_str(), ports.map(|p| p.direct), ports.and_then(|p| p.pooled)],
             )
             .map(drop)
         })
@@ -951,6 +963,7 @@ mod tests {
             cu: 0.25,
             suspend_timeout_s: 300,
             host_port: None,
+            pooled_port: None,
             last_active: 1,
             created_at: 1,
             data_dir: None,
