@@ -1144,6 +1144,13 @@ user would find, and of #2376 (previews' Playwright export):
   driven).
 - Two field errors are tied to their fields, and Tasks' error is dismissed by a button (#2392).
 
+## Every invalid field says why; a service's month is its whole bill (#2394, #2395)
+
+About 36 fields marked `aria-invalid` point `aria-describedby` at their reason (`useId`, per row),
+with a reason line where none showed, each worded from its validator; a conventions rule fails a
+new one without it. A service's month on Home, the canvas and the sidebar is every environment's
+and its previews' (its project's month, one read a minute), not production's alone.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1152,21 +1159,29 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **Field errors tied to their fields everywhere.** About 20 files mark a field `aria-invalid`
-   with its reason in an unlinked sibling (secrets' syncs and identities, private networks,
-   storage settings, preview rules…); several render once per row, so each needs `useId`. A
-   conventions test should then fail a new `aria-invalid` without `aria-describedby`.
-3. **Left from the seventh review:** Home counts a service's production only (staging's spend is on
-   its Usage tab, with no total).
-4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **"Copied" only when it was.** Streams', queues' and tasks' own copy buttons say Copied
+   before the clipboard answers, beside secrets shown once (a topic's API secret, a vhost user's
+   password, the tasks key); the shared `useCopy` waits.
+3. **Postgres's console and Connect** (the ninth review, against Neon and Supabase): no history or
+   draft (it starts at `select now()` every visit and on a branch switch), no cancel, the last
+   statement's first 200 rows only; Connect is one URI (no pooled choice, snippets or rotation),
+   and its errors land in a banner far from the button.
+4. **Streams from an offset or a time.** The tail opens at the latest record, so a full topic reads
+   "Waiting for records…", and keeps 40 truncated rows; the API takes `offset` and `timestamp` and
+   lists consumer groups (Confluent Cloud's jump and lag).
+5. **The rest of the ninth review:** Redis's key browser can't add or edit a key or its TTL, and a
+   scan cut short says "No keys match"; NoSQL's console history keeps `PASSWORD '…'` in
+   localStorage, and no console asks before `DROP`, `TRUNCATE` or `FLUSHALL`; Postgres's and
+   Streams' cost lines read as roll's AWS bill; tasks' Load more stops at the server's 1000.
+6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
