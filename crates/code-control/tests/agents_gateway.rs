@@ -527,6 +527,69 @@ async fn moving_passes_the_sealed_box_from_machine_to_machine() {
     }
 }
 
+/// Moving from a roll too old to export (a sandbox keeps the image it was made with): the old
+/// machine answers `gateway.export` as any older roll answers a command it doesn't know, and the
+/// gateway still moves, its settings by `gateway.configure`, nothing sealed. The answer names each
+/// key that stayed behind; members join again and the old machine forgets it, as in any move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
+    let w = Arc::new(world().await);
+    let base = "/v1/code/agents/acme/gateway";
+    let (old, old_token) = w.machine("model-access").await;
+    let (new, new_token) = w.machine("model-access-2").await;
+    let (member, member_token) = w.machine("laptop").await;
+    let mut h = connect(&w.url, &old_token, hello_hosting(1)).await;
+    let mut n = connect(&w.url, &new_token, hello(2)).await;
+    let mut m = connect(&w.url, &member_token, hello(3)).await;
+    assert_eq!(w.req("PUT", base, Some(plan(&old, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let pending = {
+        let w = w.clone();
+        let body = json!({ "machine": member });
+        tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/members", Some(body), &w.owner).await })
+    };
+    let (id, _) = next_command(&mut h).await;
+    let first = IssuedClient { client: GatewayClient { id: "gwc_0000000000000001".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 1, ..Default::default() }, sealed: sealed_box("OLD"), key_hash: None };
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(first) }).await;
+    let (id, _) = next_command(&mut m).await;
+    m.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+
+    let pending = {
+        let w = w.clone();
+        let body = json!({ "to": new });
+        tokio::spawn(async move { w.req("POST", "/v1/code/agents/acme/gateway/move", Some(body), &w.owner).await })
+    };
+    let (id, c) = next_command(&mut h).await;
+    assert!(matches!(c, Command::GatewayExport { .. }), "{c:?}");
+    let unknown = Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Invalid, message: agent_proto::UNKNOWN_COMMAND.into() });
+    h.send(&DaemonFrame::Reply { id, result: unknown }).await;
+    // The new machine starts the gateway from the old one's settings, without its addresses.
+    let (id, c) = next_command(&mut n).await;
+    let Command::GatewayConfigure { settings } = c else { panic!("not gateway.configure: {c:?}") };
+    assert_eq!((settings.port, settings.listen.len(), settings.upstreams.len()), (8790, 0, 1));
+    n.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    // The member joins again, through roll.
+    let (id, c) = next_command(&mut m).await;
+    assert!(matches!(c, Command::ForwardListen { target: TunnelTarget::Gateway, .. }), "{c:?}");
+    m.send(&DaemonFrame::Reply { id, result: Reply::Forward(ForwardInfo { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, port: 41875, endpoint: Some("roll-gateway".into()) }) }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert!(matches!(&c, Command::GatewayClientIssue { machine: Some(x), .. } if x.0 == member), "{c:?}");
+    let second = IssuedClient { client: GatewayClient { id: "gwc_0000000000000002".into(), name: "laptop".into(), machine: Some(MachineId(member.clone())), created_at: 2, ..Default::default() }, sealed: sealed_box("NEW"), key_hash: None };
+    n.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(second) }).await;
+    let (id, c) = next_command(&mut m).await;
+    assert!(matches!(c, Command::EndpointSet { .. }), "{c:?}");
+    m.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayRemove {});
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+
+    let (s, v) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["plan"]["host"].as_str(), v["wiped"].as_bool()), (Some(new.as_str()), Some(true)), "{v}");
+    assert_eq!(v["plan"]["members"][0]["client"], "gwc_0000000000000002");
+    assert_eq!(v["left"], json!([{ "what": "Anthropic's key", "why": agent_proto::gateway::MOVE_OLD_KEY }]), "the sealed key stayed, and says so");
+}
+
 /// A public key's request as the host's gateway would get it: the whole request (head and body)
 /// read from the stream's data frames, answering the window as it goes.
 async fn read_request(h: &mut Daemon, stream: u32) -> String {

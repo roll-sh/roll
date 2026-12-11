@@ -14,6 +14,10 @@ use serde_json::Value;
 /// Version of the daemon ↔ relay protocol. The relay refuses a `hello` with a different major.
 pub const PROTOCOL: u32 = 1;
 
+/// What a daemon answers (`invalid`) to a command its roll doesn't know, word for word in every
+/// release: the relay tells an older roll by it (a move from a gateway too old to export).
+pub const UNKNOWN_COMMAND: &str = "this machine's roll doesn't understand that command; update it";
+
 /// Milliseconds since the Unix epoch.
 pub type Millis = u64;
 

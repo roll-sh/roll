@@ -7,11 +7,17 @@
  *   (`rentHost`), then `POST …/gateway/move`. The relay does the rest: the old machine seals its
  *   accounts and keys to the new one, members join again, the old machine forgets it. Nothing
  *   secret passes through this page.
+ * - **Updating it** (`updateRoute`): a gateway whose roll can't sign in to every provider
+ *   (`gatewayBehind`). On a sandbox, one click moves it to a new sandbox, which has the current
+ *   roll: from a roll too old to export, the relay carries its settings and nothing sealed, and the
+ *   move's `left` names each key and sign-in to add again (`movedNotes` counts them). Only the
+ *   gateway moves: the old sandbox's threads stay, said first (`otherWork`), and the sandbox is
+ *   offered for deletion after. On the person's own machine: the command that updates roll there.
  * - **Removing it** (`removeModelAccess`): every machine leaves, the gateway goes from its machine
  *   (its accounts and keys with it), and the plan goes.
  */
 
-import type { GatewayMoved, GatewayPlan, Machine, MachineId } from "./agents-api";
+import type { GatewayMoved, GatewayPlan, Machine, MachineId, Thread } from "./agents-api";
 import { listNames } from "./agents-gateway";
 import { hostProblem, RENTED_NAME, rentHost, stepWords, type AccessStep, type RentDeps } from "./model-access";
 
@@ -72,12 +78,49 @@ export function moveWords(s: MoveStep): string {
   }
 }
 
-/** What a finished move leaves to do, a line each: sign-ins and keys to set again, the old machine. */
+/** Why a move from a roll too old to export left a key or a sign-in, word for word (agent-proto's `MOVE_OLD_KEY`, `MOVE_OLD_SIGNIN`). */
+export const MOVE_OLD_KEY = "the old machine's roll was too old to move it: add it again";
+export const MOVE_OLD_SIGNIN = "the old machine's roll was too old to move it: sign in again";
+
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * What a finished move leaves to do, a line each: sign-ins and keys to set again, the old machine.
+ * What a roll too old to export kept is counted ("2 API keys need adding again"), its names in brief.
+ */
 export function movedNotes(moved: GatewayMoved, from: string): string[] {
-  const notes = (moved.left ?? []).map((l) => `${l.what}: ${l.why}`);
+  const left = moved.left ?? [];
+  const of = (why: string) => left.filter((l) => l.why === why).map((l) => l.what.replace(/'s key$/, ""));
+  const keys = of(MOVE_OLD_KEY);
+  const signins = of(MOVE_OLD_SIGNIN);
+  const notes = [
+    ...(keys.length ? [`${count(keys.length, "API key needs", "API keys need")} adding again: ${listNames(keys)}.`] : []),
+    ...(signins.length ? [`${count(signins.length, "account needs", "accounts need")} signing in again: ${listNames(signins)}.`] : []),
+    ...left.filter((l) => l.why !== MOVE_OLD_KEY && l.why !== MOVE_OLD_SIGNIN).map((l) => `${l.what}: ${l.why}`),
+  ];
   if (!moved.wiped) notes.push(`${from} forgets the gateway as it next connects.`);
   return notes;
 }
+
+/** How the gateway on `host` gets the current roll: a new sandbox in one click, or the command to run on the person's own machine. */
+export type UpdateRoute = { kind: "sandbox" } | { kind: "machine"; name: string };
+
+export const updateRoute = (host: Machine): UpdateRoute => (host.sandbox ? { kind: "sandbox" } : { kind: "machine", name: host.name });
+
+/** What else runs on `host` besides the gateway (its threads not archived), in words, or `null`: an update moves only the gateway. */
+export function otherWork(host: Machine, threads: Iterable<{ machine: MachineId; value: Pick<Thread, "archived_at"> }>): string | null {
+  let n = 0;
+  for (const t of threads) if (t.machine === host.id && !t.value.archived_at) n++;
+  return n ? count(n, "thread", "threads") : null;
+}
+
+/** "Update the gateway?" when the old sandbox has other work: only the gateway moves. */
+export const updateQuestion = (host: Machine, work: string) =>
+  `Update the gateway? It moves to a new sandbox with the current roll, billed to you. ${host.name} keeps its ${work}: only the gateway moves.`;
+
+/** After an update: the old sandbox, offered for deletion (its threads go with it, when it has any). */
+export const deleteOldQuestion = (host: Machine, work: string | null) =>
+  `Delete the sandbox ${host.name} too? The gateway runs on the new one now${work ? `; its ${work} ${work.startsWith("1 ") ? "goes" : "go"} with it` : ""}. Deleting it stops what it costs.`;
 
 export interface RemoveDeps {
   plan: GatewayPlan;

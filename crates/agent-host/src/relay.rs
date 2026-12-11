@@ -348,7 +348,7 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
                     Ok(In::Unreadable { command: Some(id) }) => {
                         let result = Reply::Error(agent_proto::ReplyError {
                             code: agent_proto::ErrorCode::Invalid,
-                            message: "this machine's roll doesn't understand that command; update it".into(),
+                            message: agent_proto::UNKNOWN_COMMAND.into(),
                         });
                         if let Err(e) = ws.send(frame(&DaemonFrame::Reply { id, result })).await {
                             return retry(format!("sending a reply: {e}"), true);

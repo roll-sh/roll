@@ -127,9 +127,25 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
     (see Subscriptions); "Add another <X> account" goes through the same chooser.
   - An API key: sealed to the host the same way (`roll-gateway-upstream:<id>`). The field is
     emptied before anything is sent.
-  - A host that reports no sign-ins (a roll from before them; a sandbox keeps the image it was
-    made with) shows the subscription disabled, saying so and that a new sandbox has it; the API
-    key stays. Nothing is shown as signed in that the host didn't report.
+  - Every provider is always a tile, whatever the host reports. One the host's roll can't sign in
+    to (a roll from before sign-ins, or from before that provider; a sandbox keeps the image it was
+    made with) says "Needs a gateway update" on its tile, and its subscription row in the chooser
+    carries the update instead of a disabled row; its API key and a custom endpoint stay. Nothing
+    is shown as signed in that the host didn't report.
+  - **Update the gateway.** While the host's roll is behind (`gatewayBehind`), one quiet line at the
+    top of Overview and Accounts (and Gateway settings' accounts) says so, once, never on each tile
+    (`UpdateGatewayLine`, `components/agents/gateway/manage.tsx`):
+    - On a sandbox: "Update the gateway" is Move to › A new sandbox (the current roll), run the same
+      quiet way with Stop while the sandbox starts. When the old sandbox has threads, it asks first,
+      saying only the gateway moves. From a roll too old to export, the relay moves the settings
+      and nothing sealed (see "Moving it"), and the line after counts what to add again ("2 API keys
+      need adding again: Anthropic and OpenAI"), or says nothing when nothing was left. Members join
+      again as in any move. Then it offers to delete the old sandbox, as Remove does, saying its
+      threads go with it.
+    - On the person's own machine: "Update roll on <machine>" with the install line, which updates
+      roll in place; once it restarts and its `hello` reports `signins`, the tiles unlock by
+      themselves.
+    - Move to › A new sandbox from a sandbox whose roll is behind is the same update.
   - They're connected in one place: the popup's Accounts and the Gateway settings ("Your
     accounts", the picker). The gateway's canvas card lists the connected ones ("Claude · 2
     accounts" with Manage), then the others' marks and Connect. A machine that sends a provider
@@ -152,7 +168,7 @@ going, a failure is one line with Try again. Only removing asks first.
 
 | Item | What it does |
 |---|---|
-| Move to… | Each of the owner's other machines (one that can't take it says why: `hostProblem`), and "A new sandbox" (rented and waited for as one click does). Each row says THE NOTICE in brief: picking it is choosing where requests go out from. See "Moving it". |
+| Move to… | Each of the owner's other machines (one that can't take it says why: `hostProblem`), and "A new sandbox" (rented and waited for as one click does; from a sandbox whose roll is behind, it's "Update the gateway"). Each row says THE NOTICE in brief: picking it is choosing where requests go out from. See "Moving it". |
 | Restart | `gateway.restart`: stopped and opened again from what's stored. Accounts, keys, clients and `roll://` keys stay; circuits, cool-downs and sign-ins in progress don't. |
 | Stop / Start | `gateway.configure` with `enabled` off or on: it stops listening, everything kept. |
 | Settings | The owner's Gateway settings. |
@@ -184,6 +200,14 @@ upstream key; nothing secret is ever readable outside the two daemons:
    deleted, so two machines never use one sign-in's rotating tokens. When it doesn't answer, it's
    noted (`agent_gateway_retired`) and it forgets the gateway as it next connects, unless it's the
    gateway's machine again by then (`wiped: false` says so).
+
+**A gateway too old to export** (a roll from before moves answers `gateway.export` as every roll
+answers a command it doesn't know, `agent_proto::UNKNOWN_COMMAND`) still moves: `to` gets
+`gateway.configure` with the same settings instead of step 3, and nothing sealed goes. `left` names
+what stayed, word for word so the dashboard can count it: each upstream's sealed key
+(`MOVE_OLD_KEY`: add it again), each account (`MOVE_OLD_SIGNIN`: sign in again) and the public
+address's keys. A `roll://` key moves anyway (the relay binds it to `to`); a 1Password one is read
+on `to`. Steps 4 and 5 are the same.
 
 `gateway.export` and `gateway.import` come from roll's relay only: `…/commands` refuses them (403),
 so no browser can have a gateway's sign-ins sealed to a key of its own. The relay keeps the box

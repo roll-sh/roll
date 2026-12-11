@@ -8,8 +8,9 @@
  *   THE NOTICE (`ONE_CLICK_LINE`): pressing it is the acknowledgement.
  * - **Your accounts** (`ProviderList`, `ConnectProvider`): the gateway's, which every machine on it
  *   uses. Per provider, a chooser (a `pop` popover): its subscription first, then its API key,
- *   then a custom endpoint. Several accounts of one provider take turns. A host that reports no
- *   sign-ins (an older roll) shows the subscription disabled with why; the API key stays.
+ *   then a custom endpoint. Several accounts of one provider take turns. Every provider shows
+ *   whatever the host reports: one its roll can't sign in to says "Needs a gateway update", and its
+ *   subscription row carries the update (`UpdateGateway`); the API key stays.
  * - **What a machine needs** (`AccountNeeded`): a machine that sends a provider through the gateway
  *   with nothing there to serve it gets "Connect <provider>" on its card and in the launcher.
  *
@@ -32,6 +33,7 @@ import {
   hostProblem,
   KEY_NAMES,
   MODEL_PROVIDERS,
+  NEEDS_UPDATE,
   ONE_CLICK_LINE,
   served,
   setUpModelAccess,
@@ -50,6 +52,7 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { field } from "./settings-ui";
 import { closeGatewayPopup, openGatewayPopup } from "./gateway/popup-state";
 import { AccountLogo } from "./account-logos";
+import { UpdateGateway } from "./gateway/manage";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
 import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";
@@ -330,8 +333,8 @@ function tileLine(p: ProviderAccounts, host: Machine): { text: string; dot?: str
     const text = n ? [`${n} ${n === 1 ? "account" : "accounts"}`, resting ? `${resting} resting` : ""].filter(Boolean).join(" · ") : accountsWords(p);
     return { text, dot: resting ? "bg-accent" : "bg-ok" };
   }
-  const sub = !signinBlocked(host, p.provider);
-  return { text: [sub && "Subscription", p.provider.key && "API key"].filter(Boolean).join(" or ") };
+  if (signinBlocked(host, p.provider)) return { text: NEEDS_UPDATE };
+  return { text: ["Subscription", p.provider.key && "API key"].filter(Boolean).join(" or ") };
 }
 
 /**
@@ -570,7 +573,7 @@ export function ConnectProvider({ host, provider, trigger, side = "right", align
   );
 }
 
-type Stage = "accounts" | "choose" | "signin" | "key";
+type Stage = "accounts" | "choose" | "signin" | "key" | "update";
 
 /** The chooser's content: the accounts, the three ways, then the one picked. */
 export function ProviderPanel({ host, provider, onClose, onBack }: { host: Machine; provider: ModelProvider; onClose?: () => void; /** Back to the picker it came from. */ onBack?: () => void }) {
@@ -581,7 +584,7 @@ export function ProviderPanel({ host, provider, onClose, onBack }: { host: Machi
   const has = state.accounts.length > 0 || state.key;
   const [stage, setStage] = useState<Stage>(has ? "accounts" : "choose");
   const blocked = signinBlocked(live, provider);
-  const inner = stage === "signin" || stage === "key" || (stage === "choose" && has);
+  const inner = stage === "signin" || stage === "key" || stage === "update" || (stage === "choose" && has);
   const back = (
     <button type="button" onClick={() => (inner ? setStage(has ? "accounts" : "choose") : onBack?.())} className="flex items-center gap-0.5 rounded px-1 text-[11.5px] text-muted hover:text-fg">
       <ChevronLeft className="size-3.5" /> Back
@@ -614,9 +617,8 @@ export function ProviderPanel({ host, provider, onClose, onBack }: { host: Machi
               icon={<LogIn />}
               title={`Sign in with your ${provider.name} subscription`}
               line={blocked ?? `Your ${provider.name} plan, once, for every machine.`}
-              badge="Recommended"
-              disabled={!!blocked}
-              onClick={() => setStage("signin")}
+              {...(blocked ? {} : { badge: "Recommended" })}
+              onClick={() => setStage(blocked ? "update" : "signin")}
             />
           </li>
           {provider.key && (
@@ -636,6 +638,8 @@ export function ProviderPanel({ host, provider, onClose, onBack }: { host: Machi
             />
           </li>
         </ul>
+      ) : stage === "update" ? (
+        <UpdateGateway host={live} provider={provider.name} onStarted={onClose} />
       ) : stage === "signin" ? (
         <SubscriptionSignIn signins={gatewaySigninsOn(client, live)} provider={provider} onAgain={() => setStage("choose")} />
       ) : (
