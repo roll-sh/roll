@@ -2979,3 +2979,69 @@ async fn a_manager_runs_its_team_from_its_chat() {
     w.a.code.bots_sweep("acme").await.unwrap();
     assert_eq!(lines(&w.as_person("ana", "GET", "/v1/code/agents/acme/bots/lead/chat", None).await.1).len(), 3, "told once");
 }
+
+/// A person's inbox (docs/code/http-api.md, "Inbox"): a mention reaches the person named, a reply
+/// reaches the people already in the conversation, an assignment reaches the assignee, never the
+/// one who did it. One row per subject comes back unread with its newest cause; read and done are
+/// the person's own, and a repo they can no longer read drops out of the list and the count.
+#[tokio::test]
+async fn mentions_replies_and_assignments_reach_the_inbox() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    let inbox = |who: &'static str, q: &'static str| {
+        let w = &w;
+        async move { w.as_person(who, "GET", &format!("/v1/code/inbox{q}"), None).await }
+    };
+    let unread = |who: &'static str| {
+        let w = &w;
+        async move { w.as_person(who, "GET", "/v1/code/inbox/count", None).await.1["unread"].as_i64() }
+    };
+
+    let (s, c) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@bo can you look? `@ana` in code isn't one" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let (s, list) = inbox("bo", "").await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list.as_array().map(Vec::len), Some(1), "{list}");
+    let row = &list[0];
+    assert_eq!((row["reason"].as_str(), row["read"].as_bool(), row["repo"].as_str(), row["subject"]["kind"].as_str()), (Some("mention"), Some(false), Some("acme/web"), Some("change")), "{row}");
+    assert_eq!((row["subject"]["title"].as_str(), row["actor"]["user"].as_str(), row["comment"].as_str()), (Some("c"), Some("ana"), c["id"].as_str()), "{row}");
+    assert_eq!(unread("bo").await, Some(1));
+    assert_eq!(inbox("ana", "").await.1, json!([]), "nobody's told of their own comment");
+
+    // bo answers: ana, already in the conversation, hears of it; bo doesn't.
+    let (s, _) = w.as_person("bo", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "Looks fine" }))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(inbox("ana", "").await.1[0]["reason"].as_str(), Some("reply"));
+    assert_eq!(inbox("bo", "").await.1[0]["reason"].as_str(), Some("mention"), "an author's own comment leaves their row as it was");
+
+    // Read keeps it in the list; done takes it out until something new happens there.
+    let id = row["id"].as_str().unwrap().to_string();
+    assert_eq!(w.as_person("bo", "POST", "/v1/code/inbox/read", Some(json!({}))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(unread("bo").await, Some(0));
+    assert_eq!(inbox("bo", "").await.1[0]["read"].as_bool(), Some(true));
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [id] }))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(inbox("bo", "").await.1.as_array().map(Vec::len), Some(1), "someone else's ids change nothing");
+    assert_eq!(w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [id] }))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(inbox("bo", "").await.1, json!([]));
+    assert_eq!(inbox("bo", "?all=true").await.1[0]["done"].as_bool(), Some(true));
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "Thanks" }))).await;
+    let back = inbox("bo", "").await.1;
+    assert_eq!((back[0]["reason"].as_str(), back[0]["read"].as_bool(), back[0]["done"].as_bool()), (Some("reply"), Some(false), Some(false)), "{back}");
+
+    // An issue given to bo by ana.
+    let (_, item) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "flaky test" })), A).await;
+    let (s, v) = w.as_person("ana", "PATCH", &format!("/v1/code/work/{}", item["id"].as_str().unwrap()), Some(json!({ "assignee": "bo" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let list = inbox("bo", "").await.1;
+    assert_eq!((list[0]["reason"].as_str(), list[0]["subject"]["kind"].as_str(), list[0]["subject"]["title"].as_str()), (Some("assigned"), Some("work"), Some("flaky test")), "{list}");
+    assert_eq!(unread("bo").await, Some(2));
+
+    // bo loses the org's repos: nothing of acme/web is shown or counted.
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_eq!(inbox("bo", "?all=true").await.1, json!([]));
+    assert_eq!(unread("bo").await, Some(0));
+
+    // An inbox is a person's: a token without one reads none and marks none.
+    assert_eq!(w.a.req("GET", "/v1/code/inbox", None, A).await.1, json!([]));
+    assert_eq!(w.a.req("POST", "/v1/code/inbox/read", Some(json!({})), A).await.0, StatusCode::FORBIDDEN);
+}

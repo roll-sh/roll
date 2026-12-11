@@ -2700,6 +2700,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/search", "code", R, Tgt::List { items: Some("results"), id_field: "repo", kind: None }),
     // What waits on the caller's review: each row by its repo, as the grant reads it.
     row("GET", "/v1/code/review-requests", "code", R, list("repo")),
+    // A person's inbox: each row by its repo, as the grant reads it; the count and the marks are
+    // the person's own state, no repo named.
+    row("GET", "/v1/code/inbox", "code", R, list("repo")),
+    row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
+    row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
