@@ -20,7 +20,7 @@ import { useAgents } from "../use-agents";
 import { gatewayEntries, ManageLine, useGatewayManage } from "./manage";
 import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
-import { ConnectPane } from "./keys";
+import { ConnectPane, MemberLimits } from "./keys";
 import { OverviewPane, UsagePane } from "./panes";
 import { closeGatewayPopup, openGatewayMe, setGatewayTab, useGatewayPopup, type GatewayTab } from "./popup-state";
 
@@ -204,6 +204,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
           ) : ROWS[tab] ? (
             <div className="px-1 pb-4 sm:px-3">
               <GatewayRows g={g} onSetup={() => one.start(plan.host || undefined)} parts={ROWS[tab]} />
+              {tab === "machines" && <MemberLimits view={view} />}
               {tab === "machines" && keys > 0 && (
                 <p className="px-3.5 py-3 text-[12.5px] text-muted">
                   And {keys} key{keys === 1 ? "" : "s"} on its public address.{" "}

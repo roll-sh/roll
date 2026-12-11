@@ -813,11 +813,21 @@ pub struct KeyLimits {
     /// The tokens (input, output and cache) it may use in a UTC day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_tokens: Option<u64>,
+    /// `daily_tokens` is its maker's (`created_by`), not its own: every key they made on the
+    /// gateway counts against it together, revoked ones too, so a new key never starts a fresh
+    /// day. Set on a member's keys ([`GatewayPlan::member_limits`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_person: bool,
 }
 
 impl KeyLimits {
     pub fn is_none(&self) -> bool {
-        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none()
+        self.models.is_empty() && self.expires_at.is_none() && self.daily_tokens.is_none() && !self.per_person
+    }
+
+    /// A member's key's limits from the members' limits: a daily budget is the person's.
+    pub fn for_member(&self) -> KeyLimits {
+        KeyLimits { per_person: self.daily_tokens.is_some(), ..self.clone() }
     }
 
     pub fn check(mut self) -> Result<KeyLimits, String> {
@@ -1315,6 +1325,12 @@ pub struct GatewayPlan {
     /// Its public address, once it was turned on (the relay's: a `PUT` keeps what's there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<GatewayPublic>,
+    /// What every key of someone who doesn't manage the gateway may do (docs/code/gateway.md,
+    /// "Members' limits"): set by whoever manages it, applied to each member's keys, new and old,
+    /// with a daily budget counted per person. Unset: their keys have no limits of their own. A
+    /// `PUT` without it keeps what's there.
+    #[serde(default, skip_serializing_if = "KeyLimits::is_none")]
+    pub member_limits: KeyLimits,
     #[serde(default)]
     pub updated_at: Millis,
 }
@@ -1335,6 +1351,8 @@ impl GatewayPlan {
         if self.members.len() > gateway_limits::CLIENTS {
             return Err(format!("at most {} machines use one gateway", gateway_limits::CLIENTS));
         }
+        // Whose a daily budget is, is each member key's own (`KeyLimits::for_member`).
+        self.member_limits = KeyLimits { per_person: false, ..self.member_limits }.check()?;
         Ok(self)
     }
 

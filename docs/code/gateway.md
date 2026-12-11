@@ -251,7 +251,54 @@ state. Never another person's email, key or usage, whoever asks: the Whole gatew
 manager sees those.
 
 **Bounds.** Someone who doesn't manage the gateway connects at most 16 accounts and makes at most 16
-keys; `gateway.usage` narrows to at most 64 keys; the page lists at most 8 models.
+keys; `gateway.usage` narrows to at most 64 keys; the page lists at most 8 models. Requests side
+by side never pass a cap together: each key being made and each sign-in started takes a place in
+the relay's write that counts them (`agent_gateway_holds`), a key's given back as its hash is kept,
+a sign-in's when it's cancelled or could no longer make an account (its expiry), so a person who
+just finished one may wait out its sign-in window at the cap.
+
+**Asleep or away.** The page never wakes the gateway's computer and never counts as its activity
+(it polls every 20 s, and a sandbox must still go to sleep): it asks the host only while it's
+connected, with commands that leave its idle window alone, and otherwise answers from its last
+`hello` with `live: false`, saying quietly that it isn't connected.
+
+### Members' limits
+
+What a key may do (models, an expiry, tokens a day) is a manager's call, never the key's maker's
+when they don't manage the gateway. The plan carries **members' limits** (`member_limits`, set in
+the popup's Machines and people by whoever manages it), and every key of someone who doesn't manage
+the gateway has exactly those:
+
+- **Made with them.** `POST …/gateway/keys` gives a member's key the members' limits; limits a member
+  sends are refused (403).
+- **Per person.** A daily budget in them is the person's, not each key's (`KeyLimits::per_person`):
+  the host counts every key the person ever made on it, revoked ones too (`client_people`), so
+  revoking a key and making another never starts a fresh day, and more keys never mean more tokens.
+- **Changed with them.** A manager changing them sends `gateway.client.limits` for every member's
+  key the host reports, now and again as it next connects, so an older key never keeps looser
+  limits. Limits set on one member's key by hand are put back to the members' at the next one.
+- **None set** (the default): members' keys have no limits of their own, like a manager's; the
+  gateway's routes and the 16-key cap still hold. A manager sets them to tighten that.
+
+A manager's own keys keep the limits they choose.
+
+### Leaving
+
+What a person made acts only at their rights now:
+
+- **Their keys** work at the public address only while they're the owner or in its org, asked on
+  every request with no cache (`gateway_people::maker_in`): out of it, a key is answered as an
+  unknown one. Leaving also revokes them (`revoke_pending`, sent to the host now or with its next
+  `hello`), so the host's own addresses refuse them too. A key from before makers were recorded is
+  the owner's admins'.
+- **Their accounts** are paused on the host (`gateway.account.pause`), not removed: the
+  subscription is the person's, so it stays theirs to remove. rolld calls
+  `Code::gateway_person_left` on `org.lost`, `org.remove` and `org.leave`; roll code asks whether
+  they're still in the org (a demotion changes nothing here) and records them in
+  `agent_gateway_departed`, settled now or as the host next connects.
+- **Out of the org**, they still pause, resume or remove an account they connected
+  (`PATCH`/`DELETE …/gateway/accounts/{id}`, signed in as themselves), and nothing else of the
+  gateway: another account is a 404, told from the host's last `hello` before it's woken.
 
 ## THE NOTICE
 
@@ -421,8 +468,9 @@ the same requests. The relay keeps only what it needs to refuse at the edge.
   shows it once. The relay keeps the hash (`agent_gateway_keys`), never the key; a host too old to
   answer the hash has the key revoked again (409).
 - **Checked twice, every request, never cached.** The relay refuses a key that isn't a live public
-  key of this owner (the hash looked up now) before anything reaches the host; the host checks it
-  again in constant time with its limits. A revoke takes effect at the relay at once and on the
+  key of this owner (the hash looked up now), or whose maker is out of the owner's org now
+  ("Leaving"), before anything reaches the host; the host checks it again in constant time with its
+  limits. A revoke takes effect at the relay at once and on the
   host now or as it next connects (`revoke_pending`, sent with its `hello`).
 - **Leaked keys are revoked.** The checksum lets roll's scans find them
   (`Access::on_leaked("rgk_")`: a key landed in a roll repo, or GitHub's secret scanning), and

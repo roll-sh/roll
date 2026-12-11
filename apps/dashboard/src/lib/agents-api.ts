@@ -994,6 +994,8 @@ export interface KeyLimits {
   expires_at?: Millis;
   /** Tokens (input, output, cache) a UTC day. */
   daily_tokens?: number;
+  /** `daily_tokens` is its maker's, across every key they made (a member's keys). */
+  per_person?: boolean;
 }
 
 /** What a public key is sealed with for the browser that asked for it. */
@@ -1276,6 +1278,8 @@ export interface GatewayPlan {
   updated_at: Millis;
   /** Its public address, once turned on (the relay's: a save keeps what's there). */
   public?: GatewayPublic;
+  /** What every key of someone who doesn't manage the gateway may do (a save without it keeps it). */
+  member_limits?: KeyLimits;
 }
 
 /** Something a move couldn't carry, by name, with why: it's signed in or set again on the new machine. */
@@ -2700,7 +2704,7 @@ const gatewayRunD: Decoder<GatewayRun> = withDefault(
   () => ({ state: "stopped" as const }),
 );
 const keyStateD = literal("none", "sealed", "reference");
-const keyLimitsD = obj<KeyLimits>({ models: optional(array(str)), expires_at: optional(int), daily_tokens: optional(int) });
+const keyLimitsD = obj<KeyLimits>({ models: optional(array(str)), expires_at: optional(int), daily_tokens: optional(int), per_person: optional(bool) });
 const gatewayClientD = obj<GatewayClient>({
   id: str,
   name: str,
@@ -2789,6 +2793,7 @@ export const gatewayPlanD = obj<GatewayPlan>({
   acknowledged_at: withDefault(int, () => 0),
   updated_at: withDefault(int, () => 0),
   public: optional(obj<GatewayPublic>({ slug: str, on: bool, url: optional(str) })),
+  member_limits: optional(keyLimitsD),
 });
 export const gatewayPublicSetD = obj<GatewayPublicSet>({ on: bool });
 export const gatewayKeyNewD = obj<GatewayKeyNew>({ name: str, seal_key: str, limits: optional(keyLimitsD) });

@@ -49,7 +49,8 @@
           "models": [
             "claude-*"
           ],
-          "daily_tokens": 2000000
+          "daily_tokens": 2000000,
+          "per_person": true
         },
         "last4": "k3qa",
         "created_by": "ada",

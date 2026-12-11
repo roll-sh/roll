@@ -12,10 +12,17 @@
 //!   on the request, never a copy.
 //! - **Their keys**: `POST …/gateway/keys` and `DELETE …/gateway/keys/{client}` (`gateway.rs`) take
 //!   them too, for their own keys (`agent_gateway_keys.created_by`).
+//! - **After they leave**: someone out of the org still pauses, resumes or removes an account they
+//!   connected (`…/gateway/accounts/{account}`), and only that ([`former`]); everything else of
+//!   theirs stops (`gateway_people.rs`).
+//!
+//! The page never wakes a sleeping gateway machine, nor keeps one up: it asks the host only while
+//! it's connected, quietly, and answers from its last `hello` otherwise (`live: false`).
 //!
 //! Agents' and bots' tokens get a 403: a person's page is a person's.
 
 use super::gateway::{command_error, no_plan, plan};
+use super::gateway_people::{self, Hold};
 use super::store::{self, MachineRow};
 use crate::api::Body;
 use crate::model::Owner;
@@ -81,6 +88,22 @@ pub(crate) fn person(code: &Code, caller: &Caller, owner: &str) -> Result<(Owner
     Ok((o, Person { id, name: shown, role, manages }))
 }
 
+/// Someone out of the owner's org now, signed in as themselves: on the account routes they act on
+/// the accounts they connected, and nothing else (a member who left can still stop the org using
+/// their subscription). The owner's people are [`person`]'s.
+fn former(code: &Code, caller: &Caller, owner: &str) -> Result<(Owner, Person)> {
+    match person(code, caller, owner) {
+        Err(Error::Forbidden(why)) => match caller {
+            Caller::Owner { id, name, .. } if caller.agent().is_none() && caller.bot().is_none() => {
+                let o = code.owner_or_404(owner)?;
+                Ok((o, Person { id: id.clone(), name: name.clone(), role: GatewayRole::Member, manages: false }))
+            }
+            _ => Err(Error::Forbidden(why)),
+        },
+        other => other,
+    }
+}
+
 /// The gateway's machine, live (else a 409: its accounts and keys went with it).
 fn host_of(code: &Code, o: &Owner) -> Result<(agent_proto::GatewayPlan, MachineRow)> {
     let p = plan(code.db.sql(), &o.id)?.ok_or_else(no_plan)?;
@@ -99,15 +122,30 @@ async fn ask(code: &Code, host: &MachineRow, by: &str, command: Command) -> Repl
     code.machine_command(host, format!("gw-me-{}", super::api::random_hex(8)), by.to_string(), command, None).await
 }
 
-async fn status(code: &Code, host: &MachineRow, by: &str) -> Result<GatewayStatus> {
-    match ask(code, host, by, Command::GatewayStatus {}).await {
+/// How a read reaches the host: woken for it (an action), or only while it's connected and without
+/// counting as its activity (the page, which polls).
+#[derive(Clone, Copy)]
+enum Reach {
+    Wake,
+    Quiet,
+}
+
+async fn read(code: &Code, host: &MachineRow, by: &str, command: Command, reach: Reach) -> Reply {
+    match reach {
+        Reach::Wake => ask(code, host, by, command).await,
+        Reach::Quiet => code.agents.command_quiet(&host.id, format!("gw-me-{}", super::api::random_hex(8)), by.to_string(), command).await,
+    }
+}
+
+async fn status(code: &Code, host: &MachineRow, by: &str, reach: Reach) -> Result<GatewayStatus> {
+    match read(code, host, by, Command::GatewayStatus {}, reach).await {
         Reply::GatewayStatus(s) => Ok(s),
         other => Err(command_error(&host.name, other)),
     }
 }
 
 async fn usage(code: &Code, host: &MachineRow, by: &str, from: u64, to: u64, group: UsageBy, clients: Vec<String>) -> Option<UsageReport> {
-    match ask(code, host, by, Command::GatewayUsage { from, to, by: group, bucket: UsageBucket::Day, clients }).await {
+    match read(code, host, by, Command::GatewayUsage { from, to, by: group, bucket: UsageBucket::Day, clients }, Reach::Quiet).await {
         Reply::GatewayUsage(r) => Some(r),
         _ => None,
     }
@@ -138,7 +176,8 @@ pub(super) async fn get_me(State(code): State<Arc<Code>>, caller: Caller, Path(o
     let (plan, host) = host_of(&code, &o)?;
     let by = super::api::sender(&caller);
     let info = reported(&host).cloned();
-    let live = status(&code, &host, &by).await.ok();
+    // Asleep or away: what it last said, never woken for a page.
+    let live = status(&code, &host, &by, Reach::Quiet).await.ok();
     let accounts = live.as_ref().map(|s| s.accounts.clone()).or_else(|| info.as_ref().map(|i| i.accounts.clone())).unwrap_or_default();
     let (mine, others): (Vec<GatewayAccount>, Vec<GatewayAccount>) = accounts.into_iter().partition(|a| p.connected(a));
     let others = others.into_iter().map(|a| SharedAccount { provider: a.provider, state: a.state }).collect();
@@ -254,22 +293,34 @@ fn signin_id(id: &str) -> Result<()> {
 
 /// `POST …/gateway/signins GatewaySigninNew` → [`GatewaySignin`]: an account of theirs, signing in
 /// on the gateway's machine. Someone who doesn't manage the gateway connects at most
-/// [`gateway_limits::PERSON_ACCOUNTS`].
+/// [`gateway_limits::PERSON_ACCOUNTS`], a sign-in they started counting until it could no longer
+/// make an account (`gateway_people::hold`).
 pub(super) async fn signin_start(State(code): State<Arc<Code>>, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<GatewaySignin>> {
     let (o, p) = person(&code, &caller, &owner)?;
     let want: GatewaySigninNew = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid sign-in: {e}")))?;
     let (_, host) = host_of(&code, &o)?;
     let by = super::api::sender(&caller);
-    if !p.manages {
-        let theirs = status(&code, &host, &by).await?.accounts.iter().filter(|a| p.connected(a)).count();
-        if theirs >= gateway_limits::PERSON_ACCOUNTS {
-            return Err(Error::Conflict(format!("you've connected {} accounts already: remove one first", gateway_limits::PERSON_ACCOUNTS)));
-        }
-    }
+    let hold = if p.manages {
+        None
+    } else {
+        let theirs = status(&code, &host, &by, Reach::Wake).await?.accounts.iter().filter(|a| p.connected(a)).count();
+        let full = || Error::Conflict(format!("you've connected {} accounts already: remove one first", gateway_limits::PERSON_ACCOUNTS));
+        Some(gateway_people::hold(&code, &o.id, &p.id, Hold::Signin, theirs, gateway_limits::PERSON_ACCOUNTS, full)?)
+    };
     let start = Command::GatewaySigninStart { provider: want.provider, flow: want.flow, added_by: Some(p.id.clone()) };
     match ask(&code, &host, &by, start).await {
-        Reply::GatewaySignin(s) => Ok(Json(s)),
-        other => Err(command_error(&host.name, other)),
+        Reply::GatewaySignin(s) => {
+            if let Some(h) = &hold {
+                gateway_people::hold_signin(&code, h, &s.id, s.expires_at);
+            }
+            Ok(Json(s))
+        }
+        other => {
+            if let Some(h) = &hold {
+                gateway_people::release(&code, h);
+            }
+            Err(command_error(&host.name, other))
+        }
     }
 }
 
@@ -315,31 +366,49 @@ pub(super) async fn signin_cancel(State(code): State<Arc<Code>>, caller: Caller,
     let (_, host) = host_of(&code, &o)?;
     let by = super::api::sender(&caller);
     own_signin(&code, &host, &p, &by, &id).await?;
-    match ask(&code, &host, &by, Command::GatewaySigninCancel { id }).await {
-        Reply::Ok => Ok(axum::http::StatusCode::NO_CONTENT),
+    match ask(&code, &host, &by, Command::GatewaySigninCancel { id: id.clone() }).await {
+        Reply::Ok => {
+            gateway_people::release_signin(&code, &o.id, &id);
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
         other => Err(command_error(&host.name, other)),
     }
 }
 
 /// The account as the host has it now, when it's the caller's to change: they connected it, or
-/// they manage the gateway. Anyone else's is a 403.
-async fn own_account(code: &Code, host: &MachineRow, o: &Owner, p: &Person, by: &str, account: &str) -> Result<GatewayAccount> {
-    let found = status(code, host, by).await?.accounts.into_iter().find(|a| a.id == account);
+/// they manage the gateway. Anyone else's is a 403; to someone out of the org ([`former`]), any
+/// account they didn't connect is a 404, told from the host's last `hello` before it's woken.
+async fn own_account(code: &Code, host: &MachineRow, o: &Owner, p: &Person, by: &str, account: &str, gone: bool) -> Result<GatewayAccount> {
+    if gone && !reported(host).is_some_and(|g| g.accounts.iter().any(|a| a.id == account && p.connected(a))) {
+        return Err(Error::NotFound(format!("account {account}")));
+    }
+    let found = status(code, host, by, Reach::Wake).await?.accounts.into_iter().find(|a| a.id == account);
     let Some(a) = found else { return Err(Error::NotFound(format!("account {account}"))) };
+    if gone && !p.connected(&a) {
+        return Err(Error::NotFound(format!("account {account}")));
+    }
     if !p.manages && !p.connected(&a) {
         return Err(Error::Forbidden(format!("only whoever connected it, or {}'s admins, change an account", o.name)));
     }
     Ok(a)
 }
 
+/// Whether `caller` is one of the owner's people, or someone who left it ([`former`]).
+fn account_actor(code: &Code, caller: &Caller, owner: &str) -> Result<(Owner, Person, bool)> {
+    match person(code, caller, owner) {
+        Ok((o, p)) => Ok((o, p, false)),
+        Err(_) => former(code, caller, owner).map(|(o, p)| (o, p, true)),
+    }
+}
+
 /// `PATCH …/gateway/accounts/{account} GatewayAccountSet`: paused (no request goes to it; it stays
-/// signed in) or resumed.
+/// signed in) or resumed. Whoever connected it may, in the org or not.
 pub(super) async fn account_set(State(code): State<Arc<Code>>, caller: Caller, Path((owner, account)): Path<(String, String)>, Body(b): Body) -> Result<Json<GatewayAccount>> {
-    let (o, p) = person(&code, &caller, &owner)?;
+    let (o, p, gone) = account_actor(&code, &caller, &owner)?;
     let want: GatewayAccountSet = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid account: {e}")))?;
     let (_, host) = host_of(&code, &o)?;
     let by = super::api::sender(&caller);
-    let mut a = own_account(&code, &host, &o, &p, &by, &account).await?;
+    let mut a = own_account(&code, &host, &o, &p, &by, &account, gone).await?;
     match ask(&code, &host, &by, Command::GatewayAccountPause { account, paused: want.paused }).await {
         Reply::Ok => {
             if want.paused && a.state != AccountState::SignedOut {
@@ -354,11 +423,12 @@ pub(super) async fn account_set(State(code): State<Arc<Code>>, caller: Caller, P
 }
 
 /// `DELETE …/gateway/accounts/{account}`: signed out of the gateway, its tokens deleted on the host.
+/// Whoever connected it may, in the org or not.
 pub(super) async fn account_remove(State(code): State<Arc<Code>>, caller: Caller, Path((owner, account)): Path<(String, String)>) -> Result<axum::http::StatusCode> {
-    let (o, p) = person(&code, &caller, &owner)?;
+    let (o, p, gone) = account_actor(&code, &caller, &owner)?;
     let (_, host) = host_of(&code, &o)?;
     let by = super::api::sender(&caller);
-    own_account(&code, &host, &o, &p, &by, &account).await?;
+    own_account(&code, &host, &o, &p, &by, &account, gone).await?;
     match ask(&code, &host, &by, Command::GatewayAccountRemove { account }).await {
         Reply::Ok => Ok(axum::http::StatusCode::NO_CONTENT),
         other => Err(command_error(&host.name, other)),

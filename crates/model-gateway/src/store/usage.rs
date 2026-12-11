@@ -62,6 +62,15 @@ pub(super) fn tokens_since(db: &Connection, client: &str, from: u64) -> anyhow::
     Ok(from_sql(n))
 }
 
+pub(super) fn person_tokens_since(db: &Connection, person: &str, from: u64) -> anyhow::Result<u64> {
+    let n: i64 = db
+        .prepare_cached(
+            "SELECT coalesce(sum(input + output + cache_read + cache_write), 0) FROM usage WHERE client IN (SELECT client FROM client_people WHERE person = ?1) AND hour >= ?2",
+        )?
+        .query_row(params![person, sql_int(from - from % HOUR)], |r| r.get(0))?;
+    Ok(from_sql(n))
+}
+
 pub(super) fn report(db: &Connection, from: u64, to: u64, by: UsageBy, bucket: UsageBucket, clients: &[String]) -> anyhow::Result<UsageReport> {
     if clients.len() > gateway_limits::USAGE_CLIENTS {
         anyhow::bail!("usage is narrowed to at most {} client keys", gateway_limits::USAGE_CLIENTS);

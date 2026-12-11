@@ -556,7 +556,7 @@ fn commands() -> Vec<Command> {
             machine: None,
             seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(),
             public: true,
-            limits: KeyLimits { models: vec!["claude-*".into()], expires_at: Some(T + 30 * 86_400_000), daily_tokens: Some(2_000_000) },
+            limits: KeyLimits { models: vec!["claude-*".into()], expires_at: Some(T + 30 * 86_400_000), daily_tokens: Some(2_000_000), per_person: false },
             by: Some("ada".into()),
         },
         Command::GatewayClientLimits { client: "gwc_5f1d2c3b4a596877".into(), name: Some("Ada's laptop".into()), limits: KeyLimits::default() },
@@ -1288,7 +1288,7 @@ fn public_client() -> GatewayClient {
         machine: None,
         created_at: T,
         public: true,
-        limits: KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(2_000_000) },
+        limits: KeyLimits { models: vec!["claude-*".into()], expires_at: None, daily_tokens: Some(2_000_000), per_person: true },
         last4: Some("k3qa".into()),
         created_by: Some("ada".into()),
         tools: vec!["Claude Code".into(), "Codex".into()],
@@ -1426,6 +1426,7 @@ fn gateway_plans() -> Vec<GatewayPlan> {
         acknowledged_at: T,
         updated_at: T,
         public: Some(GatewayPublic { slug: "acme-kqvz".into(), on: true, url: "https://acme-kqvz.gateway.roll.sh".into() }),
+        member_limits: KeyLimits { models: vec!["claude-*".into()], daily_tokens: Some(2_000_000), ..KeyLimits::default() },
     }]
 }
 
@@ -1682,7 +1683,7 @@ fn fixtures() {
         "gateway_key_news",
         vec![
             GatewayKeyNew { name: "Ada's laptop".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits::default() },
-            GatewayKeyNew { name: "CI".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits { models: vec!["claude-sonnet-4-5".into()], expires_at: Some(T), daily_tokens: None } },
+            GatewayKeyNew { name: "CI".into(), seal_key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into(), limits: KeyLimits { models: vec!["claude-sonnet-4-5".into()], expires_at: Some(T), daily_tokens: None, per_person: false } },
         ],
     );
     check("gateway_keys_made", vec![GatewayKeyMade { client: public_client(), sealed: sealed(), url: "https://acme-kqvz.gateway.roll.sh".into() }]);

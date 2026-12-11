@@ -730,37 +730,55 @@ async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoke
     }
 }
 
-/// acme's people for "Your model access": ana and bo, members who don't manage it.
+/// acme's people for "Your model access": ana and bo, members who don't manage it, by their roll
+/// user id and their roll code owner.
 #[derive(Default)]
 struct People {
     by_user: std::sync::Mutex<std::collections::BTreeMap<String, code_control::Orgs>>,
+    by_owner: std::sync::Mutex<std::collections::BTreeMap<String, code_control::Orgs>>,
+}
+
+impl People {
+    /// `user` (roll code owner `id`) is out of every org now.
+    fn leave(&self, user: &str, id: &str) {
+        self.by_user.lock().unwrap().remove(&format!("usr_{user}"));
+        self.by_owner.lock().unwrap().remove(id);
+    }
 }
 
 impl code_control::OrgReach for People {
     fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
         Ok(self.by_user.lock().unwrap().get(user).cloned().unwrap_or_default())
     }
-    fn orgs_of_owner(&self, _code_owner: &str) -> Result<code_control::Orgs, String> {
-        Ok(code_control::Orgs::default())
+    fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        Ok(self.by_owner.lock().unwrap().get(code_owner).cloned().unwrap_or_default())
     }
     fn people(&self, _code_owner: &str, _all: bool, _limit: usize) -> Result<code_control::OrgPeople, String> {
         Ok(code_control::OrgPeople { count: 0, members: vec![] })
     }
 }
 
-/// ana and bo as acme's members (reading its repos, managing nothing): their roll user ids.
+/// ana and bo as acme's members (reading its repos, managing nothing): their roll code owners.
 fn members(w: &World) -> (String, String) {
+    let (ana, bo, _) = people(w);
+    (ana, bo)
+}
+
+/// [`members`], and acme's people, to take them out of it.
+fn people(w: &World) -> (String, String, Arc<People>) {
     let acme = w.a.code.owner_or_404("acme").unwrap().id;
     let reach = Arc::new(People::default());
     let mut ids = vec![];
     for name in ["ana", "bo"] {
         let id = w.a.code.create_user_owner(name, &name.to_uppercase()).unwrap().unwrap();
         let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Read), manages: false };
-        reach.by_user.lock().unwrap().insert(format!("usr_{name}"), code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(acme.clone(), access)]))));
+        let orgs = code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(acme.clone(), access)])));
+        reach.by_user.lock().unwrap().insert(format!("usr_{name}"), orgs.clone());
+        reach.by_owner.lock().unwrap().insert(id.clone(), orgs);
         ids.push(id);
     }
-    w.a.code.set_org_reach(reach);
-    (ids[0].clone(), ids[1].clone())
+    w.a.code.set_org_reach(reach.clone());
+    (ids[0].clone(), ids[1].clone(), reach)
 }
 
 /// A request as `user` (roll code owner `id`), signed in.
@@ -931,4 +949,193 @@ async fn a_members_page_shows_others_only_as_totals() {
     for theirs in ["bo@secret.dev", "gwa_bo", "gwc_bo", "BBBB", &bo, "Pro"] {
         assert!(!page.contains(theirs), "{theirs} is bo's: {page}");
     }
+}
+
+/// The host's answer to `gateway.client.issue`: a client and a key of its own, its hash for the
+/// relay. The key.
+async fn answer_issue(h: &mut Daemon, id: String, n: usize) -> String {
+    let key = roll_auth::credentials::new_secret("rgk_");
+    let hash = { use sha2::Digest; hex::encode(sha2::Sha256::digest(key.as_bytes())) };
+    let client = GatewayClient { id: format!("gwc_{n:016x}"), name: format!("key {n}"), public: true, ..Default::default() };
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box("K"), key_hash: Some(hash) }) }).await;
+    key
+}
+
+/// Members' limits (docs/code/gateway.md): limits a member sends are refused; whoever manages the
+/// gateway sets the members' limits, every member's key on the host takes them (the daily budget
+/// being the person's), a plan saved without them keeps them, and a member's new key gets them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_keys_take_the_members_limits() {
+    let w = Arc::new(world().await);
+    let (ana, bo) = members(&w);
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello_with_keys(&ana, &bo)).await;
+    let base = "/v1/code/agents/acme/gateway";
+    assert_eq!(w.req("PUT", base, Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let mine = json!({ "name": "laptop", "seal_key": seal_key(9), "limits": { "daily_tokens": 1_000_000_000u64 } });
+    let (s, v) = as_person(&w.a, "ana", &ana, "POST", &format!("{base}/keys"), Some(mine)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    let mut set = plan(&host, "http://gw.tailnet:8790");
+    set["member_limits"] = json!({ "models": ["claude-*"], "daily_tokens": 5000 });
+    let (s, v) = w.req("PUT", base, Some(set), &w.owner).await;
+    assert_eq!((s, &v["member_limits"]), (StatusCode::OK, &json!({ "models": ["claude-*"], "daily_tokens": 5000 })), "{v}");
+    let theirs = agent_proto::KeyLimits { models: vec!["claude-*".into()], daily_tokens: Some(5000), per_person: true, ..Default::default() };
+    let mut changed = vec![];
+    for _ in 0..2 {
+        let (id, c) = next_command(&mut h).await;
+        let Command::GatewayClientLimits { client, name: None, limits } = c else { panic!("not gateway.client.limits: {c:?}") };
+        assert_eq!(limits, theirs, "{client}");
+        changed.push(client);
+        h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    }
+    changed.sort();
+    assert_eq!(changed, ["gwc_ana", "gwc_bo"]);
+    let (_, v) = w.req("PUT", base, Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await;
+    assert_eq!(v["member_limits"]["daily_tokens"], 5000, "kept: {v}");
+
+    let pending = {
+        let (w, ana) = (w.clone(), ana.clone());
+        tokio::spawn(async move { as_person(&w.a, "ana", &ana, "POST", "/v1/code/agents/acme/gateway/keys", Some(json!({ "name": "laptop", "seal_key": seal_key(9) }))).await })
+    };
+    let (id, c) = next_command(&mut h).await;
+    let Command::GatewayClientIssue { limits, by, .. } = c else { panic!("not gateway.client.issue: {c:?}") };
+    assert_eq!((limits, by), (theirs, Some(ana.clone())));
+    answer_issue(&mut h, id, 1).await;
+    let (s, v) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// A member's key works only while they're in the org, asked on every request: once they're out,
+/// the public address answers it as it answers a key it doesn't know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_key_stops_at_the_public_address_once_they_leave() {
+    let w = Arc::new(world().await);
+    let (ana, _, reach) = people(&w);
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello(1)).await;
+    let base = "/v1/code/agents/acme/gateway";
+    assert_eq!(w.req("PUT", base, Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let (s, v) = w.req("PUT", &format!("{base}/public"), Some(json!({ "on": true })), &w.owner).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let slug = v["public"]["slug"].as_str().unwrap().to_string();
+    let pending = {
+        let (w, ana) = (w.clone(), ana.clone());
+        tokio::spawn(async move { as_person(&w.a, "ana", &ana, "POST", "/v1/code/agents/acme/gateway/keys", Some(json!({ "name": "laptop", "seal_key": seal_key(9) }))).await })
+    };
+    let (id, _) = next_command(&mut h).await;
+    let key = answer_issue(&mut h, id, 1).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+
+    let port = w.url.rsplit(':').next().unwrap().to_string();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let http = reqwest::Client::builder().resolve(&format!("{slug}.gateway.localhost"), addr).resolve("gateway.localhost", addr).build().unwrap();
+    let connect = || http.get(format!("http://gateway.localhost:{port}/v1/connect")).bearer_auth(&key).send();
+    assert_eq!(connect().await.unwrap().status(), 200);
+
+    reach.leave("ana", &ana);
+    assert_eq!(connect().await.unwrap().status(), 401);
+    let r = http.post(format!("http://{slug}.gateway.localhost:{port}/v1/messages")).bearer_auth(&key).body(r#"{"model":"claude-haiku-4-5"}"#).send().await.unwrap();
+    assert_eq!(r.status(), 401, "refused at the relay: nothing reaches the host");
+}
+
+/// Leaving the org (docs/code/gateway.md, "Leaving"): the accounts someone connected are paused on
+/// the gateway's machine, as it next connects when it's away. Out of the org, they still resume,
+/// pause or remove an account they connected, and nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn someone_who_left_still_stops_their_account_and_leaving_pauses_it() {
+    let w = Arc::new(world().await);
+    let (ana, bo, reach) = people(&w);
+    let acme = w.a.code.owner_or_404("acme").unwrap().id;
+    let reporting = || {
+        let mut v = serde_json::to_value(hello_with_keys(&ana, &bo)).unwrap();
+        let Reply::GatewayStatus(st) = status_of(&ana, &bo) else { unreachable!() };
+        v["settings"]["gateway"]["accounts"] = serde_json::to_value(st.accounts).unwrap();
+        serde_json::from_value::<MachineInfo>(v).unwrap()
+    };
+    let (host, host_token) = w.machine("studio").await;
+    let h = connect(&w.url, &host_token, reporting()).await;
+    let base = "/v1/code/agents/acme/gateway";
+    assert_eq!(w.req("PUT", base, Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+
+    // bo leaves while the gateway's machine is away.
+    drop(h);
+    for _ in 0..500 {
+        if !w.a.code.agents.online(&host) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    reach.leave("bo", &bo);
+    w.a.code.gateway_person_left(&acme, &bo).unwrap();
+
+    // It's back: his account is paused, ana's isn't.
+    let mut h = connect(&w.url, &host_token, reporting()).await;
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayAccountPause { account: "gwa_bo".into(), paused: true });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+
+    let person = |method: &'static str, path: String, body: Option<Value>| {
+        let (w, bo) = (w.clone(), bo.clone());
+        tokio::spawn(async move { as_person(&w.a, "bo", &bo, method, &path, body).await })
+    };
+    // His own: resumed, then removed.
+    let pending = person("PATCH", format!("{base}/accounts/gwa_bo"), Some(json!({ "paused": false })));
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayAccountPause { account: "gwa_bo".into(), paused: false });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+    // Not ana's, and nothing goes to the host for it.
+    assert_eq!(person("PATCH", format!("{base}/accounts/gwa_ana"), Some(json!({ "paused": true }))).await.unwrap().0, StatusCode::NOT_FOUND);
+    let pending = person("DELETE", format!("{base}/accounts/gwa_bo"), None);
+    answer_status(&mut h, &ana, &bo).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayAccountRemove { account: "gwa_bo".into() });
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::NO_CONTENT);
+    // Nothing else of the gateway is his now.
+    assert_eq!(person("GET", format!("{base}/me"), None).await.unwrap().0, StatusCode::FORBIDDEN);
+    assert_eq!(person("POST", format!("{base}/signins"), Some(json!({ "provider": "claude" }))).await.unwrap().0, StatusCode::FORBIDDEN);
+}
+
+/// A person's cap on keys holds for keys asked for side by side: each takes a place in the write
+/// that counts them, so no more than the cap ever reach the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_made_side_by_side_stay_under_a_persons_cap() {
+    let w = Arc::new(world().await);
+    let (ana, _) = members(&w);
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello(1)).await;
+    assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan(&host, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answering = {
+        let issued = issued.clone();
+        tokio::spawn(async move {
+            loop {
+                let (id, c) = next_command(&mut h).await;
+                assert!(matches!(c, Command::GatewayClientIssue { .. }), "not gateway.client.issue: {c:?}");
+                let n = issued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answer_issue(&mut h, id, n).await;
+            }
+        })
+    };
+    let cap = agent_proto::gateway_limits::PERSON_KEYS;
+    let mut asks = tokio::task::JoinSet::new();
+    for n in 0..cap + 4 {
+        let (w, ana) = (w.clone(), ana.clone());
+        asks.spawn(async move { as_person(&w.a, "ana", &ana, "POST", "/v1/code/agents/acme/gateway/keys", Some(json!({ "name": format!("k{n}"), "seal_key": seal_key(9) }))).await });
+    }
+    let mut made = 0;
+    while let Some(r) = asks.join_next().await {
+        let (s, v) = r.unwrap();
+        match s {
+            StatusCode::OK => made += 1,
+            StatusCode::CONFLICT => {}
+            other => panic!("{other}: {v}"),
+        }
+    }
+    answering.abort();
+    assert_eq!((made, issued.load(std::sync::atomic::Ordering::SeqCst)), (cap, cap));
 }

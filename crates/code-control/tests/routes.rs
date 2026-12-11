@@ -1102,6 +1102,9 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
     for (who, token, want) in [("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
         for (m, p, body) in &routes {
+            // Someone who left the org still acts on an account they connected: to anyone signed
+            // in outside it, an account they didn't connect is a 404.
+            let want = if who == "another owner" && p.contains("/accounts/") { NOT_FOUND } else { want };
             assert_eq!(call(a, m, p, *body, token).await, want, "{who}: {m} {p}");
         }
     }

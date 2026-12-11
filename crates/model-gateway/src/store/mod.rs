@@ -154,6 +154,15 @@ const MIGRATIONS: &[&str] = &[r"
 ", r"
     ALTER TABLE accounts ADD COLUMN added_by TEXT;
     ALTER TABLE accounts ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+", r"
+    -- Who made each public key, kept when the key is revoked: a person's daily budget
+    -- (`KeyLimits::per_person`) counts every key they made, so a new one never starts a fresh day.
+    CREATE TABLE client_people (
+        client TEXT PRIMARY KEY,
+        person TEXT NOT NULL
+    );
+    CREATE INDEX client_people_person ON client_people (person);
+    INSERT INTO client_people (client, person) SELECT id, created_by FROM clients WHERE created_by IS NOT NULL;
 "];
 
 pub struct Store {
@@ -242,6 +251,11 @@ impl Store {
     /// The tokens `client` used since `from` (input, output and cache, as usage counts them).
     pub fn tokens_since(&self, client: &str, from: u64) -> anyhow::Result<u64> {
         usage::tokens_since(&self.db(), client, from)
+    }
+
+    /// The tokens every key `person` made used since `from`, revoked keys' too.
+    pub fn person_tokens_since(&self, person: &str, from: u64) -> anyhow::Result<u64> {
+        usage::person_tokens_since(&self.db(), person, from)
     }
 
     /// The client `key` belongs to, if it's a live key.
