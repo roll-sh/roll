@@ -300,7 +300,7 @@ export function ResourceSheet({
                 <div className="flex items-baseline gap-2">
                   <span className="text-[10.5px] text-subtle">{month.label}</span>
                   {spent == null ? (
-                    <span className="ml-auto text-[11px] text-subtle">{spent === null ? "no usage reported" : "—"}</span>
+                    <span className="ml-auto text-[11px] text-subtle">{spent === null ? "couldn't be read just now" : "—"}</span>
                   ) : (
                     <>
                       <span className="font-mono text-[12.5px] font-semibold tracking-[-0.01em]">{usd(spent)}</span>
