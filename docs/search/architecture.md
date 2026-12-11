@@ -153,17 +153,29 @@ server.
    request lease). The waits are every call to an inference endpoint (a `semantic_text`
    write's embeddings, up to `roll.inference.max_timeout`, 120 s; an `inference` or
    `text_embedding` ingest processor; a search's query embedding; `_inference` itself, the
-   rate limiter's wait included), a JWT realm's key fetch (and the wait for another request's
-   fetch of the same keys), and a `_reindex` from a remote cluster's pages. So tenants whose
-   endpoints are slow hold no slot at all, however many there are: before, two of them held
-   every write slot of any node (each cluster may take all but one). CPU work stays inside the
-   slots: the embeddings are applied, mapped and indexed after the slots are back, and a
-   bulk's items to one shard still apply in order. Elasticsearch's bulk inference filter
-   likewise calls the endpoints before the write reaches its `write` pool. The rule that keeps
-   it free of deadlock: nothing held across such a wait (a lock, a turn) is what another
-   request waits for while it holds slots, so a wait for another request's remote wait is
-   inside the wait too. A cluster's `max_in_flight` still bounds how many of its requests wait
-   at once.
+   rate limiter's wait included), a `_reindex` from a remote cluster's pages, and a by-query
+   run's throttle delay. A JWT realm's key fetch (and the wait for another request's fetch of
+   the same keys) gives back the node's slots but keeps the request's pool slot, which is its
+   cluster's own and taken before authentication. So tenants whose endpoints are slow hold no
+   node slot at all, however many there are: before, two of them held every write slot of any
+   node (each cluster may take all but one).
+
+   CPU work stays inside the slots. A request with branches running at once (a by-query run's
+   slices, a bulk's embedding calls in one wave: `thread_pool::join_branches`) gives them back
+   only while every branch waits, and a branch whose wait ends takes them back before it goes
+   on, one take-back at a time per request, so a request never queues twice for the same slot.
+   A wait answered at its first poll (a cached answer) gives nothing back, so fast endpoints
+   pay no queue turn. A wait dropped before its end (a cancelled or timed-out remote
+   `_reindex`) leaves the slots owed, and the code that goes on takes them back first
+   (`thread_pool::settle`). The embeddings are applied, mapped and indexed after the slots are
+   back, and a bulk's items to one shard still apply in order. Elasticsearch's bulk inference
+   filter likewise calls the endpoints before the write reaches its `write` pool. A request
+   coming back from a wait queues in its pool like any other and counts in its `queue` (and
+   toward `queue_size`), but it's never refused; the pool's task time counts only the spans a
+   slot was held. The rule that keeps it free of deadlock: nothing held across such a wait (a
+   lock, a turn) is what another request waits for while it holds slots, so a wait for another
+   request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
+   many of its requests wait at once.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

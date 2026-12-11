@@ -615,6 +615,8 @@ struct Slots {
     /// A write: it takes a slot of the writes' share before its running slot.
     writes: bool,
     held: Mutex<HeldSlots>,
+    /// One [`Slots::take`] at a time: a second waits, then finds what the first took.
+    turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -629,22 +631,24 @@ impl Slots {
     /// Takes them as a request is admitted, or again after a remote wait: the writes' share
     /// first, holding no running slot while it waits for one, then the running slot. Each is
     /// kept as soon as it's granted, so a request dropped meanwhile gives back what it took; one
-    /// granted twice (two waits of the request ended in turn) or after the end goes back.
+    /// granted after the end, or while one is there already, goes back. One take at a time, and
+    /// what's held is read again before each acquire, so a request never queues twice.
     async fn take(&self) {
         let Some(fair) = &self.node.fair else { return };
-        let (no_share, no_running) = {
+        let _turn = self.turn.lock().await;
+        let needs = |at: fn(&HeldSlots) -> bool| {
             let h = self.held.lock();
-            (h.share.is_none(), h.running.is_none())
+            !h.ended && at(&h)
         };
         if self.writes
-            && no_share
+            && needs(|h| h.share.is_none())
             && let Some(w) = &self.node.fair_write
         {
             let p = w.acquire(&self.cluster).await;
             let spare = Self::keep(&mut self.held.lock(), |h| &mut h.share, p);
             drop(spare);
         }
-        if no_running {
+        if needs(|h| h.running.is_none()) {
             let p = fair.acquire(&self.cluster).await;
             let spare = Self::keep(&mut self.held.lock(), |h| &mut h.running, p);
             drop(spare);
@@ -1046,7 +1050,7 @@ impl Lease {
         }
         let writes = pool.is_some_and(|p| p.name == search_es::thread_pool::PoolName::Write);
         if self.node.fair.is_some() {
-            let slots = Arc::new(Slots { node: self.node.clone(), cluster: loaded.name.clone(), writes, held: Mutex::new(HeldSlots::default()) });
+            let slots = Arc::new(Slots { node: self.node.clone(), cluster: loaded.name.clone(), writes, held: Mutex::new(HeldSlots::default()), turn: tokio::sync::Mutex::new(()) });
             // Kept before it waits: a request dropped meanwhile gives back what it took.
             self.slots = Some(slots.clone());
             slots.take().await;

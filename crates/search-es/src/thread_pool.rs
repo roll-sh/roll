@@ -19,13 +19,26 @@
 //! Cost when a slot is free: one uncontended semaphore acquire and a few relaxed atomics.
 //!
 //! **Waits on remote services hold no slot.** A request that waits on something outside the
-//! node (an inference endpoint the tenant chose, up to `roll.inference.max_timeout`; a JWT
-//! realm's keys; a remote cluster `_reindex` reads from) gives its pool slot back for the wait,
-//! and the node's slots too ([`NodeSlots`]: a shared node's running slot and write share), then
-//! takes them again in the same order and queues as when it was admitted: its pool's FIFO, then
-//! the node's round-robin by cluster ([`remote`]). So tenants whose endpoints are slow hold no
-//! slot another tenant's request could run in (Elasticsearch's bulk inference filter likewise
-//! runs before the write reaches the `write` pool). CPU work always runs inside the slots.
+//! node (an inference endpoint the tenant chose, up to `roll.inference.max_timeout`; a remote
+//! cluster `_reindex` reads from; a by-query run's throttle delay) gives its pool slot back for
+//! the wait, and the node's slots too ([`NodeSlots`]: a shared node's running slot and write
+//! share), then takes them again in the same order and queues as when it was admitted: its
+//! pool's FIFO, then the node's round-robin by cluster ([`remote`]). So tenants whose endpoints
+//! are slow hold no slot another tenant's request could run in (Elasticsearch's bulk inference
+//! filter likewise runs before the write reaches the `write` pool). A JWT realm's key fetch
+//! gives back the node's slots but keeps the request's pool slot (it's taken before the request
+//! is authenticated, and the pool is the cluster's own). A request coming back from a wait
+//! queues in its pool like any other and counts toward the pool's `queued` (so toward
+//! `queue_size`), but it's never refused: it was admitted already.
+//!
+//! CPU work always runs inside the slots. A request may run several branches at once (a
+//! by-query run's slices, a bulk's embedding calls in a wave: [`join_branches`]), so it gives
+//! its slots back only while every live branch waits, and a branch whose wait ends takes them
+//! back before it goes on, one take-back at a time per request. A wait answered at its first
+//! poll gives nothing back. A wait dropped before its end (a `select!`, a timeout) leaves the
+//! slots owed when they're out; [`settle`] takes them back, and every place that drops a wait
+//! and goes on calls it.
+//!
 //! Nothing a request holds across such a wait (a lock, a turn) may be what another request
 //! waits for while it holds slots: that request would hold the slots the first needs back. So
 //! a wait on another request's remote wait (a realm's key fetch) is inside the wait too.
@@ -38,7 +51,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 /// The pools that gate requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,13 +193,13 @@ impl Pool {
                 self.slots.acquire().await.expect("pool semaphores are never closed")
             }
         };
-        Ok(self.admitted(permit, Instant::now()))
+        Ok(self.admitted(permit, Duration::ZERO))
     }
 
     /// A slot again for a request that gave its own back for a remote wait ([`remote`]): it
     /// waits in the queue (counted there) while all are busy, and is never refused, since the
     /// request was admitted already.
-    async fn readmit(self: &Arc<Self>, started: Instant) -> Admission {
+    async fn readmit(self: &Arc<Self>, before: Duration) -> Admission {
         let permit = match self.slots.try_acquire() {
             Ok(p) => p,
             Err(_) => {
@@ -194,14 +208,14 @@ impl Pool {
                 self.slots.acquire().await.expect("pool semaphores are never closed")
             }
         };
-        self.admitted(permit, started)
+        self.admitted(permit, before)
     }
 
-    fn admitted(self: &Arc<Self>, permit: tokio::sync::SemaphorePermit<'_>, started: Instant) -> Admission {
+    fn admitted(self: &Arc<Self>, permit: tokio::sync::SemaphorePermit<'_>, before: Duration) -> Admission {
         permit.forget();
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.largest.fetch_max(active, Ordering::Relaxed);
-        Admission { pool: self.clone(), started, completes: true }
+        Admission { pool: self.clone(), started: Instant::now(), before, completes: true }
     }
 
     fn stats_with_queue(&self, queue: usize) -> PoolStats {
@@ -253,6 +267,9 @@ impl Drop for Dequeue<'_> {
 pub struct Admission {
     pool: Arc<Pool>,
     started: Instant,
+    /// The time the task held a slot before it last gave one back for a remote wait: its
+    /// execution time counts only the spans it held one ([`remote`]).
+    before: Duration,
     /// Counted as a completed task when dropped (not when given back for a remote wait).
     completes: bool,
 }
@@ -261,7 +278,7 @@ impl Drop for Admission {
     fn drop(&mut self) {
         self.pool.active.fetch_sub(1, Ordering::SeqCst);
         if self.completes {
-            self.pool.record(self.started.elapsed().as_nanos() as u64);
+            self.pool.record((self.before + self.started.elapsed()).as_nanos() as u64);
         }
         self.pool.slots.add_permits(1);
     }
@@ -283,8 +300,24 @@ enum PoolSlot {
     /// An ungated API, or the slot not taken yet.
     None,
     Held(Admission),
-    /// Given back for a remote wait: the pool to take one again from, and when the task began.
-    Out(Arc<Pool>, Instant),
+    /// Given back for a remote wait: the pool to take one again from, and the time the task held
+    /// one so far.
+    Out(Arc<Pool>, Duration),
+}
+
+/// Where a request's branches are.
+#[derive(Default)]
+struct Flows {
+    /// Branches running or waiting: 1, more inside [`join_branches`].
+    live: usize,
+    /// Of them, those in a remote wait.
+    waiting: usize,
+    /// The slots are given back: every live branch waits, or a dropped wait left them owed.
+    out: bool,
+    /// A branch is taking them back; any other waits on [`Held::taken`] and checks again.
+    taking: bool,
+    /// The request is counted as a waiting branch of the one that called it ([`Held::outer`]).
+    in_outer: bool,
 }
 
 /// What a request holds while it runs on its cluster, for [`remote`] to give back.
@@ -292,11 +325,10 @@ pub(crate) struct Held {
     pool: Mutex<PoolSlot>,
     node: Option<Arc<dyn NodeSlots>>,
     /// The request whose handler made this one (an internal call through
-    /// [`crate::rest::handle`]): its slots go back with this one's.
+    /// [`crate::rest::handle`]): while all of this one waits, it's a waiting branch of that one.
     outer: Option<Arc<Held>>,
-    /// Remote waits under way (several at once in one request: a bulk's endpoints, called
-    /// together): the slots are out while it's above 0.
-    waits: Mutex<usize>,
+    flows: Mutex<Flows>,
+    taken: tokio::sync::Notify,
 }
 
 tokio::task_local! {
@@ -305,86 +337,126 @@ tokio::task_local! {
 }
 
 impl Held {
-    fn waiting(&self) -> bool {
-        *self.waits.lock() > 0
-    }
-
-    fn give_back(&self) {
+    /// Gives the slots back once every live branch waits (and none is taking them back): under
+    /// the branches' lock, so a wait that ends meanwhile finds them out and takes them back.
+    fn release_if_idle(&self) {
+        let mut f = self.flows.lock();
+        if f.out || f.taking || f.waiting == 0 || f.waiting < f.live {
+            return;
+        }
+        f.out = true;
         let mut slot = self.pool.lock();
         if let PoolSlot::Held(_) = &*slot
             && let PoolSlot::Held(mut a) = std::mem::replace(&mut *slot, PoolSlot::None)
         {
             a.completes = false;
-            *slot = PoolSlot::Out(a.pool.clone(), a.started);
+            *slot = PoolSlot::Out(a.pool.clone(), a.before + a.started.elapsed());
         }
         drop(slot);
         if let Some(n) = &self.node {
             n.give_back();
         }
-    }
-
-    fn enter(&self) {
-        let first = {
-            let mut w = self.waits.lock();
-            *w += 1;
-            *w == 1
-        };
-        if first {
-            self.give_back();
-        }
-        if let Some(o) = &self.outer {
+        let outer = self.outer.as_ref().filter(|_| !std::mem::replace(&mut f.in_outer, true));
+        drop(f);
+        if let Some(o) = outer {
             o.enter();
         }
     }
 
-    /// Leaves a wait (a dropped one too: it takes nothing back, see [`remote`]); whether it was
-    /// the last.
-    fn leave(&self) -> bool {
-        let mut w = self.waits.lock();
-        *w -= 1;
-        *w == 0
+    fn enter(&self) {
+        self.flows.lock().waiting += 1;
+        self.release_if_idle();
     }
 
-    /// Takes back, outermost first, what the last wait gave: as at admission, the pool's slot
-    /// before the node's. A wait that starts meanwhile finds nothing held.
+    /// A wait ended: the branch goes on inside the slots.
     fn exit(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async move {
-            let last = self.leave();
-            if let Some(o) = &self.outer {
-                o.exit().await;
-            }
-            if last {
-                self.take_back().await;
-            }
-        })
+        self.flows.lock().waiting -= 1;
+        Box::pin(self.settle())
     }
 
-    async fn take_back(&self) {
-        let out = match &*self.pool.lock() {
-            PoolSlot::Out(pool, started) => Some((pool.clone(), *started)),
-            _ => None,
-        };
-        if let Some((pool, started)) = out {
-            let mut a = pool.readmit(started).await;
-            let mut slot = self.pool.lock();
-            // Another wait began meanwhile (it gave back what was held, so this goes too), or
-            // one that began and ended took the slot already: given back uncounted.
-            if self.waiting() || !matches!(*slot, PoolSlot::Out(..)) {
-                a.completes = false;
-                drop(slot);
-                drop(a);
-                if self.waiting() {
+    /// A wait dropped before its end: the slots stay out (owed) if they are, until [`settle`].
+    fn dropped(&self) {
+        self.flows.lock().waiting -= 1;
+    }
+
+    /// Takes the slots back if they're out, one branch at a time: a branch that finds another
+    /// taking them waits for it and checks again. Outermost first, then the pool's, then the
+    /// node's, as at admission.
+    async fn settle(&self) {
+        loop {
+            let taken = self.taken.notified();
+            {
+                let mut f = self.flows.lock();
+                if !f.out {
                     return;
                 }
-            } else {
-                *slot = PoolSlot::Held(a);
+                if !f.taking {
+                    f.taking = true;
+                    break;
+                }
             }
+            taken.await;
+        }
+        struct Taking<'a>(&'a Held, bool);
+        impl Drop for Taking<'_> {
+            fn drop(&mut self) {
+                let mut f = self.0.flows.lock();
+                f.taking = false;
+                // Taken back. Dropped half way, they stay out (owed) for the next `settle`.
+                if self.1 {
+                    f.out = false;
+                }
+                drop(f);
+                self.0.taken.notify_waiters();
+            }
+        }
+        let mut taking = Taking(self, false);
+        let in_outer = std::mem::replace(&mut self.flows.lock().in_outer, false);
+        if let Some(o) = self.outer.as_ref().filter(|_| in_outer) {
+            o.exit().await;
+        }
+        let out = match &*self.pool.lock() {
+            PoolSlot::Out(pool, before) => Some((pool.clone(), *before)),
+            _ => None,
+        };
+        if let Some((pool, before)) = out {
+            let a = pool.readmit(before).await;
+            *self.pool.lock() = PoolSlot::Held(a);
         }
         if let Some(n) = &self.node {
             n.take_back().await;
-            if self.waiting() {
-                n.give_back();
-            }
+        }
+        taking.1 = true;
+        drop(taking);
+        // Branches that began waiting meanwhile may all be waiting now.
+        self.release_if_idle();
+    }
+
+    /// `n` branches replace the running one ([`join_branches`]).
+    fn fan_out(&self, n: usize) {
+        let mut f = self.flows.lock();
+        f.live = f.live + n - 1;
+    }
+
+    /// A branch of a fan-out ended: the others may all be waiting now.
+    fn branch_ended(&self) {
+        self.flows.lock().live -= 1;
+        self.release_if_idle();
+    }
+
+    /// The fan-out's caller goes on: one branch again.
+    fn fan_in(&self) {
+        self.flows.lock().live += 1;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // A request dropped while all of it waited: its caller's branch stopped waiting.
+        if self.flows.get_mut().in_outer
+            && let Some(o) = &self.outer
+        {
+            o.dropped();
         }
     }
 }
@@ -393,7 +465,7 @@ impl Held {
 /// (`node`), and through `outer`'s, the slots of the request that called it.
 pub(crate) async fn holding<F: Future>(node: Option<Arc<dyn NodeSlots>>, fut: F) -> F::Output {
     let outer = HELD.try_with(Arc::clone).ok();
-    let held = Arc::new(Held { pool: Mutex::new(PoolSlot::None), node, outer, waits: Mutex::new(0) });
+    let held = Arc::new(Held { pool: Mutex::new(PoolSlot::None), node, outer, flows: Mutex::new(Flows { live: 1, ..Flows::default() }), taken: tokio::sync::Notify::new() });
     HELD.scope(held, fut).await
 }
 
@@ -420,23 +492,25 @@ impl Drop for Holding {
     }
 }
 
-/// Waits for `wait` (an answer from outside the node) holding none of the request's slots,
-/// and takes them back before it returns, so the CPU work after it runs inside them. Outside a
-/// request (background work, a pool worker's thread) it just waits.
+/// Waits for `wait` (an answer from outside the node, or a delay) holding none of the request's
+/// slots once every branch of the request waits, and takes them back before it returns, so the
+/// CPU work after it runs inside them. A wait answered at its first poll gives nothing back.
+/// Outside a request (background work, a pool worker's thread) it just waits.
 ///
-/// Dropped while it waits (its request was), it takes nothing back: nothing drops a wait alone
-/// and goes on with the request.
+/// Dropped before its end, it takes nothing back: whoever drops a wait and goes on with the
+/// request calls [`settle`].
 pub async fn remote<F: Future>(wait: F) -> F::Output {
+    let mut wait = std::pin::pin!(wait);
+    // A cached answer, or a delay already over, pays no queue turn.
+    if let Poll::Ready(v) = std::future::poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
+        return v;
+    }
     let Ok(held) = HELD.try_with(Arc::clone) else { return wait.await };
     struct Waiting<'a>(Option<&'a Held>);
     impl Drop for Waiting<'_> {
         fn drop(&mut self) {
             if let Some(h) = self.0 {
-                let mut h = Some(h);
-                while let Some(x) = h {
-                    x.leave();
-                    h = x.outer.as_deref();
-                }
+                h.dropped();
             }
         }
     }
@@ -446,6 +520,69 @@ pub async fn remote<F: Future>(wait: F) -> F::Output {
     waiting.0 = None;
     held.exit().await;
     out
+}
+
+/// Takes the request's slots back if a wait dropped before its end left them out ([`remote`]).
+/// A no-op otherwise, and outside a request.
+pub async fn settle() {
+    if let Ok(held) = HELD.try_with(Arc::clone) {
+        held.settle().await;
+    }
+}
+
+/// Polls `futs` to completion together, as branches of the request ([`remote`] gives its slots
+/// back only while every branch waits), and returns their outputs in order.
+pub(crate) async fn join_branches<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+    let held = HELD.try_with(Arc::clone).ok().filter(|_| !futs.is_empty());
+    struct Branch<'a>(Option<&'a Held>);
+    impl Drop for Branch<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.0 {
+                h.branch_ended();
+            }
+        }
+    }
+    struct FanIn<'a>(Option<&'a Held>);
+    impl Drop for FanIn<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.0 {
+                h.fan_in();
+            }
+        }
+    }
+    if let Some(h) = &held {
+        h.fan_out(futs.len());
+    }
+    // Back to one branch however the fan-out ends (its branches' guards drop first).
+    let _fan_in = FanIn(held.as_deref());
+    let mut futs: Vec<Pin<Box<_>>> = futs
+        .into_iter()
+        .map(|f| {
+            let branch = Branch(held.as_deref());
+            Box::pin(async move {
+                let out = f.await;
+                drop(branch);
+                out
+            })
+        })
+        .collect();
+    let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (i, f) in futs.iter_mut().enumerate() {
+            if out[i].is_some() {
+                continue;
+            }
+            match f.as_mut().poll(cx) {
+                Poll::Ready(v) => out[i] = Some(v),
+                Poll::Pending => pending = true,
+            }
+        }
+        if pending { Poll::Pending } else { Poll::Ready(()) }
+    })
+    .await;
+    drop(futs);
+    out.into_iter().map(|o| o.expect("polled to completion")).collect()
 }
 
 /// A request a full pool refused.
@@ -721,5 +858,79 @@ mod tests {
         assert_eq!(pool.stats().queue, 0);
         drop(a);
         assert!(pool.admit().await.is_ok());
+    }
+
+    /// A node whose take-back waits for the test to open `gate`: counts the take-backs in flight
+    /// and whether the request holds its slots.
+    struct Gated {
+        taking: AtomicUsize,
+        most: AtomicUsize,
+        held: std::sync::atomic::AtomicBool,
+        gate: tokio::sync::Semaphore,
+    }
+
+    impl NodeSlots for Gated {
+        fn give_back(&self) {
+            self.held.store(false, Ordering::SeqCst);
+        }
+
+        fn take_back(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let n = self.taking.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(n, Ordering::SeqCst);
+                self.gate.acquire().await.unwrap().forget();
+                self.taking.fetch_sub(1, Ordering::SeqCst);
+                self.held.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if f() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// Branches of one request (a by-query run's slices, a wave of embedding calls): one
+    /// branch's CPU runs inside the slots while its sibling waits; they go back once every branch
+    /// waits; and when both waits end together they're taken back once, the second branch
+    /// waiting for the first's take-back.
+    #[tokio::test]
+    async fn branches_give_slots_back_only_while_all_wait_and_take_them_back_once() {
+        let node = Arc::new(Gated { taking: AtomicUsize::new(0), most: AtomicUsize::new(0), held: true.into(), gate: tokio::sync::Semaphore::new(0) });
+        let slots: Arc<dyn NodeSlots> = node.clone();
+        let n = node.clone();
+        holding(Some(slots), async move {
+            let (ta, ra) = tokio::sync::oneshot::channel::<()>();
+            let (tb, rb) = tokio::sync::oneshot::channel::<()>();
+            let a: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                remote(async move { ra.await.ok() }).await;
+            });
+            let m = n.clone();
+            let b: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                tokio::task::yield_now().await;
+                assert!(m.held.load(Ordering::SeqCst), "a branch ran its CPU work while its sibling waited, holding no slot");
+                remote(async move { rb.await.ok() }).await;
+                assert!(m.held.load(Ordering::SeqCst), "a branch went on after its wait holding no slot");
+            });
+            let driver = async {
+                until("every branch waits, the slots go back", || !n.held.load(Ordering::SeqCst)).await;
+                ta.send(()).unwrap();
+                tb.send(()).unwrap();
+                until("a take-back starts", || n.taking.load(Ordering::SeqCst) == 1).await;
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                n.gate.add_permits(2);
+            };
+            tokio::join!(join_branches(vec![a, b]), driver);
+        })
+        .await;
+        assert_eq!(node.most.load(Ordering::SeqCst), 1, "take-backs of one request in flight at once");
+        assert!(node.held.load(Ordering::SeqCst));
     }
 }

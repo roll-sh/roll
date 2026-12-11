@@ -1002,17 +1002,24 @@ slot, but two tenants whose writes waited on slow endpoints of their own held ev
 together, on any node (before this branch it took `cores` such tenants), and every other
 tenant's write then waited up to 120 s. No cap per cluster closes that, so the waits hold no
 slot now: `search_es::thread_pool::remote` gives the request's pool slot and the node's slots
-back around every call to an inference endpoint (and a JWT realm's key fetch, a remote
-`_reindex`'s pages), and takes them again in admission order through the same queues
-(docs/search/architecture.md, "Waits on remote services hold no slot").
+back around every call to an inference endpoint (and a remote `_reindex`'s pages, a by-query
+throttle delay; a JWT realm's key fetch gives back only the node's), once every branch of the
+request waits, and takes them again in admission order through the same queues, one take-back
+at a time per request (docs/search/architecture.md, "Waits on remote services hold no slot").
 `fairness.rs`'s `writes_waiting_on_endpoints_hold_no_slot`: two tenants send as many
 `semantic_text` bulks each as the node has write slots, all held at their own endpoints; every
 one of them reaches its endpoint (so none waits in its own pool), none holds a write slot or a
 running slot, and a third tenant's writes are served meanwhile. On 4 running slots and on 16; with
 `864cc1e50d`'s code the third tenant's write timed out after 10 s on 4 (the first case: the test
-stops there). Not measured for throughput: a bulk's
-embeddings now pay a queue's turn after the wait, which on a node with free slots is one
-uncontended acquire each (pool, share, running), and the flood harness above calls no endpoint.
+stops there). Review 1 of #2338 found that a request's concurrent branches (a by-query run's
+slices, an embedding wave) could queue for the same slots twice, and on a 2-vCPU node two such
+requests could hold both write slots waiting for more; and that a remote `_reindex` cancelled
+mid-page went on with its slots out. Its probes are `thread_pool.rs`'s
+`branches_give_slots_back_only_while_all_wait_and_take_them_back_once` and
+`reindex_remote.rs`'s `a_reindex_cancelled_mid_page_takes_its_slots_back_before_it_goes_on`.
+Not measured for throughput: a bulk's embeddings pay a queue's turn after a wait that didn't
+end at its first poll, which on a node with free slots is one uncontended acquire each (pool,
+share, running), and the flood harness above calls no endpoint.
 
 **Why a quarter of the slots, not half.** A version before the first gave writes `cores` slots
 (8 here), and a lone tenant used all 8. On the same harness, with 8 writes a tenant alone indexed

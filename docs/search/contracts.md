@@ -1304,7 +1304,10 @@ impl Cluster { async fn open(ClusterConfig, Arc<dyn MetaStore>) -> Result<Cluste
 //   (sizes: ES 9.5.5 formulas for node.processors, thread_pool.<name>.size / .queue_size node settings override);
 //   api::cat::live_thread_pools(&Cluster, processors) -> Vec<(ThreadPool, PoolStats)>;
 //   remote(fut).await /* a wait on something outside the node: the request's pool slot and its NodeSlots go back for
-//   it and are taken again in admission order (inference::http::exchange, jwt key fetches, api::remote's exchange) */;
+//   it once every branch of the request waits, and are taken again in admission order, one take-back at a time
+//   (inference::http::exchange, jwt key fetches, api::remote's exchange, by-query's throttle delay) */;
+//   join_branches(Vec<F>).await /* branches of one request (by-query slices, embedding waves) */; settle().await /* takes
+//   back slots a wait dropped before its end left out: after a select! or timeout that drops a remote wait */;
 //   trait NodeSlots { give_back(&self), take_back(&self) -> BoxFuture<()> } /* search-server's running slot and write
 //   share; rest::handle_shared_admitted(cluster, req, admitted, Option<Arc<dyn NodeSlots>>) */
 // Metadata the engine reads: meta::ClusterState { version, state_uuid, metadata: Metadata { indices: BTreeMap<String, Arc<IndexMeta>>,
