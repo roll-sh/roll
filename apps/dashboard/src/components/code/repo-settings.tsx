@@ -1,4 +1,4 @@
-import { GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
+import { Gauge, GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
@@ -10,6 +10,7 @@ import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
 import { RepoRunnersSection } from "./ci-runners";
+import { CiUsagePanel } from "./ci-tab";
 import { ReviewSettingsPanel } from "./review-settings";
 import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
 import { RemoteSheet } from "./remote-panel";
@@ -30,6 +31,7 @@ const SECTIONS = [
   { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each pull request, and what it has learned here." },
   { id: "runners", label: "CI runners", icon: Server, about: "Which of the owner's own machines run this repository's checks, and when roll's runner steps in." },
   { id: "hooks", label: "Webhooks & CI", icon: Webhook, about: "The events this repository sends out, and the statuses CI sends in." },
+  { id: "usage", label: "CI usage", icon: Gauge, about: "What its CI runs cost each month, check by check." },
   { id: "audit", label: "Audit log", icon: ScrollText, about: "Bypasses, pauses, approvals and settings changes, newest first." },
 ] as const satisfies readonly { id: string; label: string; icon: LucideIcon; about: string }[];
 
@@ -57,7 +59,7 @@ export function SettingsTab({
 }) {
   // Settings are its managers': its owner, or an org's members with admin on its repos.
   const writer = canManageRepo(info, repo);
-  const sections = SECTIONS.filter((s) => s.id !== "audit" || writer);
+  const sections = SECTIONS.filter((s) => (s.id !== "audit" && s.id !== "usage") || writer);
   const [section, setSectionRaw] = useState<Section>("general");
   useEffect(() => {
     const h = window.location.hash.slice(1);
@@ -132,6 +134,12 @@ export function SettingsTab({
           <WebhooksPanel repo={repo} writer={writer} busy={busy} run={run} />
           <CiStatusesPanel repo={repo} />
         </div>
+        {writer && (
+          <div {...shown("usage")}>
+            {/* Read only once it's open: a month's usage is a query the other sections don't need. */}
+            {open.id === "usage" && <CiUsagePanel owner={repo.owner} repo={repo.full_name} />}
+          </div>
+        )}
         {writer && (
           <div {...shown("audit")}>
             <AuditLog repo={repo} tick={tick} />
