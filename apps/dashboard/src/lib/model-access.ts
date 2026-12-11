@@ -1,27 +1,35 @@
 /**
  * Model access in one click (docs/code/gateway.md, "One click"): roll's gateway on a small sandbox
  * rented for it (or a machine the person picks), every machine of the owner on it, new sandboxes
- * joining on their own, then a subscription sign-in or an API key on it.
+ * joining on their own. Accounts come later, a provider at a time, when the person wants one.
  *
- * - **The steps** (`setUpModelAccess`), each said as it happens: rent the smallest sandbox, wait for
- *   its daemon's hello (its seal key), start the gateway there (`gateway.configure`), save the plan
- *   (`new_sandboxes` on; pressing the button is reading the notice beside it), then join each
- *   machine. A machine that can't reach the host's network joins through a port roll's relay
- *   forwards (the relay decides: `GatewayMember.relay`); a machine whose providers are on another
- *   endpoint keeps them there.
- * - **Sign-ins** (`gatewaySigninsOn`): only what the host reports (`GatewayInfo.signins`); a host
- *   that reports none takes an API key. A pasted callback address carries the provider's one-time
- *   code, so it's sealed here to the host (`roll-gateway-signin:<id>`) before it goes anywhere.
+ * - **The steps** (`setUpModelAccess`), run quietly: rent the smallest sandbox, wait for its
+ *   daemon's hello (its seal key), start the gateway there (`gateway.configure`), save the plan
+ *   (`new_sandboxes` on; pressing the button is reading the notice beside it, `ONE_CLICK_LINE`),
+ *   then join each machine. The page shows one line with the step (`stepWords`). A machine that
+ *   can't reach the host's network joins through a port roll's relay forwards (the relay decides:
+ *   `GatewayMember.relay`); a machine whose providers are on another endpoint keeps them there.
+ * - **Your accounts** (`gatewayProviders`): the gateway's, which every machine on it uses. Per
+ *   provider (`MODEL_PROVIDERS`): its subscription sign-ins (several take turns), its API key, or
+ *   another upstream that serves it. `accountsNeeded` is what a machine's agents send through the
+ *   gateway with nothing there to serve it.
+ * - **Sign-ins** (`gatewaySigninsOn`): only what the host reports (`GatewayInfo.signins`; an older
+ *   host reports none and takes an API key, `signinBlocked`). A pasted callback address carries the
+ *   provider's one-time code, so it's sealed here to the host (`roll-gateway-signin:<id>`) before
+ *   it goes anywhere.
  * - **What a machine card offers** (`accessOffer`): set it up, use the owner's gateway, or say the
  *   sandbox is joining it.
  */
 
-import { GATEWAY_PORT, reachable, type Command, type GatewayAccount, type GatewayPlan, type GatewaySettings, type GatewaySignin, type GatewaySigninStatus, type Machine, type MachineId, type Reply, type SigninFlow, type SubscriptionProvider } from "./agents-api";
+import { GATEWAY_LIMITS, GATEWAY_PORT, reachable, type Command, type GatewayAccount, type GatewayPlan, type GatewaySettings, type GatewaySignin, type GatewaySigninStatus, type Machine, type MachineId, type ProviderId, type Reply, type SigninFlow, type SubscriptionProvider, type UpstreamKind } from "./agents-api";
 import type { AgentsClient } from "./agents-client";
 import { joinProviders } from "./agents-gateway";
 import { sealGatewaySignin } from "./agents-seal";
 import { smallestSize } from "./pool-host";
 import { formatHourly, type CreatedSandbox, type NewSandbox, type SandboxList } from "./sandboxes-api";
+
+/** The line beside every "Set up model access": THE NOTICE, and pressing it is reading it (`acknowledged_at`). */
+export const ONE_CLICK_LINE = "roll rents a small sandbox for it, billed to you. Your machines' AI requests go out from it.";
 
 // ── what a machine card offers ──
 
@@ -177,6 +185,26 @@ export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineI
   return { host, plan };
 }
 
+/** The step running, in a few words: the detail beside "Setting up model access…". */
+export function stepWords(s: AccessStep): string {
+  switch (s.step) {
+    case "renting":
+      return `Renting a ${s.size} sandbox${s.price ? ` (${s.price} while it runs)` : ""}`;
+    case "starting":
+      return `Waiting for ${s.name} to start`;
+    case "configuring":
+      return "Starting the gateway";
+    case "saving":
+      return "Saving it";
+    case "joining":
+      return `Connecting ${s.name}`;
+    case "joined":
+      return "Connecting your machines";
+    case "done":
+      return "Done";
+  }
+}
+
 // ── sign-ins on the gateway's host ──
 
 /** The names of the subscriptions a host may report. */
@@ -200,6 +228,90 @@ export function hostSignins(host: Machine | undefined): SubscriptionProvider[] |
 
 /** The accounts signed in on `host`. */
 export const hostAccounts = (host: Machine | undefined): GatewayAccount[] => host?.info?.settings?.gateway?.accounts ?? [];
+
+// ── your accounts, per provider ──
+
+/** A provider whose models the gateway serves: its plan's sign-in first, then its API key. */
+export interface ModelProvider {
+  id: SubscriptionProvider;
+  name: string;
+  /** The API key that serves it (sealed in the browser to the gateway). */
+  key?: "anthropic" | "openai";
+  /** Other upstream kinds that serve its agents' requests (a Claude plan and Bedrock both serve Claude Code). */
+  serves: readonly UpstreamKind[];
+  /** The agents (a machine's providers) whose requests it serves. */
+  agents: readonly ProviderId[];
+}
+
+export const MODEL_PROVIDERS: readonly ModelProvider[] = [
+  { id: "claude", name: "Claude", key: "anthropic", serves: ["anthropic", "bedrock", "vertex", "anthropic_compatible"], agents: ["claude"] },
+  { id: "codex", name: "ChatGPT", key: "openai", serves: ["openai", "azure_openai", "openai_compatible"], agents: ["codex"] },
+  { id: "copilot", name: "GitHub Copilot", serves: [], agents: [] },
+  { id: "kimi", name: "Kimi", serves: [], agents: [] },
+  { id: "kimi-ai", name: "Kimi (kimi.ai)", serves: [], agents: [] },
+  { id: "xai", name: "Grok", serves: [], agents: [] },
+  { id: "meta", name: "Meta AI", serves: [], agents: [] },
+];
+
+/** The API key's provider in words ("Anthropic", "OpenAI"). */
+export const KEY_NAMES: Record<NonNullable<ModelProvider["key"]>, string> = { anthropic: "Anthropic", openai: "OpenAI" };
+
+export interface ProviderAccounts {
+  provider: ModelProvider;
+  /** Its subscription accounts: every machine on the gateway uses them, taking turns. */
+  accounts: GatewayAccount[];
+  /** Its API key is set. */
+  key: boolean;
+  /** Other upstreams that serve it, by name (Bedrock, a proxy…). */
+  others: string[];
+}
+
+/** The gateway has something that serves it now (a signed-out account doesn't). */
+export const served = (p: ProviderAccounts) => p.key || p.others.length > 0 || p.accounts.some((a) => a.state !== "signed_out");
+
+/**
+ * The gateway's accounts per provider, as its host reports them: Claude and ChatGPT always, the
+ * others when the host can sign in to them or has an account of theirs. Never one the host didn't
+ * report.
+ */
+export function gatewayProviders(host: Machine | undefined): ProviderAccounts[] {
+  const info = host?.info?.settings?.gateway;
+  const accounts = info?.accounts ?? [];
+  const signins = info?.signins ?? [];
+  const ups = (info?.settings.upstreams ?? []).filter((u) => !u.disabled);
+  const keyOf = (id: string) => info?.keys.find((k) => k.upstream === id)?.key ?? "none";
+  return MODEL_PROVIDERS.filter((p) => p.key || signins.includes(p.id) || accounts.some((a) => a.provider === p.id)).map((p) => ({
+    provider: p,
+    accounts: accounts.filter((a) => a.provider === p.id),
+    key: !!p.key && ups.some((u) => u.kind === p.key && u.id === p.key && keyOf(u.id) !== "none"),
+    others: ups
+      .filter((u) => p.serves.includes(u.kind) && !(u.kind === p.key && u.id === p.key) && (keyOf(u.id) !== "none" || u.kind.endsWith("_compatible")))
+      .map((u) => u.name),
+  }));
+}
+
+/** Why `provider` can't be signed in to on the gateway now, or `null`. The API key stays. */
+export function signinBlocked(host: Machine | undefined, provider: ModelProvider): string | null {
+  const s = hostSignins(host);
+  if (!s) return "Your gateway runs a roll too old for subscription sign-in. A new sandbox has it: set model access up again on one.";
+  if (!s.includes(provider.id)) return `Your gateway can't sign in to ${provider.name} yet.`;
+  return null;
+}
+
+/**
+ * What `machine`'s agents send through the gateway with nothing there to serve it: "Connect
+ * Claude" on its card. Nothing while the host hasn't reported its gateway (offline, joining).
+ */
+export function accountsNeeded(machine: Machine, plan: GatewayPlan | null | undefined, host: Machine | undefined): ModelProvider[] {
+  if (!plan || !host?.info?.settings?.gateway) return [];
+  const ep = machine.info?.settings?.endpoints?.find((e) => e.kind === "gateway" || e.id === GATEWAY_LIMITS.endpointId);
+  if (!ep) return [];
+  const installed = (machine.info?.providers ?? []).filter((p) => p.installed).map((p) => p.id);
+  const via = ep.providers?.length ? ep.providers.filter((p) => installed.includes(p)) : installed;
+  return gatewayProviders(host)
+    .filter((p) => p.provider.agents.some((a) => via.includes(a)) && !served(p))
+    .map((p) => p.provider);
+}
 
 /**
  * The gateway's sign-in commands (`gateway.signin.*`, `gateway.account.remove`) on its host. They

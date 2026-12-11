@@ -137,17 +137,20 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   uppercase label in `text-subtle`, the name, then mono address meta, "Runs on <machine>", and who
   uses it. While a port is being dragged, every card that can be connected gets a firmer border
   (`[data-connecting]`).
-- **Ports:** an 11px dot on a machine card's right edge, at `max(50%, 52px)`, below where its
-  project edges leave. It is filled with the accent while the machine goes through anything,
-  hollow otherwise. An access card has the same dot on its left edge, in line with its header.
+- **Ports:** a 7px dot on a machine card's right edge, at `max(50%, 52px)`, below where its
+  project edges leave (an invisible ring around it keeps it easy to grab). It is filled
+  `subtle` while the machine goes through anything, hollow otherwise, and takes the accent only
+  under the pointer. An access card has the same dot on its left edge, in line with its header.
 - **Lines:** a Bézier curve from port to port, drawn by the engine under the cards and following
-  them as they ease. A line that's on is the accent at 38% and 1.5px, and 85% at 2px under the
-  pointer. A pending line is dashed at 60%, one disconnecting is dashed at 20%, and one that failed
-  is dashed `danger`. A host's line is dotted ink at 50%. These are curves, not the layout's
-  orthogonal edges: they join two columns, they aren't part of the tree.
-- **Labels:** in the gap before the column, a mono 11px pill on `bg-canvas` with a hairline,
-  pushed apart where two meet and hidden when the canvas is zoomed out (`data-brief`). Pending ones
-  shimmer.
+  them as they ease. A line that's on is a hairline in the edges' colour (1.25px), firmer ink
+  under the pointer. The accent is only for one that's busy: pending dashed at 60%, disconnecting
+  dashed at 25%; one that failed is dashed `danger`. A host's line is dotted ink at 50%. These are
+  curves, not the layout's orthogonal edges: they join two columns, they aren't part of the tree.
+- **Labels:** only for what needs attention ("connecting…", "disconnecting…", "couldn't join"): in
+  the gap before the column, a mono 11px pill on `bg-canvas` with a hairline, pushed apart where
+  two meet and hidden when the canvas is zoomed out (`data-brief`). Pending ones shimmer. A line
+  that's on has none: what it carries ("claude and codex", "claude, codex and 3 more", whole words
+  only) shows on hover beside its Disconnect.
 - **Dragging a port:** a dashed accent curve follows the pointer, with a glass hint behind it
   ("Drop on a model access card", then "Connect to <name>" once over one, the line firm).
 - **Disconnect:** a glass pill on the hovered line, kept on the same point of the line if the
@@ -164,13 +167,24 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   in the panel with the accent hairline, the notice's one line under it in `text-subtle`, and
   "Sign in on this machine only" as a quiet underline link. A new sandbox being joined shows only
   "Joining roll gateway on <host>…" shimmering. Never two primaries.
-- **The one-click dialog** (`model-access.tsx`): the shared `Dialog`, its steps as rows (an accent
-  dot pulsing on the one running, `Check` in `ok` when done, `X` in `danger`, a muted dot for a
-  skipped machine with why), then the sign-in panel (`bg-panel`, hairline, top highlight): the
-  host's accounts, then its subscriptions as small buttons, or an API key field. A device code is
-  mono with wide tracking.
-- **The gateway card's accounts:** one line under who uses it ("2 accounts", or the API keys) and a
-  small "Add account" button that opens the same sign-in in a `Dialog`.
+- **The one click, quietly** (`model-access.tsx`, `OneClickLine`): no dialog. While it runs, the
+  button's place holds "Setting up model access…" shimmering and the step under it in
+  `text-subtle` ("Waiting for model-access to start", with "Stop waiting" as a quiet link then);
+  the canvas toolbar shows the same in one line beside "+ Add", and the gateway's card once it's
+  there. A failure is the error in `danger` with "Try again" and "Dismiss" as quiet links.
+- **What a machine needs** (`AccountNeeded`): a hairline panel on its card (and over the
+  launcher's composer) with one line ("<machine> uses your gateway, which has no Claude account
+  yet.") and a small secondary "Connect Claude" button per provider, never a primary.
+- **The chooser** (`ConnectProvider`): a `PopoverPopup` (glass), 320px. Its title ("Connect
+  Claude", "Your Claude accounts", "Add another Claude account"), then rows of a 22px tile, a name
+  in 510 and a line in `text-subtle`: the subscription first with a hairline "Recommended" chip,
+  the API key, "Custom endpoint…". A disabled row is `text-subtle` and says why on its line. Picking
+  one turns the popover into that step (a device code mono with wide tracking, the pasted-address
+  field, or the key field) with "Back" at the top right.
+- **The gateway card's accounts:** under who uses it, a hairline and "Your accounts" in 11px
+  `text-subtle`, then a row per provider: a 6px dot (`ok` when something serves it, `faint` when
+  not, `danger` when every account failed), the name, "· 2 accounts" in `text-subtle`, and
+  Connect or Manage as an accent text link at the end.
 
 ## The canvas at scale
 

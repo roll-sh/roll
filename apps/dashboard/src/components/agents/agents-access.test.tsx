@@ -36,7 +36,7 @@ function Access() {
       <ul aria-label="Lines">
         {a.links.map((l) => (
           <li key={l.key} data-state={l.state}>
-            {l.key} {l.label}
+            {l.key} {l.label} {l.detail}
             {l.cut && <button onClick={() => a.onDisconnect(l.key)}>Disconnect {l.key}</button>}
           </li>
         ))}
@@ -95,7 +95,7 @@ describe("model access on the canvas", () => {
     expect(set.endpoint).toEqual({ id: "openrouter", name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1", providers: ["codex"] });
     expect(set.key).toEqual({ type: "set", sealed: { v: 1, epk: expect.stringMatching(/^[\w-]{43}$/), nonce: expect.any(String), ct: expect.any(String) } });
     expect(JSON.stringify(h.command.mock.calls)).not.toContain(KEY);
-    // The machine said so: the line is on, and the key is nowhere on the page.
+    // The machine said so: the line is on (quiet: what it carries shows on hover), and the key is nowhere on the page.
     await waitFor(() => expect(line("m:mch_mbp>a:e:openrouter")).toHaveTextContent("codex"));
     expect(line("m:mch_mbp>a:e:openrouter")?.closest("li")).toHaveAttribute("data-state", "on");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

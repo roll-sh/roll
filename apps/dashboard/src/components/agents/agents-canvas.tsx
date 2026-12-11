@@ -58,11 +58,13 @@ import { CanvasEngine, type SceneEdge, type SceneLink, type SceneMeta } from "./
 
 /**
  * A connection drawn on the canvas (`lib/agents-access.ts`): from a machine's card to an access
- * card, with what it carries (`label`, in the gap before the access column) and, when it can be
- * undone here, the question its Disconnect asks (`cut`).
+ * card. `label` (in the gap before the access column) only says what needs attention
+ * ("connecting…", "couldn't join"); what it carries is `detail`, shown on hover beside its
+ * Disconnect, the question that asks (`cut`).
  */
 export interface CanvasLink extends SceneLink {
   label?: string;
+  detail?: string;
   cut?: string;
 }
 import { AnimatePresence, motion, useMotionValue, type Transition } from "motion/react";
@@ -1153,6 +1155,7 @@ export const AgentsCanvas = memo(forwardRef<
             at={hoverAt}
             k={hover.k}
             asking={hover.asking ? (links.find((l) => l.key === hover.key)?.cut ?? null) : null}
+            detail={links.find((l) => l.key === hover.key)?.detail}
             onAsk={() => setHover((h) => h && { ...h, asking: true })}
             onKeep={() => setHover(null)}
             onDisconnect={() => {
@@ -1336,7 +1339,7 @@ function WireGhost({ from, to, over, name }: { from: Point; to: Point; over: str
  * A hovered line's Disconnect, where the pointer met it (world px, kept a screen size), asking
  * once more before it goes (the machine's endpoint and its key go with it).
  */
-function LinkTools({ at, k, asking, onAsk, onKeep, onDisconnect }: { at: Point; k: number; asking: string | null; onAsk: () => void; onKeep: () => void; onDisconnect: () => void }) {
+function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at: Point; k: number; asking: string | null; detail?: string; onAsk: () => void; onKeep: () => void; onDisconnect: () => void }) {
   return (
     <div
       data-link-tools
@@ -1355,9 +1358,12 @@ function LinkTools({ at, k, asking, onAsk, onKeep, onDisconnect }: { at: Point; 
           </button>
         </>
       ) : (
-        <button type="button" onClick={onAsk} className="flex h-6 items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-fg/[0.06]">
-          <Unplug className="size-3.5 stroke-[1.75] text-muted" /> Disconnect
-        </button>
+        <>
+          {detail && <span className="px-1.5 text-muted">{detail}</span>}
+          <button type="button" onClick={onAsk} className="flex h-6 items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-fg/[0.06]">
+            <Unplug className="size-3.5 stroke-[1.75] text-muted" /> Disconnect
+          </button>
+        </>
       )}
     </div>
   );

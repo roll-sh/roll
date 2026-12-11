@@ -1477,11 +1477,15 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   gateway's leave. Machine settings work as before.
 - **Model access first.** A machine card whose providers need a login offers roll's gateway
   before a sign-in (docs/code/gateway.md, "One click"): "Set up model access" when the owner has
-  none (a sandbox rented for it, every machine joined, then a sign-in or an API key on it), "Use
-  roll gateway on <machine>" when it has one, or "Joining…" for a new sandbox `new_sandboxes`
-  joins. "Sign in on this machine only" leads to the provider's own login. The gateway's card
-  lists the host's accounts and has "Add account". Machine settings › Endpoints leads the same
-  way, with every other endpoint behind "Custom endpoint".
+  none (a sandbox rented for it and every machine joined, quietly: one line while it runs, Try
+  again if it fails), "Use roll gateway on <machine>" when it has one, or "Joining…" for a new
+  sandbox `new_sandboxes` joins. "Sign in on this machine only" leads to the provider's own login.
+  Accounts come when they're wanted: the gateway's card lists your accounts per provider
+  (Connect, or Manage and "Add another"), and a machine that sends a provider through the gateway
+  with nothing there for it says so with "Connect <provider>" on its card and in the launcher;
+  each opens one chooser, the subscription first, then an API key, then a custom endpoint.
+  Machine settings › Endpoints leads the same way, with every other endpoint behind "Custom
+  endpoint".
 - **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
   dialog on that tab), Model access (one click while there's no gateway, its settings once there
   is one; first, the way in), a custom endpoint profile (the owner's settings with a new profile
