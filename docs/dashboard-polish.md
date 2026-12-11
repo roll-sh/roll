@@ -1324,8 +1324,10 @@ small YAML reader of its own (no new dependency).
 
 Against GitHub's and Linear's issues: an issue has labels, priority, Blocked by, an assignee, linked
 pull requests, editing in place and a conversation. What's missing is about people, and it's all
-server work: roll tells no one they were mentioned, asked to review or answered (GitHub's
-Notifications, Linear's Inbox; mentions reach Slack, Discord and GitHub only through chat ops); an
+server work: a review request reaches Home's waiting strip (#2335), but roll tells no one they
+were mentioned or answered, assigned an issue, or that their pull request failed or landed
+(GitHub's Notifications, Linear's Inbox; mentions reach Slack, Discord and GitHub only through
+chat ops); an
 issue closes with no reason (GitHub's completed / not planned / duplicate); and nothing takes a
 reaction.
 
@@ -1338,10 +1340,14 @@ Ranked by what a person notices first. The top item is in progress.
    (`work_page`, the list's tabs, Older and search) and current with main; its Rust gate waits for
    the 70 GB build floor. Templates for new issues and pull requests are stacked on it (#2466,
    dashboard-only, tested), and their base moves to main when it lands.
-2. **An inbox: what needs you** (GitHub's Notifications, Linear's Inbox). Nobody hears about a
-   mention, a review request, a reply on what they opened, or their pull request failing or landing,
-   unless the repo is wired to chat. It needs a per-person feed the server writes as those events
-   happen, read and marked done (server, then the dashboard's inbox and a count in the sidebar).
+2. **An inbox: what needs you** (GitHub's Notifications, Linear's Inbox). Review requests reach
+   Home (`GET /v1/code/review-requests`, #2335), and bots' requests their Needs you page; nobody
+   hears about a mention, a reply on what they opened or commented on, an issue assigned to them,
+   or their pull request failing or landing, unless the repo is wired to chat. Those need a
+   per-person feed the server writes in the same transaction as the event (`bots/mentions.rs`
+   already parses `@handle`; comments post in `bots/comments.rs::post`, assignment is
+   `bots/ways.rs::assign_work`, checks `put_check`, landing `mark_landed_as`), read and marked done
+   (server, then one inbox with the review requests and a count in the sidebar).
    With it, **your work across repos**: "my open pull requests" and "issues assigned to me" need a
    route that reads across the repos a person reads (server). An issue list's "blocked" mark needs
    `blocked_by` on `WorkItem` (server).
