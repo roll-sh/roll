@@ -1121,6 +1121,29 @@ Logs and Metrics and a pull request's preview, against Vercel and Railway:
 - The project's Logs pause without losing lines and say Live, Connecting or Reconnecting; its
   Metrics read again every 30 s and offer a week (#2384, driven: Resume (5 new)).
 
+## A refused log stream, and the project's Logs search back (#2386, #2387)
+
+A service's Logs tab said "Connecting…" forever when its stream was refused; it counts the tries
+("Can't reach its log stream just now: trying again (3 tries)…"). The project's Logs search every
+shown service's stored week at once (Enter or Search 7 days), merged by time, with Back to live.
+
+## The eighth review: security, a hidden tab, the keyboard (#2388-#2392)
+
+A fresh review for what a security reviewer, a performance engineer and a keyboard or screen-reader
+user would find, and of #2376 (previews' Playwright export):
+- A flow exported as a Playwright test wrote a step after its last checkpoint as the step's JSON,
+  a typed password included; such steps are named with the value left out (#2388, tested).
+- Fifteen hand-rolled polls ran in hidden tabs (roll code's frame, changes, queue, search, NoSQL,
+  storage, tasks, CI, snapshots): they read only while shown and at once when shown again, and a
+  change page stopped re-rendering its diff every second for a rate it doesn't show (#2389,
+  measured: 26 requests in 10 s shown, 0 hidden).
+- An action's error (`ErrorNote`, 261 places) is an alert; a row deleted from the keyboard hands
+  focus to its neighbour on every page; the file tree's sheet is a modal; two popovers give focus
+  back on Escape (#2390, driven).
+- Go to file is a combobox: the highlighted result is announced and Tab leaves the list (#2391,
+  driven).
+- Two field errors are tied to their fields, and Tasks' error is dismissed by a button (#2392).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1129,19 +1152,21 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **Left from the seventh review:** Home counts a service's production only (staging's spend is
-   on its Usage tab, with no total); the project's Logs have no search or jump to a time across
-   services (each service's tab has both); a service's Logs tab says "Connecting…" forever when
-   its stream is refused.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **Field errors tied to their fields everywhere.** About 20 files mark a field `aria-invalid`
+   with its reason in an unlinked sibling (secrets' syncs and identities, private networks,
+   storage settings, preview rules…); several render once per row, so each needs `useId`. A
+   conventions test should then fail a new `aria-invalid` without `aria-describedby`.
+3. **Left from the seventh review:** Home counts a service's production only (staging's spend is on
+   its Usage tab, with no total).
+4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
