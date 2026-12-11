@@ -1072,6 +1072,24 @@ registry password and the databases it would make are never kept.
 A bot's Work list pages past 50 (Older), a cron's runs show all after the newest 10, an org's
 members narrow as a name, email or role is typed, and an org's tokens say `@handle`, not `usr_…`.
 
+## The sixth review: other threads' week, and phones (#2372, #2373)
+
+Phones first, as the fifth review couldn't render them: 34 pages at 390 px on the e2e rolld
+(`/tmp/polish-tour/phone-sweep.mjs`), each checked for anything past the screen's edge. None ran
+over; lists, the issues board and the canvas stack. Then a fresh review of the dashboard work other
+threads landed this week (agents' model access, pool and sandboxes; previews' sessions; workspace).
+- One-click model access and CLIProxyAPI on a sandbox rented a second sandbox on Try again after a
+  start that failed, couldn't be left while the sandbox started (up to 5 minutes), and never said
+  they cost money. Try again waits for the one rented, Stop waiting leaves it starting, and the
+  menu and the rent step say it's billed by the hour, with the price (#2373, tested).
+- A saved sessions filter was deleted for the whole project by an × that read as "clear"; it's a
+  trash icon that asks, and a filter changed after it was applied can be saved as new. A gateway
+  account's Remove asks and says when it fails. Links to a roll project from the agents popup close
+  it. New project keeps what's typed, and a project already made, through a close (a retry made a
+  second one). A JSON typo in page states or flows' sign-ins says so before roll answers about a
+  service named "". A sandbox is never "shared" in a tooltip, and the pool's notice says nothing
+  about a machine it doesn't know (#2372).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1080,9 +1098,10 @@ Ranked by what a person notices first. The top item is in progress.
    filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
    pull requests. Built (`work_page`, the list's tabs, Older and search); its Rust gate waits for
    the 70 GB build floor.
-2. **A sixth fresh review**, against Linear, Vercel and GitHub, of what the fifth didn't reach:
-   phones (nothing was rendered), packages and CI on a real registry and runner, and the pages
-   other threads changed this week.
+2. **Left from the sixth review:** pinning and unpinning an org's resource fail silently (the
+   menu and the sidebar swallow the error; roll has no toast to say it in); a failed read of the
+   gateway's plan counts as "no gateway" on the canvas; moving a project with its repositories
+   has no test.
 3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
