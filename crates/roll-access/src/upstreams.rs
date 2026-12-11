@@ -1830,15 +1830,25 @@ impl Access {
     /// Claim each of `changes` not alerted before, in one write; `count`: one more change for
     /// open listens when any was.
     fn claim_changes(&self, up: &Upstream, changes: &[Change], count: bool) -> Result<Vec<Change>> {
-        if changes.is_empty() {
+        let key = |ch: &Change| format!("{CHANGE_CLAIM}{}:{}:{}:{}:{}", up.id, ch.kind, ch.change, ch.name, ch.claim);
+        // Read first: a listing read again finds what it found last time, already told.
+        let fresh: Vec<&Change> = self.store.db.read(|c| {
+            let mut out = Vec::new();
+            for ch in changes {
+                if c.query_row("SELECT 1 FROM settings WHERE key = ?", [key(ch)], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+                    out.push(ch);
+                }
+            }
+            Ok::<_, Error>(out)
+        })?;
+        if fresh.is_empty() {
             return Ok(Vec::new());
         }
         let now = code_sql::now_ms().to_string();
         self.store.db.write(|c| {
             let mut out = Vec::new();
-            for ch in changes {
-                let key = format!("{CHANGE_CLAIM}{}:{}:{}:{}:{}", up.id, ch.kind, ch.change, ch.name, ch.claim);
-                if c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![key, now])? == 1 {
+            for &ch in &fresh {
+                if c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![key(ch), now])? == 1 {
                     out.push(ch.clone());
                 }
             }
