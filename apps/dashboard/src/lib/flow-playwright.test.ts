@@ -57,6 +57,10 @@ describe("flowSpec", () => {
     expect(spec).toMatch(/\/\/ {3}CHECKOUT_EMAIL: typed into "input\[name=\\"email\\"\]" at step 2: the value given in roll's flow editor/);
     // As the project's list gives it (only said to be set), and not given yet: the same.
     for (const value of [{ set: true as const }, null]) expect(flowSpec({ ...checkout, steps: [{ type: [EMAIL, value] }, "shot"] }, base)).toContain("fill(process.env.CHECKOUT_EMAIL");
+    // A typed step after the last checkpoint is named in a comment, never with its value.
+    const after = flowSpec({ ...checkout, steps: ["shot", { type: ["#password", "hunter2-secret"] }] }, base);
+    expect(after).not.toContain("hunter2-secret");
+    expect(after).toMatch(/\/\/ step 2, .*#password.*after the last checkpoint/);
   });
 
   /** The service's sign-in runs before the test, its `$NAME` from the environment and its value
