@@ -375,6 +375,21 @@ CREATE TABLE IF NOT EXISTS flow_log (
     version INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
+-- What a flow's page ran on main's preview, per revision of its service it ran at
+-- (docs/previews.md, "Flows picked by what a change's code reaches"): the files its scripts'
+-- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
+-- digest). The newest `coverage::HEADS_KEPT` revisions a flow, `coverage::PROJECT_BYTES` a project.
+CREATE TABLE IF NOT EXISTS flow_coverage (
+    project_id TEXT NOT NULL,
+    flow TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    service TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    json TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, flow, revision)
+);
 
 CREATE TABLE IF NOT EXISTS project_domains (
     project_id TEXT PRIMARY KEY,
@@ -2104,6 +2119,7 @@ impl Store {
             c.execute("DELETE FROM hooks WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flow_coverage WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM session_filters WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
@@ -3511,7 +3527,12 @@ impl Store {
             use crate::flows::FlowState;
             let kept = self.flows(&r.project_id)?;
             let first = self.services(&r.id)?.into_iter().next().map(|s| s.name);
+            // Kept because none of their code is in the push (Chromium's): said so.
+            let not_its_code = self.runtime_fact::<crate::FlowsKept>(&r.id, crate::FLOWS_KEPT)?.filter(|k| shot.as_deref() == Some(k.head.as_str())).map(|k| k.not_its_code).unwrap_or_default();
             for f in flows.iter_mut() {
+                if f.kept_from.is_some() && f.engine.is_none() && not_its_code.contains(&f.name) {
+                    f.kept_why = Some(crate::flows::KeptWhy::NotItsCode);
+                }
                 let flow = kept.iter().find(|k| k.name == f.name);
                 // Main's runs of its current steps in its engine, each engine's its own.
                 let main = flow.and_then(|k| k.last_run.as_ref().filter(|l| l.version == 0 || l.version == k.version)).map(|l| l.main_recent(f.engine.as_deref())).unwrap_or_default();
@@ -4316,6 +4337,7 @@ impl Store {
                 return Err(Error::NotFound("no such flow".into()));
             };
             c.execute("DELETE FROM flows WHERE project_id = ? AND id = ?", [project, id])?;
+            c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ?", [project, &name])?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'deleted', ?, ?, ?)", params![project, id, name, by, now, version])?;
             Ok(())
         })
@@ -4372,6 +4394,45 @@ impl Store {
             let json = json_of(&run)?;
             Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
         })
+    }
+
+    /// What flow `flow`'s page ran on main's preview with service `service` at `revision`, of its
+    /// steps as replayed (`steps`, a digest): kept in place of what it ran there before, then only
+    /// the flow's newest [`crate::coverage::HEADS_KEPT`] revisions, and the project's newest within
+    /// [`crate::coverage::PROJECT_BYTES`] (one past it alone is not kept).
+    pub fn keep_flow_coverage(&self, project: &str, flow: &str, service: &str, revision: &str, steps: &str, covered: &crate::coverage::Covered) -> Result<()> {
+        use crate::coverage::{HEADS_KEPT, PROJECT_BYTES};
+        let json = json_of(covered)?;
+        if json.len() > PROJECT_BYTES {
+            return Ok(());
+        }
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO flow_coverage (project_id, flow, revision, service, steps, json, bytes, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (project_id, flow, revision) DO UPDATE SET service = excluded.service, steps = excluded.steps, json = excluded.json, bytes = excluded.bytes, at = excluded.at",
+                params![project, flow, revision, service, steps, json, json.len() as i64, now],
+            )?;
+            let old: Vec<String> = c.query("SELECT revision FROM flow_coverage WHERE project_id = ? AND flow = ? ORDER BY at DESC, revision DESC", [project, flow], |r| r.get(0))?;
+            for rev in old.iter().skip(HEADS_KEPT) {
+                c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ? AND revision = ?", [project, flow, rev])?;
+            }
+            let rows: Vec<(String, String, i64)> = c.query("SELECT flow, revision, bytes FROM flow_coverage WHERE project_id = ? ORDER BY at DESC, flow, revision", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut total = 0;
+            for (f, rev, bytes) in rows {
+                total += bytes;
+                if total > PROJECT_BYTES as i64 {
+                    c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ? AND revision = ?", [project, &f, &rev])?;
+                }
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// What every flow on `service` ran on main's preview at `revision`: `(flow, steps, covered)`.
+    pub fn flow_coverage(&self, project: &str, service: &str, revision: &str) -> Result<Vec<(String, String, crate::coverage::Covered)>> {
+        let rows: Vec<(String, String, String)> = self.db.read(|c| c.query("SELECT flow, steps, json FROM flow_coverage WHERE project_id = ? AND service = ? AND revision = ? ORDER BY flow", [project, service, revision], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        Ok(rows.into_iter().filter_map(|(f, s, j)| Some((f, s, serde_json::from_str(&j).ok()?))).collect())
     }
 
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──

@@ -330,6 +330,7 @@ impl CodeSource {
                             retried: f.retried.as_ref().map(crate::flows::FlowFailure::said),
                             steady_on_main: f.steady_on_main,
                             kept_from: f.kept_from.clone(),
+                            kept_why: f.kept_why.and_then(|w| serde_json::to_value(w).ok()).and_then(|w| w.as_str().map(str::to_string)),
                             sign_in: f.sign_in.clone(),
                             quarantined: f.quarantined.map(|q| [q.flaky, q.runs]),
                         })
@@ -547,6 +548,13 @@ impl Source for CodeSource {
         let r = self.repo(repo)?;
         let (Some(a), Some(b)) = (self.code.store.resolve(&r.id, from)?, self.code.store.resolve(&r.id, to)?) else { return Ok(None) };
         Ok(Some(self.code.store.compare(&r.id, &a, &b)?.into_iter().map(|d| d.path.as_str().to_string()).collect()))
+    }
+
+    async fn files_between(&self, repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<(String, bool)>>> {
+        let r = self.repo(repo)?;
+        let (Some(a), Some(b)) = (self.code.store.resolve(&r.id, from)?, self.code.store.resolve(&r.id, to)?) else { return Ok(None) };
+        let files = self.code.store.compare(&r.id, &a, &b)?;
+        Ok(Some(files.into_iter().map(|d| (d.path.as_str().to_string(), d.status == code_store::FileStatus::Modified && d.old_mode == d.new_mode)).collect()))
     }
 
     async fn merge_base(&self, repo: &str, head: &str) -> anyhow::Result<Option<String>> {

@@ -25,6 +25,11 @@ pub struct FakeCode {
     pub git: Mutex<HashMap<String, String>>,
     /// The paths between two heads, by `"<from>..<to>"` (unlisted: not known).
     pub between: Mutex<HashMap<String, Vec<String>>>,
+    /// The files between two heads and whether each changed in place, by `"<from>..<to>"`
+    /// (unlisted: not known).
+    pub files: Mutex<HashMap<String, Vec<(String, bool)>>>,
+    /// Where a head left main, by head (unlisted: where the fake's main is).
+    pub merge_bases: Mutex<HashMap<String, String>>,
     /// What every repo's service watches (`roll.toml` `watch`).
     pub watch: Mutex<Vec<String>>,
     /// The feedback left on changes' preview pages, by change.
@@ -91,9 +96,15 @@ impl Source for FakeCode {
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {
         Ok(self.heads.lock().get(&format!("{repo}@{}", branch.unwrap_or("main"))).cloned())
     }
-    async fn merge_base(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<String>> {
+    async fn merge_base(&self, _repo: &str, head: &str) -> anyhow::Result<Option<String>> {
+        if let Some(at) = self.merge_bases.lock().get(head) {
+            return Ok(Some(at.clone()));
+        }
         // Every change leaves main where the fake's main is.
         Ok(self.heads.lock().get("acme/web@main").cloned())
+    }
+    async fn files_between(&self, _repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<(String, bool)>>> {
+        Ok(self.files.lock().get(&format!("{from}..{to}")).cloned())
     }
     async fn default_branch(&self, _repo: &str) -> anyhow::Result<Option<String>> {
         Ok(Some("main".into()))
@@ -574,6 +585,8 @@ pub struct FakeApps {
     /// What a preview's next flows' runs say of their pages, one map a run, before `page_report`
     /// (a first try that fails on timing, and a second that passes).
     pub flow_reports: Mutex<HashMap<String, std::collections::VecDeque<HashMap<String, roll_previews::PageReport>>>>,
+    /// The files each flow's scripts name, by flow: what a run asked for its coverage says.
+    pub coverage: Mutex<HashMap<String, Vec<String>>>,
     /// How many screenshot runs fail next (after saying what they were asked).
     pub fail_shots: AtomicUsize,
     /// How many flows' runs in another engine (`firefox`) fail next, by engine.
@@ -854,7 +867,13 @@ impl Apps for FakeApps {
         let health = self.page_says.lock().clone().map(|said| roll_previews::PageHealth { errors: 1, first_error: Some(said), failed: 0, first_failed: None, unstable: false });
         let mut skipped = self.skipped.lock().clone();
         skipped.pages.extend(cut);
-        Ok(Some(roll_previews::ports::Shot { png, speed: None, health, a11y: None, phone: None, pages, text: None, links: None, api, crops, bodies: self.served.lock().clone(), login, skipped, container_ms: *self.container_ms.lock() }))
+        let coverage = if opts.coverage {
+            let said = self.coverage.lock();
+            opts.flows.iter().filter_map(|f| Some(roll_previews::coverage::Ran { flow: f.name.clone(), covered: roll_previews::coverage::Covered { sources: said.get(&f.name)?.clone(), unmapped: vec![] }, whole: true })).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(roll_previews::ports::Shot { png, speed: None, health, a11y: None, phone: None, pages, text: None, links: None, api, crops, bodies: self.served.lock().clone(), login, skipped, coverage, container_ms: *self.container_ms.lock() }))
     }
     async fn try_page(&self, _preview: &str, _service: &str, _path: &str, _steps: &[roll_previews::settings::Step], login: Option<&roll_previews::ports::Login>) -> anyhow::Result<Option<roll_previews::ports::Tried>> {
         self.try_logins.lock().push(login.cloned());
