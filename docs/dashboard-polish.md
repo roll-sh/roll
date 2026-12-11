@@ -1291,6 +1291,17 @@ by sent the issue's own number (now refused before asking), and a schedule's edi
 Id field's empty column. Seen for other threads: previews' note crops fetched four times each and
 404, and an issue's `…/goal` 404 (its contract's "none") in the console.
 
+## Today's surfaces through axe, and review keys (#2455, #2456)
+
+axe (WCAG 2.1 A/AA, both schemes) over a pull request with Files open, an issue with Blocked by,
+members with a developer's environments open, a schedule's edit, repo settings' CI usage and
+runners, secrets and branches: one failure, on every page with the projects sidebar in light: its
+"1 preview needs you" was 10.5 px accent text on the selected row, 4.37:1. It reads as "agents
+working" does now, an accent dot and the row's own colour (#2455); all clean after. The star's
+stargazers card costs the repo frame a shared 5.4 KB chunk (`follow`) and the hover card's 3.8.
+A pull request's diff takes GitHub's review keys: j / k between files, v to mark the one at the
+top Viewed (#2456, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
