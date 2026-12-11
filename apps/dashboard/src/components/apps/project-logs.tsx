@@ -17,6 +17,17 @@ type Line = LogLine & { service: string; key: number };
  * environment, followed over its own stream (the same route and permission as its Logs tab, so
  * nothing new reads them) and merged by time, each line named by its service.
  */
+/** New lines put where they belong by time (mostly at the end: a late line from one stream sits in place), the newest KEEP kept. */
+function placed(all: Line[], more: Line[]): Line[] {
+  const next = [...all];
+  for (const line of more) {
+    let i = next.length;
+    while (i > 0 && next[i - 1]!.t > line.t) i--;
+    next.splice(i, 0, line);
+  }
+  return next.length > KEEP ? next.slice(next.length - KEEP) : next;
+}
+
 export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   const [services, setServices] = useState<Service[] | null>(null);
   const [envName, setEnvName] = useState(PRODUCTION);
@@ -28,6 +39,11 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const seq = useRef(0);
+  // Lines that came while paused: held, and put in place on Resume (a pause never loses lines).
+  const held = useRef<Line[]>([]);
+  const [heldCount, setHeldCount] = useState(0);
+  // Which services' streams are connected: what the page says it's doing (live, connecting, reconnecting).
+  const [open, setOpen] = useState<Record<string, boolean>>({});
 
   // A person who isn't roll's admin sees the project's empty state, as before; any other failure says so.
   const [servicesError, setServicesError] = useState<string | null>(null);
@@ -57,17 +73,15 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
         {
           tail: 200,
           onReset: () => setLines((all) => all.filter((l) => l.service !== s.name)),
+          onOpen: (o) => setOpen((m) => ({ ...m, [s.id]: o })),
           onLine: (l) => {
-            if (pausedRef.current) return;
             const line: Line = { ...l, service: s.name, key: seq.current++ };
-            setLines((all) => {
-              // Mostly in order: placed by time from the end, so a late line from one stream sits where it belongs.
-              const next = [...all];
-              let i = next.length;
-              while (i > 0 && next[i - 1]!.t > line.t) i--;
-              next.splice(i, 0, line);
-              return next.length > KEEP ? next.slice(next.length - KEEP) : next;
-            });
+            if (pausedRef.current) {
+              held.current = [...held.current.slice(-(KEEP - 1)), line];
+              setHeldCount(held.current.length);
+              return;
+            }
+            setLines((all) => placed(all, [line]));
           },
         },
       ),
@@ -76,6 +90,11 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
     // Restarted when the set of services or the environment changes, not on every poll.
   }, [ids, envName, visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const connected = following.some((f) => open[f.id]);
+  // Once a stream was up, a drop reads "Reconnecting" (sse.ts retries on its own).
+  const reachedRef = useRef(false);
+  if (connected) reachedRef.current = true;
+  const reached = reachedRef.current;
   const split = useMemo(() => splitFilter(filter), [filter]);
   const shown = useMemo(() => {
     const q = split.words.toLowerCase();
@@ -116,10 +135,26 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
           <option value="error">errors and worse</option>
         </select>
         <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter, or level:error user_id:42" aria-label="Filter lines" spellCheck={false} className={`${input} w-56 font-mono text-[12px]`} />
-        <button type="button" className={btn} aria-pressed={paused} onClick={() => setPaused((p) => !p)}>
-          {paused ? "Resume" : "Pause"}
+        <button
+          type="button"
+          className={btn}
+          aria-pressed={paused}
+          onClick={() => {
+            if (paused && held.current.length) {
+              const more = held.current;
+              setLines((all) => placed(all, more));
+            }
+            held.current = [];
+            setHeldCount(0);
+            setPaused((p) => !p);
+          }}
+        >
+          {paused ? (heldCount ? `Resume (${heldCount} new)` : "Resume") : "Pause"}
         </button>
-        <span className="ml-auto text-[11.5px] text-subtle">Live; each service's own Logs tab reads back through the stored days.</span>
+        <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-subtle">
+          <i aria-hidden className={`size-1.5 rounded-full ${connected ? "bg-ok" : "pulse-dot bg-accent"}`} />
+          {connected ? "Live" : reached ? "Reconnecting…" : "Connecting…"}; each service&apos;s own Logs tab reads back through the stored days.
+        </span>
       </div>
       <div
         ref={box}
@@ -132,7 +167,7 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
         aria-label={`${project.name}'s logs`}
       >
         {shown.length === 0 ? (
-          <p className="px-3 text-subtle">{lines.length ? "No line matches." : "Waiting for lines…"}</p>
+          <p className="px-3 text-subtle">{lines.length ? "No line matches." : connected ? "Waiting for lines…" : "Connecting to its services' logs…"}</p>
         ) : (
           shown.map((l) => (
             <div key={l.key} className="flex gap-3 px-3 hover:bg-fg/[0.03]">
