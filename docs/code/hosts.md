@@ -15,7 +15,8 @@ The rules are the same for every host. They are described in
 [architecture.md](architecture.md), "Connected repositories".
 
 - **Import.** roll fetches every branch and tag over git and imports them byte for byte, so
-  commit ids match the host's. Open issues become work items (`<host>#<number>`). Open merge
+  commit ids match the host's. A big history comes in batches, each stored before the next
+  (architecture.md, "Import"); a host without partial fetches (`filter`) sends it in one pack. Open issues become work items (`<host>#<number>`). Open merge
   requests into the default branch become changes. The host decides the default branch and,
   unless you say otherwise, whether the repo is private.
 - **Merge requests.** A merge request into the default branch is a change. A merge request from a
