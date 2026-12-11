@@ -1281,6 +1281,16 @@ Against GitHub's pull request review: a file is marked Viewed, folds, is counted
 per pull request in this browser, and says when a newer revision changed it (#2449, tested); a
 diff of three files or more lists them under Files, each a jump (#2451, tested).
 
+## Today's work driven (#2453)
+
+The day's PRs on a real rolld (built from main 986ba54680), desktop and phone: Blocked by, Viewed,
+the repo settings' CI usage and reset, member history and a schedule's edit (its PATCH sent only
+the cron and time zone) worked as built, and nothing scrolls sideways at 390 px. Fixed (#2453): an
+unlabelled pull request showed a bare "None" under its title (now "Add labels" to a writer), Blocked
+by sent the issue's own number (now refused before asking), and a schedule's edit kept the hidden
+Id field's empty column. Seen for other threads: previews' note crops fetched four times each and
+404, and an issue's `…/goal` 404 (its contract's "none") in the console.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
