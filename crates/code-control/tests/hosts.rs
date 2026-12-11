@@ -693,6 +693,16 @@ async fn a_plain_remote_is_imported_and_polled() {
     let r = a.ok("GET", "/v1/code/repos/acme/app", None).await;
     assert_eq!((r["head_git"].as_str(), r["remote"]["clone_url"].as_str(), r["remote"]["hook_id"].is_null()), (Some(remote.main.as_str()), Some(url.as_str()), true));
 
+    // A failed import is retried on request, from what's stored; a finished one isn't.
+    assert_eq!(a.req("POST", "/v1/code/repos/acme/app/import", None, None).await.0, 409);
+    let failed = json!({ "state": "error", "commits": 2, "total": null, "error": "reading fetched pack" });
+    a.code.db.set_import(&repo_id, Some(&failed)).unwrap();
+    let r = a.ok("POST", "/v1/code/repos/acme/app/import", None).await;
+    assert_eq!((r["import"]["state"].as_str(), r["import"]["commits"].as_u64()), (Some("importing"), Some(2)));
+    until("the retried import", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["import"]["state"] == "done" }).await;
+    let r = a.ok("GET", "/v1/code/repos/acme/app", None).await;
+    assert_eq!((r["head_git"].as_str(), r["import"]["error"].is_null()), (Some(remote.main.as_str()), true));
+
     // Someone pushes to the remote; with no webhooks, roll's next look brings it in.
     write(&remote.work(), "later.txt", "later\n");
     remote.git(&["add", "-A"]);

@@ -428,6 +428,8 @@ pub struct FakeApps {
     pub memory: Mutex<Option<u32>>,
     /// Services woken (warmed after a push, or asked to wake).
     pub woken: Mutex<Vec<(String, String)>>,
+    /// Each service whose own data (roll apps' template previews) a whole reset emptied.
+    pub data_reset: Mutex<Vec<(String, String)>>,
     /// The build each service runs now, by service: (git commit, its own URL).
     pub live: Mutex<HashMap<String, (String, String)>>,
     /// Each service's browser checks on its live deployment.
@@ -681,6 +683,10 @@ impl Apps for FakeApps {
     }
     async fn sleep(&self, p: &str, s: &str) {
         self.slept.lock().push((p.to_string(), s.to_string()));
+    }
+    async fn reset_data(&self, p: &str, s: &str) -> anyhow::Result<Option<Vec<String>>> {
+        self.data_reset.lock().push((p.to_string(), s.to_string()));
+        Ok(Some(vec!["mysql".to_string()]))
     }
     async fn remove(&self, p: &str, s: &str) -> anyhow::Result<()> {
         if self.fail_remove.load(Ordering::SeqCst) > 0 {

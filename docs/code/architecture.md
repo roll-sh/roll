@@ -500,6 +500,12 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
 - **Import**:
   - roll fetches every branch and tag over git with the installation token, then ingests them
     into changesets in chunks, parents first, with progress in `Repo.import`.
+  - A history is never fetched in one pack (`code_git::History`): the commits alone first
+    (`filter tree:0`), then the missing ones in batches of about 128 MiB unpacked, each `want`ing
+    its commits with `have`s at its edge, and stored before the next. Memory stays bounded however
+    big the history is, and an import that stopped (a failure, a restart, a takeover) goes on
+    from what's stored. A failed one is retried with `POST /v1/code/repos/{owner}/{repo}/import`
+    (Retry import), and its `import.error` says why, whole.
   - The round-trip is byte-exact, so commit ids match GitHub's.
   - Then open issues become work items and open PRs become changes.
   - The default branch comes from GitHub. Visibility follows GitHub unless the request sets it.

@@ -160,6 +160,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `DELETE /v1/code/owners/{owner}/hosts/{id}` | 204, its repos disconnected; 401, 403 | `hosts.rs::a_webhook_must_verify_and_counts_once`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/owners/{owner}/hosts/{id}/repos` | 200 the picker, with what's connected | `hosts.rs::connect_imports_byte_exact_and_merge_requests_become_changes`, `apps/dashboard/src/components/code/hosts.test.tsx` |
 | `PUT /v1/code/repos/{owner}/{repo}/remote` | 200 the repo connected again through the owner's connection (or a remote's new login); 401, 403 (agents, review apps, other owners), 404 another owner's connection | `hosts.rs::a_webhook_must_verify_and_counts_once`, `apps/dashboard/src/components/code/hosts.test.tsx` (the Remote panel reconnects a disconnected repo), `routes.rs::every_repo_route_follows_the_auth_matrix` |
+| `POST /v1/code/repos/{owner}/{repo}/import` | 200 a failed import started again from what's stored ("importing" at once); 409 one that's done; 401, 403 (agents, review apps, other owners) | `hosts.rs::a_plain_remote_is_imported_and_polled`, `apps/dashboard/src/components/code/retry-import.test.tsx`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `POST /v1/code/hosts/hooks/{repo}` | 200 (handled, or a repeat by the host's delivery id), 401 not verified (nothing read) | `hosts.rs::a_webhook_must_verify_and_counts_once` |
 | `POST /v1/code/mcp` | 200, 202, 400, 401, 403, 404, 429 | `mcp.rs::transport_sessions_and_protocol`, `mcp.rs::protocol_edges`, `mcp.rs::responses_as_server_sent_events`, `mcp.rs::modern_clients_need_no_session`, `mcp.rs::every_tool_is_authorized_like_its_route`, `mcp.rs::invalid_tokens_and_foreign_sessions`, `mcp.rs::sessions_work_through_any_node`, `tokens.rs::tokens_are_listed_and_revoked_everywhere_at_once`, `streams.rs::mcp_event_stream_answers_share_the_callers_slots` |
 | `GET /v1/code/mcp` | 405 | `mcp.rs::transport_sessions_and_protocol`, `mcp.rs::protocol_edges` |
@@ -180,6 +181,10 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/changes/{id}/threads` | 201, 400, 401, 404, 409 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `GET /v1/code/changes/{id}/review-status` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `GET /v1/code/review-requests` | 200 | `review.rs::review_requests_and_pending_reviews`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/inbox` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/inbox/count` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/inbox/read` | 204, 403 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/inbox/done` | 204, 403 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/changes/{id}/review-requests` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status`, `review.rs::review_requests_and_pending_reviews` |
 | `POST /v1/code/changes/{id}/review-requests` | 201 (a bot reviewer's session and `review` turn in the same write), 400, 401, 403, 403 `cannot_summon`, 404 | `reviewer.rs::a_bot_reviewer_never_approves`, `review.rs::every_review_route_answers_every_status`, `review.rs::review_requests_and_pending_reviews`, `review.rs::review_apps_events_scopes_requests_and_failed_deliveries` |
 | `GET /v1/code/threads/{id}` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
@@ -1332,6 +1337,7 @@ Parsing (`code-github/tests`) and the effect in roll against a mock GitHub
 | every webhook event and action, ignored ones, deleted refs, tags, malformed payloads, signature header forms, config errors | `code-github/tests/events.rs` (all), `github.rs::webhook_events` |
 | mirror scheduler: coalescing, max delay, landings during a push, backoff, lost responses, GitHub ahead | `code-forge/tests/mirror.rs` (all) |
 | connect and import (byte-exact), issues → work, PRs → changes, signature and redelivery, check runs, landing closes the PR, 200 landings → ≤10 pushes, finished item closes the issue | `code-control/tests/github.rs::connect_import_webhooks_and_mirror` |
+| a failed import is retried (`POST …/import`) and goes on from what's stored; its error keeps the whole cause | `hosts.rs::a_plain_remote_is_imported_and_polled` |
 | pushes to GitHub's main: fast-forward, merge, pause on overlap | `github.rs::push_to_github_main_is_ingested_and_merged` |
 | issue lifecycle (edit, labels and priority, not planned, reopen), comments, unknown events, PR synchronize and close (not echoed back), uninstall and reinstall, mirror error and recovery, delete stops the mirror | `github.rs::pull_request_issue_and_installation_actions`, `github.rs::connect_import_webhooks_and_mirror` |
 | GraphQL: review threads paged by first comment, resolve and unresolve, `errors` answers are errors, GHES endpoint | `code-github/tests/github.rs::review_threads_over_graphql`, `client::graphql_tests` |
@@ -1413,6 +1419,7 @@ code, and a plain git remote through `code_forge::git`.
 | auth: 401 with challenge, Basic and Bearer, 403 for another owner, 404 for an unknown repo | `http.rs::advertisements`, `client.rs::auth_errors`, `git_cli.rs::auth_and_large_chunked_push`, `git_more.rs::git_auth_for_other_owners_and_anonymous` |
 | packs: deltas (ofs and ref), thin packs, truncation and corruption, hostile sizes, delta bombs, written packs indexed by git | `code-git/tests/pack.rs` (all) |
 | smart HTTP client: push and fetch round trip, rejected pushes, auth | `code-git/tests/client.rs` (all) |
+| a history over `Limits` fetched in batches under a byte target (commits listed with `filter tree:0`, then `want`s with the batch's outside parents as `have`s, halved when over), every object byte-exact, progress `done`/`total`; fetched again it goes on from what's stored | `code-git/tests/client.rs::a_history_over_the_limits_comes_in_batches`, `code-git/tests/client.rs::a_history_fetched_again_goes_on_from_what_is_stored` |
 | push to main lands (fast-forward); `refs/land/<branch>` rebases a stale push; conflicts name paths in git's output | `code-control/tests/git.rs::git_clone_push_land_and_conflict` |
 | force push to main lands instead of rewriting history | `git_more.rs::force_push_to_main_lands_instead_of_rewriting` |
 | an oversize push is refused (413, or the connection closed under the client while it still sends) and the server keeps answering | `code-git/tests/http.rs::request_limits` |

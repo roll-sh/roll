@@ -130,6 +130,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
         .route(&repo("/remote"), axum::routing::put(reconnect_repo))
+        .route(&repo("/import"), post(retry_import))
         .route(&repo("/webhooks/{id}"), get(get_webhook).patch(update_webhook).delete(delete_webhook))
         .route(&repo("/webhooks/{id}/ping"), post(ping_webhook))
         .route(&repo("/webhooks/{id}/deliveries"), get(webhook_deliveries))
@@ -185,6 +186,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::agents::api::routes())
         .merge(crate::bots::api::routes())
         .merge(crate::chatops::api::routes())
+        .merge(crate::inbox::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
         // The webhook route sets its own limit.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -460,6 +462,12 @@ async fn update_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(
 /// account), or a plain remote's new login.
 async fn reconnect_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
     let r = code.reconnect_repo(&caller, &owner, &repo, &b).await?;
+    Ok(Json(code.repo_view(&caller, &r).await?))
+}
+
+/// Import a connected repo's history again after its import failed.
+async fn retry_import(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
+    let r = code.retry_import(&caller, &owner, &repo).await?;
     Ok(Json(code.repo_view(&caller, &r).await?))
 }
 

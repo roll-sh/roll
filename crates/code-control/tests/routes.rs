@@ -254,6 +254,7 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("PUT", "/ci/runners/box"),
         repo("DELETE", "/ci/runners/box"),
         repo("PUT", "/remote"),
+        repo("POST", "/import"),
         repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),
     ]
@@ -691,6 +692,10 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
         ("GET", "/v1/code/review-requests".into()),
+        ("GET", "/v1/code/inbox".into()),
+        ("GET", "/v1/code/inbox/count".into()),
+        ("POST", "/v1/code/inbox/read".into()),
+        ("POST", "/v1/code/inbox/done".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("PUT", "/v1/code/owners/acme/follow".into()),
         ("DELETE", "/v1/code/owners/acme/follow".into()),
