@@ -20,6 +20,7 @@ import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
 import { useShortcuts } from "@/lib/shortcuts";
+import { takeReturn } from "@/lib/return-to";
 
 /**
  * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
@@ -30,6 +31,12 @@ import { useShortcuts } from "@/lib/shortcuts";
  * didn't load are a dash, never "$0.00".
  */
 export function Home() {
+  // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
+  // address the provider's return couldn't carry: back to it.
+  useEffect(() => {
+    const to = takeReturn();
+    if (to) window.location.replace(to);
+  }, []);
   const ws = useWorkspace();
   const orgs = useOrgs();
   // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
