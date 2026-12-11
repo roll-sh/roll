@@ -5,7 +5,7 @@ roll's MCP server is `/v1/mcp` on your roll's API: `https://api.roll.sh/v1/mcp` 
 
 ## Search mode is the default
 
-Every config below uses `?tools=search`: a few tools that find and run the others, about 4k tokens
+Every config below uses `?tools=search`: a few tools that find and run the others, about 2k tokens
 of the agent's context, not the whole list (more than VS Code's and Cursor's tool limits). Add
 `--all-tools` to a `roll mcp` command for the whole list. Rules:
 [mcp.md, "Search mode"](../mcp.md#search-mode).
