@@ -707,8 +707,9 @@ impl DockerDriver {
     /// pooler's own user (`peer`). No credential. Bounded: the reconciler waits on it.
     async fn pooler_admin(&self, endpoint_id: &str, sql: &str) -> anyhow::Result<String> {
         let port = POOLER_PORT.to_string();
-        let run = docker(&["exec", "-u", self.pooler_user(), &container_name(endpoint_id), "psql", "-h", "/tmp", "-p", &port, "-U", "postgres", "-d", "pgbouncer", "-qAX", "-F", "\t", "-c", sql]);
-        tokio::time::timeout(std::time::Duration::from_secs(10), run).await.context("the pooler's admin console didn't answer within 10 s")?
+        let name = container_name(endpoint_id);
+        let args = ["exec", "-u", self.pooler_user(), &name, "psql", "-h", "/tmp", "-p", &port, "-U", "postgres", "-d", "pgbouncer", "-qAX", "-F", "\t", "-c", sql];
+        tokio::time::timeout(std::time::Duration::from_secs(10), docker(&args)).await.context("the pooler's admin console didn't answer within 10 s")?
     }
 
     /// Who the pooler runs as: the container's user, or the image's `postgres` when that's root
