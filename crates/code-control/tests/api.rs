@@ -406,10 +406,12 @@ async fn changes_and_work() {
     let w3 = a.ok("POST", &format!("{p}/work"), Some(json!({ "title": "Docs" }))).await;
     a.ok("PATCH", &format!("/v1/code/work/{}", w3["id"].as_str().unwrap()), Some(json!({ "state": "closed" }))).await;
     let numbers = |v: serde_json::Value| v.as_array().unwrap().iter().map(|w| w["number"].as_i64().unwrap()).collect::<Vec<_>>();
-    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed"), None).await), vec![3, 2]);
-    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed&limit=1"), None).await), vec![3]);
-    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?before=2"), None).await), vec![1]);
-    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?q=OUT"), None).await), vec![2]);
+    // Issues share the repo's numbers with its pull requests: each by its own.
+    let n = |w: &serde_json::Value| w["number"].as_i64().unwrap();
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed"), None).await), vec![n(&w3), n(&w0), n(&w1)]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed&limit=1"), None).await), vec![n(&w3)]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?before={}", n(&w0)), None).await), vec![n(&w1)]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/work?q=OUT"), None).await), vec![n(&w0)]);
     for bad in ["state=open,nope", "limit=0", "limit=501"] {
         let (s, _) = a.req("GET", &format!("{p}/work?{bad}"), None, None).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
