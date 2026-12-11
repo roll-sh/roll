@@ -1977,13 +1977,15 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let (items, stamps) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let (items, stamps, versions) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
         if let Some(expect) = &p.expect
             && *expect != stamps
         {
             let moved: Vec<&str> = expect.keys().chain(stamps.keys()).filter(|k| expect.get(*k) != stamps.get(*k)).map(String::as_str).collect::<BTreeSet<_>>().into_iter().collect();
-            return Err(Error::Conflict("stale", format!("{from} changed since the plan was made ({}): review the promotion again", moved.join(", "))));
+            return Err(Error::Conflict("stale", format!("{from} or {to} changed since the plan was made ({}): review the promotion again", moved.join(", "))));
         }
+        // A planned promotion checks the target again in the write that applies it.
+        let versions = if p.expect.is_some() { versions } else { Vec::new() };
         self.check_items(project, to, &items, caller)?;
         let message = p.message.unwrap_or_else(|| format!("promoted {} from {from}", plural(items.len(), "key")));
         names::message(&message)?;
@@ -1998,10 +2000,10 @@ impl Secrets {
             if items.is_empty() {
                 return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None, pending: None });
             }
-            let request = self.open_request_items(project, to, &path, message, items, &[], caller)?;
+            let request = self.open_request_items(project, to, &path, message, items, &versions, caller)?;
             return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request), pending: None });
         }
-        self.commit(project, to, items, Via::Promote, &message, None, false, caller)
+        self.commit_with(project, to, items, &versions, Via::Promote, &message, None, false, caller)
     }
 
     /// What [`Self::promote`] would do, checked as it is, writing nothing: each key it would add or
@@ -2013,7 +2015,7 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let (items, stamps) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let (items, stamps, _) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
         let dek = self.project(project)?;
         let target = self.view(project, to, &path, caller, true, Action::Read)?;
         let to_link = |key: &str| target.iter().find(|t| t.row.owner.is_empty() && t.row.key == key).and_then(|t| t.row.link.clone());
@@ -2042,7 +2044,11 @@ impl Secrets {
     /// one's source stamp ([`PromoteRow::source_stamp`]): a digest of the row's id and version (a
     /// new value is a new version), comment, tags, link and expiry, never of a value or a
     /// fingerprint.
-    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<(Vec<Item>, BTreeMap<String, String>)> {
+    /// The items a promotion writes, each key's stamp (its source row and the target's own row, as
+    /// they were read), and the target's own version under each item (0: none) for the write to
+    /// check again.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<(Vec<Item>, BTreeMap<String, String>, Vec<(usize, i64)>)> {
         let dek = self.project(project)?;
         // As the caller: what shows through the source's imports and base is only what it may read.
         let source = self.view(project, from, path, caller, true, Action::Reveal)?;
@@ -2053,6 +2059,7 @@ impl Secrets {
         }
         let mut items = vec![];
         let mut stamps = BTreeMap::new();
+        let mut versions = Vec::new();
         let shared: std::collections::HashMap<&str, &crate::read::Entry> = target.iter().filter(|t| t.row.owner.is_empty()).map(|t| (t.row.key.as_str(), t)).collect();
         let wanted: Option<BTreeSet<&str>> = keys.map(|k| k.iter().map(String::as_str).collect());
         // A folder another project shares isn't this project's to copy: the target imports it too, or not.
@@ -2069,7 +2076,10 @@ impl Secrets {
                 continue;
             }
             let link = e.row.link.clone();
-            stamps.insert(e.row.key.clone(), stamp(&serde_json::json!([e.row.id, e.row.version, e.row.comment, tags, link, e.row.expires_at])));
+            // The target's own row too: a plan approved over one target value never overwrites a newer one.
+            let target_own = t.filter(|t| t.source == crate::read::Source::Own).map(|t| (t.row.id.clone(), t.row.version));
+            versions.push((items.len(), target_own.as_ref().map_or(0, |(_, v)| *v)));
+            stamps.insert(e.row.key.clone(), stamp(&serde_json::json!([e.row.id, e.row.version, e.row.comment, tags, link, e.row.expires_at, target_own])));
             let value = match (&link, &e.row.value) {
                 (Some(l), _) if l.mode == Mode::Managed => None,
                 (_, Some(ct)) => Some(dek.open(&value_aad(project, &e.row.id, e.row.version), ct)?),
@@ -2087,7 +2097,7 @@ impl Secrets {
         {
             return Err(Error::NotFound(format!("no secret {k} in {from}:{path}")));
         }
-        Ok((items, stamps))
+        Ok((items, stamps, versions))
     }
 
     pub fn changes(&self, project: &str, slug: &str, before: Option<i64>, limit: Option<i64>, caller: &Caller) -> Result<Vec<Change>> {

@@ -7063,11 +7063,11 @@ async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyho
     let file = private_temp(&dir, &read.text)?;
     let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| (if cfg!(windows) { "notepad" } else { "vi" }).into());
     #[cfg(windows)]
-    let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.path().display())).status().with_context(|| format!("running {editor}"))?;
+    let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.display())).status().with_context(|| format!("running {editor}"))?;
     #[cfg(not(windows))]
-    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor}{} \"$1\"", editor_private_flags(&editor))).arg("sh").arg(file.path()).status().with_context(|| format!("running {editor}"))?;
+    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor}{} \"$1\"", editor_private_flags(&editor))).arg("sh").arg(&*file).status().with_context(|| format!("running {editor}"))?;
     anyhow::ensure!(status.success(), "{editor} exited with {status}: nothing applied");
-    let edited = std::fs::read_to_string(file.path())?;
+    let edited = std::fs::read_to_string(&file)?;
     drop(file);
     let ops = edit_ops(&read, &edited)?;
     if ops.is_empty() {
@@ -7189,8 +7189,9 @@ fn edit_ops(read: &EditRead, edited: &str) -> anyhow::Result<Vec<Value>> {
 
 /// A new temporary file in `dir` holding `text`, that only this user can open: 0600 on Unix, an
 /// access list of the user and the Administrators on Windows, set before its first byte (as
-/// [`write_private`]). Removed when it's dropped.
-fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+/// [`write_private`]). Answered closed, so the editor can open it (on Windows the handle that made
+/// it shares nothing), and removed when it's dropped.
+fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::TempPath> {
     use std::io::Write;
     let mut file = tempfile::Builder::new().prefix("roll-secrets-").suffix(".env").make_in(dir, |path| {
         let mut o = std::fs::OpenOptions::new();
@@ -7205,7 +7206,7 @@ fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::N
     crate::sys::acl::private(file.as_file()).context("making the temporary file private")?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
-    Ok(file)
+    Ok(file.into_temp_path())
 }
 
 /// A value encrypted for a share: (base64url(nonce ‖ ciphertext), base64url(key)). AES-256-GCM

@@ -2201,6 +2201,9 @@ async fn every_write_is_a_version_and_an_environment_rolls_back_to_any_change() 
     assert!(st == StatusCode::CONFLICT && e["code"] == "stale", "{e}");
     let (st, e) = api.call(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "A", "value": "y", "if_version": now - 1 }] }))).await;
     assert!(st == StatusCode::CONFLICT && e["code"] == "stale", "{e}");
+    // `if_seq` too (`roll secrets edit --request`): the environment changed after #1.
+    let (st, e) = api.call(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "A", "value": "y" }], "if_seq": 1 }))).await;
+    assert!(st == StatusCode::CONFLICT && e["code"] == "stale", "{e}");
     api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "A", "value": "y", "if_version": now }] }))).await;
 
     // A set without a value changes only a key that is there.
@@ -2643,6 +2646,10 @@ async fn the_grid_flags_differences_and_promote_copies_them() {
     let p = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["NEW"], "expect": expect(&["NEW"]) }))).await;
     assert_eq!(p["change"]["kind"], "promote");
     assert_eq!(api.values("staging", "/").await["values"]["NEW"], "n");
+    // A target key written since the plan is a 409 too: the plan showed the older value.
+    api.set("staging", "API_URL", "https://staging-2.example.test").await;
+    let (s, e) = api.call(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["API_URL"], "expect": expect(&["API_URL"]) }))).await;
+    assert!(s == StatusCode::CONFLICT && e["code"] == "stale" && e.to_string().contains("API_URL"), "{s} {e}");
 
     // Typed keys: a value that doesn't fit is refused by key (never echoed); one that only fits
     // once resolved is checked then, so roll run won't start with it.
@@ -7250,6 +7257,9 @@ async fn a_totp_key_hands_out_its_current_code_to_whoever_may_reveal_it() {
     assert_eq!(said.len(), 7, "{audit}");
     assert!(said.contains(&"checked a one-time code of REGISTRY_TOTP: already used") && !audit.to_string().contains(&right), "{audit}");
 
+    // A new comment is the same seed: the lock holds (it was a writer's way to more guesses).
+    api.ok(Method::PUT, "/environments/production/secrets/REGISTRY_TOTP", Some(json!({ "comment": "the registry's second factor" }))).await;
+    assert_eq!(verify(t.code_at(now + 30).to_string(), Some(writer.clone())).await.0, StatusCode::TOO_MANY_REQUESTS, "a comment resets nothing");
     // A new seed starts afresh: the old one's lock and last code don't hold it (the 76th review, 2.5).
     const SEED_2: &str = "otpauth://totp/roll:ci?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6";
     api.set("production", "REGISTRY_TOTP", SEED_2).await;

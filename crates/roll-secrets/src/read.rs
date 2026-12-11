@@ -119,6 +119,8 @@ pub(crate) struct Stored {
     pub environment: String,
     pub path: String,
     pub version: i64,
+    /// The value's fingerprint: a different value is a different seed, a new comment isn't.
+    pub fp: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1221,7 +1223,7 @@ impl Secrets {
         }
         let (v, problem) = r.entry(e);
         let leases = r.finish(slug)?;
-        let stored = Stored { id: e.row.id.clone(), project: e.row.project_id.clone(), environment: e.env.clone(), path: e.row.path.clone(), version: e.row.version };
+        let stored = Stored { id: e.row.id.clone(), project: e.row.project_id.clone(), environment: e.env.clone(), path: e.row.path.clone(), version: e.row.version, fp: e.row.fp.clone() };
         Ok((stored, v, problem.into_iter().map(|p| Problem { key: key.into(), problem: p }).collect(), leases))
     }
 
