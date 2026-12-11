@@ -8415,8 +8415,8 @@ impl HashJoinNode {
 
     /// `matched` for a table of `n` inner rows: a right or full join's NULL-extended rows are
     /// the ones nothing matched; no other kind reads it, and `step` keeps it for those only.
-    fn matched_rows(&self, n: usize) -> Vec<bool> {
-        match self.kind {
+    fn matched_rows(kind: JoinKind, n: usize) -> Vec<bool> {
+        match kind {
             JoinKind::Right | JoinKind::Full => vec![false; n],
             _ => Vec::new(),
         }
@@ -8461,7 +8461,7 @@ impl HashJoinNode {
                 built.compact(&inner);
             }
         }
-        self.matched = self.matched_rows(built.rows.len());
+        self.matched = Self::matched_rows(self.kind, built.rows.len());
         self.table = Some(Arc::new(built));
         Ok(())
     }
@@ -9022,7 +9022,7 @@ impl HashJoinNode {
         } else if let Some(c) = &b.compact {
             built.compact(c);
         }
-        self.matched = self.matched_rows(built.rows.len());
+        self.matched = Self::matched_rows(self.kind, built.rows.len());
         self.table = Some(Arc::new(built));
         if let Some(instr) = ctx.instr.borrow().clone() {
             let s = b.hj.stats();
