@@ -10,6 +10,7 @@ import { Switch } from "../agents/ui/switch";
 import { useSecrets } from "./secrets-page";
 import { ago, button, card, dangerButton, ErrorNote, errorText, field, sized, ghost, iconButton, label, primary, Section, until, useLoad } from "./ui";
 import { enterSubmits } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 /**
  * The project's environments: add, rename (references to the slug are rewritten), reorder (the
@@ -1048,7 +1049,14 @@ function Previews({ previews, onError, onChanged }: { previews: Environment[]; o
               <span className="ml-auto font-mono text-[11px] text-subtle">
                 {e.secrets} {e.secrets === 1 ? "override" : "overrides"} · {e.expires_at ? `expires ${until(e.expires_at)}` : "no expiry"} · {ago(e.created_at)}
               </span>
-              <button className={iconButton} aria-label={`Delete ${e.slug}`} onClick={() => api.deleteEnvironment(e.slug).then(onChanged, (err) => onError(errorText(err)))}>
+              <button
+                className={iconButton}
+                aria-label={`Delete ${e.slug}`}
+                onClick={async () => {
+                  if (await confirmAction(`Delete the environment ${e.slug}? Its ${e.secrets} ${e.secrets === 1 ? "override is" : "overrides are"} erased at once: a preview's environment isn't kept in Recently deleted.`, { word: e.slug }))
+                    api.deleteEnvironment(e.slug).then(onChanged, (err) => onError(errorText(err)));
+                }}
+              >
                 <Trash2 className="size-3.5" />
               </button>
             </div>
