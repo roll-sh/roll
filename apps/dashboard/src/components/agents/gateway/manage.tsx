@@ -21,6 +21,7 @@
  * the new one through the relay (`POST …/gateway/move`).
  */
 
+import { groupByRole } from "@/lib/machine-roles";
 import { ArrowRightLeft, Check, ClipboardCopy, MoreHorizontal, Play, RotateCw, Settings2, Square, Trash2 } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 import { reachable, type GatewayPlan, type Machine, type MachineId } from "@/lib/agents-api";
@@ -241,7 +242,10 @@ export function gatewayEntries(m: ReturnType<typeof useGatewayManage>, plan: Gat
       disabled: busy,
       onSelect: () => {},
       items: [
-        ...targets.map((t) => ({ label: t.machine.name, line: t.problem ?? undefined, disabled: !!t.problem, onSelect: () => m.move(t.machine.id) })),
+        // In role groups, each with its role beside it.
+        ...groupByRole(targets.map((t) => ({ ...t, appearance: t.machine.appearance }))).flatMap((g) =>
+          g.machines.map((t) => ({ label: t.machine.name, hint: g.role ? g.label : undefined, line: t.problem ?? undefined, disabled: !!t.problem, onSelect: () => m.move(t.machine.id) })),
+        ),
         // From a sandbox whose roll is behind, it's the update (its old sandbox offered for deletion after).
         { label: "A new sandbox", line: "roll rents a small one, billed to you.", onSelect: () => (host?.sandbox && gatewayBehind(host) ? m.update() : m.move()) },
       ],

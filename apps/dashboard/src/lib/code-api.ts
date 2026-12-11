@@ -1302,7 +1302,8 @@ export interface ReviewStatus {
  *  theirs happened, with its newest cause. */
 export interface InboxItem {
   id: string;
-  reason: "mention" | "reply" | "assigned";
+  /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
+  reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed";
   read: boolean;
   done: boolean;
   updated_at: number;

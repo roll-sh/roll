@@ -24,7 +24,9 @@ import { ENDPOINT_SETTINGS, EndpointProfilesSection } from "./endpoint-settings"
 import { GATEWAY_SETTINGS, GatewaySection } from "./gateway/section";
 import { DefaultsRows } from "./machine-settings";
 import { SaveState, SettingRow, SettingsPage, SettingsSection, useSearching, type Setting, type SettingsElsewhere } from "./settings-ui";
-import { MachineIcon } from "./identity";
+import { MachineIcon, tint } from "./identity";
+import { RoleChip } from "./machine-role";
+import { machineTint } from "@/lib/agents-identity";
 import { Segmented, Select, Switch } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
@@ -222,8 +224,16 @@ export function OwnerSettingsPanel({ onClose, elsewhere }: { onClose: () => void
         {machines.map((m) => (
           <SettingRow
             key={m.id}
-            s={{ id: `machine.${m.id}`, title: m.name, section: "Machines", description: m.info ? `${m.info.providers.map((p) => p.name).join(", ") || "No providers"}` : "Never connected" }}
-            note={<MachineIcon machine={m} className="size-3" />}
+            s={{ id: `machine.${m.id}`, title: m.name, section: "Machines", description: m.info ? `${m.info.providers.map((p) => p.name).join(", ") || "No providers"}` : "Never connected", terms: [m.appearance.role ?? "", ...(m.appearance.tags ?? [])] }}
+            // Its colour as a faint tint behind the row (never its text); its role as a quiet chip.
+            className="bg-(--tint)/[0.06]"
+            style={tint(machineTint(m))}
+            note={
+              <>
+                <MachineIcon machine={m} className="size-3" />
+                <RoleChip machine={m} />
+              </>
+            }
             control={
               <button
                 type="button"

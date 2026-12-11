@@ -1161,16 +1161,73 @@ there), with roll's own palette. Types: `agent-proto/src/identity.rs`; the dashb
   with a cache by path, size and mtime; the record is rewritten only when the logo changed.
   Clients show it only in an `<img>` (an SVG's scripts never run) and accept only
   `data:image/png` or `data:image/svg+xml` URLs.
-- **A machine's colour and kind** (`Machine.appearance {color?, kind?}`; laptop, desktop, server,
-  cloud, container) belong to the relay with its name (`PATCH …/machines/{machine}` `{name?, color?,
-  kind?}`, `null` clears one), not to its daemon: an offline laptop or a sleeping sandbox has no
-  daemon to ask, and the canvas shows it anyway. Unset, its kind comes from its OS (a sandbox is
-  cloud, a Mac a laptop, Windows a desktop, the rest servers). They're in the machine's settings
-  ("Machine": Colour, Kind) and change while it's offline.
+- **A machine's colour and kind** (`Machine.appearance {color?, kind?, role?, tags}`; laptop,
+  desktop, server, cloud, container) belong to the relay with its name (`PATCH …/machines/{machine}`
+  `{name?, color?, kind?, role?, tags?, temporary?}`, `null` clears one), not to its daemon: an
+  offline laptop or a sleeping sandbox has no daemon to ask, and the canvas shows it anyway. A
+  machine's colour is one of the ten bots' colours (`MachineColor`, the `--bot-*` tokens: blue, sky,
+  teal, green, lime, yellow, red, pink, violet, slate; one lightness), not a project's palette; the
+  names it had before (`cyan`, `rose`, `purple`) are read as sky, red and violet. Unset, its kind
+  comes from its OS (a sandbox is cloud, a Mac a laptop, Windows a desktop, the rest servers).
+  They're in the machine's settings ("Machine": Role and colour, Kind) and change while it's
+  offline. Its role, tags and lifetime are "Roles" below.
 - **Never state.** Colour tells things apart; the accent still means busy, green done, red failed.
   A card's border keeps its state; identity is the icon tile, a flat tint behind a machine's or
   project's header, the project's tile and left edge on a thread's card, and the edge into a card
   (busy edges stay accent).
+
+## Roles
+
+A machine, the person's own computer or a rented sandbox, can be marked with what it's for, a
+colour, tags and a lifetime (the owner's request: "roles for boxes … and colours … temporary
+sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRole`, `MachineColor`,
+`MachineLifetime`, `Temporary`); the relay's `agents/roles.rs` and `store.rs`; the dashboard's
+`lib/machine-roles.ts`, `components/agents/machine-role*.tsx`.
+
+- **A role each, at most** (`appearance.role`): `management`, `gateway`, `development`, `checks`
+  (Checks & previews), `temporary`, or words of the owner's own (1 to 32 characters on one line;
+  a preset by any spelling is the preset). Several machines may share one.
+- **What a role decides**, read where it's used, every time (never cached), and an explicit choice
+  always wins over it:
+  - *Management*: a bot's home. A bot made with no home gets the home `{"kind": "role", "role":
+    "management"}` when a machine has the role (the dashboard's new-bot dialog picks it first, from
+    `…/bots/options`); each turn runs on whichever machine has the role then (`bots/turn.rs`
+    `home()`; none: the turn is refused `no_home`). A bot with a machine or sandbox of its own keeps
+    it.
+  - *Development*: new threads. The launcher, the prompt bar, "Run on…" and Add a project start
+    there when nothing's asked for (a project or machine picked, a pinned draft); an automation's
+    `any_online` target starts there when it's online and has the project (or the project is a
+    repo it can clone).
+  - *Gateway*: the model gateway's host. It follows the gateway: putting a plan with a new host or
+    moving it (`…/gateway/move`) gives the new host the role and takes it off the others
+    (`Code::follow_gateway`). Choosing it in a machine's settings, when the gateway is elsewhere,
+    offers "Move it here".
+- **Several in one role**: the default is the least busy awake one (fewest threads starting,
+  running or waiting; then the oldest), else an asleep sandbox (a command wakes it), else the first
+  (`roles::pick`, the dashboard's `roleDefault`).
+- **A colour** (above) is a faint tint behind the machine's card header and its row in lists, and
+  its dot in pickers: never text, a button or a state.
+- **Tags** (`appearance.tags`): up to 16 words of up to 32 characters, each once (any case), for
+  the canvas's filter.
+- **Where it shows**: the canvas card (tint and role chip); the canvas's Roles filter beside Filter
+  (a view's `roles` and `tags`, matched against each machine as it is now); Agents settings →
+  Machines; the machine's settings (one section: role, colour, tags, Temporary); every machine
+  picker grouped by role (presets in order, custom roles by name, then Other; no headings when no
+  machine has one); the new-sandbox popup (role, colour, Temporary, folded under one line);
+  `roll agent machine list|set` (`--role`, `--color`, `--tag`, `--no-tags`, `--expires 24h|3d|<time>`,
+  `--keep`).
+- **Temporary** (`temporary`, a `MachineLifetime`: `{"idle_hours": N}`, deleted N hours after it
+  was last used, or `{"at": ms}`): the record carries `{lifetime, expires_at, waiting?}`, and the
+  card counts down quietly with one-click Keep (`temporary: null`). "Used" is a command sent to it,
+  marked at most once a minute. An hour before, the owner gets a notice; at the end a sandbox is
+  deleted as Remove does (anything not pushed on it goes; the notice says so), and the person's own
+  machine is only unlinked (its token revoked; nothing on its disk is touched). A sandbox that
+  hosts the gateway or runs threads waits instead and says why (`waiting`, and a notice once per
+  reason); Keep or a new lifetime ends the wait. It runs on the owner's lease (`agents:<owner>`):
+  `Code::start_machine_expiry` checks every minute and hands each owner's sweep to its owner node,
+  which claims each step in a write (`store::claim_expiry`: warned once per end, waited once per
+  reason, expired once, recorded in the row) and only then acts, so a restart or a takeover never
+  repeats or skips one. Once expired, the lifetime can't be changed (409).
 
 ## Settling
 

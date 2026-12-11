@@ -79,6 +79,7 @@ pub async fn run(api: &str, json_out: bool, cmd: Agent) -> anyhow::Result<()> {
         Agent::Service(Service::Uninstall) => service::uninstall(json_out),
         Agent::Service(Service::Status) => service::status(json_out),
         Agent::Automation(a) => crate::automation::run(api, json_out, a).await,
+        Agent::Machine(m) => crate::agent_machines::run(api, json_out, m).await,
     }
 }
 

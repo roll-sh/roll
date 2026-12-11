@@ -329,6 +329,7 @@ impl Code {
         if let Some(owner) = repo_id.strip_prefix(AGENTS_KEY) {
             self.kick_sandboxes(owner);
             self.wake_automations(owner);
+            self.expire_machines(owner).await;
             return;
         }
         let r = match self.db.repo_by_id(repo_id) {

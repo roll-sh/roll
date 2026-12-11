@@ -97,14 +97,25 @@ pub(crate) fn has_pool(db: &code_sql::Db, owner_id: &str) -> bool {
     super::pool::has_pool(db, owner_id)
 }
 
-/// What `auto` means for an owner now (§3.1): the pool for an org that has one, each asker's
-/// own plan for an org without, the person's own plan for a person.
+/// Whether an owner has a model gateway running now (docs/code/gateway.md; §6.1, `gateway`).
+pub(crate) fn has_gateway(code: &Code, owner_id: &str) -> bool {
+    super::gateway::running(code, owner_id).is_some()
+}
+
+/// What `auto` means for an owner now (§3.1): the pool for an org that has one; else the
+/// owner's model gateway when it runs one; else each asker's own plan for an org, the person's
+/// own plan for a person. The pool comes first because an org that made one chose it for its
+/// bots; the gateway before plans because the owner chose to put its machines' model access
+/// there, and its accounts are the owner's to share, where a person's plan is theirs alone.
 pub(crate) fn effective_default(code: &Code, owner_id: &str) -> &'static str {
-    match code.db.owner_by_id(owner_id).ok().flatten().map(|o| o.kind) {
-        Some(OwnerKind::Org) if has_pool(code.db.sql(), owner_id) => "pool",
-        Some(OwnerKind::Org) => "asker_plan",
-        _ => "owner_plan",
+    let org = code.db.owner_by_id(owner_id).ok().flatten().is_some_and(|o| o.kind == OwnerKind::Org);
+    if org && has_pool(code.db.sql(), owner_id) {
+        return "pool";
     }
+    if has_gateway(code, owner_id) {
+        return "gateway";
+    }
+    if org { "asker_plan" } else { "owner_plan" }
 }
 
 /// A member's plan for bots in an owner (§3.3): their home and the providers they offer.
@@ -207,6 +218,13 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
         if unattended_pool {
             return mode(code, bot, t, repo, "pool", by, None, None);
         }
+        // The owner's model gateway: its accounts are the owner's, never an asker's (§6.1). `auto`
+        // takes it for an org's bot only with a monthly budget of the bot's own: the org's paid
+        // accounts never run unattended unbounded unless an admin chose the gateway for it.
+        let gateway = has_gateway(code, &bot.owner_id);
+        if owner.unattended == "gateway" || (owner.unattended == "auto" && gateway && unattended_bounded(code, bot)) {
+            return mode(code, bot, t, repo, "gateway", by, None, None);
+        }
         let endpoint = match owner.unattended.as_str() {
             "endpoint" => owner.unattended_endpoint.clone(),
             _ => owner.default_endpoint.clone(),
@@ -223,11 +241,16 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
             }
         }
         let credential = json!({ "mode": null, "decided_by": by, "label": "nothing set for unattended work", "provider": bot.provider, "endpoint_id": null, "plan_of": null, "pool_account": null });
-        return Ok(Decision::Hold {
-            credential: Some(credential),
-            reason: "no_unattended",
-            text: format!("No credential for work no one is waiting for. {} can set one in Settings → Bots.", code.fixer(&bot.owner_id, true)),
-        });
+        let text = match gateway && owner.unattended == "auto" {
+            true => format!(
+                "@{} has no monthly budget for work no one is waiting for on the model gateway. {} can set one in @{} → Budget, or choose the gateway for unattended work in Settings → Bots.",
+                bot.handle,
+                code.fixer(&bot.owner_id, true),
+                bot.handle
+            ),
+            false => format!("No credential for work no one is waiting for. {} can set one in Settings → Bots.", code.fixer(&bot.owner_id, true)),
+        };
+        return Ok(Decision::Hold { credential: Some(credential), reason: "no_unattended", text });
     }
     // 4. A personal bot asked by someone else: `teammates` decides.
     if let (Some(p), Some(a)) = (person_of_bot, asker)
@@ -255,6 +278,14 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
     mode(code, bot, t, repo, m, by, e, asker)
 }
 
+/// Whether `auto` runs a bot's unattended work on its owner's gateway (§3.4, step 3): a person's
+/// own bot on their own gateway, or a bot with a monthly budget set (the turn's reservation holds
+/// to it, and the bot's key's daily tokens follow it).
+fn unattended_bounded(code: &Code, bot: &BotRow) -> bool {
+    let person = code.db.owner_by_id(&bot.owner_id).ok().flatten().is_some_and(|o| o.kind != OwnerKind::Org);
+    person || super::parse_json(&bot.budget, json!({}))["monthly_usd"].as_f64().is_some_and(|u| u > 0.0)
+}
+
 /// Steps 5 and 6: the bot's own `credential`, else the owner's `default_credential` (`auto`
 /// read as [`effective_default`]), with the endpoint each names.
 fn attended_choice(code: &Code, bot: &BotRow, owner: &OwnerSettings) -> (&'static str, &'static str, Option<String>) {
@@ -264,6 +295,7 @@ fn attended_choice(code: &Code, bot: &BotRow, owner: &OwnerSettings) -> (&'stati
             "pool" => "pool",
             "asker_plan" => "asker_plan",
             "endpoint" => "endpoint",
+            "gateway" => "gateway",
             _ => effective_default(code, &bot.owner_id),
         }
     };
@@ -282,6 +314,7 @@ fn credential_json(code: &Code, bot: &BotRow, mode: &str, by: &str, endpoint: Op
             Some(e) => format!("the key '{}'", endpoint_name(code, &bot.owner_id, e).unwrap_or_else(|| e.to_string())),
             None => "a key".into(),
         },
+        "gateway" => "the model gateway".into(),
         _ => "the org's pool".into(),
     };
     json!({ "mode": mode, "decided_by": by, "label": label, "provider": bot.provider, "endpoint_id": endpoint, "plan_of": plan_name, "pool_account": null })
@@ -302,6 +335,17 @@ fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: 
         "owner_plan" => {
             let whose = bot.owner_user.clone().unwrap_or_else(|| bot.owner_id.clone());
             Decision::Run { credential: credential_json(code, bot, "owner_plan", by, None, Some(&whose)), home: None }
+        }
+        // The bot's owner's model gateway (§6.1): whether it can take the turn now (its host, an
+        // account for the provider, the bot's key there) is `bot.prepare`'s, once the home is known
+        // (`gateway::dispatch`).
+        "gateway" => {
+            let credential = credential_json(code, bot, "gateway", by, None, None);
+            if !has_gateway(code, &bot.owner_id) {
+                let text = format!("{} has no model gateway running. {} can start it, or choose another way to pay in Settings → Bots.", code.owner_name_of(&bot.owner_id), code.fixer(&bot.owner_id, true));
+                return Ok(Decision::Hold { credential: Some(credential), reason: "no_gateway", text });
+            }
+            Decision::Run { credential, home: None }
         }
         "endpoint" => match endpoint {
             Some(e) => Decision::Run { credential: credential_json(code, bot, "endpoint", by, Some(&e), None), home: None },
