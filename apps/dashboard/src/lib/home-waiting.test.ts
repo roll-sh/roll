@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
 import type { OpenAlert } from "./apps-api";
-import { askNeedsYou, pills, refreshNeedsYou, waitingOf } from "./home-waiting";
+import { askNeedsYou, invitePills, pills, refreshNeedsYou, reviewPills, waitingOf } from "./home-waiting";
 import { callQuiet } from "./roll-api";
 import type { Preview } from "./previews-api";
 import type { WorkspaceProject } from "./workspace-api";
@@ -56,4 +56,22 @@ it("notifies the browser of a new alert while roll is in the background", async 
   await refreshNeedsYou();
   expect(shown).toHaveLength(1);
   vi.unstubAllGlobals();
+});
+
+/** A pull request waiting on your review is on Home, as GitHub's review-requested:@me: the first
+ *  two by name, then how many more. */
+it("says what waits on your review", () => {
+  const ask = (n: number) => ({ repo: "acme/web", change: `chg_${n}`, number: n, title: `Change ${n}`, required: false, requested_at: n });
+  expect(reviewPills([])).toEqual([]);
+  expect(reviewPills([ask(9), ask(7), ask(4), ask(2)]).map((p) => [p.text, p.href])).toEqual([
+    ["Review acme/web#9: Change 9", "/acme/web/changes/9"],
+    ["Review acme/web#7: Change 7", "/acme/web/changes/7"],
+    ["2 more pull requests wait on your review", "/acme/web/changes/4"],
+  ]);
+});
+
+/** An invite still to accept is on Home, as Linear's and Vercel's are. */
+it("says an invite still to accept", () => {
+  const invite = (state: string) => ({ id: `inv_${state}`, project_name: "shop", role: "developer", state });
+  expect(invitePills([invite("pending"), invite("used"), invite("waiting_admin")]).map((p) => [p.text, p.href])).toEqual([["You're invited to shop as developer", "/dashboard/invites"]]);
 });

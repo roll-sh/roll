@@ -415,6 +415,23 @@ async fn review_requests_and_pending_reviews() {
     assert_eq!(kinds(&get_change(&t, id).await), vec!["review_pending"]);
     t.a.code.finish_review_request(&cv, &Reviewer::roll()).unwrap();
     assert!(kinds(&get_change(&t, id).await).is_empty());
+
+    // What waits on me, across repos (GitHub's review-requested:@me): for the change's current
+    // head, only where I still read.
+    let w = change(&t, "w", "alice", json!({ "src/w.rs": { "content": "w\n" } })).await;
+    let wid = w["id"].as_str().unwrap();
+    let asks = format!("/v1/code/changes/{wid}/review-requests");
+    let ask = || ok(&t.a, "POST", &asks, Some(json!({ "reviewer": "@mallory" })), Some(&t.acme), &[]);
+    let count = |v: serde_json::Value| v.as_array().unwrap().len();
+    ask().await;
+    let m = ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.mallory), &[]).await;
+    assert_eq!((m[0]["repo"].as_str(), m[0]["number"].as_i64(), count(m.clone())), (Some("acme/api"), w["number"].as_i64(), 1), "{m}");
+    assert_eq!(count(ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.acme), &[]).await), 0, "nobody asked acme");
+    ok(&t.a, "POST", &format!("/v1/code/changes/{wid}/revise"), Some(json!({ "base": "main", "message": "w2", "files": { "src/w.rs": { "content": "w2\n" } } })), Some(ROOT), &[]).await;
+    assert_eq!(count(ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.mallory), &[]).await), 0, "asked about a head that's gone");
+    ask().await;
+    ok(&t.a, "PATCH", "/v1/code/repos/acme/api", Some(json!({ "visibility": "private" })), Some(ROOT), &[]).await;
+    assert_eq!(count(ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.mallory), &[]).await), 0, "a repo mallory no longer reads");
 }
 
 // ── review apps ──

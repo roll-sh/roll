@@ -724,6 +724,35 @@ fn review_line(v: &crate::model::PreviewVisualReview, dashboard: Option<&str>) -
     }
 }
 
+/// What the comment says of the flows besides a failure that waits (docs/previews.md, "Flows"):
+/// the other engines that didn't replay them at this push and why (Percy's "browser not
+/// captured"), the flows that need a sign-in their service hasn't, and those in quarantine. None
+/// of them holds the change. Names as code spans nothing in them can close.
+fn flows_line(v: &crate::model::PreviewVisualReview) -> String {
+    let code = |s: &str| format!("`{}`", s.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(63).collect::<String>());
+    let mut out = String::new();
+    if !v.engines_missed.is_empty() {
+        let each: Vec<String> = v.engines_missed.iter().take(6).map(|m| m.said()).collect();
+        out.push_str(&format!("**Flows not replayed at this push** in {}. Nothing waits on it: Chromium's results stand.
+
+", each.join("; ")));
+    }
+    for f in v.flows.iter().filter(|f| f.state == "needs_sign_in").take(5) {
+        let svc = f.sign_in.as_deref().map(code).unwrap_or_else(|| "its service".into());
+        let inn = f.engine.as_deref().map(|e| format!(" in {}", crate::model::engine_name(e))).unwrap_or_default();
+        out.push_str(&format!("**Flow {}{inn}** stops at a sign-in on main too (step {}): {svc} has no sign-in for its flows, so they run signed out. Give it one in the project's preview settings (`github.logins`).
+
+", code(&f.name), f.step.unwrap_or(0)));
+    }
+    let quarantined: Vec<String> = v.flows.iter().filter_map(|f| Some((f, f.quarantined?))).take(10).map(|(f, [flaky, runs])| format!("{}{} (flaky in {flaky} of main's last {runs} runs)", code(&f.name), f.engine.as_deref().map(|e| format!(" in {}", crate::model::engine_name(e))).unwrap_or_default())).collect();
+    if !quarantined.is_empty() {
+        out.push_str(&format!("**In quarantine:** {}. They run and report but hold nothing, until main runs them cleanly 5 times in a row.
+
+", quarantined.join(", ")));
+    }
+    out
+}
+
 /// A reason a person wrote, as one line of plain text for a comment or a status (no markdown
 /// that could link, mention or break out of the quote).
 fn one_line(s: &str) -> String {
@@ -1214,6 +1243,9 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             }
             part(&mut out, &on_main, false);
             part(&mut out, &review, false);
+            if let Some(v) = &e.visual_review {
+                out.push_str(&flows_line(v));
+            }
             part(&mut out, &checks, false);
             if let Some(block) = page_checks(e) {
                 out.push_str(&block);
@@ -1614,7 +1646,7 @@ mod preview_tests {
             step: None,
         };
         e.pages = vec![page("/pricing", Some(40.0), Some(2.0), 1), page("/about", Some(0.0), None, 0)];
-        let review = |state: &str, by: Option<&str>| crate::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.04, by: by.map(Into::into), required: false, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new() };
+        let review = |state: &str, by: Option<&str>| crate::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.04, by: by.map(Into::into), required: false, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() };
         assert_eq!(visual_status(&review("changed", None)), ("pending", "Differs from main by 8.0%: accept it in roll".into()));
         // Only stories the change touched that its run didn't take: said as that, not as a difference.
         let mut untaken = review("changed", None);

@@ -6,17 +6,19 @@ import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
+import { WORK_PAGE, type WorkTab } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
-import { lazy, Suspense, useState } from "react";
-import { FIND_FROM, found } from "@/lib/find";
+import { lazy, Suspense } from "react";
 import { input } from "@/components/ui";
+import { Markdown } from "@/components/code/markdown";
 
+// The server filters each tab (`readWork`); these are its names.
 const FILTERS = [
-  { key: "active", label: "Active", match: (w: WorkItem) => w.state === "open" || w.state === "claimed" || w.state === "review" },
-  { key: "done", label: "Done", match: (w: WorkItem) => w.state === "done" },
-  { key: "closed", label: "Closed", match: (w: WorkItem) => w.state === "closed" },
-  { key: "all", label: "All", match: () => true },
+  { key: "active", label: "Active" },
+  { key: "done", label: "Done" },
+  { key: "closed", label: "Closed" },
+  { key: "all", label: "All" },
 ] as const;
 
 const stateLabel: Record<WorkItem["state"], string> = {
@@ -29,9 +31,17 @@ const stateLabel: Record<WorkItem["state"], string> = {
 
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
 export const Route = createFileRoute("/$owner/$repo/work/")({
-  loader: async ({ context: { repo } }) => {
+  // Each tab asks the server for its own states, a page `before` the last one's number, and `q` searches titles.
+  loaderDeps: ({ search }) => {
+    const s = search as { state?: string; before?: string | number; q?: string };
+    const before = Number(s.before);
+    // The tabs' keys as literals: `FILTERS` here would put its labels in the route tree every page loads.
+    const tab: WorkTab = (["done", "closed", "all"] as const).find((k) => k === s.state) ?? "active";
+    return { tab, before: Number.isInteger(before) && before > 0 ? before : undefined, q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined };
+  },
+  loader: async ({ context: { repo }, deps: { tab, before, q } }) => {
     const data = await import("@/lib/repo-data");
-    return data.work(repo);
+    return data.work(repo, tab, { before, q });
   },
   head: ({ match }) => repoHead(match, "Issues"),
   component: Work,
@@ -53,16 +63,14 @@ function Work() {
 }
 
 function WorkList() {
-  const repo = Route.useRouteContext().repo.full_name;
-  const { state } = Route.useSearch();
-  const { items, now } = Route.useLoaderData();
-  const filter = FILTERS.find((f) => f.key === state) ?? FILTERS[0];
-  const [find, setFind] = useState("");
+  const { full_name: repo, stats } = Route.useRouteContext().repo;
+  const { tab, before, q } = Route.useLoaderDeps();
+  const { items, capped, now } = Route.useLoaderData();
+  const filter = FILTERS.find((f) => f.key === tab) ?? FILTERS[0];
+  // Finished ones come newest first from the server; what's in flight in the board's order.
   const order: Record<WorkItem["state"], number> = { claimed: 0, review: 1, open: 2, done: 3, closed: 4 };
-  const shown = items
-    .filter(filter.match)
-    .filter((w) => found(find, w.title, `#${w.number}`, ...w.labels))
-    .sort((a, b) => order[a.state] - order[b.state] || a.priority - b.priority || b.updated_at - a.updated_at);
+  const shown = tab === "active" ? [...items].sort((a, b) => order[a.state] - order[b.state] || a.priority - b.priority || b.updated_at - a.updated_at) : items;
+  const at = (page: { before?: number }) => `?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), ...(q ? { q } : {}), ...(page.before ? { before: String(page.before) } : {}) })}`;
 
   return (
     <div className="space-y-4">
@@ -72,10 +80,13 @@ function WorkList() {
           return (
             <Link
               key={f.key}
-              href={f.key === "active" ? "?" : `?state=${f.key}`}
+              href={`?${new URLSearchParams({ ...(f.key === "active" ? {} : { state: f.key }), ...(q ? { q } : {}) })}`}
               className={`rounded-lg px-2.5 py-1 transition ${on ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
             >
-              {f.label} <span className="font-mono text-[11px] text-subtle tabular-nums">{items.filter(f.match).length}</span>
+              {f.label}{" "}
+              {(f.key === "active" && !q ? stats.open_work : on && !before ? `${items.length}${capped ? "+" : ""}` : null) != null && (
+                <span className="font-mono text-[11px] text-subtle tabular-nums">{f.key === "active" && !q ? stats.open_work : `${items.length}${capped ? "+" : ""}`}</span>
+              )}
             </Link>
           );
         })}
@@ -83,9 +94,15 @@ function WorkList() {
           Agents claim issues with <span className="font-mono">POST …/work/claim</span>.
         </p>
       </nav>
-      {items.length > FIND_FROM && (
-        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find an issue by its title, number or label" aria-label="Find an issue" spellCheck={false} className={`${input} w-full max-w-sm`} />
-      )}
+      <form method="get" role="search" className="flex items-center gap-2">
+        {tab !== "active" && <input type="hidden" name="state" value={tab} />}
+        <input name="q" defaultValue={q ?? ""} key={q ?? ""} placeholder="Search titles" aria-label="Search issue titles" spellCheck={false} className={`${input} w-full max-w-sm`} />
+        {(q || before) && (
+          <Link href={q ? (tab === "active" ? "?" : `?state=${tab}`) : at({})} className="text-[12px] text-muted hover:text-fg">
+            {q ? "Clear search" : "Newest"}
+          </Link>
+        )}
+      </form>
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">Nothing here.</p>
       ) : (
@@ -126,7 +143,7 @@ function WorkList() {
                   </summary>
                   <div className="space-y-3 border-t border-line bg-panel-2/30 px-4 py-4 pl-13">
                     {w.body.trim() ? (
-                      <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-muted">{w.body}</p>
+                      <Markdown source={w.body} className="text-[13px] text-muted" />
                     ) : (
                       <p className="text-[12px] text-subtle">No description.</p>
                     )}
@@ -145,6 +162,14 @@ function WorkList() {
             );
           })}
         </ul>
+      )}
+      {capped && shown.length > 0 && (
+        <div className="flex items-center justify-between text-[12px] text-subtle">
+          <span>{WORK_PAGE} a page.</span>
+          <Link href={at({ before: shown.reduce((m, w) => Math.min(m, w.number), Infinity) })} className="rounded-lg border border-line-2 px-2.5 py-1 text-[12.5px] text-fg hover:bg-fg/[0.04]">
+            Older
+          </Link>
+        </div>
       )}
     </div>
   );

@@ -428,6 +428,8 @@ pub struct FakeApps {
     pub memory: Mutex<Option<u32>>,
     /// Services woken (warmed after a push, or asked to wake).
     pub woken: Mutex<Vec<(String, String)>>,
+    /// Each service whose own data (roll apps' template previews) a whole reset emptied.
+    pub data_reset: Mutex<Vec<(String, String)>>,
     /// The build each service runs now, by service: (git commit, its own URL).
     pub live: Mutex<HashMap<String, (String, String)>>,
     /// Each service's browser checks on its live deployment.
@@ -558,6 +560,8 @@ pub struct FakeApps {
     /// Each flows' run: its preview, the service it ran as (`web@flows` on copies), its engine
     /// (`None`: Chromium) and its flows' names.
     pub flow_runs: Mutex<Vec<FlowRunAsked>>,
+    /// The sign-in each flows' run was asked to take first: its preview, its service and the sign-in.
+    pub flow_logins: Mutex<Vec<(String, String, Option<roll_previews::ports::Login>)>>,
     /// How long each flows' run takes (ms; 0: at once), and the most that ran side by side.
     pub flow_ms: std::sync::atomic::AtomicU64,
     pub flows_now: AtomicUsize,
@@ -680,6 +684,10 @@ impl Apps for FakeApps {
     async fn sleep(&self, p: &str, s: &str) {
         self.slept.lock().push((p.to_string(), s.to_string()));
     }
+    async fn reset_data(&self, p: &str, s: &str) -> anyhow::Result<Option<Vec<String>>> {
+        self.data_reset.lock().push((p.to_string(), s.to_string()));
+        Ok(Some(vec!["mysql".to_string()]))
+    }
     async fn remove(&self, p: &str, s: &str) -> anyhow::Result<()> {
         if self.fail_remove.load(Ordering::SeqCst) > 0 {
             self.fail_remove.fetch_sub(1, Ordering::SeqCst);
@@ -790,6 +798,7 @@ impl Apps for FakeApps {
         if !opts.flows.is_empty() {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
             self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
+            self.flow_logins.lock().push((preview.to_string(), service.to_string(), opts.login.clone()));
             let ms = self.flow_ms.load(Ordering::SeqCst);
             if ms > 0 {
                 let now = self.flows_now.fetch_add(1, Ordering::SeqCst) + 1;

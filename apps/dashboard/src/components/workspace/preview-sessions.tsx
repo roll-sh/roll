@@ -1,4 +1,5 @@
-import { X } from "lucide-react";
+import { Trash2, X } from "lucide-react";
+import { confirmAction } from "@/components/confirm-dialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   duration,
@@ -242,7 +243,15 @@ function SavedFilters({ projectId, current, onApply }: { projectId: string; curr
       setError(errorText(e));
     }
   };
+  // Changed after it was applied: it's not that filter any more, so it can be saved as a new one
+  // (and the delete beside the picker, which names the applied one, goes).
+  useEffect(() => {
+    const f = filters.find((x) => x.id === applied);
+    if (f && current && !sameFilter(f.filter, current)) setApplied("");
+  }, [current, applied, filters]);
   const remove = async (id: string) => {
+    const f = filters.find((x) => x.id === id);
+    if (!(await confirmAction(`Delete the saved filter "${f?.name ?? id}"? It's gone for everyone in this project.`, { action: "Delete", danger: true }))) return;
     try {
       await previewsApi.deleteSessionFilter(projectId, id);
       setFilters((f) => f.filter((x) => x.id !== id));
@@ -274,8 +283,8 @@ function SavedFilters({ projectId, current, onApply }: { projectId: string; curr
         </select>
       )}
       {applied && (
-        <button type="button" onClick={() => void remove(applied)} aria-label="Delete this saved filter" className="grid size-7 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.05] hover:text-fg">
-          <X className="size-3.5" strokeWidth={1.5} />
+        <button type="button" onClick={() => void remove(applied)} aria-label="Delete this saved filter" title="Delete this saved filter" className="grid size-7 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.05] hover:text-danger">
+          <Trash2 className="size-3.5" strokeWidth={1.5} />
         </button>
       )}
       {current && naming === null && !applied && (
@@ -307,6 +316,13 @@ function SavedFilters({ projectId, current, onApply }: { projectId: string; curr
       )}
     </span>
   );
+}
+
+const FILTER_FIELDS = ["by", "path", "why", "preview", "branch", "q", "did", "then"] as const;
+/** The same filter, whatever's absent or empty. */
+function sameFilter(a: SavedFilterFields, b: SavedFilterFields): boolean {
+  const norm = (v: unknown) => JSON.stringify(v === "" || v === undefined ? null : v);
+  return FILTER_FIELDS.every((k) => norm(a[k]) === norm(b[k]));
 }
 
 /** One step of the "did" filter: its kind, and what it names (none for an error). */

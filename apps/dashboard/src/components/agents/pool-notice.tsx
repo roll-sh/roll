@@ -22,8 +22,8 @@ export function PoolNotice({
   /** The pool's machine, when it's known here. */
   host: string | null;
   who: "this" | readonly string[];
-  /** The pool runs on a sandbox (it wakes for the requests). */
-  sandbox: boolean;
+  /** The pool runs on a sandbox (it wakes for the requests); `null` when it isn't known here. */
+  sandbox: boolean | null;
   variant?: "panel" | "inline";
   className?: string;
 }) {

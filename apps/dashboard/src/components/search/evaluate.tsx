@@ -141,6 +141,18 @@ export function EvaluatePanel({ cluster }: { cluster: SearchCluster }) {
     }
   };
 
+  const remove = async (name: string) => {
+    setError(null);
+    if (!(await confirmAction(`Delete the judgment list ${name}? Runs already made keep their results.`))) return;
+    try {
+      await searchApi.deleteJudgmentList(cluster.id, name);
+      setLists((await searchApi.judgmentLists(cluster.id)).lists);
+      setList("");
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
+
   const load = async (f: File | undefined) => {
     if (f) setJudgments(await f.text());
   };
@@ -206,10 +218,15 @@ export function EvaluatePanel({ cluster }: { cluster: SearchCluster }) {
             )}
           </div>
           {chosen ? (
-            <p className="rounded-lg border border-line bg-bg px-3 py-2 text-[12px] text-muted">
-              <span className="font-mono text-fg">{chosen.index}</span> · {(chosen.queries ?? 0).toLocaleString("en-US")} queries ·{" "}
-              {(chosen.ratings ?? 0).toLocaleString("en-US")} ratings · {chosen.source ?? "manual"}
-              {chosen.built_at ? ` · ${new Date(chosen.built_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}
+            <p className="flex flex-wrap items-center gap-x-2 rounded-lg border border-line bg-bg px-3 py-2 text-[12px] text-muted">
+              <span>
+                <span className="font-mono text-fg">{chosen.index}</span> · {(chosen.queries ?? 0).toLocaleString("en-US")} queries ·{" "}
+                {(chosen.ratings ?? 0).toLocaleString("en-US")} ratings · {chosen.source ?? "manual"}
+                {chosen.built_at ? ` · ${new Date(chosen.built_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}
+              </span>
+              <button type="button" className="ml-auto min-h-6 text-subtle hover:text-danger" onClick={() => void remove(chosen.name)} aria-label={`Delete the judgment list ${chosen.name}`}>
+                Delete
+              </button>
             </p>
           ) : (
             <>

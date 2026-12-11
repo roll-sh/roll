@@ -803,6 +803,9 @@ export const GATEWAY_LIMITS = {
   header: 1024,
   logPage: 200,
   usageRows: 5000,
+  /** Someone who doesn't manage the gateway connects at most this many accounts, and makes this many keys ("Your model access"). */
+  personAccounts: 16,
+  personKeys: 16,
   /** The members' endpoint id on every machine that uses the gateway. */
   endpointId: "roll-gateway",
 } as const;
@@ -810,9 +813,83 @@ export const GATEWAY_LIMITS = {
 /** An API a request or an upstream speaks. */
 export type WireFormat = "messages" | "chat" | "responses";
 
-/** Who an upstream is: its URL, how it's authenticated, what it speaks. API keys and cloud credentials only. */
-export type UpstreamKind = "anthropic" | "openai" | "azure_openai" | "bedrock" | "vertex" | "openrouter" | "anthropic_compatible" | "openai_compatible";
-export const UPSTREAM_KINDS: readonly UpstreamKind[] = ["anthropic", "openai", "azure_openai", "bedrock", "vertex", "openrouter", "anthropic_compatible", "openai_compatible"];
+/**
+ * Who an upstream is: its URL, how it's authenticated, what it speaks. API keys and cloud
+ * credentials, or `subscription`: the owner's plan sign-ins of one `provider`, held on the
+ * gateway's machine (`gateway.signin.*`).
+ */
+export type UpstreamKind =
+  | "anthropic"
+  | "openai"
+  | "azure_openai"
+  | "bedrock"
+  | "vertex"
+  | "openrouter"
+  | "anthropic_compatible"
+  | "openai_compatible"
+  | "subscription";
+export const UPSTREAM_KINDS: readonly UpstreamKind[] = [
+  "anthropic",
+  "openai",
+  "azure_openai",
+  "bedrock",
+  "vertex",
+  "openrouter",
+  "anthropic_compatible",
+  "openai_compatible",
+  "subscription",
+];
+
+/** A plan the gateway signs into (docs/code/gateway.md, "Subscriptions"). */
+export type SubscriptionProvider = "claude" | "codex" | "copilot" | "kimi" | "kimi-ai" | "xai" | "meta" | "gemini-cli" | "antigravity" | "devin";
+export const SUBSCRIPTION_PROVIDERS: readonly SubscriptionProvider[] = ["claude", "codex", "copilot", "kimi", "kimi-ai", "xai", "meta", "gemini-cli", "antigravity", "devin"];
+/** `device`: the person opens a URL and types a code; `browser`: they paste back where their browser was sent. */
+export type SigninFlow = "device" | "browser";
+
+/** The associated data a browser sign-in's pasted address is sealed with (agent-proto `signin_context`). */
+export const gatewaySigninContext = (id: string): string => `roll-gateway-signin:${id}`;
+
+/** A sign-in started (`gateway.signin.start`): what the person opens, and the code they type. */
+export interface GatewaySignin {
+  /** `gws_…`. */
+  id: string;
+  provider: SubscriptionProvider;
+  flow: SigninFlow;
+  url: string;
+  /** A device sign-in's code. */
+  code?: string;
+  expires_at: Millis;
+}
+
+export type SigninState = "waiting" | "done" | "failed" | "expired";
+
+export interface GatewaySigninStatus {
+  id: string;
+  state: SigninState;
+  /** `done`: the account's id. */
+  account?: string;
+  error?: string;
+  /** Who it's for (a roll user id): the account it makes is theirs. */
+  added_by?: string;
+}
+
+/** `paused`: its person rests it ("Your model access"); no request goes to it, it stays signed in. */
+export type AccountState = "ready" | "refreshing" | "cooling" | "failed" | "signed_out" | "paused";
+
+/** A subscription account on the gateway's machine (never a token). */
+export interface GatewayAccount {
+  /** `gwa_…`. */
+  id: string;
+  provider: SubscriptionProvider;
+  label?: string;
+  email?: string;
+  state: AccountState;
+  error?: string;
+  cooling_until?: Millis;
+  created_at: Millis;
+  /** Who connected it (a roll user id): theirs to pause and remove. */
+  added_by?: string;
+}
 
 /** An upstream as the owner sets it: everything but its key. */
 export interface UpstreamSpec {
@@ -836,6 +913,8 @@ export interface UpstreamSpec {
   /** The key is read on the gateway's machine from 1Password. */
   key_ref?: string;
   disabled?: boolean;
+  /** `subscription`: whose plan (no base URL, key or private address). */
+  provider?: SubscriptionProvider;
 }
 
 export interface RouteTarget {
@@ -887,13 +966,73 @@ export interface UpstreamKey {
   key: KeyState;
 }
 
-/** A client key (`rgk_…`): one per machine that uses the gateway. The gateway keeps only its hash. */
+/**
+ * A client key (`rgk_…`): one per machine that uses the gateway, and one per person or computer on
+ * its public address (`public`). The gateway keeps only its hash.
+ */
 export interface GatewayClient {
   /** `gwc_…`. */
   id: string;
   name: string;
   machine?: MachineId;
   created_at: Millis;
+  /** A key for the public address (docs/code/gateway.md, "The public address"). */
+  public?: boolean;
+  limits?: KeyLimits;
+  /** The key's last 4 characters, to tell keys apart. */
+  last4?: string;
+  /** Who made it (a roll user id). */
+  created_by?: string;
+  /** The tools it was used from ("Claude Code", "Codex"). */
+  tools?: string[];
+}
+
+/** What a client key may do; unset parts don't limit. */
+export interface KeyLimits {
+  /** Model patterns (`claude-*`); empty: every model. */
+  models?: string[];
+  expires_at?: Millis;
+  /** Tokens (input, output, cache) a UTC day. */
+  daily_tokens?: number;
+  /** `daily_tokens` is its maker's, across every key they made (a member's keys). */
+  per_person?: boolean;
+}
+
+/** What a public key is sealed with for the browser that asked for it. */
+export const PUBLIC_KEY_CONTEXT = "roll-gateway-public-key";
+
+/** The gateway's public address: one per gateway, the same wherever it runs. */
+export interface GatewayPublic {
+  /** `<owner>-<4 letters>`: readable, not a secret. */
+  slug: string;
+  on: boolean;
+  /** Filled in on reads. */
+  url?: string;
+}
+
+/** `PUT …/gateway/public`. */
+export interface GatewayPublicSet {
+  on: boolean;
+}
+
+/** `POST …/gateway/keys`: a key sealed to the browser's one-time `seal_key`. */
+export interface GatewayKeyNew {
+  name: string;
+  seal_key: string;
+  limits?: KeyLimits;
+}
+
+/** `POST …/gateway/keys`' answer. */
+export interface GatewayKeyMade {
+  client: GatewayClient;
+  sealed: SealedSecret;
+  url: string;
+}
+
+/** `GET /v1/connect` on the public domain (`roll connect`). */
+export interface GatewayConnect {
+  url: string;
+  name: string;
 }
 
 export type GatewayRun =
@@ -908,6 +1047,9 @@ export interface GatewayInfo {
   keys: UpstreamKey[];
   clients: GatewayClient[];
   run: GatewayRun;
+  /** The plans this host can sign into (unset: an older host, API keys only). */
+  signins?: SubscriptionProvider[];
+  accounts?: GatewayAccount[];
 }
 
 export type CircuitState = "closed" | "open" | "half_open";
@@ -939,6 +1081,76 @@ export interface GatewayStatus {
   clients_seen: ClientSeen[];
   /** What `GET /v1/models` offers. */
   models: string[];
+  accounts: GatewayAccount[];
+}
+
+/** Who someone is on an owner's gateway: the owner, one of its org's admins, or a member. */
+export type GatewayRole = "owner" | "admin" | "member";
+
+/** Another person's account, as a member sees it: never its email, label or usage. */
+export interface SharedAccount {
+  provider: SubscriptionProvider;
+  state: AccountState;
+}
+
+export interface UsageShare {
+  key: string;
+  tokens: number;
+}
+
+/** The person's week on the gateway, and of everyone's, only totals. */
+export interface GatewayMeUsage {
+  from: Millis;
+  to: Millis;
+  tokens: number;
+  requests: number;
+  cost_micros: number;
+  /** Of `cost_micros`, what API keys answered (the rest, subscriptions). */
+  api_key_cost_micros: number;
+  last_week_requests: number;
+  everyone_tokens: number;
+  /** What they used, by model (at most 8). */
+  models: UsageShare[];
+  /** How much of the week each of their accounts carried, everyone's requests through it. */
+  accounts: UsageShare[];
+  /** Everyone's tokens through any account this week. */
+  accounts_tokens: number;
+}
+
+/** `GET …/gateway/me` ("Your model access", docs/code/gateway.md). */
+export interface GatewayMe {
+  owner: string;
+  /** Their roll user id. */
+  person: string;
+  name: string;
+  role: GatewayRole;
+  /** They manage the gateway (and see Whole gateway). */
+  manages: boolean;
+  host: string;
+  /** The host's seal key: a pasted sign-in address is sealed to it. */
+  seal_key?: string;
+  /** The providers the host signs in. */
+  signins: SubscriptionProvider[];
+  /** The host answered now. */
+  live: boolean;
+  /** The public address, while it's on. */
+  url?: string;
+  accounts: GatewayAccount[];
+  others: SharedAccount[];
+  keys: GatewayClient[];
+  keys_seen: ClientSeen[];
+  usage?: GatewayMeUsage;
+}
+
+export interface GatewaySigninNew {
+  provider: SubscriptionProvider;
+  flow?: SigninFlow;
+}
+export interface GatewaySigninPaste {
+  sealed: SealedSecret;
+}
+export interface GatewayAccountSet {
+  paused: boolean;
 }
 
 /** What `gateway.test` found for one upstream (it never generates). */
@@ -950,7 +1162,7 @@ export interface UpstreamCheck {
   error?: string;
 }
 
-export type UsageBy = "model" | "machine" | "project" | "thread" | "upstream";
+export type UsageBy = "model" | "machine" | "project" | "thread" | "upstream" | "client" | "account";
 export type UsageBucket = "hour" | "day";
 
 export interface UsageRow {
@@ -986,6 +1198,8 @@ export interface Attempt {
   status: number;
   ms: number;
   error?: string;
+  /** A subscription upstream's account it went to. */
+  account?: string;
 }
 
 /** A request in the log; more than one attempt is a failover. */
@@ -1024,6 +1238,8 @@ export interface LogBody {
 export interface IssuedClient {
   client: GatewayClient;
   sealed: SealedSecret;
+  /** A public key's SHA-256, for the relay (opens nothing). */
+  key_hash?: string;
 }
 
 /** A way members reach the gateway, labelled ("Tailscale", "Docker sandboxes"). */
@@ -1034,7 +1250,10 @@ export interface GatewayUrl {
 
 export interface GatewayMember {
   machine: MachineId;
+  /** One of the plan's URLs, or (with `relay`) the member's forwarded port. */
   url: string;
+  /** It reaches the gateway through a port roll's relay forwards: a hosted sandbox, or a gateway on a sandbox. */
+  relay?: boolean;
   /** Empty: every provider that can. */
   providers?: ProviderId[];
   /** Its client (`gwc_…`) on the host. */
@@ -1057,6 +1276,36 @@ export interface GatewayPlan {
   /** When the owner acknowledged the notice. */
   acknowledged_at: Millis;
   updated_at: Millis;
+  /** Its public address, once turned on (the relay's: a save keeps what's there). */
+  public?: GatewayPublic;
+  /** What every key of someone who doesn't manage the gateway may do (a save without it keeps it). */
+  member_limits?: KeyLimits;
+}
+
+/** Something a move couldn't carry, by name, with why: it's signed in or set again on the new machine. */
+export interface MoveLeft {
+  what: string;
+  why: string;
+}
+
+/** `gateway.import`'s answer: what the new machine took in. */
+export interface GatewayImported {
+  accounts: number;
+  keys: number;
+  left?: MoveLeft[];
+}
+
+/** `POST …/gateway/move`: the machine the gateway runs on from now on. */
+export interface GatewayMove {
+  to: MachineId;
+}
+
+/** The move's answer: the plan on its new machine, what stayed behind, and whether the old machine forgot it already. */
+export interface GatewayMoved {
+  plan: GatewayPlan;
+  left?: MoveLeft[];
+  /** false: the old machine forgets the gateway as it next connects. */
+  wiped: boolean;
 }
 
 /** `POST …/gateway/members`. */
@@ -1198,8 +1447,8 @@ export interface PoolClientKey {
   url: string | null;
   local_url: string;
 }
-/** Where a relay-forwarded stream goes: only ever the org's pool (no port or address). */
-export type TunnelTarget = "pool";
+/** Where a relay-forwarded stream goes: the org's pool or the owner's gateway (never a port or address). */
+export type TunnelTarget = "pool" | "gateway";
 /** `forward.listen`'s answer: the machine's loopback port carried to `target`. */
 export interface ForwardInfo {
   forward: string;
@@ -1530,16 +1779,38 @@ export type Command =
   /** An upstream's `roll://` key from roll secrets, sealed to the gateway's daemon: roll's relay sends it, never a browser. */
   | { type: "gateway.upstream_key"; upstream: string; key: RefKey }
   /** Mint a client key sealed to `seal_key` (answers `gateway_client`); the relay sends it on joining. */
-  | { type: "gateway.client.issue"; name: string; machine?: MachineId; seal_key: string }
+  | { type: "gateway.client.issue"; name: string; machine?: MachineId; seal_key: string; public?: boolean; limits?: KeyLimits; by?: string }
+  /** Change a key's name or limits (from its next request). */
+  | { type: "gateway.client.limits"; client: string; name?: string; limits: KeyLimits }
   | { type: "gateway.client.revoke"; client: string }
   /** Ask upstreams for their model lists (answers `gateway_tested`); never generates. */
   | { type: "gateway.test"; upstream?: string }
   | { type: "gateway.remove" }
   | { type: "gateway.status" }
-  | { type: "gateway.usage"; from: Millis; to: Millis; by?: UsageBy; bucket?: UsageBucket }
+  /** `clients`: only these keys' requests (at most 64). */
+  | { type: "gateway.usage"; from: Millis; to: Millis; by?: UsageBy; bucket?: UsageBucket; clients?: string[] }
   /** Newest first: after `after` (the live tail) or before `before` (paging back). */
   | { type: "gateway.log"; after?: number; before?: number; limit: number; errors?: boolean }
   | { type: "gateway.log.body"; seq: number }
+  /** Sign an account of a plan in on the gateway's machine (answers `gateway_signin`); needs a gateway there. */
+  | { type: "gateway.signin.start"; provider: SubscriptionProvider; flow?: SigninFlow; added_by?: string }
+  /** A browser sign-in: `sealed` is the pasted address, sealed to the host with `gatewaySigninContext(id)`. */
+  | { type: "gateway.signin.finish"; id: string; sealed: SealedSecret }
+  | { type: "gateway.signin.status"; id: string }
+  | { type: "gateway.signin.cancel"; id: string }
+  /** Signs the account out there (its tokens are deleted). */
+  | { type: "gateway.account.remove"; account: string }
+  /** Rests the account (no request goes to it; it stays signed in), or puts it back in the turn. */
+  | { type: "gateway.account.pause"; account: string; paused: boolean }
+  /** Stop the gateway and start it again with the same settings, accounts and keys. */
+  | { type: "gateway.restart" }
+  /**
+   * A move (docs/code/gateway.md, "Moving it"): only roll's relay sends these (the commands route
+   * refuses them with 403). The old machine seals its keys and sign-ins to the new machine's
+   * `seal_key` (answers `gateway_exported`); the new one opens them (answers `gateway_imported`).
+   */
+  | { type: "gateway.export"; move_id: string; seal_key: string }
+  | { type: "gateway.import"; move_id: string; settings: GatewaySettings; sealed: SealedSecret }
   /**
    * An org's pool (docs/code/bots.md §6.3): only roll's relay sends these (the commands route
    * refuses them with 403); each maps onto one of the proxy's management endpoints.
@@ -1586,7 +1857,7 @@ export interface BotMcp {
 }
 
 /** Queries only answer; they never change state. */
-export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "pool.signin.status"];
+export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "gateway.signin.status", "pool.signin.status"];
 
 export interface CommandRequest {
   /** The idempotency key: retrying with the same id never runs the command twice. */
@@ -1657,6 +1928,10 @@ export type Reply =
   | ({ type: "gateway_usage" } & UsageReport)
   | { type: "gateway_log"; entries: LogEntry[] }
   | ({ type: "gateway_log_body" } & LogBody)
+  | ({ type: "gateway_signin" } & GatewaySignin)
+  | ({ type: "gateway_signin_status" } & GatewaySigninStatus)
+  | { type: "gateway_exported"; sealed: SealedSecret }
+  | ({ type: "gateway_imported" } & GatewayImported)
   | ({ type: "pool_status" } & PoolStatus)
   | ({ type: "pool_signin" } & PoolSigninStarted)
   | ({ type: "pool_signin_status" } & PoolSigninStatus)
@@ -2370,6 +2645,28 @@ const pairD: Decoder<[string, string]> = (v, p, ctx) => {
   return [str(v[0], `${p}[0]`, ctx), str(v[1], `${p}[1]`, ctx)];
 };
 const upstreamKindD = literal(...UPSTREAM_KINDS);
+const subscriptionProviderD = literal(...SUBSCRIPTION_PROVIDERS);
+const signinFlowD = literal("device", "browser");
+const accountStateD = literal("ready", "refreshing", "cooling", "failed", "signed_out", "paused");
+const gatewayAccountD = obj<GatewayAccount>({
+  id: str,
+  provider: subscriptionProviderD,
+  label: optional(str),
+  email: optional(str),
+  state: accountStateD,
+  error: optional(str),
+  cooling_until: optional(int),
+  created_at: int,
+  added_by: optional(str),
+});
+const gatewaySigninD = obj<GatewaySignin>({ id: str, provider: subscriptionProviderD, flow: signinFlowD, url: str, code: optional(str), expires_at: int });
+const gatewaySigninStatusD = obj<GatewaySigninStatus>({
+  id: str,
+  state: literal("waiting", "done", "failed", "expired"),
+  account: optional(str),
+  error: optional(str),
+  added_by: optional(str),
+});
 const upstreamSpecD = obj<UpstreamSpec>({
   id: str,
   name: str,
@@ -2383,6 +2680,7 @@ const upstreamSpecD = obj<UpstreamSpec>({
   allow_private: optional(bool),
   key_ref: optional(str),
   disabled: optional(bool),
+  provider: optional(subscriptionProviderD),
 });
 const routeSpecD = obj<RouteSpec>({ model: str, targets: array(obj<RouteTarget>({ upstream: str, model: optional(str) })) });
 const modelPriceD = obj<ModelPrice>({ model: str, input: int, output: int, cache_read: withDefault(int, () => 0), cache_write: withDefault(int, () => 0) });
@@ -2406,12 +2704,25 @@ const gatewayRunD: Decoder<GatewayRun> = withDefault(
   () => ({ state: "stopped" as const }),
 );
 const keyStateD = literal("none", "sealed", "reference");
-const gatewayClientD = obj<GatewayClient>({ id: str, name: str, machine: optional(str), created_at: int });
+const keyLimitsD = obj<KeyLimits>({ models: optional(array(str)), expires_at: optional(int), daily_tokens: optional(int), per_person: optional(bool) });
+const gatewayClientD = obj<GatewayClient>({
+  id: str,
+  name: str,
+  machine: optional(str),
+  created_at: int,
+  public: optional(bool),
+  limits: optional(keyLimitsD),
+  last4: optional(str),
+  created_by: optional(str),
+  tools: optional(array(str)),
+});
 const gatewayInfoD = obj<GatewayInfo>({
   settings: gatewaySettingsD,
   keys: vec(obj<UpstreamKey>({ upstream: str, key: keyStateD })),
   clients: vec(gatewayClientD),
   run: gatewayRunD,
+  signins: optional(array(subscriptionProviderD)),
+  accounts: optional(array(gatewayAccountD)),
 });
 const upstreamHealthD = obj<UpstreamHealth>({
   upstream: str,
@@ -2430,9 +2741,10 @@ const gatewayStatusD = obj<GatewayStatus>({
   upstreams: array(upstreamHealthD),
   clients_seen: vec(obj<ClientSeen>({ client: str, at: int })),
   models: vec(str),
+  accounts: vec(gatewayAccountD),
 });
 const upstreamCheckD = obj<UpstreamCheck>({ upstream: str, ok: bool, ms: withDefault(int, () => 0), models: withDefault(int, () => 0), error: optional(str) });
-const usageByD = literal("model", "machine", "project", "thread", "upstream");
+const usageByD = literal("model", "machine", "project", "thread", "upstream", "client", "account");
 const usageBucketD = literal("hour", "day");
 const zero = withDefault(int, () => 0);
 const usageRowD = obj<UsageRow>({
@@ -2447,7 +2759,7 @@ const usageRowD = obj<UsageRow>({
   cost_micros: int,
 });
 const usageReportD = obj<UsageReport>({ by: usageByD, bucket: usageBucketD, from: int, to: int, rows: array(usageRowD), truncated: optional(bool) });
-const attemptD = obj<Attempt>({ upstream: str, model: str, status: int, ms: int, error: optional(str) });
+const attemptD = obj<Attempt>({ upstream: str, model: str, status: int, ms: int, error: optional(str), account: optional(str) });
 export const logEntryD = obj<LogEntry>({
   seq: int,
   at: int,
@@ -2471,7 +2783,7 @@ export const logEntryD = obj<LogEntry>({
   has_body: optional(bool),
 });
 const logBodyD = obj<LogBody>({ seq: int, request: str, response: str, truncated: optional(bool) });
-const gatewayMemberD = obj<GatewayMember>({ machine: str, url: str, providers: optional(array(str)), client: optional(str), joined_at: int, error: optional(str) });
+const gatewayMemberD = obj<GatewayMember>({ machine: str, url: str, relay: optional(bool), providers: optional(array(str)), client: optional(str), joined_at: int, error: optional(str) });
 export const gatewayPlanD = obj<GatewayPlan>({
   host: str,
   urls: optional(array(obj<GatewayUrl>({ label: str, url: str }))),
@@ -2480,7 +2792,52 @@ export const gatewayPlanD = obj<GatewayPlan>({
   fallback: optional(bool),
   acknowledged_at: withDefault(int, () => 0),
   updated_at: withDefault(int, () => 0),
+  public: optional(obj<GatewayPublic>({ slug: str, on: bool, url: optional(str) })),
+  member_limits: optional(keyLimitsD),
 });
+export const gatewayPublicSetD = obj<GatewayPublicSet>({ on: bool });
+export const gatewayKeyNewD = obj<GatewayKeyNew>({ name: str, seal_key: str, limits: optional(keyLimitsD) });
+export const gatewayConnectD = obj<GatewayConnect>({ url: str, name: str });
+export const gatewayKeyMadeD = obj<GatewayKeyMade>({ client: gatewayClientD, sealed: sealedSecretD, url: str });
+const usageShareD = obj<UsageShare>({ key: str, tokens: int });
+export const gatewayMeD = obj<GatewayMe>({
+  owner: str,
+  person: str,
+  name: str,
+  role: literal("owner", "admin", "member"),
+  manages: bool,
+  host: str,
+  seal_key: optional(str),
+  signins: vec(subscriptionProviderD),
+  live: bool,
+  url: optional(str),
+  accounts: vec(gatewayAccountD),
+  others: vec(obj<SharedAccount>({ provider: subscriptionProviderD, state: accountStateD })),
+  keys: vec(gatewayClientD),
+  keys_seen: vec(obj<ClientSeen>({ client: str, at: int })),
+  usage: optional(
+    obj<GatewayMeUsage>({
+      from: int,
+      to: int,
+      tokens: zero,
+      requests: zero,
+      cost_micros: zero,
+      api_key_cost_micros: zero,
+      last_week_requests: zero,
+      everyone_tokens: zero,
+      models: vec(usageShareD),
+      accounts: vec(usageShareD),
+      accounts_tokens: zero,
+    }),
+  ),
+});
+export const gatewaySigninNewD = obj<GatewaySigninNew>({ provider: subscriptionProviderD, flow: optional(signinFlowD) });
+export const gatewaySigninPasteD = obj<GatewaySigninPaste>({ sealed: sealedSecretD });
+export const gatewayAccountSetD = obj<GatewayAccountSet>({ paused: bool });
+export { gatewayAccountD, gatewaySigninD, gatewaySigninStatusD };
+const moveLeftD = obj<MoveLeft>({ what: str, why: str });
+export const gatewayMoveD = obj<GatewayMove>({ to: str });
+export const gatewayMovedD = obj<GatewayMoved>({ plan: gatewayPlanD, left: optional(array(moveLeftD)), wiped: bool });
 export const gatewayJoinD = obj<GatewayJoin>({ machine: str, url: optional(str), providers: optional(array(str)) });
 const machineConfigD = obj<MachineConfig>({
   set: machineSettingsD,
@@ -2633,14 +2990,24 @@ export const commandD: Decoder<Command> = tagged("type", {
   "gateway.configure": cmd<"gateway.configure">(obj({ settings: gatewaySettingsD })),
   "gateway.key": cmd<"gateway.key">(obj({ upstream: str, key: optional(keyChangeD) })),
   "gateway.upstream_key": cmd<"gateway.upstream_key">(obj({ upstream: str, key: refKeyD })),
-  "gateway.client.issue": cmd<"gateway.client.issue">(obj({ name: str, machine: optional(str), seal_key: str })),
+  "gateway.client.issue": cmd<"gateway.client.issue">(obj({ name: str, machine: optional(str), seal_key: str, public: optional(bool), limits: optional(keyLimitsD), by: optional(str) })),
+  "gateway.client.limits": cmd<"gateway.client.limits">(obj({ client: str, name: optional(str), limits: keyLimitsD })),
   "gateway.client.revoke": cmd<"gateway.client.revoke">(obj({ client: str })),
   "gateway.test": cmd<"gateway.test">(obj({ upstream: optional(str) })),
   "gateway.remove": cmd<"gateway.remove">(obj({})),
   "gateway.status": cmd<"gateway.status">(obj({})),
-  "gateway.usage": cmd<"gateway.usage">(obj({ from: int, to: int, by: optional(usageByD), bucket: optional(usageBucketD) })),
+  "gateway.usage": cmd<"gateway.usage">(obj({ from: int, to: int, by: optional(usageByD), bucket: optional(usageBucketD), clients: optional(array(str)) })),
   "gateway.log": cmd<"gateway.log">(obj({ after: optional(int), before: optional(int), limit: withDefault(int, () => 0), errors: optional(bool) })),
   "gateway.log.body": cmd<"gateway.log.body">(obj({ seq: int })),
+  "gateway.signin.start": cmd<"gateway.signin.start">(obj({ provider: subscriptionProviderD, flow: optional(signinFlowD), added_by: optional(str) })),
+  "gateway.signin.finish": cmd<"gateway.signin.finish">(obj({ id: str, sealed: sealedSecretD })),
+  "gateway.signin.status": cmd<"gateway.signin.status">(obj({ id: str })),
+  "gateway.signin.cancel": cmd<"gateway.signin.cancel">(obj({ id: str })),
+  "gateway.account.remove": cmd<"gateway.account.remove">(obj({ account: str })),
+  "gateway.account.pause": cmd<"gateway.account.pause">(obj({ account: str, paused: bool })),
+  "gateway.restart": cmd<"gateway.restart">(obj({})),
+  "gateway.export": cmd<"gateway.export">(obj({ move_id: str, seal_key: str })),
+  "gateway.import": cmd<"gateway.import">(obj({ move_id: str, settings: gatewaySettingsD, sealed: sealedSecretD })),
   "pool.setup": cmd<"pool.setup">(obj({ settings: poolSettingsD })),
   "pool.settings": cmd<"pool.settings">(obj({ settings: poolSettingsD })),
   "pool.status": cmd<"pool.status">(obj({})),
@@ -2656,7 +3023,7 @@ export const commandD: Decoder<Command> = tagged("type", {
   "pool.client.revoke": cmd<"pool.client.revoke">(obj({ client: str })),
   "pool.cooldown.reset": cmd<"pool.cooldown.reset">(obj({})),
   "pool.remove": cmd<"pool.remove">(obj({})),
-  "forward.listen": cmd<"forward.listen">(obj({ forward: str, target: literal("pool"), endpoint: optional(str) })),
+  "forward.listen": cmd<"forward.listen">(obj({ forward: str, target: literal("pool", "gateway"), endpoint: optional(str) })),
   "forward.close": cmd<"forward.close">(obj({ forward: str })),
   "registry.install": cmd<"registry.install">(obj({ agent: str })),
   "registry.remove": cmd<"registry.remove">(obj({ agent: str })),
@@ -2693,17 +3060,21 @@ export const replyD: Decoder<Reply> = tagged("type", {
   scrollback: obj<{ data: string }>({ data: str }),
   written: obj<{ path: string }>({ path: str }),
   endpoint_checked: endpointCheckD,
-  gateway_client: obj<IssuedClient>({ client: gatewayClientD, sealed: sealedSecretD }),
+  gateway_client: obj<IssuedClient>({ client: gatewayClientD, sealed: sealedSecretD, key_hash: optional(str) }),
   gateway_tested: obj<{ checks: UpstreamCheck[] }>({ checks: array(upstreamCheckD) }),
   gateway_status: gatewayStatusD,
   gateway_usage: usageReportD,
   gateway_log: obj<{ entries: LogEntry[] }>({ entries: array(logEntryD) }),
   gateway_log_body: logBodyD,
+  gateway_signin: gatewaySigninD,
+  gateway_signin_status: gatewaySigninStatusD,
+  gateway_exported: obj<{ sealed: SealedSecret }>({ sealed: sealedSecretD }),
+  gateway_imported: obj<GatewayImported>({ accounts: int, keys: int, left: optional(array(moveLeftD)) }),
   pool_status: poolStatusD,
   pool_signin: obj<PoolSigninStarted>({ url: str, state: str }),
   pool_signin_status: obj<PoolSigninStatus>({ state: literal("wait", "ok", "error"), error: opt(str), account: opt(str) }),
   pool_client: obj<PoolClientKey>({ client: str, sealed: sealedSecretD, url: opt(str), local_url: str }),
-  forward: obj<ForwardInfo>({ forward: str, target: literal("pool"), port: int, endpoint: optional(str) }),
+  forward: obj<ForwardInfo>({ forward: str, target: literal("pool", "gateway"), port: int, endpoint: optional(str) }),
   registry: registryListD,
   pulled: pullResultD,
   cleaned: obj<CleanupReport>({ removed: array(str), kept: array(obj<{ thread: string; reason: KeptReason }>({ thread: str, reason: keptReasonD })) }),

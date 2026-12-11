@@ -1,11 +1,12 @@
 import { HorizonMark } from "@roll/brand";
 import { LucideProvider, MonitorSmartphone } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { accessApi } from "@/lib/access-api";
 import { ago } from "@/lib/time";
 import { SignIn } from "../code/sign-in";
 import { input, primary } from "../ui";
 import { AllowForm, LoadState, Problem, useSignedInLoad } from "./consent";
+import { takeReturn } from "@/lib/return-to";
 
 /**
  * `/oauth/device`: a device signing in to roll (RFC 8628, as `roll login --no-browser` does over
@@ -14,6 +15,8 @@ import { AllowForm, LoadState, Problem, useSignedInLoad } from "./consent";
  * printed (`?code=`), or is typed here.
  */
 export function Device({ search }: { search: Record<string, unknown> }) {
+  // Back here: the address kept while signing in is used up.
+  useEffect(() => void takeReturn(), []);
   const [code, setCode] = useState(typeof search.code === "string" ? search.code : "");
   const [entered, setEntered] = useState(Boolean(code));
   return (

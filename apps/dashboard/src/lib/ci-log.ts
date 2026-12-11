@@ -313,6 +313,23 @@ export class LogText {
   }
 }
 
+// What a failing step prints (GitHub Actions' and Vercel's error marking): compilers, test runners,
+// package managers, panics and tracebacks. A count of none ("0 failed", "errors: 0") isn't one.
+const ERROR_LINE = /(^|[\s[(])(error(\[\w+\])?:|err!|fatal:|panicked at|traceback \(most recent call last\)|exception:|failed:|✗|✖|exited with code [1-9]|exit code [1-9]|error \w+\d+:)/i;
+// Test runners' capitals only: "FAIL src/a.test.ts", "test result: FAILED", "--- FAIL:", never the word in prose.
+const ERROR_CAPS = /(^|[\s[(])(FAIL|FAILED|BUILD FAILED)\b/;
+const NONE = /\b0 (failed|errors?|failures?)\b|\b(failed|errors?|failures?):? 0\b/i;
+
+/** The lines (0-based) that read as an error, in order; at most `limit`. */
+export function errorLines(log: LogText, limit = 1000): number[] {
+  const out: number[] = [];
+  for (let i = 0, n = log.lines; i < n && out.length < limit; i++) {
+    const t = plainLine(log.line(i));
+    if ((ERROR_LINE.test(t) || ERROR_CAPS.test(t)) && !NONE.test(t)) out.push(i);
+  }
+  return out;
+}
+
 /** The lines (0-based) whose text holds `query`, case-insensitively, in order; at most `limit`. */
 export function searchLines(log: LogText, query: string, limit = 10_000): number[] {
   const q = query.toLowerCase();

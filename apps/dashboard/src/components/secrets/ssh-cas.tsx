@@ -1,8 +1,11 @@
-import { Check, Copy, Plus, Server, Terminal, Trash2 } from "lucide-react";
+import { Check, Copy, FileSignature, Plus, Server, Terminal, Trash2 } from "lucide-react";
 import { useState } from "react";
-import type { SshCa } from "@/lib/secrets-api";
+import type { HostCertificate, SshCa, UserCertificate } from "@/lib/secrets-api";
+import { copyOrSay } from "@/lib/notice";
+import { publicKeyProblem } from "@/lib/secrets-ssh";
+import { Segmented } from "../agents/ui/toggle-group";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, textareaField, useLoad } from "./ui";
 import { copyText } from "@/lib/clipboard";
 
 const LOGIN = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
@@ -17,6 +20,7 @@ export function SshCas() {
   const { api } = useSecrets();
   const list = useLoad(() => api.sshCas(), [api]);
   const [adding, setAdding] = useState(false);
+  const [signing, setSigning] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [logins, setLogins] = useState("");
   const [hours, setHours] = useState("8");
@@ -125,6 +129,9 @@ export function SshCas() {
                     {copied === `${c.id}:hosts` ? <Check className="size-3.5 text-ok" /> : <Server className="size-3.5" />}
                   </button>
                 )}
+                <button className={ghost} onClick={() => setSigning((s) => (s === c.id ? null : c.id))} aria-expanded={signing === c.id} aria-label={`Sign a key with ${c.name}`} title="Certify a key you already have: a person's for a login, or a server's for its names">
+                  <FileSignature className="size-3.5" />
+                </button>
                 <button className={ghost} onClick={() => copy(c, "key")} aria-label={`Copy ${c.name}'s public key`} title="Copy the CA's public key, for servers' TrustedUserCAKeys">
                   {copied === `${c.id}:key` ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
                 </button>
@@ -142,11 +149,160 @@ export function SshCas() {
                     <Trash2 className="size-3.5" />
                   </button>
                 )}
+                {signing === c.id && <SignKey ca={c} />}
               </div>
             ))}
           </div>
         )
       )}
     </Section>
+  );
+}
+
+/**
+ * A key you already have certified (docs/secrets.md, "SSH certificates"): a person's for logins the
+ * CA allows (`sign-user`), or a server's host key for names under its host domains (`sign-host`).
+ * Only the public key line goes to roll; a private key pasted by mistake is refused here.
+ */
+function SignKey({ ca }: { ca: SshCa }) {
+  const { api } = useSecrets();
+  const users = ca.principals.length > 0;
+  const hostsToo = (ca.host_domains?.length ?? 0) > 0;
+  const [kind, setKind] = useState<"user" | "host">(users ? "user" : "host");
+  const [key, setKey] = useState("");
+  const [logins, setLogins] = useState<string[]>(ca.principals.length === 1 ? ca.principals : []);
+  const [minutes, setMinutes] = useState(60);
+  const [hosts, setHosts] = useState("");
+  const [days, setDays] = useState(Math.min(90, ca.max_host_days));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [made, setMade] = useState<UserCertificate | HostCertificate | null>(null);
+  const problem = key.trim() ? publicKeyProblem(key) : null;
+  const hostList = hosts.split(/[\s,]+/).filter(Boolean);
+  const ok = !!key.trim() && !problem && (kind === "user" ? logins.length > 0 && minutes >= 1 && minutes <= ca.max_hours * 60 : hostList.length > 0 && days >= 1 && days <= ca.max_host_days);
+  const sign = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setMade(kind === "user" ? await api.signUserKey(ca.id, { public_key: key.trim(), principals: logins, ttl_minutes: minutes }) : await api.signHostKey(ca.id, { public_key: key.trim(), hosts: hostList, days }));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (made)
+    return (
+      <div className="rise basis-full space-y-2 pt-1">
+        <p className="text-[11.5px] text-muted">
+          {"principals" in made ? `For ${made.principals.join(", ")}` : `For ${made.hosts.join(", ")}`} until {new Date(made.valid_before).toISOString().slice(0, 16).replace("T", " ")} UTC · serial{" "}
+          <span className="font-mono">{made.serial}</span>. Save it next to the key as <span className="font-mono">…-cert.pub</span>
+          {"known_hosts" in made ? ", point sshd's HostCertificate at it, and give clients the known_hosts line." : "; ssh picks it up."}
+        </p>
+        <CopyLine label="the certificate" text={made.certificate} />
+        {"known_hosts" in made && <CopyLine label="the known_hosts line" text={made.known_hosts} />}
+        <button className={ghost} onClick={() => (setMade(null), setKey(""))}>
+          Sign another
+        </button>
+      </div>
+    );
+  return (
+    <form
+      className="rise basis-full space-y-2 pt-1"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (ok && !busy) void sign();
+      }}
+    >
+      <ErrorNote error={error} onDismiss={() => setError(null)} />
+      {users && hostsToo && (
+        <Segmented
+          label="What it signs"
+          value={kind}
+          onChange={(v) => (setKind(v as "user" | "host"), setMade(null))}
+          options={[
+            { value: "user", label: <span className="px-1.5 text-[11.5px]">A login</span> },
+            { value: "host", label: <span className="px-1.5 text-[11.5px]">A server</span> },
+          ]}
+        />
+      )}
+      <textarea
+        autoFocus
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+        rows={2}
+        spellCheck={false}
+        placeholder={kind === "user" ? "ssh-ed25519 AAAA… you@laptop (the .pub line)" : "ssh-ed25519 AAAA… root@db1 (/etc/ssh/ssh_host_ed25519_key.pub)"}
+        aria-label="The public key line"
+        aria-invalid={!!problem}
+        aria-describedby={problem ? `${ca.id}-key-problem` : undefined}
+        className={`${textareaField} font-mono text-[11px]`}
+      />
+      {problem && (
+        <p id={`${ca.id}-key-problem`} role="alert" className="text-[11.5px] text-danger">
+          {problem}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {kind === "user" ? (
+          <>
+            <span className="text-[12px] text-muted">Logins</span>
+            {ca.principals.map((p) => (
+              <button
+                key={p}
+                type="button"
+                aria-pressed={logins.includes(p)}
+                onClick={() => setLogins((l) => (l.includes(p) ? l.filter((x) => x !== p) : [...l, p]))}
+                className="inline-flex h-6 items-center rounded-md border border-line px-2 font-mono text-[11.5px] text-muted transition-colors hover:border-line-2 hover:text-fg aria-pressed:border-accent/50 aria-pressed:bg-accent/10 aria-pressed:text-fg"
+              >
+                {p}
+              </button>
+            ))}
+            <label className="ml-2 flex items-center gap-1.5 whitespace-nowrap text-[12px] text-muted">
+              for
+              <input type="number" min={1} max={ca.max_hours * 60} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} className={`${field} h-7 w-20 font-mono text-[12px]`} aria-label="Minutes" />
+              minutes
+            </label>
+          </>
+        ) : (
+          <>
+            <input value={hosts} onChange={(e) => setHosts(e.target.value)} placeholder={`db1.${ca.host_domains?.[0] ?? "svc.internal"}`} spellCheck={false} aria-label="Its names" className={`${field} h-7 min-w-56 flex-1 font-mono text-[12px]`} />
+            <label className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-muted">
+              for
+              <input type="number" min={1} max={ca.max_host_days} value={days} onChange={(e) => setDays(Number(e.target.value))} className={`${field} h-7 w-16 font-mono text-[12px]`} aria-label="Days" />
+              days
+            </label>
+          </>
+        )}
+        <button type="submit" className={`${primary} ml-auto`} disabled={!ok || busy}>
+          {busy ? "Signing…" : "Sign"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function CopyLine({ label, text }: { label: string; text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex items-center gap-2">
+      <code title={text} className="min-w-0 flex-1 truncate rounded-md border border-line px-2 py-1 font-mono text-[11px]">
+        {text}
+      </code>
+      <button
+        type="button"
+        className={button}
+        onClick={() =>
+          void copyOrSay(text).then((done) => {
+            if (!done) return;
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          })
+        }
+        aria-label={`Copy ${label}`}
+      >
+        {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+      </button>
+    </div>
   );
 }

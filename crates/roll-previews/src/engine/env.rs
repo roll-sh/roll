@@ -189,7 +189,20 @@ impl Engine {
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.
     pub(super) async fn run_login(&self, r: &Row) -> (Option<crate::ports::Login>, Option<String>) {
-        match self.store.settings(&r.project_id).ok().and_then(|s| s.github.login) {
+        self.login_with(r, self.store.settings(&r.project_id).ok().and_then(|s| s.github.login)).await
+    }
+
+    /// The sign-in `service`'s flows' runs take first (`github.logins.<service>`; the first
+    /// service's, `github.login` where it has none there), and why there's none where the project
+    /// has one: never on a fork's preview, as `github.login` isn't.
+    pub(super) async fn flows_login(&self, r: &Row, service: &str, first: bool) -> (Option<crate::ports::Login>, Option<String>) {
+        let s = self.store.settings(&r.project_id).ok();
+        let rule = s.and_then(|s| s.github.logins.get(service).cloned().or(if first { s.github.login } else { None }));
+        self.login_with(r, rule).await
+    }
+
+    async fn login_with(&self, r: &Row, rule: Option<crate::settings::LoginRule>) -> (Option<crate::ports::Login>, Option<String>) {
+        match rule {
             None => (None, None),
             Some(_) if !r.trusted => (None, Some("a fork's preview signs in with nothing (its code would get what's typed)".into())),
             Some(rule) => match self.login_for(r, &rule).await {

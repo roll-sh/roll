@@ -56,10 +56,10 @@ import type {
 import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { DemoAutomations } from "./automations-demo";
-import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type RepoChoice } from "./agents-services";
+import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice, type RepoGroup } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
 import { checkEndpoint, demoModels, incompatible, setEndpoint, withEndpoints } from "./agents-endpoints";
-import { DemoGateway } from "./agents-gateway-demo";
+import { DemoGateway, oldHost } from "./agents-gateway-demo";
 import { PLAN_IMPLEMENTATION_PREFIX, planTitle } from "./agents-plan";
 import { ApiError } from "./code-api";
 import { memoryLinear, type LinearStatus, type LinearTeam } from "./linear-api";
@@ -287,6 +287,26 @@ const DEMO_REPOS: RepoChoice[] = [
   { owner: "acme", name: "web", full_name: "acme/web", description: "The marketing site", visibility: "private", updated_at: 1_761_900_000 },
   { owner: "acme", name: "infra", full_name: "acme/infra", description: null, visibility: "private", updated_at: 1_761_800_000 },
   { owner: "acme", name: "docs", full_name: "acme/docs", description: "Guides and the API reference", visibility: "public", updated_at: 1_761_700_000 },
+];
+
+/** The orgs the demo person is in: one whose repos their machines clone, one that keeps its repos to its own machines. */
+const DEMO_ORG_REPOS: RepoGroup[] = [
+  {
+    owner: "roll",
+    org: true,
+    repos: [
+      { owner: "roll", name: "roll", full_name: "roll/roll", description: "keep the code rolling", visibility: "private", updated_at: 1_762_100_000 },
+      { owner: "roll", name: "site", full_name: "roll/site", description: "roll.sh", visibility: "public", updated_at: 1_761_950_000 },
+    ],
+  },
+  { owner: "northwind", org: true, repos: [], closed: "northwind keeps its repos to its own machines." },
+];
+
+/** The demo owner's roll projects: the app's two repos in one, infra in another, an org's repo in a third; docs in none. */
+const DEMO_PROJECTS: ProjectChoice[] = [
+  { id: "prj_demo_app", name: "Acme app", icon: { kind: "emoji", emoji: "🚀" }, repos: ["acme/web", "acme/roll"] },
+  { id: "prj_demo_roll", name: "roll", icon: null, repos: ["roll/roll"] },
+  { id: "prj_demo_infra", name: "Infrastructure", icon: null, repos: ["acme/infra"] },
 ];
 
 /** The demo owner's Linear workspace: roll installed as its agent, deliveries coming in. */
@@ -873,6 +893,7 @@ export class DemoOwner implements AgentsTransport {
     // No machine uses it yet: the canvas offers it (a key asked for on connecting).
     { id: "openrouter", name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1", providers: ["codex"], updated_at: Date.now() - 172_800_000 },
   ]);
+  private noEndpoints = memoryEndpoints([]);
   /** The demo owner's Slack, Discord and GitHub, the same. */
   private integrations = demoIntegrations();
   /** The demo owner's Linear workspace (connected). */
@@ -1182,8 +1203,9 @@ export class DemoOwner implements AgentsTransport {
           owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
           owner.sandboxMachine(s, {});
           const keys = new Set(Object.keys(req.env ?? {}));
-          // It boots for a few seconds, then connects like any machine.
-          owner.after(4500, () =>
+          // It boots for a few seconds, then connects like any machine (and, with the gateway's
+          // `new_sandboxes` on, joins it as the relay does on its hello).
+          owner.after(4500, () => {
             owner.setSandbox(
               sid,
               { status: "running" },
@@ -1200,8 +1222,9 @@ export class DemoOwner implements AgentsTransport {
                   ...owner.catalog(mid, "/home/roll", [claude(keys.has("ANTHROPIC_API_KEY") ? "ready" : "missing"), codex(keys.has("OPENAI_API_KEY") ? "ready" : "missing")]),
                 },
               },
-            ),
-          );
+            );
+            void owner.gateway.joinNew(mid).catch(() => {});
+          });
           return { sandbox: s, machine: owner.machines.get(mid)! };
         },
         async start(_o, sid) {
@@ -1255,6 +1278,12 @@ export class DemoOwner implements AgentsTransport {
       },
       async repos() {
         return DEMO_REPOS;
+      },
+      async repoGroups() {
+        return [{ owner: "acme", org: false, repos: DEMO_REPOS }, ...DEMO_ORG_REPOS];
+      },
+      async projects() {
+        return DEMO_PROJECTS;
       },
       async createProject(_o, machine, req) {
         await owner.sleep(600);
@@ -1324,7 +1353,8 @@ export class DemoOwner implements AgentsTransport {
       integrations: owner.integrations,
       linear: owner.linear,
       lookup: owner.lookup,
-      endpoints: owner.endpoints,
+      // A first-run owner (`?demo=empty`) has no profiles yet: its first sandbox needs model access.
+      endpoints: owner.empty ? owner.noEndpoints : owner.endpoints,
       gateway: owner.gateway.api(),
       // The org's pool on a sandbox, for its bots and its machines: build-box and ai-sandbox are on it.
       pool: {
@@ -1420,6 +1450,11 @@ export class DemoOwner implements AgentsTransport {
       created_at: t0,
       last_seen: now(),
     });
+    // `&old-gateway`: the gateway's computer is a sandbox made before sign-ins (`=machine`: the person's own).
+    if (oldHost() && new URLSearchParams(location.search).get("old-gateway") !== "machine") {
+      this.machines.set(SRV, { ...this.machines.get(SRV)!, sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly } });
+      this.sandboxes.set("sbx_demo_srv", { ...this.sandboxes.get("sbx_demo_box")!, id: "sbx_demo_srv", name: "ai-server", machine: SRV, created_at: t0 - 30 * 86_400_000 });
+    }
     this.machines.set(DOCK, {
       id: DOCK,
       name: "ai-sandbox",
@@ -2569,12 +2604,22 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.key":
       case "gateway.client.issue":
       case "gateway.client.revoke":
+      case "gateway.client.limits":
       case "gateway.test":
       case "gateway.remove":
       case "gateway.status":
       case "gateway.usage":
       case "gateway.log":
       case "gateway.log.body":
+      case "gateway.signin.start":
+      case "gateway.signin.finish":
+      case "gateway.signin.status":
+      case "gateway.signin.cancel":
+      case "gateway.account.remove":
+      case "gateway.account.pause":
+      case "gateway.restart":
+      case "gateway.export":
+      case "gateway.import":
         // `command` hands these to the demo gateway before they get here.
         return { type: "error", code: "internal", message: "the demo's gateway answers gateway commands" };
       // roll's relay sends these from roll secrets; the demo has no relay.

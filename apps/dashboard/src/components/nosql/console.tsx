@@ -1,3 +1,5 @@
+import { confirmAction } from "@/components/confirm-dialog";
+import { destructive, redactSql } from "@/lib/sql-console";
 import { HorizonMark } from "@roll/brand";
 import { History, Play, TriangleAlert, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -15,6 +17,7 @@ import { useMarkActions } from "../mark-state";
 import { btn, Connecting, input, Panel, primary } from "../ui";
 import type { SchemaState } from "./database";
 import { CqlValue } from "./data";
+import { useDraft } from "@/lib/drafts";
 
 interface Trace {
   state: "loading" | "done" | "none" | "error";
@@ -64,7 +67,8 @@ const EXCEPTION: Record<string, string> = {
 
 export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: SchemaState; prefill: { text: string; n: number } | null }) {
   const { setState, play } = useMarkActions();
-  const [text, setText] = useState("");
+  // What's typed outlives a tab switch (lib/drafts.ts), per database.
+  const [text, setText] = useDraft(`cql:${db.id}`, () => "");
   const [keyspace, setKeyspace] = useState<string | null>(null);
   const [trace, setTrace] = useState(false);
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -80,7 +84,12 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
   useEffect(() => {
     try {
       const h = JSON.parse(localStorage.getItem(historyKey(db.id)) ?? "[]");
-      if (Array.isArray(h)) setHistory(h.filter((x) => typeof x === "string").slice(0, HISTORY_MAX));
+      if (Array.isArray(h)) {
+        // Kept before passwords were left out: they are now, and the stored copy is rewritten.
+        const kept = [...new Set(h.filter((x): x is string => typeof x === "string").map(redactSql))].slice(0, HISTORY_MAX);
+        setHistory(kept);
+        localStorage.setItem(historyKey(db.id), JSON.stringify(kept));
+      }
     } catch {}
   }, [db.id]);
 
@@ -95,7 +104,9 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
     out.current?.scrollTo({ top: out.current.scrollHeight });
   }, [entries, running]);
 
-  const remember = (t: string) => {
+  // Kept in this browser's storage: a password typed into a statement (`PASSWORD = '…'`) never is.
+  const remember = (typed: string) => {
+    const t = redactSql(typed);
     setHistory((h) => {
       const next = [t, ...h.filter((x) => x !== t)].slice(0, HISTORY_MAX);
       try {
@@ -129,6 +140,9 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
   const run = async (source: string) => {
     const statements = splitStatements(source);
     if (!statements.length || running) return;
+    // What can't be taken back asks first (Supabase's SQL editor): a DROP or a TRUNCATE.
+    const harm = destructive(source);
+    if (harm.length && !(await confirmAction(`Run it? This statement ${harm.join(", ")} in ${db.name}, and it can't be undone.`, { action: "Run", danger: true }))) return;
     remember(source.trim());
     setComp(null);
     setShowHistory(false);

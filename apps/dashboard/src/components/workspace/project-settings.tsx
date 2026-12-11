@@ -11,8 +11,9 @@ import { Dialog } from "../agents/ui/dialog";
 import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { ProjectApps } from "../apps/project-apps";
-import { IconEditor } from "./project-icon";
+import { IconEditor } from "./project-icon-editor";
 import { confirmAction } from "../confirm-dialog";
+import { manages } from "@/lib/workspace-members";
 
 const field = "w-full rounded-lg border border-line-2 bg-canvas px-3 outline-none transition-colors focus:border-accent/60";
 
@@ -110,8 +111,14 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
     }
   };
 
+  // What the caller's role there allows (roll-auth's roles): admins and owners rename it, only an
+  // owner deletes it, and the operator (no role) does both. The rest read it.
+  const edits = manages(project.role);
+  const deletes = project.role === undefined || project.role === "owner";
   return (
     <div className="space-y-4">
+      {!edits && <p className="rounded-lg border border-line px-3 py-2 text-[12px] text-muted">Your role here is {project.role}: its admins change its name, look and place, and its owners delete it.</p>}
+      <fieldset disabled={!edits} className="contents">
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -139,9 +146,11 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
           </button>
         </div>
       </form>
+      </fieldset>
 
-      <MoveToOrg project={project} />
+      {edits && <MoveToOrg project={project} />}
 
+      {deletes && (
       <div className="rounded-xl border border-danger/30 p-3">
         <div className="text-[12.5px] font-medium">Delete this project</div>
         <p className="mt-0.5 text-[11.5px] text-subtle">Its databases, buckets, streams and repositories stay. {secretsGoing(deletion)}</p>
@@ -156,6 +165,7 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 }

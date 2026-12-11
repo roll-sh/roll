@@ -49,6 +49,19 @@ fn internal(e: impl std::fmt::Display) -> GitError {
     GitError::Internal(anyhow::anyhow!("{e}"))
 }
 
+/// The live machine grant `password` is, checked again for this request (`agents::grant`): one
+/// whose person no longer reaches the repo, or whose org took its repos back from members'
+/// machines, is refused saying so.
+fn grant_of(code: &Code, repo: &str, password: &str) -> GitResult<crate::agents::store::GrantRow> {
+    match crate::agents::grant(code, password) {
+        Ok(Some(g)) => Ok(g),
+        Ok(None) | Err(Error::Unauthorized) => Err(GitError::Unauthorized),
+        Err(Error::NotFound(_)) => Err(GitError::NotFound(repo.into())),
+        Err(e @ (Error::Forbidden(_) | Error::Coded(..))) => Err(GitError::Forbidden(e.to_string())),
+        Err(e) => Err(internal(e)),
+    }
+}
+
 fn to_store(o: &ObjectId) -> Oid {
     Oid(o.0)
 }
@@ -89,7 +102,7 @@ impl GitBackend for GitAdapter {
         // An agent machine's grant: its one repo, fetch (and push if it may), as the machine's
         // agent. Always scoped, even on an open daemon; looked up on every request.
         if let Some(c) = credentials.filter(|c| c.password.starts_with(crate::agents::GRANT_PREFIX)) {
-            let g = crate::agents::grant(&self.code, &c.password).map_err(internal)?.ok_or(GitError::Unauthorized)?;
+            let g = grant_of(&self.code, repo, &c.password)?;
             let r = self.repo(repo)?;
             if r.id != g.repo_id {
                 return Err(GitError::NotFound(repo.into()));
@@ -190,7 +203,7 @@ impl GitBackend for GitAdapter {
         // never a delete, another branch or a tag. Looked up again here. A grant names the default
         // branch only for an empty repo's first commit, and pushes it only while it's still absent.
         if let Some(c) = req.credentials.as_ref().filter(|c| c.password.starts_with(crate::agents::GRANT_PREFIX)) {
-            let g = crate::agents::grant(&self.code, &c.password).map_err(internal)?.ok_or(GitError::Unauthorized)?;
+            let g = grant_of(&self.code, repo, &c.password)?;
             if g.repo_id != r.id {
                 return Err(GitError::NotFound(repo.into()));
             }
@@ -222,7 +235,7 @@ impl GitBackend for GitAdapter {
         let mut bot_id = None;
         if let Some(c) = req.credentials.as_ref().filter(|c| !c.vouched) {
             if c.password.starts_with(crate::agents::GRANT_PREFIX) {
-                bot_id = crate::agents::grant(&self.code, &c.password).map_err(internal)?.and_then(|g| g.bot_id);
+                bot_id = grant_of(&self.code, repo, &c.password)?.bot_id;
             } else if let Ok(caller) = self.code.caller(Some(&c.password))
                 && let Some(b) = caller.bot()
             {

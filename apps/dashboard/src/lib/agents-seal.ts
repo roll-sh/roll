@@ -71,6 +71,11 @@ export function sealUpstreamKey(sealKey: string, upstream: string, key: string, 
   return seal(sealKey, `roll-gateway-upstream:${upstream}`, key, fixed);
 }
 
+/** Seals what a person pasted after a browser sign-in (`gateway.signin.finish`) to the gateway's daemon, for that sign-in only. */
+export function sealGatewaySignin(sealKey: string, signin: string, pasted: string, fixed?: SealFixed): Promise<SealedSecret> {
+  return seal(sealKey, `roll-gateway-signin:${signin}`, pasted, fixed);
+}
+
 async function seal(sealKey: string, context: string, key: string, fixed?: SealFixed, bad = "the machine's seal key isn't a seal key"): Promise<SealedSecret> {
   const daemon = fromB64url(sealKey);
   if (daemon.length !== 32 && daemon.length !== 65) throw new Error(bad);
@@ -101,4 +106,32 @@ async function seal(sealKey: string, context: string, key: string, fixed?: SealF
   const aad = new TextEncoder().encode(context);
   const ct = gcm(aes, nonce, aad).encrypt(new TextEncoder().encode(key));
   return { v, epk: b64url(epk), nonce: b64url(nonce), ct: b64url(ct) };
+}
+
+/**
+ * A one-time key pair for something sealed to this browser: a key for the model gateway's public
+ * address (`POST …/gateway/keys`, `PUBLIC_KEY_CONTEXT`), which the gateway's machine seals here so
+ * the relay passes only ciphertext. `open` opens a `roll-seal-v1` box bound to `context`; the
+ * private key lives in this closure only, for as long as the caller keeps it.
+ */
+export async function oneTimeKey(): Promise<{ public: string; open: (context: string, box: SealedSecret) => Promise<string> }> {
+  const { gcm, x25519, hkdf, sha256 } = await noble();
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const pub = x25519.getPublicKey(secret);
+  return {
+    public: b64url(pub),
+    open: async (context, box) => {
+      if (box.v !== 1) throw new Error("the key was sealed in a format this page doesn't open");
+      const epk = fromB64url(box.epk);
+      if (epk.length !== 32) throw new Error("the sealed key isn't one");
+      const shared = x25519.getSharedSecret(secret, epk);
+      if (shared.every((b) => b === 0)) throw new Error("the sealed key isn't one");
+      const salt = new Uint8Array(64);
+      salt.set(epk, 0);
+      salt.set(pub, 32);
+      const aes = hkdf(sha256, shared, salt, INFO[1], 32);
+      const plain = gcm(aes, fromB64url(box.nonce), new TextEncoder().encode(context)).decrypt(fromB64url(box.ct));
+      return new TextDecoder().decode(plain);
+    },
+  };
 }

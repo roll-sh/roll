@@ -351,7 +351,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -740,6 +740,19 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
+GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+      comment: string | null}]
+      a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
+      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; an issue
+      assigned to them by someone else), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
+      the last row's `cursor` (the next page); `all=true` keeps done rows. Only rows in repos the caller
+      reads now; anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/read {ids?: string[]} · /done {ids?: string[]} → 204    the caller's rows (all of them without
+      `ids`, at most 200 named); done marks read too and leaves the list until something new happens there; ids that
+      aren't the caller's change nothing. 403 for a caller with no inbox
+GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
 POST  /v1/code/changes/{id}/review-requests {reviewer: "@name" | "agent:name" | "app:name" | "roll", required?} → 201 (the list)
@@ -964,7 +977,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label= → WorkItem[]
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
@@ -1779,11 +1792,16 @@ GET /v1/code/agents/{owner}/gateway → GatewayPlan | null
 PUT /v1/code/agents/{owner}/gateway GatewayPlan → GatewayPlan
 DELETE /v1/code/agents/{owner}/gateway → 204
        The owner's model gateway (docs/code/gateway.md): {host: MachineId, urls?: [{label, url}],
-       members?: [GatewayMember], new_sandboxes?, fallback?, acknowledged_at, updated_at}. No key, ever.
+       members?: [GatewayMember], new_sandboxes?, fallback?, acknowledged_at, updated_at,
+       member_limits?: KeyLimits}. No key, ever.
        PUT: the host is one of the owner's machines (404 otherwise), `acknowledged_at` is when the owner
        read the notice (0: 400), URLs are http(s) without credentials (400); members sent with it are
        ignored (only joining and leaving change them), and another host while machines use the gateway is
-       a 409 ("remove the machines first"). DELETE is a 409 while machines use it. The host's gateway
+       a 409 ("remove the machines first"). `member_limits` (docs/code/gateway.md, "Members' limits"):
+       what every key of someone who doesn't manage the gateway may do (400 limits that don't check;
+       `per_person` sent is ignored); a PUT without the field keeps what's there, and a change is sent
+       to every member's key as `gateway.client.limits` (now, and at the host's next `hello`).
+       DELETE is a 409 while machines use it. The host's gateway
        itself is set up and removed with `gateway.*` commands. With none set up, GET answers `null`
        (200: no gateway is a state, not an error), and DELETE and the member routes are 404s.
 POST /v1/code/agents/{owner}/gateway/members GatewayJoin {machine, url?, providers?} → GatewayPlan
@@ -1792,7 +1810,11 @@ POST /v1/code/agents/{owner}/gateway/members GatewayJoin {machine, url?, provide
        {id: "roll-gateway", name: "roll gateway on <host>", kind: gateway, base_url: url, providers,
        fallback: the plan's} and the host's sealed box as `key` unchanged, and records the member's
        client id. `url` is one of the plan's (the first when unset); the host may join itself on a
-       loopback URL. `providers` unset: every provider the member reports. 400 a URL that isn't the
+       loopback URL. A hosted sandbox, any machine of a gateway on a sandbox, and a join with no `url`
+       to a plan with none join through roll instead: `forward.listen {forward: "roll-gateway",
+       target: "gateway", endpoint: "roll-gateway"}` to the member first, its port as `base_url`, and
+       the member recorded with `relay: true` (GatewayMember; a `url` sent is then ignored); leaving
+       closes that forward. `providers` unset: every provider the member reports. 400 a URL that isn't the
        plan's; 404 no plan, or not one of the owner's live machines; 409 a member that never said a
        seal key or has no providers, or a host that's gone. A failure of either daemon is recorded on
        the member (`error`) and answered with its status (400 invalid, 409 not found or conflict, 503
@@ -1802,8 +1824,81 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
-       Every gateway route is Code::manages: 401 anonymous, 403 agent tokens, review apps and other
-       owners; machine tokens are 401.
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+       Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
+       seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
+       settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
+       listen addresses, then the plan names `to` with no URLs and every member joins again (as
+       POST …/members with no `url`), and the old host gets `gateway.remove` (`wiped: false`: it
+       forgets the gateway at its next `hello`). `left`: what `to` couldn't take, by name. Until the
+       plan changes, a failure leaves it as it was and `to` drops what it took in. 400 `to` is the
+       host already; 404 no plan, or `to` isn't one of the owner's live machines; 409 the host is
+       gone or doesn't report its gateway, `to` never said a seal key, or the gateway moved
+       meanwhile; a daemon's failure is answered as for members (400, 409, 503, 422). The commands
+       route refuses `gateway.export` and `gateway.import` (403): only this route sends them. A host
+       too old to export (it answers `gateway.export` with `UNKNOWN_COMMAND`) still moves: `to` gets
+       `gateway.configure` with the settings and nothing sealed, and `left` names each sealed key
+       (`why`: `MOVE_OLD_KEY`), each account (`MOVE_OLD_SIGNIN`) and the public address's keys.
+PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
+       The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
+       plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,
+       every request to it is refused at once and its keys kept. 404 no plan; 409 this roll serves no
+       public addresses (`ROLL_CODE_GATEWAY_URL` empty).
+POST /v1/code/agents/{owner}/gateway/keys GatewayKeyNew {name, seal_key, limits?} → GatewayKeyMade {client, sealed, url}
+       A key for the public address (made if it isn't yet): `gateway.client.issue {name, machine:
+       null, seal_key, public: true, limits, by}` to the host, its box (sealed to `seal_key` with
+       `roll-gateway-public-key`) answered unchanged; the relay keeps the key's hash only. `limits`:
+       `{models?: [pattern], expires_at?, daily_tokens?, per_person?}`, a manager's to choose; a key of
+       someone who doesn't manage the gateway gets the plan's `member_limits` with `per_person` (their
+       daily tokens counted across all their keys), and limits they send are a 403. 400 a name (1 to 64 bytes, one line), a seal
+       key or limits; 404 no plan; 409 no public addresses here, the host is gone, or it's too old to
+       answer the key's hash (the key revoked again); a daemon's failure as for members. The commands
+       route refuses `gateway.client.issue` with `public` (403): only this route sends it.
+DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
+       Revokes a public key: refused at the address at once, and `gateway.client.revoke` to the host
+       now or at its next `hello`. A key that isn't there is revoked already (204). 404 no plan.
+       Every gateway route above is Code::manages (401 anonymous, 403 agent tokens, review apps and
+       other owners; machine tokens are 401), except POST and DELETE …/keys, which the owner's
+       people (below) use too, for keys of their own: someone who doesn't manage the gateway makes
+       at most 16 live ones (409; keys being made count, held in the write that counts them) and
+       revokes only one they made (403 another's). At the public address a key works only while its
+       maker is the owner or in its org, asked on every request (else it's answered as an unknown key).
+
+"Your model access" (docs/code/gateway.md): the owner's people (the owner, its org's admins and
+members, signed in; 401 anonymous, 403 agent tokens, bots, review apps and anyone else). A person's
+accounts and keys are the ones they added or made (`added_by`, `created_by`, set by the relay to the
+person asking); whoever manages the gateway acts on anyone's. 404 no plan; 409 the host is gone; a
+daemon's failure as for members.
+
+GET /v1/code/agents/{owner}/gateway/me → GatewayMe {owner, person, name, role: owner|admin|member,
+       manages, host, seal_key?, signins, live, url?, accounts, others: [{provider, state}], keys,
+       keys_seen, usage?: {from, to, tokens, requests, cost_micros, api_key_cost_micros,
+       last_week_requests, everyone_tokens, models: [{key, tokens}], accounts: [{key, tokens}],
+       accounts_tokens}}
+       Their accounts and keys in full (from the host's `gateway.status` and last `hello`), their
+       week from `gateway.usage` (by `client` over two weeks, by `account`, and by `model` and
+       `account` narrowed to their keys with `clients`; models at most 8); of everyone else only
+       totals and each account's provider and state, never an email, key or usage. It never wakes
+       a sleeping host nor counts as its activity: `live: false` and no `usage` while the host is
+       asleep or away, answered from its last `hello`.
+POST /v1/code/agents/{owner}/gateway/signins GatewaySigninNew {provider, flow?} → GatewaySignin
+       `gateway.signin.start {provider, flow, added_by: <the person>}` to the host. 409 someone who
+       doesn't manage the gateway with 16 accounts already, a sign-in they started counting as one
+       until it expires (or is cancelled).
+GET /v1/code/agents/{owner}/gateway/signins/{id} → GatewaySigninStatus {id, state, account?, error?, added_by?}
+DELETE /v1/code/agents/{owner}/gateway/signins/{id} → 204
+POST /v1/code/agents/{owner}/gateway/signins/{id}/finish GatewaySigninPaste {sealed} → GatewaySigninStatus
+       A sign-in's status, cancelled, or finished with the pasted address sealed to the host in the
+       browser (`roll-gateway-signin:<id>`), passed unchanged in `gateway.signin.finish`. Each asks
+       the host's `gateway.signin.status` first: 404 someone else's sign-in (unless they manage the
+       gateway). 400 a box's shape.
+PATCH /v1/code/agents/{owner}/gateway/accounts/{account} GatewayAccountSet {paused} → GatewayAccount
+DELETE /v1/code/agents/{owner}/gateway/accounts/{account} → 204
+       `gateway.account.pause {account, paused}` (it rests, still signed in, or is back in the turn)
+       or `gateway.account.remove {account}` to the host, after its `gateway.status` says whose it is:
+       403 someone else's (unless they manage the gateway), 404 no such account. Someone signed in who
+       is out of the org now still acts on an account they connected, and only that: anything else
+       is a 404, told from the host's last `hello` before the host is asked.
 
 POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, command: Command} → Reply
        Forwarded to the machine's daemon; waits up to 30 s for its reply. `id` (1–128 characters) is
@@ -1853,8 +1948,10 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `bot.start` (a bot's turn, Bots) is roll's own: this route answers it 403.
        Commands on a roll code repo (docs/code/agents.md, "Agents in roll code"): `project.add` with
        `clone: {owner, repo}` and `thread.publish` in a project that is a roll code repo carry a grant
-       for that repo to the daemon. The repo must be the machine's owner's (400 otherwise, 404 when it
-       doesn't exist or the caller can't read it); publishing needs write access to it (403). A
+       for that repo to the daemon. The repo is the machine's owner's, or another owner's the sender
+       reaches (a person, a bot's asker, the operator; 400 for an org's own token): 404 when it doesn't
+       exist or the caller can't read it; publishing needs write access to it (403); 403 `member_machines`
+       when its org keeps its repos to its own machines (docs/code/agents.md, "Agents in roll code"). A
        clone's grant only fetches; a publish's pushes only the thread's worktree branch (400 when that
        is the repo's default branch; a thread without a worktree gets none). `project.pull`, and
        `project.update` with `settings.auto_pull` (it pulls at once), in a roll code project carry a
@@ -2358,6 +2455,10 @@ PUT    /v1/code/repos/{owner}/{repo}/remote {connection?} | {username?, token?} 
        gave access back), or, for a plain remote, with a new login. The host must show the repository (by its id) first; then the
        mirror, the hook and the reconcile start again. Who manages the owner; 400 GitHub's App repos or a connection to another
        host, 404 another owner's connection, 422 the host refused
+POST   /v1/code/repos/{owner}/{repo}/import → Repo   import a connected repo's history again after `import.state` "error" (GitHub's
+       App or another host): it goes on from what the last attempt stored, `import.state` "importing" at once. Who manages the
+       repo; 200 with nothing started while one is importing, 400 a repo not imported from a host, 409 one that's disconnected
+       or whose import is done
 POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
        goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
        200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);

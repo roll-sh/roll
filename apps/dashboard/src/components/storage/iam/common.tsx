@@ -1,5 +1,5 @@
 import { Pencil, Plus, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { agoMs, formatDate } from "@/lib/storage-api";
 import { SkeletonLines } from "../../loading";
 import { useMarkBusy } from "../../mark-state";
@@ -269,6 +269,7 @@ export function PolicyEditor({
 }) {
   const local = value.trim() && !readOnly ? policyDocumentError(value) : null;
   const shown = local ?? serverError ?? null;
+  const errId = useId();
   return (
     <div className="space-y-1.5">
       <textarea
@@ -279,12 +280,13 @@ export function PolicyEditor({
         spellCheck={false}
         aria-label={label}
         aria-invalid={!!shown}
+        aria-describedby={shown ? errId : undefined}
         placeholder={'{\n  "Version": "2012-10-17",\n  "Statement": [ … ]\n}'}
         className={`${input} block w-full resize-y font-mono text-[12px] leading-relaxed ${
           shown ? "border-danger/50 focus:border-danger/70" : ""
         } ${readOnly ? "text-muted" : ""}`}
       />
-      {shown && <p className="rise font-mono text-[11px] whitespace-pre-wrap text-danger">{shown}</p>}
+      {shown && <p id={errId} className="rise font-mono text-[11px] whitespace-pre-wrap text-danger">{shown}</p>}
     </div>
   );
 }

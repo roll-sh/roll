@@ -7,7 +7,7 @@
  */
 
 import { Copy, FlaskConical, Link2, MoreHorizontal, Play, Plus, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Automation, AutomationSpec, Concurrency, RunNow, TestEvent, TestResult } from "@/lib/automations-api";
 import { TEMPLATES } from "@/lib/automation-templates";
 import { setAgentsView, type AutomationsView } from "@/lib/agents-surface";
@@ -39,6 +39,7 @@ export function forgetDrafts() {
 export function AutomationPanel({ view }: { view: AutomationsView & { open: string } }) {
   const { automations, store, catalog, loaded } = useAutomations();
   const isNew = view.open === "new";
+  const nameErrId = useId();
   const automation = isNew ? null : (automations.get(view.open) ?? null);
   const ctx = useTemplateContext();
   const key = isNew ? `new:${view.template ?? ""}` : view.open;
@@ -177,15 +178,20 @@ export function AutomationPanel({ view }: { view: AutomationsView & { open: stri
     <PanelFrame
       icon={<Tile icon={triggerIcon(source)} tone={draft.enabled ? "accent" : undefined} />}
       title={
-        <input
-          value={draft.name}
-          onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-          placeholder="Name this automation"
-          aria-label="Name"
-          aria-invalid={problems.name ? true : undefined}
-          className={cn("w-full min-w-0 rounded-md bg-transparent px-1 -mx-1 text-[14.5px] font-[590] tracking-[-0.02em] outline-none hover:bg-fg/[0.03] focus:bg-fg/[0.04]", problems.name ? "text-danger placeholder:text-danger/70" : "placeholder:text-faint")}
-          title={problems.name}
-        />
+        <>
+          <input
+            value={draft.name}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+            placeholder="Name this automation"
+            aria-label="Name"
+            aria-invalid={problems.name ? true : undefined}
+            aria-describedby={problems.name ? nameErrId : undefined}
+            className={cn("w-full min-w-0 rounded-md bg-transparent px-1 -mx-1 text-[14.5px] font-[590] tracking-[-0.02em] outline-none hover:bg-fg/[0.03] focus:bg-fg/[0.04]", problems.name ? "text-danger placeholder:text-danger/70" : "placeholder:text-faint")}
+            title={problems.name}
+          />
+          {/* The header has no line for it (it's the field's tooltip and the footer's); read with the field. */}
+          {problems.name && <span id={nameErrId} className="sr-only">{problems.name}</span>}
+        </>
       }
       subtitle={triggerSummary(draft.trigger, catalog)}
       tools={

@@ -73,6 +73,13 @@ pub trait OrgReach: Send + Sync {
     fn people(&self, _code_owner: &str, _all: bool, _limit: usize) -> std::result::Result<OrgPeople, String> {
         Ok(OrgPeople::default())
     }
+
+    /// Whether the org whose roll code owner is `code_owner` lets its members' own machines work
+    /// on its repos (the org's setting, default on; docs/code/agents.md, "Agents in roll code");
+    /// `None` for an owner that's no org's. Asked on every grant and every use of one.
+    fn member_machines(&self, _code_owner: &str) -> std::result::Result<Option<bool>, String> {
+        Ok(None)
+    }
 }
 
 /// An org's people, as its page shows them.
@@ -136,6 +143,15 @@ impl Code {
         match self.org_reach.get() {
             None => Ok(Orgs::default()),
             Some(r) => r.orgs_of_owner(owner_id).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
+        }
+    }
+
+    /// Whether owner `owner_id`'s repos open on machines that aren't its own (its org's setting,
+    /// [`OrgReach::member_machines`]): yes for an owner that's no org's, now.
+    pub(crate) fn member_machines(&self, owner_id: &str) -> Result<bool> {
+        match self.org_reach.get() {
+            None => Ok(true),
+            Some(r) => Ok(r.member_machines(owner_id).map_err(|e| Error::Unavailable(format!("reading orgs: {e}")))?.unwrap_or(true)),
         }
     }
 

@@ -1,3 +1,4 @@
+import { copyOrSay } from "@/lib/notice";
 import { Copy, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, atDomains, testers, useSession, type DomainPolicy, type Invite, type Tester, type User } from "@/lib/accounts-api";
@@ -6,8 +7,10 @@ import { AppShell } from "./app-shell";
 import { Link } from "./link";
 import { LoadFailed } from "./loading";
 import { PersonCredentials } from "./person-credentials";
+import { SignInAsYourself } from "./sign-in-yourself";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -30,8 +33,9 @@ function Section({ title, lead, children }: { title: string; lead?: ReactNode; c
 const parseDomains = (text: string) => [...new Set(text.split(/[\s,]+/).map((d) => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean))];
 
 /** `/dashboard/people` (admins, or the operator's token): whose addresses sign in, the people
- *  added, and everyone with an account. The operator's token invites the first person here. */
-export function PeoplePage() {
+ *  added, and everyone with an account. The operator's token invites the first person here, and
+ *  (`yourself`, from "Sign in as yourself") becomes the person who holds its owner. */
+export function PeoplePage({ yourself = false }: { yourself?: boolean }) {
   const session = useSession();
   const operator = useOperatorToken();
   const [users, setUsers] = useState<User[] | null>(null);
@@ -70,6 +74,7 @@ export function PeoplePage() {
           <LoadFailed what="People" error={failed ?? ""} onRetry={() => void load()} />
         ) : (
           <div className="space-y-10">
+            {yourself && operator && session.status !== "signed_in" && <SignInAsYourself users={users} />}
             <WhoCanSignIn policy={policy} users={users} mine={session.status === "signed_in" ? session.user.email : ""} onSaved={setPolicy} />
             <PeopleList users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
           </div>
@@ -225,7 +230,7 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
           Added <span className="text-fg">{added.email}</span>. They can sign in with that address now; if mail is set up they have this link too:
           <div className="mt-1.5 flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-fg">{added.url}</span>
-            <button type="button" onClick={() => copyPlain(added.url).catch(() => {})} className={btn}>
+            <button type="button" onClick={() => void copyOrSay(added.url)} className={btn}>
               <Copy className="size-3.5" strokeWidth={1.5} /> Copy
             </button>
           </div>
@@ -271,10 +276,24 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
                     <button onClick={() => setOpen(open === t.user!.id ? null : t.user!.id)} aria-expanded={open === t.user.id} className={btn}>
                       Tokens
                     </button>
-                    <button onClick={() => act(accountsApi.updateUser(t.user!.id, { admin: !t.user!.admin }))} className={btn}>
+                    <button
+                      onClick={async () => {
+                        const u = t.user!;
+                        if (u.admin || (await confirmAction(`Make ${u.name || u.handle} an admin? They manage roll: people, tokens and every product.`, { action: "Make admin" })))
+                          act(accountsApi.updateUser(u.id, { admin: !u.admin }));
+                      }}
+                      className={btn}
+                    >
                       {t.user.admin ? "Remove admin" : "Make admin"}
                     </button>
-                    <button onClick={() => act(accountsApi.updateUser(t.user!.id, { disabled: !t.user!.disabled }))} className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}>
+                    <button
+                      onClick={async () => {
+                        const u = t.user!;
+                        if (u.disabled || (await confirmAction(`Turn off ${u.name || u.handle}? They're signed out everywhere and their roll code tokens are revoked; turning them on again gives none of those back.`, { action: "Turn off", word: u.handle })))
+                          act(accountsApi.updateUser(u.id, { disabled: !u.disabled }));
+                      }}
+                      className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}
+                    >
                       {t.user.disabled ? "Turn on" : "Turn off"}
                     </button>
                   </>

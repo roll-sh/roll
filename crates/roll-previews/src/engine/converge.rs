@@ -556,6 +556,19 @@ impl Engine {
         if self.snapshot_for_earlier(r).await? {
             self.store.mark_step(&r.id, &r.head, "copies")?;
         }
+        // The whole preview's data reset (asked for all of it, or the project's schedule): what
+        // the backend holds for a service besides its branches goes too (roll apps' template
+        // previews), before this head's seed, and its own first-deploy seed runs again after the
+        // redeploy (docs/previews.md, "Seeds").
+        if reset_due || asked.iter().any(|a| a == "*") {
+            for svc in self.store.services(&r.id)? {
+                match self.apps.reset_data(&r.id, &svc.name).await {
+                    Ok(Some(emptied)) if !emptied.is_empty() => self.store.log(&r.id, &format!("{}: its own databases emptied too ({}), and its first-deploy seed runs again after the deploy", svc.name, emptied.join(", ")))?,
+                    Ok(_) => {}
+                    Err(e) => self.store.log(&r.id, &format!("{}: its own databases weren't emptied: {e:#}", svc.name))?,
+                }
+            }
+        }
         if reset_any || reset_due || !asked.is_empty() {
             self.store.update(&r.id, |row| {
                 // Only what this converge did: a reset asked for meanwhile stays asked.
@@ -1368,9 +1381,9 @@ impl Engine {
         // What each service's flows ran on; the checkpoints kept from an earlier head (their
         // runs not replayed: nothing they start from changed), the runs that passed whole, and
         // the other engines one of whose runs didn't come back.
-        let (flows_data, flows_kept, flows_passed, engines_failed) = match &flows_shot {
-            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone()),
-            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        let (flows_data, flows_kept, flows_passed, engines_failed, engines_missed) = match &flows_shot {
+            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone(), f.missed.clone()),
+            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
         let data_of = |f: &crate::flows::FlowRun| -> (bool, Option<String>) {
             let svc = f.service.as_deref().unwrap_or(&first.name);
@@ -1431,7 +1444,7 @@ impl Engine {
                 // `<first>:/` is the screenshot itself (which service is first isn't the person's to know).
                 if let Some(e) = entries.iter().find(|e| crate::settings::page_entry(e) == Some((Some(first.name.as_str()), "/"))) {
                     let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, timing: false, retried: None, sent_elsewhere: Vec::new(), step_ms: None, play: None, play_error: None, play_step: None, flow: None };
+                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, timing: false, retried: None, sent_elsewhere: Vec::new(), signin: false, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                     pages.push(crate::ports::PageShot { path: e.clone(), png: shot.png.clone(), errors, report });
                 }
                 pages.extend(self.other_services_pages(r, &first.name, &entries, &hide, storybook.as_ref()).await);
@@ -1481,7 +1494,24 @@ impl Engine {
                         .map(|e| crate::flows::EngineRun { engine: e.clone(), failed: crate::flows::LastRun::failure(&pages, f, Some(e.as_str())), retried: retried_in(Some(e.as_str())) })
                         .collect();
                     let (on_copy, own_data) = data_of(f);
-                    let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, failed, checkpoints, on_copy, own_data, retried: retried_in(None), recent: Vec::new(), recent_changes: Vec::new(), engines: in_engines };
+                    // Its failure met a sign-in on a run that wasn't signed in.
+                    let needs_sign_in = failed.is_some() && f.pages().iter().any(|k| pages.iter().any(|p| p.path == *k && p.report.signin && p.report.step_at.is_some()));
+                    let run = crate::flows::LastRun {
+                        preview: r.id.clone(),
+                        head: r.build().to_string(),
+                        at,
+                        failed,
+                        checkpoints,
+                        on_copy,
+                        own_data,
+                        retried: retried_in(None),
+                        recent: Vec::new(),
+                        recent_changes: Vec::new(),
+                        engines: in_engines,
+                        engine_recent: Vec::new(),
+                        version: f.version,
+                        needs_sign_in,
+                    };
                     if let Err(e) = self.store.set_flow_run(&r.project_id, &f.name, &run, main) {
                         warn!(preview = %r.id, error = %e, "previews: a flow's run");
                     }
@@ -1496,6 +1526,10 @@ impl Engine {
                 .unwrap_or(false);
                 if kept && r.change_id.is_some() && !flows_passed.is_empty() {
                     let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_PASSED, Some(&flows_passed));
+                }
+                // The other engines that didn't replay the flows at this head: on the change.
+                if kept {
+                    let _ = self.store.set_runtime_fact(&r.id, crate::FLOWS_MISSED, Some(&crate::FlowsMissed { head: r.build().to_string(), missed: engines_missed }));
                 }
                 if kept && r.change_id.is_some() {
                     self.compare_with_default_branch(r).await;
@@ -1635,7 +1669,7 @@ impl Engine {
                     }
                     if paths.contains(&"/") {
                         let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, timing: false, retried: None, sent_elsewhere: Vec::new(), step_ms: None, play: None, play_error: None, play_step: None, flow: None };
+                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, timing: false, retried: None, sent_elsewhere: Vec::new(), signin: false, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                         out.push(crate::ports::PageShot { path: format!("{svc}:/"), png: shot.png.clone(), errors, report });
                     }
                     // A story is a story whichever service serves it (`story:<id>`).

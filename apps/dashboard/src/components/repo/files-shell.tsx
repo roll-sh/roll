@@ -1,5 +1,6 @@
 import { PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useModal } from "@/components/use-modal";
 import type { Repo } from "@/lib/code-api";
 import { Breadcrumbs } from "./breadcrumbs";
 import { showTree, TreePanel, useTreeShown } from "./file-tree";
@@ -53,12 +54,6 @@ export function FilesWorkspace({ repo, rev, path, dir, children }: { repo: Repo;
   const w = useSyncExternalStore(onWidth, readWidth, () => WIDTH.first);
 
   useEffect(() => setSheet(false), [rev, path]);
-  useEffect(() => {
-    if (!sheet) return;
-    const esc = (e: KeyboardEvent | globalThis.KeyboardEvent) => e.key === "Escape" && setSheet(false);
-    window.addEventListener("keydown", esc);
-    return () => window.removeEventListener("keydown", esc);
-  }, [sheet]);
 
   return (
     <div className="flex min-h-[calc(100svh-var(--public-top))] min-w-0 flex-1" style={{ "--files-top": "calc(var(--public-top) + 3rem)" } as CSSProperties}>
@@ -96,7 +91,7 @@ export function FilesWorkspace({ repo, rev, path, dir, children }: { repo: Repo;
         <div className="flex min-w-0 flex-1 flex-col">{children}</div>
       </main>
       {sheet && (
-        <div role="dialog" aria-modal="true" aria-label="Files" className="fade-in fixed inset-0 z-50 bg-black/50 xl:hidden" onMouseDown={(e) => e.target === e.currentTarget && setSheet(false)}>
+        <FilesSheet onClose={() => setSheet(false)}>
           <TreePanel
             repo={full}
             rev={rev}
@@ -109,8 +104,20 @@ export function FilesWorkspace({ repo, rev, path, dir, children }: { repo: Repo;
               </button>
             }
           />
-        </div>
+        </FilesSheet>
       )}
+    </div>
+  );
+}
+
+/** The file tree as a sheet on narrow screens: a modal (focus moves in, Tab stays, Escape closes,
+ *  focus goes back to the Files button), a press on the scrim closes it. */
+function FilesSheet({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const panel = useRef<HTMLDivElement>(null);
+  useModal(panel, onClose);
+  return (
+    <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Files" className="fade-in fixed inset-0 z-50 bg-black/50 outline-none xl:hidden" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      {children}
     </div>
   );
 }
