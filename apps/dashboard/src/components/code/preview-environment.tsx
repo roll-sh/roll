@@ -1,11 +1,11 @@
 import { ArrowUpRight, ExternalLink, Smartphone } from "lucide-react";
 import { useState } from "react";
 import type { PreviewEnvironment } from "@/lib/code-api";
-import type { PreviewKind } from "@/lib/previews-api";
+import type { EngineMissed, PreviewKind } from "@/lib/previews-api";
 import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "../workspace/preview-parts";
 import { FlowResults } from "../workspace/preview-flows";
 import { host, money, STATE_LABEL, StateDot } from "../workspace/previews-common";
-import { a11yWords, previewsApi, thanMain } from "@/lib/previews-api";
+import { a11yWords, MISSED_WHY, previewsApi, thanMain } from "@/lib/previews-api";
 import { errorText } from "../workspace/previews-common";
 
 /**
@@ -151,7 +151,13 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
         </p>
       )}
       {env.visual_review && env.visual_review.state !== "unchanged" && <VisualReview previewId={env.id} review={env.visual_review} />}
-      {env.visual_review?.flows && <FlowResults flows={env.visual_review.flows} branch={env.visual_review.branch} />}
+      {env.visual_review && (env.visual_review.flows || env.visual_review.engines_missed) && (
+        <FlowResults
+          flows={(env.visual_review.flows ?? []).map((f) => ({ ...f, quarantined: f.quarantined ? { flaky: f.quarantined[0], runs: f.quarantined[1] } : null }))}
+          branch={env.visual_review.branch}
+          missed={(env.visual_review.engines_missed ?? []).filter((m): m is EngineMissed => m.why in MISSED_WHY)}
+        />
+      )}
       {env.release_ms != null && (
         <p className="font-mono text-[11px] text-subtle tabular-nums" title="The project's release (migrations), run on the preview's data">
           release {env.release_ms < 1000 ? `${env.release_ms} ms` : `${(env.release_ms / 1000).toFixed(1)} s`}

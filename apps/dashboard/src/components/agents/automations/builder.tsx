@@ -6,6 +6,7 @@
  * to shows under its field.
  */
 
+import { copyOrSay } from "@/lib/notice";
 import {
   ArrowDown,
   ArrowUp,
@@ -615,7 +616,7 @@ function CopyRow({ label, value }: { label: string; value: string }) {
         type="button"
         aria-label={`Copy the ${label.toLowerCase()}`}
         onClick={() => {
-          void copyPlain(value).catch(() => {});
+          void copyOrSay(value);
           setCopied(true);
           setTimeout(() => setCopied(false), 1400);
         }}

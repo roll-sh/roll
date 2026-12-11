@@ -810,9 +810,32 @@ export const GATEWAY_LIMITS = {
 /** An API a request or an upstream speaks. */
 export type WireFormat = "messages" | "chat" | "responses";
 
-/** Who an upstream is: its URL, how it's authenticated, what it speaks. API keys and cloud credentials only. */
-export type UpstreamKind = "anthropic" | "openai" | "azure_openai" | "bedrock" | "vertex" | "openrouter" | "anthropic_compatible" | "openai_compatible";
-export const UPSTREAM_KINDS: readonly UpstreamKind[] = ["anthropic", "openai", "azure_openai", "bedrock", "vertex", "openrouter", "anthropic_compatible", "openai_compatible"];
+/**
+ * Who an upstream is: its URL, how it's authenticated, what it speaks. API keys and cloud
+ * credentials, or `subscription`: the owner's plan sign-ins of one `provider`, held on the
+ * gateway's machine (`gateway.signin.*`).
+ */
+export type UpstreamKind =
+  | "anthropic"
+  | "openai"
+  | "azure_openai"
+  | "bedrock"
+  | "vertex"
+  | "openrouter"
+  | "anthropic_compatible"
+  | "openai_compatible"
+  | "subscription";
+export const UPSTREAM_KINDS: readonly UpstreamKind[] = [
+  "anthropic",
+  "openai",
+  "azure_openai",
+  "bedrock",
+  "vertex",
+  "openrouter",
+  "anthropic_compatible",
+  "openai_compatible",
+  "subscription",
+];
 
 /** A plan the gateway signs into (docs/code/gateway.md, "Subscriptions"). */
 export type SubscriptionProvider = "claude" | "codex" | "copilot" | "kimi" | "kimi-ai" | "xai" | "meta";
@@ -882,6 +905,8 @@ export interface UpstreamSpec {
   /** The key is read on the gateway's machine from 1Password. */
   key_ref?: string;
   disabled?: boolean;
+  /** `subscription`: whose plan (no base URL, key or private address). */
+  provider?: SubscriptionProvider;
 }
 
 export interface RouteTarget {
@@ -954,6 +979,7 @@ export interface GatewayInfo {
   keys: UpstreamKey[];
   clients: GatewayClient[];
   run: GatewayRun;
+  /** The plans this host can sign into (unset: an older host, API keys only). */
   signins?: SubscriptionProvider[];
   accounts?: GatewayAccount[];
 }
@@ -987,6 +1013,7 @@ export interface GatewayStatus {
   clients_seen: ClientSeen[];
   /** What `GET /v1/models` offers. */
   models: string[];
+  accounts: GatewayAccount[];
 }
 
 /** What `gateway.test` found for one upstream (it never generates). */
@@ -1034,6 +1061,8 @@ export interface Attempt {
   status: number;
   ms: number;
   error?: string;
+  /** A subscription upstream's account it went to. */
+  account?: string;
 }
 
 /** A request in the log; more than one attempt is a failover. */
@@ -1591,6 +1620,14 @@ export type Command =
   /** Newest first: after `after` (the live tail) or before `before` (paging back). */
   | { type: "gateway.log"; after?: number; before?: number; limit: number; errors?: boolean }
   | { type: "gateway.log.body"; seq: number }
+  /** Sign an account of a plan in on the gateway's machine (answers `gateway_signin`); needs a gateway there. */
+  | { type: "gateway.signin.start"; provider: SubscriptionProvider; flow?: SigninFlow }
+  /** A browser sign-in: `sealed` is the pasted address, sealed to the host with `gatewaySigninContext(id)`. */
+  | { type: "gateway.signin.finish"; id: string; sealed: SealedSecret }
+  | { type: "gateway.signin.status"; id: string }
+  | { type: "gateway.signin.cancel"; id: string }
+  /** Signs the account out there (its tokens are deleted). */
+  | { type: "gateway.account.remove"; account: string }
   /**
    * An org's pool (docs/code/bots.md §6.3): only roll's relay sends these (the commands route
    * refuses them with 403); each maps onto one of the proxy's management endpoints.
@@ -1637,7 +1674,7 @@ export interface BotMcp {
 }
 
 /** Queries only answer; they never change state. */
-export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "pool.signin.status"];
+export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "gateway.signin.status", "pool.signin.status"];
 
 export interface CommandRequest {
   /** The idempotency key: retrying with the same id never runs the command twice. */
@@ -2455,6 +2492,7 @@ const upstreamSpecD = obj<UpstreamSpec>({
   allow_private: optional(bool),
   key_ref: optional(str),
   disabled: optional(bool),
+  provider: optional(subscriptionProviderD),
 });
 const routeSpecD = obj<RouteSpec>({ model: str, targets: array(obj<RouteTarget>({ upstream: str, model: optional(str) })) });
 const modelPriceD = obj<ModelPrice>({ model: str, input: int, output: int, cache_read: withDefault(int, () => 0), cache_write: withDefault(int, () => 0) });
@@ -2504,6 +2542,7 @@ const gatewayStatusD = obj<GatewayStatus>({
   upstreams: array(upstreamHealthD),
   clients_seen: vec(obj<ClientSeen>({ client: str, at: int })),
   models: vec(str),
+  accounts: vec(gatewayAccountD),
 });
 const upstreamCheckD = obj<UpstreamCheck>({ upstream: str, ok: bool, ms: withDefault(int, () => 0), models: withDefault(int, () => 0), error: optional(str) });
 const usageByD = literal("model", "machine", "project", "thread", "upstream");
@@ -2521,7 +2560,7 @@ const usageRowD = obj<UsageRow>({
   cost_micros: int,
 });
 const usageReportD = obj<UsageReport>({ by: usageByD, bucket: usageBucketD, from: int, to: int, rows: array(usageRowD), truncated: optional(bool) });
-const attemptD = obj<Attempt>({ upstream: str, model: str, status: int, ms: int, error: optional(str) });
+const attemptD = obj<Attempt>({ upstream: str, model: str, status: int, ms: int, error: optional(str), account: optional(str) });
 export const logEntryD = obj<LogEntry>({
   seq: int,
   at: int,
@@ -2715,6 +2754,11 @@ export const commandD: Decoder<Command> = tagged("type", {
   "gateway.usage": cmd<"gateway.usage">(obj({ from: int, to: int, by: optional(usageByD), bucket: optional(usageBucketD) })),
   "gateway.log": cmd<"gateway.log">(obj({ after: optional(int), before: optional(int), limit: withDefault(int, () => 0), errors: optional(bool) })),
   "gateway.log.body": cmd<"gateway.log.body">(obj({ seq: int })),
+  "gateway.signin.start": cmd<"gateway.signin.start">(obj({ provider: subscriptionProviderD, flow: optional(signinFlowD) })),
+  "gateway.signin.finish": cmd<"gateway.signin.finish">(obj({ id: str, sealed: sealedSecretD })),
+  "gateway.signin.status": cmd<"gateway.signin.status">(obj({ id: str })),
+  "gateway.signin.cancel": cmd<"gateway.signin.cancel">(obj({ id: str })),
+  "gateway.account.remove": cmd<"gateway.account.remove">(obj({ account: str })),
   "pool.setup": cmd<"pool.setup">(obj({ settings: poolSettingsD })),
   "pool.settings": cmd<"pool.settings">(obj({ settings: poolSettingsD })),
   "pool.status": cmd<"pool.status">(obj({})),

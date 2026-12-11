@@ -219,9 +219,9 @@ export function formatHourly(price: SandboxPrice | null | undefined): string {
   return price.running.price_usd > 0 ? `${formatRate(price.running.price_usd)}/h` : "free";
 }
 
-/** What a size's tier means, in a few words. */
+/** What a size's tier means, in a few words: only a dedicated one says anything (never "shared"). */
 export function tierNote(tier: SandboxTier): string {
-  return tier === "vm" ? "dedicated: a machine of its own, Docker runs inside" : "on a shared machine";
+  return tier === "vm" ? "dedicated: a machine of its own, Docker runs inside" : "";
 }
 
 /** What it's charged asleep (stopped or idle), for keeping its disk: `$0.0012/h`, or `null` when nothing. */

@@ -1,7 +1,8 @@
 //! roll's model gateway (docs/code/gateway.md): an HTTP server on one of the owner's machines
 //! that takes the requests their coding agents make (Anthropic Messages, OpenAI Chat
 //! Completions and Responses) and sends them on to the owner's upstreams (Anthropic, OpenAI,
-//! Azure OpenAI, Bedrock, Vertex, OpenRouter, any compatible base URL), translating between the
+//! Azure OpenAI, Bedrock, Vertex, OpenRouter, any compatible base URL, and the owner's own plan
+//! sign-ins: Claude, ChatGPT through Codex, GitHub Copilot, Kimi, xAI, Meta), translating between the
 //! APIs where an upstream speaks another one, failing over between upstreams on errors and
 //! outages, and keeping usage and cost history.
 //!
@@ -9,12 +10,16 @@
 //! management is daemon commands, so there is no management HTTP API to protect), or alone as
 //! `roll gateway serve --config <file>` ([`config`]).
 //!
-//! **What it never does** (docs/code/gateway.md, "Limits"): store, proxy or rotate a
-//! consumer-subscription login (Claude.ai or ChatGPT sign-ins: upstreams take API keys and
-//! cloud credentials only), present one client as another (requests go out as the gateway,
-//! with the client's own headers dropped, never as Claude Code or Codex), or move between keys
-//! of one provider to get around its rate limits (a 429 cools that upstream down and only an
-//! upstream of another provider may take over).
+//! **Subscriptions** ([`subscription`]): the owner's sign-ins live in `gateway.db` (0600) on the
+//! host and nowhere else (never a reply, the relay, a log line, an error or `Debug`). Pooling
+//! them is the owner's call: a subscription upstream's accounts take turns, and one that answered
+//! 429 cools down while the request moves to the next.
+//!
+//! **What it never does** (docs/code/gateway.md, "Limits"): present one client as another
+//! (requests go out as the gateway, `roll-gateway/<version>` with the client's own user agent
+//! after it; no spoofed headers, user agents, device profiles or system prompts), or move
+//! between API keys of one provider to get around its rate limits (a 429 cools that upstream down
+//! and only an upstream of another provider may take over).
 //!
 //! Layout:
 //! - [`wire`]: the three APIs, the translation between them (requests, responses and streams)
@@ -26,7 +31,9 @@
 //!   circuits, cool-downs and session affinity.
 //! - [`net`]: the HTTP client: no redirects, private addresses refused unless allowed.
 //! - [`server`]: the inbound routes, client keys, limits, listeners and the proxy loop.
-//! - [`store`]: `gateway.db`: client keys (hashes), usage roll-ups, the request log.
+//! - [`store`]: `gateway.db`: client keys (hashes), subscription accounts, usage roll-ups, the
+//!   request log.
+//! - [`subscription`]: sign-ins, accounts, renewal and each provider's requests.
 //! - [`price`]: list prices and cost.
 //! - [`config`]: the standalone config file and its hot reload.
 
@@ -37,6 +44,7 @@ pub mod route;
 pub mod server;
 pub mod store;
 pub mod stream;
+pub mod subscription;
 pub mod upstream;
 pub mod wire;
 
@@ -114,6 +122,17 @@ pub(crate) struct Inner {
     /// longer read it), with why: no key is used for them, and none of their provider's either
     /// ([`Gateway::refuse_keys`]).
     pub(crate) refused: Mutex<HashMap<String, String>>,
+    /// Subscription accounts, and the sign-ins in progress.
+    pub(crate) accounts: Arc<subscription::Accounts>,
+    pub(crate) signins: subscription::Signins,
+    /// Where the providers are (their own hosts, or the tests' mock).
+    pub(crate) hosts: Mutex<subscription::oauth::Hosts>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.signins.stop_all();
+    }
 }
 
 impl Gateway {
@@ -134,6 +153,7 @@ impl Gateway {
             .await??
         };
         let store = Arc::new(store);
+        let accounts = Arc::new(subscription::Accounts::load(store.clone())?);
         let retention = Arc::new(AtomicU16::new(GatewaySettings::default().retention_days));
         let (tx, rx) = std::sync::mpsc::sync_channel(RECORD_QUEUE);
         let thread = {
@@ -158,8 +178,13 @@ impl Gateway {
             vertex_token_uri: Mutex::new(None),
             timeouts: Mutex::new((net::FIRST_BYTE_TIMEOUT, net::IDLE_TIMEOUT)),
             refused: Mutex::new(HashMap::new()),
+            accounts,
+            signins: subscription::Signins::default(),
+            hosts: Mutex::new(subscription::oauth::Hosts::default()),
         };
-        Ok(Gateway { inner: Arc::new(inner) })
+        let inner = Arc::new(inner);
+        subscription::spawn_sweep(Arc::downgrade(&inner));
+        Ok(Gateway { inner })
     }
 
     /// Uses `settings` and `keys` (upstream id → key) from the next request on, and listens as
@@ -279,6 +304,7 @@ impl Gateway {
             upstreams,
             clients_seen: seen.into_iter().map(|(client, at)| ClientSeen { client, at }).collect(),
             models: self.offered(&live),
+            accounts: self.accounts(),
         }
     }
 
@@ -302,7 +328,12 @@ impl Gateway {
             async move {
                 let started = Instant::now();
                 let ctx = upstream::Ctx { net: &net, now_ms: now_ms(), vertex_token_uri: token_uri.as_deref() };
-                let result = tokio::time::timeout(Duration::from_secs(30), up.check(&ctx)).await.unwrap_or_else(|_| Err("no answer in 30 s".into()));
+                let result = match up.spec.provider {
+                    // A plan isn't asked anything (a check would spend its limits): it's ready
+                    // when one of its accounts is.
+                    Some(p) if up.spec.kind == agent_proto::UpstreamKind::Subscription => self.check_subscription(p),
+                    _ => tokio::time::timeout(Duration::from_secs(30), up.check(&ctx)).await.unwrap_or_else(|_| Err("no answer in 30 s".into())),
+                };
                 let ms = started.elapsed().as_millis() as u32;
                 match result {
                     Ok(models) => UpstreamCheck { upstream: up.spec.id.clone(), ok: true, ms, models, error: None },
@@ -325,7 +356,7 @@ impl Gateway {
         self.inner.store.log_body(seq)
     }
 
-    /// Stops and deletes `gateway.db`: clients, usage and the log.
+    /// Stops and deletes `gateway.db`: clients, accounts, usage and the log.
     pub async fn wipe(self) -> anyhow::Result<()> {
         self.stop().await;
         let recorder = self.inner.recorder.lock().unwrap().take();

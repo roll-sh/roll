@@ -109,6 +109,19 @@ const ORIGIN = (() => {
   }
 })();
 const elsewhere = new Set();
+// The preview's origin answered 401 or 403 to a flow's document or a fetch since its replay began:
+// it asked to sign in. With a password field shown, what says a failed flow stopped at a sign-in
+// (`signin`: roll says so where the run wasn't signed in, docs/previews.md, "Signed in on every
+// service").
+let authAsked = false;
+listeners.add((m) => {
+  const p = m.params || {};
+  if (m.method !== "Network.responseReceived" || ![401, 403].includes(p.response?.status) || !["Document", "XHR", "Fetch"].includes(p.type)) return;
+  try {
+    if (new URL(p.response.url).origin === ORIGIN) authAsked = true;
+  } catch {}
+});
+const PASSWORD_SHOWN = `[...document.querySelectorAll("input[type=password]")].some((e) => e.getClientRects().length > 0)`;
 listeners.add((m) => {
   const p = m.params || {};
   if (m.method === "Network.requestWillBeSent" && p.type !== "EventSource") {
@@ -1103,7 +1116,10 @@ const tryIt = async (sessionId) => {
     const flow = flowAt && FLOWS[flowAt[1]] && typeof FLOWS[flowAt[1]] === "object" ? FLOWS[flowAt[1]] : null;
     const k = flowAt ? Number(flowAt[2]) : 0;
     const goesOn = !!flow && live?.name === flowAt[1] && (!!live.failed || live.shots === k - 1);
-    if (flow && !goesOn) live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+    if (flow && !goesOn) {
+      live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+      authAsked = false;
+    }
     const from = state || flow;
     const at = from && typeof from.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(from.page) ? from.page : null;
     if (width) await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
@@ -1166,6 +1182,7 @@ const tryIt = async (sessionId) => {
     if (stepFailed) page.step = stepFailed;
     if (stepFailed && stepAt) page.step_at = stepAt;
     if (stepFailed && stepAt && flowAt && live?.failed?.timing) page.timing = true;
+    if (stepFailed && stepAt && flowAt && (authAsked || (await checkIn({ expression: PASSWORD_SHOWN, returnByValue: true }, sessionId).catch(() => null))?.result?.value === true)) page.signin = true;
     if (flowAt && elsewhere.size) page.sent_elsewhere = [...elsewhere];
     if (stepMs != null) page.step_ms = stepMs;
     // The same checks as the first page's, each bounded in time.

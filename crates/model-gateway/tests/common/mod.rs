@@ -124,6 +124,7 @@ pub fn upstream(id: &str, kind: UpstreamKind, base_url: &str) -> UpstreamSpec {
         allow_private: true,
         key_ref: None,
         disabled: false,
+        provider: None,
     }
 }
 

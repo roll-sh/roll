@@ -6,7 +6,7 @@
  */
 
 import { isBusy, isRunning, type MachineId, type Node, type ProjectId, type ProviderId, type Request, type Run, type Thread, type ThreadChange } from "./agents-api";
-import { pendingRequests, runsOf, waitingOnYou, type AgentsData } from "./agents-store";
+import { pendingRequests, runsOf, stranded, waitingOnYou, type AgentsData } from "./agents-store";
 import { colorToken, machineColor, projectColor } from "./agents-identity";
 
 /**
@@ -494,11 +494,12 @@ export interface Rolling {
   requests: Request[];
 }
 
+/** A thread on a machine that went offline is in neither: nothing there moves until it's back. */
 export function rolling(data: AgentsData): Rolling {
   const busy: Thread[] = [];
-  for (const r of data.threads.values()) if (isBusy(r.value.status) && r.value.archived_at === null) busy.push(r.value);
+  for (const r of data.threads.values()) if (isBusy(r.value.status) && r.value.archived_at === null && !stranded(data, r.value.id)) busy.push(r.value);
   busy.sort((a, b) => b.updated_at - a.updated_at);
-  return { busy, requests: pendingRequests(data) };
+  return { busy, requests: pendingRequests(data).filter((q) => !stranded(data, q.thread)) };
 }
 
 /** What a project's card says about it (like T3's project stats): its work, its PRs, its agents. */

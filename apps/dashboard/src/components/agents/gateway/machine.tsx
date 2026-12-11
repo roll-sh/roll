@@ -23,13 +23,13 @@ import { useAgents } from "../use-agents";
 import { GatewayNotice } from "./notice";
 import { hostOfEndpoint, iconBtn, message, RunState, smallBtn, textBtn, useGatewayPlan } from "./shared";
 import { hostProblem } from "@/lib/model-access";
-import { GatewaySetup } from "./wizard";
+import { ModelAccessSetup } from "../model-access";
 
 export const GATEWAY_MACHINE_SETTING: Setting = {
   id: "machine.gateway",
   title: "Model gateway",
   section: "Gateway",
-  description: "roll's model gateway: your machines' model requests go out from this computer to your own API keys.",
+  description: "roll's model gateway: your machines' model requests go out from this computer, on your sign-ins and keys.",
   terms: ["gateway", "proxy", "upstream", "api key", "usage", "cost", "failover"],
 };
 
@@ -50,7 +50,7 @@ function ManageLink() {
 export function GatewayMachineCard({ machine }: { machine: Machine }) {
   const g = useGatewayPlan();
   const [setup, setSetup] = useState(false);
-  const wizard = useKept(setup);
+  const oneClick = useKept(setup);
   const info = machine.info?.settings?.gateway;
   const hosts = g.plan?.host === machine.id || !!info;
   if (g.unavailable || g.plan === undefined) return null;
@@ -74,15 +74,15 @@ export function GatewayMachineCard({ machine }: { machine: Machine }) {
         </SettingRow>
       ) : (
         <SettingRow
-          s={{ ...GATEWAY_MACHINE_SETTING, title: "Set up the gateway on this computer", description: "Your other machines send their model requests through it, to your own API keys. Their requests then go out from here." }}
+          s={{ ...GATEWAY_MACHINE_SETTING, title: "Model access on this computer", description: "Sign in once here, and your other machines reach their models through it. Their requests then go out from this computer." }}
           control={
             <button type="button" disabled={!reachable(machine)} onClick={() => setSetup(true)} className={smallBtn}>
-              Set up…
+              Set up here
             </button>
           }
         />
       )}
-      {wizard.value && <GatewaySetup key={wizard.key} open={wizard.open} onExited={wizard.onExited} machines={g.machines} initialHost={machine.id} onClose={() => (setSetup(false), void g.reload())} onDone={(p) => g.setPlan(p)} />}
+      {oneClick.value && <ModelAccessSetup key={oneClick.key} open={oneClick.open} onExited={oneClick.onExited} host={machine.id} onClose={() => (setSetup(false), void g.reload())} />}
     </SettingsSection>
   );
 }

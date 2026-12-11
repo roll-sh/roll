@@ -13,6 +13,7 @@ import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "@/components/confirm-dialog";
 
 // An admin's enterprise sign-in section brings access' client: it loads when an admin's page shows it.
 const SsoSection = onDemand(() => import("./account-sso").then((m) => m.SsoSection));
@@ -514,7 +515,12 @@ function Passkeys() {
                   Rename
                 </button>
               )}
-              <button onClick={() => accountsApi.removePasskey(p.id).then(load, (e) => setError(errorText(e)))} className={`${btn} text-danger`}>
+              <button
+                onClick={async () => {
+                  if (await confirmAction(`Remove the passkey ${p.name}? It can't sign you in any more.`)) accountsApi.removePasskey(p.id).then(load, (e) => setError(errorText(e)));
+                }}
+                className={`${btn} text-danger`}
+              >
                 Remove
               </button>
             </div>
@@ -612,7 +618,12 @@ function SshKeys() {
                   Prove
                 </button>
               )}
-              <button onClick={() => accountsApi.removeSshKey(k.id).then(load, (e) => setError(errorText(e)))} className={`${btn} text-danger`}>
+              <button
+                onClick={async () => {
+                  if (await confirmAction(`Remove the SSH key ${k.name}? git over SSH stops accepting it.`)) accountsApi.removeSshKey(k.id).then(load, (e) => setError(errorText(e)));
+                }}
+                className={`${btn} text-danger`}
+              >
                 Remove
               </button>
             </div>
@@ -1249,13 +1260,25 @@ function Users({ me }: { me: string }) {
                 <button onClick={() => setOpen(open === u.id ? null : u.id)} aria-expanded={open === u.id} className={btn}>
                   Security log
                 </button>
-                <button onClick={() => act(accountsApi.updateUser(u.id, { admin: !u.admin }))} className={btn}>
+                <button
+                  onClick={async () => {
+                    if (u.admin || (await confirmAction(`Make ${u.name || u.handle} an admin? They manage roll: people, tokens and every product.`, { action: "Make admin" })))
+                      act(accountsApi.updateUser(u.id, { admin: !u.admin }));
+                  }}
+                  className={btn}
+                >
                   {u.admin ? "Remove admin" : "Make admin"}
                 </button>
                 <button onClick={() => act(accountsApi.signOutUser(u.id))} className={btn}>
                   Sign out
                 </button>
-                <button onClick={() => act(accountsApi.updateUser(u.id, { disabled: !u.disabled }))} className={`${btn} ${u.disabled ? "" : "text-danger"}`}>
+                <button
+                  onClick={async () => {
+                    if (u.disabled || (await confirmAction(`Turn off ${u.name || u.handle}? They're signed out everywhere and their roll code tokens are revoked; turning them on again gives none of those back.`, { action: "Turn off", word: u.handle })))
+                      act(accountsApi.updateUser(u.id, { disabled: !u.disabled }));
+                  }}
+                  className={`${btn} ${u.disabled ? "" : "text-danger"}`}
+                >
                   {u.disabled ? "Turn on" : "Turn off"}
                 </button>
               </>

@@ -1,6 +1,6 @@
 import { Check, Copy, Plus, RefreshCw, Send } from "lucide-react";
 import { copySecret } from "@/lib/clipboard";
-import { useDeferredValue, useEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import { FOLDER_PATH, offered, SECRET_KEY, type Action, type NewSync, type Sync, type SyncKind, type SyncPreview } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, label, primary, Section, Teach, useLoad } from "./ui";
@@ -295,6 +295,7 @@ function SigningSecret({ id, secret, onDone }: { id: string; secret: string; onD
 
 function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreate: (s: NewSync) => Promise<void>; onCancel: () => void }) {
   const { standard, previews, api } = useSecrets();
+  const errId = useId();
   const envs = [...standard, ...previews];
   const [kindName, setKindName] = useState(kinds[0]?.kind ?? "");
   const [target, setTarget] = useState<Record<string, string>>({});
@@ -404,7 +405,8 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
         </label>
         <label>
           <span className={label}>Folder</span>
-          <input value={path} onChange={(e) => setPath(e.target.value)} className={`${field} font-mono`} aria-invalid={!FOLDER_PATH.test(path)} />
+          <input value={path} onChange={(e) => setPath(e.target.value)} className={`${field} font-mono`} aria-invalid={!FOLDER_PATH.test(path)} aria-describedby={FOLDER_PATH.test(path) ? undefined : `${errId}-path`} />
+          {!FOLDER_PATH.test(path) && <span id={`${errId}-path`} className="mt-1 block text-[11.5px] text-danger">A path is / or /folder/…</span>}
         </label>
       </div>
       {kind && kind.fields.length > 0 && (
@@ -424,22 +426,24 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
       {cert ? (
         <label className="block">
           <span className={label}>Key linked to the certificate</span>
-          <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="TLS_CERT" className={`${field} font-mono`} aria-invalid={badKeys.length > 0 || (keys !== "" && !keysOk)} />
+          <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="TLS_CERT" className={`${field} font-mono`} aria-invalid={badKeys.length > 0 || (keys !== "" && !keysOk)} aria-describedby={badKeys.length > 0 || keyList.length > 1 ? `${errId}-keys` : undefined} />
           <span className="mt-1 block text-[11.5px] text-muted">One key of this folder linked managed to a project CA. Its certificate, private key and chain go out on issue and on every rotation, replacing the same certificate at the target.</span>
         </label>
       ) : (
         <div className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
           <label>
             <span className={label}>Keys (empty for all)</span>
-            <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="DATABASE_URL, STRIPE_KEY" className={`${field} font-mono`} aria-invalid={badKeys.length > 0} />
+            <input value={keys} onChange={(e) => setKeys(e.target.value)} placeholder="DATABASE_URL, STRIPE_KEY" className={`${field} font-mono`} aria-invalid={badKeys.length > 0} aria-describedby={badKeys.length > 0 ? `${errId}-keys` : undefined} />
           </label>
           <label>
             <span className={label}>Prefix at the target (optional)</span>
-            <input value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="APP_" className={`${field} font-mono`} aria-invalid={!prefixOk} />
+            <input value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="APP_" className={`${field} font-mono`} aria-invalid={!prefixOk} aria-describedby={prefixOk ? undefined : `${errId}-prefix`} />
+            {!prefixOk && <span id={`${errId}-prefix`} className="mt-1 block text-[11.5px] text-danger">Up to 64 letters, digits and _.</span>}
           </label>
           <label>
             <span className={label}>Name template (optional)</span>
-            <input value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="{{ENVIRONMENT}}__{{key}}" className={`${field} font-mono`} aria-invalid={!templateOk} />
+            <input value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="{{ENVIRONMENT}}__{{key}}" className={`${field} font-mono`} aria-invalid={!templateOk} aria-describedby={templateOk ? undefined : `${errId}-template`} />
+            {!templateOk && <span id={`${errId}-template`} className="mt-1 block text-[11.5px] text-danger">{"{{key}} once, in at most 128 characters."}</span>}
           </label>
           <label className="flex items-center gap-2 self-end pb-1.5 text-[12.5px]">
             <input type="checkbox" checked={keepRemoved} onChange={(e) => setKeepRemoved(e.target.checked)} />
@@ -452,8 +456,8 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
           You can&apos;t make a sync from {env} <span className="font-mono">{path}</span>: it takes {kindName === "search-inference" ? "reveal" : "admin"} in that folder.
         </p>
       )}
-      {badKeys.length > 0 && <p className="text-[11.5px] text-danger">Not a key: {badKeys.join(", ")}</p>}
-      {cert && badKeys.length === 0 && keyList.length > 1 && <p className="text-[11.5px] text-danger">One key only: a certificate sync pushes one certificate.</p>}
+      {badKeys.length > 0 && <p id={`${errId}-keys`} className="text-[11.5px] text-danger">Not a key: {badKeys.join(", ")}</p>}
+      {cert && badKeys.length === 0 && keyList.length > 1 && <p id={`${errId}-keys`} className="text-[11.5px] text-danger">One key only: a certificate sync pushes one certificate.</p>}
       {preview && (
         <div className="rounded-lg border border-line-2 bg-panel-2 px-3 py-2 text-[12px]" role="status">
           {typeof preview === "string" ? (

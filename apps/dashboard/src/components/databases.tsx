@@ -1,3 +1,4 @@
+import { showNotice } from "@/lib/notice";
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, GitBranch, Moon, Play, Plus, Power, Trash2 } from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
@@ -22,6 +23,8 @@ import { formatTime, fromLocalInput, toLocalInput } from "./redis/shared";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 import { usePollLoop } from "@/lib/use-poll-loop";
+import { useDraft } from "@/lib/drafts";
+import { destructive, redactSql, toCsv } from "@/lib/sql-console";
 
 const POLL_MS = 2500;
 
@@ -56,7 +59,6 @@ export function Databases() {
   const [branchId, setBranchId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
   const project = projects?.find((p) => p.id === projectId) ?? projects?.[0] ?? null;
@@ -92,14 +94,15 @@ export function Databases() {
   const [deleting, setDeleting] = useState(false);
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
-    setError(null);
     setState("deploying");
     try {
       await fn();
       play([["success", 1400]]);
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // Said where the person is (the notice at the window's foot), not in a banner at the top
+      // of a long page: Restore, Delete branch and Delete topic are far below it.
+      showNotice({ text: e instanceof Error ? e.message : String(e), error: true });
       play([["error", 1600]]);
     } finally {
       setBusy(null);
@@ -129,11 +132,6 @@ export function Databases() {
         )}
       </div>
 
-      {error && (
-        <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
-          {error}
-        </p>
-      )}
 
       {creating && health && (
         <CreateDatabase
@@ -197,7 +195,7 @@ export function Databases() {
             {branch && (
               <div className="mt-4 grid gap-4 lg:grid-cols-5">
                 <SqlConsole key={branch.id} branch={branch} />
-                <BranchSettings key={`s-${branch.id}`} project={project} branch={branch} busy={busy} run={run} />
+                <BranchSettings key={`s-${branch.id}`} project={project} branch={branch} busy={busy} run={run} cuHour={usage?.pricing.usd_per_cu_hour ?? null} />
               </div>
             )}
 
@@ -317,10 +315,10 @@ function UsageStats({ project, usage }: { project: Project; usage: Usage | null 
     {
       label: "Storage",
       value: usage ? formatBytes(usage.storage.current_bytes) : "—",
-      hint: usage ? `${formatUsd(usage.pricing.usd_per_gb_month)}/GB-mo on gp3` : " ",
+      hint: usage ? `${formatUsd(usage.pricing.usd_per_gb_month)} per GB-month` : " ",
     },
     {
-      label: "AWS cost · projected / mo",
+      label: "Cost · projected this month",
       value: usage ? formatUsd(usage.projected_month_usd) : "—",
       hint:
         savings != null ? `${Math.round(savings * 100)}% below always-on (${formatUsd(usage!.always_on_month_usd)})` : " ",
@@ -363,7 +361,7 @@ function UsageChart({ usage }: { usage: Usage | null }) {
       </div>
       <p className="border-t border-line px-5 py-3 text-[12px] text-subtle">
         {usage
-          ? `${formatUsd(usage.pricing.usd_per_cu_hour)} per CU-hour · Graviton on-demand, 1 CU = 1 vCPU + 4 GiB`
+          ? `${formatUsd(usage.pricing.usd_per_cu_hour)} per CU-hour, while it runs · 1 CU = 1 vCPU + 4 GiB`
           : " "}
       </p>
     </section>
@@ -509,11 +507,14 @@ function BranchSettings({
   branch,
   busy,
   run,
+  cuHour,
 }: {
   project: Project;
   branch: Branch;
   busy: string | null;
   run: (key: string, fn: () => Promise<unknown>) => Promise<void>;
+  /** The server's price of a CU-hour (its config), once usage is read. */
+  cuHour: number | null;
 }) {
   const ep = branch.endpoint;
   const { copied, copy } = useCopy();
@@ -601,7 +602,8 @@ function BranchSettings({
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-subtle">
-              up to {formatUsd(max * 730 * 0.0408)}/mo at max, {suspend === 0 ? "always on" : "$0 while idle"}
+              {cuHour != null ? `up to ${formatUsd(max * 730 * cuHour)}/mo at max, ` : ""}
+              {suspend === 0 ? "always on" : "$0 while idle"}
             </span>
             <button
               disabled={!dirty || busy !== null}
@@ -745,9 +747,30 @@ const EXAMPLES = [
   "select pg_size_pretty(pg_database_size(current_database()));",
 ];
 
+const HISTORY_MAX = 20;
+const historyKey = (project: string) => `roll.sql.history.${project}`;
+
 function SqlConsole({ branch }: { branch: Branch }) {
   const { setState, play } = useMarkActions();
-  const [sql, setSql] = useState(EXAMPLES[0]);
+  // What's typed outlives a visit elsewhere and a branch switch (lib/drafts.ts), per project.
+  const [sql, setSql] = useDraft(`sql:${branch.project_id}`, () => EXAMPLES[0]);
+  // What ran here before, newest first, per project in this browser: never a password (redactSql).
+  const [history, setHistory] = useState<string[]>([]);
+  useEffect(() => {
+    try {
+      const h = JSON.parse(localStorage.getItem(historyKey(branch.project_id)) ?? "[]");
+      if (Array.isArray(h)) setHistory(h.filter((x): x is string => typeof x === "string").slice(0, HISTORY_MAX));
+    } catch {}
+  }, [branch.project_id]);
+  const remember = (text: string) =>
+    setHistory((h) => {
+      const t = redactSql(text.trim());
+      const next = [t, ...h.filter((x) => x !== t)].slice(0, HISTORY_MAX);
+      try {
+        localStorage.setItem(historyKey(branch.project_id), JSON.stringify(next));
+      } catch {}
+      return next;
+    });
   const [running, setRunning] = useState(false);
   const [out, setOut] = useState<QueryOutput | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -756,6 +779,11 @@ function SqlConsole({ branch }: { branch: Branch }) {
 
   const exec = async () => {
     if (!ep || running || !sql.trim()) return;
+    // What can't be taken back asks first (Supabase's SQL editor): a drop, a truncate, a delete or
+    // update of every row.
+    const harm = destructive(sql);
+    if (harm.length && !(await confirmAction(`Run it? This query ${harm.join(", ")} on ${branch.name}, and it can't be undone (a restore point can bring the branch back).`, { action: "Run", danger: true }))) return;
+    remember(sql);
     setRunning(true);
     setErr(null);
     setState("thinking");
@@ -777,7 +805,25 @@ function SqlConsole({ branch }: { branch: Branch }) {
     <section className="flex min-w-0 flex-col rounded-2xl border border-line bg-panel lg:col-span-3">
       <div className="flex items-center justify-between border-b border-line px-5 py-4">
         <h2 className="text-[15px] font-medium">SQL</h2>
-        <div className="flex gap-1">
+        <div className="flex items-center gap-1">
+          {history.length > 0 && (
+            <select
+              aria-label="Run before"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) setSql(e.target.value);
+                ref.current?.focus();
+              }}
+              className="h-6 max-w-40 rounded border border-line bg-panel px-1 font-mono text-[11px] text-subtle outline-none hover:text-fg"
+            >
+              <option value="">History</option>
+              {history.map((h) => (
+                <option key={h} value={h}>
+                  {h.replace(/\s+/g, " ").slice(0, 80)}
+                </option>
+              ))}
+            </select>
+          )}
           {EXAMPLES.slice(1).map((e, i) => (
             <button key={e} onClick={() => setSql(e)} className="inline-flex min-h-6 items-center rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
               {["tables", "size"][i]}
@@ -853,6 +899,25 @@ function SqlConsole({ branch }: { branch: Branch }) {
                 </table>
               </div>
             ) : null}
+            {last && last.rows.length > 0 && (
+              <div className="flex items-center justify-end border-t border-line px-5 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Every row the query answered, not only those shown.
+                    const url = URL.createObjectURL(new Blob([toCsv(last.columns, last.rows)], { type: "text/csv" }));
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `${branch.name}-query.csv`;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                  className="text-[11.5px] text-subtle hover:text-fg"
+                >
+                  Download {last.rows.length.toLocaleString()} {last.rows.length === 1 ? "row" : "rows"} as CSV
+                </button>
+              </div>
+            )}
             {last && last.rows.length > SHOWN_ROWS && (
               <p className="border-t border-line px-5 py-2 text-[11px] text-muted">
                 Showing the first {SHOWN_ROWS} of {last.rows.length.toLocaleString()} rows: add a <span className="font-mono">limit</span> or a <span className="font-mono">where</span> to see others.

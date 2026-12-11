@@ -1,5 +1,6 @@
 import { Check, ChevronRight, LoaderCircle, Plus } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { appsApi, parseEnv, SERVICE_NAME, type Plan, type Quote, type RootCandidate, type Service, type ServiceType, type Source } from "@/lib/apps-api";
 import { codeApi, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -66,31 +67,36 @@ export function NewServiceSheet({
   /** A file's services made (already on the canvas). */
   onImported: (made: Service[]) => void;
 }) {
-  const [view, setView] = useState<View>(preset?.repo ? "set" : "pick");
-  const [from, setFrom] = useState<From>("repo");
+  // What's typed is kept for the tab's life (closing the sheet by accident loses nothing), per
+  // project and per card it was asked from; a made service forgets it. A registry password never.
+  const draftAt = `new-service:${project.id}:${preset?.repo ?? ""}:${(preset?.links ?? []).join(",")}:`;
+  const draft = (k: string) => draftAt + k;
+  const errId = useId();
+  const [view, setView] = useDraft<View>(draft("view"), () => preset?.repo ? "set" : "pick");
+  const [from, setFrom] = useDraft<From>(draft("from"), () => "repo");
   const install = useInstallLine();
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [reposError, setReposError] = useState<string | null>(null);
-  const [repo, setRepo] = useState(preset?.repo ?? "");
+  const [repo, setRepo] = useDraft(draft("repo"), () => preset?.repo ?? "");
   // Any Git URL instead (GitHub, GitLab…): no app to install, no mirror.
-  const [gitUrl, setGitUrl] = useState("");
-  const [gitBranch, setGitBranch] = useState("");
+  const [gitUrl, setGitUrl] = useDraft(draft("gitUrl"), () => "");
+  const [gitBranch, setGitBranch] = useDraft(draft("gitBranch"), () => "");
   // A roll code repo's branch to follow (Vercel's, Render's import): its default when empty.
-  const [repoBranch, setRepoBranch] = useState("");
-  const [migrate, setMigrate] = useState(true);
-  const [root, setRoot] = useState("");
+  const [repoBranch, setRepoBranch] = useDraft(draft("repoBranch"), () => "");
+  const [migrate, setMigrate] = useDraft(draft("migrate"), () => true);
+  const [root, setRoot] = useDraft(draft("root"), () => "");
   // A monorepo's folders picked at once (Railway's monorepo import): one service each.
-  const [pickedRoots, setPickedRoots] = useState<string[]>([]);
-  const [image, setImage] = useState("");
-  const [regUser, setRegUser] = useState("");
+  const [pickedRoots, setPickedRoots] = useDraft<string[]>(draft("pickedRoots"), () => []);
+  const [image, setImage] = useDraft(draft("image"), () => "");
+  const [regUser, setRegUser] = useDraft(draft("regUser"), () => "");
   const [regPassword, setRegPassword] = useState("");
   // Bumped at each edit of the token, so a new one asks for the plan again (never the token itself in a key).
   const [loginRev, setLoginRev] = useState(0);
-  const [name, setName] = useState("");
-  const [named, setNamed] = useState(false);
-  const [port, setPort] = useState("");
-  const [health, setHealth] = useState("");
-  const [kind, setKind] = useState<ServiceType>("web");
+  const [name, setName] = useDraft(draft("name"), () => "");
+  const [named, setNamed] = useDraft(draft("named"), () => false);
+  const [port, setPort] = useDraft(draft("port"), () => "");
+  const [health, setHealth] = useDraft(draft("health"), () => "");
+  const [kind, setKind] = useDraft<ServiceType>(draft("kind"), () => "web");
   // What it costs at most with roll's defaults, said before it's made.
   const [quote, setQuote] = useState<Quote | null>(null);
   useEffect(() => {
@@ -104,8 +110,8 @@ export function NewServiceSheet({
       live = false;
     };
   }, [kind]);
-  const [schedule, setSchedule] = useState("");
-  const [env, setEnv] = useState("");
+  const [schedule, setSchedule] = useDraft(draft("schedule"), () => "");
+  const [env, setEnv] = useDraft(draft("env"), () => "");
   // What's folded away: its settings, its variables, a private source's login.
   const [open, setOpen] = useState<Set<"settings" | "variables" | "login">>(new Set());
   const fold = (k: "settings" | "variables" | "login", to?: boolean) =>
@@ -121,7 +127,7 @@ export function NewServiceSheet({
     () => project.resources.filter((r) => LINKABLE[r.kind]).map((r) => ws.inventory.get(resourceKey(r))).filter((v): v is ResourceView => !!v && v.state !== "missing"),
     [project.resources, ws.inventory],
   );
-  const [links, setLinks] = useState<Set<string>>(() => new Set(preset?.links));
+  const [links, setLinks] = useDraft<Set<string>>(draft("links"), () => new Set(preset?.links));
   // Asked for from a database's card: said before the code is picked.
   const starts = (preset?.links ?? []).map((k) => ws.inventory.get(k)?.name).filter(Boolean).join(", ");
   // New databases, made just before the service; those already made (a retry links them).
@@ -344,10 +350,12 @@ export function NewServiceSheet({
             throw e;
           }
         }
+        forgetDrafts(draftAt);
         onCreated(made[made.length - 1]!);
         return;
       }
       const s = await appsApi.create({ ...common, ...(run ? { run } : {}), name, source, ...spot });
+      forgetDrafts(draftAt);
       onCreated(s);
     } catch (e) {
       setError(message(e));
@@ -404,7 +412,7 @@ export function NewServiceSheet({
           <>
             <Back title="A folder from this computer" onBack={() => setView("pick")} />
             <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
-              <FolderDeploy env="production" make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...spot })} onDeployed={(_, s) => s && onCreated(s)} />
+              <FolderDeploy env="production" make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...spot })} onDeployed={(_, s) => s && (forgetDrafts(draftAt), onCreated(s))} />
               <Label>Or from the app&apos;s directory, in a terminal</Label>
               <CopyField shown={`roll up --project ${shellQuote(project.name)}`} value={`roll up --project ${shellQuote(project.name)}`} />
               <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
@@ -443,8 +451,8 @@ export function NewServiceSheet({
                   <Label>
                     Git URL <span className="font-normal">any host, no app to install</span>
                   </Label>
-                  <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={`${field} ${gitOk ? "" : "border-danger/60"}`} spellCheck={false} aria-invalid={!gitOk} aria-label="Git URL" />
-                  {!gitOk && <p className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
+                  <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={`${field} ${gitOk ? "" : "border-danger/60"}`} spellCheck={false} aria-invalid={!gitOk} aria-describedby={gitOk ? undefined : `${errId}-git`} aria-label="Git URL" />
+                  {!gitOk && <p id={`${errId}-git`} className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
                 </>
               )}
               {code && gitOk && (
@@ -508,9 +516,11 @@ export function NewServiceSheet({
                       }}
                       aria-label="Name"
                       aria-invalid={!!name && !SERVICE_NAME.test(name)}
+                      aria-describedby={name && !SERVICE_NAME.test(name) ? `${errId}-name` : undefined}
                       className={`${field} ${name && !SERVICE_NAME.test(name) ? "border-danger/60" : ""}`}
                       spellCheck={false}
                     />
+                    {name && !SERVICE_NAME.test(name) && <p id={`${errId}-name`} className="mt-1.5 text-[11.5px] text-danger">1–32 characters of a-z, 0-9 and -, not starting or ending with -.</p>}
                   </div>
                 )}
                 {code && (
@@ -667,10 +677,11 @@ export function NewServiceSheet({
                     spellCheck={false}
                     aria-label="Variables"
                     aria-invalid={parsed.errors.length > 0}
+                    aria-describedby={parsed.errors.length > 0 ? "new-service-vars-error" : undefined}
                     className={`${field} h-auto resize-y py-1.5 ${parsed.errors.length ? "border-danger/60" : ""}`}
                   />
                   <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">KEY=value lines, a .env pasted as is. They&apos;re in the first deploy.</p>
-                  {parsed.errors.length > 0 && <p className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
+                  {parsed.errors.length > 0 && <p id="new-service-vars-error" className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
                 </Fold>
                 {from !== "repo" && (
                   <Fold

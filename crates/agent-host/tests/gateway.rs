@@ -98,6 +98,7 @@ fn settings(upstream: &str, port: u16) -> GatewaySettings {
             allow_private: true,
             key_ref: None,
             disabled: false,
+            provider: None,
         }],
         ..GatewaySettings::default()
     }
@@ -385,4 +386,67 @@ async fn members_fall_back_when_the_gateway_is_down_and_name_their_threads() {
     let env = env_of(&claude.session(2).await);
     assert_eq!(var(&env, "ANTHROPIC_BASE_URL"), Some(dead.as_str()));
     assert!(var(&env, "ANTHROPIC_CUSTOM_HEADERS").is_some());
+}
+
+/// A Claude sign-in stand-in: its token endpoint answers a code with tokens.
+async fn mock_claude_oauth() -> String {
+    let app = axum::Router::new().route(
+        "/v1/oauth/token",
+        axum::routing::post(|body: axum::Json<Value>| async move {
+            if body.0["code"] == "the-code" {
+                axum::Json(json!({ "access_token": "at-host-1", "refresh_token": "rt-host-1", "expires_in": 3600, "account": { "uuid": "u-1", "email_address": "ada@example.com" } }))
+            } else {
+                axum::Json(json!({ "error": "invalid_grant" }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Subscriptions on the host: `gateway.signin.*` needs a gateway here; a browser sign-in's pasted
+/// address opens only with that sign-in's context; the account shows in `hello` and
+/// `gateway.status` (never a token) and adds its provider's upstream; `gateway.account.remove`
+/// signs it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_signs_subscription_accounts_in() {
+    let (upstream, _) = mock_anthropic().await;
+    let oauth = mock_claude_oauth().await;
+    let home = tempfile::tempdir().unwrap();
+    let host = open(home.path(), vec![FakeProvider::new("claude")]).await;
+    let seal_key = host.info().await.seal_key.unwrap();
+    let start = Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None };
+    assert!(matches!(run(&host, start.clone()).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })), "no gateway here yet");
+
+    assert_eq!(run(&host, Command::GatewayConfigure { settings: Box::new(settings(&upstream, free_port().await)) }).await, Reply::Ok);
+    host.hosted_gateway_for_tests().unwrap().set_provider_base_for_tests(Some(oauth));
+    let Reply::GatewaySignin(s) = run(&host, start).await else { panic!("no sign-in") };
+    assert_eq!(s.flow, SigninFlow::Browser);
+    let state = url::Url::parse(&s.url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let pasted = format!("the-code#{state}");
+
+    let wrong = agent_host::endpoints::seal_with(&seal_key, &agent_host::gateway::upstream_key_context("anthropic"), &pasted).unwrap();
+    let r = run(&host, Command::GatewaySigninFinish { id: s.id.clone(), sealed: wrong }).await;
+    assert!(matches!(r, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "only this sign-in's box opens: {r:?}");
+    let sealed = agent_host::endpoints::seal_with(&seal_key, &agent_host::gateway::signin_context(&s.id), &pasted).unwrap();
+    let Reply::GatewaySigninStatus(done) = run(&host, Command::GatewaySigninFinish { id: s.id.clone(), sealed }).await else { panic!("no status") };
+    assert_eq!(done.state, SigninState::Done, "{done:?}");
+    let Reply::GatewaySigninStatus(again) = run(&host, Command::GatewaySigninStatus { id: s.id.clone() }).await else { panic!("no status") };
+    assert_eq!(again.account, done.account);
+
+    let g = wait_gateway(&host, "the account and its upstream", |g| g.accounts.len() == 1 && g.settings.upstream("claude-subscription").is_some()).await;
+    assert_eq!(g.accounts[0].email.as_deref(), Some("ada@example.com"));
+    assert!(g.signins.contains(&SubscriptionProvider::Codex));
+    let Reply::GatewayStatus(status) = run(&host, Command::GatewayStatus {}).await else { panic!("no status") };
+    assert_eq!(status.accounts.len(), 1);
+    let shown = format!("{}{}", serde_json::to_string(&host.info().await).unwrap(), serde_json::to_string(&status).unwrap());
+    assert!(!shown.contains("at-host-1") && !shown.contains("rt-host-1"), "no token leaves the host");
+
+    assert!(matches!(run(&host, Command::GatewaySigninCancel { id: "gws_nope".into() }).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })));
+    let account = g.accounts[0].id.clone();
+    assert_eq!(run(&host, Command::GatewayAccountRemove { account: account.clone() }).await, Reply::Ok);
+    wait_gateway(&host, "signed out", |g| g.accounts.is_empty()).await;
+    assert!(matches!(run(&host, Command::GatewayAccountRemove { account }).await, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })));
 }

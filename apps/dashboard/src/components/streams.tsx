@@ -1,3 +1,5 @@
+import { showNotice } from "@/lib/notice";
+import { useCopy } from "./ui";
 import { DotField, HorizonMark } from "@roll/brand";
 import { useTitle } from "@/lib/use-title";
 import { Check, Copy, KeyRound, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
@@ -22,7 +24,6 @@ import { AppShell } from "./app-shell";
 import { Connecting, Offline as SharedOffline, pressable, StaleNote, AdminsOnly, adminsOnly } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
-import { copyPlain } from "@/lib/clipboard";
 import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
@@ -37,15 +38,7 @@ const input =
 
 type Run = (key: string, fn: () => Promise<unknown>) => Promise<void>;
 
-function useCopy() {
-  const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    copyPlain(text).catch(() => {});
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
-  return { copied, copy };
-}
+// Copies through the shell's one hook: "Copied" only once it was (a topic's secret is shown once).
 
 function rate(bytesPerS: number | null) {
   return bytesPerS == null ? "—" : `${formatBytes(bytesPerS)}/s`;
@@ -104,7 +97,6 @@ export function Streams() {
   const [topicName, setTopicName] = useState<string | null>(null);
   const [usage, setUsage] = useState<StreamUsage | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [secret, setSecret] = useState<Connect | null>(null);
 
@@ -147,14 +139,15 @@ export function Streams() {
   /** Run a control-plane action with the logo reflecting progress. */
   const run: Run = async (key, fn) => {
     setBusy(key);
-    setError(null);
     setState("deploying");
     try {
       await fn();
       play([["success", 1400]]);
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // Said where the person is (the notice at the window's foot), not in a banner at the top
+      // of a long page: Restore, Delete branch and Delete topic are far below it.
+      showNotice({ text: e instanceof Error ? e.message : String(e), error: true });
       play([["error", 1600]]);
     } finally {
       setBusy(null);
@@ -184,9 +177,6 @@ export function Streams() {
         )}
       </div>
 
-      {error && (
-        <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>
-      )}
 
       {creating && (
         <CreateStream
@@ -375,13 +365,13 @@ function Stats({ stream, throughput, usage }: { stream: StreamInfo; throughput: 
       hint: `${stream.partitions} partition${stream.partitions === 1 ? "" : "s"}`,
     },
     {
-      label: "AWS cost · projected / mo",
+      label: "Cost · projected a month",
       value: est ? formatUsd(est.monthly_usd.total) : "—",
       hint: !est
         ? " "
         : est.monthly_usd.total > 0 && savings != null
-          ? `${Math.round(savings * 100)}% below MSK (${formatUsd(est.msk_monthly_usd.total)})`
-          : `vs ${formatUsd(est.msk_monthly_usd.total)} on MSK`,
+          ? `${Math.round(savings * 100)}% less than Amazon MSK (${formatUsd(est.msk_monthly_usd.total)})`
+          : `vs ${formatUsd(est.msk_monthly_usd.total)} on Amazon MSK`,
       accent: true,
     },
   ];

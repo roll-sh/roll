@@ -1,5 +1,5 @@
 import { Pencil, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { appsApi, type PrivateNetwork } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { Field, Segmented } from "../redis/shared";
@@ -161,6 +161,7 @@ function Status({ status }: { status: string }) {
  * `roll://` reference to its config is ever here; the config stays in roll secrets.
  */
 export function PrivateNetworkPanel({ service, env, changed, runner }: { service: string; env: string; /** Moves when the environment does (a deploy, its state): the peer's status is read again. */ changed?: string; runner: Runner }) {
+  const fixId = useId();
   // undefined: not read yet; null: none set.
   const [net, setNet] = useState<PrivateNetwork | null | undefined>(undefined);
   const [failed, setFailed] = useState<string | null>(null);
@@ -299,6 +300,7 @@ export function PrivateNetworkPanel({ service, env, changed, runner }: { service
                   spellCheck={false}
                   autoComplete="off"
                   aria-invalid={!!secretWrong || dropped}
+                  aria-describedby={[dropped && `${fixId}-dropped`, secretWrong && `${fixId}-secret`].filter(Boolean).join(" ") || undefined}
                   className={`${input} w-full font-mono text-[12px] ${secretWrong || dropped ? "border-danger/60" : ""}`}
                 />
               </Field>
@@ -310,6 +312,7 @@ export function PrivateNetworkPanel({ service, env, changed, runner }: { service
                     placeholder="https://headscale.acme.corp"
                     spellCheck={false}
                     aria-invalid={loginWrong}
+                    aria-describedby={loginWrong ? `${fixId}-login` : undefined}
                     className={`${input} w-full font-mono text-[12px] ${loginWrong ? "border-danger/60" : ""}`}
                   />
                 </Field>
@@ -323,20 +326,21 @@ export function PrivateNetworkPanel({ service, env, changed, runner }: { service
                 placeholder={kind === "tailscale" ? "api.acme.corp=api.tail1234.ts.net:443" : "db.acme.corp=10.0.3.4:5432"}
                 spellCheck={false}
                 aria-invalid={parsed.problems.length > 0}
+                aria-describedby={parsed.problems.map((_, n) => `${fixId}-route-${n}`).join(" ") || undefined}
                 className={`${input} w-full resize-y py-1.5 font-mono text-[12px] ${parsed.problems.length ? "border-danger/60" : ""}`}
               />
             </Field>
             {(dropped || secretWrong || loginWrong || parsed.problems.length > 0) && (
               <ul className="space-y-0.5 text-[12px] text-danger" aria-label="What to fix">
                 {dropped && (
-                  <li>
+                  <li id={`${fixId}-dropped`}>
                     That isn't a reference, so it wasn't kept: put the {kind === "tailscale" ? "auth key" : "config"} in roll secrets and name it here (roll://{env}/KEY), never the value itself.
                   </li>
                 )}
-                {secretWrong && <li>{secretWrong}</li>}
-                {loginWrong && <li>The control server is an http(s) URL, one line.</li>}
-                {parsed.problems.map((p) => (
-                  <li key={p}>{p}</li>
+                {secretWrong && <li id={`${fixId}-secret`}>{secretWrong}</li>}
+                {loginWrong && <li id={`${fixId}-login`}>The control server is an http(s) URL, one line.</li>}
+                {parsed.problems.map((p, n) => (
+                  <li key={p} id={`${fixId}-route-${n}`}>{p}</li>
                 ))}
               </ul>
             )}

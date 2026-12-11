@@ -30,6 +30,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
   const [error, setError] = useState<string | null>(null);
   const { copied, copy } = useCopy();
   const box = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const delegated = [...client.data.threads.values()].some((r) => r.value.lineage?.parent === thread.id && r.value.lineage.relation === "subagent");
 
   useEffect(() => {
@@ -40,7 +41,10 @@ export function ShareButton({ thread }: { thread: Thread }) {
     const esc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        // Escape from inside gives the keyboard back to the Share button (the panel goes).
+        const inside = !!box.current?.contains(document.activeElement);
         setOpen(false);
+        if (inside) trigger.current?.focus();
       }
     };
     document.addEventListener("pointerdown", away);
@@ -87,6 +91,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
   return (
     <div ref={box} className="relative" data-nodrag>
       <button
+        ref={trigger}
         onClick={() => {
           setOpen((o) => !o);
           setMade(null);

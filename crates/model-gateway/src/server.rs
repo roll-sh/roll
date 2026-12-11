@@ -37,6 +37,13 @@
 //! upstream: a failure after it ends the client's stream with an error event, never a
 //! switch.
 //!
+//! **Subscriptions.** A subscription upstream is tried account by account
+//! ([`crate::subscription`]): the session's own first, then by turns. An account that answers
+//! 429 cools down and the next one is tried; one that answers 401/403 is renewed before its next
+//! use and the next one is tried; anything else (an outage, 5xx, 404) moves on to the next
+//! upstream as for a key. Only when every account is cooling does the upstream itself cool down.
+//! Codex's backend only streams: a client that didn't ask for a stream gets its last response.
+//!
 //! **Pass-through.** When the upstream speaks the client's API the body goes up with only
 //! `model` changed (and reasoning another provider signed dropped: `drop_foreign_reasoning`),
 //! and the answer comes back byte for byte (a stream event by event, as the upstream framed
@@ -53,10 +60,11 @@
 use crate::route::{self, Target, Unavailable};
 use crate::store::{BODY_CAP, keep_body};
 use crate::stream::{self, BedrockFrames, Early, RawEvent, SseFrames};
-use crate::upstream::{Ctx, Forward, Framing, Upstream};
+use crate::subscription::{Account, REFRESH_LEAD, providers};
+use crate::upstream::{Ctx, FORWARDED, Forward, Framing, Upstream};
 use crate::wire::{self, StreamTranslator, UsageTap};
 use crate::{ClientRef, Gateway, Listing, Live, Record, Usage, now_ms};
-use agent_proto::{Attempt, GatewayRun, GatewaySettings, UpstreamSpec, WireFormat};
+use agent_proto::{Attempt, GatewayRun, GatewaySettings, UpstreamKind, UpstreamSpec, WireFormat};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -419,6 +427,7 @@ fn forward(headers: &HeaderMap) -> Forward {
         user_agent: user_agent(headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok())),
         anthropic_version: clean("anthropic-version", 64),
         anthropic_beta: clean("anthropic-beta", 2048),
+        client: FORWARDED.iter().filter_map(|n| clean(n, 256).map(|v| (n.to_string(), v))).collect(),
     }
 }
 
@@ -497,6 +506,9 @@ impl Req {
 
 /// Why an attempt didn't serve.
 struct Failure {
+    /// It was the account's (a 429, a 401/403, a sign-in that can't be used now): another of
+    /// the upstream's accounts may serve.
+    account: bool,
     /// The upstream's status (0: no usable answer).
     status: u16,
     error: String,
@@ -583,7 +595,7 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
         let Some(up) = live.upstreams.get(&t.upstream).cloned() else { continue };
         if let Some((b, why)) = refused.iter().find(|(b, _)| route::same_provider(b, &up.spec)) {
             let error = format!("{}: {}'s key can't be used ({why}), and no other key of its provider is tried", up.spec.name, b.name);
-            last = Some(Failure { status: 0, error, rate_limited: false, retry_after: None, body: None });
+            last = Some(Failure { account: false, status: 0, error, rate_limited: false, retry_after: None, body: None });
             continue;
         }
         if let Some(until) = barred.iter().filter(|(b, _)| route::same_provider(b, &up.spec)).map(|(_, u)| *u).min() {
@@ -593,7 +605,8 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
         if !gw.inner.health.admit(&t.upstream, now_ms()) {
             continue;
         }
-        match attempt(&mut req, &up, &t, &mut permit).await {
+        let step = if up.spec.kind == UpstreamKind::Subscription { subscription(&mut req, &up, &t, &mut permit).await } else { attempt(&mut req, &up, &t, &mut permit, None).await };
+        match step {
             Step::Done(r) => return r,
             Step::Next(f) => {
                 if f.rate_limited {
@@ -674,15 +687,87 @@ fn drop_foreign_reasoning(format: WireFormat, body: &mut Value) {
     }
 }
 
-/// One upstream tried.
-async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Option<OwnedSemaphorePermit>) -> Step {
+/// A subscription upstream tried account by account (the module doc's "Subscriptions").
+async fn subscription(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Option<OwnedSemaphorePermit>) -> Step {
+    let gw = req.gw.clone();
+    let Some(p) = up.spec.provider else {
+        return Step::Next(Failure { account: false, status: 0, error: format!("{}: no provider is set", up.spec.name), rate_limited: false, retry_after: None, body: None });
+    };
+    let accounts = gw.inner.accounts.clone();
+    let picked = accounts.pick(p, req.session.as_deref(), now_ms());
+    let mut last: Option<Failure> = None;
+    for a in &picked {
+        match attempt(req, up, t, permit, Some(a)).await {
+            Step::Done(r) => return Step::Done(r),
+            Step::Next(f) if f.account => last = Some(f),
+            Step::Next(f) => {
+                // An outage isn't the account's alone, but a run of them rests it.
+                if f.status != 404 {
+                    accounts.failed(a, &f.error, now_ms());
+                }
+                return Step::Next(f);
+            }
+        }
+    }
+    let now = now_ms();
+    if let Some(until) = accounts.soonest(p, now).filter(|_| !accounts.any_available(p, now)) {
+        // Every account is cooling: so is the upstream, and (as for a key) its provider.
+        let wait = Duration::from_millis(until.saturating_sub(now).max(1000));
+        gw.inner.health.rate_limited(&t.upstream, Some(wait), now);
+        let error = match &last {
+            Some(f) => f.error.clone(),
+            None => format!("{}: every {} account is resting or rate limited", up.spec.name, p.label()),
+        };
+        let body = last.and_then(|f| f.body);
+        return Step::Next(Failure { account: false, status: 429, error, rate_limited: true, retry_after: Some(wait), body });
+    }
+    last.map(|f| Step::Next(Failure { account: false, ..f })).unwrap_or_else(|| {
+        let error = if accounts.signed_in(p) { format!("{}: no {} account can take a request now", up.spec.name, p.label()) } else { format!("{}: no {} account is signed in", up.spec.name, p.label()) };
+        Step::Next(Failure { account: false, status: 0, error, rate_limited: false, retry_after: None, body: None })
+    })
+}
+
+/// A whole answer from a stream the client didn't ask for (Codex's backend only streams): its
+/// last `response`. Err((rate limited, why)).
+async fn collect_response(resp: reqwest::Response, idle: Duration) -> Result<Vec<u8>, (bool, String)> {
+    let mut reader = Reader::new(resp, Framing::Http, idle);
+    let mut read = 0usize;
+    while let Some(ev) = reader.next().await.map_err(|e| (false, e))? {
+        read += ev.raw.len();
+        if read > MAX_RESPONSE {
+            return Err((false, format!("the answer is over {MAX_RESPONSE} bytes")));
+        }
+        let Some(e) = &ev.event else { continue };
+        match stream::early(e) {
+            Early::Fine => {}
+            Early::Failed(m) => return Err((false, m)),
+            Early::RateLimited(m) => return Err((true, m)),
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&e.data) else { continue };
+        match v.get("type").and_then(Value::as_str) {
+            Some("response.completed" | "response.incomplete") => {
+                return serde_json::to_vec(&v["response"]).map_err(|e| (false, e.to_string()));
+            }
+            Some("response.failed") => {
+                let m = v.pointer("/response/error/message").and_then(Value::as_str).unwrap_or("the response failed");
+                return Err((false, m.chars().take(300).collect()));
+            }
+            _ => {}
+        }
+    }
+    Err((false, "the stream ended before its response".into()))
+}
+
+/// One upstream tried (on `account`, for a subscription).
+async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Option<OwnedSemaphorePermit>, account: Option<&Arc<Account>>) -> Step {
     let gw = req.gw.clone();
     let upfmt = up.format_for(req.format, &t.model);
     let pass = upfmt == req.format;
     let started = Instant::now();
     let at = now_ms();
+    let account_id = account.map(|a| a.id.clone());
     let mut tried = |req: &mut Req, status: u16, error: Option<String>| {
-        req.attempts.push(Attempt { upstream: t.upstream.clone(), model: t.model.clone(), status, ms: started.elapsed().as_millis() as u32, error });
+        req.attempts.push(Attempt { upstream: t.upstream.clone(), model: t.model.clone(), status, ms: started.elapsed().as_millis() as u32, error, account: account_id.clone() });
     };
     let body = if pass {
         let mut b = req.body.clone();
@@ -698,22 +783,42 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             }
             Err(e) => {
                 tried(req, 0, Some(e.to_string()));
-                return Step::Next(Failure { status: 0, error: e.to_string(), rate_limited: false, retry_after: None, body: None });
+                return Step::Next(Failure { account: false, status: 0, error: e.to_string(), rate_limited: false, retry_after: None, body: None });
             }
         }
     };
     let (token_uri, net) = req.ctx();
     let ctx = Ctx { net, now_ms: at, vertex_token_uri: token_uri.as_deref() };
-    let sent = match up.generate(&ctx, upfmt, &t.model, body, req.stream, &req.fwd).await.and_then(|out| {
-        let framing = out.framing;
-        up.send(net, out).map(|r| (r, framing))
-    }) {
+    let mut collect = false;
+    let built = match (account, up.spec.provider) {
+        (Some(a), Some(p)) => {
+            let hosts = gw.hosts();
+            let tokens = match gw.inner.accounts.tokens(a, net, &hosts, REFRESH_LEAD).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let error = format!("{} ({}): {e}", up.spec.name, a.label.as_deref().unwrap_or(&a.id));
+                    tried(req, 0, Some(error.clone()));
+                    return Step::Next(Failure { account: true, status: 0, error, rate_limited: false, retry_after: None, body: None });
+                }
+            };
+            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd).and_then(|(out, c)| {
+                collect = c;
+                let framing = out.framing;
+                crate::upstream::send_on(net, out, hosts.allow_private()).map(|r| (r, framing))
+            })
+        }
+        _ => up.generate(&ctx, upfmt, &t.model, body, req.stream, &req.fwd).await.and_then(|out| {
+            let framing = out.framing;
+            up.send(net, out).map(|r| (r, framing))
+        }),
+    };
+    let sent = match built {
         Ok(s) => s,
         Err(e) => {
             // The upstream's settings or key (no key, a private address, a token that can't
             // be had): nothing was sent, so the circuit isn't touched.
             tried(req, 0, Some(e.clone()));
-            return Step::Next(Failure { status: 0, error: format!("{}: {e}", up.spec.name), rate_limited: false, retry_after: None, body: None });
+            return Step::Next(Failure { account: false, status: 0, error: format!("{}: {e}", up.spec.name), rate_limited: false, retry_after: None, body: None });
         }
     };
     let (request, framing) = sent;
@@ -729,9 +834,26 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         let wait = retry_after(resp.headers());
         let body = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
         let why = format!("{}: {status}: {}", up.spec.name, message_of(&body));
-        let failure = Failure { status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body: Some((upfmt, body)) };
+        let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body: Some((upfmt, body)) };
         if status == 429 {
-            gw.inner.health.rate_limited(&t.upstream, wait, now_ms());
+            match account {
+                // The account cools; the next one may serve.
+                Some(a) => {
+                    gw.inner.accounts.rate_limited(a, wait, now_ms());
+                    failure.account = true;
+                }
+                None => gw.inner.health.rate_limited(&t.upstream, wait, now_ms()),
+            }
+            gw.note_attempt(&t.upstream, at, None);
+            tried(req, status, Some(why.clone()));
+            return Step::Next(failure);
+        }
+        if matches!(status, 401 | 403)
+            && let Some(a) = account
+        {
+            // That account's sign-in: renewed before its next use, and the next one tried.
+            gw.inner.accounts.unauthorized(a, &why);
+            failure.account = true;
             gw.note_attempt(&t.upstream, at, None);
             tried(req, status, Some(why.clone()));
             return Step::Next(failure);
@@ -765,14 +887,16 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         return Step::Done(r);
     }
     if !req.stream {
-        let body = match read_capped_idle(resp, MAX_RESPONSE, idle).await {
+        let read = if collect { collect_response(resp, idle).await } else { read_capped_idle(resp, MAX_RESPONSE, idle).await.map_err(|e| (false, e)) };
+        let body = match read {
             Ok(b) => b,
-            Err(e) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
+            Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
+            Err((false, e)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
         };
         gw.inner.health.success(&t.upstream, now_ms());
         gw.note_attempt(&t.upstream, at, Some(headers_ms));
         tried(req, status, None);
-        bind(req, &t.upstream);
+        bind(req, &t.upstream, account);
         let parsed: Option<Value> = serde_json::from_slice(&body).ok();
         let usage = parsed.as_ref().map(|v| wire::usage_of(upfmt, v)).unwrap_or_default();
         let out = if pass {
@@ -802,20 +926,14 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             match stream::early(e) {
                 Early::Fine => {}
                 Early::Failed(m) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {m}", up.spec.name)),
-                Early::RateLimited(m) => {
-                    gw.inner.health.rate_limited(&t.upstream, None, now_ms());
-                    gw.note_attempt(&t.upstream, at, None);
-                    let error = format!("{}: {m}", up.spec.name);
-                    tried(req, 429, Some(error.clone()));
-                    return Step::Next(Failure { status: 429, error, rate_limited: true, retry_after: None, body: None });
-                }
+                Early::RateLimited(m) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
             }
         }
         match mode.push(&ev) {
             Ok(out) => first.extend(out),
             Err(e) => {
                 tried(req, status, Some(e.to_string()));
-                return Step::Next(Failure { status: 0, error: format!("{}'s stream couldn't be translated: {e}", up.spec.name), rate_limited: false, retry_after: None, body: None });
+                return Step::Next(Failure { account: false, status: 0, error: format!("{}'s stream couldn't be translated: {e}", up.spec.name), rate_limited: false, retry_after: None, body: None });
             }
         }
         if ev.event.is_some() {
@@ -825,7 +943,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     gw.inner.health.success(&t.upstream, now_ms());
     gw.note_attempt(&t.upstream, at, Some(headers_ms));
     tried(req, status, None);
-    bind(req, &t.upstream);
+    bind(req, &t.upstream, account);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let permit = permit.take();
     let req = std::mem::replace(req, placeholder(req));
@@ -842,12 +960,31 @@ fn failed(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnM
     gw.inner.health.failure(&t.upstream, &error, now_ms());
     gw.note_attempt(&t.upstream, at, None);
     tried(req, status, Some(error.clone()));
-    Step::Next(Failure { status, error, rate_limited: false, retry_after: None, body: None })
+    Step::Next(Failure { account: false, status, error, rate_limited: false, retry_after: None, body: None })
 }
 
-fn bind(req: &Req, upstream: &str) {
+/// A rate limit said in a stream's first event (or a collected one's): as a 429.
+fn rate_limited_early(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnMut(&mut Req, u16, Option<String>), account: Option<&Arc<Account>>, error: String) -> Step {
+    match account {
+        Some(a) => gw.inner.accounts.rate_limited(a, None, now_ms()),
+        None => gw.inner.health.rate_limited(&t.upstream, None, now_ms()),
+    }
+    gw.note_attempt(&t.upstream, at, None);
+    tried(req, 429, Some(error.clone()));
+    Step::Next(Failure { account: account.is_some(), status: 429, error, rate_limited: true, retry_after: None, body: None })
+}
+
+/// A request served: the session goes back to this upstream (and account) next time.
+fn bind(req: &Req, upstream: &str, account: Option<&Arc<Account>>) {
+    if let Some(a) = account {
+        req.gw.inner.accounts.ok(a);
+    }
     if let Some(s) = &req.session {
-        req.gw.inner.health.bind(s, upstream, now_ms());
+        let now = now_ms();
+        req.gw.inner.health.bind(s, upstream, now);
+        if let Some(a) = account {
+            req.gw.inner.accounts.bind(s, &a.id, now);
+        }
     }
 }
 

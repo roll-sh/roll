@@ -329,8 +329,9 @@ export interface RatePoint {
  */
 export function useRepoEvents(
   repo: string | null,
-  opts: { fallbackRate?: number; onOther?: () => void; onQueue?: (e: QueueEvent) => void } = {},
+  opts: { fallbackRate?: number; onOther?: () => void; onQueue?: (e: QueueEvent) => void; /** `false`: no merge-rate samples (a page that never shows them re-rendered every second for them). */ rate?: false } = {},
 ) {
+  const sampling = opts.rate !== false;
   const { state, play } = useMarkState();
   const [feed, setFeed] = useState<LandedEvent[]>([]);
   const [rate, setRate] = useState<RatePoint[]>([]);
@@ -393,6 +394,7 @@ export function useRepoEvents(
     }, 250);
 
     const sample = setInterval(() => {
+      if (!sampling) return;
       const now = Date.now();
       prune(recent, now, RATE_WINDOW_S);
       const merges = live.current.open || live.current.fallback == null ? windowRate(recent.length, RATE_WINDOW_S) : live.current.fallback;
@@ -408,7 +410,7 @@ export function useRepoEvents(
       setRate([]);
       setOpen(false);
     };
-  }, [repo]);
+  }, [repo, sampling]);
 
   const current = rate.length ? rate[rate.length - 1].merges : (opts.fallbackRate ?? 0);
   return { feed, rate, current, open };

@@ -343,13 +343,16 @@ export class DemoGateway {
       return { type: "ok" };
     }
     if (machine !== this.host || !this.settings) return missing;
-    // Not in the Command union until agent-proto has them (`lib/model-access.ts`).
-    const type: string = c.type;
-    if (type.startsWith("gateway.signin.") || type === "gateway.account.remove") return this.signin(c as unknown as Record<string, unknown>);
     switch (c.type) {
       // roll's relay sends it from roll secrets; the demo has no relay.
       case "gateway.upstream_key":
         return bad("gateway.upstream_key comes from roll's relay only");
+      case "gateway.signin.start":
+      case "gateway.signin.finish":
+      case "gateway.signin.status":
+      case "gateway.signin.cancel":
+      case "gateway.account.remove":
+        return this.signin(c);
       case "gateway.key": {
         if (!this.settings.upstreams?.some((u) => u.id === c.upstream)) return { type: "error", code: "not_found", message: `no upstream ${c.upstream}` };
         // The demo can't open a sealed key (only the daemon can): it notes that one is set.
@@ -407,6 +410,7 @@ export class DemoGateway {
           upstreams: (this.settings.upstreams ?? []).map((u) => ({ ...(this.health.get(u.id) ?? { upstream: u.id, circuit: "closed" as const, failures: 0, requests_hour: 0 }) })),
           clients_seen: [...this.seen.entries()].map(([client, at]) => ({ client, at })),
           models: [...(this.settings.routes ?? []).map((r) => r.model), "gpt-5.5", "gpt-5.5-codex", "qwen3-coder"],
+          accounts: [...this.accounts],
         };
       }
       case "gateway.usage": {
@@ -551,10 +555,10 @@ export class DemoGateway {
   }
 
   /** The demo opens nothing: a device flow finishes on its own after a few seconds, a pasted address at once. */
-  private signin(c: Record<string, unknown>): Reply {
+  private signin(c: SigninCommand): Reply {
     switch (c.type) {
       case "gateway.signin.start": {
-        const provider = c.provider as SubscriptionProvider;
+        const provider = c.provider;
         if (!DEMO_SIGNINS.includes(provider)) return { type: "error", code: "invalid", message: `this gateway can't sign in to ${provider}` };
         const id = `gsi_demo${this.signins.size + 1}`;
         const device = provider !== "claude" && c.flow !== "browser";
@@ -563,24 +567,27 @@ export class DemoGateway {
         return { type: "gateway_signin", id, provider, flow: device ? "device" : "browser", url: `https://example.com/demo-sign-in/${provider}`, ...(device ? { code: "DEMO-4F2K" } : {}), expires_at: now() + 15 * 60_000 };
       }
       case "gateway.signin.status":
-        return this.status(String(c.id));
+        return this.status(c.id);
       case "gateway.signin.finish": {
         // The pasted address arrives sealed to the host: the demo can't open it, and needn't.
-        this.signedIn(String(c.id));
-        return this.status(String(c.id));
+        this.signedIn(c.id);
+        return this.status(c.id);
       }
       case "gateway.signin.cancel":
-        this.signins.delete(String(c.id));
+        this.signins.delete(c.id);
         return { type: "ok" };
       case "gateway.account.remove":
         this.accounts = this.accounts.filter((a) => a.id !== c.account);
         this.publish();
         return { type: "ok" };
-      default:
-        return { type: "error", code: "invalid", message: `unknown command ${String(c.type)}` };
     }
   }
 }
+
+type SigninCommand = Extract<
+  Command,
+  { type: "gateway.signin.start" | "gateway.signin.finish" | "gateway.signin.status" | "gateway.signin.cancel" | "gateway.account.remove" }
+>;
 
 /** The subscriptions the demo's gateway reports it can sign in to. */
 const DEMO_SIGNINS: SubscriptionProvider[] = ["claude", "codex", "copilot"];

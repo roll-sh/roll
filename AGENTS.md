@@ -602,16 +602,27 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       Code's chat (popups scale from their trigger, disclosures animate their height, sheets
       slide in, 150–300 ms, reduced motion honoured); its components name the T3 files they
       follow.
-  - The gateway (docs/code/gateway.md): `crates/model-gateway` is roll's model gateway (Messages,
-    Chat and Responses in; the owner's API-key upstreams out; translation, failover, client keys,
-    usage). One machine's daemon runs it in-process (`agent-host/src/gateway.rs`), managed only by
-    `gateway.*` commands (no management HTTP API); members join through the relay
-    (`code-control/src/agents/gateway.rs`) with a client key sealed straight to them. Never: a
-    consumer-subscription login as an upstream (the gateway is API keys only; an org's
-    subscriptions go through its pool, never the gateway), a client presented as another, or
-    another key of the same provider after a 429 (an org's pool moving a request to another of its
-    accounts is the pool's own routing, which the org chose). Every place a machine uses it shows `GatewayNotice` (its
-    requests go out from the gateway's computer).
+  - The gateway (docs/code/gateway.md): `crates/model-gateway` is roll's model gateway.
+    - **In and out.** Messages, Chat and Responses come in. Out go the owner's API-key upstreams,
+      and the owner's subscription sign-ins for every provider CLIProxyAPI signs into that roll
+      built (`subscription/`, gateway.md "Subscriptions"). It does translation, failover, client
+      keys and usage.
+    - **Where it runs.** One machine's daemon runs it in-process (`agent-host/src/gateway.rs`),
+      managed only by `gateway.*` commands (no management HTTP API). Sign-ins are
+      `gateway.signin.*`. Members join through the relay (`code-control/src/agents/gateway.rs`)
+      with a client key sealed straight to them.
+    - **Pooling subscriptions is the owner's call.** Several accounts per provider take turns, and
+      a 429 moves the request to the next account. Add no gate refusing it.
+    - **Sign-ins live only on the host machine.** They stay in its 0600 `gateway.db` (like
+      `agent.db`), never in roll's control plane, relay, database, logs, errors or `Debug`. A
+      sign-in's tokens never leave the host daemon.
+    - **Never** a client presented as another: no spoofed headers, user agents, device profiles or
+      system prompts. A client's own identifying headers pass only when it sent them.
+    - **Never** another API key of the same provider after a 429. A subscription's own accounts,
+      and an org's pool moving a request to another of its accounts, are routing the owner
+      chose.
+    - **`GatewayNotice`.** Every place a machine uses the gateway shows it (its requests go out
+      from the gateway's computer).
   - Chat ops (docs/code/chatops.md): `crates/code-chat` is the Slack and Discord wire (no roll
     types); `crates/code-control/src/chatops/` holds installs, the action queue, bindings, and the
     `slack`/`discord`/`github` triggers and steps. A platform's request is verified (signature and

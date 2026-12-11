@@ -523,7 +523,7 @@ Not yet:
 - one link that makes an account and accepts (D5's waiting invite: an address without an account
   waits until roll's operator or an admin makes it, then the same link works);
 - the namespace handle beside a shared project's name in the sidebar, the "not trusted here" mark
-  on the canvas, Home's invites badge;
+  on the canvas;
 - the two-node test (`crates/roll-secrets/tests/nodes.rs`): every check reads the shared databases
   on each request, so nothing is held per node.
 

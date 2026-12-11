@@ -36,7 +36,7 @@ fn record(at: u64) -> Record {
 }
 
 fn attempt(upstream: &str, model: &str, status: u16) -> Attempt {
-    Attempt { upstream: upstream.into(), model: model.into(), status, ms: 100, error: (status >= 400).then(|| format!("upstream said {status}")) }
+    Attempt { upstream: upstream.into(), model: model.into(), status, ms: 100, error: (status >= 400).then(|| format!("upstream said {status}")), account: None }
 }
 
 fn client(id: &str, machine: &str) -> Option<ClientRef> {

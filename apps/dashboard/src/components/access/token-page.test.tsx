@@ -44,6 +44,7 @@ vi.mock("@/lib/access-api", async (orig) => ({
     tighten: async () => ({ since: 0, days: 30, used: [{ product: "postgres", action: "read", resource: "prj_billing", count: 12, last_at: 0 }], rules: narrowed, from: grant.rules, narrower: true }),
     applyTighten: (id: string, from: unknown) => update(id, from),
     forget: (id: string, approval: string) => forget(id, approval),
+    policy: async () => null,
   },
 }));
 vi.mock("@/lib/workspace-resources", () => ({

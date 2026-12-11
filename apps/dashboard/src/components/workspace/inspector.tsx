@@ -225,7 +225,7 @@ export function ResourceSheet({
   /** Opens one of them. */
   onOpen?: (v: ResourceView) => void;
   onClose: () => void;
-  onRemove: () => void;
+  onRemove?: () => void;
 }) {
   const month = monthOf(new Date());
   // What the figures already say isn't said again under them.
@@ -273,13 +273,13 @@ export function ResourceSheet({
           </p>
         ) : (
           <>
-            {view.kind === "service" && view.href && (view.state === "starting" || view.stateLabel === "Deploy failed") && (
+            {view.kind === "service" && view.href && (view.state === "starting" || view.deployFailed) && (
               <Link
                 href={view.href}
                 className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[12px] inset-shadow-highlight transition-colors hover:border-line-3"
               >
                 <i className={`size-1.5 shrink-0 rounded-full ${view.state === "starting" ? "pulse-dot bg-accent" : "bg-danger"}`} />
-                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} this card follows it` : "The deploy failed: its log says why"}</span>
+                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} this card follows it` : view.deployFailed === "live" ? "The last deploy failed; the one before keeps serving" : "The deploy failed: its log says why"}</span>
                 <span className="shrink-0 text-accent">{view.state === "starting" ? "Follow the build" : "Open the log"}</span>
               </Link>
             )}
@@ -300,7 +300,7 @@ export function ResourceSheet({
                 <div className="flex items-baseline gap-2">
                   <span className="text-[10.5px] text-subtle">{month.label}</span>
                   {spent == null ? (
-                    <span className="ml-auto text-[11px] text-subtle">{spent === null ? "no usage reported" : "—"}</span>
+                    <span className="ml-auto text-[11px] text-subtle">{spent === null ? "couldn't be read just now" : "—"}</span>
                   ) : (
                     <>
                       <span className="font-mono text-[12.5px] font-semibold tracking-[-0.01em]">{usd(spent)}</span>

@@ -559,6 +559,12 @@ fn commands() -> Vec<Command> {
         Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Machine, bucket: UsageBucket::Day },
         Command::GatewayLog { after: Some(41), before: None, limit: 50, errors: true },
         Command::GatewayLogBody { seq: 42 },
+        Command::GatewaySigninStart { provider: SubscriptionProvider::Claude, flow: None },
+        Command::GatewaySigninStart { provider: SubscriptionProvider::Codex, flow: Some(SigninFlow::Device) },
+        Command::GatewaySigninFinish { id: "gws_7a1c2e9f0b3d4c58".into(), sealed: sealed() },
+        Command::GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into() },
+        Command::GatewaySigninCancel { id: "gws_7a1c2e9f0b3d4c58".into() },
+        Command::GatewayAccountRemove { account: "gwa_3e8f1a2b9c0d7e64".into() },
         Command::PoolSetup { settings: PoolSettings { strategy: PoolStrategy::FillFirst } },
         Command::PoolSettings { settings: PoolSettings { strategy: PoolStrategy::Weighted } },
         Command::PoolStatus {},
@@ -640,6 +646,11 @@ fn covered_command(c: &Command) {
         | Command::GatewayUsage { .. }
         | Command::GatewayLog { .. }
         | Command::GatewayLogBody { .. }
+        | Command::GatewaySigninStart { .. }
+        | Command::GatewaySigninFinish { .. }
+        | Command::GatewaySigninStatus { .. }
+        | Command::GatewaySigninCancel { .. }
+        | Command::GatewayAccountRemove { .. }
         | Command::PoolSetup { .. }
         | Command::PoolSettings { .. }
         | Command::PoolStatus {}
@@ -749,6 +760,7 @@ fn replies() -> Vec<Reply> {
             ],
             clients_seen: vec![ClientSeen { client: "gwc_5f1d2c3b4a596877".into(), at: T }],
             models: vec!["claude-sonnet-4-5".into(), "fast".into(), "gpt-5.5".into()],
+            accounts: gateway_accounts(),
         }),
         Reply::GatewayUsage(UsageReport {
             by: UsageBy::Model,
@@ -769,6 +781,25 @@ fn replies() -> Vec<Reply> {
             truncated: false,
         }),
         Reply::GatewayLog { entries: vec![log_entry()] },
+        Reply::GatewaySignin(GatewaySignin {
+            id: "gws_7a1c2e9f0b3d4c58".into(),
+            provider: SubscriptionProvider::Codex,
+            flow: SigninFlow::Device,
+            url: "https://auth.openai.com/codex/device".into(),
+            code: Some("ABCD-EFGH".into()),
+            expires_at: T + 900_000,
+        }),
+        Reply::GatewaySignin(GatewaySignin {
+            id: "gws_0c9d8e7f6a5b4c3d".into(),
+            provider: SubscriptionProvider::Claude,
+            flow: SigninFlow::Browser,
+            url: "https://claude.ai/oauth/authorize?code=true&client_id=x&state=s".into(),
+            code: None,
+            expires_at: T + 900_000,
+        }),
+        Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into(), state: SigninState::Waiting, account: None, error: None }),
+        Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_7a1c2e9f0b3d4c58".into(), state: SigninState::Done, account: Some("gwa_3e8f1a2b9c0d7e64".into()), error: None }),
+        Reply::GatewaySigninStatus(GatewaySigninStatus { id: "gws_0c9d8e7f6a5b4c3d".into(), state: SigninState::Failed, account: None, error: Some("the code was refused".into()) }),
         Reply::GatewayLogBody(LogBody { seq: 42, request: "{\"model\":\"fast\"}".into(), response: "event: message_start\n".into(), truncated: true }),
         Reply::PoolStatus(PoolStatus {
             running: true,
@@ -866,6 +897,8 @@ fn covered_reply(r: &Reply) {
         | Reply::GatewayUsage(_)
         | Reply::GatewayLog { .. }
         | Reply::GatewayLogBody(_)
+        | Reply::GatewaySignin(_)
+        | Reply::GatewaySigninStatus(_)
         | Reply::PoolStatus(_)
         | Reply::PoolSignin(_)
         | Reply::PoolSigninStatus(_)
@@ -1100,6 +1133,8 @@ fn info() -> MachineInfo {
                 ],
                 clients: vec![gateway_client()],
                 run: GatewayRun::Failed { error: format!("{} is in use", addr([100, 64, 0, 10], 8790)), addresses: vec![addr([127, 0, 0, 1], 8790)] },
+                signins: SubscriptionProvider::ALL.to_vec(),
+                accounts: gateway_accounts(),
             })),
             registry: Some(vec![RegistryInstalled {
                 id: "goose".into(),
@@ -1132,6 +1167,7 @@ fn gateway_settings() -> GatewaySettings {
         allow_private: false,
         key_ref: None,
         disabled: false,
+        provider: None,
     };
     GatewaySettings {
         enabled: true,
@@ -1157,6 +1193,11 @@ fn gateway_settings() -> GatewaySettings {
                 allow_private: true,
                 ..up("local", UpstreamKind::OpenaiCompatible)
             },
+            UpstreamSpec {
+                models: vec!["claude-*".into()],
+                provider: Some(SubscriptionProvider::Claude),
+                ..up("claude-subscription", UpstreamKind::Subscription)
+            },
         ],
         routes: vec![RouteSpec {
             model: "fast".into(),
@@ -1170,6 +1211,31 @@ fn gateway_settings() -> GatewaySettings {
         affinity: false,
         retention_days: 90,
     }
+}
+
+fn gateway_accounts() -> Vec<GatewayAccount> {
+    vec![
+        GatewayAccount {
+            id: "gwa_3e8f1a2b9c0d7e64".into(),
+            provider: SubscriptionProvider::Claude,
+            label: Some("Acme".into()),
+            email: Some("ada@example.com".into()),
+            state: AccountState::Ready,
+            error: None,
+            cooling_until: None,
+            created_at: T,
+        },
+        GatewayAccount {
+            id: "gwa_9b8a7c6d5e4f3a21".into(),
+            provider: SubscriptionProvider::Copilot,
+            label: Some("ada-lovelace".into()),
+            email: None,
+            state: AccountState::Cooling,
+            error: Some("429: rate limited".into()),
+            cooling_until: Some(T + 60_000),
+            created_at: T,
+        },
+    ]
 }
 
 fn gateway_client() -> GatewayClient {
@@ -1191,8 +1257,16 @@ fn log_entry() -> LogEntry {
         ms: 4210,
         first_byte_ms: Some(690),
         attempts: vec![
-            Attempt { upstream: "anthropic".into(), model: "claude-haiku-4-5".into(), status: 529, ms: 120, error: Some("overloaded".into()) },
-            Attempt { upstream: "bedrock".into(), model: "anthropic.claude-haiku-4-5".into(), status: 200, ms: 4090, error: None },
+            Attempt { upstream: "anthropic".into(), model: "claude-haiku-4-5".into(), status: 529, ms: 120, error: Some("overloaded".into()), account: None },
+            Attempt {
+                upstream: "claude-subscription".into(),
+                model: "claude-haiku-4-5".into(),
+                status: 429,
+                ms: 90,
+                error: Some("429: rate limited".into()),
+                account: Some("gwa_3e8f1a2b9c0d7e64".into()),
+            },
+            Attempt { upstream: "bedrock".into(), model: "anthropic.claude-haiku-4-5".into(), status: 200, ms: 4090, error: None, account: None },
         ],
         input_tokens: 12_000,
         output_tokens: 800,
@@ -1512,8 +1586,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 73, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 25, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 78, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 27, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

@@ -558,6 +558,8 @@ pub struct FakeApps {
     /// Each flows' run: its preview, the service it ran as (`web@flows` on copies), its engine
     /// (`None`: Chromium) and its flows' names.
     pub flow_runs: Mutex<Vec<FlowRunAsked>>,
+    /// The sign-in each flows' run was asked to take first: its preview, its service and the sign-in.
+    pub flow_logins: Mutex<Vec<(String, String, Option<roll_previews::ports::Login>)>>,
     /// How long each flows' run takes (ms; 0: at once), and the most that ran side by side.
     pub flow_ms: std::sync::atomic::AtomicU64,
     pub flows_now: AtomicUsize,
@@ -790,6 +792,7 @@ impl Apps for FakeApps {
         if !opts.flows.is_empty() {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
             self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
+            self.flow_logins.lock().push((preview.to_string(), service.to_string(), opts.login.clone()));
             let ms = self.flow_ms.load(Ordering::SeqCst);
             if ms > 0 {
                 let now = self.flows_now.fetch_add(1, Ordering::SeqCst) + 1;

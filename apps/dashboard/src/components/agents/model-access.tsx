@@ -18,6 +18,7 @@ import { accessChanged } from "@/lib/agents-access";
 import { gatewayOn, joinProviders, joinUrl, KIND_PRESETS, noticeText, reachLine } from "@/lib/agents-gateway";
 import { gatewayName, gatewaySigninsOn, hostAccounts, hostProblem, hostSignins, setUpModelAccess, signinName, type AccessDeps, type AccessStep } from "@/lib/model-access";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "@/components/confirm-dialog";
 import { field } from "./settings-ui";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
@@ -41,7 +42,7 @@ function apply(rows: Row[], s: AccessStep): Row[] {
   const add = (r: Row) => [...settle(rows), r];
   switch (s.step) {
     case "renting":
-      return add({ key: "rent", words: `Rent a sandbox (${s.size})`, state: "busy" });
+      return add({ key: "rent", words: `Rent a ${s.size.charAt(0).toUpperCase()}${s.size.slice(1)} sandbox${s.price ? ` (${s.price} while it runs)` : ""}`, state: "busy" });
     case "starting":
       return add({ key: "start", words: `Wait for ${s.name} to start (about a minute)`, state: "busy" });
     case "configuring":
@@ -101,11 +102,15 @@ export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { op
   const [state, setState] = useState<"busy" | "signin" | "failed">("busy");
   const [error, setError] = useState<string | null>(null);
   const [hostId, setHostId] = useState<string | null>(picked ?? null);
+  // The sandbox this dialog rented: Try again waits for it, never rents a second.
+  const [rented, setRented] = useState<string | null>(null);
+  // Waiting for the sandbox to start (up to minutes): it can be closed then, and the sandbox stays.
+  const [waiting, setWaiting] = useState(false);
   const alive = useRef(true);
   const started = useRef(false);
   const host = hostId ? data.machines.get(hostId)?.value : undefined;
 
-  const run = async (on?: string) => {
+  const run = async (on?: string, again?: string) => {
     const gw = services?.gateway;
     if (!services || !gw) {
       setState("failed");
@@ -133,9 +138,11 @@ export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { op
       now: () => Date.now(),
     };
     try {
-      const done = await setUpModelAccess(deps, on ? { host: on } : {}, (s) => {
+      const done = await setUpModelAccess(deps, on ? { host: on } : again ? { rented: again } : {}, (s) => {
         if (!alive.current) return;
+        if (s.step === "starting") setRented(s.id);
         if (s.step === "configuring") setHostId(s.id);
+        setWaiting(s.step === "starting");
         setRows((rs) => apply(rs, s));
       }, () => !alive.current);
       if (!alive.current) return;
@@ -144,6 +151,7 @@ export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { op
       setState("signin");
     } catch (e) {
       if (!alive.current) return;
+      setWaiting(false);
       setError(message(e));
       setState("failed");
       accessChanged();
@@ -175,7 +183,7 @@ export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { op
       open={open}
       onClose={onClose}
       onExited={onExited}
-      busy={state === "busy"}
+      busy={state === "busy" && !waiting}
       className="sm:w-[min(520px,100%)]"
       title="Set up model access"
       lead={`Your own gateway, on ${picked ? (host?.name ?? "the machine you picked") : "a small sandbox of yours"}: every machine of yours reaches its models through it, and new sandboxes do too.`}
@@ -187,14 +195,21 @@ export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { op
               <button type="button" onClick={onClose} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:text-fg">
                 Close
               </button>
-              <button type="button" onClick={() => void run(hostId ?? picked)} className={primaryBtn}>
+              <button type="button" onClick={() => void run(hostId ?? picked, hostId ? undefined : (rented ?? undefined))} className={primaryBtn}>
                 Try again
               </button>
             </>
           ) : (
-            <button type="button" disabled={state === "busy"} onClick={onClose} className={primaryBtn}>
-              {state === "busy" ? <span className="shimmer">Setting up…</span> : "Done"}
-            </button>
+            <>
+              {waiting && (
+                <button type="button" onClick={onClose} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:text-fg" title="It keeps starting in Sandboxes; set model access up on it from its card">
+                  Stop waiting
+                </button>
+              )}
+              <button type="button" disabled={state === "busy"} onClick={onClose} className={primaryBtn}>
+                {state === "busy" ? <span className="shimmer">Setting up…</span> : "Done"}
+              </button>
+            </>
           )}
         </>
       }
@@ -328,7 +343,9 @@ const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready",
 export function Accounts({ host, accounts }: { host: Machine; accounts: readonly GatewayAccount[] }) {
   const { client } = useAgents();
   const [busy, setBusy] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   return (
+    <>
     <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line-2" aria-label="Accounts">
       {accounts.map((a) => (
         <li key={a.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]">
@@ -342,10 +359,14 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
           <button
             type="button"
             disabled={busy !== null}
-            onClick={() => {
+            onClick={async () => {
+              const name = `${signinName(a.provider)}${a.label ?? a.email ? ` (${a.label ?? a.email})` : ""}`;
+              if (!(await confirmAction(`Remove ${name} from the gateway? Machines using it lose its models until another account is added.`, { action: "Remove", danger: true }))) return;
               setBusy(a.id);
-              void gatewaySigninsOn(client, host)
+              setRemoveError(null);
+              gatewaySigninsOn(client, host)
                 .removeAccount(a.id)
+                .catch((e: unknown) => setRemoveError(`${name} wasn't removed: ${e instanceof Error ? e.message : String(e)}`))
                 .finally(() => setBusy(null));
             }}
             className="rounded px-1 text-[11.5px] text-muted hover:text-danger disabled:opacity-40"
@@ -356,6 +377,12 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
         </li>
       ))}
     </ul>
+    {removeError && (
+      <p role="alert" className="mt-1.5 text-[12px] text-danger">
+        {removeError}
+      </p>
+    )}
+    </>
   );
 }
 
