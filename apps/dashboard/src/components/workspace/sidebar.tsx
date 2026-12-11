@@ -1,9 +1,10 @@
-import { Bot, House, Plus, Search } from "lucide-react";
+import { Bot, House, Inbox, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
+import { useInboxCount } from "@/lib/inbox-count";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
@@ -69,6 +70,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
       <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
         Home
       </SideLink>
+      <InboxLink active={!agentsOpen && pathname === "/dashboard/inbox"} />
       <AgentsLink open={agentsOpen} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
@@ -187,6 +189,21 @@ function SideLink({ href, icon, active, children }: { href: string; icon: ReactN
       {icon}
       {children}
     </Link>
+  );
+}
+
+/** The inbox's row in the nav, with how many of its rows are unread. */
+function InboxLink({ active }: { active: boolean }) {
+  const unread = useInboxCount();
+  return (
+    <SideLink href="/dashboard/inbox" icon={<Inbox className="size-3.5" />} active={active}>
+      Inbox
+      {unread > 0 && (
+        <span className="ml-auto font-mono text-[11px] text-muted tabular-nums" aria-label={`${unread} unread`}>
+          {unread > 99 ? "99+" : unread}
+        </span>
+      )}
+    </SideLink>
   );
 }
 
