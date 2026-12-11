@@ -108,7 +108,7 @@ export function RuntimeLogs({
       if (!pausedRef.current) setLines(buffer.current.slice());
     };
     const stop = followLog(
-      { runtime: { service, env, http: requests } },
+      { runtime: { service, env, http: requests, narrow: { instance: instance || undefined, ...(requests ? {} : { level: level || undefined, deployment: deployment || undefined, stream: stream || undefined }) } } },
       {
         tail: 500,
         onOpen: setOpen,
@@ -128,7 +128,7 @@ export function RuntimeLogs({
       },
     );
     return stop;
-  }, [service, env, requests, visible]);
+  }, [service, env, requests, visible, instance, level, deployment, stream]);
 
   useEffect(() => {
     if (!paused) setLines(buffer.current.slice());
