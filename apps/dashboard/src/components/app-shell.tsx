@@ -18,6 +18,7 @@ import { rememberPlace } from "@/lib/recent-places";
 import { useUnreachableSince } from "@/lib/reach";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
+import { NoticeHost } from "./notice-host";
 import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
 import { onDemand, useWarm } from "./on-demand";
@@ -176,6 +177,7 @@ export function AppShell({
         <NewProjectHost />
         <NewBotHost />
         <ConfirmHost />
+        <NoticeHost />
         <ReauthDialog />
         <GoKeys />
 

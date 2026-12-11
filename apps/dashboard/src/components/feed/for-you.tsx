@@ -6,6 +6,7 @@ import { Connecting } from "@/components/ui";
 import type { Owner, Repo } from "@/lib/code-api";
 import { happened, names, personReason, reasonText, viewerFeed, type Feed, type FeedItem, type FeedKind, type Suggestions } from "@/lib/feed-api";
 import { ago } from "@/lib/time";
+import { noticeFailed } from "@/lib/notice";
 import { Faces, PersonRow, RailTitle, RepoCard } from "./shared";
 
 const KIND: Record<FeedKind, LucideIcon> = { starred: Star, created: Sparkles, opened: GitPullRequest, landed: GitMerge, followed: UserPlus, suggested: Sparkles };
@@ -136,9 +137,19 @@ export function ForYou({ now }: { now: number }) {
     }
   };
   const hide = useCallback((item: FeedItem) => {
-    setFeed((f) => (f ? { ...f, items: f.items.filter((i) => i.id !== item.id) } : f));
+    let at = -1;
+    setFeed((f) => {
+      if (!f) return f;
+      at = f.items.findIndex((i) => i.id === item.id);
+      return { ...f, items: f.items.filter((i) => i.id !== item.id) };
+    });
     const what = item.kind === "followed" ? item.owners[0] && { owner: item.owners[0].name } : item.repos[0] && { repo: item.repos[0].full_name };
-    if (what) viewerFeed.hide(what).catch(() => undefined);
+    // A hide that didn't take puts the item back where it was, and says so.
+    if (what)
+      viewerFeed.hide(what).catch((e) => {
+        setFeed((f) => (f && !f.items.some((i) => i.id === item.id) ? { ...f, items: [...f.items.slice(0, Math.max(0, at)), item, ...f.items.slice(Math.max(0, at))] } : f));
+        noticeFailed("Couldn't hide it", e);
+      });
   }, []);
 
   return (
