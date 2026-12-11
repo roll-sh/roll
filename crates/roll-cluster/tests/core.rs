@@ -125,6 +125,33 @@ fn a_handoff_goes_ahead_after_its_timeout() {
     assert!(b.owns(&key));
 }
 
+/// Work the next owner redoes (`while_owner_yielding`) stops when its key starts being handed
+/// off: the key moves at once, not after `handoff_timeout`, and no handoff counts as failed.
+#[test]
+fn yielding_work_stops_at_a_handoff_and_fails_none() {
+    let env = Env::new(Kind::Memory, "yield").unwrap();
+    let cfg = |id: &str| {
+        let mut c = env.config(id);
+        c.handoff_timeout = Duration::from_secs(60);
+        c
+    };
+    let a = env.join_with(cfg("a"));
+    let key = key_for(&["a", "b"], "b", "repo");
+    assert!(matches!(a.route(&key).unwrap(), Route::Local(_)));
+    let rt = rt();
+    let work = rt.spawn({
+        let (a, key) = (a.clone(), key.clone());
+        async move { a.while_owner_yielding(&key, std::future::pending::<()>()).await }
+    });
+    let started = Instant::now();
+    let b = env.join_with(cfg("b"));
+    assert!(eventually(Duration::from_secs(10), || b.owns(&key)), "the key never moved");
+    assert!(started.elapsed() < Duration::from_secs(30), "waited for the work: {:?}", started.elapsed());
+    assert_eq!(rt.block_on(work).unwrap(), None, "the work stopped, it didn't finish");
+    let s = a.stats();
+    assert_eq!((s.handoffs, s.handoff_failures), (1, 0), "{s:?}");
+}
+
 /// A singleton has one holder at a time, the preferred node, and moves when it dies.
 #[test]
 fn a_singleton_has_one_holder_and_moves_when_it_dies() {

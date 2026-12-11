@@ -401,6 +401,16 @@ impl Code {
         }
     }
 
+    /// [`Code::while_owner`] for work the next owner starts again (an import, resumed from
+    /// [`Code::resume_repo`]): it stops (`None`) as soon as the repo starts being handed off,
+    /// instead of holding the handoff for the cluster's `handoff_timeout` and failing it.
+    pub(crate) async fn while_owner_yielding<T>(&self, repo_id: &str, fut: impl Future<Output = T>) -> Option<T> {
+        match self.cluster() {
+            None => Some(fut.await),
+            Some(c) => c.while_owner_yielding(repo_id, fut).await,
+        }
+    }
+
     /// [`Code::while_owner`] under a guard already held.
     pub(crate) async fn while_owner_guarded<T>(&self, repo_id: &str, g: &Guard, fut: impl Future<Output = T>) -> Option<T> {
         let Some(c) = self.cluster() else { return Some(fut.await) };

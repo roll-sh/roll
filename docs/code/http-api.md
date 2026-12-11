@@ -740,18 +740,22 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
-      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; an issue
+      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; roll's own
+      comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
       assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
       `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
-      the last row's `cursor` (the next page); `all=true` keeps done rows. Only rows in repos the caller
+      the last row's `cursor` (the next page); `all=true` keeps done rows, `done=true` lists only them. A mention
+      reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
+      given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
+      own) nor comes twice (closing a closed one). Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
-POST  /v1/code/inbox/read {ids?: string[]} · /done {ids?: string[]} → 204    the caller's rows (all of them without
-      `ids`, at most 200 named); done marks read too and leaves the list until something new happens there; ids that
+POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
+      without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
       aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,

@@ -1163,6 +1163,7 @@ impl Db {
             c.execute("DELETE FROM repo_queue WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM owner_pins WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM stars WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM inbox WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM audit WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repos WHERE id = ?", [id])?;
@@ -1323,10 +1324,12 @@ impl Db {
 
     /// [`Db::set_change_state`], promising the change's `change` event to the repo's webhooks in
     /// the same transaction (see [`crate::webhooks::Promises`]).
-    pub fn set_change_state_promised(&self, id: &str, state: ChangeState, landed_as: Option<&str>, conflict: Option<&ConflictInfo>) -> Result<crate::webhooks::Promises> {
+    /// `by`: the person who did it (closing, landing by hand), who isn't told of it in their inbox.
+    pub fn set_change_state_promised(&self, id: &str, state: ChangeState, landed_as: Option<&str>, conflict: Option<&ConflictInfo>, by: Option<&str>) -> Result<crate::webhooks::Promises> {
         let conflict = conflict.map(json);
         self.write(|c| {
             let mut p = crate::webhooks::Promises::default();
+            let was: Option<String> = c.query_row("SELECT state FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
             let repo: Option<String> = c
                 .query_row(
                     "UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ? WHERE id = ? RETURNING repo_id",
@@ -1336,10 +1339,12 @@ impl Db {
                 .optional()?;
             if let Some(repo) = repo {
                 p.promise(c, &repo, "change", id, None)?;
-                // Whoever opened it hears how it ended (the inbox).
+                // Whoever opened it hears how it ended (the inbox), once: closing a closed change again
+                // isn't news.
                 match state {
-                    ChangeState::Landed => crate::inbox::outcome(c, id, &repo, "landed")?,
-                    ChangeState::Closed => crate::inbox::outcome(c, id, &repo, "closed")?,
+                    _ if was.as_deref() == Some(state.as_str()) => {}
+                    ChangeState::Landed => crate::inbox::outcome(c, id, &repo, "landed", by)?,
+                    ChangeState::Closed => crate::inbox::outcome(c, id, &repo, "closed", by)?,
                     _ => {}
                 }
             }
@@ -1562,7 +1567,7 @@ impl Db {
                 && was.as_deref() != Some(CheckStatus::Failure.as_str())
                 && let Some((_, repo, _)) = &current
             {
-                crate::inbox::outcome(c, change_id, repo, "failed")?;
+                crate::inbox::outcome(c, change_id, repo, "failed", None)?;
             }
             if let Some((_, repo, _)) = &current {
                 let row = c.query_row(
