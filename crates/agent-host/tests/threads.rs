@@ -1525,6 +1525,7 @@ async fn a_leads_turn_gets_no_checkout() {
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
         isolated: true,
         pool: None,
+        gateway: None,
         lead,
         agents: 0,
         private_to: None,

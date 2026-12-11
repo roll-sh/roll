@@ -8,8 +8,11 @@ import type { BotRow, HomeOption } from "./bots-api";
 import type { Decision } from "./bot-credential";
 import { heldWhy, providerName } from "./bot-state";
 
-/** What fixes it: resume it, turn its stop off, open its Model settings, or set up a computer. */
-export type Fix = "resume" | "unstop" | "model" | "setup";
+/** What fixes it: resume it, turn its stop off, open its Model settings, set up a computer, or connect an account to the model gateway. */
+export type Fix = "resume" | "unstop" | "model" | "setup" | "gateway";
+
+/** A provider's account on the model gateway, as the gateway names it (Codex signs in with ChatGPT). */
+const gatewayAccount = (provider: string) => (provider === "codex" ? "ChatGPT" : providerName(provider));
 
 export interface Blocker {
   text: string;
@@ -50,7 +53,9 @@ export function blockerOf(b: BotRow, c: BlockerContext): Blocker | null {
   if (c.decision && (c.decision.kind === "refuse" || c.decision.kind === "hold")) return say(plain(c.decision.text), model);
   if (b.waiting) {
     const why = heldWhy(b.waiting, b.handle);
-    return say(why ? plain(why.text) : "On hold.", null, b.waiting.resume_at);
+    // Waiting for an account on the owner's model gateway: connecting one, in the gateway's Accounts, is the fix.
+    const fix: Blocker["fix"] = b.waiting.reason === "gateway_no_account" ? { label: `Connect ${gatewayAccount(b.provider)} to the gateway`, kind: "gateway" } : null;
+    return say(why ? plain(why.text) : "On hold.", fix, b.waiting.resume_at);
   }
   return null;
 }

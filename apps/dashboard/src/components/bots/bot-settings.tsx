@@ -626,7 +626,7 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
         {usage.status === "ready" && (
           <p className="mt-0.5 text-[12px] text-subtle">
             {usage.data.turns} turns · {usage.data.minutes} min
-            {usage.data.by_credential.length > 0 && ` · ${usage.data.by_credential.map((c) => `${c.turns} on ${c.mode === "pool" ? "the pool" : c.mode === "endpoint" ? "keys" : "plans"}`).join(", ")}`}
+            {usage.data.by_credential.length > 0 && ` · ${usage.data.by_credential.map((c) => `${c.turns} on ${c.mode === "pool" ? "the pool" : c.mode === "gateway" ? "the model gateway" : c.mode === "endpoint" ? "keys" : "plans"}`).join(", ")}`}
           </p>
         )}
         <div className="relative mt-3 h-1.5 overflow-hidden rounded-full bg-line" role="meter" aria-valuemin={0} aria-valuemax={cap} aria-valuenow={spent} aria-label="Spent this month">
@@ -873,7 +873,7 @@ function auditWords(a: AuditEntry): string {
       return d.set ? "said which plan pays for their asks" : "stopped paying for their asks with their plan";
     case "turn.credential": {
       const mode = s("mode");
-      return `ran a turn on ${mode === "pool" ? "the pool" : mode === "endpoint" ? "a key" : mode === "owner_plan" || mode === "asker_plan" ? "a plan" : (mode.replaceAll("_", " ") || "nothing")}`;
+      return `ran a turn on ${mode === "pool" ? "the pool" : mode === "gateway" ? "the model gateway" : mode === "endpoint" ? "a key" : mode === "owner_plan" || mode === "asker_plan" ? "a plan" : (mode.replaceAll("_", " ") || "nothing")}`;
     }
     case "turn.refused":
       return `didn't run a turn: ${REFUSED[s("reason")] ?? s("reason").replaceAll("_", " ")}`;

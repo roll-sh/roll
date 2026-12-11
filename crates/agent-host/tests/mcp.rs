@@ -911,6 +911,7 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
         isolated: true,
         pool: None,
+        gateway: None,
         lead,
         agents: 2,
         private_to: Some("own_ana".into()),

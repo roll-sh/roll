@@ -795,7 +795,7 @@ fn nullable(v: Option<&Value>, what: &str) -> Result<Option<Option<String>>> {
     }
 }
 
-const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "endpoint"];
+const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "endpoint", "gateway"];
 const TEAMMATES: &[&str] = &["owner_plan", "ask_owner", "asker_plan"];
 
 /// The words after `…/bots/` that are routes of their own, so never a handle.
@@ -1284,6 +1284,9 @@ pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle))
     let b = bot_or_404(&code, &o, &handle)?;
     let actor = code.bot_actor(&caller);
     delete_bot(&code, &b, &actor)?;
+    // Its keys on the owner's model gateway go too (the host may need waking: not in the request).
+    let (code, bot, owner_id) = (code.clone(), b.id.clone(), b.owner_id.clone());
+    tokio::spawn(async move { super::gateway::revoke_keys(&code, &bot, &owner_id).await });
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

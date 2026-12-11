@@ -1276,6 +1276,26 @@ pub struct IssuedClient {
     pub key_hash: Option<String>,
 }
 
+/// `bot.start`'s model gateway (docs/code/bots.md §6.1, `gateway`): the turn's provider goes
+/// through the owner's gateway as an endpoint of the `gateway` kind for this turn only, with the
+/// bot's own client key on this home (`client`, sealed to it like a member's endpoint key,
+/// `roll-endpoint:roll-gateway`). The relay sends `sealed` once, when it issues the key; the home
+/// keeps it, and later turns name `client` alone. `Debug` never prints the box.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotGateway {
+    pub base_url: String,
+    /// The bot's client on the gateway (`gwc_…`).
+    pub client: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<SealedSecret>,
+}
+
+impl std::fmt::Debug for BotGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotGateway").field("base_url", &self.base_url).field("client", &self.client).finish_non_exhaustive()
+    }
+}
+
 /// A way the owner's machines reach the gateway: a URL the host listens on (`http://<a listen
 /// address or a name for it>:<port>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

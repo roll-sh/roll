@@ -340,6 +340,30 @@ struct Home {
     pool: Arc<Mutex<Option<agent_proto::PoolStatus>>>,
     /// The person each bot thread is private to, as the daemon keeps it (`bot.start`'s `private_to`).
     private: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The model gateway it hosts, as its `hello` says (`gateway.client.issue` adds a client).
+    gateway: Arc<Mutex<Option<agent_proto::GatewayInfo>>>,
+}
+
+/// What a machine says in its `hello`: Claude, a seal key, and the gateway it hosts.
+fn hello_info(gateway: Option<agent_proto::GatewayInfo>) -> agent_proto::MachineInfo {
+    let mut info = common::daemon::info();
+    info.seal_key = Some("A".repeat(43));
+    info.providers = vec![ProviderInfo::new(ProviderId("claude".into()), "Claude".into(), Default::default())];
+    if let Some(g) = gateway {
+        let base = agent_proto::SettingsBase {
+            worktree_dir: "/w".into(),
+            branch_prefix: "roll".into(),
+            clone_dir: None,
+            pull_every: 60,
+            max_depth: 3,
+            max_children: 6,
+            git_name: None,
+            git_email: None,
+        };
+        info.settings =
+            Some(Box::new(agent_proto::MachineConfig { set: Default::default(), base, providers: vec![], config_path: "/c.toml".into(), endpoints: vec![], gateway: Some(Box::new(g)), registry: None }));
+    }
+    info
 }
 
 /// A thread's record with the person it's private to, if any.
@@ -395,17 +419,15 @@ impl Home {
         req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         let (mut tx, mut rx) = ws.split();
-        let mut info = common::daemon::info();
-        info.seal_key = Some("A".repeat(43));
-        info.providers = vec![ProviderInfo::new(ProviderId("claude".into()), "Claude".into(), Default::default())];
-        let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info };
+        let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(None) };
         tx.send(Message::text(serde_json::to_string(&hello).unwrap())).await.unwrap();
         let (out, mut outq) = mpsc::unbounded_channel::<DaemonFrame>();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let seq = Arc::new(AtomicU64::new(10));
         let pool: Arc<Mutex<Option<agent_proto::PoolStatus>>> = Arc::default();
         let private: Arc<Mutex<BTreeMap<String, String>>> = Arc::default();
-        let home = Home { machine: machine.clone(), commands: commands.clone(), out: out.clone(), seq: seq.clone(), pool: pool.clone(), private: private.clone() };
+        let gateway: Arc<Mutex<Option<agent_proto::GatewayInfo>>> = Arc::default();
+        let home = Home { machine: machine.clone(), commands: commands.clone(), out: out.clone(), seq: seq.clone(), pool: pool.clone(), private: private.clone(), gateway: gateway.clone() };
         // acme's machines have acme/web checked out; anyone else's clones it when asked.
         if owner == "acme" {
             send(&out, &seq, vec![json!({ "kind": "project", "id": "prj_web", "name": "web", "path": "/src/web", "repo": { "owner": "acme", "repo": "web" }, "created_at": 1, "updated_at": 1 })]);
@@ -465,6 +487,17 @@ impl Home {
                             Command::ForwardListen { forward, target, endpoint } => {
                                 Reply::Forward(agent_proto::ForwardInfo { forward: forward.clone(), target: *target, port: 41234, endpoint: endpoint.clone() })
                             }
+                            // As the gateway's host: a client of its own for whoever asked, said in a new `hello` first.
+                            Command::GatewayClientIssue { name, machine, by, .. } => {
+                                let mut g = gateway.lock().unwrap();
+                                let n = g.as_ref().map_or(0, |g| g.clients.len()) + 1;
+                                let client = agent_proto::GatewayClient { id: format!("gwc_{n}"), name: name.clone(), machine: machine.clone(), created_at: 1, created_by: by.clone(), ..Default::default() };
+                                if let Some(g) = g.as_mut() {
+                                    g.clients.push(client.clone());
+                                    let _ = out.send(DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(Some(g.clone())) });
+                                }
+                                Reply::GatewayClient(agent_proto::IssuedClient { client, sealed: a_box(), key_hash: None })
+                            }
                             Command::PoolSigninStart { .. } => Reply::PoolSignin(agent_proto::PoolSigninStarted { url: "https://claude.ai/oauth/authorize?state=st-1".into(), state: "st-1".into() }),
                             Command::PoolSigninStatus { .. } => Reply::PoolSigninStatus(agent_proto::PoolSigninStatus { state: agent_proto::PoolSigninState::Ok, error: None, account: Some("claude-ana.json".into()) }),
                             _ => Reply::Ok,
@@ -484,6 +517,21 @@ impl Home {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         home
+    }
+
+    /// It hosts the model gateway (`info`), and says so in a new `hello`.
+    async fn host_gateway(&self, w: &World, info: agent_proto::GatewayInfo) {
+        *self.gateway.lock().unwrap() = Some(info.clone());
+        let _ = self.out.send(DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(Some(info)) });
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, v) = w.a.req("GET", "/v1/code/agents/acme/machines", None, A).await;
+            if v.as_array().unwrap().iter().any(|m| m["id"] == self.machine.as_str() && !m["info"]["settings"]["gateway"].is_null()) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the host never said it runs the gateway: {v}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 
     fn sent(&self, kind: &str) -> Vec<(String, Command)> {
@@ -1723,6 +1771,138 @@ impl World {
             .query_row("SELECT COUNT(*) FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE b.handle = 'lead' AND t.origin = ?", [origin], |r| r.get(0))
             .unwrap()
     }
+}
+
+// ── the owner's model gateway (§6.1, `gateway`) ──
+
+/// acme's model gateway, as its host says it runs it: Ana's Claude account in it when `claude`.
+fn gateway_info(claude: bool) -> agent_proto::GatewayInfo {
+    let ana = agent_proto::GatewayAccount {
+        id: "acc_ana".into(),
+        provider: agent_proto::SubscriptionProvider::Claude,
+        label: None,
+        email: Some("ana@acme.test".into()),
+        state: agent_proto::AccountState::Ready,
+        error: None,
+        cooling_until: None,
+        created_at: 1,
+        added_by: None,
+    };
+    agent_proto::GatewayInfo {
+        settings: agent_proto::GatewaySettings { enabled: true, ..Default::default() },
+        keys: vec![],
+        clients: vec![],
+        run: agent_proto::GatewayRun::Running { addresses: vec!["127.0.0.1:8790".into()], since: 1 },
+        signins: vec![],
+        accounts: if claude { vec![ana] } else { vec![] },
+    }
+}
+
+impl World {
+    /// acme's model gateway on a machine of its own (not rev's home), its plan saved.
+    async fn gateway(&self, url: &str, claude: bool) -> Home {
+        let host = Home::connect(self, url, "acme").await;
+        host.host_gateway(self, gateway_info(claude)).await;
+        let (s, v) = self.a.req("PUT", "/v1/code/agents/acme/gateway", Some(json!({ "host": host.machine, "acknowledged_at": 1 })), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        host
+    }
+}
+
+/// §3.1, §6.1: once the owner runs a model gateway (an org without a pool), `auto` is the gateway,
+/// for a turn someone asks for and for one no one waits for alike (never an asker's plan), each
+/// recording the setting that chose it.
+#[tokio::test]
+async fn auto_runs_on_the_owners_model_gateway() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let settings = "/v1/code/agents/acme/bots/settings";
+    assert_eq!(w.a.req("GET", settings, None, A).await.1["effective_default"].as_str(), Some("asker_plan"));
+    assert_eq!(w.a.req("PUT", settings, Some(json!({ "default_credential": "gateway" })), A).await.1["code"].as_str(), Some("no_gateway"));
+    w.gateway(&url, true).await;
+    assert_eq!(w.a.req("GET", settings, None, A).await.1["effective_default"].as_str(), Some("gateway"));
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "inherit" })), A).await.0, StatusCode::OK);
+    let (change, session) = w.mention("ana", "@rev make the retry test pass").await;
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/revise"), Some(json!({ "message": "try", "files": { "retry.rs": { "content": "// try\n" } } })), Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Pushed a fix." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    let v = w.session_until(&session, "the asked turn done", |v| v["turns"][0]["state"] == "done").await;
+    let c = &v["turns"][0]["credential"];
+    assert_eq!((c["mode"].as_str(), c["decided_by"].as_str(), c["label"].as_str()), (Some("gateway"), Some("owner.default_credential"), Some("the model gateway")), "{v}");
+    // A failed check wakes it with no one waiting: the gateway too, by the unattended setting.
+    let fail = json!({ "name": "test", "status": "failure", "summary": "FAILED retry::backoff" });
+    assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail), A).await.0, StatusCode::OK);
+    let v = w.session_until(&session, "the check turn running", |v| v["turns"][1]["state"] == "running").await;
+    let t = &v["turns"][1];
+    assert_eq!((t["origin"].as_str(), t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str()), (Some("check"), Some("gateway"), Some("owner.unattended")), "{v}");
+}
+
+/// §6.1: a gateway turn's agents get the gateway as their endpoint, with the bot's own key on its
+/// home: issued by the gateway's host for the bot (its usage is the bot's), sealed straight to the
+/// home, and reached through a port the home forwards when it can't reach the host otherwise.
+/// The next turn names the same key, which the home kept; on the gateway's own computer the bot
+/// reaches it on loopback, with a key of its own there.
+#[tokio::test]
+async fn a_gateway_turn_runs_with_the_bots_own_key() {
+    let w = world().await;
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let host = w.gateway(&url, true).await;
+    let bot = "/v1/code/agents/acme/bots/rev";
+    let (_, b) = w.a.req("PATCH", bot, Some(json!({ "credential": "gateway" })), A).await;
+    let bot_id = b["id"].as_str().unwrap().to_string();
+    let (_, turn) = w.chat("ana", "g1").await;
+    let (_, start) = home.nth("bot.start", 1).await;
+    let Command::BotStart { gateway: Some(g), pool: None, .. } = &start else { panic!("not on the gateway: {start:?}") };
+    assert_eq!((g.base_url.as_str(), g.client.as_str(), g.sealed.is_some()), ("http://127.0.0.1:41234", "gwc_1", true), "{g:?}");
+    let (_, fwd) = home.nth("forward.listen", 1).await;
+    assert!(matches!(&fwd, Command::ForwardListen { target: agent_proto::TunnelTarget::Gateway, endpoint: None, .. }), "{fwd:?}");
+    let (_, issue) = host.nth("gateway.client.issue", 1).await;
+    assert!(
+        matches!(&issue, Command::GatewayClientIssue { name, machine: Some(m), seal_key, public: false, by: Some(by), .. } if name == "@rev" && m.0 == home.machine && *seal_key == "A".repeat(43) && *by == bot_id),
+        "{issue:?}"
+    );
+    let t = w.turn_until("ana", &turn, "running on the gateway", |t| t["state"] == "running").await;
+    assert_eq!((t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str()), (Some("gateway"), Some("bot.credential")), "{t}");
+    assert_eq!(w.as_person("ana", "POST", &format!("{bot}/chat/stop"), None).await.0, StatusCode::OK);
+    w.turn_until("ana", &turn, "stopped", |t| t["state"] == "stopped").await;
+
+    let (_, turn) = w.chat("ana", "g2").await;
+    let (_, start) = home.nth("bot.start", 2).await;
+    let Command::BotStart { gateway: Some(g), .. } = &start else { panic!("not on the gateway: {start:?}") };
+    assert_eq!((g.client.as_str(), g.sealed.is_none()), ("gwc_1", true), "the home keeps the key: {g:?}");
+    assert_eq!(host.sent("gateway.client.issue").len(), 1);
+    assert_eq!(w.as_person("ana", "POST", &format!("{bot}/chat/stop"), None).await.0, StatusCode::OK);
+    w.turn_until("ana", &turn, "stopped", |t| t["state"] == "stopped").await;
+
+    assert_eq!(w.a.req("PATCH", bot, Some(json!({ "home": { "kind": "machine", "id": host.machine } })), A).await.0, StatusCode::OK);
+    w.chat("ana", "g3").await;
+    let (_, start) = host.nth("bot.start", 1).await;
+    let Command::BotStart { gateway: Some(g), .. } = &start else { panic!("not on the gateway: {start:?}") };
+    assert_eq!((g.base_url.as_str(), g.client.as_str(), g.sealed.is_some()), ("http://127.0.0.1:8790", "gwc_2", true), "{g:?}");
+    assert!(host.sent("forward.listen").is_empty(), "the host reaches its own gateway on loopback");
+}
+
+/// §6.1, §6.6: a gateway with no account for the bot's provider holds its turn (`gateway_no_account`),
+/// saying which account to connect, and nothing starts or is issued until one is.
+#[tokio::test]
+async fn a_gateway_without_an_account_for_the_bot_holds_its_turn() {
+    let w = world().await;
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let host = w.gateway(&url, false).await;
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "gateway" })), A).await.0, StatusCode::OK);
+    let (_, turn) = w.chat("ana", "g1").await;
+    let t = w.turn_until("ana", &turn, "held", |t| t["state"] == "held").await;
+    assert_eq!(t["reason"].as_str(), Some("gateway_no_account"), "{t}");
+    assert!(t["reason_text"].as_str().is_some_and(|r| r.starts_with("Connect Claude to the model gateway")), "{t}");
+    let (_, b) = w.a.req("GET", "/v1/code/agents/acme/bots/rev", None, A).await;
+    assert_eq!(b["waiting"]["reason"].as_str(), Some("gateway_no_account"), "{b}");
+    assert!(home.sent("bot.start").is_empty() && host.sent("gateway.client.issue").is_empty());
 }
 
 /// A lead's `bot.start` (§7.5): no project, no branch, `lead`; its prompt and token.

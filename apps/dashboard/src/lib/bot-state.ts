@@ -162,6 +162,8 @@ export function runsOn(credential: TurnCredential | null, home: Home | null): st
       return "nothing set for unattended work";
     case "pool":
       return "runs on the org's pool";
+    case "gateway":
+      return `runs on the model gateway${where ? ` · ${where}` : ""}`;
     case "owner_plan":
     case "asker_plan": {
       const plan = `${credential.plan_of ? `@${credential.plan_of}'s` : article(providerName(credential.provider))} ${providerName(credential.provider)} plan`;

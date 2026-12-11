@@ -33,6 +33,11 @@ describe("the credential a turn runs on, and the setting that decided it (§3.4)
     ["a person's answer decides that turn", personalBot, orgWithPool, { ...bo, chosen: { request: "brq_1", mode: "owner_plan", plan_of: "ana" } }, "owner_plan by request:brq_1 @ana"],
     ["the pool limited holds the turn", orgBot, orgWithPool, { ...ana, poolLimited: true }, "hold pool_limited"],
     ["…or falls back to the org's key when it chose that", orgBot, { ...orgWithPool, pool: { state: "ready", when_limited: "fallback", fallback_endpoint: "acme-anthropic" } }, { ...ana, poolLimited: true }, "endpoint by pool.when_limited acme-anthropic"],
+    ["an org with a model gateway and no pool: its default is the gateway", orgBot, { ...orgNoPool, gateway: true }, ana, "gateway by owner.default_credential"],
+    ["…for work no one waits for too", orgBot, { ...orgNoPool, gateway: true }, nobody, "gateway by owner.unattended"],
+    ["…and a person's, before their own plan", personalBot, { ...person, gateway: true }, ana, "gateway by owner.default_credential"],
+    ["the pool still comes first", orgBot, { ...orgWithPool, gateway: true }, ana, "pool by owner.default_credential"],
+    ["the gateway chosen where none runs holds", { ...orgBot, credential: "gateway" }, { ...orgNoPool, gateway: false }, ana, "hold no_gateway"],
     ["a paused bot holds", { ...orgBot, state: "paused" }, orgWithPool, ana, "hold paused"],
     ["the emergency stop refuses", orgBot, { ...orgWithPool, settings: { ...settings, estop: true } }, ana, "refuse estop"],
   ])("%s", (_, bot, ctx, ask, expected) => {

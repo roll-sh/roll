@@ -81,9 +81,9 @@ async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
     let mut changed = Vec::new();
     for (k, v) in b.as_object().ok_or_else(|| Error::Invalid("the body is an object".into()))? {
         match k.as_str() {
-            "default_credential" => s.default_credential = word(v, k, &["auto", "pool", "asker_plan", "endpoint", "owner_plan"])?,
+            "default_credential" => s.default_credential = word(v, k, &["auto", "pool", "gateway", "asker_plan", "endpoint", "owner_plan"])?,
             "default_endpoint" => s.default_endpoint = endpoint_field(&code, &o, v, k)?,
-            "unattended" => s.unattended = word(v, k, &["auto", "pool", "endpoint"])?,
+            "unattended" => s.unattended = word(v, k, &["auto", "pool", "gateway", "endpoint"])?,
             "unattended_endpoint" => s.unattended_endpoint = endpoint_field(&code, &o, v, k)?,
             "asker_fallback" => s.asker_fallback = endpoint_field(&code, &o, v, k)?,
             "personal_bots" => s.personal_bots = v.as_bool().ok_or_else(|| Error::Invalid("personal_bots is true or false".into()))?,
@@ -105,6 +105,9 @@ async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
     let pool = has_pool(code.db.sql(), &o.id);
     if (s.default_credential == "pool" || s.unattended == "pool") && !pool {
         return Err(Error::Coded(400, "no_pool", format!("{} has no pool: make one first, or choose another way to pay.", o.name)));
+    }
+    if (s.default_credential == "gateway" || s.unattended == "gateway") && crate::agents::gateway::plan(code.db.sql(), &o.id)?.is_none() {
+        return Err(Error::Coded(400, "no_gateway", format!("{} has no model gateway: set up model access first, or choose another way to pay.", o.name)));
     }
     if s.default_credential == "endpoint" && s.default_endpoint.is_none() {
         return Err(no_endpoint("default_credential endpoint needs default_endpoint.".into()));

@@ -397,6 +397,21 @@ A member machine has an ordinary endpoint (agents.md, "Endpoints"):
   came from (`Stored.taken`): leaving (or removing the gateway) puts it back there, if that endpoint
   is still on the machine and nothing else took the provider since.
 
+### Bots on it
+
+The owner's bots run on the gateway by default once it runs (docs/code/bots.md §3.1 and §6.1,
+credential `gateway`; an org's pool still comes first). A bot doesn't join as a machine. Each
+turn's `bot.start` gives its agents the gateway as their endpoint for that turn only:
+- **Its key.** It's the bot's own, one per home, made by the bot (`created_by: bot_…`), named
+  `@<handle>` and sealed by the host to the home. The home keeps the box, and the relay keeps
+  only the client's id (`bot_gateway_keys`).
+- **Its address.** On the gateway's own computer it's loopback. A member home uses its member
+  URL. Otherwise it's a plan URL, or a port the relay forwards, which the relay lets through for
+  a home holding a bot's key.
+- **Usage.** The popup's usage by key shows the bot as itself, with its face and the "bot" chip.
+- **No account.** When the gateway has no account for the bot's provider, its turn holds
+  (`gateway_no_account`), and the bot says "Connect Claude to the gateway", which opens Accounts.
+
 ## Reachability
 
 Machines connect out to roll, and roll never opens a port on them to the outside (agents.md).

@@ -1465,6 +1465,12 @@ export interface BotPool {
   client: string;
   sealed: SealedSecret;
 }
+/** `bot.start`'s model gateway: the bot's own client key on this home (its box only when first issued). */
+export interface BotGateway {
+  base_url: string;
+  client: string;
+  sealed?: SealedSecret;
+}
 
 export interface SettingsBase {
   worktree_dir: string;
@@ -1706,6 +1712,8 @@ export type Command =
       isolated?: boolean;
       /** The org's pool for this turn (docs/code/bots.md §6.3). */
       pool?: BotPool;
+      /** The owner's model gateway for this turn (docs/code/bots.md §6.1). */
+      gateway?: BotGateway;
       /** A lead's turn (§7.5): no checkout, an empty directory of its own. */
       lead?: boolean;
       /** How many agents the turn may run at once (§5.13); none when absent. */
@@ -2936,6 +2944,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       mcp: obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }),
       isolated: optional(bool),
       pool: optional(obj<BotPool>({ base_url: str, client: str, sealed: sealedSecretD })),
+      gateway: optional(obj<BotGateway>({ base_url: str, client: str, sealed: optional(sealedSecretD) })),
       lead: optional(bool),
       agents: optional(int),
       private_to: optional(str),

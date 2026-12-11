@@ -1,3 +1,4 @@
+import { openGatewayPopup } from "@/components/agents/gateway/popup-state";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pause, Play, Trash2, UserRound, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -179,6 +180,8 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
     if (k === "resume") return void run(() => viewerBots.resume(b.owner, b.handle));
     if (k === "unstop") return void run(() => viewerBots.estop(b.owner, b.handle, false));
     if (k === "model") return p.onPane("profile", "model");
+    // The gateway's Accounts, opened where the gateway lives.
+    if (k === "gateway") openGatewayPopup("accounts");
     void navigate({ href: "/dashboard/agents" });
   };
   const stopped = b.estop || !!ctx?.settings.estop || b.state === "stopped";

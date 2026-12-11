@@ -9,6 +9,9 @@ use crate::provider::ProviderConfig;
 use agent_proto::*;
 use std::time::Instant;
 
+/// The bots' keys on the model gateway a machine keeps at most.
+const BOT_GATEWAY_KEYS: usize = 64;
+
 /// A `roll://` key's state until roll's relay sends it.
 const WAITING: &str = "waiting for roll's relay to send this key from roll secrets";
 
@@ -74,6 +77,53 @@ impl Host {
         let key = self.seal.open_with(&agent_proto::pool::client_context(&pool.client), &pool.sealed).map_err(|_| Fail::Invalid("the pool's client key wasn't sealed to this machine".into()))?;
         let using = provider.endpoint_use(&spec, Some(key.expose())).map_err(Fail::Invalid)?;
         Ok(using.apply(self.own_provider_config(id)))
+    }
+
+    /// A bot turn's provider config on the owner's model gateway (docs/code/bots.md §6.1): as
+    /// [`Self::pool_use`], with the gateway as its `gateway` endpoint and the bot's own client key
+    /// on this home (opened here, as a member's endpoint key is; the error never holds it).
+    pub(crate) fn bot_gateway_use(&self, id: &ProviderId, gw: &agent_proto::BotGateway) -> Res<ProviderConfig> {
+        let provider = self.provider(id)?;
+        let spec = EndpointSpec {
+            id: agent_proto::gateway_limits::ENDPOINT_ID.into(),
+            name: "the model gateway".into(),
+            kind: agent_proto::EndpointKind::Gateway,
+            base_url: gw.base_url.clone(),
+            providers: vec![id.clone()],
+            url_env: None,
+            key_env: None,
+            key_ref: None,
+            fallback: false,
+        }
+        .check()
+        .map_err(Fail::Invalid)?;
+        let sealed = gw.sealed.as_ref().ok_or_else(|| Fail::NotFound(format!("the model gateway's key {} isn't kept on this machine", gw.client)))?;
+        let key = self.seal.open(agent_proto::gateway_limits::ENDPOINT_ID, sealed).map_err(|_| Fail::Invalid("the model gateway's key wasn't sealed to this machine".into()))?;
+        let using = provider.endpoint_use(&spec, Some(key.expose())).map_err(Fail::Invalid)?;
+        Ok(using.apply(self.own_provider_config(id)))
+    }
+
+    /// A bot's key on the model gateway, kept sealed in `agent.db` (`bot_gateway_keys`) when the
+    /// relay sends its box, and taken from there when it names the client alone. A missing one is
+    /// `NotFound`, which the relay answers by issuing the bot a new key.
+    pub(crate) fn keep_bot_gateway_key(&self, mut gw: agent_proto::BotGateway) -> Res<agent_proto::BotGateway> {
+        const SETTING: &str = "bot_gateway_keys";
+        let mut kept: Vec<(String, agent_proto::SealedSecret)> = self.store.setting(SETTING)?.unwrap_or_default();
+        match &gw.sealed {
+            Some(sealed) => {
+                kept.retain(|(c, _)| c != &gw.client);
+                kept.push((gw.client.clone(), sealed.clone()));
+                // The newest few: a bot has one key a home, and a key no turn names again is the relay's to revoke.
+                let over = kept.len().saturating_sub(BOT_GATEWAY_KEYS);
+                kept.drain(..over);
+                self.store.put_setting(SETTING, &kept)?;
+            }
+            None => {
+                let found = kept.into_iter().find(|(c, _)| c == &gw.client).map(|(_, s)| s);
+                gw.sealed = Some(found.ok_or_else(|| Fail::NotFound(format!("the model gateway's key {} isn't kept on this machine", gw.client)))?);
+            }
+        }
+        Ok(gw)
     }
 
     /// The endpoint a provider uses, for what `hello` says about it.

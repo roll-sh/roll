@@ -126,6 +126,11 @@ impl Host {
         if let Some(pool) = &bot.pool {
             self.pool_use(&spec.provider, pool)?;
         }
+        if let Some(gw) = bot.gateway.take() {
+            let gw = self.keep_bot_gateway_key(gw)?;
+            self.bot_gateway_use(&spec.provider, &gw)?;
+            bot.gateway = Some(gw);
+        }
         if let Some(id) = thread.filter(|id| self.store.thread_state::<Private>(id).ok().flatten().is_some_and(|p| p.bot.is_some())) {
             let mut rt = self.lock(&id).await?;
             if rt.active.is_some() {

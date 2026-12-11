@@ -118,7 +118,7 @@ fn now() -> u64 {
     code_sql::now_ms().max(0) as u64
 }
 
-pub(super) fn no_plan() -> Error {
+pub(crate) fn no_plan() -> Error {
     Error::NotFound("the gateway (set it up first)".into())
 }
 
@@ -337,12 +337,12 @@ pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRo
 /// Whether `member` reaches `host`'s gateway only through roll's relay: it's a sandbox roll hosts
 /// (no route to the owner's network), or the gateway runs on a sandbox (nothing reaches a
 /// sandbox's network: sandboxes share none).
-fn must_relay(member: &MachineRow, host: &MachineRow) -> bool {
+pub(crate) fn must_relay(member: &MachineRow, host: &MachineRow) -> bool {
     member.sandbox.as_ref().is_some_and(|s| !s.local) || host.sandbox.is_some()
 }
 
 /// The host's own loopback URL, at its gateway's port.
-fn loopback_url(host: &MachineRow) -> String {
+pub(crate) fn loopback_url(host: &MachineRow) -> String {
     let port = host.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()).map_or(8790, |g| g.settings.port);
     format!("http://{}:{port}", std::net::Ipv4Addr::LOCALHOST)
 }
@@ -567,7 +567,7 @@ pub(super) fn pending_revocations(db: &code_sql::Db, owner_id: &str) -> code_sql
 /// Keeps an issued key's hash (a host from before hashes answers none: its keys aren't taken at
 /// the public address, and aren't found when they leak).
 /// A place held for it (`hold`) is given back in the same write.
-fn remember_key(code: &Code, owner_id: &str, issued: &agent_proto::IssuedClient, public: bool, by: Option<&str>, hold: Option<&str>) -> Result<bool> {
+pub(crate) fn remember_key(code: &Code, owner_id: &str, issued: &agent_proto::IssuedClient, public: bool, by: Option<&str>, hold: Option<&str>) -> Result<bool> {
     let Some(hash) = issued.key_hash.as_deref().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
         if let Some(h) = hold {
             super::gateway_people::release(code, h);

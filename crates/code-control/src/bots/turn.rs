@@ -1070,6 +1070,18 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             }
         }
     }
+    // On the owner's model gateway (§6.1): its host now, an account for the bot's provider, and the
+    // bot's own key on this home.
+    let mut gateway = None;
+    if credential["mode"] == "gateway" {
+        match super::gateway::dispatch(code, &bot, &t.id, &m).await.map_err(retry)? {
+            super::gateway::OnGateway::Run(g) => gateway = Some(g),
+            super::gateway::OnGateway::Hold { reason, text, after } => {
+                code.hold_turn(&t, &s, reason, &text).map_err(retry)?;
+                return Ok(StepOutcome::Wait { after });
+            }
+        }
+    }
     // Caps (§7.5), then money on a key reserved in the write that checks the budgets (§7.4).
     if let Some(text) = super::limits::cap(code, &bot, &t).map_err(retry)? {
         return refused(code, &t, "cap", text);
@@ -1153,6 +1165,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         None => format!("@{} in {}", bot.handle, repo.full_name()),
     };
     let api = code.config.api_url.trim_end_matches('/');
+    let reused_key = gateway.as_ref().is_some_and(|g| g.sealed.is_none());
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
@@ -1165,6 +1178,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
         isolated: true,
         pool,
+        gateway: gateway.map(Box::new),
         lead: bot.can_lead,
         agents: agents as u8,
         // A person's chat is theirs alone, and so are the agents it starts.
@@ -1173,6 +1187,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, None).await {
         Reply::Created { id } => id,
         Reply::Error(e) if matches!(e.code, ErrorCode::MachineOffline | ErrorCode::Timeout | ErrorCode::Internal) => return Err(StepOutcome::Retry(e.message)),
+        // The home no longer keeps the bot's key on the gateway: the next try issues another.
+        Reply::Error(e) if reused_key && e.code == ErrorCode::NotFound => {
+            super::gateway::forget_key(code, &bot, &m.id).map_err(retry)?;
+            return Err(StepOutcome::Retry(e.message));
+        }
         Reply::Error(e) => return failed(code, &t, "home_refused", format!("@{}'s home refused the turn: {}", bot.handle, e.message)),
         _ => return failed(code, &t, "home_refused", "the home didn't answer with a thread.".into()),
     };
