@@ -2,7 +2,7 @@ import { Archive, Check, KeySquare, Plus, RotateCw, Signature, Trash2 } from "lu
 import { useState } from "react";
 import { Dialog } from "../agents/ui/dialog";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, until, useLoad } from "./ui";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, sized, until, useLoad } from "./ui";
 import type { TransitKey, TransitKeyType } from "@/lib/secrets-api";
 import { copyText } from "@/lib/clipboard";
 
@@ -11,6 +11,24 @@ import { copyText } from "@/lib/clipboard";
  * decrypt through roll (`…/transit/{name}/encrypt`, `roll secrets transit encrypt`) and the key never
  * leaves it. Rotating adds a version new encryptions use; older ones keep decrypting.
  */
+/** The schedules offered, in seconds (an hour at least, as Vault's; 0: only by hand). */
+const ROTATE_EVERY: [number, string][] = [
+  [0, "Rotates by hand"],
+  [86_400, "Every day"],
+  [7 * 86_400, "Every week"],
+  [30 * 86_400, "Every 30 days"],
+  [90 * 86_400, "Every 90 days"],
+  [365 * 86_400, "Every year"],
+];
+/** A period as the picker says it, one set from the CLI too (`--auto-rotate 36h`). */
+function rotateLabel(s: number): string {
+  const known = ROTATE_EVERY.find(([v]) => v === s);
+  if (known) return known[1];
+  if (s % 86_400 === 0) return `Every ${s / 86_400} days`;
+  if (s % 3600 === 0) return `Every ${s / 3600} hours`;
+  return `Every ${Math.round(s / 60)} minutes`;
+}
+
 export function TransitKeys() {
   const { api, project } = useSecrets();
   const list = useLoad(() => api.transitKeys(), [api]);
@@ -108,6 +126,20 @@ export function TransitKeys() {
                 <span className="ml-auto text-[11px] text-subtle">
                   made {ago(k.created_at)} · <ActorMark who={k.created_by} />
                 </span>
+                <select
+                  value={k.auto_rotate_period}
+                  disabled={!!busy}
+                  onChange={(e) => void run(k.name, () => api.setTransitAutoRotate(k.name, Number(e.target.value)))}
+                  aria-label={`How often ${k.name} rotates`}
+                  title="Rotate on a schedule: a period after its newest version (a hand rotation moves it on too); older versions keep decrypting"
+                  className={`${sized} h-7 w-auto py-0 text-[11.5px]`}
+                >
+                  {[...new Set([...ROTATE_EVERY.map(([s]) => s), k.auto_rotate_period])].map((s) => (
+                    <option key={s} value={s}>
+                      {rotateLabel(s)}
+                    </option>
+                  ))}
+                </select>
                 <button className={ghost} disabled={!!busy} onClick={() => void copyPublic(k.name)} aria-label={`Copy ${k.name}'s public key`} title="Copy the public key (PEM) that checks this key's signatures">
                   {copied === k.name ? <Check className="size-3.5 text-ok" /> : <Signature className="size-3.5" />}
                 </button>
