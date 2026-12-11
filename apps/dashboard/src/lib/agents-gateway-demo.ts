@@ -186,7 +186,8 @@ export class DemoGateway {
       keys: ups.map((u) => ({ upstream: u.id, key: u.key_ref ? "reference" : (this.keys.get(u.id) ?? "none") })),
       clients: [...this.clients],
       run: this.settings.enabled ? { state: "running", addresses, since: this.since } : { state: "stopped" },
-      signins: [...DEMO_SIGNINS],
+      // `&old-gateway`: a host from before subscription sign-ins, which takes API keys only.
+      ...(oldHost() ? {} : { signins: [...DEMO_SIGNINS] }),
       accounts: [...this.accounts],
     };
   }
@@ -591,6 +592,9 @@ type SigninCommand = Extract<
 
 /** The subscriptions the demo's gateway reports it can sign in to. */
 const DEMO_SIGNINS: SubscriptionProvider[] = ["claude", "codex", "copilot"];
+
+/** The page asked for a gateway host that predates sign-ins (`&old-gateway`). */
+const oldHost = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("old-gateway");
 
 /** The first port a member's daemon listens on for the relay's forward (the daemon picks any free one). */
 const RELAY_PORT = 41875;

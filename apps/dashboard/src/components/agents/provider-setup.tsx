@@ -11,10 +11,10 @@ import { useState } from "react";
 import { reachable, type Machine, type ProviderInfo } from "@/lib/agents-api";
 import { readiness } from "@/lib/agents-setup";
 import { setAgentsView } from "@/lib/agents-surface";
-import { accessOffer, type AccessOffer } from "@/lib/model-access";
+import { accessOffer, ONE_CLICK_LINE, type AccessOffer } from "@/lib/model-access";
 import { primary } from "../ui";
 import { useCanvasAccess } from "./access";
-import { ONE_CLICK_LINE } from "./model-access";
+import { OneClickLine } from "./model-access";
 import { SignInPanel, startSignIn, useSignIns } from "./sign-in";
 import { useAgents } from "./use-agents";
 
@@ -52,7 +52,8 @@ export const openRegistry = (machine: string) =>
  * The panel, or nothing when an agent can run there (or it's offline: the card says so). On the
  * canvas, a machine whose providers need a login is offered model access first (docs/code/gateway.md,
  * "One click"): "Set up model access", or "Use <gateway>" when the owner has one, or, for a new
- * sandbox the relay is joining, that it is; signing in on the machine alone is the quiet way.
+ * sandbox the relay is joining, that it is; signing in on the machine alone is the quiet way. The
+ * one click runs without a dialog: its line takes the button's place while it goes.
  */
 export function ProviderSetup({ machine, className = "" }: { machine: Machine; className?: string }) {
   const { client, focus, readOnly } = useAgents();
@@ -71,6 +72,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
         offer={accessOffer(machine, access.plan, machines)}
         className={className}
         onSetUp={() => access.setUpAccess()}
+        going={access.oneClick}
         onUse={() => access.joinGateway(machine.id)}
         onAlone={() => setAlone(true)}
       />
@@ -154,8 +156,11 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
   );
 }
 
-/** The card's model access offer: one primary button, the notice's line, and signing in here alone. */
-function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone }: { machine: Machine; offer: AccessOffer; className: string; onSetUp: () => void; onUse: () => Promise<void>; onAlone: () => void }) {
+/**
+ * The card's model access offer: one primary button, the notice's line, and signing in here alone.
+ * While the one click runs (`going`), its line instead of the button.
+ */
+function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone, going }: { machine: Machine; offer: AccessOffer; className: string; onSetUp: () => void; onUse: () => Promise<void>; onAlone: () => void; going: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const link = "text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline";
@@ -174,8 +179,10 @@ function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone }
     <div data-nodrag role="group" aria-label="Model access" className={`space-y-2 rounded-lg border border-accent/35 px-3 py-2.5 ${className}`}>
       {offer.kind === "joining" ? (
         <p data-line className="text-[12px]">
-          <span className="shimmer">Joining {offer.name}…</span>
+          <span className="shimmer">Joining your model access…</span>
         </p>
+      ) : offer.kind === "setup" && going ? (
+        <OneClickLine />
       ) : (
         <>
           <p data-line className="text-[12px]">{offer.kind === "use" ? `Use ${offer.name} to start working on ${machine.name}.` : `Give ${machine.name} and your other machines their models, in one click.`}</p>
@@ -185,9 +192,11 @@ function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone }
           <p className="text-[11px] leading-snug text-subtle">{offer.kind === "use" ? (offer.host ? `Its AI requests go out from ${offer.host.name}.` : null) : ONE_CLICK_LINE}</p>
         </>
       )}
-      <button type="button" onClick={onAlone} className={link}>
-        Sign in on this machine only
-      </button>
+      {!(offer.kind === "setup" && going) && (
+        <button type="button" onClick={onAlone} className={link}>
+          Sign in on this machine only
+        </button>
+      )}
       {error && (
         <p role="alert" className="text-[12px] text-danger">
           {error}

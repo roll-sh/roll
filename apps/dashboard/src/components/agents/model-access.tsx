@@ -1,130 +1,103 @@
 /**
- * Model access in one click (docs/code/gateway.md, "One click"; `lib/model-access.ts`): the dialog
- * that plays the steps as they happen (a sandbox rented, the gateway started there, every machine
- * on it, new sandboxes joining on their own), then the sign-in on it: the subscriptions its host
- * reports (`GatewayInfo.signins`), or an API key when it reports none. Nothing here holds a key
- * or a sign-in's code: a key is sealed to the host in this browser, a pasted callback address too,
- * and both fields empty before anything is sent.
+ * Model access (docs/code/gateway.md, "One click"; `lib/model-access.ts`).
  *
- * The shared dialog (`ui/dialog.tsx`): it waits while the steps run (Escape, the scrim and ×), and
- * gives focus back after.
+ * - **One click, quietly** (`useOneClick`, `OneClickLine`): "Set up model access" runs every step
+ *   without a dialog. Wherever it was pressed (and on the canvas's toolbar and gateway card) one
+ *   calm line says it's going, with the step as a detail; a failure is one line with Try again,
+ *   which waits for the sandbox it rented rather than renting another. The button's own line is
+ *   THE NOTICE (`ONE_CLICK_LINE`): pressing it is the acknowledgement.
+ * - **Your accounts** (`ProviderList`, `ConnectProvider`): the gateway's, which every machine on it
+ *   uses. Per provider, a chooser (a `pop` popover): its subscription first, then its API key,
+ *   then a custom endpoint. Several accounts of one provider take turns. A host that reports no
+ *   sign-ins (an older roll) shows the subscription disabled with why; the API key stays.
+ * - **What a machine needs** (`AccountNeeded`): a machine that sends a provider through the gateway
+ *   with nothing there to serve it gets "Connect <provider>" on its card and in the launcher.
+ *
+ * Nothing here holds a key or a sign-in's code: a key is sealed to the gateway in this browser, a
+ * pasted callback address too, and both fields empty before anything is sent. The host is how the
+ * gateway is reached, never what the person signs in to: the sign-in UI doesn't name it.
  */
 
-import { Check, ClipboardCopy, ExternalLink, KeyRound, LogIn, Sparkles, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Cable, Check, ChevronLeft, ClipboardCopy, ExternalLink, KeyRound, LogIn, Plus, Sparkles } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import { flushSync } from "react-dom";
-import { GATEWAY_PORT, reachable, type GatewayAccount, type GatewaySignin, type Machine, type SubscriptionProvider, type UpstreamKind } from "@/lib/agents-api";
+import { GATEWAY_PORT, reachable, type GatewayAccount, type GatewayPlan, type GatewaySignin, type Machine, type MachineId } from "@/lib/agents-api";
 import { accessChanged } from "@/lib/agents-access";
-import { gatewayOn, joinProviders, joinUrl, KIND_PRESETS, noticeText, reachLine } from "@/lib/agents-gateway";
-import { gatewayName, gatewaySigninsOn, hostAccounts, hostProblem, hostSignins, setUpModelAccess, signinName, type AccessDeps, type AccessStep } from "@/lib/model-access";
+import { gatewayOn, joinProviders, joinUrl, KIND_PRESETS, reachLine } from "@/lib/agents-gateway";
+import {
+  accountsNeeded,
+  gatewayName,
+  gatewayProviders,
+  gatewaySigninsOn,
+  hostProblem,
+  KEY_NAMES,
+  ONE_CLICK_LINE,
+  served,
+  setUpModelAccess,
+  signinBlocked,
+  signinName,
+  stepWords,
+  type AccessDeps,
+  type AccessStep,
+  type ModelProvider,
+  type ProviderAccounts,
+} from "@/lib/model-access";
 import { copyPlain } from "@/lib/clipboard";
+import { setAgentsView } from "@/lib/agents-surface";
 import { confirmAction } from "@/components/confirm-dialog";
 import { field } from "./settings-ui";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
-import { cn } from "./ui";
-import { Dialog, useKept } from "./ui/dialog";
-import { useAgents, useAgentsSnapshot } from "./use-agents";
+import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";
+import { useAgents } from "./use-agents";
 
-/** The line beside every "Set up model access": pressing it is reading the notice (`acknowledged_at`). */
-export const ONE_CLICK_LINE = "roll rents a small sandbox for it, billed to you. Your machines' AI requests go out from it.";
+export { ONE_CLICK_LINE };
 
-interface Row {
-  key: string;
-  words: string;
-  state: "busy" | "ok" | "failed" | "skipped";
-  detail?: string;
-}
+// ── one click, quietly ──
 
-/** The steps' rows from what `setUpModelAccess` says. */
-function apply(rows: Row[], s: AccessStep): Row[] {
-  const settle = (rs: Row[]) => rs.map((r) => (r.state === "busy" ? { ...r, state: "ok" as const } : r));
-  const add = (r: Row) => [...settle(rows), r];
-  switch (s.step) {
-    case "renting":
-      return add({ key: "rent", words: `Rent a ${s.size.charAt(0).toUpperCase()}${s.size.slice(1)} sandbox${s.price ? ` (${s.price} while it runs)` : ""}`, state: "busy" });
-    case "starting":
-      return add({ key: "start", words: `Wait for ${s.name} to start (about a minute)`, state: "busy" });
-    case "configuring":
-      return add({ key: "configure", words: `Start the gateway on ${s.host}`, state: "busy" });
-    case "saving":
-      return add({ key: "save", words: "Save it: new sandboxes use it on their own", state: "busy" });
-    case "joining":
-      return add({ key: `m:${s.machine}`, words: `${s.name} uses it`, state: "busy" });
-    case "joined": {
-      const key = `m:${s.machine}`;
-      const row: Row = { key, words: `${s.name} uses it`, state: s.error ? "failed" : s.skipped ? "skipped" : "ok", ...(s.error || s.skipped ? { detail: s.error ?? s.skipped } : {}) };
-      const settled = settle(rows.filter((r) => r.key !== key));
-      return [...settled, s.skipped ? { ...row, words: s.name } : row];
-    }
-    case "done":
-      return settle(rows);
-  }
-}
+export type OneClickState =
+  | { phase: "idle" }
+  | { phase: "busy"; step: AccessStep | null; picked?: MachineId; rented?: MachineId; host?: MachineId }
+  | { phase: "failed"; error: string; picked?: MachineId; rented?: MachineId; host?: MachineId };
 
-function Steps({ rows, failed }: { rows: Row[]; failed: string | null }) {
-  return (
-    <ol className="space-y-1.5" aria-label="Setting up model access">
-      {rows.map((r, i) => {
-        const broke = failed && i === rows.length - 1 && r.state === "busy";
-        return (
-          <li key={r.key} className="flex items-start gap-2 text-[12.5px]" aria-current={r.state === "busy" && !broke ? "step" : undefined}>
-            <span className="mt-0.5 grid size-4 shrink-0 place-items-center" aria-hidden>
-              {broke || r.state === "failed" ? (
-                <X className="size-3.5 text-danger" strokeWidth={1.5} />
-              ) : r.state === "busy" ? (
-                <span className="size-1.5 rounded-full bg-accent motion-safe:animate-pulse" />
-              ) : r.state === "skipped" ? (
-                <span className="size-1.5 rounded-full bg-subtle/60" />
-              ) : (
-                <Check className="size-3.5 text-ok" strokeWidth={1.5} />
-              )}
-            </span>
-            <span className="min-w-0">
-              <span className={cn(r.state === "busy" && !broke && "shimmer", r.state === "skipped" && "text-muted")}>{r.words}</span>
-              {r.detail && <span className={cn("block text-[11.5px]", r.state === "failed" ? "text-danger" : "text-subtle")}>{r.detail}</span>}
-            </span>
-          </li>
-        );
-      })}
-    </ol>
-  );
+let oneClick: OneClickState = { phase: "idle" };
+/** Which run is the current one (a reset leaves an older one talking to nobody). */
+let runs = 0;
+let stopped = false;
+const listeners = new Set<() => void>();
+const setOneClick = (s: OneClickState) => {
+  oneClick = s;
+  for (const f of listeners) f();
+};
+const subscribe = (f: () => void) => (listeners.add(f), () => void listeners.delete(f));
+
+/** Back to idle (a test between runs). */
+export function resetOneClick() {
+  runs++;
+  setOneClick({ phase: "idle" });
 }
 
 /**
- * "Set up model access": starts as it opens (one click). `host`: a machine the person picked
- * instead of a new sandbox.
+ * The one click, shared by every place that offers it: one run at a time, its state on every one
+ * of them. `start(host)`: on that machine instead of a new sandbox.
  */
-export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { open: boolean; onClose: () => void; onExited?: () => void; host?: string }) {
+export function useOneClick() {
   const { client, services, owner } = useAgents();
-  const data = useAgentsSnapshot(client)?.data ?? client.data;
-  const [rows, setRows] = useState<Row[]>([]);
-  const [state, setState] = useState<"busy" | "signin" | "failed">("busy");
-  const [error, setError] = useState<string | null>(null);
-  const [hostId, setHostId] = useState<string | null>(picked ?? null);
-  // The sandbox this dialog rented: Try again waits for it, never rents a second.
-  const [rented, setRented] = useState<string | null>(null);
-  // Waiting for the sandbox to start (up to minutes): it can be closed then, and the sandbox stays.
-  const [waiting, setWaiting] = useState(false);
-  const alive = useRef(true);
-  const started = useRef(false);
-  const host = hostId ? data.machines.get(hostId)?.value : undefined;
-
-  const run = async (on?: string, again?: string) => {
+  const state = useSyncExternalStore(subscribe, () => oneClick, () => oneClick);
+  const run = async (picked: MachineId | undefined, rented: MachineId | undefined) => {
+    if (oneClick.phase === "busy") return;
     const gw = services?.gateway;
-    if (!services || !gw) {
-      setState("failed");
-      setError("This roll server has no gateway.");
-      return;
-    }
-    setRows([]);
-    setError(null);
-    setState("busy");
-    const machines = () => Promise.resolve([...client.data.machines.values()].map((r) => r.value));
+    if (!services || !gw) return setOneClick({ phase: "failed", error: "This roll server has no gateway." });
+    stopped = false;
+    const gen = ++runs;
+    const mine = () => gen === runs;
+    let at: Extract<OneClickState, { phase: "busy" }> = { phase: "busy", step: null, ...(picked ? { picked } : {}), ...(rented ? { rented } : {}) };
+    setOneClick(at);
+    let shown = false;
     const deps: AccessDeps = {
       list: () => services.sandboxes.list(owner),
       create: (req) => services.sandboxes.create(owner, req),
-      machines,
+      machines: () => Promise.resolve([...client.data.machines.values()].map((r) => r.value)),
       configure: async (h, settings) => void (await gatewayOn(client, h).configure(settings)),
       getPlan: () => gw.get(owner),
       savePlan: (p) => gw.save(owner, p),
@@ -138,113 +111,121 @@ export function ModelAccessSetup({ open, onClose, onExited, host: picked }: { op
       now: () => Date.now(),
     };
     try {
-      const done = await setUpModelAccess(deps, on ? { host: on } : again ? { rented: again } : {}, (s) => {
-        if (!alive.current) return;
-        if (s.step === "starting") setRented(s.id);
-        if (s.step === "configuring") setHostId(s.id);
-        setWaiting(s.step === "starting");
-        setRows((rs) => apply(rs, s));
-      }, () => !alive.current);
-      if (!alive.current) return;
-      setHostId(done.host.id);
-      accessChanged();
-      setState("signin");
+      await setUpModelAccess(
+        deps,
+        picked ? { host: picked } : rented ? { rented } : {},
+        (s) => {
+          if (!mine()) return;
+          at = { ...at, step: s, ...(s.step === "starting" ? { rented: s.id } : {}), ...(s.step === "configuring" ? { host: s.id } : {}) };
+          setOneClick(at);
+          // Saved: the gateway's card comes onto the canvas while the machines join.
+          if (!shown && (s.step === "joining" || s.step === "joined")) {
+            shown = true;
+            accessChanged();
+          }
+        },
+        () => stopped || !mine(),
+      );
+      if (mine()) setOneClick({ phase: "idle" });
     } catch (e) {
-      if (!alive.current) return;
-      setWaiting(false);
-      setError(message(e));
-      setState("failed");
+      if (mine()) setOneClick({ phase: "failed", error: message(e), ...(at.picked ? { picked: at.picked } : {}), ...(at.rented ? { rented: at.rented } : {}), ...(at.host ? { host: at.host } : {}) });
+    } finally {
       accessChanged();
     }
   };
+  return {
+    state,
+    start: (host?: MachineId) => void run(host, undefined),
+    /** Again where it was: the host it reached, or the sandbox it rented (never a second one). */
+    retry: () => {
+      const s = oneClick;
+      if (s.phase !== "failed") return;
+      void run(s.host ?? s.picked, s.host ? undefined : s.rented);
+    },
+    /** Stop waiting for the sandbox to start: it stays in Sandboxes. */
+    stop: () => {
+      stopped = true;
+    },
+    dismiss: () => setOneClick({ phase: "idle" }),
+  };
+}
 
-  useEffect(() => {
-    alive.current = true;
-    if (!started.current) {
-      started.current = true;
-      void run(picked);
-    }
-    return () => {
-      alive.current = false;
-    };
-    // Once, as it opens.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const hostName = host?.name ?? "the sandbox";
-  // THE NOTICE names the machines that will use it (the one being rented isn't one of them).
-  const others = [...data.machines.values()]
-    .map((r) => r.value)
-    .filter((m) => m.id !== hostId && !(m.sandbox && m.name === "model-access" && !hostId))
-    .map((m) => m.name)
-    .sort();
-  return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      onExited={onExited}
-      busy={state === "busy" && !waiting}
-      className="sm:w-[min(520px,100%)]"
-      title="Set up model access"
-      lead={`Your own gateway, on ${picked ? (host?.name ?? "the machine you picked") : "a small sandbox of yours"}: every machine of yours reaches its models through it, and new sandboxes do too.`}
-      footer={
-        <>
-          <span className="ml-auto" />
-          {state === "failed" ? (
-            <>
-              <button type="button" onClick={onClose} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:text-fg">
-                Close
-              </button>
-              <button type="button" onClick={() => void run(hostId ?? picked, hostId ? undefined : (rented ?? undefined))} className={primaryBtn}>
-                Try again
-              </button>
-            </>
-          ) : (
-            <>
-              {waiting && (
-                <button type="button" onClick={onClose} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:text-fg" title="It keeps starting in Sandboxes; set model access up on it from its card">
-                  Stop waiting
-                </button>
-              )}
-              <button type="button" disabled={state === "busy"} onClick={onClose} className={primaryBtn}>
-                {state === "busy" ? <span className="shimmer">Setting up…</span> : "Done"}
-              </button>
-            </>
-          )}
-        </>
-      }
-    >
-      <div className="space-y-3 pt-1">
-        <Steps rows={rows} failed={state === "failed" ? error : null} />
-        {error && (
-          <p role="alert" className="text-[12px] text-danger">
-            {error}
-          </p>
+/**
+ * The one click going on, in one line (nothing while idle): the step as a detail, or what failed
+ * with Try again. `compact` (a toolbar): one line, the details in its title.
+ */
+export function OneClickLine({ className, compact = false }: { className?: string; compact?: boolean }) {
+  const { state, retry, stop, dismiss } = useOneClick();
+  if (state.phase === "idle") return null;
+  const link = "text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline";
+  if (compact)
+    return (
+      <p data-nodrag role={state.phase === "failed" ? "alert" : "status"} className={cn("flex min-w-0 items-center gap-2 text-[12px] whitespace-nowrap", className)} title={state.phase === "failed" ? state.error : state.step ? stepWords(state.step) : undefined}>
+        {state.phase === "failed" ? (
+          <>
+            <span className="min-w-0 truncate text-danger">Model access didn&apos;t set up</span>
+            <button type="button" onClick={retry} className={link}>
+              Try again
+            </button>
+          </>
+        ) : (
+          <span className="min-w-0 truncate shimmer">Setting up model access…</span>
         )}
-        <p data-gateway-notice className="text-[11.5px] leading-snug text-subtle">
-          {noticeText(hostName, others.length ? { kind: "machines", names: others } : { kind: "sandboxes" }, false)}
+      </p>
+    );
+  if (state.phase === "failed")
+    return (
+      <div data-nodrag className={cn("space-y-1", className)}>
+        <p role="alert" className="text-[12px] leading-snug text-danger">
+          {state.error}
         </p>
-        {state === "signin" && host && <GatewaySignIn host={host} lead />}
+        <p className="flex items-center gap-3">
+          <button type="button" onClick={retry} className={link}>
+            Try again
+          </button>
+          <button type="button" onClick={dismiss} className={link}>
+            Dismiss
+          </button>
+        </p>
       </div>
-    </Dialog>
+    );
+  const detail = state.step ? stepWords(state.step) : undefined;
+  return (
+    // The step shows only where the line has room for it (never cut mid-word); its title has it always.
+    <div className={cn("@container min-w-0", className)}>
+    <p data-nodrag role="status" title={detail} className="flex min-w-0 items-baseline gap-2 text-[12px] whitespace-nowrap">
+      <span className="shrink-0 shimmer">Setting up model access…</span>
+      {detail && <span className="hidden min-w-0 truncate text-[11px] text-subtle @[22rem]:inline">{detail}</span>}
+      {state.step?.step === "starting" && (
+        <button type="button" onClick={stop} className="ml-auto shrink-0 rounded px-1 text-[11px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg" title="It keeps starting in Sandboxes; set model access up again once it's up">
+          Stop
+        </button>
+      )}
+    </p>
+    </div>
   );
 }
 
 /**
  * Model access first in a machine's Endpoints: nothing once it uses the gateway (its endpoint,
  * below, says so with the notice), "Use <gateway>" when the owner has one, else "Set up model
- * access" with running it on this machine as the quiet way. The dialog outlives the offer: once
- * the machine joins, the offer goes but the sign-in step stays.
+ * access" with running it on this machine as the quiet way.
  */
 export function MachineModelAccess({ machine, uses }: { machine: Machine; uses: boolean }) {
   const { services, owner, readOnly } = useAgents();
   const g = useGatewayPlan();
-  const [setup, setSetup] = useState<{ host?: string } | null>(null);
-  const kept = useKept(setup);
+  const one = useOneClick();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const member = g.plan?.members?.find((m) => m.machine === machine.id);
   const joined = !!member?.client && !member.error;
+  const going = one.state.phase !== "idle";
+  // Reload the plan once the one click settles here.
+  const was = useRef(going);
+  useEffect(() => {
+    if (was.current && !going) void g.reload();
+    was.current = going;
+  }, [going, g]);
   const offer = !readOnly && !g.unavailable && g.plan !== undefined && !uses && !joined;
   const join = async () => {
     const api = services?.gateway;
@@ -265,80 +246,235 @@ export function MachineModelAccess({ machine, uses }: { machine: Machine; uses: 
     }
   };
   const canHost = !hostProblem(machine);
+  if (!offer) return null;
   return (
-    <>
-      {offer && (
-        <div className="px-3.5 py-3 text-[13px]" role="group" aria-label="Model access">
-          <div className="flex flex-wrap items-start gap-3">
-            <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-panel-2 text-muted inset-shadow-highlight" aria-hidden>
-              <Sparkles className="size-3.5" strokeWidth={1.5} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <h4 className="truncate font-medium tracking-[-0.01em]">{g.plan ? gatewayName(g.host) : "Model access"}</h4>
-              <p className="mt-0.5 text-[12px] text-subtle">
-                {g.plan
-                  ? (reachLine(machine, g.plan, g.host) ?? `Its agents reach their models through your gateway, with a key of ${machine.name}'s own.`)
-                  : "Your own gateway: every machine of yours on it, new sandboxes too, signed in to a subscription or an API key once."}
-              </p>
-            </div>
-            {g.plan ? (
-              <button type="button" disabled={busy || !reachable(machine)} onClick={() => void join()} className={primaryBtn}>
-                {busy ? <span className="shimmer">Joining…</span> : `Use ${g.host?.name ?? "the gateway"}`}
-              </button>
-            ) : (
-              <button type="button" onClick={() => setSetup({})} className={primaryBtn}>
-                <Sparkles className="size-3.5" strokeWidth={1.5} /> Set up model access
-              </button>
-            )}
-          </div>
-          {g.plan ? (
-            <GatewayNotice className="mt-2.5" host={g.host?.name ?? "the gateway's computer"} who={{ kind: "this" }} fallback={!!g.plan.fallback} self={g.plan.host === machine.id} />
-          ) : (
-            <p className="mt-2 pl-9 text-[11.5px] leading-snug text-subtle">
-              {ONE_CLICK_LINE}
-              {canHost && (
-                <>
-                  {" "}
-                  <button type="button" onClick={() => setSetup({ host: machine.id })} className="text-muted underline-offset-2 hover:text-fg hover:underline">
-                    Run it on {machine.name} instead
-                  </button>
-                </>
-              )}
-            </p>
-          )}
-          {(problem ?? member?.error) && (
-            <p role="alert" className="mt-1.5 text-[12px] text-danger">
-              {problem ?? member?.error}
-            </p>
-          )}
+    <div className="px-3.5 py-3 text-[13px]" role="group" aria-label="Model access">
+      <div className="flex flex-wrap items-start gap-3">
+        <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-panel-2 text-muted inset-shadow-highlight" aria-hidden>
+          <Sparkles className="size-3.5" strokeWidth={1.5} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h4 className="truncate font-medium tracking-[-0.01em]">{g.plan ? gatewayName(g.host) : "Model access"}</h4>
+          <p className="mt-0.5 text-[12px] text-subtle">
+            {g.plan
+              ? (reachLine(machine, g.plan, g.host) ?? `Its agents reach their models through your gateway, with a key of ${machine.name}'s own.`)
+              : "Your own gateway: every machine of yours on it, new sandboxes too. Connect your accounts when you need them."}
+          </p>
         </div>
+        {g.plan ? (
+          <button type="button" disabled={busy || !reachable(machine)} onClick={() => void join()} className={primaryBtn}>
+            {busy ? <span className="shimmer">Joining…</span> : `Use ${g.host?.name ?? "the gateway"}`}
+          </button>
+        ) : (
+          !going && (
+            <button type="button" onClick={() => one.start()} className={primaryBtn}>
+              <Sparkles className="size-3.5" strokeWidth={1.5} /> Set up model access
+            </button>
+          )
+        )}
+      </div>
+      {g.plan ? (
+        <GatewayNotice className="mt-2.5" host={g.host?.name ?? "the gateway's computer"} who={{ kind: "this" }} fallback={!!g.plan.fallback} self={g.plan.host === machine.id} />
+      ) : going ? (
+        <OneClickLine className="mt-2 pl-9" />
+      ) : (
+        <p className="mt-2 pl-9 text-[11.5px] leading-snug text-subtle">
+          {ONE_CLICK_LINE}
+          {canHost && (
+            <>
+              {" "}
+              <button type="button" onClick={() => one.start(machine.id)} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+                Run it on {machine.name} instead
+              </button>
+            </>
+          )}
+        </p>
       )}
-      {kept.value && <ModelAccessSetup key={kept.key} open={kept.open} onExited={kept.onExited} host={kept.value.host} onClose={() => (setSetup(null), void g.reload())} />}
-    </>
+      {(problem ?? member?.error) && (
+        <p role="alert" className="mt-1.5 text-[12px] text-danger">
+          {problem ?? member?.error}
+        </p>
+      )}
+    </div>
   );
 }
 
-const API_KINDS: UpstreamKind[] = ["anthropic", "openai"];
-
-/**
- * Accounts on the gateway: a subscription sign-in for each one its host reports, or, on a host that
- * reports none, an API key (Anthropic or OpenAI) sealed to the host here.
- */
-export function GatewaySignIn({ host, lead = false, onAdded }: { host: Machine; lead?: boolean; onAdded?: () => void }) {
-  const signins = hostSignins(host);
-  const accounts = hostAccounts(host);
-  return (
-    <section aria-label="Sign in on the gateway" className="space-y-2.5 rounded-xl border border-line-2 bg-panel p-3 inset-shadow-highlight">
-      {lead && (
-        <p className="text-[13px] font-[590] tracking-[-0.01em]">{signins ? "Sign in to a subscription" : "Add an API key"}</p>
-      )}
-      {accounts.length > 0 && <Accounts host={host} accounts={accounts} />}
-      {signins ? <SubscriptionSignIn host={host} providers={signins} onAdded={onAdded} /> : <ApiKey host={host} onAdded={onAdded} />}
-    </section>
-  );
-}
+// ── your accounts ──
 
 const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out" };
+
+/** A provider's state in a few words: "2 accounts", "API key", "Not connected". */
+export function accountsWords(p: ProviderAccounts): string {
+  const n = p.accounts.length;
+  const parts = [n ? `${n} ${n === 1 ? "account" : "accounts"}` : "", p.key ? "API key" : "", !n && !p.key && p.others.length ? `via ${p.others[0]}` : ""].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "Not connected";
+}
+
+/**
+ * Your accounts on the gateway, a row per provider: what's connected, and Connect (or the accounts
+ * and "Add another") in a popover. `compact`: the canvas card's rows.
+ */
+export function ProviderList({ host, compact = false, editable = true }: { host: Machine; compact?: boolean; editable?: boolean }) {
+  const rows = gatewayProviders(host);
+  return (
+    <ul aria-label="Your accounts" className={cn(compact ? "-mx-1 space-y-px" : "divide-y divide-line overflow-hidden rounded-lg border border-line-2")}>
+      {rows.map((p) => {
+        const on = served(p);
+        const words = accountsWords(p);
+        const failing = p.accounts.length > 0 && p.accounts.every((a) => a.state === "failed" || a.state === "signed_out") && !p.key && !p.others.length;
+        return (
+          <li key={p.provider.id} className={cn("flex min-w-0 items-center gap-2", compact ? "rounded-md px-1 py-0.5 text-[11.5px]" : "px-2.5 py-1.5 text-[12.5px]")}>
+            <span className={cn("size-1.5 shrink-0 rounded-full", failing ? "bg-danger" : on ? "bg-ok" : "bg-faint")} aria-hidden />
+            <span className="min-w-0 flex-1 truncate">
+              <span className={on ? "text-fg" : "text-muted"}>{p.provider.name}</span>
+              {on && <span className="text-subtle"> · {words}</span>}
+            </span>
+            {editable && (
+              <ConnectProvider
+                host={host}
+                provider={p.provider}
+                trigger={
+                  <button data-nodrag type="button" className={cn("shrink-0 rounded px-1 text-accent outline-none hover:underline focus-visible:ring-1 focus-visible:ring-accent/50", compact ? "text-[11.5px]" : "text-[12px]")} aria-label={on ? `${p.provider.name} accounts` : `Connect ${p.provider.name}`}>
+                    {on ? "Manage" : "Connect"}
+                  </button>
+                }
+              />
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
+ * "Connect <provider>": a popover from `trigger` with the provider's accounts (when it has any)
+ * and the ways to add one: its subscription (recommended), its API key, a custom endpoint.
+ */
+export function ConnectProvider({ host, provider, trigger, side = "right", align = "start", defaultOpen = false }: { host: Machine; provider: ModelProvider; trigger: ReactElement; side?: "right" | "bottom" | "top" | "left"; align?: "start" | "center" | "end"; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [key, setKey] = useState(0);
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(o) => {
+        setOpen(o);
+        if (o) setKey((k) => k + 1);
+      }}
+    >
+      <PopoverTrigger render={trigger} />
+      <PopoverPopup side={side} align={align} sideOffset={8} aria-label={`Connect ${provider.name}`} className="w-[320px] flex-col p-1.5 text-[12.5px]">
+        <ProviderPanel key={key} host={host} provider={provider} onClose={() => setOpen(false)} />
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+type Stage = "accounts" | "choose" | "signin" | "key";
+
+/** The chooser's content: the accounts, the three ways, then the one picked. */
+export function ProviderPanel({ host, provider, onClose }: { host: Machine; provider: ModelProvider; onClose?: () => void }) {
+  const { client } = useAgents();
+  // Live: what the host reports changes as accounts are added.
+  const live = client.data.machines.get(host.id)?.value ?? host;
+  const state = gatewayProviders(live).find((p) => p.provider.id === provider.id) ?? { provider, accounts: [], key: false, others: [] };
+  const has = state.accounts.length > 0 || state.key;
+  const [stage, setStage] = useState<Stage>(has ? "accounts" : "choose");
+  const blocked = signinBlocked(live, provider);
+  const back = (
+    <button type="button" onClick={() => setStage(has ? "accounts" : "choose")} className="flex items-center gap-0.5 rounded px-1 text-[11.5px] text-muted hover:text-fg">
+      <ChevronLeft className="size-3.5" /> Back
+    </button>
+  );
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center gap-2 px-1.5 pt-1">
+        <p className="min-w-0 flex-1 truncate text-[13px] font-[590] tracking-[-0.01em]">{stage === "accounts" ? `Your ${provider.name} accounts` : has ? `Add another ${provider.name} account` : `Connect ${provider.name}`}</p>
+        {(stage === "signin" || stage === "key" || (stage === "choose" && has)) && back}
+      </div>
+      {stage === "accounts" ? (
+        <>
+          <p className="px-1.5 text-[11.5px] leading-snug text-subtle">Every machine on your gateway uses them{state.accounts.length > 1 ? ", taking turns: when one hits its limit, the next one answers" : ""}.</p>
+          {state.accounts.length > 0 && <Accounts host={live} accounts={state.accounts} />}
+          {state.key && provider.key && (
+            <p className="flex items-center gap-2 px-1.5 text-[12px] text-muted">
+              <KeyRound className="size-3.5 shrink-0 text-subtle" aria-hidden /> {KEY_NAMES[provider.key]} API key
+            </p>
+          )}
+          <button type="button" onClick={() => setStage("choose")} className={cn(choiceRow, "text-[12.5px]")}>
+            <Plus className="size-3.5 text-muted" /> Add another {provider.name} account
+          </button>
+        </>
+      ) : stage === "choose" ? (
+        <ul className="space-y-0.5" aria-label="Ways to connect">
+          <li>
+            <Choice
+              icon={<LogIn />}
+              title={`Sign in with your ${provider.name} subscription`}
+              line={blocked ?? `Your ${provider.name} plan, once, for every machine.`}
+              badge="Recommended"
+              disabled={!!blocked}
+              onClick={() => setStage("signin")}
+            />
+          </li>
+          {provider.key && (
+            <li>
+              <Choice icon={<KeyRound />} title={`Use an ${KEY_NAMES[provider.key]} API key`} line={state.key ? "Replaces the key it has. Sealed in your browser." : "Sealed in your browser: roll never shows it again."} onClick={() => setStage("key")} />
+            </li>
+          )}
+          <li>
+            <Choice
+              icon={<Cable />}
+              title="Custom endpoint…"
+              line="Any URL and key: OpenRouter, a proxy…"
+              onClick={() => {
+                onClose?.();
+                openCustomEndpoint();
+              }}
+            />
+          </li>
+        </ul>
+      ) : stage === "signin" ? (
+        <SubscriptionSignIn host={live} provider={provider} onAgain={() => setStage("choose")} />
+      ) : (
+        <ApiKey host={live} kind={provider.key!} />
+      )}
+    </div>
+  );
+}
+
+const choiceRow = "flex w-full items-start gap-2.5 rounded-md px-1.5 py-1.5 text-left outline-none transition-colors hover:bg-fg/[0.06] focus-visible:bg-fg/[0.06] disabled:cursor-not-allowed disabled:hover:bg-transparent";
+
+function Choice({ icon, title, line, badge, disabled, onClick }: { icon: ReactElement; title: string; line: string; badge?: string; disabled?: boolean; onClick: () => void }) {
+  return (
+    <button type="button" disabled={disabled} onClick={onClick} className={choiceRow}>
+      <span className={cn("mt-0.5 grid size-[22px] shrink-0 place-items-center rounded-md border border-line-2 bg-panel-2 text-muted inset-shadow-highlight [&>svg]:size-3.5 [&>svg]:stroke-[1.75]", disabled && "opacity-50")}>{icon}</span>
+      <span className="min-w-0 flex-1">
+        <span className={cn("flex items-center gap-1.5 text-[12.5px] font-[510]", disabled && "text-subtle")}>
+          {title}
+          {badge && !disabled && <span className="rounded border border-line-2 px-1 py-px text-[10px] font-normal text-muted">{badge}</span>}
+        </span>
+        <span className="block text-[11.5px] leading-snug text-subtle">{line}</span>
+      </span>
+    </button>
+  );
+}
+
+/** The owner's endpoint profiles with a new one open. */
+function openCustomEndpoint() {
+  setAgentsView({ kind: "settings", target: "owner" });
+  if (typeof document === "undefined") return;
+  let tries = 0;
+  const find = () => {
+    if (typeof document === "undefined") return;
+    const el = document.querySelector<HTMLElement>('section[aria-label="Endpoints"]');
+    if (el) {
+      el.scrollIntoView?.({ block: "start" });
+      el.querySelector<HTMLButtonElement>("[data-add-profile]")?.click();
+    } else if (++tries < 20) setTimeout(find, 50);
+  };
+  setTimeout(find, 0);
+}
 
 export function Accounts({ host, accounts }: { host: Machine; accounts: readonly GatewayAccount[] }) {
   const { client } = useAgents();
@@ -346,59 +482,76 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
   const [removeError, setRemoveError] = useState<string | null>(null);
   return (
     <>
-    <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line-2" aria-label="Accounts">
-      {accounts.map((a) => (
-        <li key={a.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]">
-          <span className={cn("size-1.5 shrink-0 rounded-full", a.state === "ready" ? "bg-ok" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-subtle")} aria-hidden />
-          <span className="min-w-0 flex-1 truncate">
-            {signinName(a.provider)} <span className="text-muted">{a.label ?? a.email ?? ""}</span>
-          </span>
-          <span className={cn("shrink-0 text-[11.5px]", a.state === "failed" ? "text-danger" : "text-subtle")} title={a.error}>
-            {ACCOUNT_STATE[a.state]}
-          </span>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={async () => {
-              const name = `${signinName(a.provider)}${a.label ?? a.email ? ` (${a.label ?? a.email})` : ""}`;
-              if (!(await confirmAction(`Remove ${name} from the gateway? Machines using it lose its models until another account is added.`, { action: "Remove", danger: true }))) return;
-              setBusy(a.id);
-              setRemoveError(null);
-              gatewaySigninsOn(client, host)
-                .removeAccount(a.id)
-                .catch((e: unknown) => setRemoveError(`${name} wasn't removed: ${e instanceof Error ? e.message : String(e)}`))
-                .finally(() => setBusy(null));
-            }}
-            className="rounded px-1 text-[11.5px] text-muted hover:text-danger disabled:opacity-40"
-            aria-label={`Remove ${signinName(a.provider)} ${a.label ?? ""}`.trim()}
-          >
-            {busy === a.id ? <span className="shimmer">Removing…</span> : "Remove"}
-          </button>
-        </li>
-      ))}
-    </ul>
-    {removeError && (
-      <p role="alert" className="mt-1.5 text-[12px] text-danger">
-        {removeError}
-      </p>
-    )}
+      <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line-2" aria-label="Accounts">
+        {accounts.map((a) => (
+          <li key={a.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]">
+            <span className={cn("size-1.5 shrink-0 rounded-full", a.state === "ready" ? "bg-ok" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-subtle")} aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{a.label ?? a.email ?? signinName(a.provider)}</span>
+            <span className={cn("shrink-0 text-[11.5px]", a.state === "failed" ? "text-danger" : "text-subtle")} title={a.error}>
+              {ACCOUNT_STATE[a.state]}
+            </span>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={async () => {
+                const name = `${signinName(a.provider)}${a.label ?? a.email ? ` (${a.label ?? a.email})` : ""}`;
+                if (!(await confirmAction(`Remove ${name} from your accounts? Your machines stop using it; the others go on.`, { action: "Remove", danger: true }))) return;
+                setBusy(a.id);
+                setRemoveError(null);
+                gatewaySigninsOn(client, host)
+                  .removeAccount(a.id)
+                  .catch((e: unknown) => setRemoveError(`${name} wasn't removed: ${message(e)}`))
+                  .finally(() => setBusy(null));
+              }}
+              className="rounded px-1 text-[11.5px] text-muted hover:text-danger disabled:opacity-40"
+              aria-label={`Remove ${signinName(a.provider)} ${a.label ?? a.email ?? ""}`.trim()}
+            >
+              {busy === a.id ? <span className="shimmer">Removing…</span> : "Remove"}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {removeError && (
+        <p role="alert" className="mt-1.5 text-[12px] text-danger">
+          {removeError}
+        </p>
+      )}
     </>
   );
 }
 
 /**
- * A subscription's sign-in on the host: a device flow shows its code and waits; a browser flow
- * takes the address the browser lands on, sealed here to the host.
+ * A subscription's sign-in, started as it shows: a device flow shows its code and waits; a browser
+ * flow takes the address the browser lands on, sealed here to the gateway.
  */
-function SubscriptionSignIn({ host, providers, onAdded }: { host: Machine; providers: SubscriptionProvider[]; onAdded?: () => void }) {
+function SubscriptionSignIn({ host, provider, onAgain }: { host: Machine; provider: ModelProvider; onAgain: () => void }) {
   const { client } = useAgents();
   const s = gatewaySigninsOn(client, host);
   const [started, setStarted] = useState<GatewaySignin | null>(null);
-  const [phase, setPhase] = useState<"pick" | "starting" | "open" | "sending" | "waiting" | "done">("pick");
+  const [phase, setPhase] = useState<"starting" | "open" | "sending" | "waiting" | "done" | "failed">("starting");
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const begun = useRef(false);
   const waiting = (phase === "open" && started?.code) || phase === "waiting" ? started?.id : undefined;
+  const start = async () => {
+    setPhase("starting");
+    setError(null);
+    try {
+      setStarted(await s.start(provider.id));
+      setPhase("open");
+    } catch (e) {
+      setPhase("failed");
+      setError(message(e));
+    }
+  };
+  useEffect(() => {
+    if (begun.current) return;
+    begun.current = true;
+    void start();
+    // Once, as it shows.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => {
     if (!waiting) return;
     let gone = false;
@@ -406,35 +559,33 @@ function SubscriptionSignIn({ host, providers, onAdded }: { host: Machine; provi
       try {
         const st = await s.status(waiting);
         if (gone) return;
-        if (st.state === "done") {
-          setPhase("done");
-          onAdded?.();
-        } else if (st.state !== "waiting") {
-          setPhase("pick");
-          setError(st.error ?? (st.state === "expired" ? "That sign-in expired. Start again." : "The provider didn't accept the sign-in."));
+        if (st.state === "done") setPhase("done");
+        else if (st.state !== "waiting") {
+          setPhase("failed");
+          setError(st.error ?? (st.state === "expired" ? "That sign-in expired." : "The provider didn't accept the sign-in."));
         }
       } catch (e) {
-        if (!gone) (setPhase("pick"), setError(message(e)));
+        if (!gone) (setPhase("failed"), setError(message(e)));
       }
     }, 1500);
     return () => {
       gone = true;
       window.clearInterval(t);
     };
-    // The host's commands are the same while the sign-in waits.
+    // The gateway's commands are the same while the sign-in waits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waiting]);
-  const start = async (provider: SubscriptionProvider) => {
-    setPhase("starting");
-    setError(null);
-    try {
-      setStarted(await s.start(provider));
-      setPhase("open");
-    } catch (e) {
-      setPhase("pick");
-      setError(message(e));
-    }
-  };
+  // Closed before it finished: the gateway stops waiting for it.
+  const latest = useRef({ started, phase });
+  latest.current = { started, phase };
+  useEffect(
+    () => () => {
+      const { started: st, phase: ph } = latest.current;
+      if (st && ph !== "done" && ph !== "failed") void s.cancel(st.id).catch(() => null);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
   const finish = async () => {
     const el = input.current;
     const pasted = el?.value.trim() ?? "";
@@ -445,48 +596,40 @@ function SubscriptionSignIn({ host, providers, onAdded }: { host: Machine; provi
     setError(null);
     try {
       const st = await s.finish(started.id, pasted);
-      if (st.state === "done") {
-        setPhase("done");
-        onAdded?.();
-      } else if (st.state === "waiting") setPhase("waiting");
+      if (st.state === "done") setPhase("done");
+      else if (st.state === "waiting") setPhase("waiting");
       else {
         // A browser sign-in that failed can't take another address: a new one starts over.
-        setStarted(null);
-        setPhase("pick");
-        setError(st.error ?? "The provider didn't accept the sign-in: start again.");
+        setPhase("failed");
+        setError(st.error ?? "The provider didn't accept the sign-in.");
       }
     } catch (e) {
       setPhase("open");
       setError(message(e));
     }
   };
-  const cancel = () => {
-    if (started && phase !== "done") void s.cancel(started.id).catch(() => null);
-    setStarted(null);
-    setPhase("pick");
-  };
   return (
-    <div className="space-y-2">
-      {phase === "pick" || phase === "starting" ? (
-        <div className="flex flex-wrap gap-1.5">
-          {providers.map((p) => (
-            <button key={p} type="button" disabled={phase === "starting"} onClick={() => void start(p)} className={smallBtn}>
-              <LogIn className="size-3.5" /> {signinName(p)}
-            </button>
-          ))}
-        </div>
+    <div className="space-y-2 px-1.5 pb-1 text-[12.5px]">
+      {phase === "starting" ? (
+        <p className="shimmer text-muted">Starting the sign-in…</p>
       ) : phase === "done" ? (
-        <div className="flex items-center gap-2 text-[12.5px]">
-          <Check className="size-3.5 text-ok" />
-          <span className="min-w-0 flex-1">Signed in. Your machines use it from their next session.</span>
-          <button type="button" onClick={cancel} className={smallBtn}>
+        <div className="space-y-1.5" role="status">
+          <p className="flex items-center gap-1.5">
+            <Check className="size-3.5 text-ok" /> {provider.name} account added.
+          </p>
+          <p className="text-[11.5px] text-subtle">Every machine on your gateway uses it from its next session.</p>
+          <button type="button" onClick={onAgain} className="text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline">
             Add another
           </button>
         </div>
+      ) : phase === "failed" ? (
+        <button type="button" onClick={() => void start()} className={smallBtn}>
+          Start again
+        </button>
       ) : (
-        <div className="space-y-2 text-[12.5px]">
+        <>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 flex-1">Sign in with your own {started ? signinName(started.provider) : ""} account{started?.code ? ", and enter this code there:" : "."}</span>
+            <span className="min-w-0 flex-1">Sign in with your own {provider.name} account{started?.code ? ", and enter this code there:" : "."}</span>
             <a href={started?.url} target="_blank" rel="noreferrer noopener" className={smallBtn}>
               Open sign-in <ExternalLink className="size-3.5 opacity-60" />
             </a>
@@ -497,38 +640,37 @@ function SubscriptionSignIn({ host, providers, onAdded }: { host: Machine; provi
           {started?.code ? (
             <p className="flex items-center gap-2">
               <span className="rounded-md border border-line-2 px-2 py-1 font-mono text-[13px] tracking-[0.12em]">{started.code}</span>
-              <span className="shimmer text-subtle">Waiting for the provider…</span>
+              <span className="shimmer text-subtle">Waiting for {provider.name}…</span>
             </p>
           ) : (
-            <form
-              className="flex gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void finish();
-              }}
-            >
-              <input
-                ref={input}
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                aria-label="The address your browser landed on"
-                placeholder="http://localhost:…/callback?code=…"
-                disabled={phase !== "open"}
-                data-1p-ignore
-                data-lpignore="true"
-                className={cn(field, "min-w-0 flex-1 font-mono text-[12px]")}
-              />
-              <button type="submit" disabled={phase !== "open"} className={smallBtn}>
-                {phase === "sending" ? <span className="shimmer">Sealing…</span> : phase === "waiting" ? <span className="shimmer">Signing in…</span> : "Add it"}
-              </button>
-            </form>
+            <>
+              <form
+                className="flex gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void finish();
+                }}
+              >
+                <input
+                  ref={input}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-label="The address your browser landed on"
+                  placeholder="http://localhost:…/callback?code=…"
+                  disabled={phase !== "open"}
+                  data-1p-ignore
+                  data-lpignore="true"
+                  className={cn(field, "min-w-0 flex-1 font-mono text-[12px]")}
+                />
+                <button type="submit" disabled={phase !== "open"} className={smallBtn}>
+                  {phase === "sending" ? <span className="shimmer">Sealing…</span> : phase === "waiting" ? <span className="shimmer">Signing in…</span> : "Add it"}
+                </button>
+              </form>
+              <p className="text-[11.5px] leading-snug text-subtle">Your browser ends on a page that doesn&apos;t load: copy its whole address here. It&apos;s sealed in your browser for your gateway.</p>
+            </>
           )}
-          {!started?.code && <p className="text-[11.5px] text-subtle">Your browser ends on a page that doesn&apos;t load: copy its whole address here. It&apos;s sealed so only {host.name} can read it.</p>}
-          <button type="button" onClick={cancel} className="text-[11.5px] text-muted hover:text-fg">
-            Cancel
-          </button>
-        </div>
+        </>
       )}
       {error && (
         <p role="alert" className="text-[12px] text-danger">
@@ -539,13 +681,12 @@ function SubscriptionSignIn({ host, providers, onAdded }: { host: Machine; provi
   );
 }
 
-/** An API key on the host: an upstream of the kind, its key sealed to the host here. */
-function ApiKey({ host, onAdded }: { host: Machine; onAdded?: () => void }) {
+/** An API key on the gateway: an upstream of the kind, its key sealed to the gateway here. */
+function ApiKey({ host, kind }: { host: Machine; kind: "anthropic" | "openai" }) {
   const { client } = useAgents();
-  const [kind, setKind] = useState<UpstreamKind>("anthropic");
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState<string[]>([]);
+  const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const preset = KIND_PRESETS[kind];
   const add = async () => {
@@ -561,8 +702,7 @@ function ApiKey({ host, onAdded }: { host: Machine; onAdded?: () => void }) {
       const upstreams = (now.upstreams ?? []).filter((u) => u.id !== kind);
       await gw.configure({ ...now, enabled: true, upstreams: [...upstreams, { id: kind, name: preset.label, kind }] });
       await gw.setKey(kind, typed);
-      setDone((d) => [...new Set([...d, preset.label])]);
-      onAdded?.();
+      setDone(true);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -571,20 +711,12 @@ function ApiKey({ host, onAdded }: { host: Machine; onAdded?: () => void }) {
   };
   return (
     <form
-      className="space-y-2"
+      className="space-y-2 px-1.5 pb-1"
       onSubmit={(e) => {
         e.preventDefault();
         if (!busy) void add();
       }}
     >
-      <p className="text-[12px] leading-snug text-muted">{host.name} reports no subscription sign-ins: give it an API key instead.</p>
-      <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Provider">
-        {API_KINDS.map((k) => (
-          <button key={k} type="button" role="radio" aria-checked={kind === k} onClick={() => setKind(k)} className={cn(smallBtn, kind === k && "border-accent/50 text-fg")}>
-            {KIND_PRESETS[k].label}
-          </button>
-        ))}
-      </div>
       <div className="flex gap-2">
         <input
           type="password"
@@ -595,18 +727,19 @@ function ApiKey({ host, onAdded }: { host: Machine; onAdded?: () => void }) {
           onChange={(e) => setKey(e.target.value)}
           placeholder={preset.key.placeholder}
           disabled={busy}
+          autoFocus
           data-1p-ignore
           data-lpignore="true"
           className={cn(field, "min-w-0 flex-1 font-mono text-[12px]")}
         />
         <button type="submit" disabled={busy || !key.trim()} className={smallBtn}>
-          <KeyRound className="size-3.5" /> {busy ? <span className="shimmer">Sealing…</span> : "Add key"}
+          {busy ? <span className="shimmer">Sealing…</span> : "Add key"}
         </button>
       </div>
-      <p className="text-[11.5px] text-subtle">Sealed in your browser to {host.name}: roll only carries it encrypted, and never shows it again.</p>
-      {done.length > 0 && (
+      <p className="text-[11.5px] leading-snug text-subtle">Sealed in your browser for your gateway: roll only carries it encrypted, and never shows it again.</p>
+      {done && (
         <p className="flex items-center gap-1.5 text-[12px]" role="status">
-          <Check className="size-3.5 text-ok" /> {done.join(" and ")} {done.length === 1 ? "key is" : "keys are"} on {gatewayName(host)}.
+          <Check className="size-3.5 text-ok" /> {preset.label} key added. Every machine on your gateway uses it.
         </p>
       )}
       {error && (
@@ -616,4 +749,45 @@ function ApiKey({ host, onAdded }: { host: Machine; onAdded?: () => void }) {
       )}
     </form>
   );
+}
+
+// ── what a machine needs ──
+
+/**
+ * A machine whose agents go through the gateway for a provider it has nothing for: one line and
+ * "Connect <provider>" (the chooser). Nothing otherwise.
+ */
+export function AccountNeeded({ machine, plan, host, className }: { machine: Machine; plan: GatewayPlan | null | undefined; host: Machine | undefined; className?: string }) {
+  const { readOnly } = useAgents();
+  const needs = host ? accountsNeeded(machine, plan, host) : [];
+  if (readOnly || !host || !needs.length) return null;
+  const names = needs.map((p) => p.name);
+  return (
+    <div data-nodrag role="group" aria-label="Connect an account" className={cn("space-y-2 rounded-lg border border-line-2 px-3 py-2.5", className)}>
+      <p data-line className="text-[12px] text-muted">
+        {machine.name} uses your gateway, which has no {names.join(" or ")} account yet.
+      </p>
+      <div className="flex flex-wrap gap-1.5">
+        {needs.map((p) => (
+          <ConnectProvider
+            key={p.id}
+            host={host}
+            provider={p}
+            side="bottom"
+            trigger={
+              <button type="button" className={cn(smallBtn, "data-popup-open:bg-fg/[0.06]")}>
+                <LogIn className="size-3.5" /> Connect {p.name}
+              </button>
+            }
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** `AccountNeeded` where there's no canvas (the launcher): reads the plan itself. */
+export function AccountNeededHere({ machine, className }: { machine: Machine; className?: string }) {
+  const g = useGatewayPlan();
+  return <AccountNeeded machine={machine} plan={g.plan} host={g.host} className={className} />;
 }

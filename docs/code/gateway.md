@@ -88,29 +88,48 @@ computer": the same steps on that machine) and the top of machine settings › E
 no separate setup wizard: API keys, routes and addresses are the gateway's settings afterwards. Signing in on that machine alone stays, as a quiet link ("Sign in on this
 machine only"); every other endpoint is behind "Custom endpoint" there.
 
-- **No gateway yet: "Set up model access".** One press runs every step, each said as it happens
-  (`lib/model-access.ts`, `setUpModelAccess`):
+- **No gateway yet: "Set up model access".** One press runs every step quietly, without a dialog
+  (`lib/model-access.ts`, `setUpModelAccess`; `useOneClick` in `components/agents/model-access.tsx`).
+  Where it was pressed (and in the canvas toolbar, and on the gateway's card once it's there) one
+  line says "Setting up model access…" with the step as a detail; a failure is one line with Try
+  again, which waits for the sandbox it rented rather than renting another. Nothing asks for a
+  sign-in at the end:
   1. Rent the owner's smallest sandbox size, named `model-access` (the secondary option, "Run it on
      <machine> instead", skips this and uses that machine).
   2. Wait for its daemon's `hello` (its seal key), up to five minutes.
   3. Start the gateway there (`gateway.configure`, enabled on the default port).
   4. Save the plan with `new_sandboxes` on. The button's line ("roll rents a small sandbox for it,
-     billed to you. Your machines' AI requests go out from it.") and the dialog's notice are THE
-     NOTICE, so pressing it is the acknowledgement (`acknowledged_at`).
+     billed to you. Your machines' AI requests go out from it.", `ONE_CLICK_LINE`, beside every
+     place it's offered, the "+ Add" menu's row too) is THE NOTICE, so pressing it is the
+     acknowledgement (`acknowledged_at`).
   5. Join every machine of the owner, the host first. One that's offline, has no provider, or keeps
      its providers on another endpoint is skipped and said why; one whose join fails says so, and
      the rest go on.
-  6. The sign-in: what the host reports (`GatewayInfo.signins`): a subscription's device code, or a
-     browser sign-in whose pasted address is sealed in the browser to the host
-     (`roll-gateway-signin:<id>`) before it's sent. A host that reports none takes an API key
-     (Anthropic or OpenAI), sealed to the host the same way (`roll-gateway-upstream:<id>`). The
-     field is emptied before anything is sent. Nothing is shown as signed in that the host didn't
-     report.
+- **Your accounts, when you want one.** Accounts are the gateway's, which is the owner's: every
+  machine on it uses the same ones, and the UI never says they're on a machine or names the host.
+  Per provider (Claude, ChatGPT, GitHub Copilot, Kimi, Grok, Meta AI: `MODEL_PROVIDERS`), "Connect"
+  opens one chooser (a popover): "Sign in with your <X> subscription" first (recommended), then
+  "Use an <Anthropic/OpenAI> API key", then "Custom endpoint…" (the owner's endpoint profiles).
+  - A subscription: what the host reports (`GatewayInfo.signins`): a device code, or a browser
+    sign-in whose pasted address is sealed in the browser to the host
+    (`roll-gateway-signin:<id>`) before it's sent. Several accounts of one provider take turns
+    (see Subscriptions); "Add another <X> account" goes through the same chooser.
+  - An API key: sealed to the host the same way (`roll-gateway-upstream:<id>`). The field is
+    emptied before anything is sent.
+  - A host that reports no sign-ins (a roll from before them; a sandbox keeps the image it was
+    made with) shows the subscription disabled, saying so and that a new sandbox has it; the API
+    key stays. Nothing is shown as signed in that the host didn't report.
+  - They're connected in one place: the gateway's canvas card (a row per provider: "Claude · 2
+    accounts" with Manage, or Connect) and the Gateway settings ("Your accounts"). A machine that
+    sends a provider through the gateway with nothing there to serve it (`accountsNeeded`) says so
+    in one quiet line on its card ("No Claude account yet · Connect", which brings the gateway's
+    card into view); the launcher, where the person is about to use it, offers "Connect <X>"
+    itself.
 - **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
 - **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
   joining instead of asking for a sign-in.
-- **The gateway's card** on the canvas lists the host's accounts (or its API keys) and has
-  "Add account", the same sign-in step.
+- **Sign in on this machine only** stays a quiet link on a machine card's offer: the provider's own
+  login on that one machine, never the default.
 
 ## THE NOTICE
 
@@ -123,9 +142,11 @@ roll says so plainly, with the gateway computer's name, everywhere the gateway i
 - in setup, which the owner acknowledges (`GatewayPlan.acknowledged_at`);
 - in the Gateway section's list of machines;
 - in a member's machine settings (its endpoint and its providers' rows);
+- on the canvas's gateway card, as one line ("Requests go out from <computer>") with the whole
+  notice on hover and focus;
 - in the new-sandbox dialog when new sandboxes join;
-- beside "Set up model access" and in its dialog, and beside "Use roll gateway on <machine>"
-  ("One click");
+- beside "Set up model access" (pressing it is the acknowledgement), and beside "Use roll gateway on
+  <machine>" ("One click");
 - in a provider's status ("via roll gateway on <computer>").
 
 The notice also says what happens when that computer is offline:

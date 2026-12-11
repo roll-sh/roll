@@ -9,8 +9,7 @@
  */
 
 import { ChevronRight, Network, Plus, RefreshCw, X } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
-import { useKept } from "../ui/dialog";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { GATEWAY_PORT, GATEWAY_RETENTION, reachable, type GatewaySettings, type GatewayStatus, type UpstreamCheck, type UpstreamSpec } from "@/lib/agents-api";
 import { checkSettings, gatewayOn, isIPv4, isIPv6, listNames, type GatewayCommands } from "@/lib/agents-gateway";
 import { setAgentsView } from "@/lib/agents-surface";
@@ -25,7 +24,8 @@ import { dangerBtn, iconBtn, message, Problem, RunState, smallBtn, useGatewayPla
 import { UpstreamEditor, UpstreamItem } from "./upstreams";
 import { UsageCharts } from "./usage";
 import { Addresses, type Address } from "./addresses";
-import { ModelAccessSetup } from "../model-access";
+import { OneClickLine, ProviderList, useOneClick } from "../model-access";
+import { ONE_CLICK_LINE } from "@/lib/model-access";
 import { useEscapeLayer } from "../escape-layers";
 import { Connecting } from "../../ui";
 
@@ -38,6 +38,13 @@ export const GATEWAY_SETTINGS = {
     section: "Gateway",
     description: "roll's gateway, on a small sandbox or one of your computers: sign in once, and every machine of yours reaches its models through it, with failover, one key per machine, and usage and cost in one place.",
     terms: TERMS,
+  },
+  accounts: {
+    id: "gateway.accounts",
+    title: "Your accounts",
+    section: "Gateway",
+    description: "Every machine on the gateway uses them. Several of one provider take turns, the next answering when one hits its limit.",
+    terms: [...TERMS, "account", "sign in", "subscription", "claude", "chatgpt", "codex", "copilot", "kimi", "grok", "meta"],
   },
   upstreams: { id: "gateway.upstreams", title: "Upstreams", section: "Gateway", description: "Where requests go, in priority order. Keys are sealed to the gateway's computer and never shown.", terms: [...TERMS, "provider", "key", "health", "circuit"] },
   routes: { id: "gateway.routes", title: "Routes and aliases", section: "Gateway", description: "Which upstreams serve a model, in order, and names of your own for models.", terms: ["route", "alias", "model", "failover", "priority"] },
@@ -53,9 +60,14 @@ const RETENTION = [30, 90, 180, 400, 730, 1825];
 
 export function GatewaySection() {
   const g = useGatewayPlan();
-  // "Set up": model access in one click (`ModelAccessSetup`); `host` to set it up again where it was.
-  const [setup, setSetup] = useState<{ host?: string } | null>(null);
-  const oneClick = useKept(setup);
+  // "Set up": model access in one click, quietly (`useOneClick`); `host` to set it up again where it was.
+  const one = useOneClick();
+  const going = one.state.phase !== "idle";
+  const was = useRef(going);
+  useEffect(() => {
+    if (was.current && !going) void g.reload();
+    was.current = going;
+  }, [going, g]);
   const { plan } = g;
   return (
     <SettingsSection title="Gateway" ids={GATEWAY_SETTING_IDS}>
@@ -71,11 +83,14 @@ export function GatewaySection() {
           shownFor={GATEWAY_SETTING_IDS}
           note={<Network className="size-3 text-subtle" aria-hidden />}
           control={
-            <button type="button" onClick={() => setSetup({})} className={smallBtn}>
-              Set up model access
-            </button>
+            !going && (
+              <button type="button" onClick={() => one.start()} className={smallBtn}>
+                Set up model access
+              </button>
+            )
           }
         >
+          {going ? <OneClickLine className="mt-2" /> : <p className="mt-1.5 text-[11.5px] leading-snug text-subtle">{ONE_CLICK_LINE}</p>}
           {g.error && (
             <div className="mt-2">
               <Problem>{g.error}</Problem>
@@ -83,9 +98,8 @@ export function GatewaySection() {
           )}
         </SettingRow>
       ) : (
-        <GatewayRows g={g} onSetup={() => setSetup(plan.host ? { host: plan.host } : {})} />
+        <GatewayRows g={g} onSetup={() => one.start(plan.host || undefined)} />
       )}
-      {oneClick.value && <ModelAccessSetup key={oneClick.key} open={oneClick.open} onExited={oneClick.onExited} host={oneClick.value.host} onClose={() => (setSetup(null), void g.reload())} />}
     </SettingsSection>
   );
 }
@@ -248,15 +262,23 @@ function GatewayRows({ g, onSetup }: { g: ReturnType<typeof useGatewayPlan>; onS
           <p className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-subtle">
             The gateway isn't set up on {host.name} any more.
             <button type="button" onClick={onSetup} className={smallBtn}>
-              Set up again…
+              Set up again
             </button>
           </p>
         )}
+        <OneClickLine className="mt-2" />
       </SettingRow>
       {problem && (
         <div className="px-3.5 py-2">
           <Problem>{problem}</Problem>
         </div>
+      )}
+      {host && info && (
+        <SettingRow s={GATEWAY_SETTINGS.accounts} shownFor={GATEWAY_SETTING_IDS}>
+          <div className="mt-2">
+            <ProviderList host={host} editable={live} />
+          </div>
+        </SettingRow>
       )}
       <SettingRow
         s={GATEWAY_SETTINGS.upstreams}
