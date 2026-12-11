@@ -423,6 +423,7 @@ function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: Own
           running={going}
           fill={fill}
           label={`Message ${b.display_name}`}
+          draft={b.id}
           placeholder={off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : going ? "Tell it something while it works" : `Message ${b.display_name}`}
           disabled={off}
           onSend={(m) => c.send(m)}
