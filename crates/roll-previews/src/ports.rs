@@ -991,6 +991,28 @@ impl std::fmt::Display for StillDeploying {
 
 impl std::error::Error for StillDeploying {}
 
+/// Where a view ([`Apps::view`]) is: roll apps' `View.status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewStatus {
+    Starting,
+    Ready,
+    /// Why (its deploy's error, or what ended it).
+    Failed(String),
+}
+
+/// A screenshot in a view (`ShotOptions::view`) that the service's holder can't take: it predates
+/// views (its hop answered 404), so it would never join the view's instance.
+#[derive(Debug)]
+pub struct NoView(pub String);
+
+impl std::fmt::Display for NoView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, which predates roll apps' views", self.0)
+    }
+}
+
+impl std::error::Error for NoView {}
+
 /// A branched resource's kind and parent, and its own variables (unprefixed).
 pub type BranchVars = (Kind, String, Vec<(String, String)>);
 
@@ -1362,6 +1384,22 @@ pub trait Apps: Send + Sync {
     /// preview's data).
     async fn view_build(&self, _preview: &str, _service: &str, _deployment: &str, _plain: &[(String, String)], _branches: &[BranchVars]) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// Whether this backend runs views ([`Apps::view`]): roll apps' health says `views`.
+    async fn views(&self) -> bool {
+        false
+    }
+    /// View `name` of the service in the preview's environment (roll apps' `PUT …/views/{name}`):
+    /// its active deployment again, shut in, taking no traffic but its own, with `plain` and each
+    /// link to a branched parent from `branches` (as a deploy sets them) over the environment's
+    /// own values for those names. Made, or the one of that name with the same values: asking
+    /// again polls it. `Ok(None)`: none here (not this backend's service, or no views).
+    async fn view(&self, _preview: &str, _service: &str, _name: &str, _plain: &[(String, String)], _branches: &[BranchVars]) -> anyhow::Result<Option<ViewStatus>> {
+        Ok(None)
+    }
+    /// View `name` gone, with its values and instances; Ok when there's none.
+    async fn delete_view(&self, _preview: &str, _service: &str, _name: &str) -> anyhow::Result<()> {
+        Ok(())
     }
     /// Its errors in the last `minutes`, grouped (none where the backend can't tell when a line
     /// was written). Text the backend cuts before grouping it is masked first with `masks`' values

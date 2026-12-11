@@ -40,11 +40,13 @@ pub struct RollApps {
     /// (preview, service) → when a lookup last found no `pv-` environment for it ([`MISS_FOR`]).
     misses: std::sync::Mutex<std::collections::HashMap<Key, std::time::Instant>>,
     pub feedback: bool,
+    /// Whether roll apps here runs views (its health's `views`), once it answered.
+    has_views: std::sync::OnceLock<bool>,
 }
 
 impl RollApps {
     pub fn new(api: Api) -> RollApps {
-        RollApps { api, ids: Default::default(), started: Default::default(), misses: Default::default(), feedback: false }
+        RollApps { api, ids: Default::default(), started: Default::default(), misses: Default::default(), feedback: false, has_views: Default::default() }
     }
 
     /// What [`RollApps::find`] cached of `preview`'s service `name`, dropped (it's looked up again).
@@ -427,18 +429,9 @@ impl roll_previews::ports::Apps for RollApps {
     async fn view_build(&self, preview: &str, service: &str, deployment: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<String>> {
         let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
         let path = Self::env_path(&id, &env);
-        let mut set: serde_json::Map<String, Value> = plain.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         let links = self.api.get(&format!("/v1/apps/services/{}/links", seg(&id))).await.unwrap_or(Value::Null);
-        for l in links.as_array().into_iter().flatten() {
-            let Some((_, _, vars)) = branches.iter().find(|(k, parent, _)| l["kind"] == k.as_str() && l["ref"] == parent.as_str()) else { continue };
-            let prefix = l["prefix"].as_str().unwrap_or("");
-            for name in l["vars"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                let plain = name.strip_prefix(prefix).unwrap_or(name);
-                set.insert(name.to_string(), json!(link_value(plain, vars).unwrap_or_default()));
-            }
-        }
         let has = self.api.get(&format!("{path}/variables/values")).await?;
-        set.retain(|k, _| has.get(k).is_some());
+        let set = copy_variables(plain, branches, &links, |k| has.get(k).is_some());
         anyhow::ensure!(!set.is_empty(), "its environment has none of the copy's variables");
         let made = self.api.post(&format!("{path}/deploys/{}/rollback", seg(deployment)), json!({ "no_traffic": true, "variables": set })).await?;
         let dep = s(&made["id"]).ok_or_else(|| anyhow::anyhow!("a rollback without an id"))?;
@@ -451,6 +444,47 @@ impl roll_previews::ports::Apps for RollApps {
             }
         }
         anyhow::bail!("its build on the copy wasn't ready within a minute")
+    }
+
+    /// roll apps' health (`GET /v1/apps/health`) says `views`: read once it answers (a roll apps
+    /// that predates the route, or none on this node, is a 404: none).
+    async fn views(&self) -> bool {
+        if let Some(v) = self.has_views.get() {
+            return *v;
+        }
+        let views = match self.api.get("/v1/apps/health").await {
+            Ok(h) => h["views"] == true,
+            Err(e) if is_404(&e) => false,
+            // Asked again next time.
+            Err(_) => return false,
+        };
+        *self.has_views.get_or_init(|| views)
+    }
+
+    /// roll apps' `PUT …/views/{name}` of the `pv-` environment's active deployment, with the
+    /// copies' variables over the environment's own ([`copy_variables`]: every link to a branched
+    /// parent read, or nothing is asked: a link left as the environment has it would be the
+    /// preview's own branch).
+    async fn view(&self, preview: &str, service: &str, name: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
+        let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
+        let path = Self::env_path(&id, &env);
+        let deployment = s(&self.api.get(&path).await?["active"]["id"]).ok_or_else(|| anyhow::anyhow!("{service} has no live deployment in its preview"))?;
+        let links = self.api.get(&format!("/v1/apps/services/{}/links", seg(&id))).await?;
+        let names = self.api.get(&format!("{path}/variables")).await?;
+        let has: std::collections::HashSet<&str> = names["vars"].as_array().into_iter().flatten().filter_map(|v| v["name"].as_str()).collect();
+        let set = copy_variables(plain, branches, &links, |k| has.contains(k));
+        anyhow::ensure!(!set.is_empty(), "its environment has none of the copies' variables");
+        let v = self.api.call(Method::PUT, &format!("{path}/views/{}", seg(name)), Some(json!({ "deployment": deployment, "variables": set }))).await?;
+        Ok(Some(match v["status"].as_str() {
+            Some("ready") => roll_previews::ports::ViewStatus::Ready,
+            Some("failed") => roll_previews::ports::ViewStatus::Failed(s(&v["error"]).unwrap_or_else(|| "no reason given".into())),
+            _ => roll_previews::ports::ViewStatus::Starting,
+        }))
+    }
+
+    async fn delete_view(&self, preview: &str, service: &str, name: &str) -> anyhow::Result<()> {
+        let Some((id, env)) = self.find(preview, service).await? else { return Ok(()) };
+        self.api.delete(&format!("{}/views/{}", Self::env_path(&id, &env), seg(name))).await
     }
 
     /// What roll apps billed the `pv-` environment this month (its usage's days since the 1st,
@@ -602,6 +636,25 @@ fn link_value(name: &str, vars: &[(String, String)]) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// What a run on copies of a preview's branches is given in its roll apps environment: `plain`
+/// (the branches' own names, the copies' values) and every variable of a link to a branched parent
+/// (`links`: roll apps' `…/links`) from that parent's copy in `branches`, by roll apps' names, as
+/// a deploy sets them from the branches; only names the environment has (`has`: roll apps takes no
+/// other), and never `ROLL_PREVIEW_KEY` (a view runs without it).
+fn copy_variables(plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars], links: &Value, has: impl Fn(&str) -> bool) -> serde_json::Map<String, Value> {
+    let mut set: serde_json::Map<String, Value> = plain.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    for l in links.as_array().into_iter().flatten() {
+        let Some((_, _, vars)) = branches.iter().find(|(k, parent, _)| l["kind"] == k.as_str() && l["ref"] == parent.as_str()) else { continue };
+        let prefix = l["prefix"].as_str().unwrap_or("");
+        for name in l["vars"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let plain = name.strip_prefix(prefix).unwrap_or(name);
+            set.insert(name.to_string(), json!(link_value(plain, vars).unwrap_or_default()));
+        }
+    }
+    set.retain(|k, _| has(k) && k != apps_control::views::PREVIEW_KEY);
+    set
 }
 
 /// The variable in a preview's roll apps environment that names the variables roll set there.
@@ -1092,6 +1145,20 @@ impl roll_previews::ports::Apps for Services {
         if matches!(self.apps.find(preview, service).await, Ok(Some(_))) { self.apps.view_build(preview, service, deployment, plain, branches).await } else { Ok(None) }
     }
 
+    /// roll apps' views, where its instances can be screenshotted here (a view is only ever
+    /// reached by roll previews' browser).
+    async fn views(&self) -> bool {
+        self.shots.is_some() && self.apps.views().await
+    }
+
+    async fn view(&self, preview: &str, service: &str, name: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
+        self.apps.view(preview, service, name, plain, branches).await
+    }
+
+    async fn delete_view(&self, preview: &str, service: &str, name: &str) -> anyhow::Result<()> {
+        self.apps.delete_view(preview, service, name).await
+    }
+
     /// roll apps groups its own; a `roll.toml` service's are grouped here, from its last
     /// [`ERROR_LINES`] lines in the span. Grouping cuts a title and a sample, so when there's an
     /// error (and they're to be shown) its lines are masked first, then grouped again.
@@ -1414,6 +1481,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// A flows' view on copies of a preview's data is given the copies' values under the
+    /// branches' own names, and every variable of a link to a copied parent from the copy, by
+    /// roll apps' names (blank where the copy has none, never the environment's own: that's the
+    /// preview's branch); only names its environment has, and never `ROLL_PREVIEW_KEY`.
+    #[test]
+    fn a_flows_view_gets_the_copies_variables_under_its_environments_names() {
+        let v = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let plain = v(&[("DATABASE_URL", "postgres://copy"), ("PGHOST", "copy.pg"), ("NOT_ITS", "x"), ("ROLL_PREVIEW_KEY", "k")]);
+        let branches = vec![(roll_previews::Kind::Stream, "str_1".to_string(), v(&[("KAFKA_BOOTSTRAP_SERVERS", "copy:9092")]))];
+        let links = json!([
+            { "kind": "stream", "ref": "str_1", "prefix": "EVENTS_", "vars": ["EVENTS_KAFKA_BROKERS", "EVENTS_KAFKA_PASSWORD"] },
+            { "kind": "postgres", "ref": "db_not_branched", "prefix": "", "vars": ["OTHER_URL"] },
+        ]);
+        let has = ["DATABASE_URL", "PGHOST", "EVENTS_KAFKA_BROKERS", "EVENTS_KAFKA_PASSWORD", "OTHER_URL", "ROLL_PREVIEW_KEY"];
+        let set = copy_variables(&plain, &branches, &links, |k| has.contains(&k));
+        assert_eq!(Value::Object(set), json!({ "DATABASE_URL": "postgres://copy", "PGHOST": "copy.pg", "EVENTS_KAFKA_BROKERS": "copy:9092", "EVENTS_KAFKA_PASSWORD": "" }));
+    }
 
     /// A `roll.toml` service's output is grouped from its stamped lines: a trace on stderr is one
     /// error however stdout's lines fall between, and the same error again is counted, not listed.

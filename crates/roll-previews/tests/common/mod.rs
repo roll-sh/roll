@@ -434,6 +434,12 @@ pub struct FakeApps {
     pub browser: Mutex<HashMap<String, Vec<roll_previews::ports::BrowserCheckResult>>>,
     /// Builds started again on an earlier push's copy: (service, deployment, the variables).
     pub views: Mutex<Vec<(String, String, Vars)>>,
+    /// roll apps' views here (`views`): each made (preview, service, name, its variables), those
+    /// there now, and each deleted. One is starting when it's made and ready when asked again.
+    pub has_views: std::sync::atomic::AtomicBool,
+    pub views_made: Mutex<Vec<(String, String, String, Vars)>>,
+    pub views_live: Mutex<HashMap<(String, String, String), Vars>>,
+    pub views_deleted: Mutex<Vec<(String, String, String)>>,
     /// The webhook URLs each service was last deployed with: (path, token SHA-256).
     pub hooks: Mutex<HashMap<(String, String), Vars>>,
     /// The bypass secret's SHA-256 each service was last deployed with (roll apps' own copy).
@@ -709,6 +715,26 @@ impl Apps for FakeApps {
         self.views.lock().push((service.to_string(), deployment.to_string(), plain.to_vec()));
         Ok(Some(format!("https://view-{deployment}--pv-x.apps.test")))
     }
+    async fn views(&self) -> bool {
+        self.has_views.load(Ordering::SeqCst)
+    }
+    async fn view(&self, preview: &str, service: &str, name: &str, plain: &[(String, String)], _: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
+        let key = (preview.to_string(), service.to_string(), name.to_string());
+        let mut live = self.views_live.lock();
+        if live.contains_key(&key) {
+            return Ok(Some(roll_previews::ports::ViewStatus::Ready));
+        }
+        live.insert(key.clone(), plain.to_vec());
+        self.views_made.lock().push((key.0, key.1, key.2, plain.to_vec()));
+        Ok(Some(roll_previews::ports::ViewStatus::Starting))
+    }
+    async fn delete_view(&self, preview: &str, service: &str, name: &str) -> anyhow::Result<()> {
+        let key = (preview.to_string(), service.to_string(), name.to_string());
+        if self.views_live.lock().remove(&key).is_some() {
+            self.views_deleted.lock().push(key);
+        }
+        Ok(())
+    }
     async fn errors(&self, preview: &str, service: &str, _: i64, _: Option<&roll_previews::engine::ErrorMasks<'_>>) -> roll_previews::Result<Vec<roll_previews::ErrorGroup>> {
         // `pv_…/web` (one preview's) over `web` (every preview's).
         let errors = self.errors.lock();
@@ -808,8 +834,14 @@ impl Apps for FakeApps {
                 vars = v;
             }
         }
+        // In a roll apps view (`<service>@<view>` to the test's page), with the view's variables.
+        let mut on = service.to_string();
+        if let Some(view) = &opts.view {
+            vars = self.views_live.lock().get(&(preview.to_string(), service.to_string(), view.clone())).cloned().unwrap_or_default();
+            on = format!("{service}@{view}");
+        }
         if let Some(f) = self.on_shot.lock().as_ref() {
-            f(preview, service, &vars);
+            f(preview, &on, &vars);
         }
         if self.fail_shots.load(Ordering::SeqCst) > 0 {
             self.fail_shots.fetch_sub(1, Ordering::SeqCst);

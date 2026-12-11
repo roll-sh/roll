@@ -3957,6 +3957,52 @@ async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_sa
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "the Postgres copy made first is gone: {:?}", e.pg.branches.lock());
 }
 
+/// A service on roll apps runs its flows in a view of its live deployment (roll apps' `PUT
+/// …/views/flows-<n>`) on fresh copies of the data, waited on until it's ready: the order goes
+/// into the copy, never into what the preview serves, and the view and the copies go after.
+#[tokio::test]
+async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, found) = flow_on_runtime(&e, "chg_vw").await;
+    // Its services are roll apps', which runs views: nothing of roll's runtime.
+    e.apps.runtime.store(false, Ordering::SeqCst);
+    e.apps.has_views.store(true, Ordering::SeqCst);
+    e.code.edit("chg_vw", |c| c.head = "cs_vw2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_vw2")).await;
+    let web = e.engine.store.services(&id).unwrap()[0].name.clone();
+    // Main's preview replays the flow too, in views of its own.
+    let made: Vec<_> = e.apps.views_made.lock().iter().filter(|(p, ..)| *p == id).cloned().collect();
+    assert_eq!(made.iter().map(|(_, s, n, _)| (s.as_str(), n.as_str())).collect::<Vec<_>>(), [(web.as_str(), "flows-0")], "one view, of its live service");
+    let db = made[0].3.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.trim_start_matches("fake://").to_string()).unwrap();
+    assert!(db != live && db.ends_with("-f"), "the copy's, never the preview's own: {db}");
+    assert_eq!(*found.lock(), vec![vec!["seed".to_string()]], "it ran in the view, on the copy");
+    assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "the order never reached what the preview serves");
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert!(run.on_copy && run.own_data.is_none(), "{run:?}");
+    assert!(e.apps.views_live.lock().is_empty(), "the views are gone: {:?}", e.apps.views_live.lock());
+    assert_eq!(e.apps.views_deleted.lock().iter().filter(|(p, ..)| *p == id).count(), 1);
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// A roll apps without views: the flows run on the preview's own service and data, as before,
+/// and the activity and the flow's last run say why; nothing is copied.
+#[tokio::test]
+async fn a_roll_apps_without_views_runs_flows_on_the_previews_own_data_and_says_so() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, found) = flow_on_runtime(&e, "chg_nv").await;
+    e.apps.runtime.store(false, Ordering::SeqCst);
+    e.code.edit("chg_nv", |c| c.head = "cs_nv2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_nv2")).await;
+    let web = e.engine.store.services(&id).unwrap()[0].name.clone();
+    let why = format!("{web} runs on roll apps, which here takes no run on a copy of the data (it predates views)");
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert_eq!((run.on_copy, run.own_data.as_deref()), (false, Some(why.as_str())));
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.contains(&format!("its flows ran on the preview's own data, and what they wrote stays: {why}")), "{said:?}");
+    assert!(found.lock().is_empty() && e.apps.views_made.lock().is_empty(), "no run on copies or in a view");
+    assert!(e.pg.branches.lock().contains(&live) && !e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "nothing copied: {:?}", e.pg.branches.lock());
+}
+
 /// A flows' copy a crash (or a failed delete) left behind is found where its product made it (a
 /// bucket's and Redis's copy is a branch of the preview's own branch, not of the parent) and
 /// deleted before the next run's is made, so no run starts on what an earlier one wrote; and one

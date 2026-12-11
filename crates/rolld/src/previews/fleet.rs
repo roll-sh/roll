@@ -159,6 +159,10 @@ async fn on<T: serde::de::DeserializeOwned>(cluster: &Cluster, holder: &Node, ro
         .body(axum::body::Body::from(body))?;
     let resp = cluster.forward(holder, req, 0).await;
     let status = resp.status();
+    // A holder that predates views has no such route: said as such, never its live instance instead.
+    if route == SHOT_VIEW && status == axum::http::StatusCode::NOT_FOUND {
+        return Err(roll_previews::ports::NoView(holder.id.to_string()).into());
+    }
     let bytes = axum::body::to_bytes(resp.into_body(), ANSWER_BYTES).await.map_err(|e| anyhow::anyhow!("reading {}'s screenshot: {e}", holder.id))?;
     anyhow::ensure!(status.is_success(), "{}'s browser run: {status} {}", holder.id, String::from_utf8_lossy(&bytes[..bytes.len().min(300)]));
     Ok(serde_json::from_slice(&bytes)?)
