@@ -272,7 +272,7 @@ function NewSchedule({ busy, editing, onCreate, onSave, onCancel }: { busy: bool
         if (ready) submit();
       }}
     >
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className={`grid gap-3 ${editing ? "md:grid-cols-2" : "md:grid-cols-3"}`}>
         <label className="space-y-1">
           <span className="block text-[11px] text-subtle">Cron</span>
           <input autoFocus value={cron} onChange={(e) => setCron(e.target.value)} className={`${input} w-full font-mono text-[12px]`} />

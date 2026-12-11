@@ -415,7 +415,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               </EditableTitle>
               {((c.labels?.length ?? 0) > 0 || (writer && c.state !== "landed")) && (
                 <div className="mt-2 text-[12.5px]">
-                  <LabelsField labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
+                  <LabelsField inline labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
                 </div>
               )}
               <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] text-muted">

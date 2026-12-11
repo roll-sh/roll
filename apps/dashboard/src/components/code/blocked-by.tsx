@@ -10,7 +10,7 @@ import { codeApi, type WorkRef } from "@/lib/code-api";
  * is sent, and roll refuses a cycle or more than 30 (said here). A bot's turn on an issue with an
  * open blocker waits for it.
  */
-export function BlockedByField({ work, repo, canEdit }: { work: string; repo: string; canEdit: boolean }) {
+export function BlockedByField({ work, number, repo, canEdit }: { work: string; number: number; repo: string; canEdit: boolean }) {
   const [list, setList] = useState<WorkRef[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [adding, setAdding] = useState("");
@@ -46,7 +46,8 @@ export function BlockedByField({ work, repo, canEdit }: { work: string; repo: st
   if (failed) return <span className="text-subtle">Couldn&apos;t be read</span>;
   if (!list) return <span className="text-subtle">…</span>;
   const n = Number(adding.replace(/^#/, ""));
-  const ok = Number.isInteger(n) && n > 0 && !list.some((b) => b.number === n);
+  const self = n === number;
+  const ok = Number.isInteger(n) && n > 0 && !self && !list.some((b) => b.number === n);
   return (
     <div className="space-y-2">
       {list.length === 0 ? (
@@ -88,6 +89,8 @@ export function BlockedByField({ work, repo, canEdit }: { work: string; repo: st
           <input
             value={adding}
             onChange={(e) => (setAdding(e.target.value), setError(null))}
+            aria-invalid={self}
+            aria-describedby={self ? `${work}-self` : undefined}
             placeholder="#12"
             inputMode="numeric"
             aria-label="An issue it waits on, by number"
@@ -97,6 +100,11 @@ export function BlockedByField({ work, repo, canEdit }: { work: string; repo: st
             {busy ? "Saving…" : "Add"}
           </button>
         </form>
+      )}
+      {self && (
+        <p id={`${work}-self`} className="text-[12px] text-subtle">
+          That&apos;s this issue.
+        </p>
       )}
       {error && (
         <p role="alert" className="text-[12px] text-danger">
