@@ -136,6 +136,11 @@ pub const INDEX: &[Named] = &[
     Named { name: "delete_view", patterns: &["indices:admin/esql/view/delete"] },
     Named { name: "read_view_metadata", patterns: &["indices:admin/esql/view/get"] },
     Named { name: "manage_view", patterns: &["indices:admin/esql/view/*"] },
+    // ES|QL federation datasets (`_query/dataset/{name}`), authorized on the dataset's name.
+    Named { name: "create_dataset", patterns: &["indices:admin/esql/dataset/put"] },
+    Named { name: "delete_dataset", patterns: &["indices:admin/esql/dataset/delete"] },
+    Named { name: "read_dataset_metadata", patterns: &["indices:admin/esql/dataset/get"] },
+    Named { name: "manage_dataset", patterns: &["indices:admin/esql/dataset/*"] },
     Named { name: "monitor", patterns: &["indices:monitor/*", "indices:admin/data_stream/get", "indices:admin/data_stream/lifecycle/explain"] },
     Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index"] },
     Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
@@ -144,12 +149,8 @@ pub const INDEX: &[Named] = &[
 ];
 
 const INDEX_EXTRA: &[&str] = &[
-    "create_dataset",
     "cross_cluster_replication",
     "cross_cluster_replication_internal",
-    "delete_dataset",
-    "manage_dataset",
-    "read_dataset_metadata",
 ];
 
 /// `*` matches any run of characters (Elasticsearch's action automata).
