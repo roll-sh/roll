@@ -128,6 +128,16 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
                         className={`${field} h-7 w-48 font-mono text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
                       />
                     )}
+                    {g?.fallback && (values[g.step] ?? givenDefault(g)) !== g.fallback && (
+                      <button
+                        type="button"
+                        onClick={() => setValues((v) => ({ ...v, [g.step]: g.fallback ?? "" }))}
+                        title={`What the test types without ${g.variable}`}
+                        className="max-w-40 truncate font-mono text-[11px] text-muted hover:text-fg"
+                      >
+                        or {JSON.stringify(g.fallback)}
+                      </button>
+                    )}
                   </li>
                 );
               })}
