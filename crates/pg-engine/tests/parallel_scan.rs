@@ -2033,6 +2033,87 @@ fn min_max_after_updates_body() {
     }
 }
 
+/// A grouping PostgreSQL runs sorted (a GroupAggregate over a Sort) with a min / max over a
+/// string in its bytes' order isn't pre-sorted whole: equal strings are the same bytes, so
+/// the rows' order can't be seen (`agg::order_insensitive`), and the scan below aggregates
+/// in parts as it does for a count. A bpchar's, whose equal values differ, and a string's
+/// under a collation that doesn't sort by bytes keep the sort.
+#[test]
+fn a_sorted_grouping_takes_a_string_min_max_in_parts() {
+    on_session_thread(|| pg_engine::exec::sizing::with_max_versions(10_000, sorted_string_min_max_body));
+}
+
+fn sorted_string_min_max_body() {
+    use pg_engine::exec::parscan::{RUN_ROWS, without_serial_inline, without_vectors};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE g (id int, k int, t text, v varchar(12), b bytea, c bpchar, u text COLLATE \"en-x-icu\")").unwrap();
+    s.query(
+        "INSERT INTO g SELECT i, i % 3000, 'k' || (i * 7919 % 9973), 'v' || (i % 50), convert_to('b' || (i % 97), 'UTF8'), \
+         CASE (i / 3000) % 3 WHEN 0 THEN 'ab  ' WHEN 1 THEN 'ab' ELSE 'zz' END, (ARRAY['apple', 'Banana', 'cherry', 'Zed'])[1 + (i / 3000) % 4] \
+         FROM generate_series(1, 30000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    s.query("SET enable_hashagg = off").unwrap();
+    s.query("SET work_mem = '64MB'").unwrap();
+    // (Byte-ordered strings: in parts, the groups in the keys' order.)
+    for q in [
+        "SELECT k, min(t), max(t) FROM g GROUP BY k",
+        "SELECT k, max(v), min(v), count(*) FROM g GROUP BY k",
+        "SELECT k, min(t), sum(id) FROM g WHERE id <= 27000 GROUP BY k",
+        // (An ICU column compared by its bytes, said so: COLLATE "C".)
+        "SELECT k, min(u COLLATE \"C\"), max(u COLLATE \"C\") FROM g GROUP BY k",
+    ] {
+        let before = RUN_ROWS.load(Relaxed);
+        let rows = out(&mut s, q);
+        assert!(RUN_ROWS.load(Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(rows.len(), 3000, "{q}");
+        if q.contains("COLLATE") {
+            assert_eq!(rows[0], "[Int4(0), Text(\"Banana\"), Text(\"cherry\")]", "{q}: by bytes");
+        }
+        assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (A bytea's too is not sorted first; no batch kernel takes its min / max, so its parts
+    // are the row path's and the counter doesn't show them: by its results.)
+    // (And a filter no kernel takes: its rows go one by one.)
+    for q in [
+        "SELECT k, min(b), max(b) FROM g GROUP BY k",
+        "SELECT k, max(b), min(t), count(*) FROM g GROUP BY k",
+        "SELECT k, min(t), sum(id) FROM g WHERE id % 7 <> 0 GROUP BY k",
+    ] {
+        let rows = out(&mut s, q);
+        assert_eq!(rows.len(), 3000, "{q}");
+        assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (Equal values that differ, and an order that isn't the bytes': sorted first, no batch.
+    // The counter is every test's and others can only add to it: one quiet run in fifty.)
+    for q in [
+        "SELECT k, min(c), octet_length(min(c)), max(c) FROM g GROUP BY k",
+        "SELECT k, min(u), max(u) FROM g GROUP BY k",
+        "SELECT k, min(t), min(c) FROM g GROUP BY k",
+        // (Each min / max by its own call's order: one of them the column's ICU order.)
+        "SELECT k, min(u), max(u COLLATE \"C\") FROM g GROUP BY k",
+    ] {
+        let rows = out(&mut s, q);
+        if q.contains("COLLATE") {
+            assert_eq!(rows[0], "[Int4(0), Text(\"apple\"), Text(\"cherry\")]", "{q}: ICU's min, the bytes' max");
+        }
+        let quiet = (0..50).any(|_| {
+            let before = RUN_ROWS.load(Relaxed);
+            assert_eq!(out(&mut s, q), rows, "{q}");
+            RUN_ROWS.load(Relaxed) == before
+        });
+        assert!(quiet, "{q}: sorted first, a row at a time");
+        assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+}
+
 fn vector_batches_match_rows_inner() {
     pg_engine::exec::sizing::with_max_versions(10_000, vector_batches_body)
 }
