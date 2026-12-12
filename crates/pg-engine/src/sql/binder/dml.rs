@@ -1408,8 +1408,14 @@ impl Binder<'_, '_> {
         };
         let action = match action {
             pb::OnConflictAction::OnconflictUpdate => {
+                // (The existing row's system columns follow EXCLUDED's columns in the row the
+                // action's expressions are evaluated over; EXCLUDED has none.)
+                let mut existing = rel.clone();
+                if self.want_sys && view.is_none() {
+                    existing.sys_col = Some(2 * n);
+                }
                 let scope = Scope {
-                    rels: vec![rel.clone(), excluded],
+                    rels: vec![existing, excluded],
                 };
                 let saved = std::mem::replace(&mut self.level().scope, scope);
                 let saved_conflict = std::mem::replace(&mut self.in_conflict, true);
