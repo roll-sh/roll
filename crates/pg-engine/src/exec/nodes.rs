@@ -2967,17 +2967,26 @@ fn project_moves(exprs: &[Expr]) -> Option<Box<[u32]>> {
 }
 
 /// The projection of `r` with `moves`: the evaluated expressions first, in order (they read
-/// the row whole), then the moved columns taken out of it.
+/// the row whole), then the moved columns taken out of it. `moves` are `project_moves`':
+/// a column moves only when one output reads it, so no two outputs move the same one.
 #[inline(never)]
 fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
+    debug_assert!(moves.iter().enumerate().all(|(i, &m)| m == NOT_MOVED || !moves[..i].contains(&m)), "a column moved twice");
     // Bound retained slot storage when a narrow result comes from a wide input.
-    if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().enumerate().all(|(i, &m)| {
-        m != NOT_MOVED && (m as usize) < r.len() && (i == 0 || moves[i - 1] < m)
-    }) {
-        // Increasing distinct sources are at or after their destinations: no swap
-        // overwrites an unread column. Truncation drops every unselected value.
-        for (i, &m) in moves.iter().enumerate() {
-            r.swap(i, m as usize);
+    if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().all(|&m| m != NOT_MOVED && (m as usize) < r.len()) {
+        // Every output a column of the row, in any order (a window function's result between
+        // two columns: `id, r, k` over `id, k, …, r`, a new row each time before, 400 to 480
+        // instructions): each put in its place by a swap, a permutation applied cycle by
+        // cycle. An output's column already swapped away by an earlier output (`k < i`) went
+        // to where that output's column was: followed until it is at or after `i`, which it
+        // is after as many steps as outputs before it at most (the sources are distinct).
+        // Truncation drops every unselected value.
+        for i in 0..moves.len() {
+            let mut k = moves[i] as usize;
+            while k < i {
+                k = moves[k] as usize;
+            }
+            r.swap(i, k);
         }
         r.truncate(moves.len());
         return Ok(r);
@@ -3057,6 +3066,49 @@ mod projection_tests {
             assert_eq!(kept.strong_count(), 1, "selected value moved without cloning");
             drop(out);
             assert!(kept.upgrade().is_none());
+        });
+    }
+
+    /// Distinct columns in any order (every choice of up to 4 of a row's up to 6 values, in
+    /// every order) move in place: each output is its column, and the row's storage is reused
+    /// whenever it is not over three times the output's.
+    #[test]
+    fn distinct_columns_in_any_order_move_in_place() {
+        fn orders(len: u32, n: usize, cur: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+            if cur.len() == n {
+                out.push(cur.clone());
+                return;
+            }
+            for m in 0..len {
+                if !cur.contains(&m) {
+                    cur.push(m);
+                    orders(len, n, cur, out);
+                    cur.pop();
+                }
+            }
+        }
+        with_ctx(|ctx| {
+            let mut tried = 0;
+            for len in 1..=6u32 {
+                for n in 1..=4.min(len as usize) {
+                    let mut all = Vec::new();
+                    orders(len, n, &mut Vec::new(), &mut all);
+                    for moves in all {
+                        let values: Vec<Value> = (0..len).map(|i| Value::text(&format!("c{i}"))).collect();
+                        let exprs: Vec<_> = moves.iter().map(|&i| col(i as usize)).collect();
+                        let want: Vec<_> = moves.iter().map(|&i| values[i as usize].clone()).collect();
+                        let (ptr, cap) = (values.as_ptr(), values.capacity());
+                        let out = project_moving(&exprs, &moves, None, values, ctx).unwrap();
+                        assert_eq!(out, want, "moves {moves:?} of {len}");
+                        if cap <= n * 3 {
+                            assert_eq!((out.as_ptr(), out.len()), (ptr, n), "moves {moves:?} of {len} in place");
+                            tried += 1;
+                        }
+                    }
+                }
+            }
+            // (Choices of n columns of len values in order with len <= 3n: 6 + 70 + 210 + 504.)
+            assert_eq!(tried, 790);
         });
     }
 
@@ -8143,8 +8195,6 @@ struct HashJoinNode {
     /// Whether its outer side was asked to leave out rows of keys the inner side lacks
     /// (`Node::restrict_keys`).
     restricted: bool,
-    /// `start` has run through: the build, the probes' stage and the restriction are done.
-    ready: bool,
     /// ExecHashJoin reads an outer row before building (`JoinMeta::outer_first`).
     outer_first: bool,
     /// An inner or semi merge join's end (ExecMergeJoin's MJ_ENDINNER): the merge order's
@@ -8367,7 +8417,6 @@ impl HashJoinNode {
             tried: false,
             shared_matched: None,
             restricted: false,
-            ready: false,
             kind,
             left,
             right_plan,
@@ -8430,15 +8479,6 @@ impl HashJoinNode {
         }
     }
 
-    /// `matched` for a table of `n` inner rows: a right or full join's NULL-extended rows are
-    /// the ones nothing matched; no other kind reads it, and `step` keeps it for those only.
-    fn matched_rows(kind: JoinKind, n: usize) -> Vec<bool> {
-        match kind {
-            JoinKind::Right | JoinKind::Full => vec![false; n],
-            _ => Vec::new(),
-        }
-    }
-
     fn build(&mut self, ctx: &ExecCtx) -> Result<()> {
         if self.table.is_some() {
             return Ok(());
@@ -8478,7 +8518,7 @@ impl HashJoinNode {
                 built.compact(&inner);
             }
         }
-        self.matched = Self::matched_rows(self.kind, built.rows.len());
+        self.matched = vec![false; built.rows.len()];
         self.table = Some(Arc::new(built));
         Ok(())
     }
@@ -9039,7 +9079,7 @@ impl HashJoinNode {
         } else if let Some(c) = &b.compact {
             built.compact(c);
         }
-        self.matched = Self::matched_rows(self.kind, built.rows.len());
+        self.matched = vec![false; built.rows.len()];
         self.table = Some(Arc::new(built));
         if let Some(instr) = ctx.instr.borrow().clone() {
             let s = b.hj.stats();
@@ -9225,24 +9265,16 @@ impl HashJoinNode {
         }))))
     }
 
-    /// `step`'s start: a merge right or full join's rows (all its steps); the outer side's first
-    /// row, the probes' stage and the build; an empty table's end; the outer side's restriction.
-    /// Once it has run through (`ready`) none of it does anything again: the table is never
-    /// dropped (a batch's is replaced), the probes' stage and the restriction are tried once,
-    /// and whether the inner side is empty is known at the build (its rows, or the batches'
-    /// `total_tuples`) and asked first at the first step. Break: what `step` returns.
-    #[cold]
-    #[inline(never)]
-    fn start(&mut self, ctx: &ExecCtx) -> Result<std::ops::ControlFlow<Option<super::pipe::Item>>> {
+    /// The next row (with its level) or part.
+    fn step(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         use super::pipe::Item;
-        use std::ops::ControlFlow::{Break, Continue};
         if self.merge && matches!(self.kind, JoinKind::Right | JoinKind::Full) {
             if self.unmatched_right.is_none() {
                 let rows = self.merge_outer(ctx)?;
                 self.merged = rows.into_iter();
                 self.unmatched_right = Some(Vec::new().into_iter());
             }
-            return Ok(Break(self.merged.next().map(|r| Item::Row(r, self.level))));
+            return Ok(self.merged.next().map(|r| Item::Row(r, self.level)));
         }
         // ExecMergeJoin reads the outer side first: without rows, the inner side never
         // runs.
@@ -9251,7 +9283,7 @@ impl HashJoinNode {
                 self.msim = None;
             }
             let Some(l) = self.left.next(ctx)? else {
-                return Ok(Break(None));
+                return Ok(None);
             };
             self.first = Some(l);
         }
@@ -9260,7 +9292,7 @@ impl HashJoinNode {
         let outer_first = self.table.is_none() && self.reads_outer_first();
         if outer_first && self.first.is_none() && self.build_waits(ctx) {
             match self.left.next(ctx)? {
-                None => return Ok(Break(None)),
+                None => return Ok(None),
                 Some(l) => self.first = Some(l),
             }
         }
@@ -9268,7 +9300,7 @@ impl HashJoinNode {
         if !self.tried && self.table.is_none() {
             self.tried = true;
             let p = match self.probe_stage(ctx) {
-                Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
+                Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx),
                 p => p?,
             };
             if let Some(p) = p
@@ -9278,7 +9310,7 @@ impl HashJoinNode {
             }
         }
         match self.build(ctx) {
-            Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
+            Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx),
             r => r?,
         }
         // An empty hash table: no outer row can match, and one that needs no NULL-extended
@@ -9289,7 +9321,7 @@ impl HashJoinNode {
             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right)
             && self.inner_empty()
         {
-            return Ok(Break(None));
+            return Ok(None);
         }
         // An inner or semi join on one oid column: the outer side may leave out the rows of
         // keys the inner side lacks (a catalog scan reads the others through its hash).
@@ -9318,20 +9350,6 @@ impl HashJoinNode {
                     self.left.restrict_keys(k, &keys, ctx)?;
                 }
             }
-        }
-        self.ready = true;
-        Ok(Continue(()))
-    }
-
-    /// The next row (with its level) or part.
-    fn step(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
-        use super::pipe::Item;
-        // (Its start until that has run through, then one test a step: asking it at every step
-        // was 1.2% of agent 361's chain of twelve joins' count.)
-        if !self.ready
-            && let std::ops::ControlFlow::Break(out) = self.start(ctx)?
-        {
-            return Ok(out);
         }
         let level = self.level;
         loop {
@@ -9437,9 +9455,6 @@ impl HashJoinNode {
             // (Read once: the loop writes `self.matched`, so a field read in it is read again for
             // each candidate.)
             let none = self.none;
-            // (Only a right or full join reads which inner rows matched, for its NULL-extended
-            // ones: a store a candidate otherwise, 0.8% of agent 361's chain of twelve joins.)
-            let track = matches!(self.kind, JoinKind::Right | JoinKind::Full);
             while *i < span.1 {
                 let j = t.cand(*span, *i);
                 *i += 1;
@@ -9458,9 +9473,7 @@ impl HashJoinNode {
                     continue;
                 }
                 *matched = true;
-                if track {
-                    self.matched[j] = true;
-                }
+                self.matched[j] = true;
                 if let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut()) {
                     let (keep, cond) = (self.keep.as_deref(), self.cond.as_ref());
                     r.joined(&mut |j| cond.map_or(Ok(true), |c| eval_bool(c, &super::pipe::joined(&l[..], t.inner(j), keep, 0), ctx)), ctx)?;
