@@ -1298,6 +1298,17 @@ export interface ReviewStatus {
   rules: ReviewRules;
 }
 
+/** GitHub's reactions, by their API names. */
+export type ReactionEmoji = "+1" | "-1" | "laugh" | "hooray" | "confused" | "heart" | "rocket" | "eyes";
+
+/** One kind of reaction on a thing: how many, whether the viewer is one, the first 10 names. */
+export interface Reaction {
+  emoji: ReactionEmoji;
+  count: number;
+  mine: boolean;
+  people: string[];
+}
+
 /** One row of a person's inbox (`GET /v1/code/inbox`): a pull request or issue where something of
  *  theirs happened, with its newest cause. */
 export interface InboxItem {
@@ -2163,6 +2174,12 @@ export function createCodeApi(
     /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
     inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
       call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */
+    reactions: (kind: "change" | "work", id: string) =>
+      call<{ subject: Reaction[]; comments: Record<string, Reaction[]> }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/reactions`),
+    /** The caller's reaction on it, or on comment `comment` of its conversation (`on`: add; else take back). */
+    react: (kind: "change" | "work", id: string, emoji: ReactionEmoji, on: boolean, comment?: string) =>
+      call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}${comment ? `/comments/${enc(comment)}` : ""}/reactions/${enc(emoji)}`),
     /** The caller's open pull requests across the repos they read (the ones they opened). */
     myChanges: () => call<Change[]>("GET", "/v1/code/me/changes"),
     /** The open issues given to the caller across the repos they read. */
