@@ -16601,7 +16601,9 @@ impl Builder<'_, '_> {
                 .copied()
                 .filter(|&i| read.contains(&i) || need.is_none_or(|n| n.get(i).copied().unwrap_or(true)))
                 .collect();
-            if !order.is_empty() && order.len() < ninput {
+            // (Every column of the table too: the Sort's input is this list, not the table's
+            // own order.)
+            if !order.is_empty() && (order.len() < ninput || !order.is_sorted()) {
                 cur.output = order.iter().map(|&i| self.pick(&c.internal[i], Cx::Output)).collect();
             }
         } else if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) {
