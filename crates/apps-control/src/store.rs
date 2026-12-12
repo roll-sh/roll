@@ -1027,12 +1027,6 @@ CREATE TABLE IF NOT EXISTS service_transfers (
 CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
--- People an admin cut off (docs/permissions.md, Cutting a person off), and when: every node
--- ends their shells, commands, tunnels and SSH connections opened before it (`cut_off.rs`).
-CREATE TABLE IF NOT EXISTS cut_offs (
-    person TEXT PRIMARY KEY,
-    at INTEGER NOT NULL
-) WITHOUT ROWID;
 ";
 
 /// Variable values at rest: AES-256-GCM under a key derived from the deployment key (or the
@@ -1044,7 +1038,16 @@ CREATE TABLE IF NOT EXISTS cut_offs (
 /// before it was given the deployment key keeps opening with it after those ([`Sealer::also_opening`]),
 /// never sealing: a value is sealed with the deployment key when it's next written.
 #[derive(Clone)]
-pub struct Sealer(roll_keyring::Ring<SealerKey>, Option<SealerKey>);
+pub struct Sealer(roll_keyring::Ring<SealerKey>, Option<SealerKey>, Keys);
+
+/// Which other keys open besides the current one (what the reseal may move onto it).
+#[derive(Clone, Copy, Default)]
+struct Keys {
+    /// A rotation's previous key.
+    previous: bool,
+    /// A fleet's next key (`ROLL_SECRET_KEY_NEXT`): this node isn't the rotation's yet.
+    next: bool,
+}
 
 #[derive(Clone)]
 struct SealerKey(Aes256Gcm, [u8; 32]);
@@ -1058,18 +1061,18 @@ impl std::fmt::Debug for Sealer {
 impl Sealer {
     /// One secret alone (a node's own key file).
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
-        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?), None))
+        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?), None, Keys::default()))
     }
 
     /// The deployment key: its current key seals, every one opens.
     pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> anyhow::Result<Sealer> {
-        Ok(Sealer(keys.ring(Sealer::key)?, None))
+        Ok(Sealer(keys.ring(Sealer::key)?, None, Keys { previous: keys.previous().is_some(), next: keys.next().is_some() }))
     }
 
     /// `former` (the node's own key file, from before it had the deployment key) opens too, after
     /// every deployment key; nothing is sealed or signed with it.
     pub fn also_opening(self, former: &str) -> anyhow::Result<Sealer> {
-        Ok(Sealer(self.0, Some(Sealer::key(former)?)))
+        Ok(Sealer(self.0, Some(Sealer::key(former)?), self.2))
     }
 
     fn key(secret: &str) -> anyhow::Result<SealerKey> {
@@ -1100,6 +1103,43 @@ impl Sealer {
         base64::engine::general_purpose::STANDARD.encode(out)
     }
 
+    /// The current key's id: what it is, never the key (a hash under its own label).
+    pub fn key_id(&self) -> String {
+        Sealer::id_of(self.0.sealing())
+    }
+
+    fn id_of(k: &SealerKey) -> String {
+        let id = Sha256::digest([b"roll-apps-key-id:".as_slice(), &k.1].concat());
+        id[..6].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The ids of every key that opens here, the current one first.
+    fn opening_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.0.any(|k| {
+            ids.push(Sealer::id_of(k));
+            false
+        });
+        ids.extend(self.1.as_ref().map(Sealer::id_of));
+        ids
+    }
+
+    /// Whether an older key opens here (a rotation's previous key, or the node's former key file)
+    /// and this node seals with the rotation's new key: what [`Store::reseal_page`] moves onto
+    /// the current one. A node with a next key set hasn't moved yet: it reseals nothing, so it
+    /// never seals a value back under the key that's about to be the previous one.
+    pub fn rotating(&self) -> bool {
+        (self.2.previous || self.1.is_some()) && !self.2.next
+    }
+
+    /// Whether `sealed` opens with the current key alone.
+    fn opens_current(&self, aad: &str, sealed: &str) -> bool {
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sealed) else { return false };
+        let Some(rest) = raw.strip_prefix(b"rav1").filter(|r| r.len() >= 28) else { return false };
+        let (nonce, ct) = rest.split_at(12);
+        self.0.sealing().0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).is_ok()
+    }
+
     fn open(&self, aad: &str, sealed: &str) -> Result<String> {
         let bad = || Error::Internal(format!("variable {aad} doesn't open with this key"));
         let raw = base64::engine::general_purpose::STANDARD.decode(sealed).map_err(|_| bad())?;
@@ -1113,6 +1153,10 @@ impl Sealer {
         String::from_utf8(pt).map_err(|_| bad())
     }
 }
+
+#[path = "reseal.rs"]
+mod reseal;
+pub use reseal::Resealed;
 
 /// Where a followed copy is (`copy_follows.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1470,6 +1514,9 @@ pub struct Switch<'a> {
     pub vars_hash: Option<&'a str>,
     /// [`Store::seal_snapshot`] of the variables it went live with.
     pub snapshot: Option<&'a str>,
+    /// A preview's seed record ([`crate::preview_seed::seed_key`]), written `due` with the
+    /// switch when this is the environment's first deployment to go live (`from` is none).
+    pub seed: Option<&'a str>,
 }
 
 /// Custom domains a service may claim, and a project: one tenant never floods the shared
@@ -2969,6 +3016,16 @@ impl Store {
         Ok(self.db.query(&format!("SELECT {ENV_COLS} FROM environments ORDER BY created_at"), (), env_row)?)
     }
 
+    /// `env` of `service`, or `None` when the store says there's none. Any other error is one:
+    /// never read as "not there" (a dropped connection would make a live environment look new).
+    pub fn environment_if(&self, service: &str, env: &str) -> Result<Option<EnvRow>> {
+        match self.environment(service, env) {
+            Ok(r) => Ok(Some(r)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn environment(&self, service: &str, env: &str) -> Result<EnvRow> {
         self.db
             .query_row(&format!("SELECT {ENV_COLS} FROM environments WHERE service = ? AND name = ?"), [service, env], env_row)
@@ -3080,7 +3137,7 @@ impl Store {
     /// `epoch` (the service's lease epoch on the node switching), it's fenced too: a node whose
     /// lease is older than one that has already switched this service can't switch it.
     pub fn switch_active(&self, w: &Switch<'_>) -> Result<bool> {
-        let Switch { service, env, from, to, ready_ms, epoch, vars_hash, snapshot } = *w;
+        let Switch { service, env, from, to, ready_ms, epoch, vars_hash, snapshot, seed } = *w;
         let now = self.now()?;
         self.write(|c| {
             if let Some(ep) = epoch {
@@ -3115,6 +3172,11 @@ impl Store {
             // Its variables too: a change made the moment after can't land in its snapshot.
             if let Some(sealed) = snapshot {
                 c.execute("INSERT INTO deploy_vars (deployment, sealed) VALUES (?, ?) ON CONFLICT (deployment) DO UPDATE SET sealed = excluded.sealed", params![to, sealed])?;
+            }
+            // A preview's first deployment live: its seed is due, once (a record already there,
+            // from an earlier first, stays as it is).
+            if let Some(key) = seed.filter(|_| from.is_none()) {
+                c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![key, r#"{"status":"due"}"#])?;
             }
             let revision: Option<String> = c.query_row("SELECT revision FROM deployments WHERE id = ?", [to], |r| r.get(0)).optional()?.flatten();
             insert_event(c, now, "deploy.active", service, env, Some(to), &serde_json::json!({ "revision": revision, "replaced": from }))?;
@@ -8133,6 +8195,11 @@ impl Store {
         Ok(self.write(|c| c.execute("UPDATE state SET value = ? WHERE key = ? AND value = ?", [new, key, old]))? == 1)
     }
 
+    /// Whether a rotated key's values may be left to reseal ([`Sealer::rotating`]).
+    pub fn sealer_rotating(&self) -> bool {
+        self.sealer.rotating()
+    }
+
     /// A value sealed for a state row (`aad` names what it's for), and opened again.
     pub(crate) fn seal_value(&self, aad: &str, value: &str) -> String {
         self.sealer.seal(aad, value)
@@ -8196,25 +8263,6 @@ impl Store {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(hex_seed.as_bytes(), &mut seed[..]).map_err(|_| Error::Internal("the SSH host key doesn't read".into()))?;
         Ok(seed)
-    }
-
-    /// `person` was cut off at `at` (a later cut-off moves it on).
-    pub fn cut_off(&self, person: &str, at: i64) -> Result<()> {
-        self.write(|c| {
-            c.execute("INSERT INTO cut_offs (person, at) VALUES (?, ?) ON CONFLICT (person) DO UPDATE SET at = excluded.at WHERE excluded.at > cut_offs.at", params![person, at])?;
-            Ok(())
-        })
-    }
-
-    /// The people cut off at `since` or later, and when. Older ones go (nothing apps holds open
-    /// lasts a day).
-    pub fn cut_offs_since(&self, since: i64) -> Result<Vec<(String, i64)>> {
-        Ok(self.db.query("SELECT person, at FROM cut_offs WHERE at >= ?", [since], |r| Ok((r.get(0)?, r.get(1)?)))?)
-    }
-
-    pub fn prune_cut_offs(&self, before: i64) -> Result<()> {
-        self.execute("DELETE FROM cut_offs WHERE at < ?", [before])?;
-        Ok(())
     }
 
     /// `key` removed: whether it was there (one caller gets true, on any node).
@@ -8648,7 +8696,7 @@ mod tests {
         let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'production', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
-        let sw = |from, to, epoch| Switch { service: "svc_a", env: "production", from, to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None };
+        let sw = |from, to, epoch| Switch { service: "svc_a", env: "production", from, to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None, seed: None };
         // The new owner (epoch 2) switches; the old one (epoch 1), finishing its rollout late,
         // can't, even from the state it saw.
         assert!(s.switch_active(&sw(None, "dep_new", 2)).unwrap());

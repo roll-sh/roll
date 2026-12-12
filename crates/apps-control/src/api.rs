@@ -149,6 +149,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/instances/{{name}}/restart"), post(restart_instance))
         .route(&format!("{env}/files"), get(read_files).put(write_files).layer(DefaultBodyLimit::max(crate::shell::FILES_MAX)))
         .route(&format!("{env}/sleep"), post(sleep))
+        .route(&format!("{env}/data/reset"), post(reset_data))
         .route(&format!("{env}/wake"), post(wake))
         .route(&format!("{env}/variables"), get(variables).patch(change_variables))
         .route(&format!("{env}/diff"), get(env_diff))
@@ -214,6 +215,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
         .route("/v1/apps/ssh", get(ssh_info))
+        .route("/v1/apps/health", get(health))
         .route("/v1/apps/import", post(import))
         // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
         // token the only credential.
@@ -1988,6 +1990,12 @@ async fn sleep(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.sleep(&id, &env).await?)
 }
 
+/// `POST …/data/reset`: a preview's template previews emptied and its seed due again (roll
+/// previews' reset; [`Apps::reset_preview_data`]).
+async fn reset_data(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.reset_preview_data(&id, &env).await?)
+}
+
 async fn wake(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.wake(&id, &env).await?)
 }
@@ -2275,6 +2283,15 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
             drop(hold);
         })
         .into_response())
+}
+
+/// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
+/// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
+/// many values were moved onto the current one so far.
+async fn health(State(apps): S) -> R {
+    let r = apps.db(|s| s.resealed()).await?;
+    let resealed = if r.all { json!("all") } else { json!(r.resealed) };
+    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at }))
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's

@@ -1,7 +1,7 @@
 import { Check, CircleDot, GitPullRequest } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
-import { codeApi, type InboxItem } from "@/lib/code-api";
+import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
 import { useReviewAsks } from "@/lib/home-waiting";
 import { refreshInboxCount } from "@/lib/inbox-count";
 import { CodeShell } from "./shell";
@@ -15,6 +15,9 @@ const href = (i: InboxItem) => `/${i.repo}/${i.subject.kind === "work" ? "work" 
 /** Why it's here, in the words a row reads. */
 function why(i: InboxItem) {
   const who = i.actor.kind === "bot" ? `@${i.actor.handle || "a bot"}` : i.actor.name || i.actor.user;
+  if (i.reason === "landed") return "Your pull request landed";
+  if (i.reason === "closed") return "Your pull request was closed";
+  if (i.reason === "failed") return "A check failed on your pull request";
   if (i.reason === "mention") return `${who} mentioned you`;
   if (i.reason === "assigned") return `${who} assigned it to you`;
   return `${who} replied`;
@@ -30,15 +33,17 @@ export function CodeInbox() {
   const asks = useReviewAsks();
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
+  // The inbox, its done rows, or your own work across repos (GitHub's Pull requests and Issues pages).
+  const [view, setView] = useState<"inbox" | "changes" | "work" | "done">("inbox");
+  const done = view === "done";
   const [more, setMore] = useState(false);
   const PAGE = 50;
 
   useEffect(() => {
     let live = true;
     setItems(null);
-    codeApi.inbox({ all: done, limit: PAGE }).then(
-      (list) => live && (setItems(done ? list.filter((i) => i.done) : list), setMore(list.length === PAGE), setError(null)),
+    codeApi.inbox({ done, limit: PAGE }).then(
+      (list) => live && (setItems(list), setMore(list.length === PAGE), setError(null)),
       (e) => live && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
@@ -50,8 +55,8 @@ export function CodeInbox() {
     const last = items?.[items.length - 1];
     if (!last) return;
     try {
-      const list = await codeApi.inbox({ all: done, before: last.cursor, limit: PAGE });
-      setItems((cur) => [...(cur ?? []), ...(done ? list.filter((i) => i.done) : list)]);
+      const list = await codeApi.inbox({ done, before: last.cursor, limit: PAGE });
+      setItems((cur) => [...(cur ?? []), ...list]);
       setMore(list.length === PAGE);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -63,7 +68,9 @@ export function CodeInbox() {
     const hit = (i: InboxItem) => !ids || ids.includes(i.id);
     setItems((cur) => cur && (kind === "done" && !done ? cur.filter((i) => !hit(i)) : cur.map((i) => (hit(i) ? { ...i, read: true } : i))));
     try {
-      await (kind === "read" ? codeApi.inboxRead(ids) : codeApi.inboxDone(ids));
+      // Without ids: only what this page has shown (its newest row and older), never rows that came since.
+      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0 };
+      await (kind === "read" ? codeApi.inboxRead(which) : codeApi.inboxDone(which));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -79,7 +86,7 @@ export function CodeInbox() {
           <p className="mt-1 text-[13px] text-muted">Reviews asked of you, mentions, replies and issues given to you, across your repositories.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {!done && unread > 0 && (
+          {view === "inbox" && unread > 0 && (
             <button type="button" onClick={() => void mark("read")} className={btn}>
               Mark all read
             </button>
@@ -87,16 +94,19 @@ export function CodeInbox() {
           <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Show">
             {(
               [
-                ["Inbox", false],
-                ["Done", true],
+                ["Inbox", "inbox"],
+                ["Pull requests", "changes"],
+                ["Issues", "work"],
+                ["Done", "done"],
               ] as const
-            ).map(([label, d]) => (
+            ).map(([label, v]) => (
               <button
-                key={label}
+                key={v}
                 type="button"
-                aria-pressed={done === d}
-                onClick={() => setDone(d)}
-                className={`h-6 rounded-md px-2 text-[11.5px] transition-colors duration-150 ${done === d ? "bg-raised text-fg inset-shadow-highlight" : "text-muted hover:text-fg"}`}
+                aria-pressed={view === v}
+                title={v === "changes" ? "Your open pull requests, in every repo" : v === "work" ? "The open issues given to you, in every repo" : undefined}
+                onClick={() => setView(v)}
+                className={`h-6 rounded-md px-2 text-[11.5px] whitespace-nowrap transition-colors duration-150 ${view === v ? "bg-raised text-fg inset-shadow-highlight" : "text-muted hover:text-fg"}`}
               >
                 {label}
               </button>
@@ -105,6 +115,10 @@ export function CodeInbox() {
         </div>
       </div>
 
+      {view === "changes" || view === "work" ? (
+        <YourWork kind={view} />
+      ) : (
+      <>
       <ErrorNote error={error} />
 
       {!done && asks.length > 0 && (
@@ -184,6 +198,62 @@ export function CodeInbox() {
           </button>
         </div>
       )}
+      </>
+      )}
     </CodeShell>
+  );
+}
+
+/** Your own open pull requests or issues across the repos you read, the most recently moved first. */
+function YourWork({ kind }: { kind: "changes" | "work" }) {
+  const [rows, setRows] = useState<(Change | WorkItem)[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setRows(null);
+    setError(null);
+    (kind === "changes" ? codeApi.myChanges() : codeApi.myWork()).then(
+      (r) => live && setRows(r),
+      (e) => live && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [kind]);
+  const Icon = kind === "work" ? CircleDot : GitPullRequest;
+  if (error) return <ErrorNote error={error} />;
+  if (rows === null)
+    return (
+      <div className="mt-6">
+        <Connecting shape="lines" rows={3} label={kind === "work" ? "Loading your issues…" : "Loading your pull requests…"} />
+      </div>
+    );
+  if (rows.length === 0)
+    return (
+      <p className="mt-10 text-center text-[13px] text-subtle">
+        {kind === "work" ? "No open issue is assigned to you." : "You have no open pull request. Push a branch, and it's here."}
+      </p>
+    );
+  return (
+    <ul className={`${sheet} mt-6 divide-y divide-line`}>
+      {rows.map((r) => {
+        const state = "draft" in r && r.draft ? "draft" : r.state;
+        return (
+          <li key={r.id}>
+            <Link href={`/${r.repo}/${kind === "work" ? "work" : "changes"}/${r.number}`} className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-fg/[0.03]">
+              <Icon className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
+              <span className="min-w-0 flex-1 truncate text-[13px] text-fg">
+                <span className="font-mono text-[12px] text-muted">
+                  {r.repo}#{r.number}
+                </span>{" "}
+                {r.title}
+              </span>
+              <span className="shrink-0 text-[11.5px] text-muted">{state}</span>
+              <span className="shrink-0 text-[11.5px] text-subtle">{ago(r.updated_at)}</span>
+            </Link>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

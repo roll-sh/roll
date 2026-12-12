@@ -851,6 +851,11 @@ pub struct PreviewFlowResult {
     /// result it keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_from: Option<String>,
+    /// Why it wasn't replayed: `unchanged` (nothing its run starts from changed) or
+    /// `not_its_code` (its service was rebuilt, but none of the files the push touches is one its
+    /// run's flows ran on main).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_why: Option<String>,
     /// `needs_sign_in`: the service its flows ran on signed out, which has no sign-in for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,

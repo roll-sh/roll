@@ -419,6 +419,16 @@ fleet_nodes() {
     jq -r --argjson t "$json" '(map({(.[0]): .[1]}) | add) as $i | $t[] | "\($i[.[0]]) \(.[1])"' | sort
 }
 
+# How many of the node service's running tasks ECS doesn't count HEALTHY (a node failing its health
+# checks, or one still starting).
+sick_nodes() {
+  local tasks
+  tasks=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --query 'taskArns' --output text)
+  [ -n "$tasks" ] && [ "$tasks" != None ] || { echo 0; return; }
+  # shellcheck disable=SC2086 # one ARN per word
+  aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query "length(tasks[?healthStatus!='HEALTHY'])" --output text
+}
+
 # Node $1's report for component $2 (rolld, dashboard), or {}.
 node_report() { aws s3 cp --only-show-errors "s3://$BUCKET/fleet/nodes/$1/$2.json" - 2>/dev/null || echo '{}'; }
 
@@ -947,6 +957,13 @@ cmd_deploy() {
       [ "$(jq -r '.runningCount' <<<"$s")" -ge "$(jq -r '.desiredCount' <<<"$s")" ] ||
         current="$SERVICE is starting nodes: $(jq -r '"\(.runningCount) of \(.desiredCount) running"' <<<"$s")"
     fi
+    # Every node healthy to ECS, read now (CloudWatch's alarms trail a node going bad by minutes):
+    # e0efe7dee's canary started beside a node already failing its health checks (2026-12-11).
+    if [ -z "$current" ]; then
+      local sick
+      sick=$(sick_nodes)
+      [ "$sick" = 0 ] || current="$sick node(s) of $SERVICE not healthy to ECS"
+    fi
     # A stack update rolls the service itself: never beside one (31692c858's swap and rollback
     # ran into one on 2026-12-10). Pause deploys for an update all the same (README, "Stack updates").
     if [ -z "$current" ]; then
@@ -1315,10 +1332,24 @@ crashes() {
     { echo "  (can't read /aws/events/$STACK/task-failures)"; return 0; }
   jq -r '.events[].message | fromjson | .detail | "  \(.stoppedAt) \(.group) rev \(.taskDefinitionArn | split(":")[-1]) \(.taskArn | split("/")[-1]): \(.stopCode) \(.containers | map("\(.name) exit \(.exitCode // "none")") | join(", "))"' <<<"$events"
   ids=$(jq -r '[.events[].message | fromjson | .detail.taskArn | split("/")[-1]] | unique | .[-3:][]' <<<"$events")
+  # The nodes log JSON (ROLL_LOG_FORMAT=json): their events, as `time level target: msg {fields}`,
+  # without access lines and EMF metrics (`route`, `_aws`; dropping every `{` line printed nothing
+  # at all, 2026-12-11) or Postgres's "already exists, skipping" notices (dozens at every start).
+  # shellcheck disable=SC2016 # a jq program
+  local fmt='[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
+      | select((.msg // "" | test("^NOTICE: .* already exists, skipping")) | not)
+      | "\(.timestamp // "") \(.level // "") \(.target // ""): \(.msg // .message // "") \(del(.timestamp, .level, .target, .msg, .message) | if length > 0 then tojson else "" end)")
+      else . end] | .[-$n:][] | "    \(.[0:400])"'
   for id in $ids; do
+    # What took a node down is usually minutes before its end, which its last lines (a drain, a
+    # child's start) don't reach: its warnings and errors over the whole window, read by level.
+    echo "  warnings and errors of $id since $(iso "$1"):"
+    aws logs filter-log-events --log-group-name "$NODE_LOGS" --log-stream-names "node/rolld/$id" --start-time "$(( $1 * 1000 ))" \
+      --filter-pattern '{ ($.level = "WARN") || ($.level = "ERROR") }' --max-items 2000 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_WARNINGS:-40}" "$fmt" || echo "    (no log stream)"
     echo "  last lines of $id:"
-    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 200 --output json 2>/dev/null |
-      jq -r '[.events[].message | select(startswith("{") | not)] | .[-8:][] | "    \(.[0:300])"' || echo "    (no log stream)"
+    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 10000 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_LINES:-20}" "$fmt" || echo "    (no log stream)"
   done
 }
 

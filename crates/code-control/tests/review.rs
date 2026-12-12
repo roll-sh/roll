@@ -304,6 +304,34 @@ async fn threads_suggestions_and_carry_forward() {
     assert!(kinds(&get_change(&t, &id).await).contains(&"unresolved_threads".to_string()));
     // Four stacked revisions later, the base is still where the change left main.
     assert_eq!(get_change(&t, &id).await["base"], base);
+
+    // Several suggestions as one revision (GitHub's "Add suggestion to batch"): two in one file, the
+    // lines of each where they were; two on the same lines are a 409; another change's thread a 404.
+    let b = change(&t, "batch", "alice", json!({ "b.txt": { "content": "1\n2\n3\n4\n5\n6\n" } })).await;
+    let bid = b["id"].as_str().unwrap().to_string();
+    let bth = |body: Value| {
+        let (a, bid) = (&t.a, bid.clone());
+        async move { call(a, "POST", &format!("/v1/code/changes/{bid}/threads"), Some(body), Some(ROOT), &[]).await.1 }
+    };
+    let two = bth(json!({ "path": "b.txt", "line": 2, "body": "```suggestion\ntwo\n```" })).await;
+    let four = bth(json!({ "path": "b.txt", "start_line": 4, "line": 5, "body": "```suggestion\nfour\nfour and a half\nfive\n```" })).await;
+    let clash = bth(json!({ "path": "b.txt", "line": 5, "body": "```suggestion\nV\n```" })).await;
+    let apply = |threads: Value| {
+        let (a, acme, bid) = (&t.a, t.acme.clone(), bid.clone());
+        async move { call(a, "POST", &format!("/v1/code/changes/{bid}/suggestions/apply"), Some(json!({ "threads": threads })), Some(&acme), &[]).await }
+    };
+    let (s, v) = apply(json!([two["id"], four["id"], clash["id"]])).await;
+    assert_eq!(s, StatusCode::CONFLICT, "overlapping lines: {v}");
+    let (s, _) = apply(json!([two["id"], five["id"]])).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "another change's thread");
+    let revision = get_change(&t, &bid).await["revision"].as_i64().unwrap();
+    let (s, v) = apply(json!([two["id"], { "thread": four["id"] }])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["change"]["revision"].as_i64(), Some(revision + 1), "one revision for both");
+    assert!(v["threads"].as_array().unwrap().iter().all(|th| th["resolved"] == true), "{v}");
+    let head = v["change"]["head"].as_str().unwrap();
+    let blob = t.a.raw("GET", &format!("/v1/code/repos/acme/api/blob/{head}/b.txt"), None, Some(ROOT)).await.1;
+    assert_eq!(String::from_utf8(blob).unwrap(), "1\ntwo\n3\nfour\nfour and a half\nfive\n6\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

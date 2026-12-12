@@ -3788,6 +3788,74 @@ async fn a_change_replays_only_the_flows_its_push_could_change() {
     assert!(said.iter().any(|m| m.contains("its flows checkout on") && m.contains("weren't replayed at this head")), "{said:?}");
 }
 
+/// A change's push replays only the flows' runs whose code it can reach (Meticulous replays the
+/// sessions that cover the code a change touched): main's replays say which files each flow's
+/// scripts ran, and a push whose every file is one only the browser runs (`github.browser_paths`),
+/// changed in place and run by none of a run's flows keeps that run's results, saying why. A
+/// stylesheet, which coverage can't see, replays them all.
+#[tokio::test]
+async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
+    use roll_previews::flows::{FlowStep::*, KeptWhy};
+    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    // A change to the repo of the service its flows are on (the first, api).
+    e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_cov", 1) });
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_cov").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let id = e.engine.store.row_by_change("chg_cov").unwrap().unwrap().id;
+    e.apps.runtime.store(true, Ordering::SeqCst);
+    let source: Arc<dyn roll_previews::ports::EnvSource> = e.engine.clone();
+    *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
+    let api = e.engine.store.services(&id).unwrap()[0].name.clone();
+    let mut s = e.engine.store.settings(&e.project).unwrap();
+    s.github.browser_paths.insert(api.clone(), vec!["src/**".into()]);
+    e.engine.store.put_settings(&e.project, &s).unwrap();
+    // Nine flows of five checkpoints: two runs, the first eight's and f-9's. f-9's scripts name
+    // src/admin.ts, the others' src/cart.ts.
+    let names: Vec<String> = (1..=9).map(|n| format!("f-{n}")).collect();
+    for n in &names {
+        let ran = if n == "f-9" { "src/admin.ts" } else { "src/cart.ts" };
+        e.apps.coverage.lock().insert(n.clone(), vec!["src/main.tsx".into(), ran.into()]);
+    }
+    for n in &names {
+        let session = keep_checkout_session(&e, &id);
+        let (flow, _) = e.engine.make_flow(&e.project, &id, n, roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+        e.engine.update_flow(&e.project, &flow.id, None, Some(&[Click("#add".into()), Shot, Shot, Shot, Shot, Shot]), Some(1), "ada").await.unwrap();
+    }
+    // Main's preview of the flows' repo replays them (each flow runs on its own repo's previews).
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none() && r.repo == "acme/api").unwrap();
+    let main_rev = e.engine.store.services(&base.id).unwrap().into_iter().find(|s| s.name == api).unwrap().revision.unwrap();
+    passes_until(&e, "main's coverage of every flow", || e.engine.store.flow_coverage(&e.project, &api, &main_rev).unwrap().len() == names.len()).await;
+    e.code.edit("chg_cov", |c| c.head = "cs_cov2".into());
+    passes_until(&e, "the change's first flows", || shot_at(&e, &id, "cs_cov2")).await;
+    assert_eq!(e.engine.store.services(&id).unwrap()[0].revision.as_deref(), Some("cs_cov2"));
+    // A push touching src/admin.ts: only f-9's run runs it.
+    let push = |head: &'static str, files: Vec<(&str, &[(&str, bool)])>| {
+        for (from, f) in files {
+            e.code.files.lock().insert(format!("{from}..{head}"), f.iter().map(|(p, m)| (p.to_string(), *m)).collect());
+        }
+        e.code.merge_bases.lock().insert(head.into(), main_rev.clone());
+        let asked = e.apps.flow_runs.lock().len();
+        e.code.edit("chg_cov", |c| c.head = head.into());
+        asked
+    };
+    let asked = push("cs_cov3", vec![("cs_cov2", &[("src/admin.ts", true)])]);
+    passes_until(&e, "the push's flows", || shot_at(&e, &id, "cs_cov3")).await;
+    let runs = |asked: usize| e.apps.flow_runs.lock()[asked..].iter().filter(|(p, ..)| *p == id).map(|(.., n)| n.clone()).collect::<Vec<_>>();
+    assert_eq!(runs(asked), vec![vec!["f-9".to_string()]], "only the run whose code it touches");
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    let result = |n: &str| v.flows.iter().find(|f| f.name == n).cloned().unwrap();
+    assert_eq!((result("f-1").kept_from.as_deref(), result("f-1").kept_why), (Some("cs_cov2"), Some(KeptWhy::NotItsCode)), "{v:?}");
+    assert_eq!((result("f-9").kept_from, result("f-9").kept_why), (None, None));
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("weren't replayed at this head: their code isn't in this change")), "{said:?}");
+    // A stylesheet coverage can't see: both runs replay, saying why.
+    let asked = push("cs_cov4", vec![("cs_cov2", &[("src/admin.ts", true), ("src/app.css", true)]), ("cs_cov3", &[("src/app.css", true)])]);
+    passes_until(&e, "the next push's flows", || shot_at(&e, &id, "cs_cov4")).await;
+    assert_eq!(runs(asked).len(), 2, "{:?}", runs(asked));
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("are replayed: the change touches src/app.css, a stylesheet")), "{said:?}");
+}
+
 /// A change's flow (on copies, under a required visual review) whose first `tries` flows' runs at
 /// its next push say `reports` of its checkpoint: its id, how many flows' runs that push took, and
 /// its result in the change's visual review, once main's checkpoint is there to compare with.
@@ -4135,6 +4203,64 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     assert_eq!(page.report.text.as_deref(), Some("Thanks, ***"));
     let (_, lines) = e.engine.logs(&chg().id, None, 10).await.unwrap();
     assert_eq!(lines, ["signup for ***"]);
+}
+
+/// A flow made from a Playwright test's steps (the dashboard reads the spec) is held to what a
+/// recorded flow's edit is: roll's grammar, the recorder's selectors, a page from `/`, 30 steps, 1
+/// to 5 checkpoints, no check after the last, a value only given to a typed step. It runs on the
+/// repo whose previews have the service it names, and replays as a recorded one: its given value
+/// sealed and masked, its `$NAME` typed from the preview's own variables.
+#[tokio::test]
+async fn a_flow_made_from_steps_is_checked_as_a_recorded_one_and_runs() {
+    use roll_previews::engine::flows::Imported;
+    use roll_previews::flows::FlowStep::{self, *};
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change("chg_pw", 1));
+    let chg = || e.engine.store.row_by_change("chg_pw").unwrap().unwrap();
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_pw").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let service = e.engine.store.services(&chg().id).unwrap()[0].name.clone();
+    e.engine.set_vars(&chg().id, [("SIGNUP_NAME".to_string(), Some("Ada Lovelace".to_string()))].into()).await.unwrap();
+    let email = "input[name=\"email\"]".to_string();
+    let import = |steps: Vec<FlowStep>, given: &[(&str, &str)], page: &str| Imported {
+        name: "signup".into(),
+        repo: None,
+        service: service.clone(),
+        page: page.into(),
+        steps,
+        given: given.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        spec: Some("signup.spec.ts".into()),
+    };
+    let steps = vec![Click("#start".into()), Type(email.clone(), None), Type("#name".into(), None), Press(email.clone(), "Enter".into()), Text("Welcome".into()), Shot];
+    let thirty_one: Vec<FlowStep> = std::iter::repeat_n(Click("#start".into()), 30).chain([Shot]).collect();
+    for (what, bad, given, page) in [
+        ("a selector outside the recorder's grammar", vec![Click("text=Sign up".into()), Shot], vec![], "/signup"),
+        ("a page not from /", steps.clone(), vec![], "signup"),
+        ("more than 30 steps", thirty_one, vec![], "/signup"),
+        ("no checkpoint", vec![Click("#start".into())], vec![], "/signup"),
+        ("6 checkpoints", vec![Shot; 6], vec![], "/signup"),
+        ("a check after the last checkpoint", vec![Shot, Text("late".into())], vec![], "/signup"),
+        ("a value in its steps", vec![Type(email.clone(), Some("ada@example.com".into())), Shot], vec![], "/signup"),
+        ("a value for a step that isn't typed", steps.clone(), vec![("1", "a click")], "/signup"),
+    ] {
+        let r = e.engine.import_flow(&e.project, import(bad, &given, page), "ada").await;
+        assert!(matches!(r, Err(roll_previews::Error::BadRequest(_))), "{what}: {r:?}");
+    }
+    let nowhere = Imported { service: "nowhere".into(), ..import(steps.clone(), &[], "/signup") };
+    assert!(matches!(e.engine.import_flow(&e.project, nowhere, "ada").await, Err(roll_previews::Error::BadRequest(_))), "a service none of the project's previews has");
+    let flow = e.engine.import_flow(&e.project, import(steps.clone(), &[("2", "ada@example.com"), ("3", "$SIGNUP_NAME")], "/signup"), "ada").await.unwrap();
+    assert_eq!((flow.from.repo.as_deref(), flow.from.service.as_deref()), (Some(chg().repo.as_str()), Some(service.as_str())));
+    assert_eq!(flow.recorded, steps, "an edit is held to its steps, without their values");
+    assert!(!flow.listed().to_string().contains("ada@example.com"));
+    // The change's next push replays it, the app echoing what was typed on the checkpoint's page.
+    e.apps.page_report.lock().insert("flow:signup.1".into(), roll_previews::PageReport { text: Some("Welcome, Ada Lovelace <ada@example.com>".into()), ..Default::default() });
+    e.code.edit("chg_pw", |c| c.head = "cs_pw2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &chg().id, "cs_pw2")).await;
+    let asked = e.apps.flows.lock().iter().rev().find(|(p, f)| *p == chg().id && f.iter().any(|f| f.name == "signup")).map(|(_, f)| f.clone()).unwrap();
+    let signup = asked.iter().find(|f| f.name == "signup").unwrap();
+    assert_eq!((&signup.steps[1..3], &signup.stop), (&[Type(email, Some("ada@example.com".into())), Type("#name".into(), Some("Ada Lovelace".into()))][..], &None));
+    let page = e.engine.store.kept_page(&chg().id, "flow:signup.1").unwrap().expect("its checkpoint");
+    assert_eq!(page.report.text.as_deref(), Some("Welcome, *** <***>"));
 }
 
 /// A flow on another service than the first runs signed out there until the project gives that

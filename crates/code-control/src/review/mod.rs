@@ -43,6 +43,8 @@ pub const REVIEW_BLOCKERS: [&str; 7] =
     ["needs_approval", "needs_codeowner", "changes_requested", "unresolved_threads", "review_pending", "review_required", "review"];
 
 const MAX_BODY: usize = 64 << 10;
+/// Most suggestions one revision applies.
+pub(crate) const MAX_SUGGESTIONS: usize = 50;
 const MAX_REVIEW_COMMENTS: usize = 200;
 /// Files beyond this aren't read for comment-only detection (the change just isn't auto-approved).
 const MAX_COMMENT_ONLY_FILES: usize = 200;
@@ -903,7 +905,9 @@ impl Code {
             source: origin.source,
             external_id: origin.external_id,
         })?;
-        self.db.insert_comment(&new_id("cm"), &id, &r.id, author, &t.body, origin.source, None, origin.outside)?;
+        let mentioned = crate::inbox::mentioned(self, r, &t.body)?;
+        let notify = (origin.source == "roll").then_some(mentioned.as_slice());
+        self.db.insert_comment(&new_id("cm"), &id, &r.id, author, &t.body, origin.source, None, origin.outside, notify)?;
         self.db.thread(&id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))
     }
 
@@ -941,7 +945,9 @@ impl Code {
             return Err(Error::Invalid(format!("a comment is longer than {} KiB", MAX_BODY >> 10)));
         }
         let cid = new_id("cm");
-        self.db.insert_comment(&cid, &th.id, &r.id, author, body, origin.source, origin.external_id, origin.outside)?;
+        let mentioned = crate::inbox::mentioned(self, r, body)?;
+        let notify = (origin.source == "roll").then_some(mentioned.as_slice());
+        self.db.insert_comment(&cid, &th.id, &r.id, author, body, origin.source, origin.external_id, origin.outside, notify)?;
         let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
         self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
         if let Some(cm) = th.comments.iter().find(|x| x.id == cid) {
@@ -965,44 +971,85 @@ impl Code {
     /// Apply a thread's suggestion: a new revision of the change with the thread's lines
     /// replaced, and the thread resolved.
     pub async fn apply_suggestion(&self, r: &RepoRow, caller: &Caller, by: &Reviewer, c: &Change, th: &Thread, comment: Option<&str>) -> Result<Value> {
+        let mut out = self.apply_suggestions(r, caller, by, c, &[(th.clone(), comment.map(str::to_string))]).await?;
+        let thread = out["threads"].as_array_mut().and_then(|t| t.pop()).unwrap_or_default();
+        Ok(json!({ "change": out["change"], "thread": thread }))
+    }
+
+    /// Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"): each
+    /// thread's chosen comment (default: its latest suggestion), on the change's side and current
+    /// revision, its lines replaced; per file from the bottom up, so one's lines don't move
+    /// another's. Two on overlapping lines of a file are a 409, as one whose lines changed is.
+    /// Every thread is resolved by `by`.
+    pub async fn apply_suggestions(&self, r: &RepoRow, caller: &Caller, by: &Reviewer, c: &Change, picks: &[(Thread, Option<String>)]) -> Result<Value> {
+        if picks.is_empty() || picks.len() > MAX_SUGGESTIONS {
+            return Err(Error::Invalid(format!("apply 1 to {MAX_SUGGESTIONS} suggestions at once")));
+        }
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
         }
-        if th.side != "new" {
-            return Err(Error::Unprocessable("only suggestions on the change's side of the diff can be applied".into()));
+        // Each thread's lines and replacement, by file.
+        let mut by_path: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
+        let mut notes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (th, comment) in picks {
+            if !seen.insert(th.id.as_str()) {
+                return Err(Error::Invalid(format!("thread {} is named twice", th.id)));
+            }
+            if th.change != c.id {
+                return Err(Error::NotFound(format!("thread {}", th.id)));
+            }
+            if th.side != "new" {
+                return Err(Error::Unprocessable("only suggestions on the change's side of the diff can be applied".into()));
+            }
+            if th.outdated || th.revision != c.revision || th.at != c.head {
+                return Err(Error::Conflict("the lines this suggestion is for changed since; suggest again on the current revision".into()));
+            }
+            let cm = match comment.as_deref() {
+                Some(id) => th.comments.iter().find(|x| x.id == id).ok_or_else(|| Error::NotFound(format!("comment {id}")))?,
+                None => th.comments.iter().rev().find(|x| x.suggestion.is_some()).ok_or_else(|| Error::Unprocessable("this thread has no suggestion".into()))?,
+            };
+            let suggestion = cm.suggestion.clone().ok_or_else(|| Error::Unprocessable("that comment has no suggestion".into()))?;
+            by_path.entry(th.path.clone()).or_default().push((th.start_line as usize, th.line as usize, suggestion));
+            notes.push((cm.author.display(), th.id.clone(), th.path.clone()));
         }
-        if th.outdated || th.revision != c.revision || th.at != c.head {
-            return Err(Error::Conflict("the lines this suggestion is for changed since; suggest again on the current revision".into()));
-        }
-        let cm = match comment {
-            Some(id) => th.comments.iter().find(|x| x.id == id).ok_or_else(|| Error::NotFound(format!("comment {id}")))?,
-            None => th.comments.iter().rev().find(|x| x.suggestion.is_some()).ok_or_else(|| Error::Unprocessable("this thread has no suggestion".into()))?,
-        };
-        let suggestion = cm.suggestion.clone().ok_or_else(|| Error::Unprocessable("that comment has no suggestion".into()))?;
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
-        let file = self.store.read_file(&r.id, &head, &th.path).await?.ok_or_else(|| Error::Conflict(format!("{} is gone", th.path)))?;
-        let text = String::from_utf8(file.data.to_vec()).map_err(|_| Error::Unprocessable(format!("{} isn't text", th.path)))?;
-        let new = lines::replace_lines(&text, th.start_line as usize, th.line as usize, &suggestion)
-            .ok_or_else(|| Error::Conflict("the suggestion's lines aren't in the file anymore".into()))?;
-        let mode = match file.mode {
-            Mode::Executable => Some("100755".to_string()),
-            _ => None,
-        };
         let mut files = BTreeMap::new();
-        files.insert(th.path.clone(), FileWrite { content: Some(new), mode, ..Default::default() });
-        let w = WriteFiles {
-            base: Some(c.head.clone()),
-            message: Some(format!("Apply suggestion from {}\n\nThread {} on {}", cm.author.display(), th.id, th.path)),
-            author: Some(json!({ "name": by.name })),
-            files: Some(files),
-            changeset: None,
+        for (path, mut edits) in by_path {
+            let file = self.store.read_file(&r.id, &head, &path).await?.ok_or_else(|| Error::Conflict(format!("{path} is gone")))?;
+            let mut text = String::from_utf8(file.data.to_vec()).map_err(|_| Error::Unprocessable(format!("{path} isn't text")))?;
+            edits.sort_by_key(|e| e.0);
+            if edits.windows(2).any(|w| w[1].0 <= w[0].1) {
+                return Err(Error::Conflict(format!("two suggestions change the same lines of {path}: apply one of them")));
+            }
+            for (start, end, with) in edits.iter().rev() {
+                text = lines::replace_lines(&text, *start, *end, with).ok_or_else(|| Error::Conflict("the suggestion's lines aren't in the file anymore".into()))?;
+            }
+            let mode = match file.mode {
+                Mode::Executable => Some("100755".to_string()),
+                _ => None,
+            };
+            files.insert(path, FileWrite { content: Some(text), mode, ..Default::default() });
+        }
+        let message = match notes.as_slice() {
+            [(author, thread, path)] => format!("Apply suggestion from {author}\n\nThread {thread} on {path}"),
+            _ => format!(
+                "Apply {} suggestions\n\n{}",
+                notes.len(),
+                notes.iter().map(|(a, t, p)| format!("Thread {t} on {p}, from {a}")).collect::<Vec<_>>().join("\n")
+            ),
         };
+        let w = WriteFiles { base: Some(c.head.clone()), message: Some(message), author: Some(json!({ "name": by.name })), files: Some(files), changeset: None };
         let cs = self.write(r, caller, &w).await?;
         let change = self.revise_change(r, caller, c, &json!({ "changeset": cs_id(&cs) })).await?;
-        self.db.set_thread_resolved(&th.id, Some(&by.display()))?;
-        let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
-        self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
-        Ok(json!({ "change": change, "thread": th }))
+        let mut threads = Vec::new();
+        for (th, _) in picks {
+            self.db.set_thread_resolved(&th.id, Some(&by.display()))?;
+            let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
+            self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+            threads.push(th);
+        }
+        Ok(json!({ "change": change, "threads": threads }))
     }
 
     /// After a change got a new revision: move its threads' lines to it, or mark them outdated.

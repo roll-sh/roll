@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/threads/{id}/resolve", post(resolve))
         .route("/v1/code/threads/{id}/unresolve", post(unresolve))
         .route("/v1/code/threads/{id}/apply", post(apply))
+        .route("/v1/code/changes/{id}/suggestions/apply", post(apply_batch))
         .route("/v1/code/owners/{owner}/review-apps", get(list_apps).post(create_app))
         .route("/v1/code/review-apps/{id}", get(get_app).patch(update_app).delete(delete_app))
         .route("/v1/code/review-apps/{id}/rotate", post(rotate_app))
@@ -196,6 +197,31 @@ async fn apply(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pat
     let reviewer = code.reviewer(&caller, &headers)?;
     let comment = b.get("comment").and_then(Value::as_str);
     Ok(Json(code.apply_suggestion(&r, &caller, &reviewer, &c, &th, comment).await?))
+}
+
+/// Several threads' suggestions as one revision: `threads` lists thread ids, or `{thread, comment}`
+/// to pick a comment other than a thread's latest suggestion. Writers only, as one is.
+async fn apply_batch(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Path<String>, B(b): B) -> Result<Json<Value>> {
+    let (r, c) = code.readable_change(&caller, &id)?;
+    code.check_write(&caller, &r)?;
+    let reviewer = code.reviewer(&caller, &headers)?;
+    let bad = || Error::Invalid("threads is a list of thread ids, or of {thread, comment}".into());
+    let list = b.get("threads").and_then(Value::as_array).ok_or_else(bad)?;
+    if list.is_empty() || list.len() > super::MAX_SUGGESTIONS {
+        return Err(Error::Invalid(format!("apply 1 to {} suggestions at once", super::MAX_SUGGESTIONS)));
+    }
+    let mut picks = Vec::with_capacity(list.len());
+    for t in list {
+        let (thread, comment) = match t {
+            Value::String(t) => (t.as_str(), None),
+            Value::Object(o) => (o.get("thread").and_then(Value::as_str).ok_or_else(bad)?, o.get("comment").and_then(Value::as_str).map(str::to_string)),
+            _ => return Err(bad()),
+        };
+        // A thread of another change is no thread of this one.
+        let th = code.db.thread(thread)?.filter(|t| t.change == c.id).ok_or_else(|| Error::NotFound(format!("thread {thread}")))?;
+        picks.push((th, comment));
+    }
+    Ok(Json(code.apply_suggestions(&r, &caller, &reviewer, &c, &picks).await?))
 }
 
 // ── review apps ──

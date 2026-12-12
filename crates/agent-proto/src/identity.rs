@@ -138,20 +138,208 @@ pub enum MachineKind {
     Container,
 }
 
-/// How a machine shows itself, set by its owner on the relay with its name
+/// A machine's colour: one of the ten colours a bot's face may have (the dashboard's `--bot-<name>`
+/// tokens, one lightness, no orange). It's a faint tint behind the machine's card header, its row
+/// and its dot in pickers, never text, a button or a state. Machines coloured before this palette
+/// read as the nearest of it (`purple`, `rose`, `cyan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineColor {
+    Blue,
+    #[serde(alias = "cyan")]
+    Sky,
+    Teal,
+    Green,
+    Lime,
+    Yellow,
+    #[serde(alias = "rose")]
+    Red,
+    Pink,
+    #[serde(alias = "purple")]
+    Violet,
+    Slate,
+}
+
+impl MachineColor {
+    pub const ALL: [MachineColor; 10] = [
+        MachineColor::Blue,
+        MachineColor::Sky,
+        MachineColor::Teal,
+        MachineColor::Green,
+        MachineColor::Lime,
+        MachineColor::Yellow,
+        MachineColor::Red,
+        MachineColor::Pink,
+        MachineColor::Violet,
+        MachineColor::Slate,
+    ];
+}
+
+/// What a machine is for (docs/code/agents.md, "Roles"). One machine has one role; several may
+/// share one. Three drive defaults, read fresh where they're used, and an explicit choice always
+/// wins over them: `management` (bots' and leads' turns run there), `development` (new threads,
+/// automations' "any connected machine") and `gateway` (the model gateway's host: it follows the
+/// gateway when it moves). With several machines in a role, the default is the least busy awake one.
+/// Anything else is a label the owner typed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum MachineRole {
+    Management,
+    Gateway,
+    Development,
+    Checks,
+    Temporary,
+    Custom(String),
+}
+
+impl MachineRole {
+    /// Characters a custom role may have.
+    pub const MAX_CUSTOM: usize = 32;
+    pub const PRESETS: [MachineRole; 5] = [MachineRole::Management, MachineRole::Gateway, MachineRole::Development, MachineRole::Checks, MachineRole::Temporary];
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            MachineRole::Management => "management",
+            MachineRole::Gateway => "gateway",
+            MachineRole::Development => "development",
+            MachineRole::Checks => "checks",
+            MachineRole::Temporary => "temporary",
+            MachineRole::Custom(s) => s,
+        }
+    }
+
+    /// How people read it ("Checks & previews"; a custom role as typed), as the dashboard's `roleLabel`.
+    pub fn label(&self) -> &str {
+        match self {
+            MachineRole::Management => "Management",
+            MachineRole::Gateway => "Gateway",
+            MachineRole::Development => "Development",
+            MachineRole::Checks => "Checks & previews",
+            MachineRole::Temporary => "Temporary",
+            MachineRole::Custom(s) => s,
+        }
+    }
+
+    /// A role as typed: a preset by its name (any case; "Checks & previews" too), else a custom
+    /// one, trimmed, one line, 1 to [`MachineRole::MAX_CUSTOM`] characters (mirrored in
+    /// `apps/dashboard/src/lib/machine-roles.ts`).
+    pub fn parse(s: &str) -> Result<MachineRole, String> {
+        let t = s.trim();
+        let preset = match t.to_lowercase().as_str() {
+            "management" => Some(MachineRole::Management),
+            "gateway" => Some(MachineRole::Gateway),
+            "development" => Some(MachineRole::Development),
+            "checks" | "checks & previews" | "checks and previews" | "previews" => Some(MachineRole::Checks),
+            "temporary" => Some(MachineRole::Temporary),
+            _ => None,
+        };
+        if let Some(p) = preset {
+            return Ok(p);
+        }
+        if t.is_empty() || t.chars().count() > Self::MAX_CUSTOM || t.chars().any(char::is_control) {
+            return Err(format!("a role is 1 to {} characters on one line", Self::MAX_CUSTOM));
+        }
+        Ok(MachineRole::Custom(t.to_string()))
+    }
+}
+
+impl From<String> for MachineRole {
+    fn from(s: String) -> MachineRole {
+        MachineRole::parse(&s).unwrap_or(MachineRole::Custom(s))
+    }
+}
+
+impl From<MachineRole> for String {
+    fn from(r: MachineRole) -> String {
+        r.as_str().to_string()
+    }
+}
+
+/// How long a temporary machine lives: `{"idle_hours": N}` (deleted N hours after it was last
+/// used) or `{"at": <ms>}` (deleted then).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineLifetime {
+    IdleHours(u32),
+    At(crate::Millis),
+}
+
+impl MachineLifetime {
+    /// Hours an idle lifetime may be: a year.
+    pub const MAX_IDLE_HOURS: u32 = 24 * 366;
+
+    pub fn check(self) -> Result<MachineLifetime, String> {
+        match self {
+            MachineLifetime::IdleHours(h) if h == 0 || h > Self::MAX_IDLE_HOURS => Err(format!("an idle lifetime is 1 to {} hours", Self::MAX_IDLE_HOURS)),
+            l => Ok(l),
+        }
+    }
+
+    /// When it ends, for a machine last used at `used_at`.
+    pub fn ends(self, used_at: crate::Millis) -> crate::Millis {
+        match self {
+            MachineLifetime::IdleHours(h) => used_at.saturating_add(u64::from(h) * 3_600_000),
+            MachineLifetime::At(at) => at,
+        }
+    }
+}
+
+/// A temporary machine as the relay sees it (`Machine.temporary`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Temporary {
+    pub lifetime: MachineLifetime,
+    /// When it goes, as things stand (an idle lifetime moves with each use).
+    pub expires_at: crate::Millis,
+    /// Past its time and not deleted, and why: it hosts the gateway, or threads are running on
+    /// it. It waits, and its owner was asked. Unset otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+}
+
+/// How a machine shows itself and what it's for, set by its owner on the relay with its name
 /// (`PATCH …/machines/{machine}`), so an offline machine or a sleeping sandbox has it too.
-/// Unset: a colour from the machine's id, and a kind from its OS (a sandbox is `cloud`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Unset: a colour from the machine's id, a kind from its OS (a sandbox is `cloud`), no role.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineAppearance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<IdentityColor>,
+    pub color: Option<MachineColor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<MachineKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<MachineRole>,
+    /// Free words to filter by, each 1 to [`MachineAppearance::MAX_TAG`] characters, at most
+    /// [`MachineAppearance::MAX_TAGS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl MachineAppearance {
+    pub const MAX_TAGS: usize = 16;
+    pub const MAX_TAG: usize = 32;
+
     pub fn is_empty(&self) -> bool {
         self == &MachineAppearance::default()
+    }
+
+    /// Tags as kept: trimmed, one line, each once (any case), in the order given.
+    pub fn check_tags(tags: Vec<String>) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in tags {
+            let t = t.trim().to_string();
+            if t.is_empty() {
+                continue;
+            }
+            if t.chars().count() > Self::MAX_TAG || t.chars().any(char::is_control) {
+                return Err(format!("a tag is 1 to {} characters on one line", Self::MAX_TAG));
+            }
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(&t)) {
+                out.push(t);
+            }
+        }
+        if out.len() > Self::MAX_TAGS {
+            return Err(format!("at most {} tags", Self::MAX_TAGS));
+        }
+        Ok(out)
     }
 }
 
@@ -182,6 +370,15 @@ mod tests {
 
         // Unset identity fields stay off the wire.
         assert_eq!(serde_json::to_string(&MachineAppearance::default()).unwrap(), "{}");
+        // Colours from before the bots' palette read as the nearest of it.
+        let old: MachineAppearance = serde_json::from_str(r#"{"color":"purple","role":"Checks & previews","tags":["gpu"]}"#).unwrap();
+        assert_eq!((old.color, old.role.clone()), (Some(MachineColor::Violet), Some(MachineRole::Checks)));
+        assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::json!({ "color": "violet", "role": "checks", "tags": ["gpu"] }));
+        assert_eq!(MachineRole::parse(" eval box ").unwrap(), MachineRole::Custom("eval box".into()));
+        assert!(MachineRole::parse("").is_err());
+        assert_eq!(MachineAppearance::check_tags(vec![" gpu ".into(), "GPU".into(), "".into(), "eu".into()]).unwrap(), vec!["gpu", "eu"]);
+        assert_eq!(serde_json::to_string(&MachineLifetime::IdleHours(24)).unwrap(), r#"{"idle_hours":24}"#);
+        assert!(MachineLifetime::IdleHours(0).check().is_err());
         assert_eq!(serde_json::to_string(&ProjectIcon::Auto).unwrap(), r#"{"kind":"auto"}"#);
         let m: ProjectIcon = serde_json::from_str(r#"{"kind":"monogram"}"#).unwrap();
         assert_eq!(m, ProjectIcon::Monogram { text: None });

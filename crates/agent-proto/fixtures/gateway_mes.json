@@ -50,7 +50,8 @@
             "claude-*"
           ],
           "daily_tokens": 2000000,
-          "per_person": true
+          "per_person": true,
+          "person": "own_ana"
         },
         "last4": "k3qa",
         "created_by": "ada",

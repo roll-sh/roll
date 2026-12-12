@@ -82,10 +82,18 @@ impl apps_control::integrations::Packages for AppsPulls {
         // One answer for "no such image" and "private to an owner this project doesn't stand
         // for": a project learns nothing about another owner's private packages.
         let why = format!("{image} isn't in roll's registry, or is private to an owner this service's project doesn't belong to: add a registry login for {host} to the service (a token of someone who can pull it)");
-        let refused = move || anyhow::anyhow!("{why}");
-        let Some((full, reference)) = split_image(image) else { return Err(refused()) };
         let (packages, owners, service) = (self.packages.clone(), self.owners.clone(), service.to_string());
+        // Whose the service's project is, said with every refusal alike (it's the caller's own
+        // project, nothing of the package's): a project moved into an org stops pulling its
+        // person's private packages, and a deploy after the move says why.
+        let refused = {
+            let (owners, service) = (owners.clone(), service.clone());
+            move || anyhow::anyhow!("{why}{}", owners.project_note(&service))
+        };
+        let image = image.to_string();
+        // (On the blocking pool: the note reads the apps store and the workspace.)
         tokio::task::spawn_blocking(move || {
+            let Some((full, reference)) = split_image(&image) else { return Err(refused()) };
             let Some((digest, public)) = packages.resolve_image(&full, &reference) else { return Err(refused()) };
             let pinned = format!("{host}/{full}@{digest}");
             if public {
@@ -201,6 +209,17 @@ fn perm_of(caller: &code_control::Caller, owner_id: &str) -> Perm {
 }
 
 impl RollOwners {
+    /// Whose `service`'s project is, for a refused pull (its own project only).
+    fn project_note(&self, service: &str) -> String {
+        let Some(apps) = self.apps.get() else { return String::new() };
+        let Ok(s) = apps.store.service(service) else { return String::new() };
+        match self.workspace.namespace(&s.project) {
+            Ok(roll_workspace::Namespace::Org(org)) => format!(". Its project is in the org {org}: without a login its services pull only that org's private packages, not a person's (a project moved into an org since its last deploy stops pulling its person's)"),
+            Ok(roll_workspace::Namespace::Person(_)) => ". Its project is a person's: without a login its services pull only that person's private packages, not an org's".to_string(),
+            _ => String::new(),
+        }
+    }
+
     /// roll apps' trust rule (README, "roll apps"): a service's project stands for the package's
     /// owner when its namespace owns it: the operator's project, a person's whose own owner it
     /// is (and who can still sign in), or an org's whose code owner it is.

@@ -645,6 +645,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/apps/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/services/{id}/github", "roll's GitHub App installations span tenants: connecting a service to one (its tokens fetch any repository the installation sees) is the operator's, as connecting a repo is roll code's admin token's"),
 ];
 
@@ -2492,6 +2493,9 @@ static ROWS: &[Row] = &[
     // Waking starts compute someone pays for (and a private environment's, only its holders
     // could start): write, as waking a queues vhost is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/wake", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A preview's data reset (roll previews' reset): its template previews emptied, its seed due
+    // again. A `pv-` environment's only (a 400 otherwise), so never production's data: write.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/reset", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // Writing a domain's records at the customer's DNS provider, with their token where it takes
@@ -2703,6 +2707,9 @@ static ROWS: &[Row] = &[
     // A person's inbox: each row by its repo, as the grant reads it; the count and the marks are
     // the person's own state, no repo named.
     row("GET", "/v1/code/inbox", "code", R, list("repo")),
+    // A person's own pull requests and issues across repos: each by its repo.
+    row("GET", "/v1/code/me/changes", "code", R, list("repo")),
+    row("GET", "/v1/code/me/work", "code", R, list("repo")),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
