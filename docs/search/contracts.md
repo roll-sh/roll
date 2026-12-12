@@ -1304,7 +1304,7 @@ impl Cluster { async fn open(ClusterConfig, Arc<dyn MetaStore>) -> Result<Cluste
 //   (sizes: ES 9.5.5 formulas for node.processors, thread_pool.<name>.size / .queue_size node settings override);
 //   api::cat::live_thread_pools(&Cluster, processors) -> Vec<(ThreadPool, PoolStats)>;
 //   remote(fut).await /* a wait on something outside the node: the request's pool slot and its NodeSlots go back for
-//   it once every branch of the request waits, and are taken again in admission order, one take-back at a time
+//   it once every branch of the request waits, and are taken again pools first (PoolName order), then the node's, one take-back at a time
 //   (inference::http::exchange, jwt key fetches, api::remote's exchange, by-query's throttle delay) */;
 //   join_branches(Vec<F>).await /* branches of one request (by-query slices, embedding waves; nested); every fan-out of a
 //   request that can reach remote() goes through it */; settle().await /* takes back slots a wait dropped before its end
