@@ -95,8 +95,7 @@ const MYSQL: &str = concat!(
 
 /// mongosh as root, signed in from its script (the instance's own `MONGO_INITDB_ROOT_*`), the
 /// query decoded there; one relaxed Extended JSON document a line.
-const MONGO_QUERY: &str = concat!(
-    "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
+const MONGO_QUERY: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
 db.getSiblingDB(\"admin\").auth(e.MONGO_INITDB_ROOT_USERNAME, e.MONGO_INITDB_ROOT_PASSWORD);
 const q = EJSON.parse(e.ROLL_QUERY);
@@ -112,8 +111,7 @@ if (q.find !== undefined) {
   c = d.getCollection(q.aggregate).aggregate([...q.pipeline, { $limit: n }]);
 }
 while (c.hasNext()) print(EJSON.stringify(c.next(), { relaxed: true }));
-'; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
-);
+'; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
 
 /// Every database's collections but MongoDB's own (`admin`, `config`, `local`, `system.*`).
 const MONGO_TABLES: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
@@ -329,8 +327,7 @@ fn mysql_xml(out: &[u8], most: usize) -> (Vec<String>, Vec<Vec<Value>>, bool) {
         }
         (name, nil)
     };
-    loop {
-        let Ok(ev) = reader.read_event() else { break };
+    while let Ok(ev) = reader.read_event() {
         match ev {
             Event::Start(e) if e.local_name().as_ref() == b"row" => row = Some(Vec::new()),
             Event::Start(e) if e.local_name().as_ref() == b"field" && row.is_some() => {
