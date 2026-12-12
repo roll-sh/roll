@@ -3876,7 +3876,8 @@ Nothing is built.
   and with the prune a day after anyone last asked for it (a crashed caller's). Instances an
   earlier process left are removed on takeover (labelled `sh.roll.apps=<service>`, named
   `roll-apps-…`, of no live deployment). Its instances are the environment's: metered with it,
-  asleep a minute after the last request. `api.rs::a_view_runs_its_deployment_on_its_own_values_shut_in`.
+  asleep a minute after the last request. `api.rs::a_view_runs_its_deployment_on_its_own_values_shut_in`;
+  on real Docker, `docker.rs::a_view_runs_on_a_network_of_its_own`.
 
 ## A project's preview domain
 

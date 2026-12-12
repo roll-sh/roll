@@ -2614,6 +2614,80 @@ async fn a_closed_environment_reaches_nothing_but_its_listed_hosts() {
     assert!(docker(&["network", "inspect", &closed]).await.is_err(), "the closed network and its proxy's relay went with the service");
 }
 
+/// A view (roll previews' flows run on a copy of a preview's data) on real Docker: beside a
+/// preview on `egress: roll`, whose live instance sits on the preview's closed network under the
+/// service's names, the view's instance is on a closed network of its own, holding nothing of the
+/// preview's and answering to none of its names. From inside it (roll previews' browser joins
+/// its container, `Apps::reachable_view`) it serves its own values, and the service's name finds
+/// nothing. Deleted, its network goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_runs_on_a_network_of_its_own() {
+    let Some(w) = docker_world().await else { return };
+    use apps_control::runtime::docker::docker;
+    let operator = |method: &'static str, path: String, body: Option<Value>| {
+        let api = w.api.clone();
+        async move {
+            let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+            r.extensions_mut().insert(roll_auth::Operator);
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let start = "mkdir -p /w && echo \"$COPY\" > /w/index.html && httpd -f -p $PORT -h /w";
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": {"kind": "image", "image": "busybox:1.37"}, "run": {"port": 8080, "start": start, "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/pv-1");
+    let (st, e) = operator("PUT", base.clone(), Some(json!({"ephemeral": true, "egress": {"mode": "roll"}}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert!(operator("PATCH", format!("{base}/variables"), Some(json!({"set": {"COPY": "live"}}))).await.0.is_success());
+    let (_, d) = operator("POST", format!("{base}/deploys"), Some(json!({}))).await;
+    let dep = d["id"].as_str().unwrap_or_else(|| panic!("{d}")).to_string();
+    let mut up = Value::Null;
+    for _ in 0..1200 {
+        let (_, x) = operator("GET", format!("{base}/deploys/{dep}"), None).await;
+        if !["queued", "building", "deploying"].contains(&x["status"].as_str().unwrap_or("")) {
+            up = x;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(up["status"], "active", "{up}");
+    let view = format!("{base}/views/flows-1");
+    let (st, made) = operator("PUT", view.clone(), Some(json!({"deployment": dep, "variables": {"COPY": "copy"}}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    let mut v = Value::Null;
+    for _ in 0..1200 {
+        v = operator("GET", view.clone(), None).await.1;
+        if v["status"] != "starting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(v["status"], "ready", "{v}");
+    let own = w.apps.store.view(&id, "pv-1", "flows-1").unwrap().unwrap().deployment;
+    let (net, closed) = (apps_control::view_network_name(&own), apps_control::closed_network_name(&w.project, "pv-1"));
+    // Woken as roll previews' browser reaches it: from inside its container, its own page, and the
+    // service's name (the live instance's on the preview's network) finds nothing.
+    let reach = w.apps.reachable_view(&id, "pv-1", "flows-1").await.unwrap().expect("a container to join");
+    let inside = format!("container:{}", reach.container);
+    let page = docker(&["run", "--rm", "--network", &inside, "busybox:1.37", "wget", "-q", "-T", "5", "-O", "-", &format!("http://127.0.0.1:{}/", reach.port)]).await.unwrap();
+    assert_eq!(page.trim(), "copy");
+    assert!(docker(&["run", "--rm", "--network", &inside, "busybox:1.37", "wget", "-q", "-T", "3", "-O", "-", "http://web:8080/"]).await.is_err(), "the service's name answers nothing in a view");
+    assert_eq!(docker(&["network", "inspect", "-f", "{{.Internal}}", &net]).await.unwrap().trim(), "true");
+    let on = |n: String| async move { docker(&["ps", "-a", "--filter", &format!("network={n}"), "--format", "{{.Names}}"]).await.unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>() };
+    let (mine, preview) = (on(net.clone()).await, on(closed.clone()).await);
+    assert!(mine.iter().any(|n| *n == reach.container), "{mine:?}");
+    assert!(!mine.iter().any(|n| preview.contains(n)), "nothing of the preview's network is on the view's: {mine:?} {preview:?}");
+    let aliases = docker(&["inspect", "-f", &format!("{{{{json (index .NetworkSettings.Networks \"{net}\").Aliases}}}}"), &reach.container]).await.unwrap();
+    assert!(!aliases.contains("\"web\"") && !aliases.contains("web.pv-1.internal"), "{aliases}");
+    drop(reach);
+    assert_eq!(operator("DELETE", view.clone(), None).await.0, StatusCode::NO_CONTENT);
+    assert!(docker(&["network", "inspect", &net]).await.is_err(), "its network went with it");
+    delete_for_good(&w.api, &id).await;
+}
+
 /// Every build on real Docker runs on its project's builder, on the node's build network, which
 /// has no route out and no address of the host's: a step reaches neither the metadata endpoint, nor the host through
 /// Docker's bridge (a listener on every interface), nor a container on that bridge (which the
