@@ -687,7 +687,7 @@ impl FlowRun {
     /// A change's checkpoint is compared only with main's of the same digest; a step edited after
     /// it, a flow renamed, or one before it added, edited or taken out, isn't the change's.
     pub fn digest(&self, k: usize, before: &[FlowRun], on_copy: bool, engine: Option<&str>) -> String {
-        use sha2::Digest as _;
+        use roll_crypto::sha2::Digest as _;
         let mut shots = 0;
         let upto: Vec<&FlowStep> = self
             .steps
@@ -705,7 +705,7 @@ impl FlowRun {
             None => serde_json::to_string(&(&self.page, upto, stop, earlier, on_copy)),
             Some(b) => serde_json::to_string(&(&self.page, upto, stop, earlier, on_copy, b)),
         };
-        hex::encode(&sha2::Sha256::digest(json.unwrap_or_default().as_bytes())[..12])
+        hex::encode(&roll_crypto::sha2::Sha256::digest(json.unwrap_or_default().as_bytes())[..12])
     }
 
     pub fn of(name: &str, page: &str, steps: &[FlowStep]) -> FlowRun {

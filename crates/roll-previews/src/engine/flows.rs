@@ -126,8 +126,8 @@ impl EnginesRan {
 
 /// What `flows` replay, as a digest (never their given values).
 fn flows_digest(flows: &[FlowRun]) -> String {
-    use sha2::Digest as _;
-    hex::encode(&sha2::Sha256::digest(serde_json::to_vec(flows).unwrap_or_default())[..12])
+    use roll_crypto::sha2::Digest as _;
+    hex::encode(&roll_crypto::sha2::Sha256::digest(serde_json::to_vec(flows).unwrap_or_default())[..12])
 }
 
 /// The runtime fact a screenshot run leaves as it starts: the flows it was asked to replay,
@@ -974,17 +974,17 @@ impl FlowsUnit {
     /// what their `$NAME`s read, as its sign-in's), and the preview's other inputs
     /// ([`Engine::flows_inputs`]).
     fn fingerprint(&self, inputs: &str) -> String {
-        use sha2::Digest as _;
+        use roll_crypto::sha2::Digest as _;
         let json = serde_json::to_string(&(&self.svc.name, &self.svc.revision, self.share, &self.engine, &self.replay, &self.login, inputs)).unwrap_or_default();
-        hex::encode(&sha2::Sha256::digest(json.as_bytes())[..16])
+        hex::encode(&roll_crypto::sha2::Sha256::digest(json.as_bytes())[..16])
     }
 
     /// [`FlowsUnit::fingerprint`] without its service's build: `rest` is
     /// [`Engine::flows_inputs`]'s second.
     fn but_its_code(&self, rest: &str) -> String {
-        use sha2::Digest as _;
+        use roll_crypto::sha2::Digest as _;
         let json = serde_json::to_string(&(&self.svc.name, self.share, &self.engine, &self.replay, &self.login, rest)).unwrap_or_default();
-        hex::encode(&sha2::Sha256::digest(json.as_bytes())[..16])
+        hex::encode(&roll_crypto::sha2::Sha256::digest(json.as_bytes())[..16])
     }
 }
 

@@ -6,8 +6,8 @@ use crate::ids::{now, random_bytes, random_string};
 use crate::store::{Credential, ScramKeys};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256, Sha512};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -39,7 +39,7 @@ trait Hash {
 }
 
 macro_rules! impl_hash {
-    ($name:ident, $digest:ty, $len:expr) => {
+    ($name:ident, $digest:ty, $prf:expr, $len:expr) => {
         struct $name;
         impl Hash for $name {
             fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -52,14 +52,14 @@ macro_rules! impl_hash {
             }
             fn salted(password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
                 let mut out = [0u8; $len];
-                pbkdf2::pbkdf2_hmac::<$digest>(password, salt, iterations, &mut out);
+                roll_crypto::kdf::pbkdf2($prf, password, salt, iterations, &mut out);
                 out.to_vec()
             }
         }
     };
 }
-impl_hash!(H256, Sha256, 32);
-impl_hash!(H512, Sha512, 64);
+impl_hash!(H256, Sha256, roll_crypto::kdf::Prf::Sha256, 32);
+impl_hash!(H512, Sha512, roll_crypto::kdf::Prf::Sha512, 64);
 
 fn keys<H: Hash>(password: &str, salt: &[u8], iterations: u32) -> (Vec<u8>, Vec<u8>) {
     let salted = H::salted(password.as_bytes(), salt, iterations);

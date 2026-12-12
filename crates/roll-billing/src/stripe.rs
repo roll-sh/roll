@@ -6,7 +6,7 @@
 //! an error: `Debug` leaves them out, and reqwest's errors are stripped of their URL.
 
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -137,7 +137,7 @@ pub fn verify(secret: &str, header: &str, body: &[u8], now_secs: i64) -> Result<
         return Err("the webhook's timestamp is outside the 5-minute tolerance".into());
     }
     for sig in sigs {
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
+        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes())
             .map_err(|_| "bad webhook secret")?;
         mac.update(t.to_string().as_bytes());
         mac.update(b".");
@@ -151,7 +151,7 @@ pub fn verify(secret: &str, header: &str, body: &[u8], now_secs: i64) -> Result<
 
 /// The header Stripe would send for `body` at `t` (tests and fakes).
 pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("any key length");
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("any key length");
     mac.update(format!("{t}.").as_bytes());
     mac.update(body);
     format!("t={t},v1={}", hex::encode(mac.finalize().into_bytes()))

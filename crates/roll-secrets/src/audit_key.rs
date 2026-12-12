@@ -90,11 +90,11 @@ fn rows(db: &Db) -> Result<Vec<KeyRow>> {
 /// The row's key pair when the row is roll's: its private key opens with the deployment key under
 /// the row's kid and legacy list, and its public half is the row's `x`. Also its data key resealed
 /// with the current deployment key, when it needed the previous one.
-fn open_row(keys: &Keyring, r: &KeyRow) -> Option<(ring::signature::Ed25519KeyPair, Option<String>)> {
-    use ring::signature::KeyPair as _;
+fn open_row(keys: &Keyring, r: &KeyRow) -> Option<(roll_crypto::ring::signature::Ed25519KeyPair, Option<String>)> {
+    use roll_crypto::ring::signature::KeyPair as _;
     let (dek, resealed) = keys.open_dek(&dek_owner(&r.kid), &r.sealed_dek).ok()?;
     let der = zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(dek.open(&aad(&r.kid, &r.legacy), &r.private).ok()?.expose()).ok()?);
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&der).ok()?;
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(&der).ok()?;
     (b64(pair.public_key().as_ref()) == r.x).then_some((pair, resealed))
 }
 
@@ -104,9 +104,9 @@ fn untrusted(kid: &str) {
 
 /// A new key's row (not stored), signing from `now`, naming `legacy`.
 fn new_key(keys: &Keyring, now: i64, legacy: &str) -> Result<KeyRow> {
-    use ring::signature::KeyPair as _;
-    let der = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_| Error::Internal("making the audit log's digest key failed".into()))?;
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| Error::Internal("making the audit log's digest key failed".into()))?;
+    use roll_crypto::ring::signature::KeyPair as _;
+    let der = roll_crypto::ring::signature::Ed25519KeyPair::generate_pkcs8(&roll_crypto::ring::rand::SystemRandom::new()).map_err(|_| Error::Internal("making the audit log's digest key failed".into()))?;
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| Error::Internal("making the audit log's digest key failed".into()))?;
     let kid = names::new_id("ak", 16);
     let (dek, sealed_dek) = keys.new_dek(&dek_owner(&kid));
     let private = dek.seal(&aad(&kid, legacy), &Value::new(b64(der.as_ref())));
@@ -126,8 +126,8 @@ fn insert(c: &code_sql::Conn<'_>, r: &KeyRow) -> code_sql::Result<usize> {
 pub(crate) struct Checked(std::sync::Mutex<std::collections::HashMap<String, ([u8; 32], bool)>>);
 
 fn row_hash(r: &KeyRow) -> [u8; 32] {
-    use sha2::Digest as _;
-    let mut h = sha2::Sha256::new();
+    use roll_crypto::sha2::Digest as _;
+    let mut h = roll_crypto::sha2::Sha256::new();
     for part in [r.kid.as_bytes(), r.sealed_dek.as_bytes(), &r.private, r.x.as_bytes(), r.legacy.as_bytes()] {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part);
@@ -184,7 +184,7 @@ fn next_legacy(db: &Db, keys: &Keyring, mine: &[KeyRow], issuer: &crate::issuer:
 
 /// The key that signs now: the newest of roll's live keys, made (signing at once) when there's
 /// none. Its data key is resealed with the current deployment key when it needed the previous one.
-fn signing_key(db: &Db, keys: &Keyring, checked: &Checked, issuer: &crate::issuer::Checked) -> Result<(String, ring::signature::Ed25519KeyPair)> {
+fn signing_key(db: &Db, keys: &Keyring, checked: &Checked, issuer: &crate::issuer::Checked) -> Result<(String, roll_crypto::ring::signature::Ed25519KeyPair)> {
     let all = rows(db)?;
     for r in all.iter().filter(|r| r.retired_at.is_none() && r.pulled_at.is_none()) {
         let Some((pair, resealed)) = open_row(keys, r) else {
@@ -222,7 +222,7 @@ pub(crate) fn ensure_key(db: &Db, keys: &Keyring, checked: &Checked, issuer: &cr
 }
 
 /// The key that signs digests now: (kid, key pair).
-pub(crate) fn signer(db: &Db, keys: &Keyring, checked: &Checked, issuer: &crate::issuer::Checked) -> Result<(String, ring::signature::Ed25519KeyPair)> {
+pub(crate) fn signer(db: &Db, keys: &Keyring, checked: &Checked, issuer: &crate::issuer::Checked) -> Result<(String, roll_crypto::ring::signature::Ed25519KeyPair)> {
     signing_key(db, keys, checked, issuer)
 }
 

@@ -28,7 +28,7 @@ use crate::analytics::{Outcome, VariantKey};
 use crate::error::{EsError, EsResult};
 use crate::json::{Map, Value};
 use crate::rest::Ctx;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Experiments one application keeps.
 pub const MAX_EXPERIMENTS: usize = 10;

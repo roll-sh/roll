@@ -1,4 +1,5 @@
-//! Codes and second factors: email codes hashed with argon2id, TOTP seeds sealed under
+//! Codes and second factors: email codes hashed (`roll_crypto::password`: argon2id, PBKDF2 in a
+//! FIPS build), TOTP seeds sealed under
 //! `ROLL_SECRET_KEY`, recovery codes hashed with SHA-256 (80 random bits each), and the
 //! durable count of wrong codes.
 //!
@@ -9,33 +10,25 @@
 //!   window passes. Each try is counted before its code is checked, in one write.
 
 use crate::{Accounts, Error, MINUTE, Result, random, sha256_hex};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use code_sql::{OptionalExtension, params};
 use roll_auth::totp;
-use sha2::{Digest, Sha256};
+use roll_crypto::aead::Aes256Gcm;
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Wrong second-factor codes a user gets per window.
 const FAILS: i64 = 10;
 const FAIL_WINDOW_MS: i64 = 5 * MINUTE;
 const RECOVERY_CODES: usize = 10;
 
-fn hasher() -> Argon2<'static> {
-    // 19 MiB, 2 passes, 1 lane: OWASP's recommendation (as storage's console passwords).
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19_456, 2, 1, None).expect("valid argon2 parameters"))
-}
-
-/// An email code as stored: an argon2id PHC string with a random salt.
+/// An email code as stored: a PHC string with a random salt (argon2id, or PBKDF2-HMAC-SHA256 in a
+/// FIPS build). A code is used once, so an argon2id one a FIPS build verifies isn't rehashed.
 pub(crate) fn hash_code(code: &str) -> Result<String> {
-    let salt = SaltString::encode_b64(&random::<16>()).map_err(|e| Error::Internal(e.to_string()))?;
-    hasher().hash_password(code.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| Error::Internal(e.to_string()))
+    roll_crypto::password::hash(code.as_bytes()).map_err(Error::Internal)
 }
 
 pub(crate) fn verify_code(code: &str, hash: &str) -> bool {
-    PasswordHash::new(hash).is_ok_and(|h| hasher().verify_password(code.as_bytes(), &h).is_ok())
+    roll_crypto::password::verify(code.as_bytes(), hash).matches
 }
 
 /// AES-256-GCM under a key derived from the deployment key, the user's id as associated data (a
@@ -52,25 +45,19 @@ impl Sealer {
     fn for_purpose(purpose: &str, keys: &roll_keyring::DeploymentKeys) -> Sealer {
         let ring = keys.ring(|secret| {
             let key = Sha256::digest(format!("{purpose}:{}", secret.trim()).as_bytes());
-            Ok::<_, std::convert::Infallible>(Aes256Gcm::new_from_slice(&key).expect("32-byte key"))
+            Ok::<_, std::convert::Infallible>(Aes256Gcm::new(&key.into()))
         });
         Sealer(ring.unwrap_or_else(|e| match e {}))
     }
 
     pub(crate) fn seal(&self, user: &str, plain: &str) -> String {
-        let nonce = random::<12>();
-        let ct = self.0.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: user.as_bytes() }).expect("encrypt");
-        format!("v1:{}", base64::engine::general_purpose::STANDARD.encode([&nonce[..], &ct].concat()))
+        format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(self.0.sealing().seal(user.as_bytes(), plain.as_bytes())))
     }
 
     pub(crate) fn open(&self, user: &str, sealed: &str) -> Option<zeroize::Zeroizing<String>> {
         let raw = base64::engine::general_purpose::STANDARD.decode(sealed.strip_prefix("v1:")?).ok()?;
-        if raw.len() < 12 + 16 {
-            return None;
-        }
-        let (nonce, ct) = raw.split_at(12);
-        let plain = self.0.open(|k| k.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: user.as_bytes() }).ok())?;
-        String::from_utf8(plain).ok().map(zeroize::Zeroizing::new)
+        let plain = self.0.open(|k| k.open(user.as_bytes(), &raw))?;
+        String::from_utf8(plain.to_vec()).ok().map(zeroize::Zeroizing::new)
     }
 }
 
@@ -123,7 +110,8 @@ impl Accounts {
         let sealer = self.sealer()?;
         let email = self.user(user)?.email;
         let secret = totp::new_seed();
-        let sealed = sealer.seal(user, &secret);
+        // Kept with its algorithm: SHA-256 in a FIPS build (roll_auth::totp).
+        let sealed = sealer.seal(user, &totp::keep(&secret, totp::Algorithm::NEW));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM totp WHERE user_id = ? AND enabled = 1", [user], |_| Ok(())).optional()?.is_some() {
@@ -135,7 +123,7 @@ impl Accounts {
             )?;
             Ok(())
         })?;
-        let otpauth_url = totp::otpauth_uri("roll", &format!("roll:{email}"), &secret);
+        let otpauth_url = totp::otpauth_uri("roll", &format!("roll:{email}"), &secret, totp::Algorithm::NEW);
         let png = totp::qr_png(&otpauth_url).unwrap_or_default();
         let qr_png = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
         Ok(Enrolment { secret, otpauth_url, qr_png })
@@ -205,7 +193,7 @@ impl Accounts {
         let Some((sealed, last)) = row else { return Ok(false) };
         let seed = self.sealer()?.open(user, &sealed).ok_or_else(|| Error::Internal("the TOTP seed can't be opened (was ROLL_SECRET_KEY changed?)".into()))?;
         let now_s = self.db.now_ms()?.div_euclid(1000);
-        let step = totp::parse_code(code).and_then(|n| totp::step_of(&totp::base32_decode(&seed).unwrap_or_default(), n, now_s)).filter(|s| *s > last);
+        let step = totp::parse_code(code).zip(totp::kept(&seed)).and_then(|(n, (alg, seed))| totp::step_of(alg, &seed, n, now_s)).filter(|s| *s > last);
         let used = match step {
             Some(s) => self.db.write(|c| c.execute("UPDATE totp SET last_step = ? WHERE user_id = ? AND last_step < ?", params![s, user, s]))? == 1,
             None => false,

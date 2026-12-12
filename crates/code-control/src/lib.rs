@@ -1008,8 +1008,8 @@ fn sqlite_or_test_db(dir: &std::path::Path) -> anyhow::Result<code_sql::Db> {
 }
 
 pub(crate) fn hash_token(token: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    hex::encode(roll_crypto::sha2::Sha256::digest(token.as_bytes()))
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {

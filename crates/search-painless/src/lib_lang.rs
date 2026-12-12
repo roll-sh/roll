@@ -907,16 +907,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn str_sha1(_: &mut Vm, a: &mut [Value]) -> VR {
-    use sha1::Digest;
-    Ok(Value::string(hex(&sha1::Sha1::digest(s(&a[0]).as_bytes()))))
+    Ok(Value::string(hex(&roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, s(&a[0]).as_bytes()))))
 }
 fn str_sha256(_: &mut Vm, a: &mut [Value]) -> VR {
-    use sha2::Digest;
-    Ok(Value::string(hex(&sha2::Sha256::digest(s(&a[0]).as_bytes()))))
+    use roll_crypto::sha2::Digest;
+    Ok(Value::string(hex(&roll_crypto::sha2::Sha256::digest(s(&a[0]).as_bytes()))))
 }
 fn str_sha512(_: &mut Vm, a: &mut [Value]) -> VR {
-    use sha2::Digest;
-    Ok(Value::string(hex(&sha2::Sha512::digest(s(&a[0]).as_bytes()))))
+    use roll_crypto::sha2::Digest;
+    Ok(Value::string(hex(&roll_crypto::sha2::Sha512::digest(s(&a[0]).as_bytes()))))
 }
 
 // ------------------------------------------------------------------------------ boxes

@@ -414,8 +414,8 @@ impl Secrets {
         // A reader limited to some keys never reads the folder's digest: the key's own, which moves
         // with each version it's written at.
         if reader.grants.limits_keys() {
-            use sha2::Digest;
-            let d = sha2::Sha256::digest(format!("key\0{}\0{}\0{}\0{}", e.row.id, e.row.version, e.row.fp, e.row.updated_at).as_bytes());
+            use roll_crypto::sha2::Digest;
+            let d = roll_crypto::sha2::Sha256::digest(format!("key\0{}\0{}\0{}\0{}", e.row.id, e.row.version, e.row.fp, e.row.updated_at).as_bytes());
             return Ok(d.iter().take(16).map(|b| format!("{b:02x}")).collect());
         }
         match self.digest(project, &r.env, &r.path, &reader) {

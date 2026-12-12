@@ -105,8 +105,8 @@ fn backoff(tries: u32) -> i64 {
 }
 
 fn hash(password: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(password.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    hex::encode(roll_crypto::sha2::Sha256::digest(password.as_bytes()))
 }
 
 /// What a rotation did.

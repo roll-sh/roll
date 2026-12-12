@@ -83,10 +83,28 @@ function IssuePage() {
         <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted">
           <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-2 px-2.5 text-[12px] text-fg/85">
             <Icon className="size-3.5" />
-            {label}
+            {w.state === "closed" && w.duplicate_of ? (
+              <>
+                Closed as duplicate of{" "}
+                <Link href={`/${repo.full_name}/work/${w.duplicate_of}`} className="hover:underline">
+                  #{w.duplicate_of}
+                </Link>
+              </>
+            ) : (
+              label
+            )}
           </span>
           <span>
-            opened {ago(w.created_at, now)}
+            {w.author ? (
+              <>
+                <Link href={`/${w.author.name}`} className="font-medium text-fg/85 hover:underline">
+                  {w.author.display_name || w.author.name}
+                </Link>{" "}
+                opened it {ago(w.created_at, now)}
+              </>
+            ) : (
+              <>opened {ago(w.created_at, now)}</>
+            )}
             {w.updated_at - w.created_at > 60 && <> · updated {ago(w.updated_at, now)}</>}
           </span>
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
@@ -95,12 +113,7 @@ function IssuePage() {
               <IssueClose
                 open={open}
                 onState={(state) => update({ state })}
-                onDuplicate={async (n) => {
-                  // The comment says which, its #N a link to it; then it closes as not planned.
-                  const posted = await conv.post(`Duplicate of #${n}`, new Map());
-                  if (posted !== true) throw new Error(typeof posted === "string" ? posted : "The comment didn't post: try again");
-                  await update({ state: "closed" });
-                }}
+                onDuplicate={(n) => update({ duplicate_of: n })}
               />
             </span>
           )}

@@ -18,8 +18,8 @@
 use crate::s3::{ATTEMPTS, Download, ERROR_BODY_MAX, Error, LIST_ENTRIES_MAX, LIST_KEY_BYTES_MAX, LIST_PAGES_MAX, READ_IDLE, REQUEST_MAX, elements, err, etag_of, read_bounded, uri_encode, xml_unescape};
 use base64::Engine;
 use bytes::Bytes;
-use hkdf::hmac::{Hmac, Mac};
-use sha2::Sha256;
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::Sha256;
 use std::time::Duration;
 
 /// The REST API version requests name.

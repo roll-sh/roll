@@ -9,7 +9,7 @@
 //! SHA-256 (not `std`'s `RandomState`/`DefaultHasher`, whose algorithm may change between Rust
 //! releases).
 
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// The weight of `node` for `key`. Stable across processes, machines and releases.
 pub fn weight(key: &str, node: &str) -> u64 {

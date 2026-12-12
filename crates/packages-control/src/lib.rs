@@ -208,8 +208,8 @@ impl Packages {
 
     /// The registry token or capability store's hash of a secret.
     pub(crate) fn hash(secret: &str) -> String {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(secret.as_bytes()))
+        use roll_crypto::sha2::Digest;
+        hex::encode(roll_crypto::sha2::Sha256::digest(secret.as_bytes()))
     }
 }
 

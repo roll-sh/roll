@@ -3145,3 +3145,30 @@ async fn reactions_on_issues_pull_requests_and_comments() {
     let r = w.as_person("ana", "GET", &format!("/v1/code/work/{wid}/reactions"), None).await.1;
     assert_eq!(r["subject"][0]["emoji"].as_str(), Some("rocket"), "{r}");
 }
+
+/// An issue names the person who opened it (GitHub's "ana opened this issue"), and closes as a
+/// duplicate of another of the repo (GitHub's close reason), which reopening drops.
+#[tokio::test]
+async fn an_issue_names_who_opened_it_and_its_duplicate() {
+    let w = world().await;
+    let (s, first) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "Login fails" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    assert_eq!((first["author"]["name"].as_str(), first["author"]["kind"].as_str()), (Some("ana"), Some("person")), "{first}");
+    let (_, unnamed) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "Login fails again" })), A).await;
+    assert_eq!(unnamed["author"], Value::Null, "a token with no person names nobody");
+
+    let id = unnamed["id"].as_str().unwrap();
+    let n = first["number"].as_i64().unwrap();
+    let patch = |body: Value| {
+        let w = &w;
+        let path = format!("/v1/code/work/{id}");
+        async move { w.as_person("ana", "PATCH", &path, Some(body)).await }
+    };
+    assert_eq!(patch(json!({ "duplicate_of": unnamed["number"] })).await.0, StatusCode::BAD_REQUEST, "not itself");
+    assert_eq!(patch(json!({ "duplicate_of": 9999 })).await.0, StatusCode::BAD_REQUEST, "an issue of this repo");
+    let (s, dup) = patch(json!({ "duplicate_of": n })).await;
+    assert_eq!(s, StatusCode::OK, "{dup}");
+    assert_eq!((dup["state"].as_str(), dup["duplicate_of"].as_i64()), (Some("closed"), Some(n)), "{dup}");
+    let (_, back) = patch(json!({ "state": "open" })).await;
+    assert_eq!((back["state"].as_str(), back["duplicate_of"].clone()), (Some("open"), Value::Null), "{back}");
+}
