@@ -309,12 +309,9 @@ async fn writes_waiting_on_endpoints_hold_no_slot_on(max_running: usize) {
     assert_eq!((writes.running(), writes.waiting(), running.running(), running.waiting()), (0, 0, 0, 0));
 }
 
-/// A client that goes away while its `_bulk` waits on its endpoint: the bulk completes, as
-/// Elasticsearch's does (`RestBulkAction` runs it on a plain, non-cancellable task), so every
-/// item lands; once it ends nothing it held or queued for stays held (the node's running and
-/// write slots, its cluster's write pool), and the tenant's next write goes through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dropped_bulk_completes_and_gives_everything_back() {
+/// A node with tenant `c1`'s `semantic_text` index `docs`, whose endpoint holds every call after
+/// the first (the endpoint's own check) until released.
+async fn semantic_docs() -> (common::TestNode, Endpoint, String) {
     let cfg = NodeConfig {
         max_running: 4,
         unsealed_secrets: true,
@@ -324,49 +321,74 @@ async fn a_dropped_bulk_completes_and_gives_everything_back() {
     let t = start(cfg, ListenOptions::default()).await;
     let a1 = basic("c1", "pw1");
     let json = ("Content-Type", "application/json");
-    let Endpoint { url, held, closed, release } = held_endpoint().await;
-    let put = format!(r#"{{"service":"openai","service_settings":{{"api_key":"sk","model_id":"emb","url":"{url}"}}}}"#);
+    let endpoint = held_endpoint().await;
+    let put = format!(r#"{{"service":"openai","service_settings":{{"api_key":"sk","model_id":"emb","url":"{}"}}}}"#, endpoint.url);
     let r = send(t.addr, "PUT", "/_inference/text_embedding/emb", &[("Authorization", &a1), json], put.as_bytes()).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let r = send(t.addr, "PUT", "/docs", &[("Authorization", &a1), json], br#"{"mappings":{"properties":{"body":{"type":"semantic_text","inference_id":"emb"}}}}"#).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    let (a, addr) = (a1.clone(), t.addr);
-    let body = b"{\"index\":{\"_index\":\"docs\"}}\n{\"body\":\"its client goes away\"}\n{\"index\":{\"_index\":\"plain\",\"_id\":\"1\"}}\n{\"n\":1}\n";
-    let gone = tokio::spawn(async move { send(addr, "POST", "/_bulk", &[("Authorization", &a), ("Content-Type", "application/x-ndjson")], body).await });
+    (t, endpoint, a1)
+}
+
+/// Sends a write whose embedding the endpoint holds, drops its client mid-wait, checks the write
+/// goes on (its endpoint call stays open, and its cluster stays loaded: the request is still in
+/// flight), then lets the endpoint answer.
+async fn drop_mid_wait(t: &common::TestNode, e: &Endpoint, auth: &str, method: &'static str, path: &'static str, content_type: &'static str, body: &'static [u8]) {
+    let (a, addr) = (auth.to_string(), t.addr);
+    let gone = tokio::spawn(async move { send(addr, method, path, &[("Authorization", &a), ("Content-Type", content_type)], body).await });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while held.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+    while e.held.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(held.load(Ordering::SeqCst), 1, "the bulk reached its endpoint");
+    assert_eq!(e.held.load(Ordering::SeqCst), 1, "the write reached its endpoint");
     gone.abort();
     let _ = gone.await;
     // A server that cancels on a disconnect does so within milliseconds: its endpoint call closes.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(closed.load(Ordering::SeqCst), 0, "the bulk was cancelled with its client: its endpoint call closed");
-    release.send(true).unwrap();
-    // The bulk goes on: both items land, the one after the wait too.
+    assert_eq!(e.closed.load(Ordering::SeqCst), 0, "the write was cancelled with its client: its endpoint call closed");
+    assert_eq!(t.node.get_loaded("c1").map(|l| l.in_flight()), Some(1), "the write is still in flight, so its cluster can't unload under it");
+    e.release.send(true).unwrap();
+}
+
+/// Waits for `path` to be found, then for everything the dropped write held or queued for to come
+/// back (the node's running and write slots, its cluster's write pool and in-flight count), which a
+/// leak never does.
+async fn landed_and_nothing_held(t: &common::TestNode, auth: &str, path: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while send(t.addr, "GET", "/plain/_doc/1", &[("Authorization", &a1)], b"").await.status != 200 {
-        assert!(Instant::now() < deadline, "the dropped bulk never completed");
+    while send(t.addr, "GET", path, &[("Authorization", auth)], b"").await.status != 200 {
+        assert!(Instant::now() < deadline, "the dropped write never completed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (writes, running) = (t.node.write_scheduler().unwrap().clone(), t.node.scheduler().unwrap().clone());
-    // Wait for the node's slots and its cluster's write pool to come back once the bulk ended,
-    // which a leak never does.
     let node = || (writes.running(), writes.waiting(), running.running(), running.waiting());
+    let in_flight = || t.node.get_loaded("c1").map_or(0, |l| l.in_flight());
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut pool;
     loop {
         // The node's slots first: the `_cat` request takes a running slot of its own.
-        let quiet = node() == (0, 0, 0, 0);
-        pool = send(t.addr, "GET", "/_cat/thread_pool/write?h=active,queue", &[("Authorization", &a1)], b"").await.text();
+        let quiet = node() == (0, 0, 0, 0) && in_flight() == 0;
+        pool = send(t.addr, "GET", "/_cat/thread_pool/write?h=active,queue", &[("Authorization", auth)], b"").await.text();
         if quiet && pool.split_whitespace().eq(["0", "0"]) || Instant::now() > deadline {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(node(), (0, 0, 0, 0), "the node's write and running slots (held, waiting) after the client went");
+    assert_eq!(in_flight(), 0, "the cluster's requests in flight after the write ended");
     assert_eq!(pool.split_whitespace().collect::<Vec<_>>(), ["0", "0"], "the write pool's slot (active, queue) after the client went");
+}
+
+/// A client that goes away while its `_bulk` waits on its endpoint: the bulk completes, as
+/// Elasticsearch's does (`RestBulkAction` runs it on a plain, non-cancellable task), so every
+/// item lands; once it ends nothing it held or queued for stays held (the node's running and
+/// write slots, its cluster's write pool), and the tenant's next write goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_bulk_completes_and_gives_everything_back() {
+    let (t, e, a1) = semantic_docs().await;
+    let body = b"{\"index\":{\"_index\":\"docs\"}}\n{\"body\":\"its client goes away\"}\n{\"index\":{\"_index\":\"plain\",\"_id\":\"1\"}}\n{\"n\":1}\n";
+    drop_mid_wait(&t, &e, &a1, "POST", "/_bulk", "application/x-ndjson", body).await;
+    // The bulk goes on: both items land, the one after the wait too.
+    landed_and_nothing_held(&t, &a1, "/plain/_doc/1").await;
     let r = tokio::time::timeout(Duration::from_secs(10), send(t.addr, "POST", "/docs/_bulk", &[("Authorization", &a1), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"the next write\"}\n")).await;
     let r = r.expect("the tenant's next write waited");
     assert_eq!(r.status, 200, "{}", r.text());
@@ -377,7 +399,18 @@ async fn a_dropped_bulk_completes_and_gives_everything_back() {
     let r = send(t.addr, "GET", "/docs/_count", &[("Authorization", &a1)], b"").await;
     let count = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["count"].as_u64();
     assert_eq!(count, Some(2), "{}", r.text());
-    assert_eq!(closed.load(Ordering::SeqCst), 0, "the bulk's endpoint call was answered, not closed");
+    assert_eq!(e.closed.load(Ordering::SeqCst), 0, "the bulk's endpoint call was answered, not closed");
+}
+
+/// A client that goes away while its single-document write waits on its `semantic_text`
+/// embedding: the document is indexed, as Elasticsearch indexes it (only searches stop with their
+/// connection), and nothing the write held or queued for stays held once it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_doc_write_completes_and_gives_everything_back() {
+    let (t, e, a1) = semantic_docs().await;
+    drop_mid_wait(&t, &e, &a1, "PUT", "/docs/_doc/1", "application/json", br#"{"body":"its client goes away"}"#).await;
+    landed_and_nothing_held(&t, &a1, "/docs/_doc/1").await;
+    assert_eq!(e.closed.load(Ordering::SeqCst), 0, "the write's endpoint call was answered, not closed");
 }
 
 /// One tenant's bulks run at once on one shard: every one `create`s the same ids, and each id is

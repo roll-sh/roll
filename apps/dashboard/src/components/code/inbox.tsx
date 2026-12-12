@@ -1,4 +1,4 @@
-import { Check, CircleDot, GitPullRequest } from "lucide-react";
+import { Bell, BellOff, Check, CircleDot, GitPullRequest } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
@@ -23,6 +23,15 @@ function why(i: InboxItem) {
   return `${who} replied`;
 }
 
+/** The list's reason filter: one cause, or a pull request's outcomes together. */
+const REASONS = [
+  ["", "Any reason"],
+  ["mention", "Mentions"],
+  ["reply", "Replies"],
+  ["assigned", "Assigned"],
+  ["landed,closed,failed", "Your pull requests"],
+] as const;
+
 /**
  * The signed-in person's inbox (GitHub's Notifications, Linear's Inbox): the pull requests waiting
  * on their review first, then every pull request and issue where they were mentioned, answered or
@@ -37,25 +46,29 @@ export function CodeInbox() {
   const [view, setView] = useState<"inbox" | "changes" | "work" | "done">("inbox");
   const done = view === "done";
   const [more, setMore] = useState(false);
+  // Filters (GitHub's): only unread rows, and one kind of cause.
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [reason, setReason] = useState("");
+  const filters = { unread: unreadOnly && !done ? true : undefined, reason: reason || undefined };
   const PAGE = 50;
 
   useEffect(() => {
     let live = true;
     setItems(null);
-    codeApi.inbox({ done, limit: PAGE }).then(
+    codeApi.inbox({ done, unread: unreadOnly && !done ? true : undefined, reason: reason || undefined, limit: PAGE }).then(
       (list) => live && (setItems(list), setMore(list.length === PAGE), setError(null)),
       (e) => live && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       live = false;
     };
-  }, [done]);
+  }, [done, unreadOnly, reason]);
 
   const older = async () => {
     const last = items?.[items.length - 1];
     if (!last) return;
     try {
-      const list = await codeApi.inbox({ done, before: last.cursor, before_id: last.id, limit: PAGE });
+      const list = await codeApi.inbox({ done, ...filters, before: last.cursor, before_id: last.id, limit: PAGE });
       setItems((cur) => [...(cur ?? []), ...list]);
       setMore(list.length === PAGE);
     } catch (e) {
@@ -75,6 +88,19 @@ export function CodeInbox() {
       setError(e instanceof Error ? e.message : String(e));
     }
     refreshInboxCount();
+  };
+
+  /** Mute or unmute a row's pull request or issue: shown at once, said if it failed. */
+  const mute = async (i: InboxItem) => {
+    const on = !i.muted;
+    const flip = (to: boolean) => setItems((cur) => cur && cur.map((x) => (x.id === i.id ? { ...x, muted: to } : x)));
+    flip(on);
+    try {
+      await codeApi.setMuted(i.subject.kind, i.subject.id, on);
+    } catch (e) {
+      flip(!on);
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const unread = items?.filter((i) => !i.read).length ?? 0;
@@ -119,6 +145,23 @@ export function CodeInbox() {
         <YourWork kind={view} />
       ) : (
       <>
+      <div className="mt-5 flex flex-wrap items-center gap-2 text-[12px]">
+        {!done && (
+          <button type="button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly((u) => !u)} className={`${btn} ${unreadOnly ? "border-line-2 text-fg" : ""}`}>
+            Unread only
+          </button>
+        )}
+        <label className="flex items-center gap-1.5 text-muted">
+          <span className="sr-only">Reason</span>
+          <select value={reason} onChange={(e) => setReason(e.target.value)} className="h-7 rounded-lg border border-line bg-panel px-2 text-[12px] text-fg outline-none focus:border-line-2">
+            {REASONS.map(([v, label]) => (
+              <option key={v} value={v}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       <ErrorNote error={error} />
 
       {!done && asks.length > 0 && (
@@ -150,7 +193,7 @@ export function CodeInbox() {
         </div>
       ) : items && items.length === 0 ? (
         <p className="mt-10 text-center text-[13px] text-subtle">
-          {done ? "Nothing marked done yet." : "Nothing new. Mentions, replies and issues given to you show up here."}
+          {unreadOnly || reason ? "Nothing matches these filters." : done ? "Nothing marked done yet." : "Nothing new. Mentions, replies and issues given to you show up here."}
         </p>
       ) : (
         items && (
@@ -174,6 +217,17 @@ export function CodeInbox() {
                     </span>
                   </Link>
                   <span className="shrink-0 text-[11.5px] text-subtle">{ago(i.updated_at)}</span>
+                  {/* GitHub's Unsubscribe: muted, only a mention brings it back. */}
+                  <button
+                    type="button"
+                    onClick={() => void mute(i)}
+                    aria-pressed={i.muted}
+                    aria-label={`${i.muted ? "Unmute" : "Mute"}: ${i.repo}#${i.subject.number}`}
+                    title={i.muted ? "Muted: only a mention of you brings it back. Unmute" : "Mute: only a mention of you brings it back"}
+                    className={`grid size-6 shrink-0 place-items-center rounded-md transition-colors hover:bg-fg/[0.06] hover:text-fg ${i.muted ? "text-fg" : "text-subtle"}`}
+                  >
+                    {i.muted ? <BellOff className="size-3.5" strokeWidth={1.5} /> : <Bell className="size-3.5" strokeWidth={1.5} />}
+                  </button>
                   {!i.done && (
                     <button
                       type="button"

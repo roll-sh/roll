@@ -854,6 +854,11 @@ export interface Policy {
    */
   flow_guard?: FlowGuard;
   /**
+   * What else the flow guard holds: an agent's call at one of these actions, once its token read
+   * outside text in the last hour (private data or not). `["delete"]` when left out; `[]` holds nothing more.
+   */
+  flow_guard_acts?: Action[];
+  /**
    * Unusual behaviour: a token's first use in 30 days of a product, an action or an upstream tool,
    * or a spike against its own month, is an alert ("alert", left out), and asks a person first ("ask").
    */
@@ -952,6 +957,7 @@ const POLICY_SETTINGS: { [K in keyof Policy]-?: { name: string; read: (v: NonNul
   oauth_clients: { name: "OAuth clients that may connect", read: (c) => c },
   approval_wait_minutes: { name: "Time to decide", read: (m) => `${m} minutes`, none: "10 minutes" },
   flow_guard: { name: "Sending data out after reading", read: (f) => ({ ask: "ask a person", refuse: "refuse", off: "let it through" })[f] },
+  flow_guard_acts: { name: "Acting after reading outside text", read: (a) => a },
   unusual: { name: "Unusual behaviour", read: (u) => ({ alert: "alert only", ask: "alert and ask a person" })[u] },
   never: { name: "Guardrails", read: (n) => n.map(describeNever) },
   exempt_admins: { name: "Admins pass guardrails", read: onOff },
@@ -962,8 +968,14 @@ function onOff(b: boolean): string {
   return b ? "on" : "off";
 }
 
+/** The actions the flow guard holds when the policy doesn't say (`flow_guard_acts`). */
+export const FLOW_GUARD_ACTS: Action[] = ["delete"];
+
+/** The actions an admin may have the flow guard hold, after reading outside text: delete is the default, the others opt in. */
+export const FLOW_ACTABLE: Action[] = ["delete", "deploy", "admin"];
+
 /** Settings' values that are the same as leaving them out ("ask" and no flow guard set are one). */
-const UNSET: Partial<Record<keyof Policy, unknown>> = { flow_guard: "ask", unusual: "alert", require_expiry: false, mcp_lockdown: false, mcp_read_only: false, mcp_require_grant: false, exempt_admins: false };
+const UNSET: Partial<Record<keyof Policy, unknown>> = { flow_guard: "ask", flow_guard_acts: FLOW_GUARD_ACTS, unusual: "alert", require_expiry: false, mcp_lockdown: false, mcp_read_only: false, mcp_require_grant: false, exempt_admins: false };
 
 /** The settings a what-if replays the recent requests against: each request is decided by them. */
 const REPLAYED = ["never", "agents_ask", "flow_guard", "unusual"] as const;
@@ -985,7 +997,8 @@ export interface PolicyEditLine {
 export function policyEdit(before: Policy, after: Policy): { lines: PolicyEditLine[]; replay: SimulateChange | null } {
   const value = (p: Policy, k: keyof Policy) => {
     const v = p[k];
-    return v === undefined || v === null || (Array.isArray(v) && v.length === 0) || v === UNSET[k] ? undefined : v;
+    // A list's default is empty, except where leaving it out means something else (flow_guard_acts).
+    return v === undefined || v === null || JSON.stringify(v) === JSON.stringify(UNSET[k] ?? (Array.isArray(v) ? [] : undefined)) ? undefined : v;
   };
   const lines: PolicyEditLine[] = [];
   const policy: Extract<SimulateChange, { policy: unknown }>["policy"] = {};
