@@ -83,6 +83,14 @@ impl Accounts {
         Ok(Some(self.db.read(|c| Accounts::sweep(&s).status(c))?))
     }
 
+    /// At this node's start: a pass that began before it begins again ([`Sweep::restart_if_before`]),
+    /// so "all" counts only once every node of a fleet seals with the new key.
+    pub(crate) fn restart_reseal(&self) -> Result<()> {
+        let Some(s) = self.sealers().filter(|s| s.totp.rotating()) else { return Ok(()) };
+        let since = self.db.now_ms()?;
+        Ok(self.db.write(|c| Accounts::sweep(&s).restart_if_before(c, since))?)
+    }
+
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
     /// needed). Every node may call it; each page is one write.
     pub fn reseal_page(&self) -> Result<bool> {

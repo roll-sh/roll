@@ -64,6 +64,16 @@ fn sweep(sealer: &Sealer) -> Sweep<'_, Sealer> {
     Sweep { sealer, columns: COLUMNS, table: "reseal_cursors", prefix: "code:reseal" }
 }
 
+/// At this node's start: a pass that began before it begins again ([`Sweep::restart_if_before`]),
+/// so "all" counts only once every node of a fleet seals with the new key. Every node, whoever
+/// holds the singleton.
+pub(crate) fn restart(db: &crate::db::Db, sealer: Option<&Sealer>) -> Result<()> {
+    use roll_keyring::Resealer as _;
+    let Some(sealer) = sealer.filter(|s| s.rotating()) else { return Ok(()) };
+    let since = db.sql().now_ms()?;
+    Ok(db.sql().write(|c| sweep(sealer).restart_if_before(c, since))?)
+}
+
 impl Code {
     /// The reseal under the current deployment key; none without one.
     pub fn resealed(&self) -> Result<Option<Status>> {
@@ -76,7 +86,7 @@ impl Code {
     pub fn reseal_page(&self) -> Result<bool> {
         use roll_keyring::Resealer as _;
         let Some(sealer) = self.ai.sealer.as_ref().filter(|s| s.rotating()) else { return Ok(false) };
-        let now = code_sql::now_ms();
+        let now = self.db.sql().now_ms()?;
         Ok(self.db.sql().write(|c| sweep(sealer).page(c, now))?)
     }
 

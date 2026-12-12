@@ -616,9 +616,8 @@ async fn reseal(env: &Env) -> Value {
 #[tokio::test]
 async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go() {
     let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
-    let keys = |current: &str, previous: Option<&str>| {
-        roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(current.into()), previous.map(|p| zeroize::Zeroizing::new(p.into())), None).unwrap()
-    };
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let keys = |current: &str, previous: Option<&str>| roll_keyring::DeploymentKeys::new(z(current), previous.map(z), None).unwrap();
     let env = Env::new().await;
     let mut b = Browser::default();
     env.email_sign_in(&mut b, "ada@example.com", Some(&env.invite("ada@example.com").await)).await;
@@ -645,12 +644,34 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     let r = reseal(&rotated).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
 
-    // The old key gone: Ada's authenticator and the provider's client secret still work.
+    // A fleet restarts one node at a time (docs/secrets.md, "Rotating a fleet"): one not yet
+    // restarted (the old key current, the new one next) still seals with the old key. Grace's seed
+    // is newer than the pass, so "all" waits for a pass that starts once the last node restarted.
     let Env { _dir: dir, .. } = rotated;
+    let unmoved = Env::on(dir, roll_keyring::DeploymentKeys::new(z(old), None, Some(z(new))).unwrap()).await;
+    let mut g = Browser::default();
+    unmoved.email_sign_in(&mut g, "grace@example.com", Some(&unmoved.invite("grace@example.com").await)).await;
+    let a = unmoved.call(&mut g, Method::POST, "/v1/accounts/me/totp", None).await;
+    let grace = roll_auth::totp::base32_decode(a.json["secret"].as_str().unwrap()).unwrap();
+    let grace_code = |s: i64| format!("{:06}", roll_auth::totp::totp(&grace, s));
+    assert_eq!(unmoved.call(&mut g, Method::POST, "/v1/accounts/me/totp/confirm", Some(json!({ "code": grace_code(step) }))).await.status, StatusCode::OK);
+    let Env { _dir: dir, .. } = unmoved;
+    let last = Env::on(dir, keys(new, Some(old))).await;
+    assert_ne!(reseal(&last).await["resealed"], "all", "the last node's start begins the pass again");
+    while last.accounts.reseal_page().unwrap() {}
+    let r = reseal(&last).await;
+    assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+
+    // The old key gone: Ada's and Grace's authenticators and the provider's client secret still work.
+    let Env { _dir: dir, .. } = last;
     let after = Env::on(dir, keys(new, None)).await;
     let mut b = Browser::default();
     assert_eq!(after.email_sign_in(&mut b, "ada@example.com", None).await.json["status"], "mfa_required");
     let a = after.call(&mut b, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": code(step + 1) }))).await;
+    assert_eq!(a.json["status"], "signed_in", "{}", a.json);
+    let mut g = Browser::default();
+    assert_eq!(after.email_sign_in(&mut g, "grace@example.com", None).await.json["status"], "mfa_required");
+    let a = after.call(&mut g, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": grace_code(step + 1) }))).await;
     assert_eq!(a.json["status"], "signed_in", "{}", a.json);
     let mut bob = Browser::default();
     assert_eq!(location(&after.sso(&idp, &mut bob, "bob@acme.test", json!({ "sub": "00u-bob", "email": "bob@acme.test" })).await), "https://roll.test/dashboard");

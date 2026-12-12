@@ -671,7 +671,10 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default() })
+        let accounts = Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default() };
+        // A reseal pass under the current key that began before this node started begins again.
+        accounts.restart_reseal()?;
+        Ok(accounts)
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).
@@ -1783,7 +1786,7 @@ pub(crate) fn sha256_hex(s: &str) -> String {
 
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b
 }
 

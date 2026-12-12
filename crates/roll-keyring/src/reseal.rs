@@ -17,6 +17,9 @@
 //! again when a node opens with a key no pass under the current key had (a key put back, or
 //! another node's former key file), with every key the passes had between them: nodes that open
 //! with different former keys each add theirs once, never restarting each other's pass for good.
+//! A fleet restarts one node at a time, and nodes still on the old key seal with it until they
+//! restart: every node calls [`Sweep::restart_if_before`] when it starts, so "all" counts from a
+//! pass that began after the last node restarted. Cursors' times are the database's clock.
 
 use crate::{Reseal, Resealer};
 use code_sql::OptionalExtension as _;
@@ -124,6 +127,26 @@ impl<R: Resealer> Sweep<'_, R> {
             Some(c) => Status { all: c.finished_at.is_some() && c.unopened == 0, key, resealed: c.resealed, unopened: c.unopened, finished_at: c.finished_at },
             None => Status { all: !self.sealer.rotating(), key, resealed: 0, unopened: 0, finished_at: None },
         })
+    }
+
+    /// At a node's start, inside the caller's write: a pass under the current key that started
+    /// before `since` (the database's clock when this process started) begins again, keeping the
+    /// keys its passes had. Every node calls it once when it starts rotating, so the last node of
+    /// a fleet to restart with the new key starts a pass after the last node that sealed with the
+    /// old one stopped: until then, nodes not yet restarted still seal new values with the old key,
+    /// which an earlier pass never saw ("all" would let the operator drop the key they need). A
+    /// pass still running restarts too: it may have walked past rows written behind it.
+    pub fn restart_if_before(&self, c: &code_sql::Conn<'_>, since: i64) -> code_sql::Result<()> {
+        if !self.sealer.rotating() {
+            return Ok(());
+        }
+        let at = self.cursor_key(&self.sealer.key_id());
+        let kept: Option<String> = c.query_row(&format!("SELECT value FROM {} WHERE key = ?", self.table), [at.as_str()], |r| r.get(0)).optional()?;
+        let Some(cur) = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()) else { return Ok(()) };
+        if cur.started_at >= since {
+            return Ok(());
+        }
+        self.put(c, &at, &Cursor { key: cur.key, started_at: since, opening: cur.opening, ..Default::default() })
     }
 
     /// One page, inside the caller's write: `false` once a pass under the current key is finished

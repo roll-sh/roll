@@ -1745,7 +1745,7 @@ impl Runtime {
             return Some(named);
         }
         let mut id = [0u8; 16];
-        getrandom::fill(&mut id).ok()?;
+        roll_crypto::random(&mut id);
         let trace = hex::encode(id);
         let header = HeaderValue::from_str(&format!("00-{trace}-{}-01", crate::engine::traces::PROXY_SPAN)).ok()?;
         req.headers_mut().insert(traceparent, header);

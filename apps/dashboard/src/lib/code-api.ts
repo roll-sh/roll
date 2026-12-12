@@ -557,6 +557,7 @@ export interface Blocker {
     | "checks"
     | "needs_approval"
     | "needs_codeowner"
+    | "paths_unknown"
     | "changes_requested"
     | "unresolved_threads"
     | "review_pending"

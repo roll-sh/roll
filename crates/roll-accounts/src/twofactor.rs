@@ -168,7 +168,19 @@ impl Accounts {
         if !self.check_totp(user, code, false)? {
             return Err(Error::bad_code());
         }
-        if self.db.write(|c| c.execute("UPDATE totp SET enabled = 1 WHERE user_id = ? AND enabled = 0 AND seed = ?", [user, seed.as_str()]))? == 0 {
+        let sealer = self.sealer()?;
+        let on = self.db.write(|c| {
+            let turn_on = |s: &str| c.execute("UPDATE totp SET enabled = 1 WHERE user_id = ? AND enabled = 0 AND seed = ?", [user, s]);
+            if turn_on(&seed)? == 1 {
+                return Ok(true);
+            }
+            // A key rotation's reseal may have sealed the same seed again meanwhile: that's still
+            // the seed shown.
+            let Some(now) = c.query_row("SELECT seed FROM totp WHERE user_id = ? AND enabled = 0", [user], |r| r.get::<_, String>(0)).optional()? else { return Ok(false) };
+            let same = now != seed && sealer.open(user, &now).is_some_and(|n| sealer.open(user, &seed).is_some_and(|s| *n == *s));
+            Ok(same && turn_on(&now)? == 1)
+        })?;
+        if !on {
             return Err(Error::Conflict("the authenticator app's setup changed meanwhile: start it again".into()));
         }
         self.new_recovery_codes(user)

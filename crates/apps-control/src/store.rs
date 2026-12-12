@@ -2272,6 +2272,8 @@ impl Store {
         store.claim_state("unbound-refs-since", &code_sql::now_ms().to_string())?;
         store.quote_log_patterns()?;
         store.fill_drain_streams()?;
+        // A reseal pass under the current key that began before this node started begins again.
+        store.restart_reseal()?;
         Ok(store)
     }
 

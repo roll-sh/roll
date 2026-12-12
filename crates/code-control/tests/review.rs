@@ -334,6 +334,28 @@ async fn threads_suggestions_and_carry_forward() {
     assert_eq!(String::from_utf8(blob).unwrap(), "1\ntwo\n3\nfour\nfour and a half\nfive\n6\n");
 }
 
+/// A change too far from the default branch to find its merge base (here a walk of 3 commits):
+/// its paths aren't known, so a docs-only auto-approval can't pass a code change hidden behind
+/// docs commits, and the author is told to merge the default branch.
+#[tokio::test]
+async fn a_change_too_far_from_main_has_unknown_paths_and_is_blocked() {
+    let t = setup_with(|c| c.merge_base_walk = 3).await;
+    land_admin(&t, "rules", json!({ ".roll/review.yaml": { "content": "auto_approve:\n  - paths: [\"docs/**\"]\n" } })).await;
+    settings(&t, json!({ "required_approvals": 1 })).await;
+    let c = change(&t, "auth", "alice", json!({ "src/util.rs": { "content": "pub fn one() -> u32 {\n    7\n}\n" } })).await;
+    let id = c["id"].as_str().unwrap();
+    let mut head = c["head"].clone();
+    for n in 1..=3 {
+        let v = ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": head, "message": format!("docs {n}"), "files": { "docs/guide.md": { "content": format!("# Guide {n}\n") } } })), Some(ROOT), &[]).await;
+        head = v["head"].clone();
+    }
+    let st = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None, Some(ROOT), &[]).await;
+    assert!(st["auto_approved"].is_null(), "{st}");
+    let unknown = st["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "paths_unknown").unwrap_or_else(|| panic!("{st}"));
+    assert!(unknown["message"].as_str().unwrap().contains("merge the default branch into it"), "{unknown}");
+    assert!(kinds(&get_change(&t, id).await).contains(&"paths_unknown".to_string()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_landings_and_pushes_need_review() {
     let t = setup().await;
