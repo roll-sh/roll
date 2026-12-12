@@ -817,6 +817,34 @@ impl Lease {
         self.bytes = r;
     }
 
+    /// Takes the permits ([`Lease::acquire`]) and serves the request ([`Lease::serve`]). A write
+    /// runs to its end even when its client goes away, as on Elasticsearch, which cancels only
+    /// searches with their connection (`RestCancellableNodeClient`): it runs on a task of its own
+    /// that holds the lease, so its cluster stays loaded (its `in_flight` count) and the write is
+    /// made durable before the lease goes back. A search is still dropped with its client, which
+    /// cancels it ([`search_es::rest::handle_shared`]), and so is a read, which has nothing to
+    /// finish.
+    pub async fn acquire_and_serve(mut self, req: EsRequest) -> EsResponse {
+        let completes = writes(&req) && !search_es::rest::cancels_with_client(self.loaded.cluster.dialect, &req.method, &req.uri);
+        let head = EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: Vec::new(), body: bytes::Bytes::new() };
+        let dialect = self.dialect;
+        let run = async move {
+            if let Err(r) = self.acquire(&req).await {
+                return search_es::rest::error_response(&r.error, &req, r.dialect);
+            }
+            self.serve(req).await
+        };
+        if !completes {
+            return run.await;
+        }
+        match tokio::spawn(run).await {
+            Ok(resp) => resp,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is shutting down.
+            Err(e) => search_es::rest::error_response(&EsError::internal(format!("the request was stopped: {e}")), &head, dialect),
+        }
+    }
+
     /// Runs the request on its cluster ([`Lease::handle`]) and gives the lease back when it's
     /// answered, or, for an answer it streams, when the stream ends ([`Lease::hold`]).
     pub async fn serve(self, req: EsRequest) -> EsResponse {
@@ -926,7 +954,7 @@ impl Lease {
         let flush = is_flush(&req);
         // Reads can't write (background tasks are the syncer's): nothing to make durable, and
         // a search never waits for the fsync of someone else's write.
-        if !flush && (matches!(req.method.as_str(), "GET" | "HEAD") || is_read_only_post(&req)) {
+        if !writes(&req) {
             // Only reads of async results can change them; only those keep what an error
             // response needs (no copy on the search path).
             let err_req = reads_async_results(&req.uri)
@@ -1076,6 +1104,12 @@ fn is_flush(req: &EsRequest) -> bool {
     let path = req.uri.split('?').next().unwrap_or("");
     let path = path.trim_end_matches('/');
     matches!(req.method.as_str(), "POST" | "GET") && (path == "/_flush" || path.ends_with("/_flush"))
+}
+
+/// Whether a request may change what its cluster holds, so its answer waits until that is
+/// durable: everything but reads (`GET`, `HEAD`, [`is_read_only_post`]), and `_flush`.
+fn writes(req: &EsRequest) -> bool {
+    is_flush(req) || !(matches!(req.method.as_str(), "GET" | "HEAD") || is_read_only_post(req))
 }
 
 /// A `POST` that only reads (searches with a body): `_search`, `_msearch`, `_count`, `_mget`,
@@ -3053,10 +3087,7 @@ impl Node {
                 if let Err(r) = lease.reserve_body(&req, req.body.len()) {
                     return search_es::rest::error_response(&r.error, &req, r.dialect);
                 }
-                if let Err(r) = lease.acquire(&req).await {
-                    return search_es::rest::error_response(&r.error, &req, r.dialect);
-                }
-                lease.serve(req).await
+                lease.acquire_and_serve(req).await
             }
             Err(r) => search_es::rest::error_response(&r.error, &req, r.dialect),
         }

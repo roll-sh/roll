@@ -970,9 +970,39 @@ pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
 /// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
 /// cluster of `dialect`: what a read that only lists or describes doesn't do.
 pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
+    api_of(dialect, method, uri).is_some_and(runs_searches)
+}
+
+/// Whether `method` `uri` stops when its client disconnects: what Elasticsearch runs on a
+/// `RestCancellableNodeClient`, which cancels the request's task when its channel closes (the
+/// searches, and an async search's submit), plus a call to an inference endpoint, which stores
+/// nothing. Everything else that changes the cluster (every write, a by-query run, an index's
+/// creation, a snapshot) runs to its end, as Elasticsearch's does, and the server keeps running
+/// it after the client goes (`search_server::node::Lease::acquire_and_serve`).
+pub fn cancels_with_client(dialect: Dialect, method: &str, uri: &str) -> bool {
+    api_of(dialect, method, uri).is_some_and(|api| {
+        runs_searches(api)
+            || matches!(
+                api,
+                Api::AsyncSearchSubmit
+                    | Api::InferenceInference
+                    | Api::InferenceTextEmbedding
+                    | Api::InferenceSparseEmbedding
+                    | Api::InferenceRerank
+                    | Api::InferenceCompletion
+                    | Api::InferenceEmbedding
+                    | Api::InferenceStreamCompletion
+            )
+    })
+}
+
+fn api_of(dialect: Dialect, method: &str, uri: &str) -> Option<Api> {
     let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
-    Method::parse(&method.to_ascii_uppercase())
-        .is_some_and(|m| matches!(routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }), Routed::Found(r) if runs_searches(r.api)))
+    let m = Method::parse(&method.to_ascii_uppercase())?;
+    match routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }) {
+        Routed::Found(r) => Some(r.api),
+        _ => None,
+    }
 }
 
 /// [`handle`] for a cluster the caller shares: a search runs on a blocking thread and is

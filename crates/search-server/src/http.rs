@@ -863,11 +863,9 @@ async fn answer<B: RequestBody>(
         _ => body,
     };
     es.body = body;
-    if let Err(r) = lease.acquire(&es).await {
-        return Ok(to_hyper(search_es::rest::error_response(&r.error, &es, r.dialect), gzip_ok).await);
-    }
-    // The lease goes back once answered, or with a streamed body when that ends.
-    let resp = lease.serve(es).await;
+    // The lease goes back once answered, or with a streamed body when that ends; a write keeps
+    // it to its end if its client goes away meanwhile.
+    let resp = lease.acquire_and_serve(es).await;
     Ok(to_hyper(resp, gzip_ok).await)
 }
 
