@@ -138,6 +138,12 @@ pub enum Issue {
     /// there makes logs in. One wider than a repository is `identity_refused`. A warning, never a
     /// refusal at login. `key` is its id, `environment` and `path` empty, `detail` the claims to pin.
     IdentityAnyRef,
+    /// A private TLS CA whose domains name a top-level or public one (`com`, `github.io`,
+    /// `internal`), made before a CA refused them (pki.rs `Policy::check`): it can sign a name
+    /// under a domain the project doesn't own for whoever trusts it. A warning; it keeps signing.
+    /// `key` is the CA's name, `environment` and `path` empty, `detail` the domains: make a CA for
+    /// a domain of your own and move to it.
+    CaPublicDomain,
     /// Its value stops working outside roll within two weeks (a credential a vendor ends by
     /// itself, such as a GitLab token, that roll hasn't rotated by then), or a SaaS rotator's
     /// registered credential does (`credential_expires_at`; `key` its name, `environment` empty).
@@ -1004,6 +1010,13 @@ impl Secrets {
         }
         for (id, detail) in self.identities_any_ref(project)? {
             out.push(whole(found(Issue::IdentityAnyRef, "", "", id, detail)));
+        }
+        let cas: Vec<(String, String)> = self.db.read(|c| c.query("SELECT name, policy FROM cas WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        for (name, policy) in cas {
+            let public: Vec<String> = serde_json::from_str::<crate::pki::Policy>(&policy).map(|p| p.domains.into_iter().filter(|d| crate::ssh::public_domain(d)).collect()).unwrap_or_default();
+            if !public.is_empty() {
+                out.push(whole(found(Issue::CaPublicDomain, "", "", name, format!("signs for {}, a top-level or public domain: make a CA for a domain of your own and move to it", public.join(", ")))));
+            }
         }
         for (env, path, id, name) in identities {
             out.push(whole(adoptable("identity", env, path, id, format!("identity {name} made by the operator account: adopt it from your session, make it again (or set its pinned keys again) from a person's session to bind it to them, or delete it"))));

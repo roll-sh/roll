@@ -51,7 +51,7 @@ pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
 /// A new seed, Base32.
 pub fn new_seed() -> String {
     let mut b = [0u8; 20];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     base32_encode(&b)
 }
 

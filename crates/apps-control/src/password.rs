@@ -89,15 +89,19 @@ impl Apps {
         };
         self.password_tries.lock().remove(&key);
         // A FIPS build moves an argon2id hash to PBKDF2 at its first right password: the session
-        // is signed over the new hash (others' sessions end once, as with a new password).
+        // is signed over the hash stored after (others' sessions end once, as with a new password).
+        // Two visitors at that moment both rehash; the one whose write lost signs over the winner's.
         let mut hash = hash.to_string();
         if checked.rehash
             && let Ok(new) = self::hash(&given).await
         {
             let (sid, e, old, h) = (service.to_string(), env.to_string(), hash.clone(), new.clone());
-            if self.db(move |s| s.rehash_password(&sid, &e, &old, &h)).await.unwrap_or(false) {
+            if let Ok(Some(stored)) = self.db(move |s| s.rehash_password(&sid, &e, &old, &h)).await
+                && stored != hash
+                && (stored == new || check(&given, &stored).await.matches)
+            {
                 self.set_access_cache(service, env, None);
-                hash = new;
+                hash = stored;
             }
         }
         let hash = hash.as_str();
