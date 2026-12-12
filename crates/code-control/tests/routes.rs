@@ -1242,6 +1242,7 @@ async fn sandbox_routes_follow_the_auth_matrix() {
         ("POST", base.to_string(), StatusCode::SERVICE_UNAVAILABLE),
         ("POST", format!("{base}/sbx_nope/start"), NOT_FOUND),
         ("POST", format!("{base}/sbx_nope/stop"), NOT_FOUND),
+        ("POST", format!("{base}/sbx_nope/update"), NOT_FOUND),
         ("DELETE", format!("{base}/sbx_nope"), NOT_FOUND),
     ];
     let body = json!({ "name": "s" });

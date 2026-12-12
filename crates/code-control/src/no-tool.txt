@@ -60,6 +60,7 @@ PATCH /v1/code/agents/{owner}/machines/{machine}                                
 POST /v1/code/agents/{owner}/sandboxes                                          a person's: a sandbox is a machine billed while it runs
 DELETE /v1/code/agents/{owner}/sandboxes/{id}                                   a person's: a sandbox's disk goes with it
 POST /v1/code/agents/{owner}/sandboxes/{id}/start                               a person's: a sandbox is a machine billed while it runs
+POST /v1/code/agents/{owner}/sandboxes/{id}/update                              a person's decision to discard running processes or a sleep checkpoint
 GET /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 PUT /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 GET /v1/code/agents/{owner}/shares                                              a credential: a share link reads the thread without signing in

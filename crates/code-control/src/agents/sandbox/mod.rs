@@ -537,6 +537,8 @@ pub enum BackendState {
     Creating,
     Running,
     Stopped,
+    /// Stopped with a memory snapshot. A normal wake must preserve it.
+    Sleeping,
     /// On its way between states (starting, stopping, restarting): look again later.
     Busy,
     Failed(String),
@@ -590,6 +592,13 @@ pub struct Tagged {
     pub sandbox_id: String,
 }
 
+/// The backend reports the requested image while a host still has to boot it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendImage {
+    pub name: String,
+    pub pending: bool,
+}
+
 /// Where sandboxes run. Every call is idempotent: the reconciler repeats them.
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
@@ -613,6 +622,22 @@ pub trait SandboxBackend: Send + Sync {
     /// Everything the backend holds that roll made (by its tag), leaving out what's being deleted.
     async fn tagged(&self) -> Result<Vec<Tagged>, BackendError>;
     async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError>;
+    /// The configured image, when a sandbox can move to it.
+    fn image(&self) -> Option<&str> {
+        None
+    }
+    /// Read the actual image with the state, including for sandboxes made before it was recorded.
+    async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
+        Ok((self.status(backend_id).await?, None))
+    }
+    /// Move to the configured image, keeping the home and restarting only a running sandbox.
+    async fn update_image(&self, _backend_id: &str, _spec: &SandboxSpec, _running: bool) -> Result<BackendImage, BackendError> {
+        Err(BackendError::Ours("This sandbox can't change images.".into()))
+    }
+    /// Ask the fleet to pull the image ahead of the first create.
+    async fn warm_images(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
     async fn start(&self, backend_id: &str) -> Result<(), BackendError>;
     /// Start it with its env changed by `change`, its data kept: what it was made with, with the
     /// copied values read again (`set`) and the ones roll took back or that are gone (`unset`).

@@ -600,6 +600,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "account", "TEXT"),
     ("agent_sandboxes", "project", "TEXT"),
     ("agent_sandboxes", "plan_limit", "TEXT"),
+    ("agent_sandboxes", "image", "TEXT"),
+    ("agent_sandboxes", "image_target", "TEXT"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),

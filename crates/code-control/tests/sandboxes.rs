@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_control::agents::sandbox::docker::{Docker, DockerConfig, Runtime};
 use code_control::agents::sandbox::machines::{Machines, MachinesConfig, list_price};
-use code_control::agents::sandbox::{BackendConfig, BackendError, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, Tier, default_sizes, machines_sizes};
+use code_control::agents::sandbox::{BackendConfig, BackendError, BackendImage, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, Tier, default_sizes, machines_sizes};
 use common::daemon::Daemon;
 use common::{App, app_with};
 use parking_lot::Mutex;
@@ -390,7 +390,7 @@ async fn the_sweep_deletes_instances_no_sandbox_stands_for() {
     let stray = |w: &World, id: &str, sandbox: Option<&str>| {
         let mut m = w.mock.lock();
         let metadata = sandbox.map_or(json!({}), |s| json!({ "roll_sandbox": s }));
-        m.machines.insert(id.into(), json!({ "id": id, "state": "running", "desired": "running", "metadata": metadata }));
+        m.machines.insert(id.into(), json!({ "id": id, "state": "running", "desired": "running", "image": IMAGE, "metadata": metadata }));
     };
     let held = |w: &World, id: &str| w.mock.lock().machines.contains_key(id);
 
@@ -804,13 +804,14 @@ async fn the_docker_backend_runs_hardened_containers() {
         return;
     }
     let net = format!("roll-sandboxes-test{}", std::process::id());
-    let d = Docker::new(DockerConfig {
+    let config = DockerConfig {
         image: "busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec".into(),
         runtime: Runtime::Auto,
         command: vec!["sleep".into(), "3600".into()],
         dedicated_network: net.clone(),
         ..Default::default()
-    }, None);
+    };
+    let d = Docker::new(config.clone(), None);
     let id = format!("sbx_test{}", std::process::id());
     let spec = SandboxSpec {
         id: id.clone(),
@@ -850,10 +851,29 @@ async fn the_docker_backend_runs_hardened_containers() {
     let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("roll-sandbox-")).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
+    // Recreate on another reference to this same local image. Keep the actual file,
+    // env and hardening, and never start a replacement for a stopped container.
+    let exec = |cmd: &str| {
+        let out = std::process::Command::new("docker").args(["exec", &name, "sh", "-c", cmd]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    exec("echo kept > /home/roll/marker");
+    let updated = Docker::new(DockerConfig { image: inspect(&name, "{{.Image}}"), ..config }, None);
+    let old = inspect(&name, "{{.Id}}");
+    updated.update_image(&name, &spec, true).await.unwrap();
+    assert_ne!(inspect(&name, "{{.Id}}"), old);
+    assert_eq!(updated.inspect(&name).await.unwrap(), (BackendState::Running, Some(BackendImage { name: updated.image().unwrap().into(), pending: false })));
+    assert_eq!(exec("cat /home/roll/marker"), b"kept\n");
+    let env = inspect(&name, "{{json .Config.Env}}");
+    assert!(env.contains("ROLL_AGENT_TOKEN=rlm_docker_test") && env.contains("ANTHROPIC_API_KEY=sk-ant-x"));
+    assert_eq!(inspect(&name, "{{json .HostConfig.CapDrop}}"), r#"["ALL"]"#);
     d.stop(&name).await.unwrap();
+    d.update_image(&name, &spec, false).await.unwrap();
     assert_eq!(d.status(&name).await.unwrap(), BackendState::Stopped);
     d.start(&name).await.unwrap();
     assert_eq!(d.status(&name).await.unwrap(), BackendState::Running);
+    assert_eq!(exec("cat /home/roll/marker"), b"kept\n");
     d.delete(&name).await.unwrap();
     assert_eq!(d.status(&name).await.unwrap(), BackendState::Gone);
     assert_eq!(d.find(&id).await.unwrap(), None);
@@ -984,7 +1004,7 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     let hour = 3_600_000;
     let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").unwrap().timestamp_millis();
     let look = |status, rates, at| {
-        let o = Observed { status, error: None, plan_limit: None, backend_id: None, unseal: false };
+        let o = Observed { status, image: None, image_target: None, error: None, plan_limit: None, backend_id: None, unseal: false };
         store::observe(db.sql(), "sbx_1", &o, rates, t0 + at).unwrap().unwrap()
     };
     look(SandboxStatus::Running, before, 0);
@@ -1114,12 +1134,16 @@ async fn a_sandbox_leaves_out_only_the_copied_keys_that_dont_resolve() {
 // ── roll's machines ──
 
 const MK: &str = "mk_test_key_never_shown";
+const OLD: &str = "ghcr.io/roll-sh/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const IMAGE: &str = "ghcr.io/roll-sh/agent@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 /// A mock of the machines service: what it holds, and what it was asked.
 #[derive(Default)]
 struct Fleet {
     machines: BTreeMap<String, Value>,
+    warm: Vec<String>,
+    warm_puts: Vec<Value>,
+    fail_warm: bool,
     /// Each machine's env (write-only: never in an answer), as created and changed.
     envs: BTreeMap<String, BTreeMap<String, Value>>,
     /// Create bodies received, in order.
@@ -1240,8 +1264,17 @@ async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(St
     let mut f = f.lock();
     f.calls.push((format!("POST /v1/machines/{id}/{action}"), body.clone()));
     let Some(state) = f.machines.get(&id).map(|m| m["state"].as_str().unwrap_or("").to_string()) else { return err(StatusCode::NOT_FOUND, "not_found") };
+    if action == "image" {
+        let m = f.machines.get_mut(&id).unwrap();
+        if m["image"] == body["image"] {
+            return Json(m.clone()).into_response();
+        }
+        m["image"] = body["image"].clone();
+        m["image_pending"] = json!(true);
+        return (StatusCode::ACCEPTED, Json(m.clone())).into_response();
+    }
     let next = match (action.as_str(), state.as_str()) {
-        ("start", "stopped" | "sleeping") => "running",
+        ("start", "stopped" | "sleeping" | "released") => "running",
         ("stop", "running" | "sleeping") => "stopped",
         ("sleep", "running") => "sleeping",
         ("start" | "stop" | "sleep", _) => return err(StatusCode::CONFLICT, "invalid_state"),
@@ -1257,6 +1290,10 @@ async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(St
         }
     }
     let m = f.machines.get_mut(&id).unwrap();
+    if action == "start" {
+        m.as_object_mut().unwrap().remove("image_pending");
+        m.as_object_mut().unwrap().remove("released");
+    }
     (m["state"], m["desired"]) = (json!(next), json!(next));
     (StatusCode::ACCEPTED, Json(m.clone())).into_response()
 }
@@ -1283,10 +1320,26 @@ async fn m_accounts(State(f): State<F>, h: HeaderMap, method: axum::http::Method
     Json(json!({})).into_response()
 }
 
+async fn m_warm(State(f): State<F>, h: HeaderMap, body: Option<Json<Value>>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    if let Some(Json(body)) = body {
+        f.warm_puts.push(body.clone());
+        if std::mem::take(&mut f.fail_warm) {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "try_again");
+        }
+        f.warm = serde_json::from_value(body["images"].clone()).unwrap();
+    }
+    Json(json!({ "images": f.warm })).into_response()
+}
+
 /// The mock on a free port: its URL and state.
 async fn fleet() -> (String, F) {
     let f: F = Arc::default();
     let router = Router::new()
+        .route("/v1/images/warm", get(m_warm).put(m_warm))
         .route("/v1/machines", get(m_list).post(m_create))
         .route("/v1/machines/{id}", get(m_one).delete(m_delete))
         .route("/v1/machines/{id}/{action}", post(m_action).put(m_move))
@@ -1324,6 +1377,130 @@ async fn machines_world(f: impl FnOnce(&mut SandboxConfig)) -> (World, String, F
     let w = world(f).await;
     let (url, fleet) = (w.mock_url.clone(), w.mock.clone());
     (w, url, fleet)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_sandbox_updates_on_start_but_a_wake_keeps_memory() {
+    let w = world(|_| {}).await;
+    let (id, _, _) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    let base = format!("/v1/code/agents/acme/sandboxes/{id}");
+    for state in ["sleeping", "released", "stopped"] {
+        w.req("POST", &format!("{base}/stop"), None).await;
+        {
+            let mut f = w.mock.lock();
+            let m = f.machines.get_mut(&mid).unwrap();
+            (m["state"], m["desired"]) = (json!(state), json!("sleeping"));
+            if state == "stopped" {
+                m["released"] = json!(true);
+                m["desired"] = json!("stopped");
+            }
+        }
+        let (status, s) = w.req("POST", &format!("{base}/start"), None).await;
+        assert_eq!(status, StatusCode::OK, "{s}");
+        assert_eq!(s["update_available"], true);
+        assert!(w.mock.lock().asked(&mid, "image").is_empty());
+    }
+    let s = w.restart(&id).await;
+    assert_eq!(s["update_available"], false);
+    assert_eq!(s["image_pending"], false);
+    assert_eq!(s["image_failed"], false);
+    let f = w.mock.lock();
+    assert_eq!(f.machines[&mid]["image"], IMAGE);
+    assert_eq!(f.asked(&mid, "image"), [json!({"image": IMAGE})]);
+    let actions: Vec<_> = f.calls.iter().filter(|(call, _)| call.starts_with(&format!("POST /v1/machines/{mid}/"))).map(|(call, _)| call.rsplit('/').next().unwrap()).collect();
+    assert!(actions.ends_with(&["stop", "image", "start"]), "{actions:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updating_a_running_sandbox_keeps_its_machine_and_home() {
+    let w = world(|_| {}).await;
+    let (id, machine, token) = w.running().await;
+    let (mid, original) = w.mock.lock().of(&id);
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    let before = w.until(&id, "update offered", |s| s["update_available"] == true).await;
+    assert!(!before.to_string().contains(OLD));
+    assert!(w.mock.lock().asked(&mid, "image").is_empty());
+    for _ in 0..2 {
+        let (status, s) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/update"), None).await;
+        assert_eq!(status, StatusCode::OK, "{s}");
+        assert_eq!(s["image_pending"], true);
+        assert_eq!((&s["machine"], &s["status"], &s["update_available"]), (&json!(machine), &json!("running"), &json!(false)));
+    }
+    // An older host can keep the request pending through many looks. Only the
+    // host's boot clears it. No second update or new machine is needed.
+    w.mock.lock().machines.get_mut(&mid).unwrap().as_object_mut().unwrap().remove("image_pending");
+    w.until(&id, "booted", |s| s["image_pending"] == false && s["image_failed"] == false).await;
+    {
+        let f = w.mock.lock();
+        assert_eq!(f.creates.len(), 1);
+        assert_eq!(f.asked(&mid, "image"), [json!({"image": IMAGE})]);
+        assert_eq!(f.machines[&mid], original);
+        assert_eq!(f.envs[&mid]["ROLL_AGENT_TOKEN"], token);
+    }
+    // Consent while asleep discards only memory and doesn't wake the machine.
+    w.a.code.db.sql().execute("UPDATE agent_sandboxes SET desired = 'asleep' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "asleep", |s| s["stopped_reason"] == "idle").await;
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    let (status, s) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/update"), None).await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["desired"], "asleep");
+    assert_eq!(s["image_pending"], true);
+    let f = w.mock.lock();
+    assert_eq!(f.machines[&mid]["state"], "sleeping");
+    assert_eq!(f.machines[&mid]["image"], IMAGE);
+    assert!(f.asked(&mid, "start").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_image_pull_keeps_the_old_sandbox_and_offers_retry() {
+    let w = world(|_| {}).await;
+    let (id, _, _) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    let path = format!("/v1/code/agents/acme/sandboxes/{id}/update");
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    let (_, pending) = w.req("POST", &path, None).await;
+    assert_eq!(pending["image_pending"], true);
+    // image_failed: the fleet drops the target and boots the previous image.
+    {
+        let mut f = w.mock.lock();
+        let m = f.machines.get_mut(&mid).unwrap();
+        m.as_object_mut().unwrap().remove("image_pending");
+        m["image"] = json!(OLD);
+    }
+    let s = w.until(&id, "failure", |s| s["image_failed"] == true).await;
+    assert_eq!(s["image_pending"], false);
+    assert_eq!(s["update_available"], true);
+    assert_eq!(s["status"], "running");
+    let (_, retry) = w.req("POST", &path, None).await;
+    assert_eq!(retry["image_pending"], true);
+    assert_eq!(retry["image_failed"], false);
+    assert_eq!(w.mock.lock().asked(&mid, "image").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_warms_the_current_and_previous_sandbox_images() {
+    let (url, fleet) = fleet().await;
+    {
+        let mut f = fleet.lock();
+        f.machines.insert("m_old".into(), json!({"id":"m_old", "metadata":{"roll_sandbox":"sbx_old"}, "image":OLD, "state":"sleeping"}));
+        f.warm.push(OLD.into());
+        f.fail_warm = true;
+    }
+    let a = app_with(|c| c.sandboxes.backend = Some(BackendConfig::Machines(machines_config(&url))));
+    a.code.start_sandboxes();
+    a.code.start_sandboxes();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fleet.lock().warm != [IMAGE, OLD] {
+        assert!(Instant::now() < deadline, "the image was never warmed");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let want = json!({"images":[IMAGE, OLD]});
+    assert_eq!(fleet.lock().warm_puts, [want.clone(), want]);
+    fleet.lock().machines.clear();
+    machines_client(&url).warm_images().await.unwrap();
+    assert_eq!(fleet.lock().warm, [IMAGE]);
 }
 
 /// A sandbox on roll's machines: created from the pinned image with its home, tier and roll's id,
@@ -1424,7 +1601,10 @@ async fn a_machines_start_sends_only_the_changed_env() {
     assert_eq!(env("DATABASE_URL").as_deref(), Some("postgres://dev-only"));
 
     *secrets.rotated.lock() = Some("postgres://rotated".into());
-    w.restart(&id).await;
+    fleet.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    let (status, pending) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/update"), None).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    w.until(&id, "updated with fresh secrets", |s| s["image_pending"] == false && s["status"] == "running").await;
     let starts = fleet.lock().asked(&mid, "start");
     assert_eq!(starts.last().unwrap(), &json!({ "env_change": { "set": { "DATABASE_URL": "postgres://rotated" }, "unset": [] } }));
     assert_eq!(env("DATABASE_URL").as_deref(), Some("postgres://rotated"));
@@ -1485,11 +1665,12 @@ async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
     assert_eq!(b.create(&spec).await.unwrap(), id, "found again, not made twice");
     assert_eq!(fleet.lock().creates.len(), 1);
     b.sleep(&id).await.unwrap();
-    assert_eq!(b.status(&id).await.unwrap(), BackendState::Stopped);
+    assert_eq!(b.status(&id).await.unwrap(), BackendState::Sleeping);
     let change = EnvChange { set: [("DATABASE_URL".to_string(), "postgres://x".to_string())].into(), unset: vec![] };
     assert!(b.start_with(&id, &spec, &change).await.unwrap());
     let actions: Vec<String> = fleet.lock().calls.iter().filter(|(c, _)| c.starts_with("POST /v1/machines/m_")).map(|(c, _)| c.rsplit('/').next().unwrap().to_string()).collect();
     assert_eq!(actions, ["sleep", "start"]);
+    assert_eq!(b.update_image(&id, &spec, true).await.unwrap(), BackendImage { name: IMAGE.into(), pending: false });
     assert_eq!(fleet.lock().envs[&id]["DATABASE_URL"], "postgres://x");
     // A start that doesn't apply (it runs) is worth trying again, not a failure.
     assert!(matches!(b.start(&id).await, Err(BackendError::Transient(_))));
