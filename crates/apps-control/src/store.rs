@@ -3106,8 +3106,8 @@ impl Store {
 
     /// [`Store::put_environment`]; with `cap`, a new one is a template preview: counted against
     /// the project's cap and the node's (every project's) in the same write (refused past
-    /// either), and marked made for the previews
-    /// that link it when `cap.mark` ([`crate::template_previews::MADE`], its `created_at`).
+    /// either), and marked made for the previews that link it when `cap.mark`
+    /// ([`crate::template_previews::MADE`], its `created_at`).
     #[allow(clippy::too_many_arguments)]
     pub fn put_environment_capped(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>, cap: Option<&PreviewCap>) -> Result<EnvRow> {
         let now = self.now()?;
