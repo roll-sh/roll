@@ -4421,7 +4421,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "admin (a standing credential that deploys); `path` redacted without reveal"
+        "x-roll-action": "admin (a standing credential that deploys)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/instances/{name}/restart": {
