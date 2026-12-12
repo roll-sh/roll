@@ -61,6 +61,14 @@ pub trait FillRows: Send {
         Ok(n)
     }
 
+    /// Whether `fill_count` may follow `fill_lazy` on this source: a reader of column blocks
+    /// that starts counting part way (`parscan::Reader::can_count`). A store `Scan` and what hands
+    /// its count on to one; not a source that keeps rows of its own between fills (`DisplacedFill`:
+    /// its default `fill_count` would fill again over rows it holds from the lazy fills).
+    fn counts_after_lazy(&self) -> bool {
+        false
+    }
+
     /// `fill` for a reader that reads the rows' values but no key (a scan's batch decoding
     /// columns, `parscan::Pre::keyless`): the same rows, some of them without their keys (`RowBatch::
     /// push_value`). A store `Scan` leaves a row block's keys unmade (`Scan::fill_values`); every
@@ -149,6 +157,10 @@ impl FillRows for super::Scan {
         true
     }
 
+    fn counts_after_lazy(&self) -> bool {
+        true
+    }
+
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> crate::error::Result<()> {
         self.fill_batch_lazy(b, max, None, lazy)
     }
@@ -177,6 +189,10 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 
     fn lazy(&self) -> bool {
         self.0.lazy()
+    }
+
+    fn counts_after_lazy(&self) -> bool {
+        self.0.counts_after_lazy()
     }
 
     fn keyed(&self) -> bool {

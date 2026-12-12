@@ -50,6 +50,10 @@ const SPILL_DIR: &str = "spill";
 /// Spilled runs linked into their commits as they were (`Store::link_run`; tests check).
 pub static LINKED_RUNS: AtomicU64 = AtomicU64::new(0);
 
+/// Rows bare counts over scans with column blocks among their sources counted
+/// (`Scan::fill_count_cols`; tests check which path ran).
+pub static COUNT_COLS: AtomicU64 = AtomicU64::new(0);
+
 /// The table a key is of, for `Store::untouched`: its first 4 bytes, a range deletion's
 /// marker's those of the range's start.
 fn key_table(k: &[u8]) -> u32 {
@@ -5640,13 +5644,16 @@ impl Scan {
     /// row block (a table's, or an index's with derived values) whose every entry is in the range and before every other source's head, the
     /// block's rows after it are counted where they lie (`sst::Block::run_count`: no key made);
     /// any other row goes `fill_batch`'s way into `scratch` (up to `COUNT_SOME` at a time),
-    /// counted there.
+    /// counted there. A scan with column blocks among its sources: `fill_count_cols`.
     pub fn fill_count(&mut self, scratch: &mut batch::RowBatch, max: usize) -> Result<usize> {
         const COUNT_SOME: usize = 256;
         scratch.clear();
-        if self.rows.is_some() || self.merge.cols || !self.rdels.is_empty() {
+        if self.rows.is_some() || !self.rdels.is_empty() {
             self.fill_batch(scratch, max)?;
             return Ok(scratch.len());
+        }
+        if self.merge.cols {
+            return self.fill_count_cols(scratch, max);
         }
         let mut n = 0;
         while n < max {
@@ -5673,6 +5680,46 @@ impl Scan {
             n += scratch.len();
             scratch.clear();
         }
+        Ok(n)
+    }
+
+    /// `fill_count` of a scan with column blocks among its sources (storage format 5): its heads
+    /// found as `fill_batch_lazy` finds them (`position::<true>`: no row made for a column block's
+    /// entry), a block's rows after its head counted from its entries (`sst::Block::run_count`: a
+    /// column block keeps a row block's entries, restarts and trailer, and holds no deletion and
+    /// no value stored out of line), any other row filled with the column blocks' rows left
+    /// unmade (`fill_batch_lazy` into rows dropped unmade) and counted. (`fill_count`'s copy, so
+    /// format 4's keeps its form; a fix to one is a fix to both.)
+    #[cold]
+    #[inline(never)]
+    fn fill_count_cols(&mut self, scratch: &mut batch::RowBatch, max: usize) -> Result<usize> {
+        const COUNT_SOME: usize = 256;
+        let mut unmade = batch::LazyRows::default();
+        let mut n = 0;
+        while n < max {
+            let Some(i) = self.position::<true>()? else { break };
+            let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
+            if let Cursor::Level { block: Some(b), pos, end, whole, .. } = &mut self.merge.sources[i]
+                && (*whole || end.is_empty())
+                && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
+            {
+                let d = self.decided.get_or_insert_with(Vec::new);
+                n += 1 + b.run_count(pos, self.ts, max - n - 1, d, &mut self.decided_ts);
+                continue;
+            }
+            // (Left at the head for the fill's own `position`, as `fill_count`'s.)
+            if let Some(d) = &mut self.decided {
+                d.clear();
+            }
+            unmade.clear();
+            self.fill_batch_in::<true>(scratch, (max - n).min(COUNT_SOME), None, Some(&mut unmade))?;
+            if scratch.is_empty() {
+                break;
+            }
+            n += scratch.len();
+            scratch.clear();
+        }
+        COUNT_COLS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
     }
 
@@ -9670,6 +9717,78 @@ mod tests {
         check("compacted again", s.visible_ts());
         assert!(passed_some, "rows were passed over by key columns");
         assert!(skipped_some, "blocks without a wanted key were sought past");
+    }
+
+    /// A bare count over a table's column blocks (storage format 5, `Scan::fill_count_cols`)
+    /// counts the rows a plain scan reads: the blocks' rows after each head counted from their
+    /// entries (`Block::run_count`), none made. With the column blocks alone, with newer
+    /// versions and deletions in the memtable and in an L0 file over them, at a snapshot before
+    /// those, with several versions of a key kept in the blocks (a pinned snapshot), over the
+    /// whole table and a range cut inside blocks, in fills of every size.
+    #[test]
+    fn column_blocks_count_their_rows() {
+        use crate::types::Value;
+        use std::sync::atomic::Ordering;
+        let key = |i: u32| {
+            let mut k = vec![0, 0, 0, 9, 0, 0, 0, 0];
+            k.extend_from_slice(&(i as u64 * 3).to_be_bytes());
+            k
+        };
+        let row = |i: u32, g: u32| {
+            let vals = vec![Value::Int4(i as i32), Value::Text(format!("row {i} {g}").into()), Value::Int8(i as i64 * 7 + g as i64)];
+            let mut b = vec![row::ROW_HEADER];
+            sst::put_varint(&mut b, 100 + g as u64);
+            b.extend(row::encode_row(&vals));
+            Bytes::from(b)
+        };
+        let n = 6000u32;
+        let dir = tempfile::tempdir().unwrap();
+        let o = StoreOptions { memtable_bytes: 256 << 10, sync: false, background: false, target_file_bytes: 1 << 20, colblocks: true, ..Default::default() };
+        let s = Store::open(dir.path(), o).unwrap();
+        for c in (0..n).collect::<Vec<_>>().chunks(500) {
+            s.commit(c.iter().map(|&i| (key(i), Some(row(i, 0)))).collect(), |_| Ok(())).unwrap();
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let ranges = [(key(0), key(n)), (key(17), key(n - 23))];
+        let check = |what: &str, ts: u64| {
+            for (lo, hi) in &ranges {
+                let want = s.scan(lo, hi, ts).count();
+                for max in [1usize, 7, 256, 4096] {
+                    let mut sc = s.scan(lo, hi, ts);
+                    let mut scratch = batch::RowBatch::default();
+                    let mut got = 0;
+                    loop {
+                        let k = sc.fill_count(&mut scratch, max).unwrap();
+                        assert!(k <= max && scratch.is_empty(), "{what}: a fill of {max} gave {k}");
+                        if k == 0 {
+                            break;
+                        }
+                        got += k;
+                    }
+                    assert_eq!(got, want, "{what}: rows counted in fills of {max}, {lo:?}..{hi:?}");
+                }
+            }
+        };
+        let (cols, run) = (COUNT_COLS.load(Ordering::Relaxed), sst::COUNT_RUN.load(Ordering::Relaxed));
+        let t0 = s.visible_ts();
+        check("column blocks alone", t0);
+        assert!(sst::COUNT_RUN.load(Ordering::Relaxed) > run, "no column block's rows counted in a run");
+        let pin = s.pin(t0);
+        s.commit((0..n).filter(|i| i % 7 == 3).map(|i| (key(i), Some(row(i, 1)))).collect(), |_| Ok(())).unwrap();
+        s.commit((0..n).filter(|i| i % 11 == 5).map(|i| (key(i), None)).collect(), |_| Ok(())).unwrap();
+        check("a memtable over them", s.visible_ts());
+        check("a memtable over them, the snapshot before", t0);
+        s.flush_memtables().unwrap();
+        check("an L0 file over them", s.visible_ts());
+        check("an L0 file over them, the snapshot before", t0);
+        s.compact().unwrap();
+        check("several versions in the blocks", s.visible_ts());
+        check("several versions in the blocks, the snapshot before", t0);
+        drop(pin);
+        s.compact().unwrap();
+        check("compacted again", s.visible_ts());
+        assert!(COUNT_COLS.load(Ordering::Relaxed) > cols, "no count went the column blocks' way");
     }
 
     /// A store made with column blocks (format 5) reads every row as a store without them
