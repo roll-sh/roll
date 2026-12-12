@@ -187,6 +187,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::bots::api::routes())
         .merge(crate::chatops::api::routes())
         .merge(crate::inbox::routes())
+        .merge(crate::mine::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
         // The webhook route sets its own limit.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))

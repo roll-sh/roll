@@ -78,6 +78,7 @@ pub mod pprof;
 pub mod profiles;
 pub mod public;
 pub mod preview_gate;
+pub mod preview_seed;
 pub mod push;
 pub mod resp_cache;
 pub mod rotate;
@@ -2832,6 +2833,7 @@ impl Apps {
                 self.check_states_of(&r.service, &r.name, &r.checks)
             },
             checks: r.checks.clone(),
+            preview_seed: self.preview_seed_of(&r).await,
             heartbeat_states: self.heartbeat_states_of(&r.service, &r.name, &r.heartbeats).await,
             heartbeats: r.heartbeats.clone(),
             split: r.split.clone(),
@@ -4101,6 +4103,9 @@ impl Apps {
         self.drop_check_failures(service, Some(env)).await;
         let (sid, e) = (service.to_string(), env.to_string());
         self.audited(audit, move |s| s.delete_environment(&sid, &e)).await?;
+        // Its seed's record: a seed still running finds it gone and writes nothing back.
+        let key = crate::preview_seed::seed_key(service, env, row.created_at);
+        let _ = self.db(move |s| s.take_state(&key)).await;
         // Its peer after the row (a check in flight finishes first; none starts again).
         self.drop_peer(service, env).await;
         self.hosts_changed();

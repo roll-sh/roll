@@ -34,6 +34,12 @@ const SLEEP: &str = "template_preview_sleep:";
 /// for the owner when asked elsewhere: `preview_drop:`.
 pub(crate) const SEEDED: &str = "preview_seeded:";
 const DROP: &str = "preview_drop:";
+/// `preview_reset:<service>/<env>`: a template preview a data reset empties (`Apps::reset_preview_data`),
+/// kept for its owner when the reset ran on another node's.
+const RESET: &str = "preview_reset:";
+
+/// The audit's why for a template preview a data reset deleted.
+const RESET_WHY: &str = "its preview's data was reset: made again empty";
 
 /// The refusal past a project's cap of template previews.
 pub(crate) fn template_cap_refusal(open: usize, cap: usize) -> Error {
@@ -87,9 +93,15 @@ impl Apps {
 
     /// A seeded preview environment deleted (its trust dropped), after any restore into it ends.
     pub(crate) async fn drop_seeded_env(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        self.drop_preview_env(service, env, "seeded while its preview was the repo's own code; it isn't any more").await
+    }
+
+    /// A template's preview environment deleted (instances, then the volume: the delete's own
+    /// order), after any restore into it ends.
+    async fn drop_preview_env(self: &Arc<Self>, service: &str, env: &str, why: &str) -> Result<()> {
         let lock = self.seed_lock(service, env);
         let _held = lock.lock().await;
-        let audit = Audit::service("environment.removed", service, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" }));
+        let audit = Audit::service("environment.removed", service, env, None, json!({ "why": why }));
         // (Boxed: a delete's future inside its callers' would be past the compiler's depth.)
         let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
         match gone.await {
@@ -259,6 +271,11 @@ impl Apps {
         match work {
             KICK => self.kick(service, env),
             SLEEP => self.live(service, env).sleep().await,
+            RESET => {
+                if let Err(err) = self.drop_preview_env(service, env, RESET_WHY).await {
+                    tracing::warn!(service, env, error = %err, "apps: a template preview a data reset empties couldn't be deleted");
+                }
+            }
             _ => {
                 if let Err(err) = self.drop_seeded_env(service, env).await {
                     tracing::warn!(service, env, error = %err, "apps: a seeded preview environment of an untrusted preview couldn't be deleted");
@@ -313,6 +330,45 @@ impl Apps {
         }
     }
 
+    /// A preview's data reset ([`Apps::reset_preview_data`]): each template preview `env` of
+    /// `svc` links (a template's ephemeral environment of its name) deleted, its volume with it
+    /// behind the delete's own instance teardown, then made again as a new preview's are
+    /// ([`Apps::template_previews`]: an empty volume, new sealed passwords, deployed). The names
+    /// emptied, and what couldn't be made again, a line each. One whose owner is another node is
+    /// deleted there (its pass, 10 s): a 409 until then, and asking again finishes it.
+    pub(crate) async fn empty_template_previews(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<(Vec<String>, Vec<String>)> {
+        if svc.template.is_some() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (mut emptied, mut elsewhere) = (Vec::new(), Vec::new());
+        for (t, _) in self.linked_templates(svc).await? {
+            let (tid, e) = (t.id.clone(), env.name.clone());
+            if !self.db(move |s| Ok(s.environment(&tid, &e).is_ok_and(|r| r.ephemeral))).await? {
+                continue;
+            }
+            match self.owns(&t.id) {
+                true => {
+                    let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_preview_env(&t.id, &env.name, RESET_WHY));
+                    drop.await?;
+                    emptied.push(t.name);
+                }
+                false => {
+                    let k = format!("{RESET}{}/{}", t.id, env.name);
+                    self.db(move |s| s.set_state(&k, "")).await?;
+                    elsewhere.push(t.name);
+                }
+            }
+        }
+        if !elsewhere.is_empty() {
+            return Err(Error::Conflict(format!("{} of {}: being emptied on its owner; ask again in a few seconds", elsewhere.join(", "), env.name)));
+        }
+        let said = match emptied.is_empty() {
+            true => Vec::new(),
+            false => self.template_previews(svc, env).await,
+        };
+        Ok((emptied, said))
+    }
+
     /// A preview environment put to sleep: the template previews it links of its name too (a
     /// private caller wakes them again).
     pub(crate) async fn sleep_template_previews(self: &Arc<Self>, svc: &ServiceRow, env: &str) {
@@ -356,7 +412,7 @@ impl Apps {
     /// pass every 10 s.
     /// Also the work kept for this node as the owner ([`KICK`], [`SLEEP`]).
     pub(crate) async fn template_previews_pass(self: &Arc<Self>) {
-        for work in [KICK, SLEEP, DROP] {
+        for work in [KICK, SLEEP, DROP, RESET] {
             let Ok(rows) = self.db(move |s| s.states_from(work)).await else { continue };
             for (k, _) in rows {
                 let Some((service, env)) = k.strip_prefix(work).and_then(|r| r.split_once('/')) else { continue };
