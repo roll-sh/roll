@@ -3948,6 +3948,9 @@ impl ScanNode {
         }
         if let Some(k) = &mut self.kills {
             k.passed(&prefix);
+            // (The run's other rows come out too: each a row the marks' count of entries walked
+            // stands against, as `passed` counts its first.)
+            k.rows_read(run.len() as u64 - 1);
         }
         self.run = run.into();
         Ok(self.run.pop_front())
@@ -4208,6 +4211,8 @@ impl ScanNode {
         }
         if let Some(k) = &mut self.kills {
             k.passed(&prefix);
+            // (The run's other rows come out too: `next_raw`'s.)
+            k.rows_read(run.len().saturating_sub(1) as u64);
         }
         self.run = run.into();
         self.one = self.run.pop_front();
@@ -4447,6 +4452,8 @@ impl ScanNode {
         }
         if let Some(k) = &mut self.kills {
             k.passed(&prefix);
+            // (The run's other rows come out too: `next_raw`'s.)
+            k.rows_read(run.len().saturating_sub(1) as u64);
         }
         self.run = run.into();
         self.one = self.run.pop_front();
