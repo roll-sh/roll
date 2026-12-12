@@ -8060,9 +8060,10 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     let live_spec = w.fake.spec(&live_name).unwrap();
     assert_eq!((live_spec.network.as_deref(), live_spec.aliases.first().map(String::as_str)), (Some(closed.as_str()), Some("web")));
     assert!(!spec.vars.iter().any(|(k, _)| k == "ROLL_PREVIEW_KEY" || k == "HTTPS_PROXY"), "{:?}", spec.vars);
-    // A relay on its network for the link it overrides only; the preview has both.
-    let relays = |vars: &[(String, String)]| apps_control::runtime::links::ports(vars).into_iter().collect::<Vec<_>>();
-    assert_eq!((relays(&spec.vars), relays(&live_spec.vars)), (vec![55432], vec![6380, 55432]));
+    // Of the two links' relays, its network gets the one it overrides only (roll's own stay); the
+    // preview has both.
+    let relay = |vars: &[(String, String)], port: u16| apps_control::runtime::links::ports(vars).contains(&port);
+    assert_eq!((relay(&spec.vars, 55432), relay(&spec.vars, 6380), relay(&live_spec.vars, 55432), relay(&live_spec.vars, 6380)), (true, false, true, true));
     // No traffic: the environment still serves its own deployment on its own values.
     let (_, live) = visit(&w, &h, "/").await;
     assert_eq!((&live["deployment"], &live["vars"]["DATABASE_URL"]), (&d["id"], &json!("postgres://app:pw@roll-link-55432:55432/main")), "{live}");
