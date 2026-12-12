@@ -558,8 +558,8 @@ async fn a_public_key_is_sealed_to_the_asker_and_moves_with_the_gateway() {
     assert!(browser.open(gateway_limits::ENDPOINT_ID, &issued.sealed).is_err(), "never as an endpoint's key");
     let key = browser.open_with(gateway::PUBLIC_KEY_CONTEXT, &issued.sealed).expect("the asker opens it");
     let hash = {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(key.expose().as_bytes()))
+        use roll_crypto::sha2::Digest;
+        hex::encode(roll_crypto::sha2::Sha256::digest(key.expose().as_bytes()))
     };
     assert_eq!(issued.key_hash.as_deref(), Some(hash.as_str()));
     assert!(key.expose().starts_with("rgk_") && key.expose().len() == 62, "260 random bits and a checksum");

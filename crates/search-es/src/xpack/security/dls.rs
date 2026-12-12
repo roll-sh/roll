@@ -293,9 +293,9 @@ impl ReadSecurity {
     /// them, hex): an answer whose lookups were authorized for one reader is never another's,
     /// nor this one's once its roles change.
     pub fn cache_identity(&self) -> String {
-        use sha2::Digest as _;
+        use roll_crypto::sha2::Digest as _;
         let e = &self.0.eff;
-        let digest = sha2::Sha256::digest(format!("{:?}|{:?}|{:?}|{:?}", self.0.principal, e.own, e.limited_by, e.also).as_bytes());
+        let digest = roll_crypto::sha2::Sha256::digest(format!("{:?}|{:?}|{:?}|{:?}", self.0.principal, e.own, e.limited_by, e.also).as_bytes());
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 

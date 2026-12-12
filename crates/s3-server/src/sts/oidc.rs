@@ -101,7 +101,7 @@ impl Key {
     }
 
     fn verify(&self, alg: Alg, msg: &[u8], sig: &[u8]) -> bool {
-        use ring::signature;
+        use roll_crypto::ring::signature;
         match (self, alg) {
             (Key::Rsa { n, e, .. }, Alg::Rs256) => signature::RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }.verify(&signature::RSA_PKCS1_2048_8192_SHA256, msg, sig).is_ok(),
             (Key::P256 { point, .. }, Alg::Es256) => signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point).verify(msg, sig).is_ok(),
@@ -413,8 +413,8 @@ fn aws_tags(jwt: &Jwt) -> Result<s3_store::sts::SessionTags, OidcError> {
 mod tests {
     use super::*;
     use base64::Engine;
-    use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use roll_crypto::ring::rand::SystemRandom;
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
     struct Fake(Mutex<HashMap<String, Vec<u8>>>, std::sync::atomic::AtomicUsize);
 

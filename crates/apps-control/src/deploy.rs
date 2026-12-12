@@ -2250,7 +2250,7 @@ impl Apps {
         let commit = build_env.iter().position(|(k, _)| k == "ROLL_GIT_COMMIT").map(|i| build_env.remove(i));
         build_env.sort();
         let env_hash = {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             let mut h = Sha256::new();
             for (k, v) in &build_env {
                 h.update(k.as_bytes());
@@ -2348,7 +2348,7 @@ impl Apps {
                 tokio::fs::copy(&own_ignore, dir.join("Dockerfile.isolated.dockerignore")).await?;
             }
             let layers = {
-                use sha2::{Digest, Sha256};
+                use roll_crypto::sha2::{Digest, Sha256};
                 Sha256::digest(format!("layers:{cache_ns}")).iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
             };
             (copy.to_string_lossy().into_owned(), log.redacting(&cache_ns), Some(layers))
@@ -2497,7 +2497,7 @@ impl Apps {
             && let Some(digest) = self.deps.runtime.image_id(&image).await
             && let Ok(dockerfile) = std::fs::read(job.context.join(&job.dockerfile)).or_else(|_| std::fs::read(&job.dockerfile))
         {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             let built = crate::provenance::Built {
                 image: &image,
                 digest: &digest,
@@ -4520,8 +4520,8 @@ pub(crate) struct Serving {
 }
 
 fn ca_digest(pem: &str) -> String {
-    use sha2::Digest;
-    hex::encode(&sha2::Sha256::digest(pem.as_bytes())[..12])
+    use roll_crypto::sha2::Digest;
+    hex::encode(&roll_crypto::sha2::Sha256::digest(pem.as_bytes())[..12])
 }
 
 /// The host's roots (the instance's own may be older or missing) and the interception CA.
@@ -4735,7 +4735,7 @@ mod skip_tests {
 /// web service and a worker of one repository share a build; the environment's name
 /// (`ROLL_ENVIRONMENT`) is in, so a preview's build is never production's.
 async fn build_key(job: &BuildJob, dockerfile: &str, builder: &str) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let context = job.context.clone();
     let mut h = tokio::task::spawn_blocking(move || -> anyhow::Result<Sha256> {
         let mut h = Sha256::new();

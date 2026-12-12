@@ -1063,8 +1063,8 @@ impl Lease {
 /// see one node whichever host serves them.
 pub fn stable_node_id(cluster: &str) -> String {
     use base64::Engine;
-    use sha2::Digest;
-    let h = sha2::Sha256::new().chain_update(b"roll-search-node\0").chain_update(cluster.as_bytes()).finalize();
+    use roll_crypto::sha2::Digest;
+    let h = roll_crypto::sha2::Sha256::new().chain_update(b"roll-search-node\0").chain_update(cluster.as_bytes()).finalize();
     let mut b: [u8; 16] = h[..16].try_into().expect("32-byte digest");
     // A version-4 UUID's layout, like Elasticsearch's `UUIDs.randomBase64UUID`.
     b[6] = (b[6] & 0x0f) | 0x40;

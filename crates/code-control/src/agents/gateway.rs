@@ -831,8 +831,8 @@ impl Code {
 
 /// A key's SHA-256, hex, as the gateway stores it (`model_gateway::store::key_hash`).
 pub(crate) fn model_hash(key: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(key.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes()))
 }
 
 /// `POST …/gateway/move GatewayMove` → [`GatewayMoved`]: the gateway runs on `to` from now on,

@@ -6,7 +6,7 @@
 //! URL, a token or a value: a repository never chooses where a token goes.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_sql::{Conn, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub(crate) const SCHEMA: &str = r#"

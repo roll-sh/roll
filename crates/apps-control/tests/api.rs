@@ -2437,7 +2437,7 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
     assert_eq!(body["cookie"], "theme=dark", "the app never sees the token");
     // An automation's bypass (CI's end-to-end tests): its header lets a request in, no cookie.
     let bypass = "ci-bypass-secret-0123456789";
-    let sha = { use sha2::Digest; sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let sha = { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let (st, _) = call(&w.api, "PUT", &base, Some(json!({"access": {"token": token, "bypass_sha256": sha}}))).await;
     assert_eq!(st, StatusCode::OK);
     let with = |v: &str| {
@@ -2453,7 +2453,7 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
     // only: its exact path with its token, any method, no cookie, the token out of the query the
     // app sees.
     let hook = "whsec-preview-0123456789";
-    let hsha = { use sha2::Digest; sha2::Sha256::digest(hook.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let hsha = { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(hook.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let webhooks = |path: &str| json!({"ephemeral": true, "access": {"token": token, "webhooks": [{"path": path, "token_sha256": hsha}]}});
     assert_eq!(call(&w.api, "PUT", &base, Some(webhooks("/hooks/stripe"))).await.0, StatusCode::BAD_REQUEST, "a pv- environment's only");
     let pv = format!("/v1/apps/services/{id}/environments/pv-7");
@@ -4376,7 +4376,7 @@ async fn a_password_lets_visitors_in() {
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"access": {"password": "short"}}))).await.0, StatusCode::BAD_REQUEST);
     let (st, env) = call(&w.api, "PUT", &base, Some(json!({"access": {"password": "correct horse"}}))).await;
     assert_eq!((st, env["private"].as_bool(), env["password"].as_bool()), (StatusCode::OK, Some(true), Some(true)), "{env}");
-    assert!(!env.to_string().contains("argon2"), "never returned: {env}");
+    assert!(!env.to_string().contains("argon2") && !env.to_string().contains("pbkdf2"), "never returned: {env}");
     let h = host(&env["url"]);
     let send = |method: &'static str, path: &'static str, cookie: Option<String>, body: Option<String>, ip: &'static str| {
         let mut r = Request::builder().method(method).uri(path).header("host", h.clone());
@@ -4684,7 +4684,7 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!(as_person("POST", format!("{envs}/pv-someone/deploys"), json!({})).await, StatusCode::NOT_FOUND);
     let pv = format!("/v1/apps/services/{}/environments/pv-1", svc["id"].as_str().unwrap());
     let bypass = "ci-bypass-secret-0123456789";
-    let sha = { use sha2::Digest; sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let sha = { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let (_, e) = call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true, "access": {"signed_in": false, "token": "visitor-token-0123456789abc", "bypass_sha256": sha}}))).await;
     let h = host(&e["url"]);
     let send = |name: &str, secret: Option<&str>, body: Vec<u8>| {
@@ -4813,7 +4813,7 @@ async fn a_private_previews_services_reach_each_other() {
         }
     }
     w.apps.set_visitor_sign_in(Arc::new(Start));
-    let sha = |v: &str| { use sha2::Digest; sha2::Sha256::digest(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let sha = |v: &str| { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let (token, key) = ("visitor-token-0123456789abc", "rpk_0123456789abcdef0123");
     let as_operator = |path: String, body: Value, person: bool| {
         let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
@@ -5145,7 +5145,7 @@ async fn a_domains_records_are_written_with_the_customers_token() {
 /// deleted when the CNAME then fails. Every call that reached a provider is in the audit trail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     struct Keys;
     #[async_trait]
     impl apps_control::integrations::SecretSource for Keys {
@@ -6305,7 +6305,7 @@ async fn sse_chunk(body: &mut Body) -> String {
 /// with the `audit` source the audit trail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_log_drain_gets_the_runtime_output_signed() {
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let w = world().await;
     let got: Arc<parking_lot::Mutex<Vec<(axum::http::HeaderMap, bytes::Bytes)>>> = Default::default();
     let vendor: Arc<parking_lot::Mutex<Vec<(axum::http::HeaderMap, bytes::Bytes)>>> = Default::default();
@@ -6366,7 +6366,7 @@ async fn a_log_drain_gets_the_runtime_output_signed() {
     let line = lines.iter().find(|l| l["text"].as_str().is_some_and(|t| t.contains("listening on"))).unwrap_or_else(|| panic!("{lines:?}"));
     assert_eq!((line["service_name"].as_str(), line["environment"].as_str()), (Some("api"), Some("production")));
     let (h, b) = got.lock()[0].clone();
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(h["x-roll-timestamp"].as_bytes());
     mac.update(b".");
     mac.update(&b);
@@ -7354,7 +7354,7 @@ async fn on_call_targets_open_and_close_incidents() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_deploy_is_sent_to_the_projects_targets_signed_and_retried() {
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let w = world().await;
     // A receiver that answers 200, and one that keeps failing.
     let got: Arc<parking_lot::Mutex<Vec<(axum::http::HeaderMap, Value)>>> = Default::default();
@@ -7435,7 +7435,7 @@ async fn a_failed_deploy_is_sent_to_the_projects_targets_signed_and_retried() {
     assert!(body["text"].as_str().unwrap().contains("health check"), "{body}");
     // Signed: HMAC-SHA256 of "<timestamp>.<body>" with the target's secret.
     let raw = serde_json::to_vec(&body).unwrap();
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(h["x-roll-timestamp"].as_bytes());
     mac.update(b".");
     mac.update(&raw);
@@ -10594,8 +10594,8 @@ async fn firewall_rules_decide_in_order() {
     let html = String::from_utf8(page.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     let seed = html.split("const seed=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| panic!("{html}")).to_string();
     assert!(html.contains("\"/shop?x=1\""), "it goes back where it was asked: {html}");
-    use sha2::Digest;
-    let ok = |n: &u64| sha2::Sha256::digest(format!("{seed}:{n}").as_bytes()).iter().take(3).fold((0u32, true), |(z, go), b| if !go { (z, false) } else if *b == 0 { (z + 8, true) } else { (z + b.leading_zeros(), false) }).0 >= apps_control::challenge::BITS;
+    use roll_crypto::sha2::Digest;
+    let ok = |n: &u64| roll_crypto::sha2::Sha256::digest(format!("{seed}:{n}").as_bytes()).iter().take(3).fold((0u32, true), |(z, go), b| if !go { (z, false) } else if *b == 0 { (z + 8, true) } else { (z + b.leading_zeros(), false) }).0 >= apps_control::challenge::BITS;
     let nonce = (0u64..).find(ok).unwrap();
     let answer = |nonce: u64| Request::builder().method("POST").uri(apps_control::challenge::PATH).header("host", h.as_str()).header("content-type", "application/x-www-form-urlencoded").body(Body::from(format!("seed={seed}&nonce={nonce}"))).unwrap();
     assert_eq!(w.public.clone().oneshot(answer(nonce + 1)).await.unwrap().status(), StatusCode::FORBIDDEN, "a wrong answer");
@@ -11688,10 +11688,10 @@ async fn a_trees_edge_settings_only_tighten_its_environment() {
 /// pointer's sha256 and size, and built in the pointer's place; without it, the pointer stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_git_url_services_lfs_objects_are_built_in_place() {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let w = world().await;
     let asset = "binary model weights";
-    let oid = hex::encode(sha2::Sha256::digest(asset.as_bytes()));
+    let oid = hex::encode(roll_crypto::sha2::Sha256::digest(asset.as_bytes()));
     let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", asset.len());
     let git = Arc::new(GitHost::default());
     git.commit(&[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "x"), ("model.bin", &pointer)]);
@@ -13476,13 +13476,13 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         type Error = Unsigned;
         async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, mut data: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
             use russh::keys::signature::Signer as _;
-            use sha2::Digest as _;
+            use roll_crypto::sha2::Digest as _;
             let string = |out: &mut Vec<u8>, b: &[u8]| {
                 out.extend_from_slice(&(b.len() as u32).to_be_bytes());
                 out.extend_from_slice(b);
             };
             let trailer = [[self.1].as_slice(), &7u32.to_be_bytes()].concat();
-            let signed = [sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &sha2::Sha256::digest(&data)].concat();
+            let signed = [roll_crypto::sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &roll_crypto::sha2::Sha256::digest(&data)].concat();
             let sig: russh::keys::ssh_key::Signature = self.0.try_sign(&signed).map_err(|_| Unsigned)?;
             let mut blob = Vec::new();
             string(&mut blob, b"sk-ssh-ed25519@openssh.com");

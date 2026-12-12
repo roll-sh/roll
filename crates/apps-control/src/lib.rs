@@ -120,7 +120,7 @@ use model::*;
 use parking_lot::Mutex;
 use runtime::{Builder, Runtime};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2598,8 +2598,8 @@ impl Apps {
         }
         let (sid, e) = (svc.id.clone(), env.to_string());
         let vars = self.db(move |s| s.variables(&sid, &e)).await.unwrap_or_default();
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
+        use roll_crypto::sha2::Digest;
+        let mut h = roll_crypto::sha2::Sha256::new();
         h.update(own.unwrap_or_default());
         for (name, maker) in &makers {
             let Some(r) = vars.get(name) else { continue };
@@ -3362,7 +3362,7 @@ impl Apps {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(Error::BadRequest("access.signed_in is a boolean".into())),
                 };
-                // A password visitors type (Vercel's password protection): its argon2id hash only.
+                // A password visitors type (Vercel's password protection): its hash only (argon2id; PBKDF2 in a FIPS build).
                 let password = match a.get("password") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(p.as_str()),

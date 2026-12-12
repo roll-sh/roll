@@ -947,8 +947,8 @@ fn send_error(e: &reqwest::Error) -> String {
 
 /// `sha256=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`, as roll code signs its webhooks.
 pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
-    use hmac::Mac;
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    use roll_crypto::hmac::Mac;
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);
@@ -1162,8 +1162,8 @@ mod tests {
         assert_eq!((wait_ms(base, 1), wait_ms(base, 2), wait_ms(base, 20)), (30_000, 90_000, MAX_WAIT_MS));
         // The format roll code's receivers check.
         assert_eq!(signature("s", 1, b"{}"), format!("sha256={}", {
-            use hmac::Mac;
-            let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"s").unwrap();
+            use roll_crypto::hmac::Mac;
+            let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(b"s").unwrap();
             m.update(b"1.{}");
             hex::encode(m.finalize().into_bytes())
         }));

@@ -2,7 +2,6 @@
 //! serving needs no translation; changesets by the SHA-256 of their canonical encoding.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha1::Digest;
 use std::fmt;
 use std::str::FromStr;
 
@@ -15,13 +14,13 @@ impl Oid {
 
     /// Id of a git object of `kind` with `data` (hashes the `<kind> <len>\0` header too).
     pub fn hash_object(kind: &str, data: &[u8]) -> Oid {
-        let mut h = sha1::Sha1::new();
+        let mut h = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Git);
         h.update(kind.as_bytes());
         h.update(b" ");
         h.update(data.len().to_string().as_bytes());
         h.update([0]);
         h.update(data);
-        Oid(h.finalize().into())
+        Oid(h.finalize())
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Oid> {
