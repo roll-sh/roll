@@ -496,7 +496,9 @@ const MAPPED: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>
 /// What main's flows' run says each flow's page ran (`$COVERAGE`, docs/previews.md, "Flows picked
 /// by what a change's code reaches"): the files each script's source map names, a flow's own (one
 /// that never asked for `/lazy.js` doesn't name it), with a bundler's runtime and `node_modules`
-/// left out, and a script with no map said by its path.
+/// left out, and a script with no map said by its path; and, where a map's mappings place the
+/// code and carry the file's content, which of its lines hold code of functions that ran in the
+/// flow (`more` only once clicked; `never` in neither) and which of ones that never did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     use base64::Engine as _;
@@ -506,11 +508,14 @@ async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     let map = |sources: &[&str]| json!({ "version": 3, "sources": sources, "names": [], "mappings": "AAAA" }).to_string();
     let lazy_map = base64::engine::general_purpose::STANDARD.encode(map(&["webpack://shop/./src/lazy.ts"]));
     let lazy = format!("import(\"/plain.js\").then(() => {{ const p = document.createElement(\"p\"); p.id = \"lazy\"; document.body.append(p); }});\n//# sourceMappingURL=data:application/json;base64,{lazy_map}\n");
-    let app_map = map(&["webpack://shop/./src/main.ts", "webpack://shop/webpack/runtime/define property getters", "webpack://shop/../node_modules/react/index.js"]);
+    // src/main.ts's two functions and the line that wires one to the button, minified a line each.
+    let main_ts = "function more() {\n  import(\"/lazy.js\");\n}\nfunction never() {\n  console.log(\"x\");\n}\ndocument.getElementById(\"more\").onclick = more;\n";
+    let app_js = "function more(){import(\"/lazy.js\")}\nfunction never(){console.log(\"x\")}\ndocument.getElementById(\"more\").onclick=more;\n//# sourceMappingURL=app.js.map\n";
+    let app_map = json!({ "version": 3, "sources": ["webpack://shop/./src/main.ts", "webpack://shop/webpack/runtime/define property getters", "webpack://shop/../node_modules/react/index.js"], "sourcesContent": [main_ts], "names": [], "mappings": "AAAA,gBACA;AAEA,iBACA;AAEA" }).to_string();
     let js = |body: String| ([(axum::http::header::CONTENT_TYPE, "text/javascript")], body);
     let app = axum::Router::new()
         .route("/", axum::routing::get(|| async { axum::response::Html(MAPPED) }))
-        .route("/app.js", axum::routing::get(move || async move { js("document.getElementById(\"more\").onclick = () => import(\"/lazy.js\");\n//# sourceMappingURL=app.js.map\n".into()) }))
+        .route("/app.js", axum::routing::get(move || async move { js(app_js.into()) }))
         .route("/app.js.map", axum::routing::get(move || async move { app_map }))
         .route("/lazy.js", axum::routing::get(move || async move { js(lazy) }))
         .route("/plain.js", axum::routing::get(move || async move { js("export const plain = 1;\n".into()) }));
@@ -522,6 +527,8 @@ async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     let ran = roll_previews::coverage::from_browser(&std::fs::read_to_string(out.path().join("s.png.coverage.json")).unwrap());
     let of = |flow: &str| ran.iter().find(|r| r.flow == flow).cloned().unwrap_or_else(|| panic!("{flow}: {ran:?}"));
     assert!(of("home").whole && of("more").whole, "{ran:?}");
-    assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], unmapped: vec![] });
-    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()] });
+    let lines = |states: &str| [("src/main.ts".to_string(), format!("{}:{states}", roll_previews::coverage::digest(main_ts.as_bytes())))].into();
+    assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], lines: lines("2m1.2m1.1r"), ..Default::default() });
+    // src/lazy.ts's map carries no content: its lines aren't said.
+    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()], lines: lines("2r1.2m1.1r") });
 }

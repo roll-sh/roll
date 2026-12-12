@@ -667,6 +667,12 @@ pub trait Source: Send + Sync {
     async fn files_between(&self, _repo: &str, _from: &str, _to: &str) -> anyhow::Result<Option<Vec<(String, bool)>>> {
         Ok(None)
     }
+    /// File `path` of `repo` at `revision`, if it's a file there no longer than `max` bytes
+    /// (`None`: not, or not known): what a change's push changed in a file its flows' scripts name
+    /// is read from it (docs/previews.md, "Flows picked by what a change's code reaches").
+    async fn file_at(&self, _repo: &str, _revision: &str, _path: &str, _max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Where `head` of `repo` left the default branch (`None`: not known).
     async fn merge_base(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
