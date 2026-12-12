@@ -1528,7 +1528,7 @@ Notifications (GitHub's; #2566).
 
 The inbox is triaged from the keyboard (GitHub's and Linear's: `j`/`k` move, `o` opens, `e` done,
 `u` read or unread, `m` mute), a read row goes back to unread (`POST /v1/code/inbox/unread`, by
-id), and the list reads again when the tab comes back, unless an older page is open (#TRIAGE).
+id), and the list reads again when the tab comes back, unless an older page is open (#2573).
 
 ## Next
 
