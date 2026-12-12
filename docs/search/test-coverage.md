@@ -398,6 +398,8 @@ no slot") is behaviour every tenant relies on, so its flows are listed here. Pat
 | A tenant alone writes on all but one write slot | `fairness.rs::a_tenant_alone_writes_on_all_but_one_write_slot` |
 | Writes waiting on their endpoints hold no slot; a third tenant's writes go through | `fairness.rs::writes_waiting_on_endpoints_hold_no_slot` |
 | A `_bulk` whose client goes mid-wait completes, every item applied, as in Elasticsearch, and leaves nothing held | `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back` |
+| A single-document write whose client goes mid-embedding lands, as in Elasticsearch, keeps its cluster loaded until it ends, and leaves nothing held | `fairness.rs::a_dropped_doc_write_completes_and_gives_everything_back` |
+| A disconnect stops searches and other reads, and every write, inference call and scroll or point-in-time close completes; across every route, no `PUT`, `DELETE`, data write or `_flush` stops | `search-es/src/rest/tests.rs::what_a_disconnect_stops` |
 | A request's branches (slices, embedding waves, nested) give slots back only while all wait, and take them back once | `search-es/src/thread_pool.rs::branches_give_slots_back_only_while_all_wait_and_take_them_back_once`, `::a_nested_fan_out_ends_into_its_branch_holding_the_slots` |
 | A dropped wait's slots come back before the request goes on | `search-es/tests/reindex_remote.rs::a_reindex_cancelled_mid_page_takes_its_slots_back_before_it_goes_on`, `thread_pool.rs::a_caller_that_drops_a_waiting_internal_call_settles_its_slots` |
 | An internal call runs on its caller's slot of the same pool | `thread_pool.rs::an_internal_call_runs_on_its_callers_slot_of_the_same_pool` |
