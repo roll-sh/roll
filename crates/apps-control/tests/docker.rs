@@ -2678,7 +2678,7 @@ async fn a_view_runs_on_a_network_of_its_own() {
     assert_eq!(docker(&["network", "inspect", "-f", "{{.Internal}}", &net]).await.unwrap().trim(), "true");
     let on = |n: String| async move { docker(&["ps", "-a", "--filter", &format!("network={n}"), "--format", "{{.Names}}"]).await.unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>() };
     let (mine, preview) = (on(net.clone()).await, on(closed.clone()).await);
-    assert!(mine.iter().any(|n| *n == reach.container), "{mine:?}");
+    assert!(mine.contains(&reach.container), "{mine:?}");
     assert!(!mine.iter().any(|n| preview.contains(n)), "nothing of the preview's network is on the view's: {mine:?} {preview:?}");
     let aliases = docker(&["inspect", "-f", &format!("{{{{json (index .NetworkSettings.Networks \"{net}\").Aliases}}}}"), &reach.container]).await.unwrap();
     assert!(!aliases.contains("\"web\"") && !aliases.contains("web.pv-1.internal"), "{aliases}");
