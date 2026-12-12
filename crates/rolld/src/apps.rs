@@ -1581,6 +1581,11 @@ pub async fn start(
     if let Some(n) = std::env::var("ROLL_APPS_TEMPLATE_PREVIEWS").ok().and_then(|v| v.parse::<usize>().ok()) {
         cfg.template_previews = n;
     }
+    // And across every project on this node's disk (the deployment's count: a volume's node isn't
+    // in the catalog; 0: every new one refused).
+    if let Some(n) = std::env::var("ROLL_APPS_TEMPLATE_PREVIEWS_NODE").ok().and_then(|v| v.parse::<usize>().ok()) {
+        cfg.template_previews_node = n;
+    }
     let edge = crate::edge::Public::of(args);
     cfg.domain = a.domain.clone().unwrap_or_else(|| if edge.is_some() { format!("up.{}", args.edge.site_domain) } else { "apps.localhost".into() });
     if edge.is_some() {
