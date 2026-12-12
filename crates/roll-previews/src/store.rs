@@ -5307,7 +5307,9 @@ impl Store {
     pub fn save_session_filter(&self, project: &str, name: &str, filter: &serde_json::Value, by: &str) -> Result<SavedFilter> {
         let saved = SavedFilter { id: format!("pvsf_{}", new_token()), name: name.to_string(), filter: filter.clone(), by: by.to_string(), at: self.now_ms()? };
         let json = json_of(filter)?;
-        self.db.write(|c| {
+        // Listed in the order they were made: one saved in the same millisecond as the project's
+        // newest is a millisecond after it, so `at` never ties within a project.
+        let at = self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
             if n >= SAVED_FILTERS {
                 return Err(Error::Conflict(format!("the project has {SAVED_FILTERS} saved filters: delete one first")));
@@ -5315,10 +5317,12 @@ impl Store {
             if c.query_row("SELECT 1 FROM session_filters WHERE project_id = ? AND name = ?", [project, name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a filter named {name:?}")));
             }
-            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, saved.at])?;
-            Ok(())
+            let newest: Option<i64> = c.query_row("SELECT MAX(at) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
+            let at = saved.at.max(newest.map_or(0, |t| t + 1));
+            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, at])?;
+            Ok(at)
         })?;
-        Ok(saved)
+        Ok(SavedFilter { at, ..saved })
     }
 
     /// `project`'s saved filters of its sessions, in the order they were made.
