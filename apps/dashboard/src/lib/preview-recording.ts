@@ -120,8 +120,8 @@ export interface Recording {
   /** The pictures it shows from its page's own origin, as roll listed them (never the page):
    * `GET …/notes/{note}/recording/pictures/{n}` serves the `n`th. */
   pictures?: string[];
-  /** The fonts it loads from the preview's own hosts, as roll listed them:
-   * `GET …/notes/{note}/recording/fonts/{n}` serves the `n`th. */
+  /** The fonts it loads by URL, from the preview's own hosts and other sites' `https:` ones, as
+   * roll listed them: `GET …/notes/{note}/recording/fonts/{n}` serves the `n`th. */
   fonts?: string[];
 }
 
@@ -141,8 +141,8 @@ const FONT = /^data:font\/(woff2|woff|ttf|otf|sfnt|collection);base64,[A-Za-z0-9
 export type Pictures = ReadonlyMap<string, string>;
 
 /** How many of the page's fonts a replay can't show, so its text plays in a fallback font: each
- * `@font-face` whose font isn't here (another host's the recorder couldn't read, which roll's
- * cleaner left out as `none`; one roll lists but didn't serve), and those the recorder said it
+ * `@font-face` whose font isn't here (another site's `http:` one, which roll's cleaner left out
+ * as `none`; one roll lists but didn't serve), and those the recorder said it
  * left out (`data-roll-dropped`, "2 fonts"). `served`: what roll served, by URL. */
 export function fontsNotShown(recording: Recording, served: Pictures): number {
   const styles = new Set<number>();
