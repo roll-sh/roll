@@ -1431,19 +1431,21 @@ third of loaded runs: `agents-mac-click.test.tsx` rendered a terminal, whose `im
 outlived the test. It stands in for the terminal now, as two other agents tests did (#2520; a module
 that throws on import proves which test starts it).
 
-Left for chat ops (agents' area): `code-control/tests/chatops.rs::rollie_streams_a_bots_answer_and_stops_it`
+Left for chat ops (agents' area), and still failing alone at a load of 14 on 12-12: `code-control/tests/chatops.rs::rollie_streams_a_bots_answer_and_stops_it`
 times out at its first "the stream" in two runs of three on main, at a load of 20 too: the bot's first
 words never reach the fake Slack. The follower streams a turn's words once the turn has its run, and
 reschedules itself with a compare-and-swap on `chat_actions.next_at` (`Handled::Again`, which does
 nothing when the swap misses); the test logs nothing to tell which.
 
-## Link previews, served comments, and releases (#2526, #2528, #RELEASES)
+## Link previews, served comments, and releases (#2526, #2528, #2530, #RELEASES)
 
 A link to a repo, a pull request or an issue unfurls as a large card (#2526, GitHub's): one renderer
 (`lib/og-card.tsx`, satori and resvg) draws it and agents' share card. The three image routes read as
 a crawler does, anonymously, so a private or missing repo's card is one generic card that names
 nothing, and a private repo's pull request is never read. A pull request's or issue's preview
-describes it by its own body (`excerpt`), not the repo's description.
+describes it by its own body (`excerpt`), not the repo's description. A person's or org's card
+(#2530) is `/opengraph-image/{owner}`, under the reserved name: `/{owner}/opengraph-image` would hide
+a repo of that name. It counts the public repos the anonymous read lists, never `repos_count`.
 
 A public issue's comments are in its served page (#2528): the server's issue read takes them too, and
 the conversation starts from them with no loading state, then reads again as the viewer.
@@ -1464,9 +1466,8 @@ of their own (`lib/releases-api.ts`), and the pull-request page loads a preview'
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Left from the tenth review:** a person's or org's profile link has no card yet (the repo, pull
-   request and issue ones are #2526's); a release sends no webhook or event, and a tag on the Tags
-   tab doesn't name its release.
+1. **Left from the tenth review:** a release sends no webhook or event, and a tag on the Tags tab
+   doesn't name its release.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
