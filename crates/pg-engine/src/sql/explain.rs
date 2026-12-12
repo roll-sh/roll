@@ -16584,8 +16584,23 @@ impl Builder<'_, '_> {
         });
         if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) && let Some(tc) = &target_cols {
             let ninput = c.internal.len();
+            // (Less the columns of entries nothing above reads, remove_unused_subquery_outputs;
+            // what the windows themselves read stays.)
             let need = self.needed.get(&key);
-            let order: Vec<usize> = tc.iter().copied().filter(|&i| need.is_none_or(|n| n.get(i).copied().unwrap_or(true))).collect();
+            let mut read: Vec<usize> = Vec::new();
+            for call in calls {
+                for e in call.partition_by.iter().chain(call.order_by.iter().map(|k| &k.expr)).chain(call.args.iter()) {
+                    read.extend(e.columns());
+                }
+                if let WinFunc::Agg(a) = &call.func {
+                    a.args.iter().chain(a.filter.as_ref()).for_each(|e| read.extend(e.columns()));
+                }
+            }
+            let order: Vec<usize> = tc
+                .iter()
+                .copied()
+                .filter(|&i| read.contains(&i) || need.is_none_or(|n| n.get(i).copied().unwrap_or(true)))
+                .collect();
             if !order.is_empty() && order.len() < ninput {
                 cur.output = order.iter().map(|&i| self.pick(&c.internal[i], Cx::Output)).collect();
             }
