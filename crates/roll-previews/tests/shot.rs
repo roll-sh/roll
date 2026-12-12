@@ -402,6 +402,77 @@ document.getElementById("pay").onclick = () => {
     }
 }
 
+/// A kept session's recording has every request its page made as the browser timed it: its own
+/// origin's by path, another host's by its origin and path, never a query; each with its phases
+/// where the browser gave them, and another host's that didn't allow its timing to be read
+/// (`Timing-Allow-Origin`) without any, none made up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_recording_has_every_request_its_browser_timed() {
+    if !browser_or_skip() {
+        return;
+    }
+    const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title><script src="/recorder.js"></script></head><body><p>Shop</p>
+<script>
+const far = "http://localhost:" + location.port;
+setTimeout(async () => {
+  await fetch("/data?token=sk_live_page");
+  await fetch(far + "/timed?q=sk_live_far");
+  await fetch(far + "/untimed?q=sk_live_far");
+}, 1500);
+setTimeout(async () => {
+  const b = window.__rec.take("/");
+  await fetch("/got", { method: "POST", body: b ? await b.text() : "none" });
+}, 3500);
+</script></body></html>"#;
+    let got = Arc::new(parking_lot::Mutex::new(String::new()));
+    let kept = got.clone();
+    let recorder = format!("window.__rec = ({}\n)(null, false, true);", include_str!("../src/recorder.js"));
+    let far = |timed: bool| {
+        move || async move {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+            if timed {
+                h.insert("timing-allow-origin", "*".parse().unwrap());
+            }
+            (h, "far")
+        }
+    };
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { axum::response::Html(PAGE) }))
+        .route("/data", axum::routing::get(|| async { "data" }))
+        .route("/timed", axum::routing::get(far(true)))
+        .route("/untimed", axum::routing::get(far(false)))
+        .route(
+            "/recorder.js",
+            axum::routing::get(move || {
+                let js = recorder.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "text/javascript")], js) }
+            }),
+        )
+        .route(
+            "/got",
+            axum::routing::post(move |body: String| {
+                let kept = kept.clone();
+                async move { *kept.lock() = body }
+            }),
+        );
+    let tried = json!({ "path": "/", "steps": [{ "wait": 5000 }] });
+    shot(app, &[("TRY", tried.to_string())]).await;
+    let rec = got.lock().clone();
+    let v: serde_json::Value = serde_json::from_str(&rec).unwrap_or_else(|_| panic!("the page sent no recording: {rec}"));
+    let timed: Vec<&serde_json::Value> = v["events"].as_array().unwrap().iter().filter(|e| e["k"] == "res").collect();
+    let of = |end: &str| *timed.iter().find(|e| e["u"].as_str().is_some_and(|u| u.ends_with(end))).unwrap_or_else(|| panic!("no {end}: {timed:?}"));
+    assert!(!rec.contains("sk_live"), "no query kept: {timed:?}");
+    let page = of("/data");
+    assert_eq!((&page["u"], &page["i"]), (&json!("/data"), &json!("fetch")), "its own origin's by its path");
+    assert!(page["p"].as_array().is_some_and(|p| p.len() == 6 && p[4][1].as_u64().is_some()), "with its phases: {page}");
+    let far_timed = of("/timed");
+    assert!(far_timed["u"].as_str().unwrap().starts_with("http://localhost:") && far_timed["p"].is_array(), "another host by its origin, with the phases it allowed: {far_timed}");
+    let untimed = of("/untimed");
+    assert!(untimed["u"].as_str().unwrap().starts_with("http://localhost:") && untimed["p"].is_null(), "no phases where its host gave none: {untimed}");
+    assert!(timed.iter().any(|e| e["i"] == "navigation" && e["u"] == "/"), "the page's own load: {timed:?}");
+}
+
 /// A page's own fonts go in its recording by URL, made whole, for roll to keep (once a preview)
 /// instead of as `data:` URLs inside the recorder's budget; another host's that's past that budget
 /// goes by URL too, for roll to keep when the host is one of the preview's. Only the families the

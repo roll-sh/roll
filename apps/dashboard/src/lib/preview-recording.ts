@@ -74,8 +74,28 @@ export type RecordedEvent =
   | { k: "console"; t: number; l: "error" | "warn"; m: string }
   /** The page's address changed to `path` (or a segment started there): the timeline's. */
   | { k: "nav"; t: number; path: string }
-  /** A request of the visitor's that roll's proxy answered (roll's word; `t`: when it was sent): the timeline's waterfall. */
-  | { k: "req"; t: number; method: string; path: string; status: number; ms: number };
+  /** A request of the visitor's that roll's proxy answered (roll's word; `t`: when it was sent): the timeline's waterfall.
+   * Where the browser timed it too, `t` and `ms` are the browser's, with what it said (`i`, `z`, `p`: a `res`'s). */
+  | { k: "req"; t: number; method: string; path: string; status: number; ms: number; i?: string; z?: number; p?: RecordedPhases }
+  /** A request the page made as its browser timed it (the page's word, cleaned by roll): `u` its own origin's path or
+   * another host's origin and path, `i` what made it, `s` its status and `z` its transfer size where the browser said,
+   * `p` its phases where it gave them (another host's without `Timing-Allow-Origin` has none). */
+  | { k: "res"; t: number; ms: number; u: string; i?: string; s?: number; z?: number; p?: RecordedPhases };
+
+/** A request's phases as the browser timed them, each `[from, ms]` after its start, in `PHASES`' order. */
+export type RecordedPhases = [number, number][];
+
+/** A request's phases, in the order a browser's network tab draws them. */
+export const PHASES = ["redirect", "dns", "connect", "tls", "wait", "download"] as const;
+export type Phase = (typeof PHASES)[number];
+export const PHASE_NAMES: Record<Phase, string> = { redirect: "Redirect", dns: "DNS", connect: "Connect", tls: "TLS", wait: "Request to first byte", download: "Download" };
+
+/** One phase of a request as it's drawn: when (after its start) and for how long. */
+export interface PhaseSpan {
+  phase: Phase;
+  from: number;
+  ms: number;
+}
 
 /** One line of a replay's timeline (`timeline`): an error on the page, a console line, a page
  * change or a request, at `t` on the recording's clock. */
@@ -83,12 +103,14 @@ export type TimelineEntry =
   | { kind: "error"; t: number; text: string }
   | { kind: "console"; t: number; level: "error" | "warn"; text: string }
   | { kind: "page"; t: number; path: string }
-  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number };
+  /** `status` 0: the browser didn't say; `host`: another host's origin (null: the preview's own); `phases`: null where
+   * the browser gave none; `method` empty where only the browser saw it (it doesn't say). */
+  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number; host: string | null; phases: PhaseSpan[] | null; size: number | null };
 
 /** The most lines a timeline shows, and the longest a line's words (roll keeps 20 errors, 50
- * console lines, 50 page changes and 200 requests, 200 characters each: this holds whatever a
- * recording says). */
-const TIMELINE_MAX = 400;
+ * console lines, 50 page changes, 200 requests of its own and 300 the browser timed, 200
+ * characters each: this holds whatever a recording says). */
+const TIMELINE_MAX = 700;
 const LINE_MAX = 300;
 
 /** A replay's timeline (docs/previews.md, "A kept session's errors and requests"): its page's
@@ -99,15 +121,56 @@ export function timeline(recording: Recording, from = 0): TimelineEntry[] {
   const events = Array.isArray(recording.events) ? recording.events : [];
   const out: TimelineEntry[] = [];
   for (const e of events) {
-    if (!e || typeof e !== "object" || !Number.isFinite(e.t) || e.t < from) continue;
+    if (!e || typeof e !== "object" || !Number.isFinite(e.t)) continue;
+    // A request the browser timed before the replay starts (the page's load) is in its network tab.
+    if (e.k === "res" && typeof e.u === "string" && Number.isFinite(e.ms)) {
+      const at = e.u.startsWith("/") ? 0 : e.u.indexOf("/", e.u.indexOf("://") + 3);
+      const host = at > 0 ? e.u.slice(0, at) : at < 0 ? e.u : null;
+      out.push({ kind: "request", t: e.t, method: "", path: (at < 0 ? "/" : e.u.slice(at)).slice(0, LINE_MAX), status: Number.isFinite(e.s) ? Number(e.s) : 0, ms: e.ms, host: host && host.slice(0, LINE_MAX), phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
+    }
+    if (e.t < from) continue;
     if (e.k === "error" && typeof e.m === "string") out.push({ kind: "error", t: e.t, text: e.m.slice(0, LINE_MAX) });
     else if (e.k === "console" && typeof e.m === "string" && (e.l === "error" || e.l === "warn")) out.push({ kind: "console", t: e.t, level: e.l, text: e.m.slice(0, LINE_MAX) });
     else if (e.k === "nav" && typeof e.path === "string") out.push({ kind: "page", t: e.t, path: e.path.slice(0, LINE_MAX) });
     else if (e.k === "req" && typeof e.path === "string" && Number.isFinite(e.status) && Number.isFinite(e.ms))
-      out.push({ kind: "request", t: e.t, method: String(e.method ?? "").slice(0, 10), path: e.path.slice(0, LINE_MAX), status: e.status, ms: e.ms });
+      out.push({ kind: "request", t: e.t, method: String(e.method ?? "").slice(0, 10), path: e.path.slice(0, LINE_MAX), status: e.status, ms: e.ms, host: null, phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
     if (out.length >= TIMELINE_MAX) break;
   }
   return out.sort((a, b) => a.t - b.t);
+}
+
+/** A request's phases as a recording says them, kept inside its `ms`; null where it says none. */
+function phasesOf(p: unknown, ms: number): PhaseSpan[] | null {
+  if (!Array.isArray(p)) return null;
+  const out: PhaseSpan[] = [];
+  PHASES.forEach((phase, n) => {
+    const at = p[n];
+    if (!Array.isArray(at) || !Number.isFinite(at[0]) || !Number.isFinite(at[1])) return;
+    const from = Math.min(Math.max(0, at[0]), ms);
+    out.push({ phase, from, ms: Math.min(Math.max(0, at[1]), ms - from) });
+  });
+  return out.some((s) => s.from > 0 || s.ms > 0) ? out : null;
+}
+
+function sizeOf(z: unknown): number | null {
+  return typeof z === "number" && Number.isFinite(z) && z > 0 ? z : null;
+}
+
+/** One bar of a request's row in the network tab: `phase` null for a request drawn as one plain
+ * bar (the browser gave no phases); `left` and `width` in % of the waterfall's span. */
+export interface PhaseBar {
+  phase: Phase | null;
+  left: number;
+  width: number;
+}
+
+/** A request's bars over a waterfall from `lo` lasting `span` ms: one a phase that took any time,
+ * where it was; one plain bar over the whole of it where the browser gave no phases. Never a
+ * phase it didn't time. */
+export function phaseBars(r: { t: number; ms: number; phases: PhaseSpan[] | null }, lo: number, span: number): PhaseBar[] {
+  const pct = (ms: number) => Math.min(100, Math.max(0, (ms * 100) / Math.max(1, span)));
+  if (!r.phases) return [{ phase: null, left: pct(r.t - lo), width: pct(r.ms) }];
+  return r.phases.filter((p) => p.ms > 0).map((p) => ({ phase: p.phase, left: pct(r.t - lo + p.from), width: pct(p.ms) }));
 }
 
 export interface Recording {
