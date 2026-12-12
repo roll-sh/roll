@@ -1169,15 +1169,17 @@ pub fn unpack(packed: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts and `https:`
-    /// images, and nothing that loads another stylesheet, a font from anywhere, or runs; however
+    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts, `https:`
+    /// images and other sites' `https:` fonts (the player loads neither: roll serves what it
+    /// kept), and nothing that loads another stylesheet, an `http:` font, or runs; however
     /// it's spelled, in the snapshot, a mutation and a `style=` attribute.
     #[test]
     fn inlined_css_keeps_data_fonts_and_https_images_and_nothing_else() {
         let sheet = concat!(
             r#"@import url("https://evil.example/a.css"); @\69mport "/b.css"; @IM/**/PORT "/c.css";"#,
             r#"@font-face{font-family:Own;src:url("data:font/woff2;base64,d09GMgABAAAAAA") format("woff2")}"#,
-            r#"@font-face{font-family:Far;src:url(https://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Far;src:url(http://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Wide;src:url(https://fonts.example/wide.woff2) format("woff2")}"#,
             r#"@font-face{font-family:Odd;src:url(data:application/x-evil;base64,AAAA)}"#,
             r#".hero{background:url("https://cdn.example/hero.png") no-repeat}.dot{background:url(data:image/png;base64,iVBORw0KGgo=)}"#,
             r#".bad{background:u\72l(javascript:alert(1));width:EXPRESSION(alert(1));-moz-BINDING:url(https://cdn.example/x.xml#x);cursor:url(http://evil.example/c.cur),auto}"#,
@@ -1196,25 +1198,27 @@ mod tests {
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
-        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
+        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "url(\\\"https://fonts.example/wide.woff2\\\")", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
     }
 
     /// A replay's fonts from the preview's own hosts (its page's origin and its other services')
-    /// are kept by URL and listed for roll to keep; another host's is left out (`none`: its text
-    /// plays in a fallback font), as is one at roll's own path, and a page's own list is never
+    /// and from other sites by `https:` are kept by URL and listed for roll to keep; another
+    /// site's by `http:` is left out (`none`: its text plays in a fallback font), as is one at
+    /// roll's own path, and a page's own list is never
     /// what's kept. The lists survive what keeping does next (a note's masking, a session's
     /// timeline), which masks the lines too: until 2026-12-09 a recording that listed a picture
     /// didn't read back there (`pictures` was a field it refused), so its lines went unmasked.
     #[test]
-    fn a_replays_fonts_are_kept_only_from_the_previews_own_hosts() {
+    fn a_replays_fonts_are_listed_from_its_own_hosts_and_other_sites_by_https() {
         let (own, api) = ("http://web.pv.test", "http://api.pv.test");
         let css = format!(
             "@font-face{{font-family:A;src:url(\"{own}/a.woff2\") format(\"woff2\")}}@font-face{{font-family:B;src:url({api}/fonts/b.woff2),local(B)}}\
-             @font-face{{font-family:C;src:url(\"https://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}"
+             @font-face{{font-family:C;src:url(\"http://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}\
+             @font-face{{font-family:E;src:url(\"https://fonts.example/e.woff2\")}}"
         );
-        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/c.woff2"], "events": [
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/z.woff2"], "events": [
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
                 { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": css },
                 { "i": 5, "p": 1, "n": "body" }, { "i": 6, "p": 5, "n": "img", "a": { "src": "/hero.png" } },
@@ -1224,9 +1228,9 @@ mod tests {
         ] });
         let out = super::clean(rec.to_string().as_bytes(), Some(own), &[api.to_string()], false).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2")]), "{out}");
+        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2"), "https://fonts.example/e.woff2"]), "{out}");
         let style = v["events"][0]["nodes"][3]["x"].as_str().unwrap();
-        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("fonts.example") && !style.contains("__roll"), "{style}");
+        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("http://fonts.example") && !style.contains("__roll"), "{style}");
         let masks = ["sk_live_123".to_string()];
         let note: serde_json::Value = serde_json::from_str(&super::for_note(&out, Some(&masks))).unwrap();
         let session: serde_json::Value = serde_json::from_str(&super::session_log(&out, Some(&masks), &[], 0)).unwrap();
