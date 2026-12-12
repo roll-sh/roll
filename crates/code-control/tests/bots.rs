@@ -3104,3 +3104,44 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!(w.a.req("GET", "/v1/code/inbox", None, A).await.1, json!([]));
     assert_eq!(w.a.req("POST", "/v1/code/inbox/read", Some(json!({})), A).await.0, StatusCode::FORBIDDEN);
 }
+
+/// Reactions (GitHub's): anyone who reads the repo reacts on a pull request, an issue or a comment of
+/// their conversation, once per kind, and takes it back; a page reads them all in one call.
+#[tokio::test]
+async fn reactions_on_issues_pull_requests_and_comments() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    let on = |who: &'static str, method: &'static str, path: String| {
+        let w = &w;
+        async move { w.as_person(who, method, &path, None).await.0 }
+    };
+    let (_, c) = w.as_person("bo", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "Looks fine" }))).await;
+    let cid = c["id"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{change}/reactions/+1")).await, StatusCode::NO_CONTENT, "twice is once");
+    }
+    assert_eq!(on("bo", "PUT", format!("/v1/code/changes/{change}/reactions/+1")).await, StatusCode::NO_CONTENT);
+    assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{change}/comments/{cid}/reactions/heart")).await, StatusCode::NO_CONTENT);
+    let (s, r) = w.as_person("ana", "GET", &format!("/v1/code/changes/{change}/reactions"), None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["subject"], json!([{ "emoji": "+1", "count": 2, "mine": true, "people": ["ana", "bo"] }]), "{r}");
+    assert_eq!(r["comments"][&cid], json!([{ "emoji": "heart", "count": 1, "mine": true, "people": ["ana"] }]), "{r}");
+
+    assert_eq!(on("ana", "DELETE", format!("/v1/code/changes/{change}/reactions/+1")).await, StatusCode::NO_CONTENT);
+    let r = w.as_person("ana", "GET", &format!("/v1/code/changes/{change}/reactions"), None).await.1;
+    assert_eq!((r["subject"][0]["count"].as_i64(), r["subject"][0]["mine"].as_bool()), (Some(1), Some(false)), "{r}");
+
+    assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{change}/reactions/smile")).await, StatusCode::BAD_REQUEST);
+    let other = w.change("acme/web").await;
+    assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{other}/comments/{cid}/reactions/heart")).await, StatusCode::NOT_FOUND, "another conversation's comment");
+    assert_eq!(w.a.req("PUT", &format!("/v1/code/changes/{change}/reactions/eyes"), None, A).await.0, StatusCode::FORBIDDEN, "a token with no person");
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_ne!(on("bo", "PUT", format!("/v1/code/changes/{change}/reactions/eyes")).await, StatusCode::NO_CONTENT, "only readers react");
+
+    // An issue's, the same way.
+    let (_, item) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "flaky" })), A).await;
+    let wid = item["id"].as_str().unwrap();
+    assert_eq!(on("ana", "PUT", format!("/v1/code/work/{wid}/reactions/rocket")).await, StatusCode::NO_CONTENT);
+    let r = w.as_person("ana", "GET", &format!("/v1/code/work/{wid}/reactions"), None).await.1;
+    assert_eq!(r["subject"][0]["emoji"].as_str(), Some("rocket"), "{r}");
+}

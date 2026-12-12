@@ -45,7 +45,7 @@ fn routes(src: &str) -> BTreeSet<String> {
 }
 
 /// The files whose routers declare roll code's routes.
-const ROUTERS: [&str; 23] = [
+const ROUTERS: [&str; 24] = [
     "crates/code-control/src/api.rs",
     "crates/code-control/src/bots/api.rs",
     "crates/code-control/src/bots/goals.rs",
@@ -68,6 +68,7 @@ const ROUTERS: [&str; 23] = [
     "crates/code-control/src/mcp.rs",
     "crates/code-control/src/inbox.rs",
     "crates/code-control/src/mine.rs",
+    "crates/code-control/src/reactions.rs",
     "crates/code-git/src/server.rs",
 ];
 
