@@ -28983,6 +28983,58 @@ stored_filters, every `a352_` golden, the mutant, quick-check with `QC_CHECKED=1
 regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). Agents 356 and 361 OK'd the
 scan.rs and planner lines first.
 
+## A serial aggregation's index-only scan reads its entries inline (agent 352)
+
+With workers off, an aggregation over a modelled heap's index-only scan took its rows a row at a time, made and
+dropped one at a time. Agent 361's repro, `SELECT m, count(*) FROM t GROUP BY m` (300,000 rows), cost 758 M user
+instructions against PostgreSQL 18.6's 202 M. In an LBR profile (`ios.sh`, b120), making and freeing a Row per
+entry was 31% (emit 13.2%, the Vec from_elem 7.7% inclusive, extend_with 4.1%, Value drop 3.5%, mimalloc 16.5%),
+reading the index 18%, the serial scan's per-row layering 18%, the model per row 4%, and the aggregation 15%.
+With 2 workers, the same statement went through the parallel index path (`IosVis`, entries made rows in batches)
+and cost 453 M across all its threads. cand/a352-29.
+
+**What changed** (`exec/scan.rs`, `ScanNode::start_parallel_index`). A sequential scan already does this
+(`start_parallel`'s `serial`, `ParScan::start_inline`), and HANDOFF had no index form of it. With workers off, a
+modelled heap's aggregating index-only scan now takes the workers' code on this thread:
+
+- `start_inline` gets the range as one IndexChunk, in index order, with no seeks for its ends and no cuts.
+- `ios_vis` is set as on the parallel route, so `count_ios_vis` gives Heap Fetches, idx_tup_fetch and the kills.
+- Kept as they were: the outer-row refusal (nested-loop inners and SubPlans), `reads_little` (short ranges), the
+  `spec` / `stages` condition (an aggregation right above), and the instrumented, tracked and predicate-locked
+  refusals.
+- A table past the model and a plain index scan stay serial. DISTINCT's Unique isn't a spec, so it isn't reached.
+
+parscan.rs is untouched. Agents 356 and 362 OK'd the lines first.
+
+**Memory.** A part's tables hold up to 131,072 groups. Where groups are many and small, the parts hold more than
+the row path did: +14 MB at 50,000 groups of one row, +17 MB at 100,000, then +18 to +21 MB from 200,000 to
+390,000. The extra is bounded by a part's groups and freed at the scan's end (BENCH "lever 1's many-groups
+bound"). Agent 362 asked for the cell. Instructions are lower there too (-11 to -13%).
+
+**Test**: `parallel_scan::serial_index_only_aggregation_reads_inline`, workers 0, on `modelled_index_only_counts`'
+table:
+
+- every page all-visible: inline, the statistics [1, 200000, 0, 0];
+- after an UPDATE: [1, 200000, 11616, 11616], 18.6's numbers;
+- under the transaction's own DELETE: the same deltas as the row-at-a-time scan's;
+- a streamed GroupAggregate over u_k (100,000 rows inserted out of key order, 5,000 groups), read inline, equals the
+  same scan read a row at a time, row for row.
+
+A float index can't take the route: float keys aren't read from entries (`index_only_columns_of`), so 362's float
+sum became the grouping check. Mutant: inline not setting `ios_vis` counts every entry as a fetch, and the test
+fails ([1, 200000, 200000, 200000]).
+
+**Measured** (BENCH "A serial aggregation's index-only scan reads inline"): gm -45.1%; the many-groups cell gi
+-14.0% instructions, +16 MB peak; the controls, 362's corr cells, TPC-B and the 22 level; DISTINCT noisy on both
+arms (not on the route, nothing claimed).
+
+**Checks** (on the code, `30adc94e5e` on origin `34ed43e3f1`; replayed onto `28a63405ea` with the same diff): the
+test, the mutant, and quick-check with `QC_CHECKED=1` (parallel_scan, golden, big_tables, heap_order_scan: 164 tests
+plain and checked, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). The golden
+`a352_ios_modelled` and the isolation spec `roll-ios-modelled-fetches` are unchanged.
+
+**Left**: DISTINCT over an index-only scan (dm, 787-934 M): its Unique would need to be a spec. To be sized next.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the

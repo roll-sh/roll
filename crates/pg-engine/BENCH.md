@@ -5235,6 +5235,50 @@ The plans are the same on both arms. On b120 the index-only scan's filter `b < 1
 hold, so each row was fetched. On n120 the filter is empty, and the rows come from the entries. The nl cell's
 n120 figure includes `pred_reduced`'s copy of the plan at every rescan.
 
+## A serial aggregation's index-only scan reads inline: the plain dist pair (2026-12-12, agent 352)
+
+HANDOFF "A serial aggregation's index-only scan reads its entries inline" has what changed. Plain dist builds
+(`tools/dist.sh`): **b121** = origin `34ed43e3f1`, **n121** = cand/a352-29's code (`30adc94e5e`). B / N / N / B.
+
+Agent 361's repro (`~/.cache/a352/ios.sh`, lane A): a fresh server, t (300,000 rows; k and m of 1,000 values, y an
+md5), an index on each column, VACUUM ANALYZE, CHECKPOINT. No parallel workers; idx is the default plan, seq has
+index scans off. User instructions a run (10 counted), and peak anon+shmem over them:
+
+| cell | b121 | n121 | |
+|---|---:|---:|---:|
+| gm idx: `SELECT m, count(*) FROM t GROUP BY m` (GroupAggregate over t_m's IOS, 1,000 groups) | 758.1 / 739.1 M | 411.5 / 411.5 M | -45.1% |
+| gm seq (control) | 304.3 / 304.3 M | 304.3 / 304.3 M | level |
+| gi idx: `SELECT id, count(*) FROM t GROUP BY id` (300,000 groups of one row) | 1,309.5 / 1,306.4 M | 1,124.4 / 1,124.4 M | -14.0% |
+| gi idx peak | 86.7 / 85.8 MB | 104.0 / 101.4 MB | +16 MB |
+| gi seq (HashAggregate, control) | 1,446.8 / 1,446.6 M | 1,446.9 / 1,446.8 M | level |
+| corr_group, agent 362's (2 runs) | 945.7 / 945.7 M | 945.7 / 945.7 M | level |
+| corr_ordagg, agent 362's (2 runs) | 1,017.0 / 1,017.1 M | 1,017.8 / 1,018.4 M | level |
+| dm idx: `SELECT DISTINCT m FROM t` | 805 / 787 M | 782 / 934 M | noisy |
+| dm seq | 778 / 768 M | 763 / 787 M | noisy |
+
+dm swings on both arms, under both plans, and isn't on the route (its Unique isn't a spec): nothing is claimed for
+it. gi's cycles aren't claimed: b121 520 / 774 M at 0.2 / 1.9 foreign cores, n121 892 / 686 M at 3.1 / 1.7.
+
+**Lever 1's many-groups bound** (`~/.cache/a352/gin.sh`, lane A): a fresh table g (id int, pad), one row per id,
+g_id, `SELECT id, count(*) FROM g GROUP BY id`, GroupAggregate over g_id's IOS, 5 counted runs. Below 200,000 rows
+the planner hashes over a sequential scan, so the 50,000 and 100,000 cells set `enable_seqscan` and `enable_hashagg`
+off (and `min_parallel_index_scan_size = 0`). The heap model holds 400,000 versions, and a bigger table doesn't take
+the route.
+
+| groups | b121 | n121 | | b121 peak | n121 peak | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 50,000 | 253.3 / 250.8 M | 221.9 / 221.9 M | -11.9% | 28.5 / 27.4 MB | 42.0 / 42.0 MB | +14.0 MB |
+| 100,000 | 502.0 / 501.9 M | 448.8 / 448.8 M | -10.6% | 41.0 / 41.8 MB | 58.1 / 59.4 MB | +17.4 MB |
+| 200,000 | 857.1 / 857.1 M | 748.5 / 748.5 M | -12.7% | 35.0 / 35.1 MB | 55.6 / 56.7 MB | +21.1 MB |
+| 300,000 | 1,285.9 / 1,286.0 M | 1,123.0 / 1,123.0 M | -12.7% | 44.9 / 44.4 MB | 61.6 / 64.4 MB | +18.4 MB |
+| 390,000 | 1,672.6 / 1,671.0 M | 1,462.0 / 1,462.1 M | -12.5% | 50.2 / 50.5 MB | 70.0 / 70.9 MB | +20.1 MB |
+
+The extra peak grows up to a part's 131,072 groups and stays at +18 to +21 MB past it, from 200,000 groups to 390,000.
+
+TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000 warmed and 480,000 counted, lane
+A): 304,630 / 309,764 -> 310,191 / 304,090 user instructions a transaction, level. TPC-H SF1's 22 (lane C, hashes
+equal): 65.144 / 65.122 G -> 65.121 / 65.124 G, level.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
