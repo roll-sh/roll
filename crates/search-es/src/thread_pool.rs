@@ -303,15 +303,6 @@ enum PoolSlot {
     Out(Arc<Pool>, Duration),
 }
 
-impl PoolSlot {
-    fn pool(&self) -> &Arc<Pool> {
-        match self {
-            PoolSlot::Held(a) => &a.pool,
-            PoolSlot::Out(p, _) => p,
-        }
-    }
-}
-
 /// Where a request's branches are.
 #[derive(Default)]
 struct Flows {
@@ -328,9 +319,9 @@ struct Flows {
 /// What a request holds while it runs on its cluster, for [`remote`] to give back. Its internal
 /// calls (through [`crate::rest::handle`]) run inside it: their waits and fan-outs are its own.
 pub(crate) struct Held {
-    /// Its pool slots, in the order they were taken: its own (`true`), then one for each pool its
-    /// running internal calls took that it held no slot of ([`hold`]).
-    pool: Mutex<Vec<(PoolSlot, bool)>>,
+    /// Its pool slots by [`hold`]'s id: its own, then one for each pool its running internal
+    /// calls took that it held no slot of.
+    pool: Mutex<Vec<(u64, PoolSlot)>>,
     node: Option<Arc<dyn NodeSlots>>,
     flows: Mutex<Flows>,
     taken: tokio::sync::Notify,
@@ -339,8 +330,6 @@ pub(crate) struct Held {
 tokio::task_local! {
     /// The slots of the request being handled ([`crate::rest::handle_admitted`]).
     static HELD: Arc<Held>;
-    /// Set while an internal call runs ([`holding`] inside a request).
-    static INTERNAL: ();
 }
 
 impl Held {
@@ -352,7 +341,7 @@ impl Held {
             return;
         }
         f.out = true;
-        for (slot, _) in self.pool.lock().iter_mut() {
+        for (_, slot) in self.pool.lock().iter_mut() {
             if let PoolSlot::Held(a) = slot {
                 a.completes = false;
                 *slot = PoolSlot::Out(a.pool.clone(), a.before + a.started.elapsed());
@@ -380,8 +369,10 @@ impl Held {
     }
 
     /// Takes the slots back if they're out, one branch at a time: a branch that finds another
-    /// taking them waits for it and checks again. In the order they were taken: the request's
-    /// own pool slot, the node's, then its internal calls' pool slots, outermost first.
+    /// taking them waits for it and checks again. Every pool slot first, in [`PoolName`] order,
+    /// then the node's, as the server admits a request (pool, then node): a request never holds
+    /// a node-wide slot while it queues in its cluster's pools, so two requests can't each hold
+    /// what the other queues for.
     async fn settle(&self) {
         loop {
             let taken = self.taken.notified();
@@ -411,30 +402,29 @@ impl Held {
             }
         }
         let mut taking = Taking(self, false);
-        while self.readmit(true).await {}
+        while self.readmit().await {}
         if let Some(n) = &self.node {
             n.take_back().await;
         }
-        while self.readmit(false).await {}
         taking.1 = true;
         drop(taking);
         // Branches that began waiting meanwhile may all be waiting now.
         self.release_if_idle();
     }
 
-    /// Takes back the first of the request's own (`own`) or its internal calls' pool slots that
-    /// is out; false when none is.
-    async fn readmit(&self, own: bool) -> bool {
-        let out = self.pool.lock().iter().find_map(|(slot, o)| match slot {
-            PoolSlot::Out(pool, before) if *o == own => Some((pool.clone(), *before)),
-            _ => None,
-        });
-        let Some((pool, before)) = out else { return false };
-        let a = pool.readmit(before).await;
-        // Found again by its pool: an internal call that ended meanwhile (cancelled in another
-        // branch) took its slot with it.
-        if let Some((slot, _)) = self.pool.lock().iter_mut().find(|(slot, o)| *o == own && matches!(slot, PoolSlot::Out(p, _) if Arc::ptr_eq(p, &pool))) {
-            *slot = PoolSlot::Held(a);
+    /// Takes back the first pool slot that is out, in [`PoolName`] order; false when none is.
+    async fn readmit(&self) -> bool {
+        let out = self.pool.lock().iter().filter_map(|(id, slot)| match slot {
+            PoolSlot::Out(pool, before) => Some((*id, pool.clone(), *before)),
+            PoolSlot::Held(_) => None,
+        }).min_by_key(|(_, pool, _)| pool.name as u8);
+        let Some((id, pool, before)) = out else { return false };
+        let mut a = pool.readmit(before).await;
+        match self.pool.lock().iter_mut().find(|(i, _)| *i == id) {
+            Some((_, slot)) => *slot = PoolSlot::Held(a),
+            // An internal call that ended meanwhile (cancelled in another branch) took its entry:
+            // no task ran on this slot.
+            None => a.completes = false,
         }
         true
     }
@@ -457,36 +447,44 @@ impl Held {
 }
 
 /// Runs `fut` holding the slots of a request: its pool's (put in with [`hold`]) and the node's
-/// (`node`). Inside a request (an internal call) it runs in that request's.
+/// (`node`). Inside a request (an internal call) it runs in that request's. In debug builds, a
+/// request that ends with its slots owed fails: a wait dropped and gone on from without
+/// [`settle`] (its pool task never counted completed).
 pub(crate) async fn holding<F: Future>(node: Option<Arc<dyn NodeSlots>>, fut: F) -> F::Output {
     if HELD.try_with(|_| ()).is_ok() {
-        return INTERNAL.scope((), fut).await;
+        // Another request's node slots held across this one's waits are the deadlock remote
+        // waits exist to avoid: such a request runs on a task of its own.
+        debug_assert!(node.is_none(), "a request with node slots inside another request");
+        return fut.await;
     }
     let held = Arc::new(Held { pool: Mutex::new(Vec::new()), node, flows: Mutex::new(Flows { live: 1, ..Flows::default() }), taken: tokio::sync::Notify::new() });
-    HELD.scope(held, fut).await
+    let out = HELD.scope(held.clone(), fut).await;
+    debug_assert!(!held.flows.lock().out, "a request ends with its slots owed: a dropped wait went on without thread_pool::settle");
+    out
 }
 
 /// The request's pool slot, kept where [`remote`] can give it back; it ends (a completed task)
 /// when the guard drops.
 pub(crate) fn hold(a: Option<Admission>) -> Holding {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     match (a, HELD.try_with(Arc::clone)) {
         (Some(a), Ok(held)) => {
-            let pool = a.pool.clone();
-            held.pool.lock().push((PoolSlot::Held(a), INTERNAL.try_with(|_| ()).is_err()));
-            Holding(Ok((held, pool)))
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            held.pool.lock().push((id, PoolSlot::Held(a)));
+            Holding(Ok((held, id)))
         }
         (a, _) => Holding(Err(a)),
     }
 }
 
 /// A request's pool slot ([`hold`]).
-pub(crate) struct Holding(Result<(Arc<Held>, Arc<Pool>), Option<Admission>>);
+pub(crate) struct Holding(Result<(Arc<Held>, u64), Option<Admission>>);
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        if let Ok((held, pool)) = &self.0 {
+        if let Ok((held, id)) = &self.0 {
             let mut slots = held.pool.lock();
-            if let Some(i) = slots.iter().rposition(|(slot, _)| Arc::ptr_eq(slot.pool(), pool)) {
+            if let Some(i) = slots.iter().position(|(i, _)| i == id) {
                 drop(slots.remove(i));
             }
         }
@@ -530,14 +528,6 @@ pub async fn settle() {
     }
 }
 
-/// Checks, in debug builds, that a request ends holding what it holds: a wait dropped and gone
-/// on from without [`settle`] would end it owed (its pool task never counted completed).
-pub(crate) fn debug_assert_settled() {
-    if cfg!(debug_assertions) {
-        let _ = HELD.try_with(|h| debug_assert!(!h.flows.lock().out, "a request ends with its slots owed: a dropped wait went on without thread_pool::settle"));
-    }
-}
-
 /// Whether the request already holds a slot of `pool` (an internal call's caller, up the chain):
 /// the internal call runs on it rather than admitting on the pool again. Otherwise callers that
 /// hold every slot of a pool (SQL, EQL, MVT, whose internal `_search`es admit on the same
@@ -546,9 +536,10 @@ pub(crate) fn debug_assert_settled() {
 /// A riding call counts as no task of its own (the pool's `active`, `completed` and task time
 /// count its caller once): don't re-admit it to make `_cat/thread_pool` count it. Internal calls
 /// a request makes in parallel branches share its one slot, as a pool gates one request per slot;
-/// none of the pooled APIs fans out internal calls today.
+/// one that rides another internal call's slot goes on with no slot of that pool once the other
+/// ends. None of the pooled APIs fans out internal calls today.
 pub(crate) fn rides_caller(pool: &Arc<Pool>) -> bool {
-    HELD.try_with(|h| h.pool.lock().iter().any(|(slot, _)| matches!(slot, PoolSlot::Held(a) if Arc::ptr_eq(&a.pool, pool)))).unwrap_or(false)
+    HELD.try_with(|h| h.pool.lock().iter().any(|(_, slot)| matches!(slot, PoolSlot::Held(a) if Arc::ptr_eq(&a.pool, pool)))).unwrap_or(false)
 }
 
 /// Polls `futs` to completion together, as branches of the request ([`remote`] gives its slots
@@ -736,7 +727,10 @@ pub(crate) async fn admit_request(ctx: &crate::rest::Ctx<'_>) -> Result<Option<A
     if rides_caller(pool) {
         return Ok(None);
     }
-    match pool.admit().await {
+    // Queued, it holds none of the request's slots (an internal call's caller's): taking the
+    // pool's while it held the node's would be the order inversion `settle` avoids. A free slot,
+    // or a full queue's refusal, answers at the first poll.
+    match remote(pool.admit()).await {
         Ok(a) => Ok(Some(a)),
         Err(r) => Err(rejection_reply(ctx, &r)),
     }
@@ -1043,6 +1037,73 @@ mod tests {
             assert!(n.held.load(Ordering::SeqCst), "settled");
         })
         .await;
+    }
+
+    /// A node of one running slot shared by every request, granted in FIFO order (the fair queue
+    /// within one cluster).
+    struct OneSlot {
+        sem: Arc<tokio::sync::Semaphore>,
+        held: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    }
+
+    impl NodeSlots for OneSlot {
+        fn give_back(&self) {
+            let p = self.held.lock().take();
+            drop(p);
+        }
+
+        fn take_back(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let p = self.sem.clone().acquire_owned().await.unwrap();
+                *self.held.lock() = Some(p);
+            })
+        }
+    }
+
+    /// Two requests take back the same two slots after their waits: Q (a `_search` waiting on its
+    /// inference endpoint) its own `search` slot and the node's; W (chat's `_answer`, a watch's
+    /// `_execute`: no `search` slot of its own) the node's and its internal `_search`'s `search`
+    /// slot. W's wait ends while another tenant holds the node's one slot, then Q's. Taking the
+    /// node's before a pool's, W would hold the node and queue for the `search` slot Q holds,
+    /// while Q waits for the node: every running slot of the node could stall that way. Pools
+    /// come back first, so W takes `search`, then the node, and both end.
+    #[tokio::test]
+    async fn pool_slots_come_back_before_the_nodes_so_two_requests_never_wait_on_each_other() {
+        let search = Pool::new(PoolName::Search, "n", 1, 1, Some(10), true);
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let node = |sem: &Arc<tokio::sync::Semaphore>| -> Arc<dyn NodeSlots> {
+            Arc::new(OneSlot { sem: sem.clone(), held: Mutex::new(Some(sem.clone().try_acquire_owned().unwrap())) })
+        };
+        let idle = || search.stats().active == 0 && sem.available_permits() == 1;
+        let (tq, rq) = tokio::sync::oneshot::channel::<()>();
+        let (tw, rw) = tokio::sync::oneshot::channel::<()>();
+        let s = search.clone();
+        let q = tokio::spawn(holding(Some(node(&sem)), async move {
+            let _h = hold(Some(s.admit().await.ok().unwrap()));
+            remote(async { rq.await.ok() }).await;
+        }));
+        until("Q waits holding nothing", idle).await;
+        let s = search.clone();
+        let w = tokio::spawn(holding(Some(node(&sem)), async move {
+            holding(None, async move {
+                let _h = hold(Some(s.admit().await.ok().unwrap()));
+                remote(async { rw.await.ok() }).await;
+            })
+            .await
+        }));
+        until("W waits holding nothing", idle).await;
+        let other_tenant = sem.clone().acquire_owned().await.unwrap();
+        tw.send(()).unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tq.send(()).unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(other_tenant);
+        let both = tokio::time::timeout(Duration::from_secs(2), async { (q.await.is_ok(), w.await.is_ok()) }).await;
+        assert_eq!(both.ok(), Some((true, true)), "deadlock: one holds the search slot and waits for the node, the other holds the node and waits for the search slot");
     }
 
     /// EQL's internal point in time and `_search` pages admit on the `search` pool their caller
