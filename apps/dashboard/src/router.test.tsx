@@ -27,6 +27,7 @@ describe("the route tree", () => {
     expect(route("/acme/web/opengraph-image")).toBe("/$owner/$repo/opengraph-image");
     expect(route("/acme/web/changes/12/opengraph-image")).toBe("/$owner/$repo/changes/$number/opengraph-image");
     expect(route("/acme/web/work/12/opengraph-image")).toBe("/$owner/$repo/work/$number/opengraph-image");
+    expect(route("/opengraph-image/acme")).toBe("/opengraph-image/$owner");
   });
 
   it("gives a bot's profile its own page, ahead of a repo of the same name", () => {
