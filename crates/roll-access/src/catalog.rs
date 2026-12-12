@@ -1229,6 +1229,13 @@ fn secrets_import_action(b: &Value) -> Action {
 /// Rotating a link redeploys the environment it names, or every one that uses the link
 /// (production among them) when it names none: `deploy` too unless it names one other than
 /// production, as a deploy there is.
+/// A call whose answer is a credential shown once (a token, an install code, a signing secret)
+/// needs `reveal` before it runs: asked, it waits for a person before anything is made; refused,
+/// nothing is. Redacting it afterwards would leave a live credential nobody can use.
+fn mints_credential(_: &Value) -> Vec<Action> {
+    vec![Action::Reveal]
+}
+
 fn apps_rotate_also(b: &Value) -> Vec<Action> {
     match b.get("environment").and_then(Value::as_str) {
         Some(e) if e != "production" => Vec::new(),
@@ -2791,8 +2798,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/owners/{owner}/", "code", ADMIN, Tgt::Product),
     // Credentials made here and answered once: an owner token (`rlc_…`, the owner's whole roll
     // code) and a review app's token and signing secret (`rla_…`, `rls_…`).
-    row("POST", "/v1/code/owners/{owner}/tokens", "code", ADMIN, Tgt::Product).reveals(&["token"]),
-    row("POST", "/v1/code/owners/{owner}/review-apps", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]),
+    row("POST", "/v1/code/owners/{owner}/tokens", "code", ADMIN, Tgt::Product).reveals(&["token"]).needs_too(mints_credential),
+    row("POST", "/v1/code/owners/{owner}/review-apps", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]).needs_too(mints_credential),
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
     // An owner's public page (roll code shows each caller only the repos they read, and usage only
     // when the owner shows it or the caller manages it): reads. Following is the person's own
@@ -2822,7 +2829,7 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
-    row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]),
+    row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]).needs_too(mints_credential),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
     // The hosts roll code connects to and what each can do: static, nobody's.
     row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
@@ -2846,10 +2853,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
     // (`rlm_…`) is a credential: redacted unless the grant may reveal (`CREDENTIAL_ANSWERS`).
-    row("POST", "/v1/code/agents/{owner}/machines", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["token"]),
+    row("POST", "/v1/code/agents/{owner}/machines", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["token"]).needs_too(mints_credential),
     // An install code is a login approved in advance: one exchange makes a machine and its token,
     // so the code (`rli_…`) is a credential too.
-    row("POST", "/v1/code/agents/{owner}/install-codes", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["code"]),
+    row("POST", "/v1/code/agents/{owner}/install-codes", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["code"]).needs_too(mints_credential),
     // A share is an anonymous link to a copy of the thread (prompts, code, tool output): how its
     // content leaves the owner, as previews' and secrets' shares are.
     row("POST", "/v1/code/agents/{owner}/threads/{thread}/shares", "agents", REVEAL, one(&["owner"], "owner")),
@@ -3339,6 +3346,17 @@ mod tests {
         ("GET", "/v1/code/agents/connect", "-", Some("takes a machine token, answers none")),
         ("POST", "/v1/previews/hooks/{secret}", "-", Some("takes a hook's secret in its path, answers none")),
     ];
+
+    /// docs/permissions.md, "Credentials in answers": a call that mints a credential shown once
+    /// needs reveal before it runs, so none is made that its caller can't see.
+    #[test]
+    fn a_credential_shown_once_needs_reveal_before_it_is_made() {
+        for (m, route) in [("POST", "/v1/code/owners/{owner}/tokens"), ("POST", "/v1/code/owners/{owner}/review-apps"), ("POST", "/v1/code/review-apps/{id}/rotate"), ("POST", "/v1/code/agents/{owner}/machines"), ("POST", "/v1/code/agents/{owner}/install-codes")] {
+            let f = find(m, route, route).unwrap_or_else(|| panic!("{m} {route} has no row"));
+            let more = f.row.needs_too.map(|n| n(&Value::Null)).unwrap_or_default();
+            assert!(more.contains(&Action::Reveal), "{m} {route} mints a credential shown once: `.needs_too(mints_credential)`");
+        }
+    }
 
     /// docs/permissions.md, "Credentials in answers": a grant that may not reveal never gets a
     /// credential roll makes in the clear, whatever else it may do.

@@ -939,7 +939,11 @@ have webhook secrets. Such rows name their credential fields, and unless the gra
 that resource, the gate replaces them in the answer before it leaves: a URL keeps everything but its
 password (`postgres://roll:redacted@host/main`), anything else becomes `"[redacted]"`. A token that
 may create a database without `reveal` gets the new database, not its password. `ask` for `reveal`
-counts as not allowed here: an answer is never held for a person.
+counts as not allowed here: an answer is never held for a person. A call that makes a credential
+shown only once (roll code's owner tokens, review apps and their rotation, agent machines and
+install codes) needs `reveal` itself, before it runs: asked, it waits for a person before anything
+is made; refused, nothing is. Decided 2026-12-12 (review 12): redacting a credential shown once
+would leave it live and unusable, a token nobody can see but that still works until revoked.
 
 A credential roll makes and answers once (an `rl?_…` token, code or secret) is one too, whatever
 action its route is: adding an agents machine (`token`, `rlm_…`) or an install code (`code`,
