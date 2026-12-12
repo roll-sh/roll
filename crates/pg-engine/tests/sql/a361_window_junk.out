@@ -189,6 +189,81 @@ id:int4 | r:int8
 4 | 2
 -- SELECT 4
 
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t, id, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id
+QUERY PLAN:text
+Sort
+  Output: t, id, (count(*) OVER w1), k
+  Sort Key: (count(*) OVER w1), a361w_t.id
+  ->  WindowAgg
+        Output: t, id, count(*) OVER w1, k
+        Window: w1 AS (PARTITION BY a361w_t.k)
+        ->  Sort
+              Output: k, t, id
+              Sort Key: a361w_t.k
+              ->  Seq Scan on public.a361w_t
+                    Output: k, t, id
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT f, id, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id
+QUERY PLAN:text
+Sort
+  Output: f, id, (count(*) OVER w1), k
+  Sort Key: (count(*) OVER w1), a361w_t.id
+  ->  WindowAgg
+        Output: f, id, count(*) OVER w1, k
+        Window: w1 AS (PARTITION BY a361w_t.k)
+        ->  Sort
+              Output: k, f, id
+              Sort Key: a361w_t.k
+              ->  Seq Scan on public.a361w_t
+                    Output: k, f, id
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t, id, row_number() OVER (PARTITION BY k ORDER BY f) AS r FROM a361w_t ORDER BY r, id
+QUERY PLAN:text
+Sort
+  Output: t, id, (row_number() OVER w1), f, k
+  Sort Key: (row_number() OVER w1), a361w_t.id
+  ->  WindowAgg
+        Output: t, id, row_number() OVER w1, f, k
+        Window: w1 AS (PARTITION BY a361w_t.k ORDER BY a361w_t.f ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Output: f, k, t, id
+              Sort Key: a361w_t.k, a361w_t.f
+              ->  Seq Scan on public.a361w_t
+                    Output: f, k, t, id
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT f, t, k, id, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id
+QUERY PLAN:text
+Sort
+  Output: f, t, k, id, (count(*) OVER w1)
+  Sort Key: (count(*) OVER w1), a361w_t.id
+  ->  WindowAgg
+        Output: f, t, k, id, count(*) OVER w1
+        Window: w1 AS (PARTITION BY a361w_t.k)
+        ->  Sort
+              Output: k, f, t, id
+              Sort Key: a361w_t.k
+              ->  Seq Scan on public.a361w_t
+                    Output: k, f, t, id
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id, k, t, f, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id
+QUERY PLAN:text
+Sort
+  Output: id, k, t, f, (count(*) OVER w1)
+  Sort Key: (count(*) OVER w1), a361w_t.id
+  ->  WindowAgg
+        Output: id, k, t, f, count(*) OVER w1
+        Window: w1 AS (PARTITION BY a361w_t.k)
+        ->  Sort
+              Output: k, id, t, f
+              Sort Key: a361w_t.k
+              ->  Seq Scan on public.a361w_t
+                    Output: k, id, t, f
+-- EXPLAIN
+
 > EXPLAIN (VERBOSE, COSTS OFF) SELECT id, rank() OVER (PARTITION BY k ORDER BY f DESC) AS r FROM a361w_t WHERE id % 3 = 0 ORDER BY r DESC, id LIMIT 6
 QUERY PLAN:text
 Limit
@@ -284,6 +359,20 @@ id:int4 | r:int8
 3 | 1
 4 | 2
 -- SELECT 4
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS r FROM a361w_t ORDER BY r, id
+QUERY PLAN:text
+Sort (actual rows=30000.00 loops=1)
+  Sort Key: (row_number() OVER w1), id
+  Sort Method: quicksort  Memory: 1940kB
+  ->  WindowAgg (actual rows=30000.00 loops=1)
+        Window: w1 AS (PARTITION BY ((k % 3)) ORDER BY id ROWS UNBOUNDED PRECEDING)
+        Storage: Memory  Maximum Storage: 17kB
+        ->  Sort (actual rows=30000.00 loops=1)
+              Sort Key: ((k % 3)), id
+              Sort Method: quicksort  Memory: 1472kB
+              ->  Seq Scan on a361w_t (actual rows=30000.00 loops=1)
+-- EXPLAIN
 
 > DROP TABLE a361w_t
 -- DROP TABLE
