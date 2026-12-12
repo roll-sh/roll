@@ -157,6 +157,13 @@ export interface CodeInfo {
       orgs?: Record<string, { repos: "read" | "write" | "admin" | null; manages: boolean }>;
     };
   };
+  /** The admin's only: the reseal after a deployment-key rotation (docs/secrets.md, "Key rotation"). */
+  reseal?: {
+    key?: string;
+    resealed: "all" | number | null;
+    unopened?: number;
+    finished_at?: number | null;
+  };
 }
 
 export interface RepoStats extends CodeStats {

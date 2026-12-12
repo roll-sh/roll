@@ -664,25 +664,25 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
         let code = common::open_in(dir.path(), move |c| c.review.secret_key = k);
         App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() }
     };
-    let (hook, secret) = {
+    let (hook, secret, old) = {
         let a = open(old_key, None);
         a.repo("acme", "api").await;
         let created = a.ok("POST", &format!("{P}/webhooks"), Some(json!({ "url": format!("{}/rotated", rx.url) }))).await;
         a.ok("POST", "/v1/code/owners/acme/review-apps", Some(json!({ "name": "bot", "webhook_url": "https://hooks.example.invalid/T0FAKE/rotated" }))).await;
         assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], "all", "one key: nothing to reseal");
-        let made = (created["webhook"]["id"].as_str().unwrap().to_string(), created["secret"].as_str().unwrap().to_string());
-        gone(Arc::downgrade(&a.code)).await;
-        made
+        (created["webhook"]["id"].as_str().unwrap().to_string(), created["secret"].as_str().unwrap().to_string(), Arc::downgrade(&a.code))
     };
+    gone(old).await;
     // Rotated: the new key seals, the old one still opens, and the sweep moves what it sealed.
-    {
+    let rotated = {
         let a = open(new_key, Some(old_key));
         assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], 0, "not yet");
         while a.code.reseal_page().unwrap() {}
         let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
         assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
-        gone(Arc::downgrade(&a.code)).await;
-    }
+        Arc::downgrade(&a.code)
+    };
+    gone(rotated).await;
     // The old key gone: everything still opens.
     let a = open(new_key, None);
     assert_eq!(a.ok("GET", "/v1/code/owners/acme/review-apps", None).await[0]["webhook_url"], json!("https://hooks.example.invalid"));
