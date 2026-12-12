@@ -1062,6 +1062,7 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
     let (timed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut rec.events).into_iter().partition(|e| matches!(e, Event::Res { .. }));
     rec.events = rest;
     let mut joined = vec![false; added.len()];
+    let mut apart = Vec::new();
     for r in timed {
         match join(&r, &added, &joined) {
             Some(n) => {
@@ -1070,9 +1071,10 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
                     (*rt, *rms, *ri, *rz, *rp) = (t, ms, i, z, p);
                 }
             }
-            None => added.push(r),
+            None => apart.push(r),
         }
     }
+    added.extend(apart);
     // In time with the rest, after what happened at the same moment.
     added.sort_by_key(Event::t);
     let mut events = Vec::with_capacity(rec.events.len() + added.len());
@@ -1758,8 +1760,8 @@ mod tests {
     fn a_request_the_browser_timed_joins_rolls_line_of_it() {
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
             { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] },
+            { "k": "res", "t": 385, "ms": 50, "u": "/api/pay", "i": "img" },
             { "k": "res", "t": 390, "ms": 120, "u": "/api/items", "i": "fetch", "z": 900, "p": [[0, 0], [2, 3], [5, 10], [8, 7], [20, 80], [100, 20]] },
-            { "k": "res", "t": 395, "ms": 50, "u": "/api/pay", "i": "img" },
             { "k": "res", "t": 396, "ms": 50, "u": "https://cdn.test/api/items", "i": "fetch" },
         ] });
         let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
