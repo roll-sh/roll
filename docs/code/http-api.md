@@ -30,6 +30,14 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                                            with the request's X-Roll-Agent / X-Roll-User; null when anonymous or invalid */}}}
                 The caller is whoever the request's Bearer token is; the dashboard checks a token with it, and
                 compares `reviewer` with a thread's or review's author to know which are the viewer's.
+                To the admin (the operator's token, an admin's session; never a scoped token) also
+                reseal: {key /* the current deployment key's id: a hash, never the key */,
+                         resealed: "all" | number | null, unopened: number, finished_at: number | null}:
+                after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
+                sealed again with the new key (`src/reseal.rs`); "all" once a pass under the current key
+                finished with every value opened, so roll code no longer needs the previous key; else how
+                many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
 GET /v1/code/names/{name} → {name, available: bool, reason: null | "taken" | "reserved" | "invalid", message: string | null}
