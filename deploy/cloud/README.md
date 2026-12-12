@@ -68,6 +68,17 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **A latency alarm in a swap's watch** (2026-12-12, bfc2822aa, issue #2579). The swap went out
+  (23:27 UTC) and `roll-cloud-latency` crossed 2000 ms from the minute it began (23:26, up to 4.5 s
+  until 23:30), so it swapped back. No node stopped or failed, and the next deploy, b9290a0a5, with
+  the same change in it, swapped and watched green at 23:50 and closed the issue: the change wasn't
+  the cause. Which product's p99 it was isn't in the log: `explain` (a failure's issue, `diagnose`)
+  now lists the products whose p99 passed `LATENCY_P99_MS` (2000), with those minutes. Letting
+  scaling go after the rollback also hit `ConcurrentUpdateException` (an update a moment before
+  still applying); it's tried three times now (#PR_NUMBER). The runs then building and deploying
+  side by side (b9290a0a5's deploy, 11afe77d1's build) can't meet: the build and deploy jobs each
+  have their own concurrency group, and a deploy's release pruning keeps the five newest releases,
+  a fresh build's among them.
 - **Two deploys into a failing node, and a red green one** (2026-12-11, issue #2486). 237c95e3e's
   swap saw `handoff-failures` (21:08, 21:09) and swapped back (one more at 21:11). From 21:17 one
   node (task 9fecb1bb, up since 17:09) answered in about 8 s, then failed its health checks; ECS
