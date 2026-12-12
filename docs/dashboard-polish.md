@@ -1511,15 +1511,27 @@ automations keyed on tags hear of a release's. An archive leaves out a path with
 drive letter (an extractor on Windows reads them as directories) and holds a path a pushed tree
 repeats once (#2557).
 
+A private repo's archive downloads (a release's source code, the Clone panel's Download ZIP) were
+plain links, which carry a session's cookie but never a token: someone reading with a token got a
+404. They fetch with the token and save from memory now when the browser has one and the repo isn't
+public (`components/code/download-link.tsx`); a public repo or a session keeps the plain link
+(#2559).
+
+## Muting a thread, and the inbox's filters (#2565)
+
+A person mutes a pull request or issue (GitHub's Unsubscribe; `PUT|DELETE …/{changes|work}/{id}/mute`):
+while muted only a mention of them writes their row there, and their row stays as it was. The inbox
+lists only unread rows, one kind of cause (mentions, replies, assigned, or their pull requests'
+outcomes) or one repo on request, and each row says whether it's muted, with a bell to mute it there.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - A release's source links can't carry a token (a private repo read by token, not a session).
-   - Completeness: release assets, generated notes, a tag picker; inbox mute, mark unread, filters,
-     live updates, keyboard triage; cards for scripts Geist lacks.
+   - Completeness: release assets, generated notes, a tag picker; inbox mark unread, live updates,
+     keyboard triage, a mute on the pull request's and issue's own page; cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

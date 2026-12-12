@@ -970,9 +970,58 @@ pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
 /// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
 /// cluster of `dialect`: what a read that only lists or describes doesn't do.
 pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
+    api_of(dialect, method, uri).is_some_and(runs_searches)
+}
+
+/// What a request does when its client disconnects, read from its route once
+/// ([`on_disconnect`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OnDisconnect {
+    /// It runs a search ([`searches`]): [`handle_shared_admitted`] runs it on a thread of its own
+    /// and cancels it when its future is dropped.
+    pub searches: bool,
+    /// It stops with its client: a search, or another request that only reads. Everything else
+    /// runs to its end, as on Elasticsearch, which cancels only what runs on a
+    /// `RestCancellableNodeClient` (the searches): every write, a by-query run, an index's
+    /// creation, a snapshot, and a call to an inference endpoint. The server keeps running such a
+    /// request after its client goes (`search_server::node::Lease::acquire_and_serve`).
+    pub stops: bool,
+}
+
+/// [`OnDisconnect`] for `method` `uri` on a cluster of `dialect`. Besides a search, only a
+/// `POST` known to read stops: its action, the name authorization knows it by, is listed
+/// ([`privileges::listed_action`], never a name-built guess) and reads (`indices:data/read/…`,
+/// `indices:monitor/…` or `cluster:monitor/…`), or it's one of the reads Elasticsearch files
+/// under an admin action (`_analyze`, a datafeed's preview, the security queries). A call to an
+/// inference endpoint completes, as Elasticsearch lets it answer. Completing is the safe side:
+/// a read that runs on costs a permit and some CPU, a write cut short can leave a state save
+/// without its publish.
+///
+/// [`privileges::listed_action`]: crate::xpack::security::privileges::listed_action
+pub fn on_disconnect(dialect: Dialect, method: &str, uri: &str) -> OnDisconnect {
+    let Some(api) = api_of(dialect, method, uri) else { return OnDisconnect::default() };
+    let searches = runs_searches(api);
+    let reads = || {
+        let name = api.name();
+        if !method.eq_ignore_ascii_case("POST") || name.starts_with("inference.") {
+            return false;
+        }
+        if matches!(name, "indices.analyze" | "ml.preview_datafeed") || name.starts_with("security.query_") {
+            return true;
+        }
+        crate::xpack::security::privileges::listed_action(name)
+            .is_some_and(|(_, action)| ["indices:data/read/", "indices:monitor/", "cluster:monitor/"].iter().any(|p| action.starts_with(p)))
+    };
+    OnDisconnect { searches, stops: searches || reads() }
+}
+
+fn api_of(dialect: Dialect, method: &str, uri: &str) -> Option<Api> {
     let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
-    Method::parse(&method.to_ascii_uppercase())
-        .is_some_and(|m| matches!(routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }), Routed::Found(r) if runs_searches(r.api)))
+    let m = Method::parse(&method.to_ascii_uppercase())?;
+    match routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }) {
+        Routed::Found(r) => Some(r.api),
+        _ => None,
+    }
 }
 
 /// [`handle`] for a cluster the caller shares: a search runs on a blocking thread and is
@@ -981,15 +1030,16 @@ pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
 /// (`RestCancellableNodeClient`). Its scripts and collectors poll the flag, so a script that
 /// loops forever stops instead of burning a core.
 pub async fn handle_shared(cluster: &std::sync::Arc<Cluster>, req: EsRequest) -> EsResponse {
-    handle_shared_admitted(cluster, req, None, None).await
+    let searches = searches(cluster.dialect, &req.method, &req.uri);
+    handle_shared_admitted(cluster, req, searches, None, None).await
 }
 
 /// [`handle_shared`] for a request whose pool slot the caller took, holding `node`'s slots too
-/// ([`handle_admitted`]).
-pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
+/// ([`handle_admitted`]); `searches`: whether it [`searches`], which the caller read already.
+pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, searches: bool, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
     // A client's request: its audit context covers the calls it makes to the cluster too.
     let audit = crate::xpack::security::audit::scope(cluster, &req);
-    if !searches(cluster.dialect, &req.method, &req.uri) || !can_block_in_place() {
+    if !searches || !can_block_in_place() {
         return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted, node)).await;
     }
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
