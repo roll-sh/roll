@@ -1112,6 +1112,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some((rt, _)) = &preview_hosts {
         rt.set_oidc_fetch(secrets::oidc_fetch(&args, !auth.enforcing()));
     }
+    // …and another site's fonts a preview's session replay shows, fetched when it's kept.
+    if let Some(e) = &previews_engine {
+        let _ = e.outside.set(secrets::page_fetch(args.code_webhook_allow_private.unwrap_or(!auth.enforcing())));
+    }
     // Approvals can be posted to a Slack channel through roll code's chat ops.
     if let Some(c) = &code {
         access::chat(&access, &c.code);

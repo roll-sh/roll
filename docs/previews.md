@@ -2668,9 +2668,10 @@ project's `days` is deleted, not archived.
 The pictures and fonts a replay shows from the preview's own hosts are kept beside it, once a
 preview, and sealed as bytes (a third more than they are): a page's few fonts (a median one 28 KiB,
 measured on 34 real sites) cost once however many of its 50 sessions show them, and its pictures
-(a median one 23 KiB, a hero photo a few hundred) once each. They're inside each recording's
-2 MiB with its JSON and inside the project's 64 MiB sealed with its sessions, each once ("Its
-pictures and fonts, from roll").
+(a median one 23 KiB, a hero photo a few hundred) once each; a photo past 1 MiB is kept shrunk
+to the size it was shown at, and another site's font past the recorder's budget as roll fetched
+it. They're inside each recording's 2 MiB with its JSON and inside the project's 64 MiB sealed
+with its sessions, each once ("Its pictures and fonts, from roll").
 
 ### Deploy hooks
 
@@ -3309,14 +3310,18 @@ service's: "Notes on every preview", below).
     its `local()` ones: the page's own origin's by its URL, made whole, which roll keeps itself
     ("Its pictures and fonts, from roll", below); another host's as a `data:` URL where the
     recorder can read it (fetched once a page, Latin faces first, while its budget lasts), or by
-    its URL when it can't, which roll keeps when that host is one of the preview's (a `cdn`
-    service's) and leaves out otherwise (`none`), so its text plays in a system font and the
-    player says so. A `data:` font the recorder can't keep (not a font, or the snapshot too big
-    with it) is left out too, and the `<style>` says so (`data-roll-dropped="2 fonts"`). A face
+    its URL when it can't (that host doesn't allow it, or it's past the budget), which roll
+    keeps: from the preview's own host when it's one of the preview's (a `cdn` service's), or
+    fetched from that site when the recording is kept when it's another site's `https:` URL
+    (LogRocket and PostHog keep those too). An `http:` one of another site is left out (`none`),
+    so its text plays in a system font and the player says so. A `data:` font the recorder can't
+    keep (not a font, or the snapshot too big with it) is left out too, and the `<style>` says so
+    (`data-roll-dropped="2 fonts"`). A face
     of a family the page hasn't loaded keeps only its `local()` ones: nothing shows in it.
     Budgets, inside the 2 MiB: CSS 256 KiB a stylesheet with its imports and 384 KiB a snapshot
     (past either: `data-roll-skipped="too big"`); `data:` fonts 96 KiB each and 256 KiB in all
-    (about a third more as base64). The first snapshot waits for the fonts, 3 s at most; a
+    (about a third more as base64; a font past them goes by its URL, which roll fetches itself,
+    up to 384 KiB). The first snapshot waits for the fonts, 3 s at most; a
     stylesheet added later is sent once it and its fonts have loaded.
   - **Rules added through the CSS object model** (a styled-components or Emotion app in
     production adds its rules with `insertRule`, which no DOM mutation shows; rrweb's,
@@ -3483,12 +3488,15 @@ service's: "Notes on every preview", below).
       sent is replaced): its `pictures`, those it shows from its page's own origin (an `<img>`'s,
       a `<source>`'s, an `<input type=image>`'s and an SVG `<image>`'s one picture, a `srcset`'s
       candidate nearest above its recorded width, and the `url()`s its CSS keeps; never one a
-      masked region held, another host's, a `/__roll/` path; 64 at most), and its `fonts`, those
-      its kept `@font-face` rules load from the preview's own services' origins (its page's and
-      the others', 24 at most).
+      masked region held, another host's, a `/__roll/` path; 64 at most) with the largest size
+      each was shown at (`shown`: an `<img>`'s box as the recorder measured it, else the largest
+      viewport the recording has; the recorder's word, so 4096 CSS pixels each way at most), and
+      its `fonts`, those its kept `@font-face` rules load from the preview's own services' origins
+      (its page's and the others') and from other sites by `https:` (24 at most).
     - **Read once, when it's kept**, in the background (the page that sent it isn't kept
       waiting), through roll's own way in as `…/fetch` reads a page: a GET of that path of the
-      service it's on (a picture only from the recording's own service), as it is then. Kept only
+      service it's on (a picture only from the recording's own service), as it is then; another
+      site's font from its site ("Other sites' fonts, fetched by roll", below). Kept only
       a 200 answered whole (all its `Content-Length` says), within its cap, and only what its
       bytes are: a picture the service called an image whose bytes are a whole PNG (its `IEND`
       last), JPEG, GIF, WebP (its RIFF size its length), AVIF (its boxes end to end) or SVG (its
@@ -3505,11 +3513,51 @@ service's: "Notes on every preview", below).
       before; of 228 fonts the median was 28 KiB, the 90th percentile 72 KiB and the largest
       379 KiB. So a picture is kept up to 1 MiB (99.4% of them) and a font up to 384 KiB (all of
       them), a recording's fonts up to 1 MiB in all.
-    - **Not downscaled.** Shrinking a photo to the size it was shown at means decoding a page's
-      picture, which rolld never does in its own process, and a sandbox per picture (a container)
-      costs a second and more where the picture costs its bytes once a preview. The `srcset`
+    - **Photos past 1 MiB, shrunk outside rolld** (LogRocket and PostHog keep them). The `srcset`
       candidate nearest the width it was shown at is the one listed, which is what a responsive
-      page already sized for it.
+      page already sized for it; a picture still past 1 MiB (a hero photo a page didn't size) is
+      read up to 16 MiB and kept shrunk to the largest size it was shown at, twice its CSS pixels
+      (a high-density screen's) and never larger than it is, as a WebP, then held to the same
+      1 MiB, the recording's 2 MiB and the project's 64 MiB as every other kept picture.
+      - **Never decoded in rolld.** rolld reads only its header (a PNG's `IHDR`, a JPEG's frame
+        header, a WebP's frame or canvas, an AVIF's `ispe`), and refuses one that says it holds
+        more than 40 million pixels or 16,384 on a side before anything decodes it (a
+        decompression bomb: a few KiB that would need gigabytes). Only a still PNG, JPEG, WebP or
+        AVIF: a GIF, an animated WebP and an AVIF sequence would lose their motion, and an SVG
+        isn't a photo, so those stay skipped.
+      - **The sandbox is roll's browsers image** (`BROWSERS_IMAGE`, `roll-previews-shot:1.64.1`,
+        the screenshot image with `playwright-core`, built once a node from `BROWSERS_DOCKERFILE`
+        as the other browsers' screenshots build it; unchanged). Chromium decodes pages' pictures
+        for a living, in its own sandboxed decoders, and it's already on every node that takes
+        screenshots, so nothing new is pulled or trusted; a decoder of roll's own (the `image`
+        crate) would decode in a process that holds roll's keys, and a smaller image of one
+        (ImageMagick, libvips) would be a second image to pin, build and patch. One container a
+        recording for all its photos (4 at most), `--network none`, no capabilities, read-only
+        but a 256 MiB `/tmp`, 1 GiB and one CPU, 20 s and 15 s a photo at most; the photos go in
+        on its stdin and come back a line each, read up to their caps (`runtime::shrink_in`,
+        `shrink.js`). What comes back is the page's picture: kept only a whole WebP within 1 MiB
+        whose header says it's no larger than asked, and only the reasons roll knows.
+      - **Or skipped, saying why.** One that can't be shrunk under 1 MiB (or past 16 MiB, a
+        bomb, animated, not decoded, past the 4) isn't kept, and roll keeps why with the
+        recording (`replay_asset_skips`, gone with it): its route's 404 says so ("roll didn't
+        keep that one: 3.0 MiB, past 1.0 MiB: shrunk to 601 pixels at most, still past 1 MiB").
+        Where previews don't run in Docker, none is shrunk, and that's the reason.
+    - **Other sites' fonts, fetched by roll.** A font another site serves that the recorder left
+      as its URL (past its 96 KiB `data:` budget, or one that site doesn't let the visitor's
+      page read) is fetched once from its `https:` URL when the recording is kept, never from the
+      visitor's browser and never when the player asks: the URL is the page's choice, so only
+      through rolld's guarded client (the one roll secrets' webhooks and identities fetch with:
+      public addresses only, a private address written out refused before the resolver and a
+      name resolving only to private ones by `roll_net::PublicOnly`, no redirects, `https:`,
+      15 s, a 2xx), at most 384 KiB (`FONT_MAX`, within the recording's fonts' 1 MiB,
+      `FONT_BYTES`), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
+      font, whatever its `Content-Type` said. Kept, sealed and served as the preview's own fonts
+      are (`…/fonts/{n}`); one not kept says why there. Private addresses only where roll code's
+      webhooks may reach them (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development; an open
+      daemon). A fork's preview's (`trusted: false`) follow the rule its other kept pictures and
+      fonts follow: a note's recording keeps them there too (its page's code chose them, so
+      they're served `outside`, as the rest of its replay is), and a session only at a head a
+      writer approved.
     - **Once a preview.** Each is kept by its digest (HMAC-SHA-256 of its bytes under a key of
       the preview's own, sealed, so a digest says nothing to whoever reads only the database),
       sealed with the deployment key as bytes (a third more as base64, not base64 twice) and bound
@@ -3552,10 +3600,15 @@ service's: "Notes on every preview", below).
       (`Apps::fetch`).
     `visit::tests::a_private_previews_replay_shows_its_own_pictures_to_its_readers`,
     `visit::tests::a_replays_pictures_and_fonts_are_kept_once_a_preview_until_none_shows_them`,
+    `visit::tests::a_replays_photo_past_1_mib_is_kept_shrunk_to_its_shown_size_or_says_why_not`,
+    `visit::tests::another_sites_font_past_the_recorders_budget_is_fetched_from_its_site_when_kept`,
     `store::tests::a_replays_assets_count_once_toward_the_projects_sessions`,
     `recording::assets::tests::an_asset_is_kept_only_whole_and_as_what_its_bytes_are`,
-    `recording::tests::a_replays_fonts_are_kept_only_from_the_previews_own_hosts`,
-    `shot.rs`'s `a_pages_own_fonts_are_recorded_by_url`, `preview-recording.test.ts`.
+    `recording::tests::a_replays_fonts_are_listed_from_its_own_hosts_and_other_sites_by_https`,
+    `shot.rs`'s `a_pages_own_fonts_are_recorded_by_url` and
+    `a_photo_past_1_mib_is_shrunk_in_the_browsers_image_to_its_shown_size`, rolld's
+    `previews::page_fetch_tests::another_sites_font_is_fetched_only_from_a_public_address_without_redirects`,
+    `preview-recording.test.ts`.
   - **Not recorded:** closed shadow roots, another origin's frames, a canvas tainted by another
     origin's pictures, a WebGL canvas's pixels when it doesn't keep its drawing buffer,
     `<video>`, a declaration
@@ -4209,22 +4262,35 @@ service's: "Notes on every preview", below).
     service's code can be kept too, by what its flows ran on main (below).
   - **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
     the code a change touched). Main's preview replays its flows in Chromium with V8's precise
-    coverage on (the DevTools protocol's `Profiler.startPreciseCoverage`, `shot.js`'s `$COVERAGE`;
-    Chromium only): at each of a flow's checkpoints the scripts from the preview's own origin that
-    ran since the flow began are its, each counted whole by the files its source map names
-    (`sourceMappingURL`, else `<script>.map`; fetched only from that origin, no redirects, 16 MiB
-    and 5 s at most, 20 s for a run's maps; a data: URL read in place), read as JSON for its
-    `sources` alone. A bundler's runtime, a virtual module and `node_modules` aren't the repo's;
-    a script with no map roll can read is said by its path (`unmapped`), an inline script by its
-    page's. What a flow that passed ran is kept per flow and per revision of its service main ran
-    (`flow_coverage`, keyed by its steps' digest): file names only, never a script's source or a
-    line, bounded ("Bounds"). A change's push then keeps a flows' run that would replay (its
-    service rebuilt; nothing else it starts from changed but the release's head, whose code is
-    never a browser's) only when every file that differs between the revision its kept result ran
-    and the one the push builds (`files_between`: a revert of a file the run ran, or main's
-    changes a rebase brought in, differ there too, where "since the merge base" alone would miss
-    them) is one roll can see and none is its flows' code, by main's coverage at the change's
-    merge base (`coverage::pick`). Every file must be:
+    coverage on (the DevTools protocol's `Profiler.startPreciseCoverage`, function by function,
+    `shot.js`'s `$COVERAGE`; Chromium only). At each of a flow's checkpoints the scripts from the
+    preview's own origin that ran since the flow began are its, and so is what ran between flows
+    (every flow's). Each script names the files its source map names (`sourceMappingURL`, else
+    `<script>.map`; fetched only from that origin, no redirects, 16 MiB and 5 s at most, 20 s for a
+    run's maps; a data: URL read in place). The map is read as JSON for its `sources`, its
+    `mappings` and a digest of each file's `sourcesContent`. A bundler's runtime, a virtual module
+    and `node_modules` aren't the repo's. A script with no map roll can read is said by its path
+    (`unmapped`), an inline script by its page's. Where the mappings place the script's code (each
+    segment by its generated line and column, in the script's own text, which V8 hands over and
+    roll keeps only as its line starts) and the map carries a file's content, the flow also says
+    that file's lines (`coverage::Lines`, as `<digest>:<runs>`): which hold code of a function that
+    ran in the flow, by V8's innermost function range around the segment, and which only code of
+    functions that never did. A file whose every naming script can't say so (no content, mappings
+    that don't decode or fall outside the script, a script whose text changed between loads, past
+    2,000,000 segments a map) says no lines. Neither does any flow of a run where a worker
+    started (a dedicated, shared or service worker: its code runs where the page's coverage can't
+    see). What a flow that passed ran is kept per flow and per revision of its service main ran
+    (`flow_coverage`, keyed by its steps' digest): file names, digests and line states only, never
+    a script's source, bounded ("Bounds").
+
+    A change's push then keeps a flows' run that would replay (its service rebuilt; nothing else
+    it starts from changed but the release's head, whose code is never a browser's) only when
+    every file that differs between the change's merge base and either the revision its kept
+    result ran or the one the push builds is one roll can see and none is its flows' code, by
+    main's coverage at that merge base (`coverage::pick`). Main's coverage is the merge base's, so
+    what the change did before the kept run counts too (a change that made the run reach a file
+    at its last push makes that file the run's code at this one), and so do a revert and main's
+    changes a rebase brought in. Every file must be:
     - in the service's `github.browser_paths` (gitignore-style, as `paths`): the paths only its
       browser runs. Coverage is the browser's; code the server runs too (rendered there, an API
       route, a server component) is never in it, so a project that sets none keeps replaying
@@ -4233,25 +4299,48 @@ service's: "Notes on every preview", below).
     - none of what coverage can't see: `roll.toml`, a lockfile or what the build installs, a
       migration, a stylesheet (or a component with styles of its own), a page template, build or
       run configuration (`coverage::unseen_kind`);
-    - named by none of the run's flows' scripts, and by some flow's on the service at the merge
-      base: a file no flow's scripts name may have had all its code inlined into another's by the
-      minifier (a constant, a small function), where no map names it, so it always replays.
+    - either named by none of the run's flows' scripts and by some flow's on the service at the
+      merge base (a file no flow's scripts name may have had all its code inlined into another's
+      by the minifier, a constant or a small function, where no map names it, so it always
+      replays), or named by the run's flows' scripts and changed only inside functions none of
+      them ran (`coverage::inert`): every place the push changes it, in the merge base's lines
+      (a Myers line diff against each revision), is inside the body of a function of at least three
+      lines, not on its first or last line (which it may share with code outside it); the
+      function's own lines (inside it, in no function of its) hold some code the maps place, so
+      its code is where they say rather than inlined away; and none of its inner lines ran in any
+      of the run's flows. Functions come from parsing the merge base's file (oxc: `.js`, `.mjs`,
+      `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`; a file that doesn't parse whole, one with a
+      lone CR or a U+2028/U+2029 a bundler may count as a line, or one past 512 KiB has none), and
+      every flow of the run that names the file must say its lines, of the merge base's very
+      content (its digest), so a line is the line main built. A changed line outside every function
+      (a top-level statement, a constant a minifier may have inlined anywhere) replays. A push reads
+      at most 40 such files (`MAX_SHAPES`; past it, a file the run's scripts name is its code).
     And every flow of the run has coverage of its steps there, with no `unmapped` script (a script
     roll can't see into could be any file's). Otherwise the run replays, the activity saying why
     ("its flows checkout, cart on web are replayed: the change touches src/cart.ts, which its flow
-    cart runs"). A run kept so keeps its checkpoints and last runs as one nothing changed for does
+    cart runs"; "…at line 16, outside any function of it that roll saw on main and none of its
+    flows ran"). A run kept so keeps its checkpoints and last runs as one nothing changed for does
     (`kept_from`), saying why (`visual_review.flows[].kept_why`: `not_its_code`, else
     `unchanged`), in the activity ("…weren't replayed at this head: their code isn't in this
     change…"), the sheet and the change's preview panel ("passed at cs_2, not replayed since: its
     code isn't in this change"). It's a run's, not a flow's: a run's flows go one after another
     on the same copies, each from what the ones before it left, so one replayed means all of them
-    are. With one run a service (40 checkpoints or fewer), every file is either that run's flows'
-    or named by no flow, so nothing is kept: the gain is for services with several runs, the ones
-    a push waits on longest. Only Chromium's runs are
+    are. So a service with one run (40 checkpoints or fewer, most projects) keeps it at a push
+    that changes only functions its flows never called: a click handler no flow clicks, a page
+    component no flow visits in the same bundle. Only Chromium's runs are
     picked: another engine's may run a script Chromium never loads (a polyfill for it), so its
-    runs replay as before. Main's and branch previews always replay everything. Whole scripts, not
-    lines, and maps' `sources`, not their mappings: a coarser set, which only ever replays more.
-    `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`.
+    runs replay as before. Main's and branch previews always replay everything.
+
+    What this rests on, past the browser's own: a minifier that moves a function's code into
+    another keeps mappings to where it came from, as a source map is meant to (a constant it folds
+    keeps none, and its line then replays), and doesn't keep a copy of a function it also inlined
+    elsewhere and folded away; and what
+    the build reads from the source as text rather than runs (a class name Tailwind scans for, an
+    `import.meta.glob(…, { eager: true })` Vite hoists to the module's top) changes nothing a flow
+    sees unless a function that ran says so. The server's code, other engines' and a flow rather
+    than a run are in "Next".
+    `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`,
+    `a_single_run_service_keeps_its_run_when_the_push_changes_only_functions_its_flows_never_ran`.
   - **Bounds.** 100 flows a project, 30 steps a flow, 5 checkpoints a flow, 40 a run and 200 in
     all (five runs' worth, taken side by side). Picked from a flows' run measured on ai-server (2026-12-09,
     under a load of about 60 from other work; Playwright's image at the run's 1 CPU and 1 GiB,
@@ -4277,14 +4366,23 @@ service's: "Notes on every preview", below).
     Chromium runs read their coverage within their own time, charged as theirs: 500 scripts a
     flow, a map 16 MiB and 5 s, 20 s for all of a run's maps, 4,000 files a flow (`coverage::
     MAX_SOURCES`, 300 characters each) and 20 scripts without a map, the run's line 4 MiB; past
-    any, the flow keeps no coverage there, so it replays. Kept for each flow's newest 5 revisions
+    any, the flow keeps no coverage there, so it replays. For lines: a script's text 16 MiB (only
+    its line starts kept), 200,000 function ranges a script and 2,000,000 segments a map (past
+    either, its files say no lines), 256 KiB of line states a flow (`coverage::LINES_BYTES`; past
+    it, none) and 3.5 MiB for all of a run's (the flows with the most saying none first); a file
+    that says none is its flows' whole code, as before. Kept for each flow's newest 5 revisions
     of its service on main (`HEADS_KEPT`) and 8 MiB a project (`PROJECT_BYTES`, the oldest going
     first), both in rolld's database beside the flows; a change reads at most 2,000 files a push
     (`MAX_CHANGED`; past it, every run replays). Measured on ai-server (2026-12-11, under a load of
     about 45 from other work; `~/.cache/rpv/cov/measure`): a run of 8 flows and 24 checkpoints
     whose page runs a 4,000-function script with a 300-file map took 44.3 to 49.6 s without
     coverage and 45.3 to 47.4 s with it (medians 44.8 and 46.5, three runs each, interleaved):
-    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). `max_usd_month` caps it all, as every run. A replay waits for each step's
+    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). With lines (2026-12-12, under a load of 25 to 170 from other work; `~/.cache/rpv/covmap/measure`):
+    the same run, its map now carrying its 300 files' content and mappings for every function and
+    the click calling half of them, took 45.6 to 47.1 s (median 46.4) against main's coverage's
+    45.1 to 50.8 s (46.5) and 44.9 to 46.2 s (45.0) without coverage, three runs each, interleaved:
+    reading the maps' mappings and the script's text adds nothing past the spread, and its line is
+    311 KiB (each flow's lines 39 KiB), what `flow_coverage` keeps a revision of it. `max_usd_month` caps it all, as every run. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
     there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
@@ -4824,9 +4922,9 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move", t, x, y}`, `{k: "click", t, x, y, sel?}` (`sel`: the element's stable selector, when the recorder could name it), `{k: "input", t, sel, pw?}` (typing into a field, never its value; `pw`: a password field, its `sel` empty when the recorder couldn't name it) and `{k: "key", t, sel, key}` (Enter, Escape or Tab), `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP; only where the project's `replay_canvas` is on) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th); `fonts?`: roll's list of the fonts its `@font-face` rules load from the preview's own services' origins (`…/recording/fonts/{n}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
-| `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`, as its bytes are; 1 MiB at most): as roll kept it when it kept the recording (once a preview, "Its pictures and fonts, from roll"), or read now through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture neither kept nor answered with a 200 whole picture, an SVG holding a masked value, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
-| `GET /v1/previews/{id}/notes/{note}/recording/fonts/{n}` | | the `n`th of the note's session replay's `fonts`, as a font (`font/woff2`, `woff`, `ttf`, `otf` or `collection`, as its bytes are; 384 KiB at most), kept or read as a picture is (from whichever of the preview's services its URL is on), for the player, which plays it as a `data:` font in its `@font-face`. The same headers and 404s. No MCP tool: a page's font for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move", t, x, y}`, `{k: "click", t, x, y, sel?}` (`sel`: the element's stable selector, when the recorder could name it), `{k: "input", t, sel, pw?}` (typing into a field, never its value; `pw`: a password field, its `sel` empty when the recorder couldn't name it) and `{k: "key", t, sel, key}` (Enter, Escape or Tab), `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP; only where the project's `replay_canvas` is on) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th), with `shown?` (`[w, h]` each, by place: the largest CSS size each was shown at, 4096 at most each way); `fonts?`: roll's list of the fonts its `@font-face` rules load from the preview's own services' origins and from other sites by `https:` (`…/recording/fonts/{n}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`, as its bytes are; 1 MiB at most): as roll kept it when it kept the recording (once a preview, "Its pictures and fonts, from roll"; a photo past 1 MiB as a `webp` shrunk to the size it was shown at), or read now through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture neither kept nor answered with a 200 whole picture (saying why roll didn't keep it, where it said: one it couldn't shrink under 1 MiB, say), an SVG holding a masked value, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording/fonts/{n}` | | the `n`th of the note's session replay's `fonts`, as a font (`font/woff2`, `woff`, `ttf`, `otf` or `collection`, as its bytes are; 384 KiB at most), kept or read as a picture is (from whichever of the preview's services its URL is on; another site's only as roll fetched it when it kept the recording, never read now), for the player, which plays it as a `data:` font in its `@font-face`. The same headers and 404s. No MCP tool: a page's font for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, link, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms); `link`: roll's dashboard's player for it ("A link to a session at a moment"). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
 | `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. Its timeline is in `recording.events`: `{k: "error", t, m}` (the page's errors), `{k: "console", t, l, m}` (its `console.error`/`console.warn` lines) and `{k: "nav", t, path}` (where it went), cleaned and masked, and `{k: "req", t, method, path, status, ms}` (the visitor's every request through roll sent in the time it covers, `t` when it was sent: roll's own word), on the recording's clock ("A kept session's errors and requests"); one kept before has fewer or none. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
@@ -6372,34 +6470,40 @@ on main), a flow that flakes on main set aside per engine (each engine's history
 version of its steps; quarantined after 3 flaky runs since its last 5 clean ones, reporting and
 holding nothing), and the change saying which engine didn't replay its flows at a push and why.
 Then flows picked by what a change's code reaches: main's Chromium replays keep which files each
-flow's scripts' source maps name, and a change's push keeps a run none of whose flows' code it
-touches, where every file it touches is one only the browser runs (`github.browser_paths`) and
-one roll can see. Then flows made from Playwright tests: the dashboard reads a spec into a flow's
+flow's scripts' source maps name, and which of their lines hold code of functions that ran, and a
+change's push keeps a run none of whose flows' code it touches, where every file it touches is one
+only the browser runs (`github.browser_paths`) and one roll can see, a single-run service's too
+when the push changes only functions its flows never ran. Then flows made from Playwright tests: the dashboard reads a spec into a flow's
 steps, listing what it can't import, and `POST …/flows` checks them as an edit's. And sessions: a search reaches what their console said (its masked words, in the sealed summary
 beside each recording), the list filters by a funnel of up to five steps and says how many of the
-sessions it read reached each, and a project keeps named filters of it.
+sessions it read reached each, and a project keeps named filters of it. Then a replay's photos
+past 1 MiB, kept shrunk to the size they were shown at (decoded only in roll's browsers image,
+with no network), and other sites' fonts past the recorder's budget, fetched from their sites
+through rolld's guarded client when the recording is kept.
 
 1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
-   - the server's code: V8 coverage is the browser's, and a service's server (Node's own
-     `NODE_V8_COVERAGE`, another language's) would need its process's coverage kept per flow on
-     main's copies, so every file outside `github.browser_paths` replays its runs;
-   - a file no flow's scripts name (its code may have been inlined into another's by the
-     minifier): reading the maps' `mappings` to tell which files' code is in a script, and the
-     build's own module graph to tell which of a script's files a line came from, would let a
-     service with one run (40 checkpoints or fewer) keep one;
+   - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
+     server ran per run, but three things are missing: the copy's process must write it at the
+     run's end (Node writes it only on a clean exit, so roll would need its own preload calling
+     `v8.takeCoverage()`); paths must be mapped through Node's source-map cache; and, the one that
+     decides it, the build's own coverage. A static or prerendered page (Next.js's static pages,
+     an SSG) runs its components and data loaders at build time, where no flow's coverage sees
+     them, so a function no flow ran at runtime can still be what a page shows. Until a build's
+     coverage counts as every flow's, every file outside `github.browser_paths` replays its runs,
+     and so does every other language's and roll apps' services;
+   - a change outside every function (a top-level statement, a constant), in a function a
+     minifier inlined away, or in a file whose map carries no content: the build's own module
+     graph would say which module each line of a script came from;
+   - a run where a worker started: its code runs in its own isolate, whose coverage roll doesn't
+     take, so its flows say no lines;
    - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
      would start it from other data than main's.
-2. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
-   PostHog keep those too): a picture past 1 MiB is kept only shrunk to the size it was shown at,
-   which needs a sandbox that decodes it outside rolld (roll keeps pictures and fonts from the
-   preview's own hosts since 2026-12-10), and another site's font past 96 KiB plays in a fallback
-   font.
-3. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+2. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-4. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+3. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 

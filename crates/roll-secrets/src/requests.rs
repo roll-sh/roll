@@ -715,7 +715,7 @@ impl Secrets {
         let items = items(&path, &b.ops, caller)?;
         self.check_items(project, slug, &items, caller)?;
         let expect = crate::write::expectations(&b.ops)?;
-        self.open_request_items(project, slug, &path, message, items, &expect, caller)
+        self.open_request_hooked(project, slug, &path, message, items, &expect, b.if_seq, caller, &|_, _| Ok(()))
     }
 
     /// Open a request for `items` (a batch's, or a promotion's into a protected environment).
@@ -723,13 +723,14 @@ impl Secrets {
     /// it's based on (applying it later needs the environment unchanged since).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_request_items(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], caller: &Caller) -> Result<Request> {
-        self.open_request_hooked(project, slug, path, message, items, expect, caller, &|_, _| Ok(()))
+        self.open_request_hooked(project, slug, path, message, items, expect, None, caller, &|_, _| Ok(()))
     }
 
     /// [`Self::open_request_items`], running `hook` with the request's id in the transaction that
-    /// opens it (it may run again when the write retries: database only).
+    /// opens it (it may run again when the write retries: database only). `if_seq`: a batch's, the
+    /// environment unchanged since that change (409 `stale` otherwise), as a direct change checks.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_request_hooked(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], caller: &Caller, hook: &dyn Fn(&Conn<'_>, &str) -> Result<()>) -> Result<Request> {
+    pub(crate) fn open_request_hooked(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], if_seq: Option<i64>, caller: &Caller, hook: &dyn Fn(&Conn<'_>, &str) -> Result<()>) -> Result<Request> {
         // A personal value is no part of a change request. A request shows its reviewers what
         // they approve, and a personal value's key is its person's alone; and there's nothing to
         // approve, since no one else and no runtime ever reads it (`write::own_alone`: it's
@@ -796,6 +797,11 @@ impl Secrets {
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             crate::write::check_versions(c, &env.id, &all, expect)?;
+            if let Some(s) = if_seq
+                && crate::write::last_seq(c, &env.id)? > s
+            {
+                return Err(Error::Conflict("stale", format!("{} changed after #{s}", env.slug)));
+            }
             let diff = plan(c, &dek, &env, &items)?;
             if diff.is_empty() {
                 return Err(Error::BadRequest("the request changes nothing".into()));

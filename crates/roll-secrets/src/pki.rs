@@ -1002,7 +1002,7 @@ pub struct Signed {
 /// clients show wouldn't be the one roll keeps).
 pub(crate) fn serial() -> [u8; 16] {
     let mut s = [0u8; 16];
-    getrandom::fill(&mut s).expect("system randomness");
+    roll_crypto::random(&mut s);
     s[0] = (s[0] & 0x7f).max(1);
     s
 }

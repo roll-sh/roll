@@ -452,6 +452,11 @@ pub struct AppsConfig {
     /// on this node's budget: each runs a database of its own (up to 1 CPU and 1 GiB while awake,
     /// and its volume). 0: none.
     pub template_previews: usize,
+    /// Template previews open at once across every project, on this node's disk
+    /// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`). The catalog doesn't say which node holds a volume
+    /// (a template's owner can move, and the fleet refuses volumes), so the deployment's count is
+    /// held to it: on one node, the node's. 0: every new one is refused.
+    pub template_previews_node: usize,
 }
 
 impl AppsConfig {
@@ -492,6 +497,7 @@ impl AppsConfig {
             keep_deployments: 10,
             keep_recent: Duration::from_secs(24 * 3600),
             template_previews: 5,
+            template_previews_node: 50,
         }
     }
 }
@@ -1484,7 +1490,7 @@ impl Apps {
 
     /// [`Apps::ensure_environment`]; `mark`: a template preview made for the previews that link
     /// it ([`template_previews::MADE`], written in the same write). A new template preview is
-    /// counted against the project's cap in that write too.
+    /// counted against the project's cap and the node's in that write too.
     pub(crate) async fn ensure_environment_as(self: &Arc<Self>, svc: &ServiceRow, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, project_name: &str, mark: bool) -> Result<EnvRow> {
         check_name("an environment name", env)?;
         // `<service>-<project>[-<env>]`, the project left out when it has the service's name
@@ -1516,7 +1522,7 @@ impl Apps {
                 }
             }
         }
-        let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, mark });
+        let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, node: self.cfg.template_previews_node, mark });
         let row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
         // A new environment's secrets have somewhere to go (best effort: none is no secrets).
         if new && !row.ephemeral
@@ -2448,6 +2454,8 @@ impl Apps {
         }
         let sid = id.to_string();
         let envs = self.db(move |s| s.environments(&sid)).await?;
+        let sid = id.to_string();
+        let views = self.db(move |s| s.view_deployments(&sid, None)).await?;
         // Its jobs' ids, for their logs: the rows go with the service.
         let mut jobs = Vec::new();
         for e in &envs {
@@ -2465,6 +2473,7 @@ impl Apps {
         for name in self.deps.runtime.list(Some(id)).await {
             self.deps.runtime.remove(&name).await;
         }
+        self.drop_view_networks(&views).await;
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
@@ -4136,6 +4145,9 @@ impl Apps {
             self.drop_cache_objects(gone);
         }
         self.drop_check_failures(service, Some(env)).await;
+        // Its views' networks go after their instances (the rows go with it).
+        let (sid, e) = (service.to_string(), env.to_string());
+        let views = self.db(move |s| s.view_deployments(&sid, Some(&e))).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         self.audited(audit, move |s| s.delete_environment(&sid, &e)).await?;
         // Its seed's record: a seed still running finds it gone and writes nothing back.
@@ -4157,6 +4169,7 @@ impl Apps {
         for name in self.deps.runtime.list_env(service, env).await {
             self.deps.runtime.remove(&name).await;
         }
+        self.drop_view_networks(&views).await;
         // Its last backup before the volume goes (kept a week), its instances stopped first; a
         // preview's goes with it, never backed up.
         let sid = service.to_string();
@@ -7422,6 +7435,13 @@ pub fn network_name(project: &str, env: &str) -> String {
 /// environment's name has, so it's never another environment's open network.
 pub fn closed_network_name(project: &str, env: &str) -> String {
     format!("roll-apps-closed-{}.{env}", project.strip_prefix("prj_").unwrap_or(project))
+}
+
+/// A view's own network ([`crate::views`]), one per view (by its deployment): closed, holding
+/// its instance and its links' relays to roll's databases and nothing else of the preview's, so
+/// a flows run on copies reaches no live service and no live service reaches it.
+pub fn view_network_name(deployment: &str) -> String {
+    format!("roll-apps-view-{}", deployment.strip_prefix("dep_").unwrap_or(deployment))
 }
 
 /// A free spot on a project's canvas for a new card (the same grid the dashboard uses).

@@ -170,7 +170,7 @@ export function secretsApi(project: string) {
     change: (env: string, seq: number, state = false) => req<ChangeDetail>("GET", `${E(env)}/changes/${seq}${qs({ state: state ? 1 : undefined })}`),
     /** `bypass` (an admin's, past a protected environment's approvals) takes a `reason`, audited with it. */
     rollback: (env: string, body: { to?: number; at?: number; message?: string; bypass?: boolean; reason?: string }) => req<Applied>("POST", `${E(env)}/rollback`, body),
-    /** `expect`: each key reviewed with its plan row's `source_stamp` (409 `stale` if the source moved since). */
+    /** `expect`: each key reviewed with its plan row's `source_stamp` (409 `stale` if the source or the target moved since). */
     promote: (to: string, from: string, body: { path?: string; keys?: string[]; message?: string; expect?: Record<string, string> }) => req<Applied>("POST", `${E(to)}/promote${qs({ from })}`, body),
     /** What a promote would add or change, by fingerprint, writing nothing (needs reveal in `from` and write in `to`). */
     promotePlan: (to: string, from: string, body: { path?: string; keys?: string[] }) => req<PromotePlan>("POST", `${E(to)}/promote${qs({ from })}`, { ...body, dry_run: true }),

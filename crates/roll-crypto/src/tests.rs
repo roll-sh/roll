@@ -97,36 +97,23 @@ fn md5_and_sha1_only_through_legacy() {
             continue;
         }
         let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-        let deps = manifest.split("[dev-dependencies]").next().unwrap_or_default();
-        for line in deps.lines() {
-            let dep = line.split(['=', '.', ' ']).next().unwrap_or_default();
+        for dep in dependencies(&manifest) {
             if dep == "md-5" || dep == "sha1" {
-                found.push(format!("{name}/Cargo.toml: {}", line.trim()));
+                found.push(format!("{name}/Cargo.toml: {dep}"));
             }
         }
-        let mut walk = vec![dir.join("src")];
-        while let Some(d) = walk.pop() {
-            let Ok(entries) = std::fs::read_dir(&d) else { continue };
-            for e in entries.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    walk.push(path);
-                } else if path.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    // Everything from the first test module on is tests.
-                    let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-                    for (n, line) in code.lines().enumerate() {
-                        let bytes = line.as_bytes();
-                        for pat in NAMES {
-                            for (at, _) in line.match_indices(pat) {
-                                // A crate's path counts at its start (`legacy::sha1(` is no `sha1::`); a
-                                // constant or a type anywhere.
-                                let before = at.checked_sub(1).map(|i| bytes[i]);
-                                let a_path = pat.ends_with("::");
-                                if !(a_path && before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')) && !line.trim_start().starts_with("//") {
-                                    found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
-                                }
-                            }
+        for path in sources(&dir.join("src")) {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in production(&text).lines().enumerate() {
+                let bytes = line.as_bytes();
+                for pat in NAMES {
+                    for (at, _) in line.match_indices(pat) {
+                        // A crate's path counts at its start (`legacy::sha1(` is no `sha1::`); a
+                        // constant or a type anywhere.
+                        let before = at.checked_sub(1).map(|i| bytes[i]);
+                        let a_path = pat.ends_with("::");
+                        if !(a_path && before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')) && !line.trim_start().starts_with("//") {
+                            found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
                         }
                     }
                 }
@@ -136,3 +123,76 @@ fn md5_and_sha1_only_through_legacy() {
     assert!(found.is_empty(), "MD5 or SHA-1 outside roll_crypto::legacy (name the use there; a FIPS build refuses what protects something): {found:#?}");
 }
 
+
+/// The packages a manifest depends on outside tests: every `…dependencies` table (a target's too) but
+/// `dev-dependencies`, and `[dependencies.<name>]` headers.
+fn dependencies(manifest: &str) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut inside = false;
+    for line in manifest.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_end_matches(']');
+            let dev = header.contains("dev-dependencies");
+            inside = !dev && header.ends_with("dependencies");
+            if let Some((_, dep)) = header.rsplit_once("dependencies.").filter(|_| !dev) {
+                deps.push(dep.trim_matches('"').to_string());
+            }
+        } else if inside && !line.is_empty() && !line.starts_with('#') {
+            deps.push(line.split(['=', '.', ' ']).next().unwrap_or_default().trim_matches('"').to_string());
+        }
+    }
+    deps
+}
+
+/// Every `.rs` file under `dir`.
+fn sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut walk = vec![dir.to_path_buf()];
+    while let Some(d) = walk.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// A file's code before its test module (`#[cfg(test)]` on a `mod`); a `#[cfg(test)]` helper above it
+/// still counts as code.
+fn production(text: &str) -> &str {
+    for (at, pat) in text.match_indices("#[cfg(test)]") {
+        if text[at + pat.len()..].trim_start().starts_with("mod ") {
+            return &text[..at];
+        }
+    }
+    text
+}
+
+/// roll secrets' randomness comes from the module in a FIPS build (`roll_crypto::random`): keys,
+/// seeds, nonces and tokens alike, in every crate and file that is roll secrets'. Tests are out of
+/// scope.
+#[test]
+fn secrets_randomness_through_roll_crypto() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    // Not roll-seal: its v1 (X25519) is compiled out of a FIPS build and v2 draws from aws-lc itself.
+    for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
+        files.extend(sources(&crates.join(dir)));
+    }
+    files.extend(["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs"].map(|f| crates.join(f)));
+    let mut found = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (n, line) in production(&text).lines().enumerate() {
+            if ["getrandom::", "OsRng", "thread_rng", "rand::random"].iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
+                found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
+            }
+        }
+    }
+    assert!(found.is_empty(), "randomness outside roll_crypto::random in roll secrets (a FIPS build takes it from the module): {found:#?}");
+}

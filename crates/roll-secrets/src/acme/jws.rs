@@ -192,7 +192,7 @@ pub(crate) fn verify_mac(alg: &str, key: &[u8], msg: &[u8], sig: &[u8]) -> Resul
 pub(crate) fn new_nonce(key: &[u8], now_ms: i64) -> String {
     let mut raw = [0u8; 40];
     raw[..8].copy_from_slice(&now_ms.to_be_bytes());
-    getrandom::fill(&mut raw[8..24]).expect("system randomness");
+    roll_crypto::random(&mut raw[8..24]);
     let tag = nonce_tag(key, &raw[..24]);
     raw[24..].copy_from_slice(&tag);
     b64(&raw)

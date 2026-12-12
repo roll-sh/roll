@@ -401,7 +401,7 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 async fn login(c: &mut Conn, user: &str, password: &str, db: &str) -> Result<(), String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut raw = [0u8; 24];
-    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    roll_crypto::random(&mut raw);
     let nonce = b64.encode(raw);
     let first_bare = format!("n={},r={nonce}", user.replace('=', "=3D").replace(',', "=2C"));
     let start = c

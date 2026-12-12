@@ -562,6 +562,16 @@ CREATE TABLE IF NOT EXISTS replay_asset_uses (
     PRIMARY KEY (preview_id, rec, slot)
 );
 CREATE INDEX IF NOT EXISTS replay_asset_uses_digest ON replay_asset_uses (preview_id, digest);
+-- Why one a recording lists wasn't kept, where roll tried and said (a photo past 1 MiB it couldn't
+-- shrink under it, another site's font it couldn't fetch): what its route's 404 says. Gone with
+-- the recording, as its uses are.
+CREATE TABLE IF NOT EXISTS replay_asset_skips (
+    preview_id TEXT NOT NULL,
+    rec TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    why TEXT NOT NULL,
+    PRIMARY KEY (preview_id, rec, slot)
+);
 -- A preview's key for its replay assets' digests (32 random bytes, base64), sealed.
 CREATE TABLE IF NOT EXISTS replay_asset_keys (
     preview_id TEXT NOT NULL PRIMARY KEY,
@@ -1351,6 +1361,14 @@ fn prune_replay_assets(c: &Conn<'_>, of: Pruned<'_>) -> code_sql::Result<()> {
         [arg],
     )?;
     c.execute(&format!("DELETE FROM replay_assets WHERE {which} AND NOT EXISTS (SELECT 1 FROM replay_asset_uses u WHERE u.preview_id = replay_assets.preview_id AND u.digest = replay_assets.digest)"), [arg])?;
+    c.execute(
+        &format!(
+            "DELETE FROM replay_asset_skips WHERE {which} \
+             AND NOT EXISTS (SELECT 1 FROM note_recordings r WHERE r.preview_id = replay_asset_skips.preview_id AND r.token = replay_asset_skips.rec) \
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.preview_id = replay_asset_skips.preview_id AND s.id = replay_asset_skips.rec)"
+        ),
+        [arg],
+    )?;
     Ok(())
 }
 
@@ -2327,7 +2345,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -5119,6 +5137,26 @@ impl Store {
         })
     }
 
+    /// Why recording `rec`'s picture or font at `slot` wasn't kept (`why`: a reason roll wrote,
+    /// never the page's words), only while `rec` is kept, in the same write.
+    pub fn skip_replay_asset(&self, id: &str, rec: &str, slot: &str, why: &str) -> Result<()> {
+        let why: String = why.chars().take(200).collect();
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO replay_asset_skips (preview_id, rec, slot, why) \
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM note_recordings WHERE preview_id = ?1 AND token = ?2) OR EXISTS (SELECT 1 FROM sessions WHERE preview_id = ?1 AND id = ?2) \
+                 ON CONFLICT (preview_id, rec, slot) DO UPDATE SET why = excluded.why",
+                params![id, rec, slot, why],
+            )?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Why recording `rec`'s picture or font at `slot` wasn't kept, when roll said.
+    pub fn replay_asset_skip(&self, id: &str, rec: &str, slot: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT why FROM replay_asset_skips WHERE preview_id = ? AND rec = ? AND slot = ?", [id, rec, slot], |r| r.get(0)).optional())?)
+    }
+
     /// The preview's key for its replay assets' digests, made the first time: `None` when it
     /// doesn't open with this deployment key.
     fn replay_asset_key(&self, id: &str) -> Result<Option<Vec<u8>>> {
@@ -5307,7 +5345,9 @@ impl Store {
     pub fn save_session_filter(&self, project: &str, name: &str, filter: &serde_json::Value, by: &str) -> Result<SavedFilter> {
         let saved = SavedFilter { id: format!("pvsf_{}", new_token()), name: name.to_string(), filter: filter.clone(), by: by.to_string(), at: self.now_ms()? };
         let json = json_of(filter)?;
-        self.db.write(|c| {
+        // Listed in the order they were made: one saved in the same millisecond as the project's
+        // newest is a millisecond after it, so `at` never ties within a project.
+        let at = self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
             if n >= SAVED_FILTERS {
                 return Err(Error::Conflict(format!("the project has {SAVED_FILTERS} saved filters: delete one first")));
@@ -5315,10 +5355,12 @@ impl Store {
             if c.query_row("SELECT 1 FROM session_filters WHERE project_id = ? AND name = ?", [project, name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a filter named {name:?}")));
             }
-            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, saved.at])?;
-            Ok(())
+            let newest: Option<i64> = c.query_row("SELECT MAX(at) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
+            let at = saved.at.max(newest.map_or(0, |t| t + 1));
+            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, at])?;
+            Ok(at)
         })?;
-        Ok(saved)
+        Ok(SavedFilter { at, ..saved })
     }
 
     /// `project`'s saved filters of its sessions, in the order they were made.
@@ -6783,14 +6825,14 @@ mod tests {
     fn a_flows_coverage_keeps_its_newest_heads_within_the_projects_bytes() {
         use crate::coverage::{Covered, HEADS_KEPT, PROJECT_BYTES};
         let (_dir, s) = store();
-        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], unmapped: vec![] };
+        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], ..Default::default() };
         for n in 0..=HEADS_KEPT {
             s.keep_flow_coverage("prj_1", "checkout", "web", &format!("cs_{n}"), "d", &one(n)).unwrap();
         }
         let at = |flow: &str, rev: &str| s.flow_coverage("prj_1", "web", rev).unwrap().into_iter().any(|(f, ..)| f == flow);
         assert!(!at("checkout", "cs_0") && (1..=HEADS_KEPT).all(|n| at("checkout", &format!("cs_{n}"))), "the oldest head's went");
         // Flows of about a MiB each at one head: past the project's bytes the oldest go.
-        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), unmapped: vec![] };
+        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), ..Default::default() };
         let n = PROJECT_BYTES / serde_json::to_string(&big).unwrap().len() + 2;
         for f in 0..n {
             s.keep_flow_coverage("prj_1", &format!("f{f}"), "web", "cs_big", "d", &big).unwrap();

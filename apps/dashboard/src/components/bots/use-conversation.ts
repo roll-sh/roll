@@ -31,8 +31,10 @@ const QUIET_MS = 30_000;
  * bot is busy here (30 s otherwise; never in a hidden tab). A posted comment shows at once with
  * its bots' acknowledgements predicted, then what the API answered.
  */
-export function useConversation(subject: ConvSubject, viewer: string | null) {
-  const [state, setState] = useState<ConversationState>({ status: "loading" });
+export function useConversation(subject: ConvSubject, viewer: string | null, served?: Comment[] | null) {
+  // The comments the server rendered the page with: shown at once, then read again as the viewer.
+  const [state, setState] = useState<ConversationState>(served ? { status: "ready", comments: served, sessions: [] } : { status: "loading" });
+  const seeded = useRef(served ? `${subject.kind}:${subject.id}` : null);
   const [mine, setMine] = useState<Shown[]>([]);
   const alive = useRef(true);
   const loading = useRef(false);
@@ -60,13 +62,16 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
 
   useEffect(() => {
     alive.current = true;
-    setState({ status: "loading" });
-    setMine([]);
+    if (seeded.current !== key) {
+      setState({ status: "loading" });
+      setMine([]);
+    }
+    seeded.current = null;
     void load();
     return () => {
       alive.current = false;
     };
-  }, [load]);
+  }, [load, key]);
 
   // Events about this subject read it again, a burst once.
   const soon = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
