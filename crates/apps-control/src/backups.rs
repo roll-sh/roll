@@ -164,7 +164,7 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, made) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?.created_at))).await?;
         self.refuse_untrusted_restore(&svc.project, env).await?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         // A template's preview has no backups (none is ever taken), so nothing restores from one:
         // not even an object left under its name by something else.
         let (sid, f) = (service.to_string(), source.clone());

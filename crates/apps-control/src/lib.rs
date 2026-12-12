@@ -999,6 +999,10 @@ pub struct ResolvedVars {
     /// References (`${{ svc.NAME }}`) that read another service's roll secrets folder: each
     /// variable's (service id, key). Showing them is as revealing that key.
     pub reads_folders: BTreeMap<String, Vec<(String, String)>>,
+    /// The variables a link gave (apps' own links, roll secrets' keys of a linked resource and
+    /// the parts made of one's URL), as they are after the service's own replaced any: what a
+    /// view leaves out unless it gives them values of its own ([`crate::views`]).
+    pub linked: BTreeSet<String>,
 }
 
 impl ResolvedVars {
@@ -1531,9 +1535,12 @@ impl Apps {
             tracing::warn!(service = %svc.id, env, error = %err, "apps: roll secrets has no environment for it yet");
         }
         // A template's preview: passwords of its own, never the base's (made again by the next
-        // PUT when they couldn't be).
+        // PUT when they couldn't be). A new lasting environment of a template: its own, before
+        // anything deploys it, as production's are (a deploy without them is skipped).
         if row.ephemeral {
             self.template_preview_own(svc, &row).await?;
+        } else if new && env != PRODUCTION {
+            self.template_env_own(svc, &row).await?;
         }
         Ok(row)
     }
@@ -2163,7 +2170,7 @@ impl Apps {
     /// its folders as `who`: what it did with them, when it had any (`{secrets: {deleted, kept}}`).
     pub async fn delete_service(self: &Arc<Self>, id: &str, actor: Option<String>, who: integrations::Asker<'_>, by: Option<String>) -> Result<Option<Value>> {
         let sid = id.to_string();
-        let (_, deleted) = self.db(move |s| s.service_any(&sid)).await?;
+        let (row, deleted) = self.db(move |s| s.service_any(&sid)).await?;
         if deleted.is_some() {
             let folders = self.purge_service(id, integrations::Deleter::Asking(who), actor).await?;
             return Ok((!folders.is_empty()).then(|| json!({ "secrets": folders_answer(&folders) })));
@@ -2180,6 +2187,11 @@ impl Apps {
         let sid = id.to_string();
         for (dep, _) in self.db(move |s| s.waiting_releases(&sid, None)).await? {
             let _ = self.db(move |s| s.end_release_wait(&dep, DeployStatus::Canceled, "the service was deleted")).await;
+        }
+        // A template's preview databases go now, never kept for a restore (their previews make
+        // them again, empty): kept, each would hold a place in the caps.
+        if row.template.is_some() {
+            self.drop_template_previews(id).await;
         }
         let (sid, now) = (id.to_string(), self.store.now()?);
         if !self.audited([Audit::service("deleted", id, "", actor, json!({}))], move |s| s.set_deleted(&sid, Some(now), by.as_deref())).await? {
@@ -3620,6 +3632,15 @@ impl Apps {
                 return Err(Error::Refused(Code::NameTaken, format!("{} is taken", hostname.as_deref().unwrap_or(""))));
             }
         }
+        // A preview's database left out (no passwords, no volume) isn't kept as it is: it would be
+        // a lasting database that never got its passwords. Refused before anything is written.
+        if ephemeral == Some(false) && existed && svc.template.is_some() {
+            let (sid, e) = (service.to_string(), env.to_string());
+            let row = self.db(move |s| s.environment(&sid, &e)).await?;
+            if let Some(why) = self.template_left_out(&svc, &row).await? {
+                return Err(Error::Conflict(format!("{env} of {} is a preview's database left out ({why}): it has no passwords or volume of its own, so it isn't kept; {}, then keep it", svc.name, template_previews::RETRIED)));
+            }
+        }
         // A new preview's databases (one for each template it links) within the project's cap,
         // refused before anything is made. A template's own is counted in the write that makes it.
         if !existed && ephemeral == Some(true) && svc.template.is_none() {
@@ -4283,7 +4304,7 @@ impl Apps {
 
     pub async fn wake(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         self.load_live(service, env).await?;
         let live = self.live(service, env);
         live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
@@ -4293,7 +4314,7 @@ impl Apps {
     /// `POST …/instances/{name}/restart`: just that one, replaced ([`EnvLive::restart_instance`]).
     pub async fn restart_instance(self: &Arc<Self>, service: &str, env: &str, name: &str) -> Result<Environment> {
         self.environment(service, env).await?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         let live = self.load_live(service, env).await?;
         live.restart_instance(name).await.map_err(|e| if e.starts_with("no instance") { Error::NotFound(e) } else { Error::Conflict(e) })?;
         self.environment(service, env).await
@@ -4301,7 +4322,7 @@ impl Apps {
 
     pub async fn restart(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         self.load_live(service, env).await?;
         self.live(service, env).restart().await;
         self.environment(service, env).await
@@ -4626,6 +4647,8 @@ impl Apps {
         // A Postgres link's URL in the service's folder, and the parts roll apps made of it: a
         // link's as much as apps' own link variables are.
         let mut folder_linked: BTreeSet<String> = BTreeSet::new();
+        // Roll secrets' keys of a linked resource (`SecretVar::link`).
+        let mut secret_linked: BTreeSet<String> = BTreeSet::new();
         // Those parts, put in after every roll secrets key: a key of the same name (a root's
         // `PGPASSWORD` for another tool) wins over a part, as it does over a link's.
         let mut folder_parts: Vec<(String, String)> = Vec::new();
@@ -4654,6 +4677,9 @@ impl Apps {
                         sensitive.insert(s.name.clone());
                     }
                     from_secrets.insert(s.name.clone());
+                    if s.link.is_some() {
+                        secret_linked.insert(s.name.clone());
+                    }
                     if s.plain {
                         plain_secrets.insert(s.name.clone());
                     }
@@ -4906,7 +4932,8 @@ impl Apps {
                 self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System).line(format!("variables: resolved from roll secrets' {}; roll apps' own copies of the moved ones are deleted", crate::model::service_folder(&svc.id)));
             }
         }
-        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived, reads_folders })
+        let linked = vars.iter().filter(|(k, (_, s))| *s == "link" || (*s == "secret" && (secret_linked.contains(*k) || folder_linked.contains(*k)))).map(|(k, _)| k.clone()).collect();
+        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived, reads_folders, linked })
     }
 
     /// `svc`'s references to `env`'s own secrets that nobody is bound to (kept before roll apps

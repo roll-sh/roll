@@ -102,6 +102,16 @@ const CANCELLED: &str = "cancelled: its preview's data was reset (it runs again 
 /// Why a seed of a service whose data is its own volume doesn't run.
 const VOLUME_SKIP: &str = "a job doesn't mount the volume: a seed fills linked databases only";
 
+/// How a seed skipped for a left-out template database starts saying why: one skipped so runs
+/// again once none is left out ([`Apps::seed_due_after_left_out`]).
+const LEFT_OUT_SKIP: &str = "a linked database was left out at the deployment's cap";
+
+/// Why a seed doesn't run while `out` (the linked templates left out, each with why) are.
+fn left_out_skip(out: &[(String, &'static str)]) -> String {
+    let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+    format!("{LEFT_OUT_SKIP} ({}: {}); {}", names.join(", "), out[0].1, crate::template_previews::RETRIED)
+}
+
 impl Apps {
     /// Run a preview's seed if its record says it's due, on the service's owner only.
     pub(crate) async fn preview_seed(self: &Arc<Self>, service: &str, env: &str) {
@@ -135,6 +145,16 @@ impl Apps {
         if svc.run.volume.is_some() {
             log.line(format!("preview seed skipped: {VOLUME_SKIP}"));
             self.move_seed(service, &key, &starting, PreviewSeed::of(SeedStatus::Skipped, None, Some(VOLUME_SKIP.into()))).await;
+            self.changed(service);
+            return;
+        }
+        // A linked database left out: the app's command would fail without its variables, saying
+        // nothing about why. Skipped, saying so, until none is (the reset's `after` kept).
+        let out = self.left_out_templates(&svc, env).await;
+        if !out.is_empty() {
+            let why = left_out_skip(&out);
+            log.line(format!("preview seed skipped: {why}"));
+            self.move_seed(service, &key, &starting, PreviewSeed { status: SeedStatus::Skipped, error: Some(why), after, ..Default::default() }.value()).await;
             self.changed(service);
             return;
         }
@@ -359,7 +379,9 @@ impl Apps {
                             None
                         }
                         SeedStatus::Starting | SeedStatus::Running => {
-                            let v = PreviewSeed::of(SeedStatus::Cancelled, rec.job.clone(), Some(CANCELLED.into()));
+                            // With the reset's time: a run-again landing before the reset's next
+                            // write keeps it, so its run waits for what the reset leaves.
+                            let v = PreviewSeed { status: SeedStatus::Cancelled, job: rec.job.clone(), error: Some(CANCELLED.into()), after: Some(now), claim: None }.value();
                             moved = Ok(Some((v.clone(), rec.job)));
                             Some(v)
                         }
@@ -417,7 +439,11 @@ impl Apps {
             Ok(None) => return Err(Error::Conflict(format!("{} has no preview_seed (run.preview_seed, or roll.toml's [app.run] at the default branch's head)", svc.name))),
             Err(e) => return Err(Error::Conflict(format!("its command wasn't read from the default branch: {e:#}"))),
         }
-        let (k, d) = (seed_key(service, env, row.created_at), PreviewSeed::default().value());
+        let out = self.left_out_templates(&svc, env).await;
+        if !out.is_empty() {
+            return Err(Error::Conflict(format!("its seed doesn't run: {}", left_out_skip(&out))));
+        }
+        let k = seed_key(service, env, row.created_at);
         // Read and set in one write: what it was decides, and nothing moves it in between.
         // `Ok(())`: set due; `Err(was)`: left as it was (None: there's no record yet).
         let moved = self
@@ -425,10 +451,13 @@ impl Apps {
                 let mut moved = Err(None);
                 s.update_state(&k, |old| {
                     let rec = old.and_then(read);
-                    // Skipped: for want of a command or for a volume, neither so now (checked above).
+                    // Skipped: for want of a command, for a volume or for a database left out,
+                    // none so now (checked above).
                     let again = rec.as_ref().is_some_and(|r| matches!(r.status, SeedStatus::Failed | SeedStatus::Cancelled | SeedStatus::Skipped));
-                    moved = if again { Ok(()) } else { Err(rec) };
-                    again.then(|| d.clone())
+                    moved = if again { Ok(()) } else { Err(rec.clone()) };
+                    // A data reset's time kept (one it cancelled carries it): its run waits for
+                    // the databases the reset leaves, never the ones it deletes.
+                    again.then(|| PreviewSeed { after: rec.and_then(|r| r.after), ..Default::default() }.value())
                 })?;
                 Ok(moved)
             })
@@ -450,6 +479,21 @@ impl Apps {
         }
         self.changed(service);
         Ok(serde_json::json!({ "seed": SeedStatus::Due, "now": now }))
+    }
+
+    /// `env`'s seed, skipped while a database it links was left out, set due again (one write, from
+    /// what it read; the reset's time kept) now that none is: it runs after the next deploy that
+    /// goes live, which carries the database's passwords.
+    pub(crate) async fn seed_due_after_left_out(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) {
+        if !seeds(env) {
+            return;
+        }
+        let k = seed_key(&svc.id, &env.name, env.created_at);
+        let set = self.db(move |s| s.update_state(&k, |old| old.and_then(read).filter(|r| r.status == SeedStatus::Skipped && r.error.as_deref().is_some_and(|e| e.starts_with(LEFT_OUT_SKIP))).map(|r| PreviewSeed { after: r.after, ..Default::default() }.value()))).await;
+        if let Ok(Some(_)) = set {
+            self.logs.sink(format!("env:{}/{}", svc.id, env.name), Stream::System).line("preview seed due again: its linked databases are up; it runs after the next deploy goes live");
+            self.changed(&svc.id);
+        }
     }
 
     /// Whether the environment's live deployment is the one a seed set due now would run from:
