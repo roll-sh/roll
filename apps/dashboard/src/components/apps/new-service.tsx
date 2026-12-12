@@ -12,11 +12,14 @@ import { CopyField, Head, Label } from "../workspace/inspector";
 import { PlanBody } from "./plan-details";
 import { KindTile } from "../workspace/kind";
 import { FolderDeploy } from "./folder-deploy";
-import { NewFunction } from "./new-function";
+import { onDemand } from "../on-demand";
 import { TemplateList } from "./deploy-repo";
 import { useInstallLine } from "@/lib/install-line";
 import { enterSubmits } from "../ui";
 import { Back, GIT_URL, SourcePicker, StarterPane, type Way } from "./new-service-source";
+
+/** The function editor loads with its view: the sheet opens on every page. */
+const NewFunction = onDemand(() => import("./new-function").then((m) => m.NewFunction));
 
 /** What a service deploys from, once picked: a roll code repo, any Git URL, or an image. */
 type From = "repo" | "git" | "image";
