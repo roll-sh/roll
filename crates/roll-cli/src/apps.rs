@@ -4301,10 +4301,73 @@ pub enum DataCmd {
         #[arg(long, requires = "cancel")]
         forget: bool,
     },
+    /// A MySQL, MongoDB or RabbitMQ template service's tables (collections, queues) and their
+    /// sizes, read in its live instance (the dashboard's Data tab): `database.name`, kind and rows.
+    Tables {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// One read in a MySQL or MongoDB template service's live instance (the dashboard's Data tab),
+    /// read-only: MySQL takes one statement that reads; MongoDB JSON, `{"find": "users",
+    /// "filter": {...}}` or `{"aggregate": "users", "pipeline": [...]}`. Prints the columns and
+    /// rows tab-separated (NULL for a null), and on stderr what was cut.
+    Query {
+        /// The statement, or the MongoDB query as JSON.
+        query: String,
+        #[command(flatten)]
+        target: Target,
+        /// At most this many rows (1-500).
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
-    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow: keep_following, publication, status, cutover, timeout, cancel, forget } = cmd;
+    let cmd = match cmd {
+        DataCmd::Tables { target } => {
+            let svc = service(api, &target).await?;
+            let t = api.get(&format!("{}/template/tables", env_path(&svc, &target.env))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+                return Ok(());
+            }
+            for x in t["tables"].as_array().into_iter().flatten() {
+                let rows = if x["rows"].is_null() { String::new() } else { x["rows"].to_string() };
+                println!("{}.{}\t{}\t{rows}", s(&x["database"]), s(&x["name"]), s(&x["kind"]));
+            }
+            if t["cut"] == true {
+                eprintln!("(the first 1,000)");
+            }
+            return Ok(());
+        }
+        DataCmd::Query { query, target, limit } => {
+            let svc = service(api, &target).await?;
+            let a = api.post(&format!("{}/template/query", env_path(&svc, &target.env)), json!({ "query": query, "limit": limit })).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&a)?);
+                return Ok(());
+            }
+            // One row a line: a tab, a line break or a backslash in a value escaped, as mysql's batch output does.
+            let field = |v: &Value| match v {
+                Value::Null => "NULL".to_string(),
+                Value::String(x) => x.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n"),
+                v => v.to_string(),
+            };
+            let line = |r: &Value| r.as_array().into_iter().flatten().map(field).collect::<Vec<_>>().join("\t");
+            println!("{}", line(&a["columns"]));
+            for r in a["rows"].as_array().into_iter().flatten() {
+                println!("{}", line(r));
+            }
+            match a["cut"].as_str() {
+                Some("rows") => eprintln!("(the first {}: there are more)", a["limit"]),
+                Some("bytes") => eprintln!("(up to 1 MiB of output: there are more)"),
+                _ => {}
+            }
+            return Ok(());
+        }
+        DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow, publication, status, cutover, timeout, cancel, forget } => (target, from_var, from_url, from_secret, into_existing, link, follow, publication, status, cutover, timeout, cancel, forget),
+    };
+    let (target, from_var, from_url, from_secret, into_existing, link, keep_following, publication, status, cutover, timeout, cancel, forget) = cmd;
     let svc = service(api, &target).await?;
     let env = env_path(&svc, &target.env);
     // A copy that follows its source: how it is, its cutover, its cancel.
