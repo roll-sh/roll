@@ -1022,6 +1022,20 @@ pub enum ViewStatus {
     Failed(String),
 }
 
+/// A view ([`Apps::view`]) of that name roll apps already has of another deployment (its 409): a
+/// deploy moved the environment on since the view was asked for. The run is tried again later,
+/// never on the preview's own data.
+#[derive(Debug)]
+pub struct ViewTaken(pub String);
+
+impl std::fmt::Display for ViewTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "roll apps has its view {} of another deployment", self.0)
+    }
+}
+
+impl std::error::Error for ViewTaken {}
+
 /// A screenshot in a view (`ShotOptions::view`) that the service's holder can't take: it predates
 /// views (its hop answered 404), so it would never join the view's instance.
 #[derive(Debug)]
@@ -1425,12 +1439,18 @@ pub trait Apps: Send + Sync {
     async fn views(&self) -> bool {
         false
     }
+    /// The deployment the service's preview environment serves now (roll apps' `active.id`),
+    /// which a view is made of ([`Apps::view`]). `Ok(None)`: none here.
+    async fn active_deployment(&self, _preview: &str, _service: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// View `name` of the service in the preview's environment (roll apps' `PUT …/views/{name}`):
-    /// its active deployment again, shut in, taking no traffic but its own, with `plain` and each
-    /// link to a branched parent from `branches` (as a deploy sets them) over the environment's
-    /// own values for those names. Made, or the one of that name with the same values: asking
-    /// again polls it. `Ok(None)`: none here (not this backend's service, or no views).
-    async fn view(&self, _preview: &str, _service: &str, _name: &str, _plain: &[(String, String)], _branches: &[BranchVars]) -> anyhow::Result<Option<ViewStatus>> {
+    /// `deployment` (read once a view, [`Apps::active_deployment`]) again, shut in, taking no
+    /// traffic but its own, with `plain` and each link to a branched parent from `branches` (as a
+    /// deploy sets them) over the environment's own values for those names. Made, or the one of
+    /// that name with the same values: asking again polls it. `Ok(None)`: none here (not this
+    /// backend's service, or no views). One of that name of another deployment: [`ViewTaken`].
+    async fn view(&self, _preview: &str, _service: &str, _name: &str, _deployment: &str, _plain: &[(String, String)], _branches: &[BranchVars]) -> anyhow::Result<Option<ViewStatus>> {
         Ok(None)
     }
     /// View `name` gone, with its values and instances; Ok when there's none.

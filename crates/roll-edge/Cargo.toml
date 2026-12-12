@@ -46,3 +46,4 @@ axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
+zeroize.workspace = true

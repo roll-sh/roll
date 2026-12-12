@@ -206,6 +206,8 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/work/claim"),
         repo("POST", "/releases"),
         repo("PATCH", "/releases/rel_x"),
+        repo("POST", "/releases/rel_x/assets?name=a.zip"),
+        repo("DELETE", "/releases/rel_x/assets/ras_x"),
         repo("DELETE", "/releases/rel_x"),
         repo("POST", "/statuses/main"),
         repo("POST", "/ci/suggest"),

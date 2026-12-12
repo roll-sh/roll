@@ -284,6 +284,18 @@ pub struct Engine {
     /// bounded read), for the URLs a page names on other sites: a replay's fonts from another
     /// site. Unset, those aren't kept.
     pub outside: std::sync::OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
+    /// The node's shrinks of replays' photos at once ([`requests::SHRINKS_AT_ONCE`]: each is a
+    /// sandbox of 1 GiB), held by a recording from reading its first photo past 1 MiB to its
+    /// shrink's end, and its fetches of other sites' fonts at once
+    /// ([`requests::OUTSIDE_AT_ONCE`]: each holds a blocking thread until rolld's client gives up).
+    shrinks: Arc<tokio::sync::Semaphore>,
+    outside_fetches: Arc<tokio::sync::Semaphore>,
+    /// What each replay's source came to in a preview, by (preview, source: a photo's SHA-256
+    /// and the size asked, another site's font's URL): the digest of what was kept of it, or why
+    /// nothing was. A source is shrunk or fetched once a preview (while what it made is kept).
+    kept_from: Mutex<HashMap<(String, String), std::result::Result<String, String>>>,
+    /// The link variables each preview's service's flows' view last said it reaches none of.
+    views_unreached: Mutex<HashMap<(String, String), Vec<String>>>,
     /// Who may name another environment's keys in the project's rules (rolld: roll secrets);
     /// unset, a rule's reference to one is refused.
     pub reveal: std::sync::OnceLock<Arc<dyn crate::ports::Reveal>>,
@@ -473,6 +485,10 @@ impl Engine {
             span_reader: std::sync::OnceLock::new(),
             shrinker: std::sync::OnceLock::new(),
             outside: std::sync::OnceLock::new(),
+            shrinks: Arc::new(tokio::sync::Semaphore::new(requests::SHRINKS_AT_ONCE)),
+            outside_fetches: Arc::new(tokio::sync::Semaphore::new(requests::OUTSIDE_AT_ONCE)),
+            kept_from: Mutex::new(HashMap::new()),
+            views_unreached: Mutex::new(HashMap::new()),
             reveal: std::sync::OnceLock::new(),
             forwards: Mutex::new(HashMap::new()),
             forwards_said: Mutex::new(HashMap::new()),

@@ -235,6 +235,9 @@ GET /v1/code/repos/{owner}/{repo}/releases/latest                               
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}                               a person editing or publishing a release, in the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}                              a person deleting a release, in the dashboard
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets                         a file uploaded to a release (a body of bytes), in the dashboard or with curl
+GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  a release file's download, for a browser or curl
+DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
 DELETE /v1/code/changes/{id}/reactions/{emoji}                                  a person taking back their reaction, in the dashboard
