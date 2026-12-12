@@ -1826,6 +1826,30 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
     assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
     assert_eq!(secrets.0.lock().last().unwrap().4, Vec::<String>::new());
 
+    // The default branch moves on (with a value of its own), and the branch merges it: the branch
+    // left the default branch at what it merged, so the default branch's lines aren't the
+    // branch's (a first-parent walk went back to where it was first cut and read them).
+    git(home, &w, &["checkout", "-q", "main"]);
+    write(&w, "vendor.js", &format!("const stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "vendor"]);
+    let (main_before, main_after) = (rev(home, &w, "main~1"), rev(home, &w, "main"));
+    git(home, &w, &["push", "-q", "origin", "main"]);
+    let main_push = json!({
+        "ref": "refs/heads/main", "before": main_before, "after": main_after, "created": false,
+        "repository": repo_json(&g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION },
+    });
+    assert_eq!(hook(&a, "push", "s-main", &main_push, SECRET).await, StatusCode::OK);
+    until("roll's main moved", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"] == main_after.as_str() }).await;
+    git(home, &w, &["checkout", "-q", "pay"]);
+    git(home, &w, &["merge", "-q", "--no-edit", "main"]);
+    git(home, &w, &["push", "-q", "origin", "pay"]);
+    let merged = rev(home, &w, "pay");
+    assert_eq!(hook(&a, "push", "s-merge", &push(&fixed, &merged), SECRET).await, StatusCode::OK);
+    until("the merge's check run", || async { check(merged.clone()).await.is_some() }).await;
+    let run = check(merged.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
+
     // On no project now: a roll token pushed there is still read, and goes to be revoked.
     secrets.1.store(true, std::sync::atomic::Ordering::SeqCst);
     let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));

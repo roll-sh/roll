@@ -685,6 +685,7 @@ impl Db {
             crate::stars::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
+            crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,

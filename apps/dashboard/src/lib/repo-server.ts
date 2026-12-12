@@ -8,13 +8,14 @@
 import { createServerFn } from "@tanstack/react-start";
 import { createBotsApi } from "./bots-api";
 import { serverCode } from "./code-server";
+import { createReleasesApi } from "./releases-api";
 import { serverApi } from "./roll-api";
 import type { RunFilter } from "./code-api";
-import { readBlob, readBranches, readChange, readChanges, readChangeset, readCommits, readHome, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
+import { readBlob, readBranches, readChange, readChanges, readChangeset, readCommits, readHome, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
 
 export const loadHome = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
-  .handler(({ data: { repo, rev } }) => readHome(serverCode(), repo, rev));
+  .handler(({ data: { repo, rev } }) => readHome(serverCode(), createReleasesApi(serverApi()), repo, rev));
 
 /** One file, read and prepared on the server: the bytes never leave it, only what the page shows. */
 export const loadBlob = createServerFn({ method: "GET" })
@@ -24,6 +25,14 @@ export const loadBlob = createServerFn({ method: "GET" })
 export const loadCommits = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string; path?: string; cursor?: string }) => d)
   .handler(({ data: { repo, rev, path, cursor } }) => readCommits(serverCode(), repo, rev, path, cursor));
+
+export const loadReleases = createServerFn({ method: "GET" })
+  .validator((d: { repo: string; before?: string }) => d)
+  .handler(({ data: { repo, before } }) => readReleases(createReleasesApi(serverApi()), repo, before));
+
+export const loadRelease = createServerFn({ method: "GET" })
+  .validator((d: { repo: string; tag: string }) => d)
+  .handler(({ data: { repo, tag } }) => readRelease(createReleasesApi(serverApi()), repo, tag));
 
 export const loadBranches = createServerFn({ method: "GET" })
   .validator((d: { repo: string }) => d)
