@@ -38,10 +38,10 @@ export const Route = createFileRoute("/$owner/$repo/work/$number")({
     const n = Number(params.number);
     if (!Number.isSafeInteger(n) || n < 1) throw notFound();
     const data = await import("@/lib/repo-data");
-    const { item, now } = await data.workItem(repo, n);
+    const { item, now, comments } = await data.workItem(repo, n);
     // The pull request with this number, when it isn't an issue (the shared numbers, as above).
     if (!item && (await data.change(repo, params.number))) throw redirect({ to: "/$owner/$repo/changes/$number", params, statusCode: 308 });
-    return { item: or404(item), now };
+    return { item: or404(item), now, comments };
   },
   head: ({ match, loaderData, params: { number } }) => {
     const w = loaderData?.item;
@@ -53,14 +53,14 @@ export const Route = createFileRoute("/$owner/$repo/work/$number")({
 
 function IssuePage() {
   const repo = Route.useRouteContext().repo;
-  const { item: w, now } = Route.useLoaderData();
+  const { item: w, now, comments: served } = Route.useLoaderData();
   const viewer = useViewer();
   const router = useRouter();
   const signedIn = viewer.status === "signed_in";
   const handle = signedIn ? viewer.handle : null;
   const writer = canChange(viewer, repo);
   // One read of the comments and sessions for the thread and the delegate beside it.
-  const conv = useConversation({ kind: "work", id: w.id, repo: repo.full_name }, handle);
+  const conv = useConversation({ kind: "work", id: w.id, repo: repo.full_name }, handle, served);
   const sessions = conv.state.status === "ready" ? conv.state.sessions : [];
   const bots = conv.state.status !== "absent";
   // A lead's goal: its strip above the comments, and the lead's comment links to the team view.
