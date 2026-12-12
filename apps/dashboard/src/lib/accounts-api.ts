@@ -63,6 +63,8 @@ export interface Invite {
   expires_at: number;
   used_at: number | null;
   used_by: string | null;
+  /** Its account holds the existing roll code owner `handle` names, not a new one (docs/accounts.md, "Claiming an owner"). */
+  claims: boolean;
 }
 
 export type SessionState =

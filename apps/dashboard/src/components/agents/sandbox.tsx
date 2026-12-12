@@ -201,7 +201,7 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
       <div className="flex items-center gap-2 text-[12px]">
         <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />
         {/* Running is the machine's "online": then the line is what's rented. */}
-        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && `${size.name}: ${size.cpu} vCPU, ${size.memory_gb} GB, ${size.disk_gb} GB disk, ${tierNote(size.tier)}`, used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
+        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
             ? "Starting…"
             : busy === "stop"

@@ -216,10 +216,11 @@ relay ↔ daemon   ping / pong                            every 20 s; 60 s silen
 relay ↔ daemon   binary: a forwarded stream's frame     docs/code/bots.md §6.3, below
 ```
 
-**Forwarded ports.** Binary frames carry streams between two machines of one owner, today only to
-the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port"; `agent_proto::tunnel`): a kind
-byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}`, at
-most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
+**Forwarded ports.** Binary frames carry streams between two machines of one owner, to one of two
+targets: the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port") and the owner's model
+gateway (docs/code/gateway.md, "Reachability"), org or person (`agent_proto::tunnel`): a kind
+byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}` or
+`{"target": "gateway"}`, at most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
 (credit back, u32), `end` (half-close) or `close` (a reason, at most 256 bytes). Each direction of
 a stream has 256 KiB of credit: a side never has more unacknowledged data out, and the relay closes
 a stream that goes past it. The relay forwards frames without reading what they carry, decides
@@ -951,9 +952,47 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
     whose branch is the repo's default branch is refused (400). The one exception is **the first
     commit** (below): a grant that names an empty repo's default branch, which it pushes only as a
     create while that branch is still absent (`git.rs` checks again at push time).
-  - The repo must be the machine's owner's. A grant never exceeds the command's sender: a clone
-    needs read access, a publish needs `check_write` (`owns`), and nothing in it ever needs
-    `manages`. A machine of an owner can't reach another owner's repos, public or not.
+  - A grant never exceeds the command's sender: a clone (or a pull) needs read access, a publish
+    needs `check_write`, and nothing in it ever needs `manages`. A bot's turn acts at the least of
+    its own, its asker's and its person's rights (`BotCaller`), never more.
+  - **Another owner's repos.** Like a laptop cloning its person's org's repos on GitHub, a
+    person's own machine works on any repo that person reaches, not only its owner's: ada's own
+    machine clones `roll/roll` (to `<clone dir>/roll/roll`) when she reads it, and publishes to it
+    when she may write it. Only on the person's own machine, for that person: the command's sender
+    is the machine's owner, signed in (or their roll token), or a bot's turn on their machine (its
+    asker or its person is the machine's owner, as for `bots.md` §6.2). Never on a machine others
+    share: a member of acme driving one of acme's machines can't clone beta's repo onto it (acme's
+    other members would read it there), nor get a grant on it from Pull when that machine's daemon
+    says one of its projects is beta's repo (400). The operator (an admin's session, the admin
+    token, an open daemon, or a bot's turn the operator started) reaches what it always did, on
+    every machine. An org's own token, or an `rlc_` token of an owner that is no person, gets the
+    machine's owner's repos only (400).
+  - **Checked again on every use.** A grant records whose rights it stands on
+    (`agent_grants.via`: the person's `own_…`, a bot's turn's asker, or `operator`), and every git
+    request with it checks again, as minting did:
+    - on another owner's repo, that it stands on the machine's owner (or, for a bot's turn, the
+      machine's owner is its asker or its person) or the operator, that the person still reads
+      the repo (and may write it, for a push), and that the repo's org still lets members'
+      machines in. A member removed, a base permission lowered or the setting turned off ends it
+      at once, as revoking the machine does. One that names nobody is refused: the repo moved
+      away from the machine's owner since it was made.
+    - a bot's turn's grant, on any repo: the bot as it is now (`BotCaller`: its own access, its
+      asker's rights and a personal bot's person's) still reads it (writes it, for a push), so a
+      bot deleted, its access taken back or its person's access lost ends its grants at once.
+  - **Auto-pull of another owner's repo** follows only what a command someone sent granted on that
+    machine. Minting such a grant records (machine, repo, whose rights) durably
+    (`agent_repo_grants`), cleared when the machine's last project naming the repo is removed or
+    the machine is. Auto-pull asks for another owner's repo only where that record is, standing on
+    the machine's person (who reads the repo now) or on the operator when theirs was the command;
+    a project the daemon only says is that repo is never pulled, so a stolen machine token reaches
+    nothing the person didn't open there. The machine's owner's own repos auto-pull as before.
+  - **An org can keep its repos to its own machines.** Its setting "Members' own machines"
+    (`member_machines`, docs/orgs.md, default on) decides whether a machine that isn't the org's
+    (a member's laptop or sandbox) gets grants for the org's repos. Off, only the org's own
+    machines and sandboxes do; anything else is 403 `member_machines` ("roll keeps its repos to its
+    own machines, and laptop is ada's. An admin of roll can let members' own machines work on its
+    repos in the org's settings"), at grant time and on every use of a grant made before. The
+    operator's command is refused too: the setting is the org's.
   - Why not let machine tokens open git as `agent:<machine name>` on all the owner's repos? A
     machine token is long-lived and sits on disk on a laptop; a grant is scoped to the repo the
     user just asked about, lives minutes, and is only in memory. The relay already sees every
@@ -1122,16 +1161,73 @@ there), with roll's own palette. Types: `agent-proto/src/identity.rs`; the dashb
   with a cache by path, size and mtime; the record is rewritten only when the logo changed.
   Clients show it only in an `<img>` (an SVG's scripts never run) and accept only
   `data:image/png` or `data:image/svg+xml` URLs.
-- **A machine's colour and kind** (`Machine.appearance {color?, kind?}`; laptop, desktop, server,
-  cloud, container) belong to the relay with its name (`PATCH …/machines/{machine}` `{name?, color?,
-  kind?}`, `null` clears one), not to its daemon: an offline laptop or a sleeping sandbox has no
-  daemon to ask, and the canvas shows it anyway. Unset, its kind comes from its OS (a sandbox is
-  cloud, a Mac a laptop, Windows a desktop, the rest servers). They're in the machine's settings
-  ("Machine": Colour, Kind) and change while it's offline.
+- **A machine's colour and kind** (`Machine.appearance {color?, kind?, role?, tags}`; laptop,
+  desktop, server, cloud, container) belong to the relay with its name (`PATCH …/machines/{machine}`
+  `{name?, color?, kind?, role?, tags?, temporary?}`, `null` clears one), not to its daemon: an
+  offline laptop or a sleeping sandbox has no daemon to ask, and the canvas shows it anyway. A
+  machine's colour is one of the ten bots' colours (`MachineColor`, the `--bot-*` tokens: blue, sky,
+  teal, green, lime, yellow, red, pink, violet, slate; one lightness), not a project's palette; the
+  names it had before (`cyan`, `rose`, `purple`) are read as sky, red and violet. Unset, its kind
+  comes from its OS (a sandbox is cloud, a Mac a laptop, Windows a desktop, the rest servers).
+  They're in the machine's settings ("Machine": Role and colour, Kind) and change while it's
+  offline. Its role, tags and lifetime are "Roles" below.
 - **Never state.** Colour tells things apart; the accent still means busy, green done, red failed.
   A card's border keeps its state; identity is the icon tile, a flat tint behind a machine's or
   project's header, the project's tile and left edge on a thread's card, and the edge into a card
   (busy edges stay accent).
+
+## Roles
+
+A machine, the person's own computer or a rented sandbox, can be marked with what it's for, a
+colour, tags and a lifetime (the owner's request: "roles for boxes … and colours … temporary
+sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRole`, `MachineColor`,
+`MachineLifetime`, `Temporary`); the relay's `agents/roles.rs` and `store.rs`; the dashboard's
+`lib/machine-roles.ts`, `components/agents/machine-role*.tsx`.
+
+- **A role each, at most** (`appearance.role`): `management`, `gateway`, `development`, `checks`
+  (Checks & previews), `temporary`, or words of the owner's own (1 to 32 characters on one line;
+  a preset by any spelling is the preset). Several machines may share one.
+- **What a role decides**, read where it's used, every time (never cached), and an explicit choice
+  always wins over it:
+  - *Management*: a bot's home. A bot made with no home gets the home `{"kind": "role", "role":
+    "management"}` when a machine has the role (the dashboard's new-bot dialog picks it first, from
+    `…/bots/options`); each turn runs on whichever machine has the role then (`bots/turn.rs`
+    `home()`; none: the turn is refused `no_home`). A bot with a machine or sandbox of its own keeps
+    it.
+  - *Development*: new threads. The launcher, the prompt bar, "Run on…" and Add a project start
+    there when nothing's asked for (a project or machine picked, a pinned draft); an automation's
+    `any_online` target starts there when it's online and has the project (or the project is a
+    repo it can clone).
+  - *Gateway*: the model gateway's host. It follows the gateway: putting a plan with a new host or
+    moving it (`…/gateway/move`) gives the new host the role and takes it off the others
+    (`Code::follow_gateway`). Choosing it in a machine's settings, when the gateway is elsewhere,
+    offers "Move it here".
+- **Several in one role**: the default is the least busy awake one (fewest threads starting,
+  running or waiting; then the oldest), else an asleep sandbox (a command wakes it), else the first
+  (`roles::pick`, the dashboard's `roleDefault`).
+- **A colour** (above) is a faint tint behind the machine's card header and its row in lists, and
+  its dot in pickers: never text, a button or a state.
+- **Tags** (`appearance.tags`): up to 16 words of up to 32 characters, each once (any case), for
+  the canvas's filter.
+- **Where it shows**: the canvas card (tint and role chip); the canvas's Roles filter beside Filter
+  (a view's `roles` and `tags`, matched against each machine as it is now); Agents settings →
+  Machines; the machine's settings (one section: role, colour, tags, Temporary); every machine
+  picker grouped by role (presets in order, custom roles by name, then Other; no headings when no
+  machine has one); the new-sandbox popup (role, colour, Temporary, folded under one line);
+  `roll agent machine list|set` (`--role`, `--color`, `--tag`, `--no-tags`, `--expires 24h|3d|<time>`,
+  `--keep`).
+- **Temporary** (`temporary`, a `MachineLifetime`: `{"idle_hours": N}`, deleted N hours after it
+  was last used, or `{"at": ms}`): the record carries `{lifetime, expires_at, waiting?}`, and the
+  card counts down quietly with one-click Keep (`temporary: null`). "Used" is a command sent to it,
+  marked at most once a minute. An hour before, the owner gets a notice; at the end a sandbox is
+  deleted as Remove does (anything not pushed on it goes; the notice says so), and the person's own
+  machine is only unlinked (its token revoked; nothing on its disk is touched). A sandbox that
+  hosts the gateway or runs threads waits instead and says why (`waiting`, and a notice once per
+  reason); Keep or a new lifetime ends the wait. It runs on the owner's lease (`agents:<owner>`):
+  `Code::start_machine_expiry` checks every minute and hands each owner's sweep to its owner node,
+  which claims each step in a write (`store::claim_expiry`: warned once per end, waited once per
+  reason, expired once, recorded in the row) and only then acts, so a restart or a takeover never
+  repeats or skips one. Once expired, the lifetime can't be changed (409).
 
 ## Settling
 
@@ -1445,6 +1541,13 @@ any endpoint). Everywhere a machine uses it, the dashboard says that its AI requ
 that computer (`GatewayNotice`). The gateway never holds a Claude.ai or ChatGPT login: those stay
 on each machine, as above.
 
+The gateway's card has a "…" (`components/agents/gateway/manage.tsx`, docs/code/gateway.md,
+"Managing it"): Move to… another machine or a new sandbox, Restart, Stop or Start, Settings, and
+Remove model access…, each one click. A move carries every account and key from one daemon to the
+other sealed to the new machine (`gateway.export`, `gateway.import`, which only roll's relay sends):
+the relay passes the box on without opening it, and the old machine forgets them once the new one
+took them in.
+
 ### On the canvas
 
 Model access is on the canvas too (`components/agents/access.tsx`, `lib/agents-access.ts`): a card
@@ -1465,7 +1568,8 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   disconnect it sent is a dashed line ("connecting…", "disconnecting…"), and after 90 s without an
   answer it is given up with a notice. A machine card says "via <name>" for each card it goes
   through.
-- **Connect** by dragging the port on a machine card's right edge onto a card, or from the card's
+- **Connect** by dragging the port on a machine card's left edge onto a card (the access cards
+  stand in a column left of the machines), or from the card's
   ⋯ menu ("Connect to…"). Both open a small popover offering the providers the card can serve and
   the machine has, each one it can't serve shown with the reason. It asks for a key only when the
   profile has no key reference and the machine has none for it. It sends what the settings send:
@@ -1474,12 +1578,24 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   by the gateway's computer, so no key is asked for; `GatewayNotice` is in the popover).
 - **Disconnect** from the button on a hovered line, asked once more: `endpoint.remove`, or the
   gateway's leave. Machine settings work as before.
+- **Model access first.** A machine card whose providers need a login offers roll's gateway
+  before a sign-in (docs/code/gateway.md, "One click"): "Set up model access" when the owner has
+  none (a sandbox rented for it and every machine joined, quietly: one line while it runs, Try
+  again if it fails), "Use roll gateway on <machine>" when it has one, or "Joining…" for a new
+  sandbox `new_sandboxes` joins. "Sign in on this machine only" leads to the provider's own login.
+  Accounts come when they're wanted: the gateway's card lists your accounts per provider
+  (Connect, or Manage and "Add another"), each opening one chooser, the subscription first, then
+  an API key, then a custom endpoint. A machine that sends a provider through the gateway with
+  nothing there for it says so in one quiet line on its card ("No Claude account yet · Connect",
+  to the gateway's card), and the launcher offers "Connect <provider>" itself.
+  Machine settings › Endpoints leads the same way, with every other endpoint behind "Custom
+  endpoint".
 - **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
-  dialog on that tab), the gateway (its setup, or its settings once there is one), an endpoint
-  profile (the owner's settings with a new profile open), or "CLIProxyAPI on a sandbox": for an org
-  with no pool, a sandbox rented for it and the pool made there (`lib/pool-host.ts`), then its
-  sign-ins open; with one, its settings. A person's own owner is told that a pool is an org's, with a
-  link to making one.
+  dialog on that tab), Model access (one click while there's no gateway, its settings once there
+  is one; first, the way in), a custom endpoint profile (the owner's settings with a new profile
+  open), or, last, "CLIProxyAPI pool": for an org with no pool, a sandbox rented for it and the
+  pool made there (`lib/pool-host.ts`), then its sign-ins open; with one, its settings. A person's
+  own owner is told that a pool is an org's, with a link to making one.
 
 ## Owner settings
 
@@ -1901,12 +2017,15 @@ The surface has three views:
   can reach: connected ones, and sandboxes asleep or stopped (adding a project wakes one; the
   dialog says so). One that's offline is never swapped for another: the dialog says it's offline
   and how to bring it back, or offers another machine. Then three ways: a folder (browsed with `fs.list`; folders that are projects say so and go to
-  them; the home folder itself isn't a project), a clone of one of the owner's roll code repos
-  (searchable; one already on the machine goes to its project), or a new roll code repo (its
-  name checked as it's typed). The person's roll projects (the workspace's, `services.projects`:
-  those holding the owner's repos) come first, each with a link to its page: one with a single
-  repo clones it, one with several opens to them, and their repos aren't listed again under
-  "Other repos on roll". A project card whose repo is in exactly one roll project says "In
+  them; the home folder itself isn't a project), a clone of a roll code repo (searchable, `roll/`
+  finding all of roll's; one already on the machine goes to its project), or a new roll code repo
+  (its name checked as it's typed). The repos are grouped by owner, each under its name and mark
+  (`services.repoGroups`): the machine's owner's, then every org the viewer is in (every org, for
+  the operator), as far as the viewer reads them; an org that keeps its repos to its own machines
+  shows one quiet line saying so instead of its repos. The person's roll projects (the
+  workspace's, `services.projects`: those holding a repo of those groups, only those repos kept)
+  come first, each with a link to its page: one with a single repo clones it, one with several
+  opens to them, and their repos aren't listed again below. A project card whose repo is in exactly one roll project says "In
   <project>", linking to its page (`roll-projects.ts`). A clone or a create shows its steps with their time (the daemon
   answers `project.add` when the clone is done; there is no finer progress on the wire). It ends
   on the project: Start an agent there, Open settings, or Add another. Pull merged changes is

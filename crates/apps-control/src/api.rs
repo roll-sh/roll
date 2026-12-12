@@ -150,6 +150,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/instances/{{name}}/restart"), post(restart_instance))
         .route(&format!("{env}/files"), get(read_files).put(write_files).layer(DefaultBodyLimit::max(crate::shell::FILES_MAX)))
         .route(&format!("{env}/sleep"), post(sleep))
+        .route(&format!("{env}/data/reset"), post(reset_data))
         .route(&format!("{env}/wake"), post(wake))
         .route(&format!("{env}/variables"), get(variables).patch(change_variables))
         .route(&format!("{env}/diff"), get(env_diff))
@@ -1915,12 +1916,6 @@ async fn delete_view(State(apps): S, Path((id, env, name)): Path<(String, String
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `GET /v1/apps/health`: what this roll apps can do, for a client that checks before it asks
-/// (roll previews' `views`).
-async fn health() -> R {
-    ok(json!({ "ok": true, "views": true }))
-}
-
 #[derive(Deserialize)]
 struct RolloutBody {
     action: crate::model::RolloutAction,
@@ -2022,6 +2017,12 @@ async fn restart_instance(State(apps): S, Path((id, env, name)): Path<(String, S
 
 async fn sleep(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.sleep(&id, &env).await?)
+}
+
+/// `POST …/data/reset`: a preview's template previews emptied and its seed due again (roll
+/// previews' reset; [`Apps::reset_preview_data`]).
+async fn reset_data(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.reset_preview_data(&id, &env).await?)
 }
 
 async fn wake(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
@@ -2311,6 +2312,16 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
             drop(hold);
         })
         .into_response())
+}
+
+/// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
+/// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
+/// many values were moved onto the current one so far. `views: true`: what this roll apps can do,
+/// for a client that checks before it asks (roll previews' flows).
+async fn health(State(apps): S) -> R {
+    let r = apps.db(|s| s.resealed()).await?;
+    let resealed = if r.all { json!("all") } else { json!(r.resealed) };
+    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true }))
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's

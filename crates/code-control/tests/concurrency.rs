@@ -49,7 +49,7 @@ async fn two_nodes() -> (App, App, String) {
 }
 
 fn change<'a>(title: &'a str) -> NewChange<'a> {
-    NewChange { title, body: "", author: "agent", base: "cs_base", head: "cs_head", work_item: None, branch: None, trusted: true, draft: false }
+    NewChange { title, body: "", author: "agent", base: "cs_base", head: "cs_head", work_item: None, branch: None, trusted: true, draft: false, opened_by: None }
 }
 
 /// Changes and work items share one number sequence per repo: created at once from both nodes,

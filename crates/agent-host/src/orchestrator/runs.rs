@@ -531,6 +531,11 @@ impl Host {
                 cfg.provider = Some(self.pool_use(&t.provider, pool)?);
                 cfg.env = Vec::new();
             }
+            // On the owner's model gateway: the bot's own key on it, for the same reason.
+            if let Some(gw) = &bot.gateway {
+                cfg.provider = Some(self.bot_gateway_use(&t.provider, gw)?);
+                cfg.env = crate::gateway::attribution_env(&[], t.id.as_str(), t.project.as_str());
+            }
         }
         // An agent a bot started: the bot's isolation and pool, and no MCP server (it can't act in
         // roll code, and it starts no agents of its own).
@@ -540,6 +545,10 @@ impl Host {
             if let Some(pool) = &child.pool {
                 cfg.provider = Some(self.pool_use(&t.provider, pool)?);
                 cfg.env = Vec::new();
+            }
+            if let Some(gw) = &child.gateway {
+                cfg.provider = Some(self.bot_gateway_use(&t.provider, gw)?);
+                cfg.env = crate::gateway::attribution_env(&[], t.id.as_str(), t.project.as_str());
             }
         }
         // A fork's first session settles how it gets its parent's conversation.

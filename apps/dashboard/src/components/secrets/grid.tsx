@@ -1,6 +1,6 @@
 import { Check, FileJson, Folder, PenLine, Plus, Search, Upload } from "lucide-react";
 import { Suggestions } from "./suggestions";
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { needsApproval, type Cell, type GridRow } from "@/lib/secrets-api";
 import { misfit } from "@/lib/secrets-required";
@@ -230,6 +230,7 @@ const Row = memo(function Row({ row, cols, path, names, onOpen, onSet }: { row: 
 /** One key's value written to several environments: one change each (a request where protected). */
 function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel }: { keyName: string; path: string; cols: string[]; names: Map<string, string>; initial: string[]; seen: Record<string, Cell | null>; onDone: () => void; onCancel: () => void }) {
   const { api, required } = useSecrets();
+  const unfitId = useId();
   const [value, setValue] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set(initial));
   const [busy, setBusy] = useState(false);
@@ -289,8 +290,8 @@ function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel
         <span className="mb-1 block text-[11px] text-subtle">
           New value of <span className="font-mono text-fg">{keyName}</span>
         </span>
-        <input autoFocus value={value} onChange={(e) => setValue(e.target.value)} spellCheck={false} autoComplete="off" className={`${field} font-mono`} aria-invalid={!!unfit} />
-        {unfit && value && <span className="mt-1 block text-[11px] text-danger">{unfit}</span>}
+        <input autoFocus value={value} onChange={(e) => setValue(e.target.value)} spellCheck={false} autoComplete="off" className={`${field} font-mono`} aria-invalid={!!unfit} aria-describedby={unfit && value ? unfitId : undefined} />
+        {unfit && value && <span id={unfitId} className="mt-1 block text-[11px] text-danger">{unfit}</span>}
       </label>
       <div>
         <span className="mb-1 block text-[11px] text-subtle">In</span>

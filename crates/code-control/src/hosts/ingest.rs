@@ -9,7 +9,7 @@ use crate::service::LandOutcome;
 use crate::{Caller, Code, Error, Result, cs_id};
 use bytes::Bytes;
 use code_forge::{ChangeDraft, ChangeState as MrState, DraftState, HostKind, PushDraft, WorkItemDraft};
-use code_git::{Credentials, FetchArgs, ObjectId, RefList};
+use code_git::{Credentials, ObjectId, RefList};
 use code_sql::{OptionalExtension, params};
 use code_store::{ChangesetId, Edit, Expect, Kind, Mode, NewChangeset, Oid, Signature};
 use serde_json::json;
@@ -17,6 +17,10 @@ use std::collections::{HashMap, HashSet};
 
 /// Commits per `import_git` call, so progress shows while a big history imports.
 const IMPORT_CHUNK: usize = 2000;
+
+/// About how many bytes (unpacked) one fetch of an import brings: what a node holds of a history
+/// at once. A single commit bigger than this still comes, alone, up to [`code_git::Limits`].
+const IMPORT_BATCH_BYTES: u64 = 128 << 20;
 
 /// Where git reaches a repository on the host, and with what.
 #[derive(Clone)]
@@ -86,28 +90,24 @@ fn sentence(kind: HostKind) -> String {
 
 /// Fetch every branch and tag, import the objects (commits parents first, with progress), and
 /// set roll's refs to the host's. The host's refs (for its `HEAD` and default branch) and how
-/// many commits came.
+/// many commits the history has. The history comes in batches of about [`IMPORT_BATCH_BYTES`]
+/// ([`code_git::History`]), each stored before the next is fetched: memory stays bounded however
+/// big the history is, and an import begun again goes on from what's stored.
 pub(crate) async fn import_history(code: &Code, side: &dyn Side, r: &RepoRow, progress: impl Fn(usize, Option<usize>)) -> Result<(RefList, usize)> {
     let ep = side.endpoint().await?;
-    let fetched = side.git().fetch(&ep.url, ep.creds.as_ref(), &FetchArgs::default()).await?;
-    let mut commits: Vec<(ObjectId, Bytes)> = Vec::new();
-    let mut rest = Vec::new();
-    for o in fetched.objects {
-        match o.kind {
-            code_git::Kind::Commit => commits.push((o.id, o.data)),
-            k => rest.push((kind(k), o.data)),
-        }
+    let has = |o: &ObjectId| code.store.has_git_object(&r.id, &Oid(o.0)).unwrap_or(false);
+    let mut history = side.git().history(&ep.url, ep.creds.as_ref(), &[], &[], IMPORT_BATCH_BYTES, has).await?;
+    progress(history.done(), history.total());
+    loop {
+        // Credentials can expire during a long import (GitHub's installation tokens: an hour).
+        history.set_auth(side.endpoint().await?.creds);
+        let Some(batch) = history.next(has).await? else { break };
+        store_objects(code, r, batch.objects).await?;
+        progress(history.done(), history.total());
     }
-    let total = commits.len();
-    progress(0, Some(total));
-    code.store.import_git(&r.id, rest).await?;
-    let mut done = 0;
-    for chunk in topo_order(commits).chunks(IMPORT_CHUNK) {
-        code.store.import_git(&r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect()).await?;
-        done += chunk.len();
-        progress(done, Some(total));
-    }
-    for rf in &fetched.refs.refs {
+    let total = history.total().unwrap_or(history.done());
+    let refs = history.refs;
+    for rf in &refs.refs {
         if !rf.name.starts_with("refs/heads/") && !rf.name.starts_with("refs/tags/") {
             continue;
         }
@@ -120,7 +120,27 @@ pub(crate) async fn import_history(code: &Code, side: &dyn Side, r: &RepoRow, pr
             tracing::warn!(repo = %r.full_name(), r#ref = %rf.name, error = %e, "importing ref");
         }
     }
-    Ok((fetched.refs, total))
+    Ok((refs, total))
+}
+
+/// Fetched objects into the store: trees, blobs and tags first, then commits parents first, a
+/// chunk at a time. The changesets the commits made.
+async fn store_objects(code: &Code, r: &RepoRow, objects: Vec<code_git::Object>) -> Result<Vec<String>> {
+    let mut commits: Vec<(ObjectId, Bytes)> = Vec::new();
+    let mut rest = Vec::new();
+    for o in objects {
+        match o.kind {
+            code_git::Kind::Commit => commits.push((o.id, o.data)),
+            k => rest.push((kind(k), o.data)),
+        }
+    }
+    code.store.import_git(&r.id, rest).await?;
+    let mut made = Vec::new();
+    for chunk in topo_order(commits).chunks(IMPORT_CHUNK) {
+        let report = code.store.import_git(&r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect()).await?;
+        made.extend(report.commits.iter().map(|(_, cs)| cs_id(cs)));
+    }
+    Ok(made)
 }
 
 /// Commits ordered parents first (parents outside the set don't count).
@@ -161,7 +181,8 @@ fn topo_order(commits: Vec<(ObjectId, Bytes)>) -> Vec<Bytes> {
 }
 
 /// Fetch `shas` (and what they need) from `ep` into the store: the changesets it made (`cs_…`),
-/// none when nothing was missing.
+/// none when nothing was missing. Bounded like an import ([`import_history`]): a push of a big
+/// history comes in batches too.
 async fn ensure_commits_from(code: &Code, git: &code_git::Client, r: &RepoRow, ep: &Endpoint, shas: &[String]) -> Result<Vec<String>> {
     let mut wants = Vec::new();
     for s in shas {
@@ -174,19 +195,13 @@ async fn ensure_commits_from(code: &Code, git: &code_git::Client, r: &RepoRow, e
         return Ok(Vec::new());
     }
     let haves: Vec<ObjectId> = code.store.refs(&r.id)?.iter().map(|i| ObjectId(i.commit.0)).collect();
-    let fetched = git.fetch(&ep.url, ep.creds.as_ref(), &FetchArgs { wants, haves, ..Default::default() }).await?;
-    let mut commits = Vec::new();
-    let mut rest = Vec::new();
-    for o in fetched.objects {
-        match o.kind {
-            code_git::Kind::Commit => commits.push((o.id, o.data)),
-            k => rest.push((kind(k), o.data)),
-        }
+    let has = |o: &ObjectId| code.store.has_git_object(&r.id, &Oid(o.0)).unwrap_or(false);
+    let mut history = git.history(&ep.url, ep.creds.as_ref(), &wants, &haves, IMPORT_BATCH_BYTES, has).await?;
+    let mut made = Vec::new();
+    while let Some(batch) = history.next(has).await? {
+        made.extend(store_objects(code, r, batch.objects).await?);
     }
-    let mut objects = rest;
-    objects.extend(topo_order(commits).into_iter().map(|d| (Kind::Commit, d)));
-    let report = code.store.import_git(&r.id, objects).await?;
-    Ok(report.commits.iter().map(|(_, cs)| cs_id(cs)).collect())
+    Ok(made)
 }
 
 /// Fetch commits roll doesn't have yet (anything the host can reach) from the repository.
@@ -369,7 +384,7 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
         (MrState::Closed, Some(c)) => {
             if !matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
                 // Through close_change, so a queued change leaves the queue (and its batch).
-                code.close_change(&c)?;
+                code.close_change(&c, None)?;
             }
             c.id
         }
@@ -520,7 +535,7 @@ pub(crate) async fn apply_push(code: &Code, side: &dyn Side, r: &RepoRow, p: &Pu
         if let Some(c) = code.db.change_by_branch(&r.id, branch)?
             && c.github_pr.is_none()
         {
-            code.close_change(&c)?;
+            code.close_change(&c, None)?;
         }
         return Ok(());
     };

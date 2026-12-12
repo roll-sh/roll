@@ -535,7 +535,9 @@ export function Composer({
 
   const question = asked ? flow.question : null;
   const placeholder = !machineOnline
-    ? "The machine is offline"
+    ? mode.machine
+      ? `${mode.machine.name} is offline: run roll agent up there to go on`
+      : "Its machine is gone"
     : state === "asleep"
       ? "The sandbox is asleep; sending wakes it"
       : state === "stopped"

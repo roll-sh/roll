@@ -348,7 +348,7 @@ function Attention({ list, computedAt, refresh }: { list: Checkup[]; computedAt:
                     {FIX_LABEL[f.fix]}
                   </button>
                 ) : (
-                  <Link href={`/dashboard/access/tokens/${encodeURIComponent(c.grant.id)}`} className={btn}>
+                  <Link href={`/dashboard/access/tokens/${encodeURIComponent(c.grant.id)}${f.fix === "expire" || f.fix === "limit_addresses" || f.fix === "limit_rate" ? "#limits" : ""}`} className={btn}>
                     {FIX_LABEL[f.fix]}
                   </Link>
                 )}

@@ -130,6 +130,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
         .route(&repo("/remote"), axum::routing::put(reconnect_repo))
+        .route(&repo("/import"), post(retry_import))
         .route(&repo("/webhooks/{id}"), get(get_webhook).patch(update_webhook).delete(delete_webhook))
         .route(&repo("/webhooks/{id}/ping"), post(ping_webhook))
         .route(&repo("/webhooks/{id}/deliveries"), get(webhook_deliveries))
@@ -185,6 +186,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::agents::api::routes())
         .merge(crate::bots::api::routes())
         .merge(crate::chatops::api::routes())
+        .merge(crate::inbox::routes())
+        .merge(crate::mine::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
         // The webhook route sets its own limit.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -460,6 +463,12 @@ async fn update_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(
 /// account), or a plain remote's new login.
 async fn reconnect_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
     let r = code.reconnect_repo(&caller, &owner, &repo, &b).await?;
+    Ok(Json(code.repo_view(&caller, &r).await?))
+}
+
+/// Import a connected repo's history again after its import failed.
+async fn retry_import(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
+    let r = code.retry_import(&caller, &owner, &repo).await?;
     Ok(Json(code.repo_view(&caller, &r).await?))
 }
 
@@ -823,12 +832,6 @@ async fn land(
 // ── changes ──
 
 #[derive(Deserialize)]
-struct StateQuery {
-    state: Option<String>,
-    label: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct ChangesQuery {
     /// One state or several, comma-separated (`open,queued,conflict`: what's in flight).
     state: Option<String>,
@@ -969,7 +972,8 @@ async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensi
 
 async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (_, c) = code.writable_change(&caller, &id)?;
-    Ok(Json(code.close_change(&c)?))
+    let by = crate::inbox::person(&code, &caller)?;
+    Ok(Json(code.close_change(&c, by.as_deref())?))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
@@ -989,18 +993,43 @@ async fn delete_preview(State(code): S, caller: Caller, Path(id): Path<String>) 
 
 // ── work ──
 
+#[derive(Deserialize)]
+struct WorkQuery {
+    /// One state or several, comma-separated (`done,closed`: finished, newest first).
+    state: Option<String>,
+    label: Option<String>,
+    /// Only items numbered below this: the next page after one ending at it.
+    before: Option<i64>,
+    /// Only items whose title holds these words (any case).
+    q: Option<String>,
+    /// 1–500 (default 500).
+    limit: Option<usize>,
+}
+
 async fn list_work(
     State(code): S,
     caller: Caller,
     Path((owner, repo)): Path<(String, String)>,
-    Q(q): Q<StateQuery>,
+    Q(q): Q<WorkQuery>,
 ) -> Result<Json<Vec<WorkItem>>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let state = match q.state.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(WorkState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}")))?),
-        None => None,
-    };
-    let list = code.db.work_items(&r.id, state, q.label.as_deref().filter(|l| !l.is_empty()), 500)?;
+    let states = q
+        .state
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| WorkState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}"))))
+        .collect::<Result<Vec<_>>>()?;
+    if q.q.as_deref().is_some_and(|t| t.len() > 200) {
+        return Err(Error::Invalid("q is at most 200 bytes".into()));
+    }
+    let limit = q.limit.unwrap_or(500);
+    if !(1..=500).contains(&limit) {
+        return Err(Error::Invalid("limit is 1–500".into()));
+    }
+    let list = code.db.work_page(&r.id, &states, q.label.as_deref().filter(|l| !l.is_empty()), q.before, q.q.as_deref(), limit)?;
     Ok(Json(list.into_iter().map(|mut w| {
         w.repo = r.full_name();
         w

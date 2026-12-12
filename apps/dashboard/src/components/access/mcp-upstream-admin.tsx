@@ -1,5 +1,5 @@
 import { ChevronRight, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import {
   blockedRows,
   constraintsField,
@@ -64,12 +64,12 @@ export function ActionChip({ action }: { action: ToolAction }) {
 
 const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-function Field({ label, hint, children }: { label: string; hint?: React.ReactNode; children: React.ReactNode }) {
+function Field({ label, hint, hintId, children }: { label: string; hint?: React.ReactNode; hintId?: string; children: React.ReactNode }) {
   return (
     <label className="block min-w-0 space-y-1">
       <span className="block text-[11px] text-subtle">{label}</span>
       {children}
-      {hint && <span className="block text-[11px] text-subtle">{hint}</span>}
+      {hint && <span id={hintId} className="block text-[11px] text-subtle">{hint}</span>}
     </label>
   );
 }
@@ -1092,6 +1092,7 @@ function ToolRow({
  */
 function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (c: CuratedTool | CuratedItem) => void }) {
   const was = r.curation ?? NO_CURATION;
+  const setsId = useId();
   const [alias, setAlias] = useState(was.alias ?? "");
   const [description, setDescription] = useState(was.description ?? "");
   const [hidden, setHidden] = useState(was.hidden);
@@ -1180,6 +1181,7 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
       {r.kind === "tool" && (
         <Field
           label="Argument constraints"
+          hintId={setsId}
           hint={
             sets === undefined
               ? "This isn't a JSON object of sets yet."
@@ -1193,6 +1195,7 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
             placeholder={'{"small": {"amount": {"max": 500}}}'}
             aria-label={`Argument constraints for ${r.name}`}
             aria-invalid={sets === undefined}
+            aria-describedby={sets === undefined ? setsId : undefined}
             className={`${mono} resize-y leading-5`}
             spellCheck={false}
           />

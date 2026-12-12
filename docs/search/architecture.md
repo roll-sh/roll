@@ -114,11 +114,78 @@ server.
 
    Searches stay ahead of bulk work on a busy node the way Elasticsearch's separate `search` and
    `write` pools keep them apart: `_bulk` runs off the reactor's workers (as searches do), and
-   writes hold at most half of the node's running slots (`NodeConfig::max_running`, `2 × cores`
-   in all). A write takes a share of the writes' half before its running slot; searches and
-   everything else may use any free slot. So a node indexing as fast as its clients send
+   writes hold at most a quarter of the node's running slots (`NodeConfig::max_running`,
+   `2 × cores` in all, so `cores / 2` writes at once), half on 2–3 cores (two at least where
+   half the slots allow it, so a 2-vCPU node keeps 2 of its 4). A write takes one of the writes' slots
+   before its running slot; searches and everything else may use any free slot. So a node indexing as fast as its clients send
    neither stalls a search's request nor makes it wait for writes' turns, and writes can't take
    the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
+
+   **Thread pools on a shared node.** A cluster on the fleet reports one processor
+   (`allocated_processors` 1, synthetic node stats), and every pool reports the sizes
+   Elasticsearch gives one processor (`write`: 1, queue 10,000), so `_cat/thread_pool` and
+   `_nodes` show nothing of the host. Its `write` pool runs more than that: all but one of the
+   writes' share of the node's slots (`ClusterConfig::write_processors`, `cores / 2 - 1`, at
+   least one), so writes are work-conserving. A cluster alone indexes on the node's idle CPU
+   (from 6 cores up: on the fleet's 2-vCPU nodes the share is 2 and a cluster runs 1, as before);
+   when several write, the writes' `FairScheduler` hands the share out round-robin by cluster,
+   so each gets an even part; and from 2 vCPU the last slot is never one cluster's (on 1 vCPU
+   the share is one slot, as before). The
+   share is `cores / 2`, not `cores`, because a write keeps more than one hardware thread busy
+   (its own, its preparation fanned out on the shared pool, the refreshes and merges it causes):
+   measured, four tenants with one write each already kept 7.7 of 8 threads busy, and letting
+   writes take `cores` slots only queued more of them on the CPU in front of searches (the
+   probe's p50 went from about 11 to 17-27 ms, for no more documents). A request's CPU is
+   metered, its writes' included; the merges, buffer conversions and refreshes they cause aren't
+   (about half of a flood's CPU; "Billing" below). `thread_pool.write.size` still sets both what
+   the pool runs and what it reports. Several bulks on one shard run at once (the shard's writes
+   share its state lock and each takes a buffer of its own; seq_nos come from the shard,
+   operations on one `_id` are serialized by its version-map stripe, and a bulk's items to one
+   shard apply in order), so the gain shows on one-shard indices too; a shard whose merges fall
+   behind drops back to one writer (6, "Priority and throttle") (docs/benchmarks/search.md,
+   "Writes on idle CPU").
+
+   **Waits on remote services hold no slot.** A request that waits on something outside the
+   node gives back its pool slot, its running slot and a write's slot of the share for the
+   wait, and takes them again after, in the order and through the queues it was admitted by:
+   its pool's FIFO, then the share's and the running slots' round-robin by cluster
+   (`search_es::thread_pool::remote`; the node's side is `NodeSlots`, implemented by its
+   request lease). The waits are every call to an inference endpoint (a `semantic_text`
+   write's embeddings, up to `roll.inference.max_timeout`, 120 s; an `inference` or
+   `text_embedding` ingest processor; a search's query embedding; `_inference` itself, the
+   rate limiter's wait included; a non-streamed chat answer's whole read of the model's stream,
+   one wait for the answer, its chunks' small decode outside the slots as a streamed answer's), a
+   `_reindex` from a remote cluster's pages, and a by-query run's throttle delay. A JWT realm's key fetch (and the wait for another request's fetch of
+   the same keys) gives back the node's slots but keeps the request's pool slot, which is its
+   cluster's own and taken before authentication. So tenants whose endpoints are slow hold no
+   node slot at all, however many there are: before, two of them held every write slot of any
+   node (each cluster may take all but one).
+
+   CPU work stays inside the slots. A request with branches running at once (a by-query run's
+   slices, a bulk's embedding calls in one wave: `thread_pool::join_branches`, nested too: a
+   slice's own wave) gives them back only while every branch waits, and a branch whose wait
+   ends takes them back before it goes on, one take-back at a time per request, so a request
+   never queues twice for the same slot. A fan-out's last branch to end is its caller going on,
+   so nothing is given back for it. A fan-out of a request that isn't `join_branches` would give
+   the slots back while its other branches run (and then its own branch's CPU too); a debug
+   build fails such a wait (more waits than branches), and none exists today.
+   A wait answered at its first poll (a cached answer) gives nothing back, so fast endpoints
+   pay no queue turn. A wait dropped before its end (a cancelled or timed-out remote
+   `_reindex`, chat's retrieval timeout, an alerting monitor's `_execute` limit) leaves the slots
+   owed, and the code that goes on takes them back first, its callers' too
+   (`thread_pool::settle`); a debug build fails a request that ends owed. The embeddings are applied, mapped and indexed after the slots are
+   back, and a bulk's items to one shard still apply in order. Elasticsearch's bulk inference
+   filter likewise calls the endpoints before the write reaches its `write` pool. A request
+   coming back from a wait queues in its pool like any other and counts in its `queue` (and
+   toward `queue_size`), but it's never refused; the pool's task time counts only the spans a
+   slot was held. An internal call (EQL's point in time and pages, SQL's and MVT's `_search`)
+   whose caller holds a slot of the same pool runs on that slot instead of admitting again, so
+   callers holding every slot never wait on their own internal calls. Such a call counts as no
+   task of its own (the pool's `active`, `completed` and task time count its caller once), and
+   internal calls a request makes in parallel branches share its one slot. The rule that keeps it free of deadlock: nothing held across such a wait (a
+   lock, a turn) is what another request waits for while it holds slots, so a wait for another
+   request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
+   many of its requests wait at once.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for
@@ -140,6 +207,15 @@ server.
      `cores + max(1, cores / 8)` merge threads: Elasticsearch 9.1's merge pool of `cores` plus its
      `force_merge` pool. Workers start only when merges queue up and the budget would run one,
      so a shard indexed slowly merges on one thread.
+   - **Priority and throttle.** Merge threads and the background buffer conversions
+     (`search-flush`) run at nice 10 (`search_index::cpu::background_priority`, once at thread
+     start; their fan-out inherits it), so request threads win the CPU when both want it; a
+     thread that can't lower itself logs it and runs on. Forced merges run on their request's
+     thread and keep its priority. A shard written faster than it merges is throttled as
+     Elasticsearch's `InternalEngine` does (`EngineMergeScheduler`, `IndexThrottle`): with more
+     merges in flight (queued or running) than `max_merge_count` (the shard's merge threads +
+     5), its index and delete ops run one at a time until fewer than that are left; replay
+     isn't throttled.
    - **Fairness.** The pool is split evenly, rounding up, at each level of payer → tenant →
      cluster → shard among those with a merge running. The payer is the person a cluster counts
      toward (its owner, else who made it in a project; per-person caps and usage count the
@@ -212,8 +288,10 @@ server.
      requests, and reserves its memory and borrows its fan-out like any merge.
    - **Billing.** Merges aren't metered: their CPU and memory are roll's cost (about a third of
      indexing CPU when merges keep up: 105 µs a document against 68 on one thread,
-     docs/benchmarks/search.md, "Merge threads"). The fairness rule bounds how much of a node any
-     one person's indexing drives. Whether to bill them is a pricing decision still open.
+     docs/benchmarks/search.md, "Merge threads"). Neither are the background buffer conversions
+     and refreshes: together with merges, 43-61% of a node's CPU while one tenant floods it
+     (docs/benchmarks/search.md, "Writes on idle CPU"). The fairness rule bounds how much of a
+     node any one person's indexing drives. Whether to bill them is a pricing decision still open.
    - **Durability** is unchanged: a merge installs its segment under the shard's writer lock, and
      only a flush's commit (segments, live docs and the checkpoint captured in one critical
      section) makes it durable in the manifest.

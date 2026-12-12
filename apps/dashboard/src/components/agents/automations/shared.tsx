@@ -27,7 +27,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import { useId, useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import type { RunState, StepState } from "@/lib/automations-api";
 import { automationsFor, useAutomationsState, type AutomationsState, type AutomationsStore } from "@/lib/automations-store";
 import { runLabel, runTone, withBuiltIns, type Tone } from "@/lib/automations-ui";
@@ -277,25 +277,33 @@ export function NumberField({
     return n;
   };
   const bad = text !== null && parse(text) === undefined;
+  // Why it's marked, read with the field: it sits inside sentences and rows, with no line of its own.
+  const whyId = useId();
+  const what = integer ? "A whole number" : "A number";
+  const why = min !== undefined && max !== undefined ? `${what} from ${min} to ${max}.` : min !== undefined ? `${what}, ${min} or more.` : max !== undefined ? `${what}, ${max} or less.` : `${what}.`;
   return (
-    <input
-      {...props}
-      type="number"
-      inputMode={integer ? "numeric" : "decimal"}
-      min={min}
-      max={max}
-      value={text ?? shown}
-      aria-invalid={bad || undefined}
-      onChange={(e) => {
-        setText(e.target.value);
-        const n = parse(e.target.value);
-        if (n !== undefined && n !== value) onChange(n);
-      }}
-      onBlur={(e) => {
-        setText(null);
-        props.onBlur?.(e);
-      }}
-      className={cn(className, bad && "border-danger/50")}
-    />
+    <>
+      <input
+        {...props}
+        type="number"
+        inputMode={integer ? "numeric" : "decimal"}
+        min={min}
+        max={max}
+        value={text ?? shown}
+        aria-invalid={bad || undefined}
+        aria-describedby={bad ? [props["aria-describedby"], whyId].filter(Boolean).join(" ") : props["aria-describedby"]}
+        onChange={(e) => {
+          setText(e.target.value);
+          const n = parse(e.target.value);
+          if (n !== undefined && n !== value) onChange(n);
+        }}
+        onBlur={(e) => {
+          setText(null);
+          props.onBlur?.(e);
+        }}
+        className={cn(className, bad && "border-danger/50")}
+      />
+      {bad && <span id={whyId} className="sr-only">{why}</span>}
+    </>
   );
 }

@@ -100,6 +100,7 @@ export interface AskTo {
 export function AskPanel({
   autoFocus = false,
   jumps,
+  onAsk,
   onJump,
   onEscape,
   icon,
@@ -114,6 +115,9 @@ export function AskPanel({
   icon?: (jump: Jump) => ReactNode;
   /** Ask this one instead of roll. */
   to?: AskTo | null;
+  /** Where a question goes (the palette: the agents, as Home's prompt). Without it the panel is the
+   *  landing page's demonstration and answers from its script; the dashboard never shows that. */
+  onAsk?: (q: string) => void;
 }) {
   const { state } = useMarkState();
   const { phase, question, steps, step, text, ask, reset } = useAsk();
@@ -140,8 +144,9 @@ export function AskPanel({
   // with @ is looking for a bot: roll isn't asked that either.
   const empty = !value.trim();
   const forBot = value.trim().startsWith("@");
-  // The places, then "Ask roll" as the last row.
-  const rows = found.length ? found.length + (empty || forBot ? 0 : 1) : 0;
+  // The places, then "Ask roll" as the last row (in the palette, even when no place matches: what was
+  // typed goes to the agents, never to a scripted answer).
+  const rows = found.length || (onAsk && !empty && !forBot) ? found.length + (empty || forBot ? 0 : 1) : 0;
   const pick = Math.min(active, Math.max(rows - 1, 0));
 
   const submit = (q: string) => {
@@ -158,6 +163,10 @@ export function AskPanel({
           requestAnimationFrame(() => input.current?.focus());
         },
       );
+      return;
+    }
+    if (onAsk) {
+      if (q.trim()) onAsk(q.trim());
       return;
     }
     ask(q);
@@ -256,7 +265,12 @@ export function AskPanel({
         <>
           <ul id={list} role="listbox" aria-label={empty ? "Recent" : forBot ? "Bots" : "Places"} className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
             {empty && <li role="presentation" className="px-3 pt-1.5 pb-1 text-[11px] font-medium text-muted">Recent</li>}
-            {[...found.map((j, i) => ({ key: j.id, label: j.label, sub: "bot" in j ? j.bot.display_name : "", hint: j.hint, lead: leads[i] ?? null, go: () => onJump?.(j) })), ...(empty || forBot ? [] : [{ key: "ask", label: `Ask roll “${value.trim()}”`, sub: "", hint: "", lead: null, go: () => submit(value) }])].map((r, i) => (
+            {!empty && !found.length && onAsk && (
+              <li role="presentation" className="px-3 pt-1.5 pb-1 text-[11.5px] text-subtle">
+                No place matches “{value.trim()}”.
+              </li>
+            )}
+            {[...found.map((j, i) => ({ key: j.id, label: j.label, sub: "bot" in j ? j.bot.display_name : "", hint: j.hint, lead: leads[i] ?? null, go: () => onJump?.(j) })), ...(empty || forBot ? [] : [{ key: "ask", label: onAsk ? `Ask the agents “${value.trim()}”` : `Ask roll “${value.trim()}”`, sub: "", hint: "", lead: null, go: () => submit(value) }])].map((r, i) => (
               <li
                 key={r.key}
                 id={`${list}-${i}`}
@@ -279,10 +293,10 @@ export function AskPanel({
               </li>
             ))}
           </ul>
-          {empty && pills}
+          {empty && !onAsk && pills}
         </>
       ) : phase === "idle" ? (
-        pills
+        !onAsk && pills
       ) : (
         <div className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-4 text-left backdrop-blur">
           <p className="text-[13px] text-subtle">{question}</p>

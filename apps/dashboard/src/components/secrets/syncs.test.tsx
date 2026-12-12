@@ -10,7 +10,8 @@ const listSyncs = vi.fn();
 // One context, as the page's is: a new api object each render would read the list on every render.
 // Its folder's `can` (an admin's): the row offers Run now and Delete.
 const folders = vi.fn(async (_env: string, path: string) => ({ path, folders: [], can: path === "/" ? ["read", "write"] : ["read", "reveal", "write", "delete", "admin"] }));
-const secrets = { api: { listSyncs, folders }, standard: [{ slug: "staging", name: "Staging" }], previews: [] };
+const editSync = vi.fn();
+const secrets = { api: { listSyncs, folders, editSync }, standard: [{ slug: "staging", name: "Staging" }], previews: [] };
 vi.mock("./secrets-page", () => ({ useSecrets: () => secrets }));
 
 afterEach(() => vi.useRealTimers());
@@ -41,4 +42,21 @@ it("offers Create sync only once the chosen folder is one the caller may make a 
   await act(async () => {});
   expect(screen.queryByText(/You can't make a sync/)).toBeNull();
   expect(screen.getByRole("button", { name: "Create sync" })).toBeEnabled();
+});
+
+it("edits a sync in place: its kind, environment and folder stay, its keys and names change", async () => {
+  const hook = { ...sync("ok", Date.now()), kind: "webhook", path: "/api", keys: ["A"], prefix: "APP_", target: { url: "https://hooks.example.com/roll" } } as Sync;
+  listSyncs.mockResolvedValue({ syncs: [hook], kinds: [{ kind: "webhook", label: "Webhook", fields: [{ name: "url", label: "URL", required: true, placeholder: "" }], values: true }] });
+  editSync.mockResolvedValue(hook);
+  render(<SyncsView />);
+  await screen.findByText(/at the target/);
+  await act(async () => void fireEvent.click(await screen.findByRole("button", { name: /^Edit the sync to/ })));
+  expect(screen.getByDisplayValue("/api")).toHaveAttribute("readonly");
+  expect(screen.getByDisplayValue("https://hooks.example.com/roll")).toBeTruthy();
+  await act(async () => void fireEvent.change(screen.getByDisplayValue("A"), { target: { value: "A, B" } }));
+  await act(async () => void fireEvent.change(screen.getByDisplayValue("APP_"), { target: { value: "" } }));
+  await act(async () => {});
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Save sync" })));
+  expect(editSync).toHaveBeenCalledWith("syn_1", { target: { url: "https://hooks.example.com/roll" }, keys: ["A", "B"], prefix: undefined, template: undefined, keep_removed: undefined });
+  expect(screen.queryByRole("button", { name: "Save sync" })).toBeNull();
 });

@@ -345,6 +345,9 @@ impl Workspace {
         // An org member's own role apart from their linked groups' (docs/orgs.md, "Groups from an
         // identity provider"): NULL is `role` itself, so every membership from before is theirs.
         db.add_column("org_members", "direct", "TEXT")?;
+        // Whether members' own machines work on the org's repos (docs/code/agents.md): on unless
+        // an admin turns it off.
+        db.add_column("orgs", "member_machines", "INTEGER NOT NULL DEFAULT 1")?;
         db.migrate("workspace-owners-copy", |c| {
             if !c.has_column("projects_v1", "id")? {
                 return Ok(());

@@ -124,6 +124,7 @@ impl IntoResponse for Error {
             Error::Forbidden(_, code) => (StatusCode::FORBIDDEN, Some(*code)),
             Error::NotFound(_) => (StatusCode::NOT_FOUND, None),
             Error::Conflict(_) => (StatusCode::CONFLICT, None),
+            Error::ConflictCode(_, code) => (StatusCode::CONFLICT, Some(*code)),
             Error::Unavailable(_, code) => (StatusCode::SERVICE_UNAVAILABLE, Some(*code)),
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
         };
@@ -1265,13 +1266,23 @@ struct NewInvite {
 async fn create_invite(State(a): S, me: Me, op: Op, b: Bytes) -> Result<Response> {
     let by = admin(&a, &me, &op)?;
     let NewInvite { email, admin, handle } = body(&b)?;
-    // Making an admin is sudo; inviting someone else isn't.
-    if let (true, Some(Extension(u))) = (admin, &me) {
+    // Whether it would claim an existing owner (docs/accounts.md, "Claiming an owner"): asked
+    // first so a session proves itself before, and asked again in the invite's own write.
+    let claims = match handle.clone().filter(|h| !h.trim().is_empty()) {
+        Some(h) => blocking(&a, move |a| a.claimable(h.trim()).map(|o| o.is_some())).await?,
+        None => false,
+    };
+    // Making an admin, or handing someone an owner and all it holds, is sudo; inviting someone else isn't.
+    if let (true, Some(Extension(u))) = (admin || claims, &me) {
         sudo(&a, u).await?;
     }
     let actor = by.clone();
     let (invite, token, url) = blocking(&a, move |a| a.invite(&by, &email, admin, handle.as_deref())).await?;
-    if admin {
+    if invite.claims {
+        let owner = invite.handle.clone().unwrap_or_default();
+        let also = if admin { " and makes an admin" } else { "" };
+        alert(&a, actor, format!("an invite that claims the roll code owner {owner}{also} was made for {}", invite.email)).await;
+    } else if admin {
         alert(&a, actor, format!("an invite that makes an admin was made for {}", invite.email)).await;
     }
     invite_sent(&a, invite, token, url, StatusCode::CREATED)

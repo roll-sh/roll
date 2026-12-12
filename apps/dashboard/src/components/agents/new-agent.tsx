@@ -6,10 +6,14 @@ import { Composer } from "./composer";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import { readiness } from "@/lib/agents-setup";
 import { ProviderSetup } from "./provider-setup";
+import { AccountNeededHere } from "./model-access";
+import { gatewayEndpoint } from "./gateway/shared";
 import { MachineIcon, ProjectIcon } from "./identity";
 import { Select } from "./ui";
 import { DialogSheet, DialogTitle } from "./ui/dialog";
 import { defaultProject, lastProject, rememberProject, usableIn, useStartThread } from "./new-thread";
+import { roleMachine } from "@/lib/machine-roles";
+import { machineOptions } from "./machine-options";
 import { useAgents } from "./use-agents";
 
 const ADD = "+";
@@ -86,11 +90,18 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
   const projects = useMemo(() => [...data.projects.values()].map((r) => ({ ...r.value, machine: r.machine })), [data.projects]);
   const threads = useMemo(() => [...data.threads.values()].map((r) => r.value), [data.threads]);
 
-  const [machineId, setMachineId] = useState<string | null>(() => wantedMachine ?? null);
+  // A machine asked for wins; else, with no project asked for, the Development machine when it has
+  // a project (docs/code/agents.md, "Roles"), read as the launcher opens.
+  const [machineId, setMachineId] = useState<string | null>(() => {
+    if (wantedMachine || wanted) return wantedMachine ?? null;
+    const dev = roleMachine(data, "development");
+    return dev && projects.some((p) => p.machine === dev.id) ? dev.id : null;
+  });
   const [picked, setPicked] = useState<string | null>(() => {
-    // On a machine asked for, only its projects count.
-    const pool = wantedMachine ? projects.filter((p) => p.machine === wantedMachine) : projects;
-    const ts = wantedMachine ? threads.filter((t) => pool.some((p) => p.id === t.project)) : threads;
+    // On a machine asked for (or the Development one), only its projects count.
+    const on = machineId;
+    const pool = on ? projects.filter((p) => p.machine === on) : projects;
+    const ts = on ? threads.filter((t) => pool.some((p) => p.id === t.project)) : threads;
     return defaultProject(pool, ts, wanted, lastProject(), usableIn(new Map(machines.map((m) => [m.id, m]))))?.id ?? null;
   });
   const project = projects.find((p) => p.id === picked);
@@ -122,7 +133,7 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
                   const first = projects.find((p) => p.machine === id);
                   if (first) choose(first);
                 }}
-                options={machines.map((m) => ({ value: m.id, label: m.name, hint: m.online ? "online" : m.sandbox ? "asleep" : "offline", icon: <MachineIcon machine={m} className="size-3.5" /> }))}
+                options={machineOptions(machines, (m) => ({ hint: m.online ? "online" : m.sandbox ? "asleep" : "offline" }))}
               />
               <span aria-hidden className="text-faint">/</span>
               <Select
@@ -159,12 +170,15 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
           // Nothing could run the prompt there yet: the next step instead of a composer that fails.
           <ProviderSetup machine={machine} className="mx-3 mb-3" />
         ) : inProject && machine ? (
+          <>
+          {gatewayEndpoint(machine) && <AccountNeededHere machine={machine} className="mx-3 mb-2" />}
           <Composer
             key={inProject.id}
             bare
             mode={{ kind: "new", project: inProject, machine }}
             onSubmit={(c, opts) => start(machine, { type: "thread.create", project: inProject.id, ...c }, undefined, opts?.open !== false)}
           />
+          </>
         ) : (
           <div className="px-3 pb-3">
             <Offline machine={machine} onAdd={addProject} />

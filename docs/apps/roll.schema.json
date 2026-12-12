@@ -41,6 +41,10 @@
           "type": "string",
           "description": "Runs once before a preview environment is deleted (its data cleaned up); at most 2 minutes, never holding the delete."
         },
+        "preview_seed": {
+          "type": "string",
+          "description": "Runs once in a preview environment after its first deploy goes live (its data seeded), as a job; read from the default branch's head, never the change's. A failure is said, never failing the deploy."
+        },
         "release_after": {
           "type": "string",
           "description": "Another service of the project this one goes live after: a push's deploy waits for the leader's deploy of the same push to pass its pre-deploy and go live."

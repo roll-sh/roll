@@ -169,6 +169,16 @@ describe("an org's billing page", () => {
     expect(billing.statement).not.toHaveBeenCalled();
   });
 
+  // Free stops at its included usage: there's no cap to raise, so it says what's used up and offers a plan.
+  it("tells a free account at its included usage to upgrade, not to raise a cap", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValue(summary("free", { capped: true }));
+    show();
+    expect(await screen.findByText(/Free's included usage is used up/)).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "Upgrade" }).some((l) => l.getAttribute("href") === "#plans")).toBe(true);
+    expect(screen.queryByText("Raise the cap")).toBeNull();
+  });
+
   // roll's own (plan `internal`): free, its usage shown with $0 due; nothing to buy, pay or cap.
   it("shows roll's own account as free, with no upgrade, payment or cap", async () => {
     orgs.get.mockResolvedValue(org("owner"));
@@ -201,5 +211,20 @@ describe("an org's billing page", () => {
     expect(total("Plan (team)")).toHaveTextContent("$100.00");
     expect(total("Total due")).toHaveAttribute("title", "$127.330000000");
     expect(total("Total due")).toHaveTextContent("$127.33");
+  });
+
+  it("says a statement it couldn't read, never an empty month, and reads it again", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team"));
+    const ok = billing.statement.getMockImplementation()!;
+    billing.statement.mockRejectedValue(new Error("Can't reach roll"));
+    show();
+    expect(await screen.findByText("This month's spend didn't load")).toBeInTheDocument();
+    expect(await screen.findByText("Past months didn't load")).toBeInTheDocument();
+    expect(screen.queryByText(/No past months yet/)).not.toBeInTheDocument();
+    billing.statement.mockImplementation(ok);
+    await userEvent.click(screen.getAllByRole("button", { name: "Try again" })[0]);
+    expect(await screen.findByRole("button", { name: /November 2026/ })).toBeInTheDocument();
+    expect(screen.queryByText("This month's spend didn't load")).not.toBeInTheDocument();
   });
 });

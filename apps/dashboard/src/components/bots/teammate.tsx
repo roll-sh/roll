@@ -1,9 +1,10 @@
+import { openGatewayPopup } from "@/components/agents/gateway/popup-state";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pause, Play, Trash2, UserRound, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Link } from "@/components/link";
-import { viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
+import { sameHome, viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
@@ -179,6 +180,8 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
     if (k === "resume") return void run(() => viewerBots.resume(b.owner, b.handle));
     if (k === "unstop") return void run(() => viewerBots.estop(b.owner, b.handle, false));
     if (k === "model") return p.onPane("profile", "model");
+    // The gateway's Accounts, opened where the gateway lives.
+    if (k === "gateway") openGatewayPopup("accounts");
     void navigate({ href: "/dashboard/agents" });
   };
   const stopped = b.estop || !!ctx?.settings.estop || b.state === "stopped";
@@ -269,7 +272,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
 function ModelChip({ bot: b, ctx, edits, onChanged, narrow }: { bot: BotRow; ctx: OwnerContext | null; edits: boolean; onChanged: (b: Partial<BotRow>) => void; narrow: boolean }) {
   const homes = ctx?.options?.homes ?? null;
   const label = modelLabel(b, homes);
-  const home = homes?.find((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const home = homes?.find((h) => sameHome(h.home, b.home));
   const models = home?.providers.find((x) => x.id === b.provider)?.models ?? [];
   const value = b.model ?? models.find((m) => m.default)?.id ?? null;
   const chip = `inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-full border border-line-2 px-2.5 text-[12px] text-muted transition-colors duration-150 ${narrow ? "max-w-[112px] max-sm:hidden" : "max-w-[180px] max-sm:hidden"}`;
@@ -423,6 +426,7 @@ function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: Own
           running={going}
           fill={fill}
           label={`Message ${b.display_name}`}
+          draft={b.id}
           placeholder={off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : going ? "Tell it something while it works" : `Message ${b.display_name}`}
           disabled={off}
           onSend={(m) => c.send(m)}
@@ -594,11 +598,30 @@ function WorkLine({ bot: b }: { bot: BotRow }) {
 function WorkList({ bot: b }: { bot: BotRow }) {
   const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
   const now = useNow(true, Math.floor(Date.now() / 1000));
+  // Pages past the first 50, asked for with Older; `end` once a page brings nothing new.
+  const [older, setOlder] = useState<{ rows: SessionSummary[]; end: boolean; busy: boolean; error: string | null }>({ rows: [], end: false, busy: false, error: null });
+  useEffect(() => setOlder({ rows: [], end: false, busy: false, error: null }), [b.owner, b.handle]);
   if (list.status === "loading") return <Rows n={4} className="pt-3" />;
   if (list.status === "error") return <Failed what="its work" error={list.error} onRetry={() => void list.reload()} />;
-  const rows = (list.status === "ready" ? (list.data ?? []) : []).filter((s) => s.subject.kind !== "chat");
+  const first = list.status === "ready" ? (list.data ?? []) : [];
+  const seen = new Set(first.map((s) => s.id));
+  const all = [...first, ...older.rows.filter((s) => !seen.has(s.id))];
+  const rows = all.filter((s) => s.subject.kind !== "chat");
+  const more = first.length >= 50 && !older.end;
+  const loadOlder = async () => {
+    const last = all.at(-1);
+    if (!last) return;
+    setOlder((o) => ({ ...o, busy: true, error: null }));
+    try {
+      const page = (await viewerBots.botSessions(b.owner, b.handle, false, last.updated_at)) ?? [];
+      setOlder((o) => ({ rows: [...o.rows, ...page], end: page.length === 0, busy: false, error: null }));
+    } catch (e) {
+      setOlder((o) => ({ ...o, busy: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+  };
   if (!rows.length) return <p className="py-10 text-center text-[13px] text-muted">No work on issues or pull requests yet. Mention @{b.handle} on one, or hand it an issue.</p>;
   return (
+    <>
     <ul className="space-y-px py-3">
       {rows.map((s) => {
         const line = sessionLine(s, now);
@@ -616,5 +639,14 @@ function WorkList({ bot: b }: { bot: BotRow }) {
         );
       })}
     </ul>
+    {more && (
+      <div className="flex items-center gap-3 pb-3">
+        <button type="button" disabled={older.busy} onClick={() => void loadOlder()} className="h-7 rounded-md border border-line-2 px-2.5 text-[12.5px] text-muted transition-colors hover:bg-fg/[0.04] hover:text-fg disabled:opacity-40">
+          {older.busy ? "Loading…" : "Older"}
+        </button>
+        {older.error && <span className="text-[12px] text-danger">{older.error}</span>}
+      </div>
+    )}
+    </>
   );
 }

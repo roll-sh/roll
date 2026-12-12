@@ -18,7 +18,7 @@ import { ROLL_API } from "./roll-api";
 
 // ── §10.6 ──
 
-export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
+export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint" | "gateway";
 export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
 /** `stopped`: its last turn was stopped. */
@@ -27,9 +27,18 @@ export type SubjectKind = "change" | "work" | "chat";
 export type Home =
   | { kind: "machine"; id: string; label: string }
   /** `size`: one of the server's sandbox sizes (`GET …/sandboxes`). */
-  | { kind: "sandbox"; id: string | null; size: string; label: string };
+  | { kind: "sandbox"; id: string | null; size: string; label: string }
+  /** Whichever machine has `role` at each turn (docs/code/agents.md, "Roles"); `id`: the one it is now, if any. */
+  | { kind: "role"; role: string; id: string | null; label: string };
 /** A sandbox with no size takes the server's first. */
-export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
+export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string } | { kind: "role"; role: string };
+
+/** Whether an option of `…/bots/options` is the home a bot has. */
+export function sameHome(option: HomeInput, home: Home | HomeInput): boolean {
+  if (home.kind === "machine") return option.kind === "machine" && option.id === home.id;
+  if (home.kind === "role") return option.kind === "role" && option.role === home.role;
+  return option.kind === "sandbox";
+}
 /** The colours a bot's head may have (§10.1): the server keeps the name, `globals.css` the tokens. No orange. */
 export const BOT_COLORS = ["blue", "sky", "teal", "green", "lime", "yellow", "red", "pink", "violet", "slate"] as const;
 export type BotColor = (typeof BOT_COLORS)[number];
@@ -314,7 +323,7 @@ export interface TurnCredential {
   /** null: nothing is set for work no one waits for (the turn holds `no_unattended`). */
   mode: CredentialMode | null;
   decided_by: DecidedBy;
-  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool". */
+  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool", "the model gateway". */
   label: string;
   provider: string;
   endpoint_id: string | null;
@@ -443,7 +452,7 @@ export interface RequestAnswer {
 export interface OwnerBotSettings {
   default_credential: "auto" | CredentialMode;
   default_endpoint: string | null;
-  unattended: "auto" | "pool" | "endpoint";
+  unattended: "auto" | "pool" | "gateway" | "endpoint";
   unattended_endpoint: string | null;
   asker_fallback: string | null;
   personal_bots: boolean;
@@ -955,6 +964,9 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     /** A pull request's conversation or an issue's comments; null where this roll has none. */
     comments: (s: { kind: "change" | "work"; id: string }) => list<Comment>(`${subjectBase(s)}/comments`),
     comment: (s: { kind: "change" | "work"; id: string }, body: string, key: string) => send<Comment>("POST", `${subjectBase(s)}/comments`, { body, key }),
+    /** A person's own comment, changed (its mentions aren't read again) or deleted (its author, or the repo's admins). */
+    editComment: (s: { kind: "change" | "work"; id: string }, comment: string, body: string) => send<Comment>("PATCH", `${subjectBase(s)}/comments/${e(comment)}`, { body }),
+    deleteComment: (s: { kind: "change" | "work"; id: string }, comment: string) => send<null>("DELETE", `${subjectBase(s)}/comments/${e(comment)}`),
     /** Every bot session on a subject, whole (turns, requests, the tracking comment's id). */
     sessions: (s: { kind: "change" | "work"; id: string }) => list<Session>(`${subjectBase(s)}/bot-sessions`),
     session: (owner: string, handle: string, id: string) => get<SessionView>(`${botBase(owner, handle)}/sessions/${e(id)}`),
@@ -970,6 +982,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     mentionable: (repo: string, q: string) => list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`),
     /** Set or clear an issue's delegate (a bot's id); the person stays its assignee. */
     delegate: (work: string, bot: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { delegate: bot }),
+    /** Set or clear the person who answers for an issue (a name that can read the repo); the delegate stays. */
+    assign: (work: string, person: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { assignee: person }),
 
     // ── the app (§8.1, §8.2, §8.4) ──
 
@@ -1011,7 +1025,11 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */
-    botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
+    /** Its work, newest first, 50 a page: `before` is the last row's `updated_at`. */
+    botSessions: (owner: string, handle: string, open = false, before?: number) => {
+      const q = [open ? "open=1" : "", before != null ? `before=${before}` : ""].filter(Boolean).join("&");
+      return list<SessionSummary>(`${botBase(owner, handle)}/sessions${q ? `?${q}` : ""}`);
+    },
     /** A session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
     /** The caller's one chat with it: the newest `limit` turns before the turn `before` (its `seq`). */

@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { useReducedMotion } from "@roll/brand";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "@/components/link";
+import { lookBody, NO_LOOK, SandboxLookFields, type SandboxLook } from "./machine-role-editor";
 import { osName, type EndpointProfile, type InstallCode, type Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { formatRate, planLimitOf, type PlanLimit } from "@/lib/sandboxes-api";
@@ -358,6 +359,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   // The owner's default for new sandboxes, set on it once it's up (owner settings, Endpoints);
   // everything else is connected from the canvas.
   const profile = profiles?.find((p) => p.sandbox_default) ?? null;
+  const [look, setLook] = useState<SandboxLook>(NO_LOOK);
 
   useEffect(() => {
     mounted.current = true;
@@ -409,7 +411,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         setError(null);
         setLimit(null);
         try {
-          const r = await services.sandboxes.create(owner, { size: chosen.name });
+          const r = await services.sandboxes.create(owner, { size: chosen.name, ...lookBody(look) });
           // On the canvas at once; the stream keeps it up to date from here.
           client.enqueue({ type: "machine", cursor: 0, machine: r.machine });
           sandboxes?.reload();
@@ -437,6 +439,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
           )
         }
       />
+      <SandboxLookFields value={look} onChange={setLook} />
       <NewSandboxGatewayNotice local={list.local} />
       {chosen && (
         <SandboxCheckout size={chosen}>

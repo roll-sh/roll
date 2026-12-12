@@ -1983,6 +1983,16 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
+- **one slot holder per request** (#2338's third review): an internal call (`rest::handle` inside a
+  handler) is now a request of its own, counted as a waiting branch of its caller (`Held::outer`,
+  `in_outer`, `settle_chain`, `rides_caller`, `Held`'s drop), the part rounds 2 and 3 found their
+  problems in. Run it in its caller's `Held` instead: `holding` reuses the one it finds, `Held`'s
+  pool slot becomes a small stack (an internal call pushes its `Admission` only when no slot of its
+  pool is there, which replaces `rides_caller`; its guard pops it), `release_if_idle` gives back the
+  whole stack and `settle` takes it back outermost first, and the internal call's waits and
+  fan-outs count in the one `Flows` (nested `join_branches` already handles that). About 60 lines
+  go, and the debug check on unregistered fan-outs then covers internal calls too. The node's turn
+  mutex in `Slots::take` is redundant with `Held`'s `taking` and can go with it;
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
   - BP on the largest merges of a small node: BP's forward index is now built in two passes
     over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
@@ -1994,10 +2004,25 @@ on the watchdog's machine, are folded in):
     natural merge past that is still written in merge order. Keeping the forward index on
     disk, as Lucene's `BPIndexReorderer` does, would lift the limit, at the cost of reading
     the index back on every iteration;
-  - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
-    with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
-    cluster's write pool should follow its plan or the node's idle CPU is a pricing and
-    fairness call (the user's);
+  - a cluster on the fleet ran one write at a time, so one tenant alone indexed 47,000 docs/s
+    with half the node idle. Decided: writes are work-conserving. A cluster's write pool runs
+    all but one of the node's write slots (`cores / 2` in all, two at least, granted round-robin
+    by cluster), merges and buffer conversions run at nice 10, and a shard whose merges fall
+    behind takes one writer at a time (Elasticsearch's indexing throttle). Measured on 8
+    threads: a tenant alone indexes 73,000-92,000 docs/s (55,000-66,000 before), its own top-10
+    takes 11-15 ms at p50 (6-7 before), its neighbours' 7-10 ms at p50 and 22-44 at p99 (5-5.5
+    and 16-18), and four tenants writing stay within 0.6% of one another with probe latency no
+    worse ([benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)).
+    On the fleet's 2-vCPU nodes the share is 2 and a cluster's 1, as before: a tenant alone
+    there still writes one at a time. Writes (and searches) that wait on a remote service (an
+    inference endpoint, up to 120 s) hold no slot while they wait, so tenants with slow
+    endpoints of their own hold none another tenant needs
+    ([architecture, "Waits on remote services hold no slot"](architecture.md)). A request's CPU
+    is metered; the merges, conversions and refreshes it causes aren't (below). Left:
+    - report the indexing throttle in `_stats` (`indexing.is_throttled`,
+      `throttle_time_in_millis`; both stay false and 0), and measure it on a flood whose merges
+      starve (the benchmark's runs never reached it);
+    - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
@@ -2028,7 +2053,10 @@ on the watchdog's machine, are folded in):
   needs a new agent, which waits for the user's OK; reopen it then (its head is from 12-03 and
   needs a fresh merge of main);
 - what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
-  whether merge CPU is billed (the user's call), a cap per person across their clusters;
+  whether merge CPU is billed (the user's call; with buffer conversions and refreshes, also
+  unmetered, it's 52-61% of the node's CPU while one tenant floods it since writes are
+  work-conserving: [benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)),
+  a cap per person across their clusters;
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;

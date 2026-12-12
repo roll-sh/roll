@@ -122,7 +122,7 @@ impl FlowStep {
             // Literal words, matched as words: nothing in them is run or parsed.
             FlowStep::Text(t) => !t.trim().is_empty() && t.chars().count() <= MAX_ASSERT_TEXT && !t.chars().any(char::is_control),
             FlowStep::Present(sel) | FlowStep::Absent(sel) => selector_ok(sel),
-            FlowStep::Path(p) => crate::settings::page_path_ok(p) && !p.contains('?'),
+            FlowStep::Path(p) => page_ok(p),
         }
     }
 
@@ -158,6 +158,10 @@ pub struct FlowFrom {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Made from a Playwright test (`checkout.spec.ts`) instead of a recording: its steps are the
+    /// test's, and `preview` one of the previews of its repo with its service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
 }
 
 /// A flow's last run: on which preview and head, when, whether it failed and where, what each
@@ -194,6 +198,34 @@ pub struct LastRun {
     /// there: the fields above are Chromium's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engines: Vec<EngineRun>,
+    /// The same as `recent` and `recent_changes`, of its runs in each other engine: a flow
+    /// flaky in WebKit isn't flaky in Chromium, so each engine's history is its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_recent: Vec<EngineRecent>,
+    /// The flow's version its histories are of: a run of another version's steps (one that ended
+    /// after an edit) counts toward none of them. 0: kept before versions were.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: i64,
+    /// Its replay failed at a page that asked to sign in (a password field shown, or a 401 or
+    /// 403), on a run that was signed out: its service has no sign-in for its flows
+    /// (`github.logins`, docs/previews.md, "Signed in on every service").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_sign_in: bool,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+/// A flow's history in another engine than Chromium: its last [`RECENT_RUNS`] runs' outcomes
+/// there on main's previews and on the others, since its steps last changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineRecent {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<FlowState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_changes: Vec<FlowState>,
 }
 
 /// A flow's last run in another engine than Chromium: whether it failed there and where, and how
@@ -212,6 +244,39 @@ pub const RECENT_RUNS: usize = 20;
 /// How many of main's runs of a flow's steps, none of them flaky, make a change's flake on them
 /// worth saying ([`FlowResult::steady_on_main`]).
 pub const STEADY_RUNS: usize = 5;
+/// How many flaky runs on main, since its last clean streak and within its last [`RECENT_RUNS`],
+/// put a flow in quarantine in that engine ([`quarantine`]): 3 of 20 is a flow that needs its
+/// second try one run in seven, which fails both tries often enough to hold changes it has
+/// nothing to do with.
+pub const QUARANTINE_FLAKES: usize = 3;
+/// How many runs on main in a row that passed on their first try take a flow out of quarantine:
+/// the [`STEADY_RUNS`] that make a change's flake worth saying.
+pub const QUARANTINE_CLEAN: usize = STEADY_RUNS;
+
+/// Why a flow is in quarantine in an engine: `flaky` of its last `runs` on main (its runs since
+/// its last clean streak, within its last [`RECENT_RUNS`]) needed a second try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quarantine {
+    pub flaky: u32,
+    pub runs: u32,
+}
+
+/// Whether a flow whose runs on main in one engine went `recent` (oldest first) is in quarantine
+/// there (Cypress Cloud's and Buildkite's flaky tests): [`QUARANTINE_FLAKES`] flaky runs or more
+/// since its last [`QUARANTINE_CLEAN`] that passed in a row. It comes out after such a streak, and
+/// a flake after it starts the count again, so one chance flake never puts it straight back.
+pub fn quarantine(recent: &[FlowState]) -> Option<Quarantine> {
+    let (mut from, mut clean) = (0, 0);
+    for (i, s) in recent.iter().enumerate() {
+        clean = if *s == FlowState::Passed { clean + 1 } else { 0 };
+        if clean >= QUARANTINE_CLEAN {
+            from = i + 1;
+        }
+    }
+    let since = &recent[from..];
+    let flaky = since.iter().filter(|s| **s == FlowState::Flaky).count();
+    (flaky >= QUARANTINE_FLAKES).then_some(Quarantine { flaky: flaky as u32, runs: since.len() as u32 })
+}
 
 /// Where a flow's replay failed: its `step`th step (1 on, of its steps as listed, checkpoints
 /// counted), and why (`click #pay: nothing matched`, `text "Order placed" isn't on the page`).
@@ -251,6 +316,10 @@ pub enum FlowState {
     /// It failed on timing (a wait or its 20 s ran out while the page was still loading), and
     /// passed when it was replayed once more, on fresh copies: it holds nothing.
     Flaky,
+    /// It failed the same way on main, at a page that asked to sign in, on a run that was signed
+    /// out: its service has no sign-in for its flows (`github.logins`). Holds nothing, as broken on
+    /// main doesn't, and says what's missing.
+    NeedsSignIn,
 }
 
 /// A flow's result on a change's preview (`visual_review.flows[]`).
@@ -283,6 +352,29 @@ pub struct FlowResult {
     /// starts from changed since, so it keeps the result its checkpoints got at this head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_from: Option<String>,
+    /// Not replayed at this head: why ([`KeptWhy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_why: Option<KeptWhy>,
+    /// Needs a sign-in: the service its flows run on signed out (none in `github.logins`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
+    /// In quarantine in its engine: flaky on main often enough lately that it runs and reports
+    /// but never holds the change ([`quarantine`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined: Option<Quarantine>,
+}
+
+/// Why a change's push didn't replay a flow ([`FlowResult::kept_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptWhy {
+    /// Nothing its run starts from changed since it passed whole there (docs/previews.md, "The
+    /// flows a change touches").
+    Unchanged,
+    /// Its service was rebuilt, but none of the files the push touches is one its run's flows ran
+    /// on main, and roll could see every one (docs/previews.md, "Flows picked by what a change's
+    /// code reaches").
+    NotItsCode,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -303,11 +395,32 @@ impl LastRun {
 
     /// How it went, main aside: failed, stopped by roll, passed on its second try, or passed.
     pub fn outcome(&self) -> FlowState {
-        match (&self.failed, &self.retried) {
+        self.outcome_of(&self.failed, &self.retried)
+    }
+
+    /// How it went in `engine` (`None`: Chromium), main aside.
+    pub fn outcome_in(&self, engine: Option<&str>) -> FlowState {
+        match engine.and_then(|e| self.engines.iter().find(|x| x.engine == e)) {
+            Some(e) => self.outcome_of(&e.failed, &e.retried),
+            None => self.outcome(),
+        }
+    }
+
+    fn outcome_of(&self, failed: &Option<FlowFailure>, retried: &Option<FlowFailure>) -> FlowState {
+        match (failed, retried) {
             (Some(_), _) => FlowState::Failed,
+            // roll's stop (a value to give) is the same in every engine.
             (None, _) if self.checkpoints.iter().any(|c| c.step.is_some()) => FlowState::Stopped,
             (None, Some(_)) => FlowState::Flaky,
             (None, None) => FlowState::Passed,
+        }
+    }
+
+    /// Its runs' outcomes on main's previews in `engine` (`None`: Chromium), oldest first.
+    pub fn main_recent(&self, engine: Option<&str>) -> &[FlowState] {
+        match engine {
+            None => &self.recent,
+            Some(e) => self.engine_recent.iter().find(|x| x.engine == e).map_or(&[], |x| x.recent.as_slice()),
         }
     }
 }
@@ -348,9 +461,10 @@ pub struct Flow {
 impl Flow {
     /// The values given to its typed steps: masked wherever a preview's words are kept, as
     /// `github.login`'s are (the app's code can print what it's sent).
+    /// A `$NAME` says nothing by itself: what it names is masked where a run reads it.
     pub fn given(&self) -> impl Iterator<Item = String> + '_ {
         self.steps.iter().filter_map(|s| match s {
-            FlowStep::Type(_, Some(v)) => Some(v.clone()),
+            FlowStep::Type(_, Some(v)) if crate::settings::var_ref(v).is_none() => Some(v.clone()),
             _ => None,
         })
     }
@@ -474,6 +588,21 @@ pub fn derive(json: &str) -> Result<Derived, String> {
 /// its order (steps may be taken out, typed values given, waits, checkpoints and assertions
 /// added anywhere).
 pub fn check_edit(recorded: &[FlowStep], steps: &[FlowStep]) -> Result<(), String> {
+    check_steps(steps)?;
+    let mut from = recorded.iter().filter_map(FlowStep::action);
+    for step in steps {
+        let Some(want) = step.action() else { continue };
+        if !from.by_ref().any(|a| a == want) {
+            return Err(format!("steps: {} isn't one of its recording's, in its order (a flow replays only what was recorded)", serde_json::to_string(step).unwrap_or_default()));
+        }
+    }
+    Ok(())
+}
+
+/// A flow's steps as roll replays any: every step bounded and in roll's grammar (a selector the
+/// recorder's), 30 at most, 1 to [`MAX_CHECKPOINTS`] checkpoints, and no assertion after the last
+/// one. What an edit and a flow made from a Playwright test are held to.
+pub fn check_steps(steps: &[FlowStep]) -> Result<(), String> {
     let shots = steps.iter().filter(|s| **s == FlowStep::Shot).count();
     if steps.len() > MAX_FLOW_STEPS || !(1..=MAX_CHECKPOINTS).contains(&shots) || !steps.iter().all(FlowStep::ok) {
         return Err(format!("steps: at most {MAX_FLOW_STEPS}, 1 to {MAX_CHECKPOINTS} of them checkpoints (\"shot\"), each a click, type, press, scroll or wait as the recording gave them, or an assertion: text (1 to {MAX_ASSERT_TEXT} characters), present or absent (a selector), path (a page path)"));
@@ -483,14 +612,12 @@ pub fn check_edit(recorded: &[FlowStep], steps: &[FlowStep]) -> Result<(), Strin
     if steps.iter().skip(last).any(FlowStep::asserts) {
         return Err("steps: an assertion after the last checkpoint never runs; put a checkpoint after it".into());
     }
-    let mut from = recorded.iter().filter_map(FlowStep::action);
-    for step in steps {
-        let Some(want) = step.action() else { continue };
-        if !from.by_ref().any(|a| a == want) {
-            return Err(format!("steps: {} isn't one of its recording's, in its order (a flow replays only what was recorded)", serde_json::to_string(step).unwrap_or_default()));
-        }
-    }
     Ok(())
+}
+
+/// A page a flow starts on: a path from `/`, no query.
+pub fn page_ok(page: &str) -> bool {
+    crate::settings::page_path_ok(page) && !page.contains('?')
 }
 
 
@@ -536,6 +663,9 @@ pub struct FlowRun {
     /// flows ran on every service).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// The flow's version these steps are (its history counts only its own version's runs).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: i64,
 }
 
 impl FlowRun {
@@ -586,7 +716,7 @@ impl FlowRun {
     /// fork's: its code would get what's typed, as `github.login` signs a fork's run in with
     /// nothing): it stops before a typed step with a value too.
     pub fn replayed(name: &str, page: &str, steps: &[FlowStep], given: bool) -> FlowRun {
-        let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints: checkpoints(steps), service: None };
+        let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints: checkpoints(steps), service: None, version: 0 };
         for s in steps.iter().filter(|s| s.ok()) {
             match s {
                 FlowStep::Type(sel, None) => run.stop = Some(format!("type {sel}: its value wasn't kept; give one in the flow")),
@@ -641,11 +771,17 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
             let retried = checkpoints.iter().find_map(|(_, p)| p.retried.clone());
             // Not replayed at this head: its checkpoints are an earlier head's.
             let kept_from = checkpoints.iter().find_map(|(_, p)| p.kept_from.clone());
-            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone() };
+            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone(), kept_why: kept_from.as_ref().map(|_| KeptWhy::Unchanged), sign_in: None, quarantined: None };
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));
-                    result(if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, Some(failure), Some(p.path.clone()), None, retried)
+                    // Main's same failure at a sign-in, signed out: what's missing is a sign-in.
+                    let state = match (on_main, p.signin) {
+                        (true, true) => FlowState::NeedsSignIn,
+                        (true, false) => FlowState::BrokenOnMain,
+                        (false, _) => FlowState::Failed,
+                    };
+                    result(state, Some(failure), Some(p.path.clone()), None, retried)
                 }
                 (None, Some((_, p))) => result(FlowState::Stopped, None, Some(p.path.clone()), p.step.clone(), retried),
                 (None, None) if retried.is_some() => result(FlowState::Flaky, None, None, None, retried),
@@ -719,7 +855,7 @@ mod tests {
     #[test]
     fn a_listed_flow_says_a_given_value_is_set_without_it() {
         use super::FlowStep::*;
-        let from = super::FlowFrom { preview: "pv_1".into(), repo: None, service: None, session: None, note: None };
+        let from = super::FlowFrom { preview: "pv_1".into(), repo: None, service: None, session: None, note: None, spec: None };
         let steps = vec![Type("#email".into(), Some("ada@example.com".into())), Type("#name".into(), None), Shot];
         let flow = super::Flow { id: "pvf_1".into(), name: "checkout".into(), page: "/".into(), recorded: steps.clone(), steps, from, by: "ada".into(), at: 0, changed_by: None, changed_at: None, version: 2, to_give: 1, last_run: None };
         let listed = flow.listed();

@@ -89,7 +89,7 @@ These words mean one thing each, everywhere: the code, the API, the dashboard an
 | **turn** | One unit of work in a session, started by one message or event: `bot_turns`, `btn_…`. |
 | **asker** | The person whose message started a turn. |
 | **principal** | The person whose rights a turn acts within. It's the asker, or for unattended turns the person who set the work up. |
-| **home** | Where a turn runs: a machine (a computer running `roll agent up`) or a sandbox. |
+| **home** | Where a turn runs: a machine (a computer running `roll agent up`), a sandbox, or a machine role (`{"kind":"role","role":"management"}`: whichever machine has it at each turn; docs/code/agents.md, "Roles"). A new bot with no home of its own gets the Management role when a machine has it. |
 | **credential** | What pays for a turn's model calls: a plan sign-in, the pool, or a key or endpoint. |
 | **plan** | A person's own subscription (Claude Pro/Max, ChatGPT Plus/Pro, …), used through the official CLI signed in as them. |
 | **pool** | An org's CLIProxyAPI instance holding its members' plan sign-ins. Bots run on it. |
@@ -140,10 +140,10 @@ CREATE TABLE bots (
   provider      TEXT NOT NULL,               -- claude | codex | …, from the home's ProviderInfo
   model         TEXT,                        -- NULL = the provider's default
   effort        TEXT,                        -- NULL = the provider's default
-  credential    TEXT NOT NULL DEFAULT 'inherit', -- inherit | owner_plan | pool | asker_plan | endpoint
+  credential    TEXT NOT NULL DEFAULT 'inherit', -- inherit | owner_plan | pool | asker_plan | endpoint | gateway
   endpoint_id   TEXT,                        -- when credential = endpoint
   teammates     TEXT NOT NULL DEFAULT 'ask_owner', -- personal bots: owner_plan | ask_owner | asker_plan
-  home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"}
+  home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"} | {"kind":"role","role":"…"}
   owner_user    TEXT,                        -- the person, for a personal bot; NULL for an org bot
   allow         TEXT NOT NULL DEFAULT '[]',  -- bots and apps whose text may start its turns
   fix_checks    INTEGER NOT NULL DEFAULT 1,
@@ -487,9 +487,9 @@ pool fields only apply to orgs.
 ```sql
 CREATE TABLE owner_bot_settings (
   owner_id            TEXT PRIMARY KEY,
-  default_credential  TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | asker_plan | endpoint | owner_plan
+  default_credential  TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | gateway | asker_plan | endpoint | owner_plan
   default_endpoint    TEXT,
-  unattended          TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | endpoint
+  unattended          TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | gateway | endpoint
   unattended_endpoint TEXT,
   asker_fallback      TEXT,                           -- an endpoint offered (never used unasked) to an asker with no plan set up
   personal_bots       INTEGER NOT NULL DEFAULT 1,     -- orgs: may members' personal bots act in this org's repos
@@ -506,8 +506,8 @@ CREATE TABLE owner_bot_settings (
 
 | Setting | API field | Default | Who may change it | Where in the dashboard |
 | --- | --- | --- | --- | --- |
-| Default credential for the owner's bots | `default_credential`, `default_endpoint` | `auto`: an org with a pool uses `pool`, an org without one uses `asker_plan`, a person uses `owner_plan` | owner admins (`Code::manages`) | Owner page → Settings → Bots → "How bots pay" |
-| Credential for unattended work | `unattended`, `unattended_endpoint` | `auto`: the pool, else `default_endpoint`, else hold | owner admins | the same section, "When no one is waiting" |
+| Default credential for the owner's bots | `default_credential`, `default_endpoint` | `auto`: an org with a pool uses `pool`; else an owner running a model gateway uses `gateway`; else an org uses `asker_plan` and a person `owner_plan` | owner admins (`Code::manages`) | Owner page → Settings → Bots → "How bots pay" ("Auto: the model gateway") |
+| Credential for unattended work | `unattended`, `unattended_endpoint` | `auto`: the pool, else the model gateway (an org's bot only with a monthly budget of its own), else `default_endpoint`, else hold | owner admins | the same section, "When no one is waiting" |
 | A key offered to an asker with no plan set up | `asker_fallback` | none | owner admins | the same section |
 | Whether the org has a pool at all | a `bot_pools` row exists | no pool | org admins | Settings → Bots → "Pool" → Create pool |
 | Who may use the pool | `bot_pools.pool_for` | `bots` | org admins | Pool → "Who can use it" |
@@ -527,6 +527,14 @@ CREATE TABLE owner_bot_settings (
 
 A member's own account can always be removed by that member, at any time. That isn't a
 setting (§15.5).
+
+**Why `auto` reads pool, then gateway, then plans.** An org that made a pool made it for its
+bots, so the pool stays first. The owner's model gateway (docs/code/gateway.md) comes next: the
+owner chose to put its machines' model access there, and its accounts are the owner's to share,
+where a person's plan is theirs alone. "Running" is read fresh every turn
+(`bots::gateway::running`): a plan whose host is still the owner's and whose gateway is on, as
+the host last said. `effective_default` in `…/bots/settings` says what `auto` comes to now, and
+the dashboard's "Auto: the model gateway" reads it.
 
 ### 3.2 Bot level (bot → Settings)
 
@@ -586,10 +594,19 @@ CREATE TABLE bot_member_homes (
    `decided_by: "bot.teammates"`.
 5. **The bot's override.** `bots.credential` when it isn't `inherit`.
    `decided_by: "bot.credential"`.
-6. **The owner's default.** `owner_bot_settings.default_credential`.
-   `decided_by: "owner.default_credential"`.
+6. **The owner's default.** `owner_bot_settings.default_credential`, `auto` read as above (the
+   pool, the model gateway, then plans). `decided_by: "owner.default_credential"`.
 7. **The mode's own checks** (§6.6) may hold the turn, or switch it to the pool's fallback key
    when `bot_pools.when_limited = 'fallback'`. `decided_by: "pool.when_limited"`.
+
+Unattended turns (step 3) take the model gateway too: `unattended: auto` is the pool, else the
+gateway, else the default key. The gateway's accounts are the owner's, never an asker's, so this
+keeps "unattended work never runs on an asker's plan". On an org's gateway, `auto` takes it only
+for a bot with a monthly budget of its own (`budget.monthly_usd`): the org's paid accounts never
+run unattended unbounded unless an admin chose `unattended: gateway`. Without either the turn holds
+(`no_unattended`, "@rev has no monthly budget for work no one is waiting for on the model gateway.
+…"). A person's own bots on their own gateway take it as their default. A turn on the gateway is
+labelled "the model gateway", and its chip says "Model gateway".
 
 What's stored:
 
@@ -1085,17 +1102,74 @@ never reaches a child.
 
 ## 6. Credentials: modes, the pool, pacing, rules
 
-### 6.1 The four modes
+### 6.1 The five modes
 
 | Mode | `credential` | What runs | Where | For |
 | --- | --- | --- | --- | --- |
 | The owner's own plan | `owner_plan` | the unmodified `claude`/`codex` CLI, signed in as the bot's person | the bot's home: their machine, or their private sandbox | personal bots |
 | The org's pool | `pool` | the same CLIs, pointed at the org's CLIProxyAPI with a client key | the pool's host (§6.3) | org bots, by default when the org has a pool |
 | Each asker's own plan | `asker_plan` | the same CLIs, signed in as the asker | the asker's own home (`bot_member_homes`) | org bots whose org chose it; personal bots' teammates |
-| A key or another endpoint | `endpoint` | the same CLIs with an endpoint profile: an API key, the gateway, plan-included API credits | the bot's home | anyone; the usual choice for unattended work without a pool |
+| A key or another endpoint | `endpoint` | the same CLIs with an endpoint profile: an API key, plan-included API credits | the bot's home | anyone; the usual choice for unattended work without a pool or a gateway |
+| The owner's model gateway | `gateway` | the same CLIs, pointed at the owner's gateway (docs/code/gateway.md) with the bot's own client key | the bot's home | any owner that runs a gateway: `auto` after the pool |
 
 Endpoints are as they are today: sealed to the daemon, opened only there, and given to the
 provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
+
+**On the model gateway** (`code-control/src/bots/gateway.rs`). The owner's gateway is the bot's
+owner's: a person's bot runs on that person's, an org's on the org's. Once the home is known,
+`bot.prepare` reads the gateway now (`gateway::dispatch`):
+- **An account for the bot's provider.** The host's last `hello` must show an account of it
+  (not signed out, not paused) or an upstream with a key that serves it (Claude: Anthropic,
+  Bedrock, Vertex or a compatible one; Codex: OpenAI, Azure or a compatible one). With none the
+  turn holds (`gateway_no_account`, "Connect Claude to the model gateway: …"). The dashboard's
+  blocker says "Connect Claude to the gateway" and opens the gateway's Accounts.
+- **Its address from the home.** On the gateway's own computer it's loopback. A home that's a
+  member uses the URL it already reaches the gateway by. Otherwise it's one of the plan's URLs,
+  or, where neither reaches (a sandbox), a port the home forwards over the relay
+  (`forward.listen`, target `gateway`, no endpoint). The relay lets those streams through for a
+  home holding a bot's key (`bot_gateway_clients`). This works whether or not the home is itself
+  on the gateway.
+- **Whose limits.** A turn a person asked who doesn't manage the bot's owner (an org's member)
+  runs under the members' limits (`member_limits`, docs/code/gateway.md "Members' limits"), in
+  that person's day. Before anything is issued (§6.6, 12c), a bot model outside the members'
+  models is refused (`gateway_model`), and so is a day whose tokens they've used, counting their
+  own keys and the bots' keys for their turns as the host counts them (`gateway_limit`). The
+  gateway holds to both on every request as well. The owner's turns, its admins' turns and work
+  no one waits for run under the bot's own key and are bounded by the bot's budget.
+- **The bot's keys.** There's one client per bot, home and person whose limits it runs under
+  (`bot_gateway_clients`: `person` is `''` for the bot's own). Each is named `@<handle>` (or
+  `@<handle> for @<person>`) and made by the bot (`created_by` is its id, so the gateway popup's
+  usage shows the bot, with its face). The host mints it with `gateway.client.issue` for no
+  machine (a machine's own key on the gateway is never replaced) and seals it straight to the home
+  as an endpoint key (`roll-endpoint:roll-gateway`).
+  - **Their limits.** A member's key has the members' limits, its daily budget theirs:
+    `KeyLimits.person` puts its tokens in their day, with their own keys, while its usage stays
+    the bot's. The bot's own key has the members' models on an org's gateway, and, when the bot
+    has a monthly budget, daily tokens of `monthly_usd × 10,000,000` (what the month buys at the
+    cheapest listed token), counted across every key the bot made. Members' limits and the bot's
+    budget change them on the host as they change (`gateway::sync_limits`, with the members' keys
+    and at the host's next `hello`), and a turn reusing a key sets them first.
+  - `bot.start {gateway: {base_url, client, sealed}}` carries the box once.
+  - The home keeps it in `agent.db` (`bot_gateway_keys`, at most 64), and later turns name the
+    client alone. `bot.start` answers `bot_started {id, dropped}`, naming the keys it stopped
+    keeping to make room, and the relay revokes those.
+  - A home that doesn't have it, or can't open it (its seal key changed), answers `key_gone`: the
+    relay revokes it and the next try issues another. A key sealed to a seal key the home no
+    longer has is replaced before it's sent.
+  - The relay keeps the client's id, the seal key it went to, and the key's hash beside the
+    gateway's other keys.
+- **Ending them.** A key that stops being used is revoked like a person's: forgotten and marked
+  (`agent_gateway_keys.revoked_at`, `revoke_pending`) in the same write, sent to the gateway's
+  computer now, or with its next `hello` when it's away. That's deleting the bot; changing its
+  credential or home; its e-stop or the owner's; pausing it; a member who asked it leaving the
+  org (their keys); `key_gone`; and a key the home dropped.
+- **Money.** A gateway turn reserves its estimate like a key's, before anything is issued for it
+  (§7.4). The bot's month is the more of roll's turns and what the gateway counts for every key
+  the bot made (its agents' requests too). A turn's cost is recorded as the CLI reports it.
+- **The agents.** The turn's provider, and every agent it starts (§5.13, "Agents a bot
+  starts"), run with the gateway as their endpoint and the bot's key, in place of the home's
+  own endpoints and logins. They have no MCP server of their own. No provider login and no key
+  in the clear goes anywhere but the home's daemon.
 
 ### 6.2 Which home a turn runs on
 
@@ -1105,6 +1179,7 @@ provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
 | `pool` | the pool's host, through a sandbox of the org (§6.3) | held (`pool_unreachable`): "The org's pool isn't reachable. An admin can check it in Settings → Bots → Pool." |
 | `asker_plan` | the asker's `bot_member_homes.home` | none set up: refused with setup offered (§6.4); offline: held (`home_offline`) |
 | `endpoint` | `bots.home` | as `owner_plan` |
+| `gateway` | `bots.home` | as `owner_plan`; the gateway's computer offline or its gateway failed holds `gateway_unreachable` |
 
 A session follows its turns from home to home. When turn N+1 runs on a different home from
 turn N (a different asker, or a fallback):
@@ -1451,6 +1526,9 @@ labelled "API keys only" (§6.8).
 | 10 | Pool: live turns ≥ `max_live` | hold | `pool_busy` | "Waiting: the org's pool is running 8 turns, its limit." | [roll] |
 | 11 | Pool: every account limited, capped or signed out | hold, or the fallback key | `pool_limited` | §5.8 | [reading] |
 | 12 | Pool unreachable | hold | `pool_unreachable` | §6.2 | [roll] |
+| 12a | `gateway` and the owner runs no gateway, or it can't be reached | hold | `no_gateway` / `gateway_unreachable` | "acme has no model gateway running. An admin can start it, or choose another way to pay in Settings → Bots." | [roll] |
+| 12b | `gateway` and it has no account for the bot's provider | hold | `gateway_no_account` | "Connect Claude to the model gateway: @rev runs on it, and it has no Claude account." | [roll] |
+| 12c | `gateway`, asked by a member, and the bot's model is outside the members' limits, or the member's day is used | refuse | `gateway_model` / `gateway_limit` | "@ana has used their 1000 tokens for today on acme's model gateway, so @rev can't run this for them until tomorrow (UTC)." | [roll] |
 | 13 | Home offline | hold | `home_offline` | §6.2 | [roll] |
 | 14 | Provider not signed in on the home (`AuthStatus::Missing`) | hold, and a `credential` request to the home's person | `signed_out` | "@rev's Claude sign-in on @ana's Mac has ended. @ana can sign in again from the machine card." | [roll] |
 | 15 | The model isn't on the home | refuse | `no_model` | "claude-opus-5-5 isn't available on @ana's Mac. Pick another model in @rev's settings." | [roll] |
@@ -1633,6 +1711,9 @@ On a person's own computer nothing changes: the person already trusts their own 
   `bot_reservations` row for the turn's estimate. That's the bot's last 10 turns' median, at
   least $0.50. The row is renewed while the turn runs, and it lapses at `expires_at` if the
   daemon goes away. The turn's real cost replaces it at the end.
+- **On the owner's model gateway** it's the same, before anything is issued for the turn (§6.1,
+  "Money"): the bot's month is the more of roll's count and the gateway's own for every key the
+  bot made, and its own key's daily tokens follow `monthly_usd`.
 - Budgets are checked in this order: the turn's goal (`work_plans.budget_usd`), the session
   (`budget.session_usd`), the bot's month (`budget.monthly_usd`), the owner's month
   (`owner_billing.monthly_cap_usd`, existing), and the pool's fallback (`bot_pools.monthly_usd`).
@@ -2169,8 +2250,8 @@ Where the build differs from this design, both here and in `http-api.md`:
 - From the dashboard's first run against a real server:
   - A bot's turn clones another owner's repo onto a person's machine only when that person is the
     turn's asker (on their own plan) or the personal bot's own person, and they can read the repo
-    now (`persons_machine` in `agents/code.rs`): an agent grant is otherwise for the machine's own
-    owner's repos.
+    now (`granted_repo` in `agents/code.rs`, checked again with the bot as it is now on every use
+    of the grant: `agents::grant`): an agent grant is otherwise for the machine's own owner's repos.
   - A stopped session's `display` is `stopped` (it was `done`); a stopped held or queued turn's
     `reason_text` is "Stopped by @name." and its `resume_at` is cleared.
   - Public activity and stats count only changes and work items, never chats.

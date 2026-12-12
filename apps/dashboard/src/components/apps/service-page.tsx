@@ -9,6 +9,7 @@ import {
   followChanges,
   hostOf,
   isOperatorOnly,
+  isPending,
   mainEnvironment,
   PRODUCTION,
   SERVICE_NAME,
@@ -22,6 +23,7 @@ import {
   type Silence,
 } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
+import { confirmAction } from "../confirm-dialog";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
 import { refreshNeedsYou } from "@/lib/home-waiting";
 import { AppShell } from "../app-shell";
@@ -32,7 +34,7 @@ import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark
 import { MetricsTab } from "./metrics";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
-import { absent, clock, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
@@ -211,6 +213,33 @@ function NewEnvironment({
  * project's spending limit, in maintenance, private, waiting for a commit's checks, a domain or
  * its certificate failing (Render's and Railway's banners on the service itself).
  */
+/**
+ * The newest deployment, from any tab (Vercel's and Railway's deploy toast): on its way, its step
+ * and since when; failed while another stays live, why. Its build log is a click away. The
+ * Deployments tab lists it itself.
+ */
+function DeployStrip({ latest: d, live, onOpen }: { latest: Deployment | null; live: string | null; onOpen: () => void }) {
+  if (!d) return null;
+  const going = isPending(d.status);
+  const failed = d.status === "failed" && d.id !== live;
+  if (!going && !failed) return null;
+  const what = d.revision ? d.revision.slice(0, 7) : d.message || d.id;
+  return (
+    <div role="status" className={`rise mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border px-4 py-2.5 text-[13px] ${failed ? "border-danger/40 bg-danger/[0.06]" : "border-line bg-panel"}`}>
+      <DeployBadge status={d.status} />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-mono text-[12px] text-muted">{what}</span>
+        <span className="text-subtle">
+          {failed ? ` · ${d.error ?? "failed"}${live ? ": the live deployment keeps serving" : ""}` : ` · started ${since(d.started_at ?? d.created_at)}`}
+        </span>
+      </span>
+      <button type="button" onClick={onOpen} className="shrink-0 text-[12.5px] text-accent hover:underline">
+        {failed ? "See why" : "View the build log"}
+      </button>
+    </div>
+  );
+}
+
 function Conditions({ service, env, runner, go }: { service: Service; env: Environment; runner: Runner; go: (next: { env?: string; tab?: ServiceTab }) => void }) {
   const [capped, setCapped] = useState(false);
   useEffect(() => {
@@ -260,7 +289,7 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
       action: (
         <>
           <button type="button" className={btn} onClick={() => go({ tab })}>
-            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : "See its events"}
+            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : tab === "deployments" ? "See its build log" : "See its events"}
           </button>
           {!a.acked && (
             <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && (setAcked((n) => n + 1), void refreshNeedsYou()))}>
@@ -425,6 +454,8 @@ function alertAbout(a: OpenAlert, service: string, env: string) {
 /** The tab that shows why an alert fired. */
 function alertTab(kind: string): ServiceTab {
   if (kind === "alert.log") return "logs";
+  // A failed deploy's why is its build log, on Deployments.
+  if (kind === "deploy.failed") return "deployments";
   if (["alert.errors", "alert.latency", "alert.memory", "alert.cpu", "alert.capacity", "alert.metric", "alert.route", "alert.anomaly", "alert.slo"].includes(kind)) return "metrics";
   return "events";
 }
@@ -745,7 +776,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
 
       <RunnerError runner={runner} project={service.project} />
       {env && <Conditions service={service} env={env} runner={runner} go={go} />}
-      {env && <RedeployBanner service={service.id} env={env} runner={runner} onRedeploy={redeploy} />}
+      {env && <RedeployBanner service={service.id} env={env} runner={runner} onRedeploy={redeploy} deploying={!!data.deploys?.[0] && isPending(data.deploys[0].status)} />}
       {env?.notices?.length ? (
         <div role="status" className="rise mt-4 flex flex-wrap items-start gap-x-3 gap-y-1 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
           <span className="font-medium">Re-save these references</span>
@@ -776,7 +807,11 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
               className={btn}
               disabled={busy}
               title="Run the deployment live before this one again (its image: no build, its variables)"
-              onClick={() => runner.run("rollback", () => appsApi.rollbackPrevious(service.id, envName))}
+              onClick={async () => {
+                // What it goes back to, by its commit and message, asked first: its variables come back too.
+                if (await confirmAction(`Roll ${envName} back to ${deployLabel(previous)}? Its image runs again with its variables as they were.`, { action: "Roll back" }))
+                  void runner.run("rollback", () => appsApi.rollbackPrevious(service.id, envName));
+              }}
             >
               <RotateCw className="size-3.5" /> Roll back
             </button>
@@ -819,6 +854,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </button>
         </div>
       )}
+
+      {tab !== "deployments" && <DeployStrip latest={data.deploys?.[0] ?? null} live={env?.active?.id ?? null} onOpen={() => go({ tab: "deployments" })} />}
 
       <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
         {SERVICE_TABS.map((t) => (

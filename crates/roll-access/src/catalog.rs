@@ -645,6 +645,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/apps/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/services/{id}/environments/{env}/views/{name}", "a view runs a preview's code on copies of its data, shut in: roll previews' plumbing for its flows runs (in process, as the operator), never a token's, and of people only an admin's (who acts as the operator)"),
     ("/v1/apps/services/{id}/github", "roll's GitHub App installations span tenants: connecting a service to one (its tokens fetch any repository the installation sees) is the operator's, as connecting a repo is roll code's admin token's"),
 ];
@@ -2493,6 +2494,9 @@ static ROWS: &[Row] = &[
     // Waking starts compute someone pays for (and a private environment's, only its holders
     // could start): write, as waking a queues vhost is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/wake", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A preview's data reset (roll previews' reset): its template previews emptied, its seed due
+    // again. A `pv-` environment's only (a 400 otherwise), so never production's data: write.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/reset", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // Writing a domain's records at the customer's DNS provider, with their token where it takes
@@ -2513,8 +2517,6 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
     // The SSH listener's address and host key: public, for anyone's known_hosts.
     row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
-    // What this roll apps can do (`views`): nothing in it is a secret.
-    row("GET", "/v1/apps/health", "apps", R, Tgt::AnyGrant),
     row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2703,6 +2705,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/search", "code", R, Tgt::List { items: Some("results"), id_field: "repo", kind: None }),
     // What waits on the caller's review: each row by its repo, as the grant reads it.
     row("GET", "/v1/code/review-requests", "code", R, list("repo")),
+    // A person's inbox: each row by its repo, as the grant reads it; the count and the marks are
+    // the person's own state, no repo named.
+    row("GET", "/v1/code/inbox", "code", R, list("repo")),
+    // A person's own pull requests and issues across repos: each by its repo.
+    row("GET", "/v1/code/me/changes", "code", R, list("repo")),
+    row("GET", "/v1/code/me/work", "code", R, list("repo")),
+    row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
+    row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
@@ -2745,6 +2756,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
     row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
+    // Importing a connected repo again after it failed: with the same connection, its manager's.
+    row("POST", "/v1/code/repos/{owner}/{repo}/import", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks/", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/reviewer", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),

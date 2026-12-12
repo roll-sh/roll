@@ -141,6 +141,7 @@ pub fn configure(args: &mut Args) {
         args.code_preview_domain = hosts.site_domain.clone();
     }
     args.code_public_url.get_or_insert_with(|| format!("https://api.{}", hosts.domain));
+    args.code_gateway_url.get_or_insert_with(|| format!("https://{}", hosts.gateway_domain()));
     args.code_git_url.get_or_insert_with(|| format!("https://{}", hosts.domain));
     if !env_set("ROLL_WEB_URL") {
         args.web_url = format!("https://{}", hosts.domain);
@@ -674,7 +675,9 @@ impl Routes for HttpRoutes {
     fn target(&self, host: &Host, uri: &Uri, headers: &HeaderMap) -> Target {
         let router = |r: &Option<axum::Router>| r.clone().map_or(Target::NotFound, Target::Router);
         match host {
-            Host::Api | Host::Preview(_) => Target::Router(self.api.clone()),
+            // Model gateways' addresses: the API router's layer in front of the gate decides by Host
+            // (code_control::agents::public).
+            Host::Api | Host::Preview(_) | Host::Gateway(_) => Target::Router(self.api.clone()),
             Host::Git => Target::Prefixed("/git", self.api.clone()),
             Host::Dashboard if roll_edge::hosts::is_git_path(uri.path()) => Target::Prefixed("/git", self.api.clone()),
             // roll packages' registry (docs/packages/README.md, "Hosts"): `roll.sh/<owner>/<name>`

@@ -72,7 +72,7 @@ fn survives_reopen_with_receipts_and_thread_state() {
     assert_eq!(store.last_seq().unwrap(), 1);
     store.put(vec![project("prj_b", "b")], |_| {}).unwrap();
     assert_eq!(store.last_seq().unwrap(), 2);
-    assert_eq!(store.begin_command("owner", "cmd-1", 12).unwrap(), Receipt::Done(Reply::Created { id: "prj_a".into() }));
+    assert_eq!(store.begin_command("owner", "cmd-1", 12).unwrap(), Receipt::Done(Box::new(Reply::Created { id: "prj_a".into() })));
     assert_eq!(store.begin_command("owner", "cmd-cut", 12).unwrap(), Receipt::Interrupted);
     // Ids are per sender: another sender's cmd-1 is its own.
     assert_eq!(store.begin_command("agent:bot", "cmd-1", 12).unwrap(), Receipt::New);

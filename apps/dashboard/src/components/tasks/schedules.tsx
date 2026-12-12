@@ -1,6 +1,6 @@
-import { Pause, Play, Plus, Trash2, Zap } from "lucide-react";
+import { Pause, Pencil, Play, Plus, Trash2, Zap } from "lucide-react";
 import { useState } from "react";
-import { cronHint, formatTime, rel, tasks, type Schedule, type ScheduleRequest } from "@/lib/tasks-api";
+import { cronHint, formatTime, rel, tasks, type Schedule, type ScheduleRequest, type ScheduleUpdate } from "@/lib/tasks-api";
 import {
   btn,
   Chip,
@@ -45,6 +45,7 @@ export function SchedulesTab() {
   const list = usePoll(() => tasks.schedules(), 5000);
   const [creating, setCreating] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
   const now = useNow(1000);
   const items = list.data ?? [];
 
@@ -127,6 +128,11 @@ export function SchedulesTab() {
                     >
                       {busy === `fire-${s.id}` ? <Spinner /> : <Zap {...ICON} />}
                     </button>
+                    {!owned && (
+                      <button title="Edit" aria-label={`Edit schedule ${s.id}`} aria-expanded={editing === s.id} disabled={busy !== null} onClick={() => setEditing(editing === s.id ? null : s.id)} className={iconBtn}>
+                        <Pencil {...ICON} />
+                      </button>
+                    )}
                     <button
                       title={s.paused ? "Resume" : "Pause"}
                       disabled={busy !== null}
@@ -148,7 +154,17 @@ export function SchedulesTab() {
                     </button>
                   </div>
                 </div>
-                {open && <ScheduleDetail s={s} now={now} />}
+                {editing === s.id && (
+                  <NewSchedule
+                    editing={s}
+                    busy={busy === `edit-${s.id}`}
+                    onCancel={() => setEditing(null)}
+                    onSave={async (u) => {
+                      if ((await act(`edit-${s.id}`, () => tasks.updateSchedule(s.id, u))) !== undefined) setEditing(null);
+                    }}
+                  />
+                )}
+                {open && editing !== s.id && <ScheduleDetail s={s} now={now} />}
               </li>
             );
           })}
@@ -193,31 +209,60 @@ function ScheduleDetail({ s, now }: { s: Schedule; now: number }) {
 
 type Kind = "publish" | "event";
 
-function NewSchedule({ busy, onCreate, onCancel }: { busy: boolean; onCreate: (r: ScheduleRequest) => void; onCancel: () => void }) {
+/** What a schedule's body or data reads as in the form: JSON, or nothing. */
+const shown = (v: unknown) => (v === undefined || v === null ? "" : JSON.stringify(v));
+
+/**
+ * A new schedule, or `editing` one (`PATCH`: what's left out stays). Its target is sent only when
+ * it changed, over the request it had, so headers, retries and the rest stay; a target the form
+ * can't show (a function's, a topic's or a queue's) stays as it is.
+ */
+function NewSchedule({ busy, editing, onCreate, onSave, onCancel }: { busy: boolean; editing?: Schedule; onCreate?: (r: ScheduleRequest) => void; onSave?: (u: ScheduleUpdate) => void; onCancel: () => void }) {
   const { setError } = useActions();
-  const [cron, setCron] = useState("*/5 * * * *");
-  const [tz, setTz] = useState("");
-  const [kind, setKind] = useState<Kind>("publish");
-  const [url, setUrl] = useState("");
-  const [eventName, setEventName] = useState("");
-  const [data, setData] = useState("");
+  const was = editing?.target;
+  const fixed = was?.type === "function" || (was?.type === "publish" && !was.request.url);
+  const first = {
+    kind: (was?.type === "event" ? "event" : "publish") as Kind,
+    url: was?.type === "publish" ? (was.request.url ?? "") : "",
+    eventName: was?.type === "event" ? was.name : "",
+    data: was?.type === "publish" ? shown(was.request.body) : was?.type === "event" ? shown(was.data) : "",
+  };
+  const [cron, setCron] = useState(editing?.cron ?? "*/5 * * * *");
+  const [tz, setTz] = useState(editing?.tz ?? "");
+  const [kind, setKind] = useState<Kind>(first.kind);
+  const [url, setUrl] = useState(first.url);
+  const [eventName, setEventName] = useState(first.eventName);
+  const [data, setData] = useState(first.data);
   const [id, setId] = useState("");
   const hint = cronHint(cron);
   const localTz = typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "";
 
   const submit = () => {
     try {
+      if (editing) {
+        const u: ScheduleUpdate = { cron: cron.trim(), tz: tz.trim() || null };
+        const moved = kind !== first.kind || url !== first.url || eventName !== first.eventName || data !== first.data;
+        if (!fixed && moved) {
+          // The body as it was (a binary `body_base64` too, which the form can't show) unless it was edited.
+          const edited = data !== first.data || kind !== first.kind;
+          const body = edited ? parseJsonInput(data, kind === "publish" ? "body" : "data") : undefined;
+          const before = was?.type === "publish" ? was.request : {};
+          if (kind === "publish") u.publish = edited ? { ...before, url: url.trim(), body, body_base64: undefined } : { ...before, url: url.trim() };
+          else u.event = { name: eventName.trim(), data: edited ? (body ?? {}) : was?.type === "event" ? was.data : {} };
+        }
+        return onSave?.(u);
+      }
       const body = parseJsonInput(data, kind === "publish" ? "body" : "data");
       const req: ScheduleRequest = { cron: cron.trim(), tz: tz.trim() || undefined, id: id.trim() || undefined };
       if (kind === "publish") req.publish = { url: url.trim(), body };
       else req.event = { name: eventName.trim(), data: body ?? {} };
-      onCreate(req);
+      onCreate?.(req);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
 
-  const ready = cron.trim() && (kind === "publish" ? url.trim() : eventName.trim());
+  const ready = cron.trim() && (fixed || (kind === "publish" ? url.trim() : eventName.trim()));
 
   return (
     <form
@@ -227,7 +272,7 @@ function NewSchedule({ busy, onCreate, onCancel }: { busy: boolean; onCreate: (r
         if (ready) submit();
       }}
     >
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className={`grid gap-3 ${editing ? "md:grid-cols-2" : "md:grid-cols-3"}`}>
         <label className="space-y-1">
           <span className="block text-[11px] text-subtle">Cron</span>
           <input autoFocus value={cron} onChange={(e) => setCron(e.target.value)} className={`${input} w-full font-mono text-[12px]`} />
@@ -243,10 +288,12 @@ function NewSchedule({ busy, onCreate, onCancel }: { busy: boolean; onCreate: (r
           </datalist>
           <span className="block text-[11px] text-subtle">IANA name; cron runs in it, DST included</span>
         </label>
-        <label className="space-y-1">
-          <span className="block text-[11px] text-subtle">Id (optional)</span>
-          <input value={id} onChange={(e) => setId(e.target.value)} placeholder="nightly-report" className={`${input} w-full font-mono text-[12px]`} />
-        </label>
+        {!editing && (
+          <label className="space-y-1">
+            <span className="block text-[11px] text-subtle">Id (optional)</span>
+            <input value={id} onChange={(e) => setId(e.target.value)} placeholder="nightly-report" className={`${input} w-full font-mono text-[12px]`} />
+          </label>
+        )}
       </div>
       <div className="flex flex-wrap gap-1.5">
         {PRESETS.map((p) => (
@@ -255,46 +302,54 @@ function NewSchedule({ busy, onCreate, onCancel }: { busy: boolean; onCreate: (r
           </button>
         ))}
       </div>
-      <div className="flex items-center gap-3">
-        <Segmented
-          value={kind}
-          options={[
-            { value: "publish", label: "Publish to URL" },
-            { value: "event", label: "Send event" },
-          ]}
-          onChange={setKind}
-        />
-      </div>
-      <div className="grid gap-3 md:grid-cols-2">
-        {kind === "publish" ? (
-          <label className="space-y-1">
-            <span className="block text-[11px] text-subtle">URL</span>
-            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/api/cron" className={`${input} w-full font-mono text-[12px]`} />
-          </label>
-        ) : (
-          <label className="space-y-1">
-            <span className="block text-[11px] text-subtle">Event name</span>
-            <input value={eventName} onChange={(e) => setEventName(e.target.value)} placeholder="report.due" className={`${input} w-full font-mono text-[12px]`} />
-          </label>
-        )}
-        <label className="space-y-1">
-          <span className="block text-[11px] text-subtle">{kind === "publish" ? "Body (JSON, optional)" : "Data (JSON, optional)"}</span>
-          <textarea
-            value={data}
-            onChange={(e) => setData(e.target.value)}
-            rows={2}
-            spellCheck={false}
-            placeholder='{"report": "daily"}'
-            className={`${input} block w-full resize-y font-mono text-[12px]`}
-          />
-        </label>
-      </div>
+      {editing && fixed ? (
+        <p className="text-[12px] text-muted">
+          It still {was?.type === "function" ? <>starts the function <span className="font-mono">{was.function_id}</span></> : <>publishes to {targetLabel(editing).text}</>}: change that with roll tasks&apos; API or CLI.
+        </p>
+      ) : (
+        <>
+          <div className="flex items-center gap-3">
+            <Segmented
+              value={kind}
+              options={[
+                { value: "publish", label: "Publish to URL" },
+                { value: "event", label: "Send event" },
+              ]}
+              onChange={setKind}
+            />
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            {kind === "publish" ? (
+              <label className="space-y-1">
+                <span className="block text-[11px] text-subtle">URL</span>
+                <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/api/cron" className={`${input} w-full font-mono text-[12px]`} />
+              </label>
+            ) : (
+              <label className="space-y-1">
+                <span className="block text-[11px] text-subtle">Event name</span>
+                <input value={eventName} onChange={(e) => setEventName(e.target.value)} placeholder="report.due" className={`${input} w-full font-mono text-[12px]`} />
+              </label>
+            )}
+            <label className="space-y-1">
+              <span className="block text-[11px] text-subtle">{kind === "publish" ? "Body (JSON, optional)" : "Data (JSON, optional)"}</span>
+              <textarea
+                value={data}
+                onChange={(e) => setData(e.target.value)}
+                rows={2}
+                spellCheck={false}
+                placeholder='{"report": "daily"}'
+                className={`${input} block w-full resize-y font-mono text-[12px]`}
+              />
+            </label>
+          </div>
+        </>
+      )}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onCancel} className={btn}>
           Cancel
         </button>
         <button type="submit" disabled={busy || !ready} className={primary}>
-          {busy ? <span className="shimmer">Creating…</span> : "Create schedule"}
+          {editing ? busy ? <span className="shimmer">Saving…</span> : "Save schedule" : busy ? <span className="shimmer">Creating…</span> : "Create schedule"}
         </button>
       </div>
     </form>

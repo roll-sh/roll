@@ -1,5 +1,5 @@
 import { Link2, Plus } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { esJson, searchApi, type SearchCluster } from "@/lib/search-api";
 import { linkBody, linkTargets, parsePatterns, remoteRows, stateLabel, suggestAlias, validAlias, type RemoteInfo, type RemoteLink, type RemoteRow } from "@/lib/search-remotes";
 import { Field } from "../redis/shared";
@@ -19,6 +19,7 @@ function StateDot({ state }: { state: RemoteRow["state"] }) {
  * `_remote/info`, read when the cluster is awake or on request.
  */
 export function Remotes({ cluster }: { cluster: SearchCluster }) {
+  const aliasId = useId();
   const [links, setLinks] = useState<RemoteLink[] | null>(null);
   const [info, setInfo] = useState<Record<string, RemoteInfo> | null>(null);
   const [targets, setTargets] = useState<SearchCluster[] | null>(null);
@@ -184,7 +185,7 @@ export function Remotes({ cluster }: { cluster: SearchCluster }) {
               </select>
             </Field>
             <Field label="Alias">
-              <input value={alias} onChange={(e) => setAlias(e.target.value)} className={`${input} w-full font-mono`} maxLength={64} placeholder="logs" aria-invalid={alias !== "" && !validAlias(alias)} />
+              <input value={alias} onChange={(e) => setAlias(e.target.value)} className={`${input} w-full font-mono`} maxLength={64} placeholder="logs" aria-invalid={alias !== "" && !validAlias(alias)} aria-describedby={alias !== "" && !validAlias(alias) ? aliasId : undefined} />
             </Field>
             <Field label="Indices it may search">
               <input value={patterns} onChange={(e) => setPatterns(e.target.value)} className={`${input} w-full font-mono`} placeholder="* (every index), or logs-*, metrics-*" />
@@ -194,7 +195,7 @@ export function Remotes({ cluster }: { cluster: SearchCluster }) {
               Skip it when it can&apos;t be reached
             </label>
             <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-2">
-              <span className="mr-auto text-[12px] text-subtle">{alias && !validAlias(alias) ? "Letters, digits, - and _ (at most 64)." : `Searched as ${alias || "alias"}:index`}</span>
+              <span id={aliasId} className="mr-auto text-[12px] text-subtle">{alias && !validAlias(alias) ? "Letters, digits, - and _ (at most 64)." : `Searched as ${alias || "alias"}:index`}</span>
               <button type="button" onClick={() => setAdding(false)} className={btn}>
                 Cancel
               </button>

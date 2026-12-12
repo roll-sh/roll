@@ -400,6 +400,9 @@ pub struct Shot {
     /// each of [`crate::runtime::BROWSER_GIB`]: what it costs.
     #[serde(default)]
     pub container_ms: u64,
+    /// A flows' run asked for its coverage ([`ShotOptions::coverage`]): what each flow ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage: Vec<crate::coverage::Ran>,
 }
 
 /// PNG bytes as base64 in JSON (a [`Shot`] from another node).
@@ -578,6 +581,10 @@ pub struct ShotOptions {
     /// screenshot run's flows' time ([`crate::flows::FLOWS_STAGE`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within_ms: Option<u64>,
+    /// A Chromium flows' run on main's preview: each flow's V8 coverage, mapped to the files its
+    /// scripts' source maps name ([`Shot::coverage`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coverage: bool,
     /// A roll apps service's view to run in instead of its environment's live instance (a flows
     /// run on copies of the data: roll apps' `PUT …/views/{name}`), shut in on its holder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -651,6 +658,13 @@ pub trait Source: Send + Sync {
     /// The paths that differ between changesets `from` and `to` of `repo` (`None`: not known,
     /// which the path filters take as a push that counts).
     async fn paths_between(&self, _repo: &str, _from: &str, _to: &str) -> anyhow::Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+    /// The files that differ between changesets `from` and `to` of `repo`, each with whether it was
+    /// changed in place rather than added, deleted or renamed: what picks the flows' runs a
+    /// change's push replays (docs/previews.md, "Flows picked by what a change's code reaches").
+    /// `None`: not known, which replays them all.
+    async fn files_between(&self, _repo: &str, _from: &str, _to: &str) -> anyhow::Result<Option<Vec<(String, bool)>>> {
         Ok(None)
     }
     /// Where `head` of `repo` left the default branch (`None`: not known).
@@ -1380,6 +1394,14 @@ pub trait Apps: Send + Sync {
     /// where this backend doesn't run it (roll apps drains its own instances' output).
     async fn drain_from(&self, _preview: &str, _service: &str, _since: &str) -> Option<tokio::sync::mpsc::Receiver<(bool, String)>> {
         None
+    }
+    /// After a reset of the whole preview's data: empty the data the backend holds for the service
+    /// itself, apart from the preview's branches (roll apps' template previews: MySQL, MongoDB,
+    /// RabbitMQ), and set its own first-deploy seed (`run.preview_seed`) due again for the next
+    /// deploy that goes live. `Ok(Some(what was emptied))`; `Ok(None)` where the backend holds
+    /// none for it (roll's runtime) or can't (an older roll apps).
+    async fn reset_data(&self, _preview: &str, _service: &str) -> anyhow::Result<Option<Vec<String>>> {
+        Ok(None)
     }
     /// Run a project's seed command to its end: `Ok((exit code, the output's tail))`.
     async fn seed(&self, _job: &SeedJob) -> anyhow::Result<(i32, String)> {
