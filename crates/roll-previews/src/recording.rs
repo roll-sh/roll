@@ -890,7 +890,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
                     *z = 0;
                 }
                 *p = p.and_then(|p| phases(p, *ms));
-                match resource_url(u, origin, hosts) {
+                match resource_url(u, origin, &hosts) {
                     Some(c) if *t <= at => *u = c,
                     _ => *keep = false,
                 }
