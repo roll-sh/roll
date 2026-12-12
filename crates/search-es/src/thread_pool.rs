@@ -738,11 +738,13 @@ async fn admit_in_request(pool: &Arc<Pool>) -> Result<Option<Admission>, Rejecte
     // holds the slot it's granted while its request takes back the others: so it may only take
     // a pool ranked at or below every pool its request holds (a write's enrich reload: `write`,
     // then an internal `_search`), or two requests could each hold the pool the other queues for.
-    debug_assert!(
-        HELD.try_with(|h| h.pool.lock().iter().all(|(_, slot)| pool_name(slot) as u8 >= pool.name as u8)).unwrap_or(true),
-        "an internal call on the {} pool, below one its request holds",
-        pool.name.as_str()
-    );
+    if cfg!(debug_assertions) {
+        let lower = HELD
+            .try_with(|h| h.pool.lock().iter().map(|(_, slot)| pool_name(slot)).filter(|held| (*held as u8) < pool.name as u8).min_by_key(|held| *held as u8))
+            .ok()
+            .flatten();
+        assert!(lower.is_none(), "an internal call on the {} pool, above the {} pool its request holds", pool.name.as_str(), lower.map_or("", |l| l.as_str()));
+    }
     // Queued, it holds none of the request's slots (an internal call's caller's) while every
     // branch of it waits: taking the pool's while it held the node's would be the order inversion
     // `settle` avoids. A free slot, or a full queue's refusal, answers at the first poll. A task
