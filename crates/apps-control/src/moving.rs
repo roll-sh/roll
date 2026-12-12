@@ -226,7 +226,7 @@ impl Apps {
         // Its lines go to its new project's drains from here.
         self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.drains_wanted().await;
-        let seeded = self.drop_moved_seeded(&svc.id).await;
+        let seeded = self.drop_moved_seeded(&svc.id, &envs).await;
         let envs: Vec<_> = envs.into_iter().filter(|e| !seeded.contains(&e.name)).collect();
         let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target).await;
         self.drop_builders_if_empty(&svc.project).await;

@@ -138,13 +138,13 @@ impl Apps {
                 self.db(move |s| s.environment(&sid, &e)).await?
             }
         };
-        // A template preview where this node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): nothing
-        // runs. Answered `inactive`, saying so, so a preview comes up without the database.
-        if self.template_preview_off(&svc, &row) {
-            let d = NewDeployment { trigger: by.trigger, revision: None, message: "skipped: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)".into(), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
+        // A template preview that runs nothing (this node makes none, or it was made at the node's
+        // cap): answered `inactive`, saying so, so a preview comes up without the database.
+        if let Some(why) = self.template_preview_off(&svc, &row).await? {
+            let d = NewDeployment { trigger: by.trigger, revision: None, message: format!("skipped: {why}"), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
             let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
             let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
-            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("not deployed: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0), so the preview's services that link it go without it");
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("not deployed: {why}, so the preview's services that link it go without it (left out)"));
             return Ok(dep);
         }
         let mut message = message.unwrap_or_default();
@@ -790,6 +790,9 @@ impl Apps {
             let sid = svc.id.clone();
             let Ok(pruned) = self.db(move |s| s.prune_deployments(&sid, keep, day_ago)).await else { continue };
             for p in pruned {
+                if p.view {
+                    self.drop_view_networks(std::slice::from_ref(&p.id)).await;
+                }
                 // Its row keeps the key until the object is gone (a failed delete is tried again).
                 if let Some(k) = &p.source
                     && self.delete_upload(k).await
@@ -1609,7 +1612,11 @@ impl Apps {
             // A view with its own values is never something to put live: no one is told.
             let view = { let did = d.id.clone(); self.db(move |s| s.deploy_overrides(&did)).await?.is_some() };
             self.db(move |s| if view { s.set_ready_quiet(&did) } else { s.set_ready(&did, &sid, &en, &data) }).await?;
-            log.stream(Stream::System).line(format!("ready, not live: its own URL is {url}; roll back to it to put it live"));
+            log.stream(Stream::System).line(match view {
+                // (A rollback to a view puts its source live on the environment's own values.)
+                true => format!("ready, not live: a view on its own values at {url}, never put live"),
+                false => format!("ready, not live: its own URL is {url}; roll back to it to put it live"),
+            });
             return Ok(());
         }
         // A gradual rollout needs something to split: the old deployment running and taking
@@ -2578,8 +2585,9 @@ impl Apps {
             }
         }
         // A named view (a flows run on copies of a preview's data) is shut in whatever the
-        // environment's egress: `roll` with no host listed, and no preview key to call the
-        // preview's own services with, so what it writes stays in its copies.
+        // environment's egress: `roll` with no host listed, on a network of its own, and no
+        // preview key to call the preview's own services with, so what it writes stays in its
+        // copies.
         let did = dep.id.clone();
         let view = self.db(move |s| s.view_of(&did)).await?.is_some();
         if view {
@@ -2607,7 +2615,15 @@ impl Apps {
         if closed && !self.deps.runtime.closes_egress() {
             return Err(Error::Conflict("its egress is \"roll\", and this node's runtime can't close an environment's network".into()));
         }
-        let network = if closed { closed_network_name(&svc.project, &env.name) } else { network_name(&svc.project, &env.name) };
+        // A view on a network of its own: none of the preview's services is there to call, and
+        // it answers to none of their names.
+        let network = if view {
+            crate::view_network_name(&dep.id)
+        } else if closed {
+            closed_network_name(&svc.project, &env.name)
+        } else {
+            network_name(&svc.project, &env.name)
+        };
         self.deps.runtime.ensure_network(&network, &svc.id, closed).await.map_err(|e| Error::Internal(e.to_string()))?;
         let mut intercept_hosts = Vec::new();
         if closed && !view && !env.egress.hosts.is_empty() {
@@ -2711,7 +2727,9 @@ impl Apps {
             memory_mb: run.memory_mb,
             network: Some(network),
             closed,
-            aliases: vec![svc.name.clone(), format!("{}.{}.internal", svc.name, env.name)],
+            // A view takes none of the service's names: it's reached only through
+            // `Apps::reachable_view` (its own container) and its own URL.
+            aliases: if view { Vec::new() } else { vec![svc.name.clone(), format!("{}.{}.internal", svc.name, env.name)] },
             volume: run.volume.as_ref().map(|v| (volume_name(&svc.id, &env.name), v.mount.clone())),
             // A web service that scales to zero sleeps after `sleep_after`: an instance idle well
             // past that (its node gone) may end itself.
