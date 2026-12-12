@@ -737,6 +737,11 @@ POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "ol
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, or whoever started the thread
+POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comment?})[]} → {change: Change, threads: Thread[]}
+      writers; several threads' suggestions (each its `comment`'s, default its latest) as one revision, 1 to 50, every
+      thread resolved (GitHub's "Add suggestion to batch"). As one: 409 when a thread's lines changed since or two
+      threads change the same lines of a file, 422 without a suggestion or on the old side, 404 for a thread of
+      another change
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
