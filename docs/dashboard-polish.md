@@ -1515,7 +1515,7 @@ A private repo's archive downloads (a release's source code, the Clone panel's D
 plain links, which carry a session's cookie but never a token: someone reading with a token got a
 404. They fetch with the token and save from memory now when the browser has one and the repo isn't
 public (`components/code/download-link.tsx`); a public repo or a session keeps the plain link
-(#TOKEN_DL).
+(#2559).
 
 ## Next
 
