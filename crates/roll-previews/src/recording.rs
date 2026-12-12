@@ -85,10 +85,14 @@ const RESOURCE_MS_MAX: u64 = 10 * 60_000;
 const RESOURCE_SIZE_MAX: u64 = 1 << 40;
 /// The longest origin of another host's request kept (`https://` and a whole host name and port).
 const ORIGIN_MAX: usize = 280;
-/// How far apart (ms) a request the browser timed and roll's proxy line of it may be and still be
-/// one request: the proxy's times are placed on the recording's clock from when its upload came
-/// ([`session_log`]), which the upload's own trip puts a little out.
+/// How far apart (ms) a request the browser timed without roll's id of it (an older recorder's) and
+/// roll's proxy line of it may be and still be one request: the proxy's times are placed on the
+/// recording's clock from when its upload came ([`session_log`]), which the upload's own trip puts
+/// out. A request the browser names by its line's id joins it whatever their times.
 pub const JOIN_SLACK_MS: u64 = 500;
+/// A proxy line's id as its answer's `Server-Timing` says it (`roll;desc="<id>"`, runtime.rs
+/// `timed_by_roll`): this many lowercase hex digits. Anything else a page says isn't one.
+pub const LINE_ID_LEN: usize = 16;
 /// What made a request, as the browser says it (`initiatorType`, or `navigation`): anything else
 /// is `other`.
 const RESOURCE_KINDS: [&str; 15] = ["navigation", "fetch", "xmlhttprequest", "beacon", "script", "link", "css", "img", "image", "iframe", "frame", "video", "audio", "track", "other"];
@@ -279,6 +283,10 @@ enum Event {
         path: String,
         status: u16,
         ms: u64,
+        /// The preview's other service that answered it (a page on `web` calling `api`); none for
+        /// the page's own.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sv: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         i: String,
         #[serde(default, skip_serializing_if = "is_zero64")]
@@ -290,12 +298,19 @@ enum Event {
     /// `ms` how long it took, on the recording's clock; `u` its own origin's path, or another
     /// host's origin and path (never a query); `i` what made it ([`RESOURCE_KINDS`]); `s` its
     /// status and `z` its transfer size, where the browser said; `p` its phases where the browser
-    /// gave them (another host's without `Timing-Allow-Origin` has none). The page's word, cleaned
-    /// ([`clean`]), masked and joined to roll's line of it where there is one ([`session_log`]).
+    /// gave them (another host's without `Timing-Allow-Origin` has none); `r` the id of roll's
+    /// line of it, as its answer's `Server-Timing` said ([`LINE_ID_LEN`]: only until it's joined);
+    /// `sv` the preview's other service it went to, said by roll as it keeps the session (its `u`
+    /// then that service's path). The page's word, cleaned ([`clean`]), masked and joined to
+    /// roll's line of it where there is one ([`session_log`]).
     Res {
         t: u64,
         ms: u64,
         u: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        r: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sv: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         i: String,
         #[serde(default, skip_serializing_if = "is_zero16")]
@@ -858,8 +873,13 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
             Event::Req { .. } => *keep = false,
             // What the browser timed, as a kept recording may say it: a request made by the
             // moment, its URL reduced, its numbers within reason, its phases inside it.
-            Event::Res { t, ms, u, i, s, z, p } => {
+            Event::Res { t, ms, u, r, sv, i, s, z, p } => {
                 *ms = (*ms).min(RESOURCE_MS_MAX);
+                if r.len() != LINE_ID_LEN || !r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    r.clear();
+                }
+                // Only roll says which of the preview's services it went to.
+                sv.clear();
                 if !RESOURCE_KINDS.contains(&i.as_str()) {
                     *i = "other".into();
                 }
@@ -870,7 +890,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
                     *z = 0;
                 }
                 *p = p.and_then(|p| phases(p, *ms));
-                match resource_url(u, origin) {
+                match resource_url(u, origin, hosts) {
                     Some(c) if *t <= at => *u = c,
                     _ => *keep = false,
                 }
@@ -924,8 +944,10 @@ fn page_path(path: &str) -> String {
 
 /// A request's URL as a recording keeps it: its page's own origin's as its path ([`page_path`]),
 /// another host's as its origin (parsed: an `http:` or `https:` host, its name in ASCII, no user or
-/// password) and path; never a query or a fragment. `None` for anything else.
-fn resource_url(u: &str, origin: Option<&str>) -> Option<String> {
+/// password) and path; never a query or a fragment. A host that isn't one of the preview's own
+/// (`hosts`, its services' origins) has every segment of its path that looks like a credential
+/// masked ([`without_credentials`]). `None` for anything else.
+fn resource_url(u: &str, origin: Option<&str>, hosts: &[String]) -> Option<String> {
     if u.starts_with('/') && !u.starts_with("//") {
         return Some(page_path(u));
     }
@@ -937,8 +959,60 @@ fn resource_url(u: &str, origin: Option<&str>) -> Option<String> {
     if of.len() > ORIGIN_MAX {
         return None;
     }
-    let own = origin.and_then(|o| url::Url::parse(o).ok()).is_some_and(|o| o.origin().ascii_serialization() == of);
-    Some(if own { page_path(url.path()) } else { format!("{of}{}", page_path(url.path())) })
+    let same = |o: &str| url::Url::parse(o).ok().is_some_and(|o| o.origin().ascii_serialization() == of);
+    // The recorder's own mask, which parsing percent-encodes.
+    let path = page_path(&url.path().replace("%E2%80%A6", MASKED_SEGMENT));
+    Some(if origin.is_some_and(same) {
+        path
+    } else if hosts.iter().any(|h| same(h)) {
+        format!("{of}{path}")
+    } else {
+        format!("{of}{}", without_credentials(&path))
+    })
+}
+
+/// What a segment of another host's path that looks like a credential is kept as.
+const MASKED_SEGMENT: &str = "…";
+
+/// Another host's path with every segment that looks like a credential ([`credential_like`]) as
+/// `…`, the last one keeping its file extension (`….jpg`): an image CDN's signature
+/// (`/image/upload/s--SIG--/…`), a magic link's token (`/verify/<token>`). The recorder masks them
+/// the same way (`recorder.js`, `withoutCredentials`); this is the rule, since the upload is the
+/// page's word.
+pub fn without_credentials(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = segments.len() - 1;
+    let masked = segments.iter().enumerate().map(|(n, seg)| {
+        if credential_like(seg) {
+            return MASKED_SEGMENT.to_string();
+        }
+        if n == last
+            && let Some((stem, ext)) = seg.rsplit_once('.')
+            && (1..=8).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && credential_like(stem)
+        {
+            return format!("{MASKED_SEGMENT}.{ext}");
+        }
+        seg.to_string()
+    });
+    masked.collect::<Vec<_>>().join("/")
+}
+
+/// Whether a path's segment looks like a credential: 16 or more of `[A-Za-z0-9_-]` mixing letters
+/// and digits; anything with `--` in it; a JWT's shape (three parts of `[A-Za-z0-9_-]`, the first
+/// two 8 or more each); 12 or more hex digits; or 20 or more of base64's alphabet
+/// (`[A-Za-z0-9+=_-]`) that aren't a lowercase slug (upper and lower case, a digit, `+` or `=`).
+fn credential_like(seg: &str) -> bool {
+    let b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let has = |f: fn(&u8) -> bool| seg.as_bytes().iter().any(f);
+    let (digit, upper, lower) = (has(u8::is_ascii_digit), has(u8::is_ascii_uppercase), has(u8::is_ascii_lowercase));
+    let parts: Vec<&str> = seg.split('.').collect();
+    (seg.len() >= 16 && seg.bytes().all(b64url) && digit && (upper || lower))
+        || seg.contains("--")
+        || (parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(b64url)) && parts[0].len() >= 8 && parts[1].len() >= 8)
+        || (seg.len() >= 12 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (seg.len() >= 20 && seg.bytes().all(|b| b64url(b) || b == b'+' || b == b'=') && (digit || (upper && lower) || seg.contains(['+', '='])))
 }
 
 /// A request's phases inside its `ms`: each starts within it and ends by its end; none at all
@@ -1017,64 +1091,102 @@ pub fn summary(json: &str) -> (String, u64) {
     serde_json::from_str::<Summary>(json).map(|s| (s.path, s.at.saturating_sub(s.events.first().map_or(s.at, |e| e.t)))).unwrap_or_default()
 }
 
+/// What roll's proxy says of a kept session's requests ([`session_log`]).
+#[derive(Default)]
+pub struct Proxied {
+    /// Its visitor's own requests through roll (newest first, as the proxy kept them; their
+    /// paths masked as a note's are): placed on the recording's clock, joined where the browser
+    /// timed them too.
+    pub own: Vec<crate::RequestLine>,
+    /// The preview's other lines then (the same), each kept only where the page's browser names
+    /// it by its id: a request to a sibling service, which keeps no visit of its own.
+    pub named: Vec<crate::RequestLine>,
+    /// When roll got the upload (ms), which the page sent at its moment.
+    pub received: i64,
+    /// The service the page is of.
+    pub service: String,
+    /// The preview's services' origins (name, origin as a browser serializes it): a request to
+    /// another of them is that service's.
+    pub origins: Vec<(String, String)>,
+}
+
 /// What a kept session's timeline holds besides what its page heard: the requests roll's proxy
-/// answered its visitor (`lines`, newest first, their paths masked as a note's are), every one
-/// sent in the time it covers, each on the recording's clock at when it was sent (`received`:
-/// when roll got the upload, which the page sent at its moment): its network waterfall. Within
-/// [`LOG_REQUESTS`], [`LOG_BYTES`] and the recording's [`MAX`], the failed or slow ones first,
-/// then the newest. Its errors', console lines' and page changes' words are masked with `masks`
-/// (the preview's values, as its note's lines are). Without `masks` (they couldn't be read) none of
-/// them is kept: no line without its masks. Only ever a cleaned recording ([`clean`]).
-pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::RequestLine], received: i64) -> String {
+/// answered its visitor (`proxied`), every one sent in the time it covers, each on the
+/// recording's clock at when it was sent: its network waterfall. Each one the page's browser timed
+/// too is one row: roll's line with the browser's timing ([`join`]). Within [`LOG_REQUESTS`],
+/// [`LOG_BYTES`] and the recording's [`MAX`], the failed or slow ones first, then the newest; the
+/// browser's rows of the others stay as it timed them. Its errors', console lines', page changes'
+/// and requests' words are masked with `masks` (the preview's values, as its note's lines are).
+/// Without `masks` (they couldn't be read) none of them is kept: no line without its masks. Only
+/// ever a cleaned recording ([`clean`]).
+pub fn session_log(json: &str, masks: Option<&[String]>, proxied: &Proxied) -> String {
     let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
     let first = rec.events.first().map_or(rec.at, |e| e.t());
     let Some(masks) = masks else {
         rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Console { .. } | Event::Nav { .. } | Event::Res { .. }));
         return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
     };
+    let page = base_service(&proxied.service);
     for e in &mut rec.events {
         match e {
             Event::Error { m, .. } | Event::Console { m, .. } => *m = masked_line(m, masks),
             Event::Nav { path, .. } => *path = page_path(&code_control::ci::mask(path, masks)),
-            Event::Res { u, .. } => *u = masked_url(u, masks),
+            Event::Res { u, sv, .. } => {
+                // One of the preview's other services': its path, said as that service's.
+                if let Some((name, path)) = sibling(u, &proxied.origins) {
+                    *sv = if base_service(name) == page { String::new() } else { name.to_string() };
+                    *u = path;
+                }
+                *u = masked_url(u, masks);
+            }
             _ => {}
+        }
+    }
+    // Each of roll's lines, placed on the recording's clock where it was sent in the time it covers
+    // (its visitor's own only), with the browser's timing of it once joined.
+    let place = |l: &crate::RequestLine| {
+        let sent = l.at - l.ms as i64;
+        u64::try_from(rec.at as i64 - (proxied.received - sent)).ok().filter(|t| (first..=rec.at).contains(t))
+    };
+    let mut lines: Vec<Line> = proxied.own.iter().map(|l| Line { l, t: place(l), res: None }).chain(proxied.named.iter().map(|l| Line { l, t: None, res: None })).collect();
+    let (timed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut rec.events).into_iter().partition(|e| matches!(e, Event::Res { .. }));
+    rec.events = rest;
+    let mut apart = Vec::new();
+    for r in timed {
+        match join(&r, &lines, &page) {
+            Some(n) => lines[n].res = Some(r),
+            None => apart.push(r),
         }
     }
     let mut budget = LOG_BYTES.min(MAX.saturating_sub(json.len()));
     let mut added = Vec::new();
-    let (bad, fine): (Vec<_>, Vec<_>) = lines.iter().partition(|l| worth_a_line(l));
-    for l in bad.into_iter().chain(fine) {
-        if added.len() == LOG_REQUESTS {
-            break;
+    let mut full = false;
+    let (bad, fine): (Vec<_>, Vec<_>) = lines.into_iter().partition(|x| worth_a_line(x.l));
+    for Line { l, t, res } in bad.into_iter().chain(fine) {
+        let Some(t) = t.or(res.as_ref().map(Event::t)) else { continue };
+        let sv = if base_service(&l.service) == page { String::new() } else { l.service.clone() };
+        let mut e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms, sv, i: String::new(), z: 0, p: None };
+        if let (Some(Event::Res { t, ms, i, z, p, .. }), Event::Req { t: rt, ms: rms, i: ri, z: rz, p: rp, .. }) = (&res, &mut e) {
+            (*rt, *rms, *ri, *rz, *rp) = (*t, *ms, i.clone(), *z, *p);
         }
-        let sent = l.at - l.ms as i64;
-        let Some(t) = u64::try_from(rec.at as i64 - (received - sent)).ok().filter(|t| (first..=rec.at).contains(t)) else { continue };
-        let e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms, i: String::new(), z: 0, p: None };
         let n = serde_json::to_string(&e).map_or(usize::MAX, |s| s.len() + 1);
-        if n > budget {
-            break;
+        full = full || added.len() == LOG_REQUESTS || n > budget;
+        if full {
+            // Past roll's caps: the browser's row of it, as it timed it.
+            apart.extend(res);
+            continue;
         }
         budget -= n;
         added.push(e);
     }
-    // The browser's own timing of each of roll's lines, so a request shows once; the rest (other
-    // hosts', and its own roll has no line of) beside them.
-    let (timed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut rec.events).into_iter().partition(|e| matches!(e, Event::Res { .. }));
-    rec.events = rest;
-    let mut joined = vec![false; added.len()];
-    let mut apart = Vec::new();
-    for r in timed {
-        match join(&r, &added, &joined) {
-            Some(n) => {
-                joined[n] = true;
-                if let (Event::Res { t, ms, i, z, p, .. }, Event::Req { t: rt, ms: rms, i: ri, z: rz, p: rp, .. }) = (r, &mut added[n]) {
-                    (*rt, *rms, *ri, *rz, *rp) = (t, ms, i, z, p);
-                }
-            }
-            None => apart.push(r),
+    // The browser's rows roll has no line of (other hosts', its own roll's other node served),
+    // with nothing of roll's id left.
+    for mut r in apart {
+        if let Event::Res { r: id, .. } = &mut r {
+            id.clear();
         }
+        added.push(r);
     }
-    added.extend(apart);
     // In time with the rest, after what happened at the same moment.
     added.sort_by_key(Event::t);
     let mut events = Vec::with_capacity(rec.events.len() + added.len());
@@ -1090,29 +1202,50 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
     serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
 }
 
-/// Which of roll's lines (`reqs`, none `joined` yet) a request the browser timed (`r`) is: one of
-/// its page's own origin's with the same path, a method it could have been made with (a
-/// `fetch`, an XHR or a beacon any; whatever else made it, a `GET`), and times overlapping (within
-/// [`JOIN_SLACK_MS`]); the nearest in time.
-fn join(r: &Event, reqs: &[Event], joined: &[bool]) -> Option<usize> {
-    let Event::Res { t, ms, u, i, .. } = r else { return None };
+/// One of roll's lines as a session's timeline places it: when it was sent on the recording's
+/// clock (none where it isn't placed by time: outside the replay, or another visit's), and the
+/// browser's timing of it once joined.
+struct Line<'a> {
+    l: &'a crate::RequestLine,
+    t: Option<u64>,
+    res: Option<Event>,
+}
+
+/// A service by its name, not the push it's pinned to (`web@<rev>`: skew protection's).
+fn base_service(s: &str) -> &str {
+    s.split_once('@').map_or(s, |(name, _)| name)
+}
+
+/// The preview's service (`origins`) a request to another origin (`u`, a cleaned URL) went to, and
+/// its path there.
+fn sibling<'a>(u: &str, origins: &'a [(String, String)]) -> Option<(&'a str, String)> {
+    let at = u.find("://").map(|s| u[s + 3..].find('/').map_or(u.len(), |n| s + 3 + n))?;
+    origins.iter().find(|(_, o)| *o == u[..at]).map(|(name, _)| (name.as_str(), page_path(&u[at..])))
+}
+
+/// Which of roll's lines (none joined yet) a request the browser timed (`r`) is. The one its
+/// answer's `Server-Timing` named (`r`'s id), whatever their times. Without an id (an older
+/// recorder's, a browser that didn't say), one placed by time: the same service (the page's own,
+/// or the sibling `r` went to) and path, a method it could have been made with (a `fetch`, an XHR
+/// or a beacon any; whatever else made it, a `GET`), and times overlapping (within
+/// [`JOIN_SLACK_MS`]); the nearest in time. An id roll has no line of joins nothing.
+fn join(r: &Event, lines: &[Line], page: &str) -> Option<usize> {
+    let Event::Res { t, ms, u, r: id, sv, i, .. } = r else { return None };
+    let open = lines.iter().enumerate().filter(|(_, x)| x.res.is_none());
+    if !id.is_empty() {
+        return open.filter(|(_, x)| x.l.id.as_deref() == Some(id.as_str())).map(|(n, _)| n).next();
+    }
     if !u.starts_with('/') {
         return None;
     }
+    let service = if sv.is_empty() { page } else { base_service(sv) };
     let any = matches!(i.as_str(), "fetch" | "xmlhttprequest" | "beacon" | "other");
-    reqs.iter()
-        .enumerate()
-        .filter(|(n, _)| !joined[*n])
-        .filter_map(|(n, q)| match q {
-            Event::Req { t: qt, ms: qms, method, path, .. }
-                if page_path(path) == *u && (any || method == "GET") && *qt <= t + ms + JOIN_SLACK_MS && *t <= qt + qms + JOIN_SLACK_MS =>
-            {
-                Some((n, qt.abs_diff(*t)))
-            }
-            _ => None,
-        })
-        .min_by_key(|(_, d)| *d)
-        .map(|(n, _)| n)
+    open.filter_map(|(n, x)| {
+        let qt = x.t?;
+        (base_service(&x.l.service) == service && page_path(&x.l.path) == *u && (any || x.l.method == "GET") && qt <= t + ms + JOIN_SLACK_MS && *t <= qt + x.l.ms + JOIN_SLACK_MS).then_some((n, qt.abs_diff(*t)))
+    })
+    .min_by_key(|(_, d)| *d)
+    .map(|(n, _)| n)
 }
 
 /// A request's URL kept with the preview's values masked in it (`masks`), as a page's path is: its
@@ -1414,7 +1547,7 @@ mod tests {
         assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("http://fonts.example") && !style.contains("__roll"), "{style}");
         let masks = ["sk_live_123".to_string()];
         let note: serde_json::Value = serde_json::from_str(&super::for_note(&out, Some(&masks))).unwrap();
-        let session: serde_json::Value = serde_json::from_str(&super::session_log(&out, Some(&masks), &[], 0)).unwrap();
+        let session: serde_json::Value = serde_json::from_str(&super::session_log(&out, Some(&masks), &Default::default())).unwrap();
         for kept in [&note, &session] {
             assert_eq!((&kept["fonts"], &kept["pictures"]), (&v["fonts"], &v["pictures"]), "{kept}");
             assert!(!kept.to_string().contains("sk_live_123"), "{kept}");
@@ -1643,7 +1776,7 @@ mod tests {
             { "k": "console", "t": 20, "l": "error", "m": line },
         ] });
         let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
-        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(std::slice::from_ref(&jwt)), &[], 0)).unwrap();
+        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(std::slice::from_ref(&jwt)), &Default::default())).unwrap();
         let lines: Vec<&str> = kept["events"].as_array().unwrap().iter().filter_map(|e| e["m"].as_str()).collect();
         assert_eq!(lines.len(), 2, "{kept}");
         for m in lines {
@@ -1697,13 +1830,13 @@ mod tests {
         }
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": events });
         let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
-        let log = super::log_summary(&super::session_log(&json, Some(&["sk_live_42".to_string()]), &[], 0));
+        let log = super::log_summary(&super::session_log(&json, Some(&["sk_live_42".to_string()]), &Default::default()));
         let bytes: usize = log.console_lines.iter().map(String::len).sum();
         assert!(bytes <= super::SUMMARY_CONSOLE_BYTES && log.console_lines.len() < super::LOG_CONSOLE, "within its bytes: {} lines, {bytes} bytes", log.console_lines.len());
         assert_eq!(log.console_lines.last().map(String::as_str), Some("token *** expired"), "the newest kept, masked, once");
         assert!(log.console_lines.iter().all(|l| !l.contains("sk_live_42")) && log.console_lines.iter().filter(|l| l.starts_with("token")).count() == 1, "{:?}", log.console_lines);
         assert!(log.console_lines.iter().any(|l| l.starts_with(&format!("line {} ", super::LOG_CONSOLE - 3))) && !log.console_lines.iter().any(|l| l.starts_with("line 0 ")), "the oldest go first");
-        assert!(super::log_summary(&super::session_log(&json, None, &[], 0)).console_lines.is_empty(), "none without its masks");
+        assert!(super::log_summary(&super::session_log(&json, None, &Default::default())).console_lines.is_empty(), "none without its masks");
     }
 
     /// What a page's browser timed is untrusted: a kept recording has each request's URL reduced
@@ -1748,9 +1881,9 @@ mod tests {
         assert!(!json.contains("hunter2") && !json.contains("token") && !json.contains("v=1"), "{json}");
 
         // Kept as a session's: masked with the preview's values; without them, none.
-        let kept = super::session_log(&json, Some(&["sk_live_9".to_string()]), &[], 0);
+        let kept = super::session_log(&json, Some(&["sk_live_9".to_string()]), &Default::default());
         assert!(kept.contains(r#""u":"/api/items/***""#) && kept.contains(r#""u":"https://cdn.example.com:8443/lib/***.js""#), "{kept}");
-        assert!(!super::session_log(&json, None, &[], 0).contains(r#""k":"res""#));
+        assert!(!super::session_log(&json, None, &Default::default()).contains(r#""k":"res""#));
     }
 
     /// A request roll's proxy answered and its page's browser timed shows once: roll's line with
@@ -1766,8 +1899,8 @@ mod tests {
         ] });
         let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
         // Both sent 600 ms before the upload came, at 400 on the recording's clock.
-        let line = |method: &str, path: &str| crate::RequestLine { at: 9_500, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 100, trace: None };
-        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(&[][..]), &[line("GET", "/api/items"), line("POST", "/api/pay")], 10_000)).unwrap();
+        let line = |method: &str, path: &str| crate::RequestLine { at: 9_500, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 100, trace: None, id: None };
+        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(&[][..]), &super::Proxied { own: vec![line("GET", "/api/items"), line("POST", "/api/pay")], received: 10_000, service: "web".into(), ..Default::default() })).unwrap();
         let of = |k: &str| kept["events"].as_array().unwrap().iter().filter(|e| e["k"] == k).cloned().collect::<Vec<_>>();
         let reqs = of("req");
         assert_eq!(reqs.len(), 2, "{kept}");
@@ -1776,5 +1909,78 @@ mod tests {
         assert_eq!(items["p"][4], serde_json::json!([20, 80]), "{items}");
         let res: Vec<String> = of("res").iter().map(|r| r["u"].as_str().unwrap().to_string()).collect();
         assert_eq!(res, ["/api/pay", "https://cdn.test/api/items"], "a GET isn't roll's POST, another host's isn't roll's");
+    }
+
+    /// A request the browser names by its line's id (its answer's `Server-Timing`) joins that line
+    /// whatever their times: a phone's slow upload puts roll's lines far out, and a neighbour of
+    /// the same path that times would pick never takes its place. A request to the preview's other
+    /// service joins that service's line (which has no visit of its own) and shows as that
+    /// service's; one of the preview's other lines the page doesn't name isn't kept, nor an id
+    /// roll has no line of.
+    #[test]
+    fn a_request_named_by_its_line_id_joins_it_whatever_the_time() {
+        let (ok, failed, api, unknown) = ("0123456789abcdef", "fedcba9876543210", "00112233445566aa", "aaaaaaaaaaaaaaaa");
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] },
+            { "k": "res", "t": 300, "ms": 60, "u": "/api/items", "i": "fetch", "r": failed },
+            { "k": "res", "t": 700, "ms": 50, "u": "/api/items", "i": "fetch", "r": ok },
+            { "k": "res", "t": 800, "ms": 40, "u": "https://api-pr1.preview.test/v1/me", "i": "fetch", "r": api, "p": [[0, 0], [0, 0], [0, 0], [0, 0], [5, 25], [30, 10]] },
+            { "k": "res", "t": 850, "ms": 10, "u": "/api/other", "i": "fetch", "r": unknown },
+        ] });
+        let json = super::clean(rec.to_string().as_bytes(), Some("https://web-pr1.preview.test"), &["https://api-pr1.preview.test".to_string()], false).unwrap();
+        let line = |id: &str, service: &str, path: &str, status: u16, at: i64| crate::RequestLine { at, service: service.into(), method: "GET".into(), path: path.into(), status, ms: 50, trace: None, id: Some(id.into()) };
+        // The upload's trip puts roll's clock out: by time, the 500 (sent at 8,650) would sit at
+        // 750, beside the 200's browser timing, and the 200 (sent at 8,250) at 350, beside the 500's.
+        let proxied = super::Proxied {
+            own: vec![line(ok, "web", "/api/items", 200, 8_300), line(failed, "web", "/api/items", 500, 8_700)],
+            named: vec![line(api, "api", "/v1/me", 401, 8_900), line("1111111111111111", "api", "/v1/admin", 200, 8_950)],
+            received: 8_900,
+            service: "web".into(),
+            origins: vec![("web".into(), "https://web-pr1.preview.test".into()), ("api".into(), "https://api-pr1.preview.test".into())],
+        };
+        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(&[][..]), &proxied)).unwrap();
+        let of = |k: &str| kept["events"].as_array().unwrap().iter().filter(|e| e["k"] == k).cloned().collect::<Vec<_>>();
+        let reqs: Vec<_> = of("req").iter().map(|r| (r["t"].as_u64().unwrap(), r["status"].as_u64().unwrap(), r["path"].as_str().unwrap().to_string(), r["sv"].as_str().unwrap_or("").to_string())).collect();
+        assert_eq!(reqs, [(300, 500, "/api/items".to_string(), String::new()), (700, 200, "/api/items".into(), String::new()), (800, 401, "/v1/me".into(), "api".into())], "{kept}");
+        assert_eq!(of("req")[2]["p"][4], serde_json::json!([5, 25]), "the sibling's phases, its Timing-Allow-Origin read");
+        let res = of("res");
+        assert_eq!(res.len(), 1, "{kept}");
+        assert_eq!((&res[0]["u"], res[0].get("r")), (&"/api/other".into(), None), "an id roll has no line of joins nothing, and isn't kept");
+        assert!(!kept.to_string().contains("/v1/admin"), "a line the page doesn't name isn't its: {kept}");
+    }
+
+    /// Another host's path is kept with every segment that looks like a credential as `…` (an
+    /// image CDN's signature, a magic link's token, a long hex or base64 id), the last one's
+    /// extension kept; the preview's own hosts' paths, and words and slugs, stay as they were.
+    #[test]
+    fn another_hosts_credential_looking_segments_are_masked() {
+        let res = |t: u64, u: &str| serde_json::json!({ "k": "res", "t": t, "ms": 10, "u": u, "i": "img" });
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.SflKxwRJSMeKKF2QT4fwpM";
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] },
+            res(1, "https://res.cloudinary.com/acct/image/upload/s--SIG--/private/user-123.jpg"),
+            res(2, &format!("https://auth.example/verify/{jwt}")),
+            res(3, "https://cdn.example/u/9f86d081884c7d65/avatar/a1B2c3D4e5F6g7H8i9J0.png"),
+            res(4, "https://cdn.example/files/QUJDREVGR0hJSktMTU5PUFFSUw==/getting-started-with-react/v2"),
+            res(5, "https://cdn.example/a/…/rest"),
+            res(6, "https://api.app.test/v1/9f86d081884c7d65/items"),
+            res(7, "/own/9f86d081884c7d65"),
+        ] });
+        let json = super::clean(rec.to_string().as_bytes(), Some("https://app.test"), &["https://api.app.test".to_string()], false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let kept: Vec<&str> = v["events"].as_array().unwrap().iter().filter(|e| e["k"] == "res").map(|e| e["u"].as_str().unwrap()).collect();
+        assert_eq!(
+            kept,
+            [
+                "https://res.cloudinary.com/acct/image/upload/…/private/user-123.jpg",
+                "https://auth.example/verify/…",
+                "https://cdn.example/u/…/avatar/….png",
+                "https://cdn.example/files/…/getting-started-with-react/v2",
+                "https://cdn.example/a/…/rest",
+                "https://api.app.test/v1/9f86d081884c7d65/items",
+                "/own/9f86d081884c7d65",
+            ],
+            "{json}"
+        );
     }
 }

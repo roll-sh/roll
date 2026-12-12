@@ -66,13 +66,13 @@ impl Engine {
     /// `visitor`: their visit, counted as a note's uploads are), only while
     /// [`Engine::session_days`] says so, read and cleaned as a note's
     /// ([`crate::recording::clean`]) and kept sealed within the caps. Its timeline: the page's
-    /// errors, console lines and page changes in it, and the visitor's own requests through roll
-    /// (`lines`, newest first, as the proxy kept them; `received`: when the page sent it, ms), each
-    /// a note's request line ([`crate::notes::request_line`]) with its path masked as a note's
-    /// is; the page's words masked too, and none of it kept when the masks can't be read
-    /// ([`crate::recording::session_log`]). Its id, or `None` where none is kept.
+    /// errors, console lines and page changes in it, and the requests roll's proxy answered
+    /// (`proxied`: the visitor's own, the preview's others the page names by id, and when the page
+    /// sent it), each a note's request line ([`crate::notes::request_line`]) with its path masked
+    /// as a note's is; the page's words masked too, and none of it kept when the masks can't be
+    /// read ([`crate::recording::session_log`]). Its id, or `None` where none is kept.
     #[allow(clippy::too_many_arguments)]
-    pub async fn keep_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, lines: Vec<crate::RequestLine>, received: i64) -> Result<Option<String>> {
+    pub async fn keep_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, mut proxied: crate::recording::Proxied) -> Result<Option<String>> {
         let r = self.store.row(id)?;
         if self.session_days(&r)?.is_none() {
             return Ok(None);
@@ -83,22 +83,26 @@ impl Engine {
         let handle = self.store.visit_handle(id, user)?;
         let canvas = self.store.settings(&r.project_id)?.replay_canvas;
         let masks = self.masks(id).await.ok();
-        let lines: Vec<crate::RequestLine> = match &masks {
-            Some(m) => lines
-                .into_iter()
-                .map(crate::notes::request_line)
-                .map(|mut l| {
-                    l.path = code_control::ci::mask(&l.path, m);
-                    l.trace = None;
-                    l
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        for lines in [&mut proxied.own, &mut proxied.named] {
+            *lines = match &masks {
+                Some(m) => std::mem::take(lines)
+                    .into_iter()
+                    .map(crate::notes::request_line)
+                    .map(|mut l| {
+                        l.path = code_control::ci::mask(&l.path, m);
+                        l.trace = None;
+                        l
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+        }
+        proxied.service = service.to_string();
+        proxied.origins = self.store.services(id)?.into_iter().filter_map(|s| Some((s.name, url::Url::parse(&s.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?.origin().ascii_serialization()))).collect();
         let (store, id, service, user, why) = (self.store.clone(), id.to_string(), service.to_string(), user.to_string(), why.to_string());
         let kept = tokio::task::spawn_blocking(move || {
             let json = crate::recording::clean(&bytes, Some(&origin), &hosts, canvas).map_err(Error::BadRequest)?;
-            let json = crate::recording::session_log(&json, masks.as_deref(), &lines, received);
+            let json = crate::recording::session_log(&json, masks.as_deref(), &proxied);
             let (path, ms) = crate::recording::summary(&json);
             let log = crate::recording::log_summary(&json);
             let why = crate::recording::reasons(&why);

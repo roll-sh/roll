@@ -1070,7 +1070,10 @@ impl Runtime {
     /// [`crate::recording::MAX`], kept sealed when the project keeps sessions
     /// ([`crate::Engine::keep_session`]), with this visitor's own requests through roll in the
     /// last [`crate::notes::NOTE_REQUESTS_MS`] for its timeline (the lines this node kept, as
-    /// `/__roll/requests` reads them). `{session}`, or `{}` where nothing is kept.
+    /// `/__roll/requests` reads them), and the preview's other lines then only for a request the
+    /// page's browser names by its id (its `Server-Timing`, which only the browser that got the
+    /// answer has: a sibling service's, which has no visit of its own). `{session}`, or `{}` where
+    /// nothing is kept.
     async fn own_session(&self, preview: &str, service: &str, user: &str, visitor: Option<&OwnVisit>, req: Request) -> Response {
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
@@ -1078,13 +1081,21 @@ impl Runtime {
             return (StatusCode::FORBIDDEN, "sessions come from the preview's own pages").into_response();
         }
         let Some(OwnVisit(visitor)) = visitor else { return no_visit() };
+        // When the page sent it, as near as roll can say: before its body's trip.
+        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
         let why = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "why").map(|(_, v)| percent_decode(v)).unwrap_or_default();
         let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::recording::MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a session is 2 MiB at most").into_response() };
         let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
-        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
-        let lines = self.own_lines(preview, &OwnVisit(visitor.clone()), now - crate::notes::NOTE_REQUESTS_MS);
+        let since = now - crate::notes::NOTE_REQUESTS_MS;
+        let me = OwnVisit(visitor.clone());
+        let (lines, others) = self.requests.lock().get(preview).map_or_else(Default::default, |k| {
+            k.iter().rev().filter(|(l, _)| l.at >= since).fold((Vec::new(), Vec::new()), |(mut mine, mut others), (l, who)| {
+                if who.as_ref() == Some(&me) { mine.push(l.clone()) } else { others.push(l.clone()) }
+                (mine, others)
+            })
+        });
         let headers = [(header::CACHE_CONTROL, "no-store")];
-        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec(), lines, now).await {
+        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec(), crate::recording::Proxied { own: lines, named: others, received: now, ..Default::default() }).await {
             Ok(Some(id)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "session": id }))).into_response(),
             Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
             Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
@@ -1444,6 +1455,14 @@ impl Runtime {
             .collect()
     }
 
+    /// The origins of the preview's services, each once, in order.
+    fn service_origins(&self, preview: &str) -> Vec<String> {
+        let mut own: Vec<String> = self.store.services(preview).unwrap_or_default().into_iter().filter_map(|s| origin_of(&s.url)).collect();
+        own.sort();
+        own.dedup();
+        own
+    }
+
     /// roll's answer to a CORS preflight (`OPTIONS` with `Access-Control-Request-Method`) whose
     /// `Origin` is one of the preview's own hosts: that origin, with credentials (the request it
     /// clears brings the visitor's cookie for this host), for the method and headers it asked.
@@ -1712,7 +1731,7 @@ impl Runtime {
             Ok(w) => w,
             Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
         };
-        let resp = self.proxy_to(preview, service, req, feedback).await;
+        let mut resp = self.proxy_to(preview, service, req, feedback).await;
         // Not after its services went (removed, or moved to another node meanwhile).
         if !self.live.lock().keys().any(|(p, _)| p == preview) {
             return resp;
@@ -1722,7 +1741,9 @@ impl Runtime {
         {
             warn!(preview, error = %e, "previews: keeping a write to replay");
         }
-        let line = crate::RequestLine { at: self.store.now_ms().unwrap_or(0), service: service.into(), method, path, status: resp.status().as_u16(), ms: started.elapsed().as_millis() as u64, trace };
+        let id = hex::encode(roll_crypto::random_array::<8>());
+        timed_by_roll(resp.headers_mut(), &id, &self.service_origins(preview));
+        let line = crate::RequestLine { at: self.store.now_ms().unwrap_or(0), service: service.into(), method, path, status: resp.status().as_u16(), ms: started.elapsed().as_millis() as u64, trace, id: Some(id) };
         let mut all = self.requests.lock();
         let kept = all.entry(preview.to_string()).or_default();
         kept.push_back((line, visitor));
@@ -4262,11 +4283,27 @@ fn fork_policy(rt: &Runtime, preview: &str) -> Option<HeaderValue> {
     if rt.store.row(preview).ok()?.trusted {
         return None;
     }
-    let mut own: Vec<String> = rt.store.services(preview).ok()?.into_iter().filter_map(|s| origin_of(&s.url)).collect();
-    own.sort();
-    own.dedup();
-    let own = own.join(" ");
+    let own = rt.service_origins(preview).join(" ");
     HeaderValue::from_str(&format!("default-src 'self' {own} 'unsafe-inline' 'unsafe-eval' data: blob:; form-action 'self' {own}; base-uri 'self'")).ok()
+}
+
+/// roll's word on an answer its proxy served on a preview's own host (docs/previews.md, "One row a
+/// request"): `Server-Timing: roll;desc="<id>"`, the id of the request's line ([`RequestLine::id`],
+/// random), so the page's browser can say which line its timing of the request is; and
+/// `Timing-Allow-Origin` naming the preview's own hosts (`own`, never `*`), so a page on one of
+/// them reads that and the phases of its requests to the others. Both appended: an app's own
+/// `Server-Timing` and `Timing-Allow-Origin` stay as it sent them.
+///
+/// [`RequestLine::id`]: crate::RequestLine::id
+fn timed_by_roll(headers: &mut axum::http::HeaderMap, id: &str, own: &[String]) {
+    if let Ok(v) = HeaderValue::from_str(&format!("roll;desc=\"{id}\"")) {
+        headers.append(HeaderName::from_static("server-timing"), v);
+    }
+    if !own.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&own.join(", "))
+    {
+        headers.append(HeaderName::from_static("timing-allow-origin"), v);
+    }
 }
 
 /// A URL's scheme and host (and port), when it's a plain one.
@@ -4567,6 +4604,74 @@ mod tests {
         }
         async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>) -> anyhow::Result<code_preview::runner::RunOutput> {
             anyhow::bail!("not in this test")
+        }
+    }
+
+    /// An answer roll's proxy served on a preview's host names its request line's id in a
+    /// `Server-Timing` appended after the app's own, and lets the preview's own hosts (and only
+    /// them, never `*`) read its timing; an answer that isn't the proxy's has neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_proxy_names_its_line_in_server_timing_for_the_previews_own_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let new = |key: &str, number: i64| crate::store::New {
+            project_id: "prj_1".into(),
+            key: key.into(),
+            project_name: "shop".into(),
+            repo: "acme/web".into(),
+            change_id: Some(format!("chg_{number}")),
+            branch: None,
+            number: Some(number),
+            title: "t".into(),
+            github_pr: Some(number),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let (row, _) = store.create(&new("pr1", 1)).unwrap();
+        let (other, _) = store.create(&new("pr2", 2)).unwrap();
+        for (id, service) in [(&row.id, "web"), (&row.id, "api"), (&other.id, "web")] {
+            store.want_service(id, service, "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        }
+        let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nServer-Timing: db;dur=5\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                });
+            }
+        });
+        rt.pretend_running(&row.id, "web", up);
+        let app = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt.clone(), route));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let token = rt.store.access(&row.id).unwrap().unwrap().token;
+        let get = |host: &str, cookie: String| {
+            let head = format!("GET /hello HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n");
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(head.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                out.to_ascii_lowercase()
+            }
+        };
+        let out = get("web-pr1-shop.preview.test", format!("roll_access_{}={token}", row.id)).await;
+        assert!(out.starts_with("http/1.1 200") && out.contains("server-timing: db;dur=5\r\n"), "the app's own, as it sent it: {out}");
+        let id = rt.requests.lock()[&row.id].back().and_then(|(l, _)| l.id.clone()).unwrap();
+        assert!(out.contains(&format!("server-timing: roll;desc=\"{id}\"\r\n")), "{out}");
+        let allowed: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("timing-allow-origin: ")).collect();
+        assert_eq!(allowed, ["http://api-pr1-shop.preview.test, http://web-pr1-shop.preview.test"], "the preview's own hosts only: {out}");
+        // Not the proxy's answers: roll's gate's, and another host's.
+        for out in [get("web-pr1-shop.preview.test", String::new()).await, get("roll.test", String::new()).await] {
+            assert!(!out.contains("server-timing") && !out.contains("timing-allow-origin"), "{out}");
         }
     }
 

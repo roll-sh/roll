@@ -1088,7 +1088,7 @@ mod tests {
             .unwrap();
         let (ada, bob) = ("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb");
         let now = p.store.now_ms().unwrap();
-        let line = |ago: i64, path: &str, status: u16, ms: u64| crate::RequestLine { at: now - ago, service: "web".into(), method: "POST".into(), path: path.into(), status, ms, trace: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()) };
+        let line = |ago: i64, path: &str, status: u16, ms: u64| crate::RequestLine { at: now - ago, service: "web".into(), method: "POST".into(), path: path.into(), status, ms, trace: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()), id: None };
         // The session covers the last 4 s: one from before it, 250 quick ones with long paths (more
         // than a session's bytes hold), 10 failed ones among them, a slow one, and Bob's.
         p.rt.log_request(&p.id, line(10_000, "/api/before", 500, 15), ada);
@@ -1173,8 +1173,8 @@ mod tests {
         // A summary as roll makes it from a page's recording and Ada's requests (`(sent ms ago, status)`).
         let rec = |events: serde_json::Value, requests: &[(i64, u16)]| {
             let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, &[], false).unwrap();
-            let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None }).collect();
-            crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &lines, 0))
+            let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None, id: None }).collect();
+            crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &crate::recording::Proxied { own: lines, service: "web".into(), ..Default::default() }))
         };
         let snap = serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] });
         // On /checkout, a 404, clicked #pay, then an error.
