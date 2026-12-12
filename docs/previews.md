@@ -4135,7 +4135,11 @@ service's: "Notes on every preview", below).
       again every 0.5 s until it's `ready` (within the flows' time: past it, the run is `late`),
       then the browser joins that view's instance on the service's holder (`ShotOptions.view`),
       never the live one. A view is shut in whatever the environment's egress, takes no traffic
-      but its own and has the environment's `untrusted` (a fork's preview runs no flows anyway).
+      but its own and has the environment's `untrusted` (a fork's preview runs no flows anyway). A link
+      it has no copy of (a Redis or a bucket previews doesn't branch) gets no relay on the view's
+      network (roll apps' `unreached`, #2544), as `<service>@flows` reaches nothing it wasn't given
+      copies of: the activity names those variables ("web's view on the copies reaches none of
+      CACHE_URL (no copy of theirs), …"), so a flow that failed calling one says why.
       It's deleted with the copies after the run, whatever happened: the run failed, or the flows'
       time ran out. One a crash left goes by its name, as the copies do: before a run makes
       `flows-<n>`, and every `flows-<n>` of the preview's services with its leftover copies. Each

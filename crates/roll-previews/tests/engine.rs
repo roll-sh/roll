@@ -4064,6 +4064,8 @@ async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
     // Its services are roll apps', which runs views: nothing of roll's runtime.
     e.apps.runtime.store(false, Ordering::SeqCst);
     e.apps.has_views.store(true, Ordering::SeqCst);
+    // A link it has no copy of (a Redis previews doesn't branch) roll apps leaves out of the view.
+    *e.apps.views_unreached.lock() = vec!["CACHE_URL".into()];
     e.code.edit("chg_vw", |c| c.head = "cs_vw2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_vw2")).await;
     let web = e.engine.store.services(&id).unwrap()[0].name.clone();
@@ -4076,6 +4078,8 @@ async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
     assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "the order never reached what the preview serves");
     let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert!(run.on_copy && run.own_data.is_none(), "{run:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.contains(&format!("{web}'s view on the copies reaches none of CACHE_URL (no copy of theirs), so a page's call through them failed there, as on main's")), "{said:?}");
     assert!(e.apps.views_live.lock().is_empty(), "the views are gone: {:?}", e.apps.views_live.lock());
     assert_eq!(e.apps.views_deleted.lock().iter().filter(|(p, ..)| *p == id).count(), 1);
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
