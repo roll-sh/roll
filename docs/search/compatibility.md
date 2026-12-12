@@ -97,9 +97,13 @@ Elasticsearch 9.5.5 authorizes them (checked with federation on):
   `create_dataset`, `read_dataset_metadata`, `delete_dataset`, `manage_dataset`, `manage` and
   `all` grant them, and a put also needs the cluster's
   `cluster:admin/esql/dataset/authorize_datasource` (`manage`).
-- A wildcard, or naming none, reaches only the caller's datasets.
+- A wildcard, or naming none, reaches only the caller's datasets. Their names are read only
+  from the path, exactly as security checks them, never from a `?name=` query parameter.
 
-Before this, a role with only `monitor` could make and delete both.
+Before this, a role with only `monitor` could make and delete both. A data source stores no secret
+value today: a put with one gets Elasticsearch's 503, because cluster-state encryption is missing.
+Once roll has that encryption, `GET _query/data_source` must answer secret values masked, as
+Elasticsearch's does.
 
 *Clients* (2026-12-05, against search-dev, each run from its own image; the clients' scenarios
 plus an index template, bulk, search with an aggregation, and an ES|QL query):

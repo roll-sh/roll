@@ -259,15 +259,15 @@ fn public(v: &Value) -> Value {
     Value::Obj(m)
 }
 
-/// `GET` over `{name}` (a comma-separated list of names and wildcards): every name must exist,
-/// a wildcard may match nothing.
+/// `GET` over `names` (`{name}`, a comma-separated list of names and wildcards; `None`: all):
+/// every name must exist, a wildcard may match nothing.
 /// `visible`: whether a wildcard (or naming none) reaches a name; a concrete name was
 /// authorized before the handler.
-fn get(ctx: &Ctx, family: &str, what: &str, key: &str, visible: impl Fn(&str) -> bool) -> EsResult<Reply> {
+fn get(ctx: &Ctx, family: &str, what: &str, key: &str, names: Option<Vec<String>>, visible: impl Fn(&str) -> bool) -> EsResult<Reply> {
     let st = ctx.state();
     let all = hash_ordered(&st, family);
     let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let out: Vec<Value> = match ctx.list_param("name").filter(|n| !n.is_empty()) {
+    let out: Vec<Value> = match names.filter(|n| !n.is_empty()) {
         None => all.iter().filter(|v| visible(&name_of(v))).map(|v| public(v)).collect(),
         Some(names) => {
             if let Some(missing) = names.iter().find(|n| !n.contains('*') && !all.iter().any(|v| name_of(v) == **n)) {
@@ -332,7 +332,8 @@ pub async fn put_data_source(ctx: &Ctx<'_>) -> EsResult<Reply> {
 }
 
 pub fn get_data_source(ctx: &Ctx) -> EsResult<Reply> {
-    get(ctx, DATA_SOURCES, "data source", "data_sources", |_| true)
+    // Cluster-wide: the action is checked on no name, so the names may come from the query too.
+    get(ctx, DATA_SOURCES, "data source", "data_sources", ctx.list_param("name"), |_| true)
 }
 
 /// `DELETE _query/data_source/{name}`: refused while a dataset still uses it.
@@ -513,7 +514,15 @@ pub async fn put_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
 /// `GET _query/dataset[/{name}]`: naming none, or a wildcard, lists only the datasets the caller
 /// may read, as Elasticsearch narrows them.
 pub fn get_dataset(ctx: &Ctx) -> EsResult<Reply> {
-    get(ctx, DATASETS, "dataset", "datasets", caller_may(ctx))
+    get(ctx, DATASETS, "dataset", "datasets", Some(dataset_names(ctx)), caller_may(ctx))
+}
+
+/// The dataset names a request names, read exactly as security authorized them
+/// ([`crate::xpack::esql::view_expressions`]: the path's `{name}`, split but not trimmed, `*`
+/// when it names none): never from the query string or trimmed, which would serve a name
+/// security never checked (`GET _query/dataset?name=other`).
+fn dataset_names(ctx: &Ctx) -> Vec<String> {
+    crate::xpack::esql::view_expressions(ctx)
 }
 
 /// Whether the caller may act on a dataset of that name with the request's action.
@@ -525,7 +534,7 @@ fn caller_may(ctx: &Ctx) -> impl Fn(&str) -> bool + use<> {
 /// `DELETE _query/dataset/{name}`: names and wildcards (a wildcard may match nothing, and only
 /// reaches the datasets the caller may delete).
 pub async fn delete_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    let names: Vec<String> = ctx.list_param("name").unwrap_or_default();
+    let names = dataset_names(ctx);
     let may = caller_may(ctx);
     let reachable: std::collections::HashSet<String> = ctx.state().metadata.xpack.iter(DATASETS).map(|(k, _)| k.clone()).filter(|k| may(k)).collect();
     ctx.cluster
@@ -583,6 +592,8 @@ mod tests {
             ("PUT", "/_security/user/mon", r#"{"password":"pw123456","roles":["mon"]}"#),
             ("PUT", "/_security/role/dsm", r#"{"cluster":["manage"],"indices":[{"names":["d1*"],"privileges":["manage_dataset"]}]}"#),
             ("PUT", "/_security/user/dsm", r#"{"password":"pw123456","roles":["dsm"]}"#),
+            ("PUT", "/_security/role/cre", r#"{"indices":[{"names":["d1*"],"privileges":["create_dataset"]}]}"#),
+            ("PUT", "/_security/user/cre", r#"{"password":"pw123456","roles":["cre"]}"#),
         ] {
             let (s, b) = call(m, uri, body, None).await;
             assert!(s < 300, "{m} {uri}: {s} {b}");
@@ -605,6 +616,14 @@ mod tests {
         assert_eq!(call("PUT", "/_query/dataset/d1b", dataset, Some("dsm")).await.0, 200);
         let (s, b) = call("GET", "/_query/dataset/d1a,d2a", "", Some("dsm")).await;
         assert_eq!(s, 403, "{b}");
+        assert!(b.contains("on indices [d2a]"), "{b}");
+        // A name in the query string is no name: security never checked it.
+        let (s, b) = call("GET", "/_query/dataset?name=d2a", "", Some("dsm")).await;
+        assert!(s == 403 || !b.contains("\"d2a\""), "{s} {b}");
+        // A dataset role without the cluster's `manage` may not bind a dataset to a data source.
+        let (s, b) = call("PUT", "/_query/dataset/d1c", dataset, Some("cre")).await;
+        assert_eq!(s, 403, "{b}");
+        assert!(b.contains("\"reason\":\"action [cluster:admin/esql/dataset/authorize_datasource] is unauthorized for user [cre]\""), "{b}");
         let (_, b) = call("GET", "/_query/dataset", "", Some("dsm")).await;
         assert!(b.contains("\"d1a\"") && b.contains("\"d1b\"") && !b.contains("\"d2a\""), "{b}");
         assert_eq!(call("DELETE", "/_query/dataset/d*", "", Some("dsm")).await.0, 200);
