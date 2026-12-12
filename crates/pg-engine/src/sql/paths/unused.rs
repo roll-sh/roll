@@ -88,11 +88,38 @@ impl Planner<'_, '_> {
                     Plan::ProjectSet { .. } | Plan::Window { .. } | Plan::Distinct { .. } => return,
                     _ => 0,
                 };
+                // (A projection only dropping the level's resjunk columns, over its sort and
+                // LIMIT: the columns the sort orders by, and those that are keys of the
+                // level's windows, are sort / group clause entries, which stay.)
+                let mut clause_cols: Vec<usize> = Vec::new();
+                let mut q: &Plan = input;
+                loop {
+                    match q {
+                        Plan::Limit { input, .. } | Plan::LockRows { input, .. } => q = input,
+                        Plan::Sort { input, keys } => {
+                            clause_cols.extend(keys.iter().filter_map(|k| match &k.expr {
+                                Expr::Col(c, _) => Some(*c),
+                                _ => None,
+                            }));
+                            q = input;
+                        }
+                        _ => break,
+                    }
+                }
+                if let Plan::Project { input: wi, exprs: pe } = q
+                    && let Plan::Window { calls, .. } = &**wi
+                {
+                    for (j, e) in pe.iter().enumerate() {
+                        if calls.iter().any(|w| w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|k| k.same_as(e))) {
+                            clause_cols.push(j);
+                        }
+                    }
+                }
                 for (i, e) in exprs.iter_mut().enumerate() {
                     // (A constant too: makeNullConst replaces whatever isn't volatile or
                     // set-returning.)
                     if !needed.get(i).copied().unwrap_or(true)
-                        && (matches!(e, Expr::Col(j, _) if *j >= keys)
+                        && (matches!(e, Expr::Col(j, _) if *j >= keys && !clause_cols.contains(j))
                             || matches!(e, Expr::Const(v, _) if !matches!(v, Value::Null)))
                     {
                         *e = Expr::Const(Value::Null, e.ty());
