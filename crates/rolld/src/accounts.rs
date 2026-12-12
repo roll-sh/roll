@@ -16,6 +16,15 @@ impl roll_accounts::Owners for CodeOwners {
         self.0.owner_name_free(handle).map_err(|e| e.to_string())
     }
 
+    fn find(&self, handle: &str) -> Result<Option<roll_accounts::FoundOwner>, String> {
+        match self.0.owner_or_404(handle) {
+            Ok(o) => Ok(Some(roll_accounts::FoundOwner { id: o.id, org: o.kind == code_control::model::OwnerKind::Org })),
+            // No owner by that name now (a name an org was renamed away from is none either).
+            Err(code_control::Error::NotFound(_) | code_control::Error::OwnerMoved(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn create(&self, handle: &str, name: &str) -> Result<Option<String>, String> {
         self.0.create_user_owner(handle, name).map_err(|e| e.to_string())
     }

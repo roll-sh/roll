@@ -1,10 +1,10 @@
 import { ArrowUpRight, CircleAlert, CornerDownRight, FolderGit2, FolderPlus, GitBranch, GitFork, GitPullRequest, LogIn, MoreHorizontal, Plus, RefreshCw, Settings2, SquareTerminal } from "lucide-react";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useToolsArmed } from "./card-tools";
-import { coming, isBusy, isRunning, machineState, osName, reachable, type IdentityColor, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
+import { coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
-import { setAgentsView } from "@/lib/agents-surface";
+import { hideAgents, setAgentsView } from "@/lib/agents-surface";
 import { btn, primary } from "../ui";
 import { AutomationChip, useThreadOrigin } from "./automations/chip";
 import { ChangeChip, changeStatusLabel, WorkChip } from "./change";
@@ -18,7 +18,8 @@ import { ago, DeliveredText, modelName, providerName, shortPath, StatusDot, Thre
 import { orchestration, OrchestratorChip, StatusPill, threadDone, threadPill } from "./thread-status";
 import { useCanvasFolds } from "./canvas-folds";
 import { MachineIcon, ProjectIcon, tint as tintStyle } from "./identity";
-import { machineColor, projectColor } from "@/lib/agents-identity";
+import { LifetimeLine, RoleChip } from "./machine-role";
+import { machineTint, projectColor, type Tint } from "@/lib/agents-identity";
 import { useAgents } from "./use-agents";
 import { MoreProjects } from "./machine-projects";
 import { useMachineActions } from "./machine-actions";
@@ -32,7 +33,10 @@ import { onThreadContextMenu, openThreadMenuAt, ThreadMenuButton } from "./threa
 import { useLongPress } from "./thread-list";
 import type { MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
-import { connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
+import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
+import { Link } from "@/components/link";
+import { rollProjectOf, useRollProjects } from "./roll-projects";
+import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
 
 /**
  * The frame every canvas card shares: flat panel, hairline border, the whole card a drag handle.
@@ -59,11 +63,11 @@ export function Card({
   /** A fixed height (a thread's card: every cell of a grid the same, rows aligned). */
   height?: number;
   tone?: "busy" | "waiting" | "error" | "muted" | "offline";
-  tint?: IdentityColor;
+  tint?: Tint;
   edge?: boolean;
   children: ReactNode;
   className?: string;
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
   /** Its menu on a right-click (a thread's: thread-menu.tsx). */
   onContextMenu?: (e: React.MouseEvent) => void;
   /** A touch screen's long press (a thread's menu). */
@@ -208,11 +212,13 @@ export function MachineNode({ machine }: { machine: Machine }) {
       focus(`x:${r.id}`);
     });
   return (
-    <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineColor(machine)} label={`Machine ${machine.name}`}>
+    <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineTint(machine)} label={`Machine ${machine.name}`}>
       <MachinePort machine={machine} />
       <TintedHeader>
         <MachineIcon machine={machine} tile className="size-6" />
-        <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
+        <span data-title className="min-w-0 flex-auto truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
+        {/* Its role gives way before its name does. */}
+        <RoleChip machine={machine} className="shrink-[4]" />
         <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
           <StatusDot status={machine.online ? "online" : "offline"} />
           <span className={coming(state) ? "shimmer" : ""}>{state}</span>
@@ -256,6 +262,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
           </p>
         )}
         {sandbox && <SandboxPanel machine={machine} />}
+        <LifetimeLine machine={machine} />
         {setup ? (
           // No provider, or none logged in: an agent can't run here yet; say what to do next.
           <ProviderSetup machine={machine} />
@@ -311,6 +318,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
           )
         )}
         <ViaChips machine={machine} />
+        {!setup && <CardAccountNeeded machine={machine} />}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         <MoreProjects machine={machine} onAdd={add} />
         {reachable(machine) && projects === 0 && (
@@ -338,6 +346,8 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   // Online is not enough: an agent needs a provider installed and logged in there.
   const runnable = canRunAgents(machine);
   const stats = projectStats(client.data, project.id);
+  // The roll project its repo is in: named on the card, a link to its page.
+  const home = rollProjectOf(useRollProjects(), project.repo);
   // The same actions everywhere a project shows (its settled and archived conversations among them).
   const actions = useProjectActions(project, { remove: () => void run("remove", () => client.run(machine!.id, { type: "project.remove", project: project.id })) });
   // A click goes into the project's space (its threads by status), as F does from the keyboard;
@@ -396,6 +406,19 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           </a>
         )}
       </div>
+      {home && (
+        <Link
+          data-nodrag
+          href={`/dashboard/projects/${home.id}`}
+          onClick={() => hideAgents()}
+          title={`Open ${home.name}'s page`}
+          className="mx-3 -mt-1 mb-2.5 flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-md text-[11.5px] text-muted transition-colors hover:text-fg"
+        >
+          <RollProjectIcon project={home} className="size-3.5" />
+          <span className="truncate">In {home.name}</span>
+          <ArrowUpRight className="size-3 shrink-0" />
+        </Link>
+      )}
       {stats.threads > 0 && <StatsRows stats={stats} providers={providersFor(client.data, machine?.id)} />}
       {project.settings.auto_pull && project.pull && <PullLine pull={project.pull} className="mx-3 mb-3 -mt-1" />}
       {!stats.threads && startNew && online && (
@@ -595,7 +618,9 @@ export const ThreadCard = memo(function ThreadCard({
   // A fork or subagent of it failed: so did this card's work, whatever its own run says.
   const childFailed = inside?.find((r) => r.status === "error");
   // The card doesn't load runs: the thread record says whether its newest run left a plan (T3's sidebar "Plan ready").
-  let pill = threadPill(thread, pending, lastRun, thread.plan_ready && thread.interaction_mode === "plan");
+  // Its machine went away mid-work: nothing moves until it's back, so it isn't framed as working.
+  const offline = isBusy(thread.status) && thread.archived_at === null && !!machine && !reachable(machine);
+  let pill = threadPill(thread, pending, lastRun, thread.plan_ready && thread.interaction_mode === "plan", offline);
   if (childFailed && (!pill || pill.tone === "ok")) pill = { label: `${childFailed.kind === "fork" ? "Fork" : "Subagent"} failed`, tone: "danger", pulse: false };
   // In a Done section the header says it: the cards show when instead of a green each.
   if (section === "done" && pill?.tone === "ok") pill = null;
@@ -605,7 +630,7 @@ export const ThreadCard = memo(function ThreadCard({
   const origin = useThreadOrigin(thread.id);
   // Its frame says what needs you, works or failed (and keeps saying it at any zoom); done is the
   // pill's alone (a green frame and a green "Completed" said it twice).
-  const tone = thread.status === "error" || childFailed ? "error" : pending.length ? "waiting" : isBusy(thread.status) ? "busy" : thread.archived_at ? "muted" : undefined;
+  const tone = thread.status === "error" || childFailed ? "error" : offline ? "muted" : pending.length ? "waiting" : isBusy(thread.status) ? "busy" : thread.archived_at ? "muted" : undefined;
   // A fork on its own card (what it came from isn't on the canvas): it says so first.
   const forkOf = thread.lineage?.relation === "fork" ? (client.data.threads.get(thread.lineage.parent)?.value.title ?? "a settled thread") : null;
   // Waiting on you: what it asks (the pill says that it waits). Failed: why, unless that only says

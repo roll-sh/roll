@@ -8139,16 +8139,10 @@ scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prome
    - **With the dashboard-polish thread:**
      - A preview environment shows that it was seeded, and why a restore into it is refused (its trust, through a field on `Environment`).
      - A project's move into an org names the services whose private roll packages stop pulling (review 20's finding 12, `rolld/src/packages.rs:207`).
-2. *Decided 2026-12-08 (reversible): roll apps' thread builds pg-proxy's pooling ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
+2. *Decided 2026-12-08 (reversible): roll apps' thread builds the pooled URL ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
    - A compute has `max_connections` 200 and pg-proxy splices one to one (`crates/pg-proxy/src/lib.rs`, 308 lines, no pool). So an autoscaled web service, its workers and its cold starts run out in the first week.
-   - First, pg-proxy phase 2 behind `ROLL_PG_POOLER` (off):
-     - the `-pooler` split;
-     - proxy-side SCRAM with `ClientKey` reuse and `Router::role_secret`;
-     - transaction mode with `DISCARD ALL`, measured against the reset without `DEALLOCATE ALL`;
-     - e2e tests 1-6 in `crates/pg-control/tests/e2e.rs` (`pnpm test:pg`).
-     - The pg-engine coordinator reviews anything a client sees.
-   - **Status:** #2174 is phase 2, in review. An adversarial simulation of the relay (`crates/pg-proxy/src/relay_sim.rs`: the real relay against a Postgres model, a seeded RNG, a fake clock, measured allocations) is in it, and each review round adds scenarios. Round 8 holds slow readers back with a per-connection answer cap outside the shared budget, measures the 32 KiB-a-minute floor over the whole message, and gives each role at most half of the admissions share; the pg-engine coordinator agreed each.
-   - Then phase 3 puts `DATABASE_POOLED_URL` beside `DATABASE_URL` on the link. Data copies and migrations keep the direct one.
+   - Phase 2b is built behind `ROLL_PG_POOLER` (off): PgBouncer in each compute on roll's image (`deploy/postgres`), its logins through a lookup the pg-engine coordinator set the rules for, and pg-proxy routing `<id>-pooler` to it. Phase 2's relay in rolld is deleted ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Built (phase 2b)").
+   - Then phase 3 pins roll's compute images in `IMAGES` and puts `DATABASE_POOLED_URL` beside `DATABASE_URL` on the link. Data copies and migrations keep the direct one.
    - AGENTS.md's Postgres bullet names apps' thread as pg-proxy pooling's owner.
 3. *With roll previews' owner.* **Previews' data through `data: "branch"`** (Render's and Heroku's preview databases).
    - `crates/rolld/src/previews/services.rs:235-250` still writes each branch's credentials into `pv-` environments as apps variables, beside apps' own `data: "branch"`. That's two ways to branch data and two cleanup paths.

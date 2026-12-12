@@ -173,6 +173,8 @@ export interface Preview {
     untaken?: number;
     /** Each of the project's flows replayed at this head. */
     flows?: FlowResult[];
+    /** The other engines the flows didn't replay in at this head, and why (said, never held). */
+    engines_missed?: EngineMissed[];
   } | null;
   /** It also has a phone-width screenshot. */
   phone_screenshot?: boolean;
@@ -707,7 +709,7 @@ export interface PreviewSettings {
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** The app's sign-in for the first service's screenshots and flows (a typed value that isn't a `$NAME` is answered as "***"). */ login?: { page: string; steps: PageState["steps"] } | null; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; /** The repo's paths only each service's browser runs, by the service (gitignore-style): a push touching only these, none of them a flows' run's code on main, keeps that run's results. */ browser_paths?: Record<string, string[]>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
   /** "link": a preview's URLs need its link (its access token once, then a cookie). "team": only people signed in to roll who may open the project (they sign in on the way; the link's token lets nobody in). */
   access: "link" | "team" | "public";
   /** Chromatic's UI Review: `check` posts `roll/visual`; `required` also keeps a change waiting for one from landing in roll. */
@@ -1055,7 +1057,13 @@ export interface FlowResult {
   name: string;
   /** The engine it replayed in, when not Chromium (`github.flow_browsers`): a result of its own. */
   engine?: FlowEngine | null;
-  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
+  /** `needs_sign_in`: it stops at a sign-in the way main's does, on a service whose flows run
+   * signed out (`sign_in` names it: give it one in `github.logins`); it holds nothing. */
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in";
+  sign_in?: string | null;
+  /** In quarantine in its engine: flaky in `flaky` of main's last `runs` runs there since its last
+   * clean streak, so it runs and reports but holds nothing until main runs it cleanly 5 times. */
+  quarantined?: { flaky: number; runs: number } | null;
   failed?: FlowFailure | null;
   page?: string | null;
   stop?: string | null;
@@ -1063,7 +1071,12 @@ export interface FlowResult {
   steady_on_main?: number | null;
   /** Not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps. */
   kept_from?: string | null;
+  /** Why it wasn't replayed: nothing its run starts from changed, or its service was rebuilt but none of the files the push touches is one its run's flows ran on main. */
+  kept_why?: KeptWhy | null;
 }
+
+/** Why a change's push didn't replay a flow (docs/previews.md, "Flows picked by what a change's code reaches"). */
+export type KeptWhy = "unchanged" | "not_its_code";
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
  * session's or a note's replay, replayed in every screenshot run. `recorded`: what its recording
@@ -1101,8 +1114,32 @@ export interface PreviewFlow {
     recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[];
     /** How it went in the project's other engines (`github.flow_browsers`); the fields above are Chromium's. */
     engines?: { engine: FlowEngine; failed?: FlowFailure | null; retried?: FlowFailure | null }[];
+    /** `recent` and `recent_changes` of each other engine: each engine's history is its own. */
+    engine_recent?: { engine: FlowEngine; recent?: ("passed" | "failed" | "stopped" | "flaky")[]; recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[] }[];
+    /** The flow's version its histories are of. */
+    version?: number;
+    /** It failed at a page that asked to sign in, signed out: its service has no sign-in for its flows. */
+    needs_sign_in?: boolean;
   } | null;
 }
+
+/** Another engine the flows didn't replay in at a head: `copies` (copies of the data couldn't be
+ * made), `broke` (its run broke), `out_of_time` (the flows' 10 minutes ran out first),
+ * `nothing_back` (none of its checkpoints came back), `own_data` (the flows ran on the preview's
+ * own data). */
+export interface EngineMissed {
+  engine: FlowEngine;
+  why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data";
+}
+
+/** Why an engine didn't replay the flows, in words. */
+export const MISSED_WHY: Record<EngineMissed["why"], string> = {
+  copies: "copies of the data couldn't be made for its run",
+  broke: "its run broke",
+  out_of_time: "the flows' 10 minutes ran out first",
+  nothing_back: "its run brought back none of its checkpoints",
+  own_data: "the flows ran on the preview's own data, which another engine would write into again",
+};
 
 /** The engines flows may replay in besides Chromium (`github.flow_browsers`). */
 export type FlowEngine = "firefox" | "webkit" | "webkit-phone";

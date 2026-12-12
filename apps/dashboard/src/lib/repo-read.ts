@@ -138,6 +138,23 @@ export async function readCommits(code: CodeApi, repo: string, rev: string, path
   return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor })), now: nowSeconds() };
 }
 
+/** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */
+export const BRANCHES_READ = 60;
+
+/** A repo's branches and tags (GitHub's Branches and Tags), each with its latest changeset when it's among the first BRANCHES_READ. */
+export async function readBranches(code: CodeApi, repo: string) {
+  const refs = await orNull(code.refs(repo));
+  if (!refs) return { refs: null, now: nowSeconds() };
+  const latest = new Map<string, ChangesetSummary | null>();
+  const queue = refs.slice(0, BRANCHES_READ);
+  await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) latest.set(r.name, (await orNull(code.log(repo, { rev: r.name, limit: 1 })))?.items[0] ?? null);
+    }),
+  );
+  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), now: nowSeconds() };
+}
+
 export async function readChangeset(code: CodeApi, repo: string, id: string) {
   return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
 }
@@ -190,8 +207,17 @@ export async function readRun(code: CodeApi, repo: string, number: string) {
   return { run: Number.isInteger(n) && n > 0 ? await orNull(code.ciRun(repo, n)) : null, now: nowSeconds() };
 }
 
-export async function readWork(code: CodeApi, repo: string) {
-  return { items: (await orNull(code.work(repo))) ?? [], now: nowSeconds() };
+/** The issue list's tabs: which states each asks the server for. */
+export type WorkTab = "active" | "done" | "closed" | "all";
+const WORK_STATES: Record<WorkTab, string | undefined> = { active: "open,claimed,review", done: "done", closed: "closed", all: undefined };
+/** What one ask returns at most: a tab that reaches it pages on with `before`. */
+export const WORK_PAGE = 500;
+
+/** A tab's issues, a page at a time, from the server by state and title (one ask of every state
+ *  held the oldest 500 by state and priority: the newest closed issue wasn't there). */
+export async function readWork(code: CodeApi, repo: string, tab: WorkTab = "active", page: { before?: number; q?: string } = {}) {
+  const items = (await orNull(code.work(repo, { state: WORK_STATES[tab], ...page }))) ?? [];
+  return { items, capped: items.length >= WORK_PAGE, now: nowSeconds() };
 }
 
 /** One issue by its number; null where there's none. */

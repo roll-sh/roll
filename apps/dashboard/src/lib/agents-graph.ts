@@ -6,8 +6,8 @@
  */
 
 import { isBusy, isRunning, type MachineId, type Node, type ProjectId, type ProviderId, type Request, type Run, type Thread, type ThreadChange } from "./agents-api";
-import { pendingRequests, runsOf, waitingOnYou, type AgentsData } from "./agents-store";
-import { colorToken, machineColor, projectColor } from "./agents-identity";
+import { pendingRequests, runsOf, stranded, waitingOnYou, type AgentsData } from "./agents-store";
+import { colorToken, machineTint, projectColor } from "./agents-identity";
 
 /**
  * `pin`: a card pinned onto a canvas view (`lib/agents-views.ts` adds them; `deriveGraph` never does).
@@ -203,7 +203,7 @@ export function deriveGraph(data: AgentsData, opts: GraphOptions = {}): Graph {
   for (const n of nodes.values()) {
     if (n.kind === "machine") {
       const m = data.machines.get(n.id)?.value;
-      if (m) n.tint = colorToken(machineColor(m));
+      if (m) n.tint = colorToken(machineTint(m));
     } else if (n.kind === "project") {
       const p = data.projects.get(n.id)?.value;
       if (p) n.tint = colorToken(projectColor(p));
@@ -494,11 +494,12 @@ export interface Rolling {
   requests: Request[];
 }
 
+/** A thread on a machine that went offline is in neither: nothing there moves until it's back. */
 export function rolling(data: AgentsData): Rolling {
   const busy: Thread[] = [];
-  for (const r of data.threads.values()) if (isBusy(r.value.status) && r.value.archived_at === null) busy.push(r.value);
+  for (const r of data.threads.values()) if (isBusy(r.value.status) && r.value.archived_at === null && !stranded(data, r.value.id)) busy.push(r.value);
   busy.sort((a, b) => b.updated_at - a.updated_at);
-  return { busy, requests: pendingRequests(data) };
+  return { busy, requests: pendingRequests(data).filter((q) => !stranded(data, q.thread)) };
 }
 
 /** What a project's card says about it (like T3's project stats): its work, its PRs, its agents. */

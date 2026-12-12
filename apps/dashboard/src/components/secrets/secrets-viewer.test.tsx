@@ -70,3 +70,24 @@ describe("a folder's actions", () => {
     expect(screen.queryByRole("menuitem", { name: /Who can read it/ })).toBeNull();
   });
 });
+
+describe("a folder", () => {
+  it("is deleted from the environment's menu once its name is typed, and the view goes up a level", async () => {
+    ctx.search = { path: "/payments" };
+    try {
+      fn("folders").mockResolvedValue({ path: "/payments", folders: [], can: ["read", "write", "delete"], can_environment: ["read"], can_project: ["read"] });
+      fn("deleteFolder").mockResolvedValue({ change: null });
+      const typed = vi.spyOn(window, "prompt").mockReturnValue("payments");
+      render(<EnvView env={env} />);
+      await screen.findByText("DATABASE_URL");
+      await act(async () => void fireEvent.click(screen.getByRole("button", { name: "More for this folder" })));
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: /Delete this folder/ })));
+      // It holds a key: its name is asked for first.
+      expect(typed).toHaveBeenCalledWith(expect.stringContaining("Type payments to confirm"));
+      expect(fn("deleteFolder")).toHaveBeenCalledWith("staging", "/payments");
+      expect(ctx.go).toHaveBeenLastCalledWith({ env: "staging", path: undefined });
+    } finally {
+      ctx.search = {};
+    }
+  });
+});

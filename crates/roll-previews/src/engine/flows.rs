@@ -39,6 +39,21 @@ pub(super) struct FlowsTaken {
     pub failed: Vec<String>,
     /// What the runs that broke took (ms): their containers' time is charged as any run's.
     pub failed_ms: u64,
+    /// The flows not replayed because none of their code is in the push ([`crate::FLOWS_KEPT`]).
+    pub not_its_code: Vec<String>,
+    /// The other engines that didn't replay (some of) the flows at this head, and why: said on
+    /// the change, never held (docs/previews.md, "Best effort").
+    pub missed: Vec<crate::EngineMissed>,
+}
+
+/// A flows' run's copies of the preview's branches couldn't be made: the context its error has.
+#[derive(Debug)]
+struct CopiesFailed;
+
+impl std::fmt::Display for CopiesFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("its copies couldn't be made")
+    }
 }
 
 impl FlowsTaken {
@@ -247,10 +262,24 @@ impl Engine {
         use futures::StreamExt as _;
         let until = std::time::Instant::now() + crate::flows::FLOWS_STAGE;
         let services = self.store.services(&r.id)?;
-        let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0 };
+        let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0, not_its_code: Vec::new(), missed: Vec::new() };
         let shares = crate::flows::shares(ran);
         let mut units: Vec<FlowsUnit> = Vec::new();
+        // Each service's sign-in for its flows (`github.logins`; the first's, `github.login` where
+        // it has none there), resolved once a run, and why there's none.
+        let logins_set = self.store.settings(&r.project_id).map(|s| s.github.logins).unwrap_or_default();
+        let mut logins: HashMap<String, (Option<crate::ports::Login>, Option<String>)> = HashMap::new();
         for (i, svc) in services.iter().enumerate() {
+            if !ran.iter().any(|f| f.service.as_deref().unwrap_or(&services[0].name) == svc.name) {
+                continue;
+            }
+            let login = if i == 0 && !logins_set.contains_key(&svc.name) { (base.login.clone(), None) } else { self.flows_login(r, &svc.name, i == 0).await };
+            logins.insert(svc.name.clone(), login);
+        }
+        let signs_in = base.login.is_some() || !logins_set.is_empty();
+        // Main's Chromium runs say what their flows ran ([`crate::coverage`]), for changes to pick by.
+        let main = self.is_main(r).await;
+        for svc in services.iter() {
             let of_svc = |f: &FlowRun| f.service.as_deref().unwrap_or(&services[0].name) == svc.name;
             for share in 0..=shares.iter().zip(ran).filter(|(_, f)| of_svc(f)).map(|(s, _)| *s).max().unwrap_or(0) {
                 let flows: Vec<FlowRun> = ran.iter().zip(&shares).filter(|(f, s)| of_svc(f) && **s == share).map(|(f, _)| f.clone()).collect();
@@ -258,34 +287,65 @@ impl Engine {
                     continue;
                 }
                 for engine in std::iter::once(None).chain(engines.iter().map(|e| Some(e.clone()))) {
-                    units.push(FlowsUnit { svc: svc.clone(), first: i == 0, share, engine, flows: flows.clone() });
+                    let login = logins.get(&svc.name).and_then(|(l, _)| l.clone());
+                    let coverage = main && engine.is_none();
+                    units.push(FlowsUnit { svc: svc.clone(), share, engine, flows: flows.clone(), login, coverage });
                 }
             }
         }
         // What each run starts from, and the runs that passed whole here last from the same.
-        let inputs = self.flows_inputs(r, base).await?;
-        let passed: Vec<FlowsPassed> = if r.change_id.is_some() && !self.is_main(r).await { self.store.runtime_fact(&r.id, FLOWS_PASSED)?.unwrap_or_default() } else { Vec::new() };
+        let (inputs, rest) = self.flows_inputs(r, base).await?;
+        let passed: Vec<FlowsPassed> = if r.change_id.is_some() && !main { self.store.runtime_fact(&r.id, FLOWS_PASSED)?.unwrap_or_default() } else { Vec::new() };
         let had: Vec<String> = self.store.page_checks(&r.id)?.into_iter().map(|p| p.path).collect();
+        let browser_paths = self.store.settings(&r.project_id).map(|s| s.github.browser_paths).unwrap_or_default();
         let mut run: Vec<(FlowsUnit, String)> = Vec::new();
-        let mut kept: Vec<(String, Vec<String>, String)> = Vec::new();
+        // (where, the flows, the head whose results they keep, none of their code is in the push)
+        let mut kept: Vec<(String, Vec<String>, String, bool)> = Vec::new();
         for u in units {
             let fp = u.fingerprint(&inputs);
             let pages: Vec<String> = u.flows.iter().flat_map(|f| f.pages_in(u.engine.as_deref())).collect();
-            match passed.iter().find(|p| p.run == u.key() && p.inputs == fp).filter(|_| pages.iter().all(|p| had.contains(p))) {
+            let whole = |p: &&FlowsPassed| p.run == u.key() && pages.iter().all(|k| had.contains(k));
+            let same = passed.iter().filter(whole).find(|p| p.inputs == fp);
+            // Else, in Chromium, a run whose only change is its service's code, none of it its flows'.
+            let rebuilt = match (same, u.engine.as_deref(), browser_paths.get(&u.svc.name)) {
+                (None, None, Some(globs)) => passed.iter().filter(whole).find(|p| p.rest.as_deref() == Some(u.but_its_code(&rest).as_str()) && p.revision.is_some()).map(|p| (p, globs)),
+                _ => None,
+            };
+            let not_its_code = match rebuilt {
+                Some((p, globs)) => match self.code_unreached(r, &u, p, globs).await {
+                    Ok(()) => Some(p),
+                    Err(why) => {
+                        let names: Vec<&str> = u.flows.iter().map(|f| f.name.as_str()).collect();
+                        self.store.log(&r.id, &format!("its flows {} on {} are replayed: {}", names.join(", "), u.svc.name, why.said()))?;
+                        None
+                    }
+                },
+                None => None,
+            };
+            match same.or(not_its_code) {
                 Some(p) => {
                     taken.kept.extend(pages);
                     taken.inputs.push(p.clone());
+                    let coverage = same.is_none();
+                    if coverage {
+                        taken.not_its_code.extend(u.flows.iter().map(|f| f.name.clone()));
+                    }
                     let said = format!("{}{}", u.svc.name, crate::flows::in_engine(u.engine.as_deref()));
-                    match kept.iter_mut().find(|(s, _, h)| *s == said && *h == p.head) {
-                        Some((_, names, _)) => names.extend(u.flows.iter().map(|f| f.name.clone())),
-                        None => kept.push((said, u.flows.iter().map(|f| f.name.clone()).collect(), p.head.clone())),
+                    match kept.iter_mut().find(|(s, _, h, c)| *s == said && *h == p.head && *c == coverage) {
+                        Some((_, names, ..)) => names.extend(u.flows.iter().map(|f| f.name.clone())),
+                        None => kept.push((said, u.flows.iter().map(|f| f.name.clone()).collect(), p.head.clone(), coverage)),
                     }
                 }
                 None => run.push((u, fp)),
             }
         }
-        for (on, names, head) in &kept {
-            self.store.log(&r.id, &format!("its flows {} on {on} weren't replayed at this head: nothing their runs start from changed since {} (the service's build, the release, the data's branches, the flows' steps and the rules), so they keep that head's results", names.join(", "), short(head)))?;
+        for (on, names, head, coverage) in &kept {
+            let why = if *coverage {
+                format!("their code isn't in this change: none of the files it touches since {} is one their scripts ran on main, and roll could see every one", short(head))
+            } else {
+                format!("nothing their runs start from changed since {} (the service's build, the release, the data's branches, the flows' steps and the rules)", short(head))
+            };
+            self.store.log(&r.id, &format!("its flows {} on {on} weren't replayed at this head: {why}, so they keep that head's results", names.join(", ")))?;
         }
         // A service's runs on its own data (it can't run on copies) go one after another.
         let own: HashMap<String, tokio::sync::Mutex<()>> = services.iter().map(|s| (s.name.clone(), tokio::sync::Mutex::new(()))).collect();
@@ -303,7 +363,14 @@ impl Engine {
                 Ok(d) => {
                     if u.engine.is_none() && !d.late && !taken.data.iter().any(|(s, ..)| *s == u.svc.name) {
                         taken.data.push((u.svc.name.clone(), d.on_copy, d.own_data.clone()));
-                        self.say_where_flows_ran(r, &services, &u.svc, &d, base)?;
+                        let why_out = logins.get(&u.svc.name).and_then(|(_, w)| w.clone());
+                        self.say_where_flows_ran(r, &services, u, &d, signs_in, why_out.as_deref())?;
+                    }
+                    if let (Some(engine), Some(why)) = (&u.engine, d.missed) {
+                        let m = crate::EngineMissed { engine: engine.clone(), why };
+                        if !taken.missed.contains(&m) {
+                            taken.missed.push(m);
+                        }
                     }
                     // Another engine never replays on the preview's own data: said once an engine.
                     if let Some(engine) = &u.engine
@@ -318,7 +385,7 @@ impl Engine {
                         self.store.log(&r.id, &format!("some of its flows' runs on {} got no time: the preview's flows have {} min a screenshot run, so their checkpoints fail, saying so", u.svc.name, crate::flows::FLOWS_STAGE.as_secs() / 60))?;
                     }
                     if d.whole {
-                        taken.inputs.push(FlowsPassed { run: u.key(), inputs: fp.clone(), head: r.build().to_string() });
+                        taken.inputs.push(FlowsPassed { run: u.key(), inputs: fp.clone(), head: r.build().to_string(), rest: Some(u.but_its_code(&rest)), revision: u.svc.revision.clone() });
                     }
                     // An engine is done only when every one of its runs came back.
                     if let Some(engine) = u.engine.as_ref().filter(|_| d.failed)
@@ -342,11 +409,14 @@ impl Engine {
         }
     }
 
-    /// What the activity says of where `svc`'s flows ran in Chromium (`d`).
-    fn say_where_flows_ran(&self, r: &Row, services: &[crate::Service], svc: &crate::Service, d: &UnitTaken, base: &crate::ports::ShotOptions) -> Result<()> {
+    /// What the activity says of where `u`'s service's flows ran in Chromium (`d`), and signed in
+    /// how: `signs_in`, the project has a sign-in for some service; `why_out`, why this one's
+    /// flows ran signed out where it has one (a fork's preview, its variables unread).
+    fn say_where_flows_ran(&self, r: &Row, services: &[crate::Service], u: &FlowsUnit, d: &UnitTaken, signs_in: bool, why_out: Option<&str>) -> Result<()> {
         if d.shot.is_none() || d.late {
             return Ok(());
         }
+        let svc = &u.svc;
         let first = services.first().is_some_and(|s| s.name == svc.name);
         if let Some(why) = &d.own_data {
             let on = if first { String::new() } else { format!(" on {}", svc.name) };
@@ -354,8 +424,12 @@ impl Engine {
         } else if let Some(others) = services.iter().filter(|s| s.name != svc.name).map(|s| s.name.clone()).reduce(|a, b| format!("{a}, {b}")) {
             self.store.log(&r.id, &format!("its flows ran on a copy of {}'s data, shut in: {others} didn't run on the copies and the run reached none of it, so a page's call to it failed there, as on main's", svc.name))?;
         }
-        if !first && base.login.is_some() {
-            self.store.log(&r.id, &format!("its flows on {} ran signed out: github.login signs in on {}", svc.name, services[0].name))?;
+        // The first service's sign-in is said with its screenshots'.
+        match (&u.login, why_out) {
+            (Some(l), _) if !first => self.store.log(&r.id, &format!("its flows on {} signed in through {} first (github.logins.{})", svc.name, l.page, svc.name))?,
+            (None, Some(why)) if !first => self.store.log(&r.id, &format!("its flows on {} ran signed out: {why}", svc.name))?,
+            (None, None) if signs_in && !first => self.store.log(&r.id, &format!("its flows on {} ran signed out: the project gives {} no sign-in for its flows (github.logins.{})", svc.name, svc.name, svc.name))?,
+            _ => {}
         }
         Ok(())
     }
@@ -365,11 +439,10 @@ impl Engine {
     /// there go one after another; `until`: when the screenshot run's flows' time is up.
     async fn flows_unit(&self, r: &Row, u: &FlowsUnit, base: &crate::ports::ShotOptions, own: &tokio::sync::Mutex<()>, until: std::time::Instant) -> anyhow::Result<UnitTaken> {
         let (svc, flows, engine) = (&u.svc, &u.flows, u.engine.as_deref());
-        // `github.login` signs in on the first service's page: another's runs signed out.
-        let login = if u.first { base.login.clone() } else { None };
-        let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: flows.clone(), hide: base.hide.clone(), login, pages_only: true, engine: u.engine.clone(), ..Default::default() };
+        // Its service's own sign-in (`github.logins`, the first's `github.login`), or none.
+        let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: flows.clone(), hide: base.hide.clone(), login: u.login.clone(), pages_only: true, engine: u.engine.clone(), coverage: u.coverage, ..Default::default() };
         let n = crate::flows::run_index(u.share, engine);
-        let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false, failed: false, failed_ms: 0 };
+        let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false, failed: false, failed_ms: 0, missed: None };
         let started = std::time::Instant::now();
         let mut run = match self.flows_try(r, svc, n, &opts, own, until).await {
             Ok(run) => run,
@@ -377,6 +450,7 @@ impl Engine {
             // head on main ([`EnginesRan`]), and its containers' time is charged as any run's.
             Err(e) if engine.is_some() && std::time::Instant::now() < until => {
                 (out.failed, out.failed_ms) = (true, started.elapsed().as_millis() as u64);
+                out.missed = Some(if e.downcast_ref::<CopiesFailed>().is_some() { crate::MissedWhy::Copies } else { crate::MissedWhy::Broke });
                 self.store.log(&r.id, &format!("its flows on {} couldn't be replayed{}: {e:#}", svc.name, crate::flows::in_engine(engine)))?;
                 return Ok(out);
             }
@@ -391,22 +465,51 @@ impl Engine {
             // Stopped by the flows' time (or never started): what it ran is charged, and an
             // engine's run that didn't come back is asked once more on main.
             (out.failed, out.failed_ms) = (engine.is_some(), started.elapsed().as_millis() as u64);
+            // Another engine's is best effort: its checkpoints go, said on the change, held by
+            // nothing. Chromium's fail their flows, as any checkpoint not taken does.
+            if engine.is_some() {
+                out.missed = Some(crate::MissedWhy::OutOfTime);
+                return Ok(out);
+            }
             let why = format!("its run got no time: the preview's flows have {} min a screenshot run", crate::flows::FLOWS_STAGE.as_secs() / 60);
             let pages = untaken_checkpoints(flows, &[], engine, &why);
-            out.shot = Some(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies: Vec::new(), login: None, skipped: Default::default(), container_ms: 0 });
+            out.shot = Some(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies: Vec::new(), login: None, skipped: Default::default(), coverage: Vec::new(), container_ms: 0 });
             return Ok(out);
         }
         let Some(mut shot) = run.shot.take() else {
             // Another engine on the preview's own data: never replayed there; else nothing taken.
             out.own = engine.is_some() && !run.on_copy;
+            out.missed = out.own.then_some(crate::MissedWhy::OwnData);
             return Ok(out);
         };
         // Another engine's run that brought back none of its checkpoints didn't come back.
         out.failed = engine.is_some() && !opts.pages.is_empty() && !shot.pages.iter().any(|p| opts.pages.contains(&p.path));
+        if out.failed {
+            out.missed = Some(crate::MissedWhy::NothingBack);
+        }
         self.flows_again(r, svc, n, &opts, run.on_copy, &mut shot, own, until).await;
         shot.pages.extend(untaken_checkpoints(flows, &shot.pages, engine, "its checkpoint wasn't taken: the browser's run brought back nothing of it"));
+        // A page that asked to sign in says something only of a run that wasn't signed in.
+        if opts.login.is_some() {
+            for p in &mut shot.pages {
+                p.report.signin = false;
+            }
+        }
         // On the preview's own data what the flows wrote stays: the next run never starts from the same.
         out.whole = run.on_copy && flows.iter().all(|f| crate::flows::LastRun::failure(&shot.pages, f, engine).is_none());
+        // What each flow that passed ran, for the changes' pushes to pick by: one that failed
+        // stopped short of code a passing run reaches.
+        if let (true, Some(rev)) = (u.coverage, svc.revision.as_deref()) {
+            for ran in std::mem::take(&mut shot.coverage).into_iter().filter(|c| c.whole) {
+                let Some(f) = flows.iter().find(|f| f.name == ran.flow) else { continue };
+                if crate::flows::LastRun::failure(&shot.pages, f, None).is_some() {
+                    continue;
+                }
+                if let Err(e) = self.store.keep_flow_coverage(&r.project_id, &f.name, &svc.name, rev, &flows_digest(std::slice::from_ref(f)), &ran.covered) {
+                    warn!(preview = %r.id, error = %e, "previews: keeping what a flow ran");
+                }
+            }
+        }
         out.shot = Some(shot);
         Ok(out)
     }
@@ -414,10 +517,36 @@ impl Engine {
     /// What every flows' run of `r` starts from besides its own flows, service and engine: the
     /// release's head (its migrations), the data's branches, the project's rules (masks among
     /// them), the pages' hidden parts and sign-in, and whether it's given the flows' values.
-    async fn flows_inputs(&self, r: &Row, base: &crate::ports::ShotOptions) -> anyhow::Result<String> {
+    /// And the same without the release's head: what a run whose only change is its service's code
+    /// starts from (the release's code is never a browser's, so a push that leaves its flows' runs
+    /// alone touched none of it: [`crate::coverage::pick`]).
+    async fn flows_inputs(&self, r: &Row, base: &crate::ports::ShotOptions) -> anyhow::Result<(String, String)> {
         let resources: Vec<(&str, String, Option<String>)> = self.store.resources(&r.id)?.into_iter().map(|x| (x.kind.as_str(), x.parent, x.r#ref)).collect();
         let settings = serde_json::to_string(&self.store.settings(&r.project_id)?)?;
-        Ok(serde_json::to_string(&(self.store.released(&r.id)?, resources, settings, &base.hide, &base.login, r.trusted))?)
+        let released = self.store.released(&r.id)?;
+        Ok((serde_json::to_string(&(&released, &resources, &settings, &base.hide, r.trusted))?, serde_json::to_string(&(released.is_some(), &resources, &settings, &base.hide, r.trusted))?))
+    }
+
+    /// Whether a change's push may keep `u`'s result from `p`, the run that passed whole on its
+    /// preview at an earlier revision of `u`'s service, where only the service's code changed
+    /// since (docs/previews.md, "Flows picked by what a change's code reaches"): by what main's
+    /// replays ran at the change's merge base ([`crate::coverage::pick`]), against every file that
+    /// differs between the two revisions (a revert of a file the run ran, or main's changes a
+    /// rebase brought in, are this run's too), with `globs` the paths only the service's browser
+    /// runs (`github.browser_paths`).
+    async fn code_unreached(&self, r: &Row, u: &FlowsUnit, p: &FlowsPassed, globs: &[String]) -> std::result::Result<(), crate::coverage::Why> {
+        use crate::coverage::{Covered, Why};
+        let (Some(from), Some(to)) = (p.revision.as_deref(), u.svc.revision.as_deref()) else { return Err(Why::PathsUnknown) };
+        let files = self.source.files_between(&u.svc.repo, from, to).await.unwrap_or_else(|e| {
+            warn!(preview = %r.id, error = %e, "previews: reading what a push changed for its flows");
+            None
+        });
+        let at = self.source.merge_base(&u.svc.repo, to).await.ok().flatten();
+        let rows = at.map(|b| self.store.flow_coverage(&r.project_id, &u.svc.name, &b).unwrap_or_default()).unwrap_or_default();
+        let ran: Vec<(&str, Option<&Covered>)> = u.flows.iter().map(|f| (f.name.as_str(), rows.iter().find(|(n, s, _)| *n == f.name && *s == flows_digest(std::slice::from_ref(f))).map(|(.., c)| c))).collect();
+        let seen: Vec<&Covered> = rows.iter().map(|(.., c)| c).collect();
+        let browser: Vec<code_control::review::pattern::Pattern> = globs.iter().filter_map(|g| code_control::review::pattern::Pattern::new(g)).collect();
+        crate::coverage::pick(&ran, &seen, files.as_deref(), &browser)
     }
 
     /// The flows of `shot` (a flows' run on `svc`, in `opts.engine`) that failed on timing,
@@ -491,6 +620,9 @@ impl Engine {
             };
             let _ = self.store.log(&r.id, &format!("replayed its flow {}{inn} once more on fresh copies, after its first try failed on timing at {}: {said}", f.name, failure.said()));
         }
+        // What each flow tried again ran is its second try's.
+        shot.coverage.retain(|c| !timed_out.iter().any(|(f, _)| f.name == c.flow));
+        shot.coverage.extend(second.coverage.into_iter().filter(|c| timed_out.iter().any(|(f, _)| f.name == c.flow)));
         // What the second run served is looked through for the preview's secrets too.
         shot.bodies.extend(second.bodies);
         shot.container_ms += second.container_ms;
@@ -525,7 +657,7 @@ impl Engine {
             Err(_) => ("", false, None),
         };
         let shot = match onto {
-            Err(e) => Err(e),
+            Err(e) => Err(e.context(CopiesFailed)),
             Ok(_) if service.is_empty() => Ok(None),
             Ok(_) => self.apps.screenshot(&r.id, service, opts).await,
         };
@@ -618,7 +750,7 @@ impl Engine {
         for (i, svc) in services.iter().enumerate() {
             for f in flows.iter().filter(|f| f.service_in(&r.repo, &services) == Some(svc.as_str())) {
                 // The first service's flows say none, as they did before other services ran any.
-                out.push(FlowRun { service: (i > 0).then(|| svc.clone()), ..FlowRun::replayed(&f.name, &f.page, &f.steps, r.trusted) });
+                out.push(FlowRun { service: (i > 0).then(|| svc.clone()), version: f.version, ..FlowRun::replayed(&f.name, &f.page, &f.steps, r.trusted) });
             }
         }
         Ok(out)
@@ -662,12 +794,14 @@ fn flows_copy_name(id: &str, n: usize) -> String {
 /// One run of a screenshot run's flows: one share of one service's, in one engine.
 struct FlowsUnit {
     svc: crate::Service,
-    /// The preview's first service (`github.login` signs its runs in).
-    first: bool,
     share: usize,
     /// `None`: Chromium.
     engine: Option<String>,
     flows: Vec<FlowRun>,
+    /// The sign-in its runs take first (`github.logins`, the first service's `github.login`).
+    login: Option<crate::ports::Login>,
+    /// Main's Chromium run: it says what each flow ran ([`crate::coverage`]).
+    coverage: bool,
 }
 
 impl FlowsUnit {
@@ -680,7 +814,15 @@ impl FlowsUnit {
     /// the preview's other inputs ([`Engine::flows_inputs`]).
     fn fingerprint(&self, inputs: &str) -> String {
         use sha2::Digest as _;
-        let json = serde_json::to_string(&(&self.svc.name, &self.svc.revision, self.share, &self.engine, &self.flows, inputs)).unwrap_or_default();
+        let json = serde_json::to_string(&(&self.svc.name, &self.svc.revision, self.share, &self.engine, &self.flows, &self.login, inputs)).unwrap_or_default();
+        hex::encode(&sha2::Sha256::digest(json.as_bytes())[..16])
+    }
+
+    /// [`FlowsUnit::fingerprint`] without its service's build: `rest` is
+    /// [`Engine::flows_inputs`]'s second.
+    fn but_its_code(&self, rest: &str) -> String {
+        use sha2::Digest as _;
+        let json = serde_json::to_string(&(&self.svc.name, self.share, &self.engine, &self.flows, &self.login, rest)).unwrap_or_default();
         hex::encode(&sha2::Sha256::digest(json.as_bytes())[..16])
     }
 }
@@ -702,6 +844,8 @@ struct UnitTaken {
     failed: bool,
     /// What a run that broke or was stopped took (ms): charged as any run's.
     failed_ms: u64,
+    /// Another engine's run that didn't come back (or can't run there), and why.
+    missed: Option<crate::MissedWhy>,
 }
 
 /// A flows' run that passed whole on a change's preview, and what it started from
@@ -714,4 +858,11 @@ pub(super) struct FlowsPassed {
     pub inputs: String,
     /// The head it passed at, whose checkpoints it keeps.
     pub head: String,
+    /// [`FlowsUnit::fingerprint`] of what it started from but its service's code (the release's
+    /// head left out), and the revision of the service it ran: a later push that changed only the
+    /// service's code may keep it by what its flows ran on main ([`Engine::code_unreached`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }

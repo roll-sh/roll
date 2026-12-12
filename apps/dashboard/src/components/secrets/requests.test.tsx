@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ChangeRequest, Environment, RequestState } from "@/lib/secrets-api";
 import { RequestsPanel } from "./requests";
@@ -27,6 +27,8 @@ const all = [request("req_open", "open", 3), request("req_approved", "approved",
 const api = {
   requests: vi.fn(async (_env: string, state?: RequestState) => all.filter((r) => !state || r.state === state)),
   request: vi.fn(async (_env: string, id: string) => all.find((r) => r.id === id)!),
+  // The All tab's pages: two newest, then the oldest one.
+  requestsPage: vi.fn(async (_env: string, q: { before?: string }) => (q.before ? { requests: all.slice(2) } : { requests: all.slice(0, 2), next: "req_approved" })),
 };
 vi.mock("./secrets-page", () => ({ useSecrets: () => ({ api, project: { id: "prj_1", name: "shop" } }) }));
 vi.mock("@/lib/workspace-api", () => ({ workspaceApi: { members: async () => [] } }));
@@ -46,5 +48,17 @@ describe("the change requests panel", () => {
     expect(screen.getByText("req_open's change")).toBeTruthy();
     // Nobody here may review: no Approve on the open one.
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  });
+
+  it("reads the All tab a page at a time, Older going back until the first", async () => {
+    render(<RequestsPanel env={env} onChanged={() => {}} />);
+    const tab = await screen.findByRole("button", { name: "All" });
+    await act(async () => void fireEvent.click(tab));
+    await screen.findByText("req_approved's change");
+    expect(screen.queryByText("req_applied's change")).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Older" })));
+    expect(api.requestsPage).toHaveBeenLastCalledWith("production", { limit: 50, before: "req_approved" });
+    expect(await screen.findByText("req_applied's change")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Older" })).toBeNull();
   });
 });

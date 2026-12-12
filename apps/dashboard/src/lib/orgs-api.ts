@@ -30,6 +30,8 @@ export interface Org {
   code_owner?: string | null;
   base_repo_permission: BaseRepoPermission;
   base_project_role: BaseProjectRole;
+  /** Members' own machines (their agents' laptops and sandboxes) work on its repos, as far as each reaches them; off: only the org's own machines. Default (and absent) on. */
+  member_machines?: boolean;
   created_by: string;
   created_at: number;
   /** The caller's role (none: the operator, or one of roll's admins). */
@@ -97,7 +99,7 @@ export interface OrgInvite {
 }
 
 /** What `PATCH /v1/orgs/{org}` changes: the fields given. Renaming is an owner's; the old name redirects. */
-export type OrgPatch = Partial<Pick<Org, "name" | "display_name" | "base_repo_permission" | "base_project_role">>;
+export type OrgPatch = Partial<Pick<Org, "name" | "display_name" | "base_repo_permission" | "base_project_role" | "member_machines">>;
 
 /** An org's name: a roll code owner's (crates/code-control/src/names.rs), 1–39 of a-z, 0-9 and single hyphens. */
 export const ORG_NAME = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;

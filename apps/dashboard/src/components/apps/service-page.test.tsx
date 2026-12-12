@@ -71,7 +71,8 @@ vi.mock("@/lib/apps-api", async (orig) => {
   });
   return { ...real, appsApi: fake, followChanges: () => () => {} };
 });
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+const nav = vi.hoisted(() => vi.fn());
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => nav }));
 vi.mock("@/components/link", () => ({ Link: ({ href, children, className }: { href: string; children: ReactNode; className?: string }) => <a href={href} className={className}>{children}</a> }));
 vi.mock("../app-shell", () => ({
   AppShell: ({ crumb, actions, children }: { crumb: ReactNode; actions?: ReactNode; children: ReactNode }) => (
@@ -99,6 +100,21 @@ describe("ServicePage", () => {
     );
     expect(await screen.findByText("First deploy")).toBeInTheDocument();
     expect(screen.getAllByText("web").length).toBeGreaterThan(0);
+  });
+
+  // A deploy started from the header or the banner shows how it's going on any tab (Vercel's and
+  // Railway's), its build log a click away; the "Redeploy to apply" banner waits meanwhile.
+  it("shows a deploy on its way from another tab and opens its build log", async () => {
+    reads.deploys = async () => [{ ...deploy, id: "dep_2", status: "building", message: "Fix the cart", revision: "8c1f2ab9d", created_at: Date.now(), started_at: Date.now() }, deploy];
+    render(
+      <MarkStateProvider>
+        <ServicePage id="svc_1" tab="variables" />
+      </MarkStateProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "View the build log" }));
+    expect(screen.getByText("8c1f2ab").parentElement!.textContent).toMatch(/started just now/);
+    expect(nav).toHaveBeenLastCalledWith(expect.objectContaining({ href: expect.stringMatching(/\/dashboard\/apps\/svc_1(\?|$)/) }));
+    expect(nav.mock.lastCall![0].href).not.toContain("tab=");
   });
 
   // A failed read is a failure with a Retry, never "nothing deployed".

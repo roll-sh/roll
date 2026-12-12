@@ -2698,6 +2698,14 @@ static ROWS: &[Row] = &[
     // Changes and work items across the caller's repos (the `search` tool): each result is its
     // repo's, so a token narrowed to some repos keeps only theirs.
     row("GET", "/v1/code/search", "code", R, Tgt::List { items: Some("results"), id_field: "repo", kind: None }),
+    // What waits on the caller's review: each row by its repo, as the grant reads it.
+    row("GET", "/v1/code/review-requests", "code", R, list("repo")),
+    // A person's inbox: each row by its repo, as the grant reads it; the count and the marks are
+    // the person's own state, no repo named.
+    row("GET", "/v1/code/inbox", "code", R, list("repo")),
+    row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
+    row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
@@ -2740,6 +2748,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
     row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
+    // Importing a connected repo again after it failed: with the same connection, its manager's.
+    row("POST", "/v1/code/repos/{owner}/{repo}/import", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks/", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/reviewer", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),

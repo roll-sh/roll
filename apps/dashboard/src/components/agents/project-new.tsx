@@ -16,16 +16,21 @@
  * on its default branch, off for a folder that is someone's working checkout.
  */
 
-import { BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowUpRight, BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
+import { Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
-import { setAgentsView } from "@/lib/agents-surface";
-import type { RepoChoice } from "@/lib/agents-services";
+import { hideAgents, setAgentsView } from "@/lib/agents-surface";
+import type { ProjectChoice, RepoChoice, RepoGroup } from "@/lib/agents-services";
+import { Portrait } from "../repo/avatar";
+import { Link } from "@/components/link";
+import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
 import { ApiError, type GithubRepoChoice, type GithubRepoList } from "@/lib/code-api";
 import type { RepoPick } from "@/lib/project-repos";
 import { GitHubMark } from "../code/shared";
 import { btn, input, primary } from "../ui";
 import { MachineIcon, ProjectIcon } from "./identity";
+import { machineOptions } from "./machine-options";
+import { roleMachine } from "@/lib/machine-roles";
 import { Steps } from "./project-actions";
 import { shortPath } from "./shared";
 import { ADD_MACHINE_EVENT } from "./settings-ui";
@@ -70,7 +75,9 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
   );
   const [picked, setPicked] = useState<string | null>(null);
   const wanted = picked ?? machine;
-  const m = wanted ? machines.find((x) => x.id === wanted) : machines[0];
+  // None asked for: the Development machine (docs/code/agents.md, "Roles"), else the first.
+  const dev = roleMachine(client.data, "development");
+  const m = wanted ? machines.find((x) => x.id === wanted) : (machines.find((x) => x.id === dev?.id) ?? machines[0]);
   const offline = wanted && !m ? client.data.machines.get(wanted)?.value : undefined;
   const [added, setAdded] = useState<string | null>(null);
   const project = added ? client.data.projects.get(added)?.value : undefined;
@@ -81,7 +88,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
       onExited={onExited}
       onClose={onClose}
       title={project ? "Project added" : "Add a project"}
-      lead={project ? undefined : m ? `Agents work in a project: one of your repos (on roll, GitHub or another host) cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
+      lead={project ? undefined : m ? `Agents work in a project: one of your roll projects or repos cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
     >
       {/* The form gives way to where it ended (and back, for another), sliding; the dialog eases to fit. */}
       <SlidePages page={project && m ? "added" : m ? "form" : "none"} direction={project ? 1 : -1}>
@@ -99,7 +106,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
                 className="min-w-0 flex-1"
                 value={m.id}
                 onChange={setPicked}
-                options={machines.map((x) => ({ value: x.id, label: x.name, hint: x.online ? (x.sandbox ? "sandbox" : x.info?.os) : `sandbox · ${machineState(x)}` }))}
+                options={machineOptions(machines, (x) => ({ hint: x.online ? (x.sandbox ? "sandbox" : x.info?.os) : `sandbox · ${machineState(x)}` }))}
               />
             </div>
           )}
@@ -501,7 +508,7 @@ function useGithub(owner: string, q: string): [Github, () => void] {
   return [state, () => setTick((n) => n + 1)];
 }
 
-type Progress = { steps: string[]; now: number; since: number; note?: string };
+type Progress = { steps: string[]; now: number; since: number; note?: string; into?: string };
 
 /** The dashboard's Connect a repository, loaded when someone opens it (it brings the hosts' forms). */
 const ConnectFlow = lazy(() => import("../workspace/repo-picker").then((m) => ({ default: m.ConnectFlow })));
@@ -510,17 +517,22 @@ const ConnectFlow = lazy(() => import("../workspace/repo-picker").then((m) => ({
 const pickLabel = (p: RepoPick) => (p.type === "host" ? p.repo.path : p.type === "git" ? p.url.replace(/^https:\/\//, "") : "the repository");
 
 /**
- * One list of everything that can become a project: the owner's roll code repos, then the
- * person's GitHub repos (imported as a roll repo, then cloned), then a new repo by the name typed,
- * or a folder already on the machine (not on a sandbox: nothing is there but what roll cloned).
+ * One list of everything that can become a project: the roll projects holding repos the viewer
+ * reaches, then the roll code repos by owner (the machine's owner's, then each of the viewer's
+ * orgs', like a laptop cloning its person's org's repos; docs/code/agents.md), then the person's
+ * GitHub repos (imported as a roll repo, then cloned), then a new repo by the name typed, or a
+ * folder already on the machine (not on a sandbox: nothing is there but what roll cloned).
  */
 function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFolder?: () => void; onNew: (name: string) => void }) {
   const { client, owner, services } = useAgents();
   const { error, act } = useAct();
   const [progress, setProgress] = useState<Progress | null>(null);
   const [query, setQuery] = useState("");
-  const [repos, setRepos] = useState<RepoChoice[] | null>(null);
+  const [groups, setGroups] = useState<RepoGroup[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // The person's roll projects holding repos they reach: listed first, each with its page.
+  const [projects, setProjects] = useState<ProjectChoice[]>([]);
+  const [opened, setOpened] = useState<string | null>(null);
   const [github, recheck] = useGithub(owner, query);
   const [connecting, setConnecting] = useState(false);
   // Connecting a repository from another host, in the list's place.
@@ -534,18 +546,42 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
   const [ids] = useState(() => new Map<string, string>());
   useEffect(() => {
     let live = true;
+    if (services)
+      (services.repoGroups ? services.repoGroups(owner) : services.repos(owner).then((repos): RepoGroup[] => [{ owner, org: false, repos }]))
+        .then((g) => live && setGroups(g))
+        .catch((e: Error) => live && setLoadError(e.message));
+    // A project list that can't be read leaves the repos as they are.
     services
-      ?.repos(owner)
-      .then((r) => live && setRepos(r))
-      .catch((e: Error) => live && setLoadError(e.message));
+      ?.projects?.(owner)
+      .then((p) => live && setProjects(p))
+      .catch(() => {});
     return () => {
       live = false;
     };
   }, [services, owner]);
 
   const words = query.trim().toLowerCase();
-  const mine = (repos ?? []).filter((r) => r.name.toLowerCase().includes(words));
-  const names = new Set((repos ?? []).map((r) => r.full_name.toLowerCase()));
+  const all = (groups ?? []).flatMap((g) => g.repos);
+  const byName = new Map(all.map((r) => [r.full_name.toLowerCase(), r]));
+  // A project lists the repos the viewer reaches here; one with none of them isn't listed.
+  const reached = projects.map((p) => ({ ...p, repos: p.repos.filter((r) => byName.has(r.toLowerCase())) })).filter((p) => p.repos.length > 0);
+  const inProject = new Set(reached.flatMap((p) => p.repos.map((r) => r.toLowerCase())));
+  const repoOf = (full: string): RepoChoice => byName.get(full.toLowerCase())!;
+  const shownProjects = reached.filter((p) => p.name.toLowerCase().includes(words) || p.repos.some((r) => r.toLowerCase().includes(words)));
+  // Each owner's repos not in a project above, matching what's typed (`roll/` finds all of roll's).
+  const shownGroups = (groups ?? []).map((g) => ({
+    ...g,
+    repos: g.repos.filter((r) => r.full_name.toLowerCase().includes(words) && !inProject.has(r.full_name.toLowerCase())),
+  }));
+  const own = shownGroups[0]?.repos ?? [];
+  const others = shownGroups.slice(1).filter((g) => g.repos.length > 0 || (g.closed && (!words || g.owner.toLowerCase().includes(words))));
+  const names = new Set(all.map((r) => r.full_name.toLowerCase()));
+  // A repo made the owner's here (imported, connected) joins their group.
+  const addOwn = (repo: RepoChoice) =>
+    setGroups((gs) => {
+      const [first, ...rest] = gs ?? [{ owner, org: false, repos: [] }];
+      return [{ ...first, repos: [repo, ...first.repos.filter((x) => x.full_name !== repo.full_name)] }, ...rest];
+    });
   // A GitHub repo already imported as one of the owner's shows once: as that roll repo.
   const fromGithub =
     github.at === "connected" ? (github.list?.repos ?? []).filter((r) => !(r.connected_repo && names.has(r.connected_repo.toLowerCase())) && r.full_name.toLowerCase().includes(words)) : [];
@@ -562,7 +598,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
   const pickRepo = (r: RepoChoice) => {
     const there = here(r.owner, r.name);
     if (there) return onExisting?.(there.id);
-    setProgress({ steps: [`Clone ${r.full_name} onto ${machine.name}`, "Add it as a project"], now: 0, since: Date.now() });
+    setProgress({ steps: [`Clone ${r.full_name} onto ${machine.name}`, "Add it as a project"], now: 0, since: Date.now(), into: r.owner });
     void act(r.full_name, () => clone(r.owner, r.name)).finally(() => setProgress(null));
   };
   const pickGithub = (r: GithubRepoChoice) => {
@@ -573,7 +609,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
       const repo = await gh.import(owner, r, (p) =>
         setProgress((was) => was && { ...was, note: p.total ? `${p.commits.toLocaleString()} of ${p.total.toLocaleString()} commits` : `${p.commits.toLocaleString()} commits so far` }),
       );
-      setRepos((list) => [repo, ...(list ?? []).filter((x) => x.full_name !== repo.full_name)]);
+      addOwn(repo);
       setProgress((p) => p && { ...p, now: 1, since: Date.now(), note: undefined });
       await clone(repo.owner, repo.name);
     }).finally(() => setProgress(null));
@@ -588,7 +624,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
       const repo = await make(owner, p, (i) =>
         setProgress((was) => was && { ...was, note: i.total ? `${i.commits.toLocaleString()} of ${i.total.toLocaleString()} commits` : `${i.commits.toLocaleString()} commits so far` }),
       );
-      setRepos((list) => [repo, ...(list ?? []).filter((x) => x.full_name !== repo.full_name)]);
+      addOwn(repo);
       const there = here(repo.owner, repo.name);
       if (there) return onExisting?.(there.id);
       setProgress((was) => was && { ...was, now: 1, since: Date.now(), note: undefined });
@@ -609,9 +645,16 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
       window.location.assign(url);
     }).finally(() => setConnecting(false));
   };
+  // A project with one repo clones it; one with several opens to them.
+  const pickProject = (p: ProjectChoice) => {
+    if (p.repos.length === 1) return pickRepo(repoOf(p.repos[0]));
+    setOpened((o) => (o === p.id ? null : p.id));
+  };
   // Enter takes the first thing listed.
   const first = (): (() => void) | null => {
-    if (mine[0]) return () => pickRepo(mine[0]);
+    if (shownProjects[0]) return () => pickProject(shownProjects[0]);
+    const repo = own[0] ?? others.find((g) => g.repos.length)?.repos[0];
+    if (repo) return () => pickRepo(repo);
     const g = fromGithub.find((r) => r.can_import);
     if (g) return () => pickGithub(g);
     if (canCreate) return () => onNew(typedName);
@@ -628,7 +671,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
             since: i === progress.now ? progress.since : undefined,
           }))}
         />
-        <p className="font-mono text-[11px] text-subtle">into {shortPath(`${machine.info?.home ?? "~"}/roll/${owner}/…`, machine.info?.home)}</p>
+        <p className="font-mono text-[11px] text-subtle">into {shortPath(`${machine.info?.home ?? "~"}/roll/${progress.into ?? owner}/…`, machine.info?.home)}</p>
       </div>
     );
 
@@ -641,6 +684,23 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
 
   const row = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.05] focus-visible:outline-none disabled:opacity-45 disabled:hover:bg-transparent";
   const heading = "px-2 pt-2.5 pb-1 text-[11px] font-medium text-subtle first:pt-1";
+  // Several owners: each heads its repos with its name and mark.
+  const multi = (groups?.length ?? 0) > 1;
+  const repoRow = (r: RepoChoice) => {
+    const there = here(r.owner, r.name);
+    return (
+      <li key={r.full_name}>
+        <button type="button" onClick={() => pickRepo(r)} className={row}>
+          {r.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <BookMarked className="size-3.5 shrink-0 text-subtle" />}
+          <span className="min-w-0 flex-1">
+            <span className="block truncate">{r.name}</span>
+            {r.description && <span className="block truncate text-[11px] text-subtle">{r.description}</span>}
+          </span>
+          <span className="shrink-0 text-[11px] text-subtle">{there ? `On ${machine.name}` : "Clone"}</span>
+        </button>
+      </li>
+    );
+  };
   return (
     <div className="space-y-2">
       <form
@@ -655,7 +715,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={github.at === "connected" ? "Search your roll and GitHub repos, or name a new one" : "Search your repos, or name a new one"}
+            placeholder={github.at === "connected" ? "Search your projects, roll and GitHub repos, or name a new one" : reached.length ? "Search your projects and repos, or name a new one" : "Search your repos, or name a new one"}
             aria-label="Find a repo"
             spellCheck={false}
             className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
@@ -663,34 +723,92 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
         </label>
       </form>
       <ul className="h-64 overflow-auto rounded-lg border border-line bg-bg p-1 text-[12.5px]" data-scroll aria-label="Repos">
-        <li role="presentation" className={heading}>
-          {owner} on roll
-        </li>
+        {shownProjects.length > 0 && (
+          <>
+            <li role="presentation" className={heading}>
+              Projects
+            </li>
+            {shownProjects.map((p) => {
+              const one = p.repos.length === 1;
+              const there = one ? here(...(p.repos[0].split("/") as [string, string])) : undefined;
+              const open = opened === p.id;
+              return (
+                <li key={p.id}>
+                  <div className="group/project flex items-center">
+                    <button type="button" onClick={() => pickProject(p)} aria-expanded={one ? undefined : open} className={row}>
+                      <RollProjectIcon project={p} className="size-5" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">{p.name}</span>
+                        <span className="block truncate font-mono text-[11px] text-subtle">{p.repos.map((r) => r.split("/")[1]).join(" · ")}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-subtle">
+                        {one ? (there ? `On ${machine.name}` : "Clone") : `${p.repos.length} repos`}
+                        {!one && <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />}
+                      </span>
+                    </button>
+                    <Link
+                      href={`/dashboard/projects/${p.id}`}
+                      onClick={() => hideAgents()}
+                      title={`Open ${p.name}'s page`}
+                      aria-label={`Open ${p.name}'s page`}
+                      className="ml-0.5 grid size-7 shrink-0 place-items-center rounded-md text-subtle opacity-60 transition-[opacity,background-color,color] group-hover/project:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:opacity-100"
+                    >
+                      <ArrowUpRight className="size-3.5" />
+                    </Link>
+                  </div>
+                  {open && (
+                    <ul className="fade-in mb-1 ml-[1.15rem] border-l border-line pl-1.5">
+                      {p.repos.map((full) => {
+                        const r = repoOf(full);
+                        const at = here(r.owner, r.name);
+                        return (
+                          <li key={full}>
+                            <button type="button" onClick={() => pickRepo(r)} className={row}>
+                              {r.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <BookMarked className="size-3.5 shrink-0 text-subtle" />}
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate">{r.name}</span>
+                                {r.description && <span className="block truncate text-[11px] text-subtle">{r.description}</span>}
+                              </span>
+                              <span className="shrink-0 text-[11px] text-subtle">{at ? `On ${machine.name}` : "Clone"}</span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </>
+        )}
+        {(!multi || own.length > 0 || !words || others.length === 0) && (
+          <li role="presentation" className={`${heading} flex items-center gap-1.5`}>
+            {multi && <Portrait name={groups![0].owner} org={groups![0].org} size={14} />}
+            {multi ? groups![0].owner : reached.length ? "Other repos on roll" : `${owner} on roll`}
+          </li>
+        )}
         {loadError ? (
           <li className="px-2 py-1 text-danger">{loadError}</li>
-        ) : repos === null ? (
+        ) : groups === null ? (
           <li className="px-2 py-1.5 text-subtle">
             <span className="shimmer">Loading repos…</span>
           </li>
-        ) : mine.length === 0 ? (
-          <li className="px-2 py-1.5 text-subtle">{repos.length === 0 ? "No repos yet." : `No repo matches “${query}”.`}</li>
+        ) : own.length === 0 ? (
+          (!multi || !words || others.length === 0) && (
+            <li className="px-2 py-1.5 text-subtle">{!groups[0]?.repos.length ? "No repos yet." : words ? `No repo matches “${query}”.` : "Every repo is in a project above."}</li>
+          )
         ) : (
-          mine.map((r) => {
-            const there = here(r.owner, r.name);
-            return (
-              <li key={r.full_name}>
-                <button type="button" onClick={() => pickRepo(r)} className={row}>
-                  {r.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <BookMarked className="size-3.5 shrink-0 text-subtle" />}
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{r.name}</span>
-                    {r.description && <span className="block truncate text-[11px] text-subtle">{r.description}</span>}
-                  </span>
-                  <span className="shrink-0 text-[11px] text-subtle">{there ? `On ${machine.name}` : "Clone"}</span>
-                </button>
-              </li>
-            );
-          })
+          own.map(repoRow)
         )}
+        {others.map((g) => (
+          <Fragment key={g.owner}>
+            <li role="presentation" className={`${heading} flex items-center gap-1.5`}>
+              <Portrait name={g.owner} org size={14} />
+              {g.owner}
+            </li>
+            {g.closed ? <li className="px-2 pb-1 text-[11.5px] text-subtle">{g.closed}</li> : g.repos.map(repoRow)}
+          </Fragment>
+        ))}
         {github.at !== "none" && (
           <li role="presentation" className={`${heading} flex items-center gap-1.5`}>
             <GitHubMark className="size-3" />
@@ -803,6 +921,7 @@ function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & 
   const { owner, services, demo } = useAgents();
   const { busy, error, act } = useAct();
   const [name, setName] = useState(initialName);
+  const errId = useId();
   const [description, setDescription] = useState("");
   const [priv, setPriv] = useState(true);
   // The idempotency key of this form's create: a retry after a timeout answers the same.
@@ -862,14 +981,15 @@ function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & 
           placeholder="repo-name"
           aria-label="Repo name"
           aria-invalid={!!problem || exists}
+          aria-describedby={problem || exists ? errId : undefined}
           spellCheck={false}
           className="min-w-0 flex-1 bg-transparent py-2 pr-2.5 outline-none placeholder:text-subtle"
         />
       </div>
-      {problem && <p className="text-[11.5px] text-danger">{problem}</p>}
+      {problem && <p id={errId} className="text-[11.5px] text-danger">{problem}</p>}
       {!problem && exists && (
         <p className="flex flex-wrap items-center gap-x-2 text-[11.5px] text-danger">
-          {owner}/{name.trim()} already exists.
+          <span id={errId}>{owner}/{name.trim()} already exists.</span>
           <button type="button" onClick={onCloneInstead} className="font-medium text-accent hover:underline">
             Clone it instead
           </button>

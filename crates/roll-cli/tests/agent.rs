@@ -594,6 +594,36 @@ async fn sigterm_parks_a_waiting_run_and_the_answer_resumes_it_after_a_restart()
     assert!(status.success(), "{status:?}");
 }
 
+/// `roll agent machine set` gives a machine (by name) a role, a colour, tags and a lifetime, and
+/// `--keep` takes the lifetime off; `list` shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_set_marks_a_machine() {
+    let e = env().await;
+    let (s, v) = e.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "scratch" }))).await;
+    assert!(s.is_success(), "{v}");
+    let m = |args: &[&str]| {
+        let mut v = vec!["--json", "agent", "machine", "--owner", "acme"];
+        v.extend_from_slice(args);
+        v.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    let run = |args: Vec<String>| {
+        let e = &e;
+        async move {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = e.run(&refs).await;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        }
+    };
+    let v = run(m(&["set", "scratch", "--role", "development", "--color", "teal", "--tag", "eu", "--tag", "gpu", "--expires", "24h"])).await;
+    assert_eq!(v["appearance"], json!({ "color": "teal", "role": "development", "tags": ["eu", "gpu"] }));
+    assert_eq!(v["temporary"]["lifetime"], json!({ "idle_hours": 24 }));
+    let v = run(m(&["set", "scratch", "--keep"])).await;
+    assert_eq!(v.get("temporary"), None, "{v}");
+    let listed = run(m(&["list"])).await;
+    assert_eq!(listed[0]["appearance"]["role"], "development");
+}
+
 /// `roll agent automation …` drives the automation routes: create from a file, list, get,
 /// disable and enable, run (waiting for the run, exit 1 unless it succeeded), runs, show,
 /// test, catalog, delete; an unknown automation name fails with exit 1.
@@ -1238,4 +1268,120 @@ async fn pool_commands_add_an_account_sealed_to_the_pool_machine() {
     assert!(status.success(), "{status:?}");
     let printed: Vec<String> = log.try_iter().collect();
     assert!(!printed.iter().any(|l| l.contains(CODE)), "{printed:?}");
+}
+
+/// `roll connect` (docs/code/gateway.md, "The public address"): the key read from stdin (never an
+/// argument), its gateway asked of roll (a fake `/v1/connect`), then Claude Code's settings (a link
+/// to a dotfiles copy here, written through and left a link), Codex's config, opencode's and the
+/// shell's startup file set up, the key only in Claude Code's settings and a 0600 file Codex and
+/// opencode read through an environment variable, never in what's printed. `--undo` puts every
+/// file back as it was, its permissions too, and removes what roll made, but leaves what was
+/// changed since and says so. A key roll doesn't know changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
+    use axum::http::HeaderMap;
+    // A key as the gateway makes them (260 random bits and a checksum).
+    let key = roll_auth::credentials::new_secret("rgk_");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (k, b) = (key.clone(), base.clone());
+    let authorized = move |h: &HeaderMap| h.get("authorization").and_then(|v| v.to_str().ok()) == Some(format!("Bearer {k}").as_str());
+    let a2 = authorized.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/connect",
+            axum::routing::get(move |h: HeaderMap| {
+                let (ok, b) = (authorized(&h), b.clone());
+                async move { if ok { axum::Json(json!({ "url": b, "name": "Ada's laptop" })).into_response() } else { axum::http::StatusCode::UNAUTHORIZED.into_response() } }
+            }),
+        )
+        .route(
+            "/v1/models",
+            axum::routing::get(move |h: HeaderMap| {
+                let ok = a2(&h);
+                async move { axum::Json(if ok { json!({ "data": [{ "id": "claude-sonnet-4-5" }, { "id": "gpt-5" }] }) } else { json!({}) }) }
+            }),
+        );
+    use axum::response::IntoResponse;
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    for d in [".claude", ".codex", ".config/opencode"] {
+        std::fs::create_dir_all(h.join(d)).unwrap();
+    }
+    let settings = "{\n  \"env\": {\n    \"FOO\": \"1\"\n  },\n  \"model\": \"opus\"\n}\n";
+    std::fs::create_dir_all(h.join("dotfiles")).unwrap();
+    let codex = "model = \"o5\"\nmodel_provider = \"openai\"\n\n[mcp_servers.x]\nurl = \"https://x.example\"\n";
+    let zshrc = "export A=1\n";
+    std::fs::write(h.join("dotfiles/claude.json"), settings).unwrap();
+    std::fs::set_permissions(h.join("dotfiles/claude.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(h.join("dotfiles/claude.json"), h.join(".claude/settings.json")).unwrap();
+    std::fs::write(h.join(".codex/config.toml"), codex).unwrap();
+    std::fs::write(h.join(".zshrc"), zshrc).unwrap();
+    let roll_with = |args: &[&str], stdin: &str| {
+        use std::io::Write as _;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(args).env_clear().env("HOME", h).env("SHELL", "/bin/zsh").env("PATH", "/nonexistent").env("ROLL_GATEWAY_URL", &base);
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let roll = |args: &[&str]| roll_with(args, "");
+    let connect = |key: &str| roll_with(&["connect"], &format!("{key}\n"));
+
+    // The key is never an argument; one roll doesn't know changes nothing.
+    assert!(!roll(&["connect", &key]).status.success());
+    let other = roll_auth::credentials::new_secret("rgk_");
+    let out = connect(&other);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't know this key"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(h.join(".claude/settings.json")).unwrap(), settings);
+    assert!(!connect("rgk_not-a-key").status.success());
+
+    let out = connect(&key);
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{printed}");
+    assert!(!printed.contains(&key), "the key was printed: {printed}");
+    assert!(printed.contains("Claude Code") && printed.contains("Codex") && printed.contains("opencode"), "{printed}");
+
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    assert_eq!((s["env"]["ANTHROPIC_BASE_URL"].as_str(), s["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), s["env"]["FOO"].as_str(), s["model"].as_str()), (Some(base.as_str()), Some(key.as_str()), Some("1"), Some("opus")));
+    let mode = |p: &str| std::fs::metadata(h.join(p)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(".claude/settings.json"), 0o600);
+    assert!(std::fs::symlink_metadata(h.join(".claude/settings.json")).unwrap().file_type().is_symlink(), "still a link");
+    assert_eq!(std::fs::read_to_string(h.join(".roll/connect-backups/.claude%settings.json")).unwrap(), settings, "backed up first");
+    let c: toml::Table = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap().parse().unwrap();
+    assert_eq!((c["model_provider"].as_str(), c["model"].as_str(), c["mcp_servers"]["x"]["url"].as_str()), (Some("roll"), Some("o5"), Some("https://x.example")));
+    let p = &c["model_providers"]["roll"];
+    assert_eq!((p["base_url"].as_str(), p["env_key"].as_str(), p["wire_api"].as_str()), (Some(format!("{base}/v1").as_str()), Some("ROLL_GATEWAY_KEY"), Some("responses")));
+    assert!(!std::fs::read_to_string(h.join(".codex/config.toml")).unwrap().contains(&key));
+    let o: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".config/opencode/opencode.json")).unwrap()).unwrap();
+    assert_eq!(o["provider"]["roll"]["options"]["apiKey"], "{env:ROLL_GATEWAY_KEY}");
+    assert_eq!(o["provider"]["roll"]["models"].as_object().unwrap().keys().collect::<Vec<_>>(), ["claude-sonnet-4-5"]);
+    assert_eq!(std::fs::read_to_string(h.join(".roll/gateway.env")).unwrap(), format!("ROLL_GATEWAY_KEY={key}\n"));
+    assert_eq!((mode(".roll/gateway.env"), mode(".roll/connect-undo.json")), (0o600, 0o600));
+    let rc = std::fs::read_to_string(h.join(".zshrc")).unwrap();
+    assert!(rc.starts_with(zshrc) && rc.contains(".roll/gateway.env"), "{rc}");
+
+    // Connecting again starts from the files as they were, and undo puts them back but for what the
+    // person changed since: that stays, and undo says so.
+    assert!(connect(&key).status.success());
+    assert_eq!(std::fs::read_to_string(h.join(".zshrc")).unwrap().matches("roll connect >>>").count(), 1);
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    s["env"]["ANTHROPIC_BASE_URL"] = json!("https://my-proxy.example");
+    std::fs::write(h.join(".claude/settings.json"), serde_json::to_string_pretty(&s).unwrap()).unwrap();
+    let out = roll(&["connect", "--undo"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains("Left as it is") && said.contains("env.ANTHROPIC_BASE_URL"), "{said}");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    assert_eq!(s, json!({ "env": { "FOO": "1", "ANTHROPIC_BASE_URL": "https://my-proxy.example" }, "model": "opus" }), "the key went, the person's address stayed");
+    assert!(std::fs::symlink_metadata(h.join(".claude/settings.json")).unwrap().file_type().is_symlink());
+    assert_eq!(mode(".claude/settings.json"), 0o644);
+    assert_eq!(std::fs::read_to_string(h.join(".codex/config.toml")).unwrap(), codex);
+    assert_eq!(std::fs::read_to_string(h.join(".zshrc")).unwrap(), zshrc);
+    for gone in [".config/opencode/opencode.json", ".roll/gateway.env", ".roll/connect-undo.json"] {
+        assert!(!h.join(gone).exists(), "{gone}");
+    }
+    assert!(String::from_utf8_lossy(&roll(&["connect", "--undo"]).stdout).contains("changed nothing"));
 }

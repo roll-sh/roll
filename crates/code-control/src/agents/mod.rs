@@ -15,12 +15,16 @@ pub mod lookup;
 pub mod docs;
 pub mod endpoints;
 pub mod gateway;
+pub mod gateway_me;
+pub(crate) mod gateway_people;
+pub mod public;
 mod code;
 pub mod endpoint_refs;
 mod link;
 mod policy;
 mod pull;
 pub mod sandbox;
+pub mod roles;
 pub mod share;
 pub mod store;
 pub mod tunnel;
@@ -46,6 +50,9 @@ const LINK_QUEUE: usize = 1024;
 /// Stream frames waiting to go out on one link. Credit keeps what waits within the streams'
 /// windows; a stream whose frame finds it full closes.
 const STREAM_QUEUE: usize = 4096;
+/// Frames of the public address's streams (`public.rs`) waiting to go out on the gateway's
+/// machine's link: a queue of their own, so they never fill the one other streams use.
+const PUBLIC_QUEUE: usize = 512;
 /// Events an owner's channel buffers for slow streams (past it they catch up from the table).
 const OWNER_EVENTS: usize = 4096;
 
@@ -80,12 +87,18 @@ pub struct Agents {
     pulling: std::sync::atomic::AtomicBool,
     /// How often it looks, in ms (0: [`pull::PULL_EVERY`]).
     pull_ms: AtomicU64,
+    /// The temporary machines' expiry sweep runs on this node (`roles.rs`).
+    expiring: std::sync::atomic::AtomicBool,
+    /// How often it looks, in ms (0: [`roles::EXPIRY_EVERY`]).
+    expiry_ms: AtomicU64,
     /// The head each project was last asked to pull to, and when, by (machine, project).
     pulls: Mutex<HashMap<(String, String), (String, std::time::Instant)>>,
     /// Integration lookups served lately and sources cooling off a rate limit (`lookup.rs`).
     pub(crate) lookups: lookup::Cache,
     /// Relay-forwarded streams (`tunnel.rs`).
     pub tunnels: tunnel::Tunnels,
+    /// Sources slowed down at the gateways' public addresses after failed keys (`public.rs`).
+    pub(crate) public_failures: public::Failures,
 }
 
 struct LinkHandle {
@@ -94,6 +107,8 @@ struct LinkHandle {
     tx: mpsc::Sender<RelayFrame>,
     /// Forwarded streams' frames (binary messages), in order.
     streams: mpsc::Sender<bytes::Bytes>,
+    /// The public address's streams' frames ([`PUBLIC_QUEUE`]).
+    public: mpsc::Sender<bytes::Bytes>,
     close: Arc<Closer>,
 }
 
@@ -141,6 +156,8 @@ pub(crate) struct OwnerHub {
 struct Pending {
     frame: RelayFrame,
     waiters: Vec<oneshot::Sender<Reply>>,
+    /// Not the machine's activity (a page reading it): a sandbox isn't kept up for it.
+    quiet: bool,
 }
 
 /// A link as its task sees it.
@@ -148,6 +165,7 @@ pub(crate) struct Attached {
     pub(crate) conn: u64,
     pub(crate) rx: mpsc::Receiver<RelayFrame>,
     pub(crate) streams: mpsc::Receiver<bytes::Bytes>,
+    pub(crate) public: mpsc::Receiver<bytes::Bytes>,
     pub(crate) close: Arc<Closer>,
 }
 
@@ -283,8 +301,9 @@ impl Agents {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(LINK_QUEUE);
         let (stx, streams) = mpsc::channel(STREAM_QUEUE);
+        let (ptx, public) = mpsc::channel(PUBLIC_QUEUE);
         let close = Arc::new(Closer::default());
-        let old = self.links.lock().insert(machine_id.to_string(), LinkHandle { conn, owner_id: owner_id.into(), tx: tx.clone(), streams: stx, close: close.clone() });
+        let old = self.links.lock().insert(machine_id.to_string(), LinkHandle { conn, owner_id: owner_id.into(), tx: tx.clone(), streams: stx, public: ptx, close: close.clone() });
         if let Some(old) = old {
             old.close.kick(Kick::Replaced);
         }
@@ -294,7 +313,7 @@ impl Agents {
             }
         }
         self.linked.notify_waiters();
-        Attached { conn, rx, streams, close }
+        Attached { conn, rx, streams, public, close }
     }
 
     /// A stream frame to a machine's link, if it has one with room.
@@ -303,6 +322,21 @@ impl Agents {
             Some(l) => l.streams.try_send(bytes::Bytes::from(f.encode())).is_ok(),
             None => false,
         }
+    }
+
+    /// [`Self::send_stream`] for a frame of one of the public address's streams.
+    pub(crate) fn send_public_stream(&self, machine_id: &str, f: &agent_proto::TunnelFrame) -> bool {
+        match self.links.lock().get(machine_id) {
+            Some(l) => l.public.try_send(bytes::Bytes::from(f.encode())).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Waits until the public streams' queue to `machine_id` has room for `n` frames (at once
+    /// when it's gone: the send fails then).
+    pub(crate) async fn public_room(&self, machine_id: &str, n: usize) {
+        let Some(public) = self.links.lock().get(machine_id).map(|l| l.public.clone()) else { return };
+        drop(public.reserve_many(n.min(PUBLIC_QUEUE)).await);
     }
 
     /// The link `conn` ended. True if it was still the machine's link (it's offline now).
@@ -347,12 +381,13 @@ impl Agents {
 
     /// A daemon's reply: to everyone waiting for that command.
     pub(crate) fn replied(&self, machine_id: &str, id: &str, reply: Reply) {
+        let p = self.pending.lock().remove(&(machine_id.to_string(), id.to_string()));
         // A command's reply is activity too (a sandbox stays up a window after it).
-        self.touch(machine_id);
-        if let Some(p) = self.pending.lock().remove(&(machine_id.to_string(), id.to_string())) {
-            for w in p.waiters {
-                let _ = w.send(reply.clone());
-            }
+        if !p.as_ref().is_some_and(|p| p.quiet) {
+            self.touch(machine_id);
+        }
+        for w in p.into_iter().flat_map(|p| p.waiters) {
+            let _ = w.send(reply.clone());
         }
     }
 
@@ -361,6 +396,17 @@ impl Agents {
     /// it again (another sender's is a conflict); a link that
     /// drops and comes back within the wait gets the command again (the daemon runs an id once).
     pub(crate) async fn command(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, timeout: Duration) -> Reply {
+        self.command_as(machine_id, id, by, command, grant, timeout, false).await
+    }
+
+    /// [`Self::command`] that isn't the machine's activity: a sandbox's idle window goes on (a
+    /// page that polls never keeps it up).
+    pub(crate) async fn command_quiet(&self, machine_id: &str, id: String, by: String, command: Command) -> Reply {
+        self.command_as(machine_id, id, by, command, None, self.command_timeout(), true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn command_as(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, timeout: Duration, quiet: bool) -> Reply {
         let tx = match self.links.lock().get(machine_id) {
             Some(l) => l.tx.clone(),
             None => return error(ErrorCode::MachineOffline, "the machine isn't connected"),
@@ -381,7 +427,7 @@ impl Agents {
                 }
                 None => {
                     let frame = RelayFrame::Command { id, by, command: Box::new(command), grant: grant.map(Box::new) };
-                    pending.insert(key.clone(), Pending { frame: frame.clone(), waiters: vec![wtx] });
+                    pending.insert(key.clone(), Pending { frame: frame.clone(), waiters: vec![wtx], quiet });
                     Some(frame)
                 }
             }
@@ -394,7 +440,9 @@ impl Agents {
         }
         // Activity when it goes out, not only when it was asked for: a woken sandbox's command
         // waited for its daemon.
-        self.touch(machine_id);
+        if !quiet {
+            self.touch(machine_id);
+        }
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => error(ErrorCode::MachineOffline, "the machine went away"),
@@ -425,7 +473,8 @@ impl Code {
             online: self.agents.online(&m.id),
             info: m.info.clone(),
             sandbox: m.sandbox.clone(),
-            appearance: m.appearance,
+            appearance: m.appearance.clone(),
+            temporary: m.temporary.as_ref().map(|t| agent_proto::Temporary { lifetime: t.lifetime, expires_at: t.ends().max(0) as u64, waiting: t.waiting.clone() }),
             created_at: m.created_at.max(0) as u64,
             last_seen: m.last_seen.map(|t| t.max(0) as u64),
         }
@@ -434,7 +483,7 @@ impl Code {
     /// Publish a machine's change. Callers hold the owner's order lock across the write that
     /// took its cursor and this.
     pub(crate) fn publish_machine(&self, m: &store::MachineRow) {
-        let ev = StreamEvent::Machine { cursor: m.cursor, machine: self.machine_json(m) };
+        let ev = StreamEvent::Machine { cursor: m.cursor, machine: Box::new(self.machine_json(m)) };
         let _ = self.agents.hub(&m.owner_id).events.send(Arc::new(ev));
     }
 }

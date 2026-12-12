@@ -271,10 +271,11 @@ async fn a_renewed_certificate_is_served_without_a_restart() {
     idle.sync_once().await.unwrap();
     assert_eq!(issuer.issued.load(Ordering::SeqCst), 0);
 
-    // The issuing node orders both sets; another node, serving, loads what it stored.
+    // The issuing node orders every set; another node, serving, loads what it stored.
     let issuing = manager(&CertStore::new(), Some(issuer.clone()), Arc::new(LocalSingleton));
     issuing.sync_once().await.unwrap();
-    assert_eq!(issuer.issued.load(Ordering::SeqCst), 2);
+    let sets_n = sets.len();
+    assert_eq!(issuer.issued.load(Ordering::SeqCst), sets_n);
     let stored = objects.get(&roll_edge::certs::object_key("product")).await.unwrap().unwrap();
     assert!(!stored.windows(11).any(|w| w == b"PRIVATE KEY"), "keys are stored sealed");
     let store = CertStore::new();
@@ -291,7 +292,7 @@ async fn a_renewed_certificate_is_served_without_a_restart() {
     // Within 30 days of expiry: the issuing node renews; the serving node picks it up on its next
     // poll, with the listener still up.
     issuing.sync_once().await.unwrap();
-    assert_eq!(issuer.issued.load(Ordering::SeqCst), 4);
+    assert_eq!(issuer.issued.load(Ordering::SeqCst), 2 * sets_n);
     assert_eq!(served_cert(addr, "api.roll.test").await, first, "not before it polls");
     serving.sync_once().await.unwrap();
     let renewed = served_cert(addr, "api.roll.test").await;

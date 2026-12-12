@@ -619,7 +619,7 @@ async fn remove(State(code): S, caller: Caller, Path(owner): Path<String>) -> Re
             take_off(&code, &row, &by_name).await;
         }
     }
-    code.agents.tunnels.close_owner(&code, &o.id, None, "the org's pool was removed");
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Pool, None, "the org's pool was removed");
     // A host that's gone took the sign-ins with it.
     if let Ok(host) = host_of(&code, &p) {
         host_command(&code, &host, &format!("remove_{}", o.id), &caller.identity().unwrap_or_default(), Command::PoolRemove {}).await?;
@@ -1042,7 +1042,7 @@ fn refused(who: &str, reply: Reply) -> Error {
     let why = format!("{who}: {message}");
     match code_ {
         ErrorCode::Invalid => Error::Invalid(why),
-        ErrorCode::NotFound | ErrorCode::Conflict => Error::Conflict(why),
+        ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::KeyGone => Error::Conflict(why),
         ErrorCode::MachineOffline | ErrorCode::Timeout => unreachable(why),
         ErrorCode::Provider | ErrorCode::Internal => Error::Unprocessable(why),
     }
@@ -1171,7 +1171,7 @@ async fn machine_leave(State(code): S, caller: Caller, Path((owner, machine)): P
             }
         }
     }
-    code.agents.tunnels.close_owner(&code, &o.id, Some(&machine), "the machine left the pool");
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Pool, Some(&machine), "the machine left the pool");
     code.db.sql().write(|c| -> code_sql::Result<()> {
         c.execute("DELETE FROM pool_machines WHERE owner_id = ? AND machine_id = ? AND kind = 'member'", params![o.id, machine])?;
         audit(c, &o.id, None, &by, "pool.machine.leave", &json!({ "machine": machine }))

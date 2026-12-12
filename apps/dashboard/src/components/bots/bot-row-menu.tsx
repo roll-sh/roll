@@ -4,6 +4,7 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator } from "@/components/agents/ui
 import { openTeammate } from "@/lib/bots-panel";
 import { chatChanged, putTeamBot, type TeamRow } from "@/lib/bots-team";
 import { useViewer } from "@/lib/viewer";
+import { noticeFailed } from "@/lib/notice";
 
 /** A row's menu (a right-click, or its "…"): Open, Profile, Start fresh, Pause or Resume. */
 export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | { x: number; y: number } | null; onClose: () => void }) {
@@ -42,7 +43,7 @@ export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | {
             void act(async (api) => {
               await api.freshChat(b.owner, b.handle);
               chatChanged(b.id);
-            }).catch(() => null)
+            }).catch((e) => noticeFailed(`Couldn't start fresh with ${b.display_name}`, e))
           }
         >
           <Eraser className="size-3.5" />
@@ -51,7 +52,7 @@ export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | {
         {pauses && (
           <>
             <MenuSeparator />
-            <MenuItem onClick={() => void act(async (api) => putTeamBot(await (b.state === "active" ? api.pause(b.owner, b.handle) : api.resume(b.owner, b.handle)))).catch(() => null)}>
+            <MenuItem onClick={() => void act(async (api) => putTeamBot(await (b.state === "active" ? api.pause(b.owner, b.handle) : api.resume(b.owner, b.handle)))).catch((e) => noticeFailed(`Couldn't ${b.state === "active" ? "pause" : "resume"} ${b.display_name}`, e))}>
               {b.state === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
               {b.state === "active" ? "Pause" : "Resume"}
             </MenuItem>

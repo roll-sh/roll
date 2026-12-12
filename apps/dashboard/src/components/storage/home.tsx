@@ -15,7 +15,7 @@ import {
   type StorageUsageAll,
 } from "@/lib/storage-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
+import { AdminsOnly, btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
 import { ACCOUNTS_HREF, API_HREF, IAM_HREF, StorageIdentity, useConsoleSession, useScope } from "./console";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
@@ -60,7 +60,7 @@ function useMonthToDate(scope: string) {
 
 export function StorageHome() {
   const navigate = useNavigate();
-  const { info, buckets, offline, denied, refresh } = useStorage();
+  const { info, buckets, offline, denied, admins, refresh } = useStorage();
   const { busy, error, setError, run } = useAction(refresh);
   const [tabRaw, setTabRaw] = useHashTab<Tab>(TAB_VALUES, "buckets");
   const [creating, setCreating] = useState(false);
@@ -108,7 +108,9 @@ export function StorageHome() {
         </div>
       </div>
 
-      {offline && !buckets ? (
+      {admins ? (
+        <AdminsOnly what="Storage" />
+      ) : offline && !buckets ? (
         <Offline />
       ) : !info && denied ? (
         <ErrorNote error={denied} />

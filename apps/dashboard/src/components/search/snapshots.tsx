@@ -1,5 +1,6 @@
 import { Camera, ChevronRight, Plus, RotateCcw, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { shown } from "@/lib/shown";
 import { formatBytes } from "@/lib/roll-api";
 import { esJson, searchApi, type SearchCluster } from "@/lib/search-api";
 import {
@@ -101,7 +102,7 @@ function useSnapshots(cluster: SearchCluster) {
   const running = snapshots.some((s) => s.state === "IN_PROGRESS") || !!policies?.some((p) => p.info.in_progress);
   useEffect(() => {
     if (!running) return;
-    const t = setInterval(load, 2000);
+    const t = setInterval(() => shown() && void load(), 2000);
     return () => clearInterval(t);
   }, [running, load]);
 
@@ -730,15 +731,20 @@ function RestoreProgress({ cluster, indices, onClose }: { cluster: SearchCluster
   useEffect(() => {
     if (done) return;
     let alive = true;
+    // One read at a time (a slow answer never stacks a second), and none while the tab is hidden.
+    let reading = false;
     const poll = async () => {
+      if (reading || !shown()) return;
+      reading = true;
       try {
         const r = await esJson<Record<string, { shards?: [] }>>(cluster.id, "GET", `${path}?ignore_unavailable=true`);
         if (alive) setRows(recoveryProgress(r));
       } catch (e) {
         if (alive) setError(e instanceof Error ? e.message : String(e));
       }
+      reading = false;
     };
-    poll();
+    void poll();
     const t = setInterval(poll, 1000);
     return () => {
       alive = false;

@@ -24,8 +24,19 @@ GET /v1/code/agents/{owner}/events                                              
 DELETE /v1/code/agents/{owner}/gateway                                          a person's: the gateway runs on one person's machine with their upstream keys
 GET /v1/code/agents/{owner}/gateway                                             a person's: the gateway runs on one person's machine with their upstream keys
 PUT /v1/code/agents/{owner}/gateway                                             a person's: the gateway runs on one person's machine with their upstream keys
+DELETE /v1/code/agents/{owner}/gateway/accounts/{account}                       a person's: the subscription accounts they connected
+PATCH /v1/code/agents/{owner}/gateway/accounts/{account}                        a person's: the subscription accounts they connected
+POST /v1/code/agents/{owner}/gateway/keys                                       a credential: a public key, sealed to the person who asked
+DELETE /v1/code/agents/{owner}/gateway/keys/{client}                            a person's: who reaches the gateway from outside
+GET /v1/code/agents/{owner}/gateway/me                                          a person's: their own model access page (agents' tokens get a 403)
 POST /v1/code/agents/{owner}/gateway/members                                    a credential: a member's client key is sealed to it
 DELETE /v1/code/agents/{owner}/gateway/members/{machine}                        a person's: the gateway's members
+POST /v1/code/agents/{owner}/gateway/move                                       a credential: carries the gateway's sign-ins and keys, sealed host to host
+PUT /v1/code/agents/{owner}/gateway/public                                      a person's: who reaches the gateway from outside
+POST /v1/code/agents/{owner}/gateway/signins                                    a person's: signing their own subscription in, in their browser
+DELETE /v1/code/agents/{owner}/gateway/signins/{id}                             a person's: signing their own subscription in, in their browser
+GET /v1/code/agents/{owner}/gateway/signins/{id}                                a person's: signing their own subscription in, in their browser
+POST /v1/code/agents/{owner}/gateway/signins/{id}/finish                        a credential: the pasted sign-in address, sealed to the host
 POST /v1/code/agents/{owner}/install-codes                                      a credential: a one-use code that becomes a machine's token, for a person to paste on their computer
 GET /v1/code/agents/{owner}/integrations                                        a person's: Slack and Discord installs
 POST /v1/code/agents/{owner}/integrations/{platform}/install                    a person's: installing is OAuth in a browser
@@ -45,7 +56,7 @@ GET /v1/code/agents/{owner}/lookup/{source}/{kind}                              
 POST /v1/code/agents/{owner}/lookup/{source}/{kind}                             the dashboard's pickers for an integration's things
 POST /v1/code/agents/{owner}/machines                                           a machine joins with `roll agent up` (device login)
 DELETE /v1/code/agents/{owner}/machines/{machine}                               a person's: removing a machine ends its link
-PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: renaming a machine
+PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: naming a machine, its role, colour, tags and lifetime (a lifetime deletes a sandbox)
 POST /v1/code/agents/{owner}/sandboxes                                          a person's: a sandbox is a machine billed while it runs
 DELETE /v1/code/agents/{owner}/sandboxes/{id}                                   a person's: a sandbox's disk goes with it
 POST /v1/code/agents/{owner}/sandboxes/{id}/start                               a person's: a sandbox is a machine billed while it runs
@@ -146,6 +157,7 @@ PATCH /v1/code/repos/{owner}/{repo}/reviewer                                    
 POST /v1/code/repos/{owner}/{repo}/transfer                                     an admin's: the repo moves to another owner (an org) they manage too
 GET /v1/code/repos/{owner}/{repo}/webhooks                                      an admin's: a webhook's URL and signing secret
 PUT /v1/code/repos/{owner}/{repo}/remote                                        a credential: connecting a repo to its host again is a person's, with their connection or token
+POST /v1/code/repos/{owner}/{repo}/import                                       a person's: an import that failed is retried by who manages the repo, after reading why
 POST /v1/code/repos/{owner}/{repo}/webhooks                                     an admin's: a webhook's URL and signing secret
 DELETE /v1/code/repos/{owner}/{repo}/webhooks/{id}                              an admin's: a webhook's URL and signing secret
 GET /v1/code/repos/{owner}/{repo}/webhooks/{id}                                 an admin's: a webhook's URL and signing secret
@@ -214,3 +226,8 @@ GET /v1/code/work/{id}/bot-sessions                                             
 GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
+GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change
+GET /v1/code/inbox                                                              a person's own inbox, read by the dashboard; an agent token has none
+GET /v1/code/inbox/count                                                        the dashboard's unread count of a person's own inbox
+POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
+POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard

@@ -108,7 +108,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - A TLS config takes its provider from `roll_tls::provider(<the one you'd use>)`, never one made
     in place: a FIPS build (`--features fips` on rolld and roll, docs/secrets.md "A FIPS build")
     swaps it for aws-lc's FIPS module there, and a roll-tls test fails on any other.
-  - `crates/pg-proxy` is the Postgres wire proxy; its transaction pooling is roll apps' thread's to build (docs/postgres/pooled-url.md, "Decided"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
+  - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
@@ -602,16 +602,41 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       Code's chat (popups scale from their trigger, disclosures animate their height, sheets
       slide in, 150–300 ms, reduced motion honoured); its components name the T3 files they
       follow.
-  - The gateway (docs/code/gateway.md): `crates/model-gateway` is roll's model gateway (Messages,
-    Chat and Responses in; the owner's API-key upstreams out; translation, failover, client keys,
-    usage). One machine's daemon runs it in-process (`agent-host/src/gateway.rs`), managed only by
-    `gateway.*` commands (no management HTTP API); members join through the relay
-    (`code-control/src/agents/gateway.rs`) with a client key sealed straight to them. Never: a
-    consumer-subscription login as an upstream (the gateway is API keys only; an org's
-    subscriptions go through its pool, never the gateway), a client presented as another, or
-    another key of the same provider after a 429 (an org's pool moving a request to another of its
-    accounts is the pool's own routing, which the org chose). Every place a machine uses it shows `GatewayNotice` (its
-    requests go out from the gateway's computer).
+  - The gateway (docs/code/gateway.md): `crates/model-gateway` is roll's model gateway.
+    - **In and out.** Messages, Chat and Responses come in. Out go the owner's API-key upstreams,
+      and the owner's subscription sign-ins for every provider CLIProxyAPI signs into that roll
+      built (`subscription/`, gateway.md "Subscriptions"). It does translation, failover, client
+      keys and usage.
+    - **Where it runs.** One machine's daemon runs it in-process (`agent-host/src/gateway.rs`),
+      managed only by `gateway.*` commands (no management HTTP API). Sign-ins are
+      `gateway.signin.*`. Members join through the relay (`code-control/src/agents/gateway.rs`)
+      with a client key sealed straight to them.
+    - **Pooling subscriptions is the owner's call.** Several accounts per provider take turns, and
+      a 429 moves the request to the next account. Add no gate refusing it.
+    - **Sign-ins live only on the host machine.** They stay in its 0600 `gateway.db` (like
+      `agent.db`), never in roll's control plane, relay, database, logs, errors or `Debug`. A
+      sign-in's tokens never leave the host daemon in the clear. The one way they leave is a move
+      (gateway.md "Moving it"): `gateway.export` seals them, with the upstream keys, to the new
+      host's `seal_key` from its own `hello` (`roll-gateway-move:<move_id>`), the relay passes the
+      box to `gateway.import` in memory without opening, storing or logging it, and the old host
+      forgets them once the new one took them in. Both commands come from the relay only (the
+      commands route refuses them): never seal a host's sign-ins to a key a caller chose.
+    - **Never** a client presented as another: no spoofed headers, user agents, device profiles or
+      system prompts. A client's own identifying headers pass only when it sent them. The one
+      exception (the owner's request) is Antigravity and Devin, which work only as their own
+      clients: those two subscriptions go out as the Antigravity IDE and as `devin-cli`, every
+      faked value in `model-gateway/src/subscription/disguise.rs`. Nowhere else, no other provider.
+    - **Never** another API key of the same provider after a 429. A subscription's own accounts,
+      and an org's pool moving a request to another of its accounts, are routing the owner
+      chose.
+    - **Its people** (`code-control/src/agents/gateway_people.rs`, gateway.md "Members' limits",
+      "Leaving"): a key of someone who doesn't manage the gateway has the plan's members' limits
+      (a daily budget per person, on the host), never limits they chose; a public key works only
+      while its maker is in the org, asked on every request; leaving pauses the accounts they
+      connected (durable until the host is back), which stay theirs to remove. A person's caps
+      count places held in the same write. "Your model access" never wakes the host.
+    - **`GatewayNotice`.** Every place a machine uses the gateway shows it (its requests go out
+      from the gateway's computer).
   - Chat ops (docs/code/chatops.md): `crates/code-chat` is the Slack and Discord wire (no roll
     types); `crates/code-control/src/chatops/` holds installs, the action queue, bindings, and the
     `slack`/`discord`/`github` triggers and steps. A platform's request is verified (signature and
