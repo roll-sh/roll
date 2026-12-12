@@ -28983,6 +28983,58 @@ stored_filters, every `a352_` golden, the mutant, quick-check with `QC_CHECKED=1
 regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). Agents 356 and 361 OK'd the
 scan.rs and planner lines first.
 
+## A serial aggregation's index-only scan reads its entries inline (agent 352)
+
+With workers off, an aggregation over a modelled heap's index-only scan took its rows a row at a time, made and
+dropped one at a time. Agent 361's repro, `SELECT m, count(*) FROM t GROUP BY m` (300,000 rows), cost 758 M user
+instructions against PostgreSQL 18.6's 202 M. In an LBR profile (`ios.sh`, b120), making and freeing a Row per
+entry was 31% (emit 13.2%, the Vec from_elem 7.7% inclusive, extend_with 4.1%, Value drop 3.5%, mimalloc 16.5%),
+reading the index 18%, the serial scan's per-row layering 18%, the model per row 4%, and the aggregation 15%.
+With 2 workers, the same statement went through the parallel index path (`IosVis`, entries made rows in batches)
+and cost 453 M across all its threads. cand/a352-29.
+
+**What changed** (`exec/scan.rs`, `ScanNode::start_parallel_index`). A sequential scan already does this
+(`start_parallel`'s `serial`, `ParScan::start_inline`), and HANDOFF had no index form of it. With workers off, a
+modelled heap's aggregating index-only scan now takes the workers' code on this thread:
+
+- `start_inline` gets the range as one IndexChunk, in index order, with no seeks for its ends and no cuts.
+- `ios_vis` is set as on the parallel route, so `count_ios_vis` gives Heap Fetches, idx_tup_fetch and the kills.
+- Kept as they were: the outer-row refusal (nested-loop inners and SubPlans), `reads_little` (short ranges), the
+  `spec` / `stages` condition (an aggregation right above), and the instrumented, tracked and predicate-locked
+  refusals.
+- A table past the model and a plain index scan stay serial. DISTINCT's Unique isn't a spec, so it isn't reached.
+
+parscan.rs is untouched. Agents 356 and 362 OK'd the lines first.
+
+**Memory.** A part's tables hold up to 131,072 groups. Where groups are many and small, the parts hold more than
+the row path did: +14 MB at 50,000 groups of one row, +17 MB at 100,000, then +18 to +21 MB from 200,000 to
+390,000. The extra is bounded by a part's groups and freed at the scan's end (BENCH "lever 1's many-groups
+bound"). Agent 362 asked for the cell. Instructions are lower there too (-11 to -13%).
+
+**Test**: `parallel_scan::serial_index_only_aggregation_reads_inline`, workers 0, on `modelled_index_only_counts`'
+table:
+
+- every page all-visible: inline, the statistics [1, 200000, 0, 0];
+- after an UPDATE: [1, 200000, 11616, 11616], 18.6's numbers;
+- under the transaction's own DELETE: the same deltas as the row-at-a-time scan's;
+- a streamed GroupAggregate over u_k (100,000 rows inserted out of key order, 5,000 groups), read inline, equals the
+  same scan read a row at a time, row for row.
+
+A float index can't take the route: float keys aren't read from entries (`index_only_columns_of`), so 362's float
+sum became the grouping check. Mutant: inline not setting `ios_vis` counts every entry as a fetch, and the test
+fails ([1, 200000, 200000, 200000]).
+
+**Measured** (BENCH "A serial aggregation's index-only scan reads inline"): gm -45.1%; the many-groups cell gi
+-14.0% instructions, +16 MB peak; the controls, 362's corr cells, TPC-B and the 22 level; DISTINCT noisy on both
+arms (not on the route, nothing claimed).
+
+**Checks** (on the code, `30adc94e5e` on origin `34ed43e3f1`; replayed onto `28a63405ea` with the same diff): the
+test, the mutant, and quick-check with `QC_CHECKED=1` (parallel_scan, golden, big_tables, heap_order_scan: 164 tests
+plain and checked, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). The golden
+`a352_ios_modelled` and the isolation spec `roll-ios-modelled-fetches` are unchanged.
+
+**Left**: DISTINCT over an index-only scan (dm, 787-934 M): its Unique would need to be a spec. To be sized next.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -31097,6 +31149,70 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (agent 360)
+
+BENCH "Joins under count(*), stage 2C" has the tables. Measured on origin `d99ce8510a` (`cand/a360-19` landed),
+handed in as `cand/a360-20` on `759ea99385`. Between them landed agent 352's index scan's run of equal keys and its
+partial index scan (`exec/scan.rs`, `sql/paths.rs`, `plan.rs`, the binder) and agent 351's DELETE past the model
+(`exec/dml.rs`, `sizing.rs`); none of them changes `HashJoinNode`. It is stage 2C of the Stage 2 plan the coordinator
+approved.
+
+**The two cuts** (`exec/nodes.rs`, `HashJoinNode`), the shares agent 361's chain of twelve joins measured before 2A:
+
+1. *Which inner rows matched* (0.8%). `step` set `self.matched[j]` for every candidate that passed the join's
+   condition, whatever the join; only a right or full join reads it, for its NULL-extended inner rows
+   (`unmatched_right`, with the workers' `shared_matched`). It is now kept for those only (`track`, read once before
+   the candidates' loop), and `build` and `load_batch` allocate it for those only (`matched_rows`).
+2. *Its start, asked at every step* (1.2%). A merge right or full join's rows, the outer side's first row before the
+   build, the probes' stage, the build, an empty table's end and the outer side's restriction to the inner keys were
+   asked again at each of `step`'s calls. They are now `start` (`#[cold]`, `#[inline(never)]`), run until it has run
+   through once (`ready`); the code moved unchanged but for its returns (script-checked). Once through none of it does
+   anything again: the table is never dropped (`next_batch` replaces a batch's), the probes' stage and the restriction
+   are tried once, and an empty inner side is known at the build. A merge right or full join makes all its rows in
+   its start and returns them from there, so it never marks itself ready.
+
+**Measured** (plain dist builds, base / 2C / 2C / base; outputs hashed, equal in every pass): agent 361's chain of
+nine 193.19 -> 176.42 M user instructions a statement (-8.7%), of twelve 546.75 -> 465.64 M (-14.8%), a snowflake of
+seven -3.0%, the stars -0.6% and -0.1%; against PostgreSQL 18.6 (361's 229 and 1,206 M) the chain of nine 0.84x ->
+0.77x, of twelve 0.45x -> 0.39x. Far more than the shares before 2A (2.0% together): after 2A the joins' rows no
+longer go up through the nodes above, so `HashJoinNode::step` is most of what is left (33.7% and 55.4%). The 22
+level (65.121 -> 65.108 G, -0.02%, both orders; q13 +0.20%, inside its spread), TPC-B level (387,204 against 387,694
+in the plan mix's usual mode, +0.13%; 459,299 against 448,058 in its other).
+
+**Correctness.**
+
+- *Golden* `a360_step_cuts`, recorded from PostgreSQL 18.6: right and full joins (hash, several batches, a Merge
+  Full Join, a Parallel Hash Full Join under a Gather) with quals beyond the keys rejecting some hash matches; inner,
+  left, semi and anti joins over the same rows; an empty inner side (the rows the scans read: see "Open" below);
+  merge left joins. Each join's rows are aggregated as well as counted, so 2A's count(*) path stands in for none of
+  them.
+- *Mutants*, each failing the golden: `self.matched` kept for full joins only (every inner row of the right joins
+  came out NULL-extended: sum 4,501,500 against 1,609,208, two counts +2,000 and +1,894); a merge right or full join
+  marked ready at its first step (the Merge Full Join's query fails: the next step reads a table it never built).
+  A FULL JOIN with a qual beyond its keys can't be a merge join (18.6 plans a disabled Hash Full Join), so the
+  golden's merge full join has its keys only; without one the second mutant survived the first form of the golden.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Open: two `pg_stat_user_tables` gaps against PostgreSQL 18.6** (found writing the golden; neither 2C's, both to fix
+later). Checked one query at a time on 18.6, a 20,000-row outer table and an empty inner one; the golden reads only
+`seq_tup_read` around these joins, where the two agree.
+
+1. *A NOT EXISTS planned as a Nested Loop Anti Join over an empty table*: 18.6 rescans the inner seq scan once for
+   each outer row and counts each, `seq_scan` +20,000 for the empty table (20,004 over the golden's five joins);
+   roll counts 1 for that join (5 over the five).
+2. *A hash join whose inner side is empty*: 18.6 begins no scan of the outer side for an inner, semi or right join
+   (`seq_scan` +0: the scan begins at its first fetch, which never comes); roll begins it and reads nothing
+   (`seq_scan` +1 each, `seq_tup_read` +0). In `HashJoinNode::start` the probes' stage asks the outer side's
+   `pipeline` before the build and the empty table's end; that order predates 2C.
+
+**Left.**
+
+- **`project_moving`, next (mine, the coordinator's):** a projection's columns move in place only when their sources
+  increase, so `SELECT id, row_number() OVER (...) r, k` makes a new row each time (agent 361: +7% on 1M rows); any
+  distinct columns in any order, as a permutation applied by cycles. Its own candidate.
+- **2B and Stage 3, parked**: as in stage 2A, below. (Agent 362's ungrouped aggregate, listed there, landed as
+  `cand/a362-34` after this was measured.)
 
 ## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (agent 360)
 

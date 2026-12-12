@@ -5235,6 +5235,50 @@ The plans are the same on both arms. On b120 the index-only scan's filter `b < 1
 hold, so each row was fetched. On n120 the filter is empty, and the rows come from the entries. The nl cell's
 n120 figure includes `pred_reduced`'s copy of the plan at every rescan.
 
+## A serial aggregation's index-only scan reads inline: the plain dist pair (2026-12-12, agent 352)
+
+HANDOFF "A serial aggregation's index-only scan reads its entries inline" has what changed. Plain dist builds
+(`tools/dist.sh`): **b121** = origin `34ed43e3f1`, **n121** = cand/a352-29's code (`30adc94e5e`). B / N / N / B.
+
+Agent 361's repro (`~/.cache/a352/ios.sh`, lane A): a fresh server, t (300,000 rows; k and m of 1,000 values, y an
+md5), an index on each column, VACUUM ANALYZE, CHECKPOINT. No parallel workers; idx is the default plan, seq has
+index scans off. User instructions a run (10 counted), and peak anon+shmem over them:
+
+| cell | b121 | n121 | |
+|---|---:|---:|---:|
+| gm idx: `SELECT m, count(*) FROM t GROUP BY m` (GroupAggregate over t_m's IOS, 1,000 groups) | 758.1 / 739.1 M | 411.5 / 411.5 M | -45.1% |
+| gm seq (control) | 304.3 / 304.3 M | 304.3 / 304.3 M | level |
+| gi idx: `SELECT id, count(*) FROM t GROUP BY id` (300,000 groups of one row) | 1,309.5 / 1,306.4 M | 1,124.4 / 1,124.4 M | -14.0% |
+| gi idx peak | 86.7 / 85.8 MB | 104.0 / 101.4 MB | +16 MB |
+| gi seq (HashAggregate, control) | 1,446.8 / 1,446.6 M | 1,446.9 / 1,446.8 M | level |
+| corr_group, agent 362's (2 runs) | 945.7 / 945.7 M | 945.7 / 945.7 M | level |
+| corr_ordagg, agent 362's (2 runs) | 1,017.0 / 1,017.1 M | 1,017.8 / 1,018.4 M | level |
+| dm idx: `SELECT DISTINCT m FROM t` | 805 / 787 M | 782 / 934 M | noisy |
+| dm seq | 778 / 768 M | 763 / 787 M | noisy |
+
+dm swings on both arms, under both plans, and isn't on the route (its Unique isn't a spec): nothing is claimed for
+it. gi's cycles aren't claimed: b121 520 / 774 M at 0.2 / 1.9 foreign cores, n121 892 / 686 M at 3.1 / 1.7.
+
+**Lever 1's many-groups bound** (`~/.cache/a352/gin.sh`, lane A): a fresh table g (id int, pad), one row per id,
+g_id, `SELECT id, count(*) FROM g GROUP BY id`, GroupAggregate over g_id's IOS, 5 counted runs. Below 200,000 rows
+the planner hashes over a sequential scan, so the 50,000 and 100,000 cells set `enable_seqscan` and `enable_hashagg`
+off (and `min_parallel_index_scan_size = 0`). The heap model holds 400,000 versions, and a bigger table doesn't take
+the route.
+
+| groups | b121 | n121 | | b121 peak | n121 peak | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 50,000 | 253.3 / 250.8 M | 221.9 / 221.9 M | -11.9% | 28.5 / 27.4 MB | 42.0 / 42.0 MB | +14.0 MB |
+| 100,000 | 502.0 / 501.9 M | 448.8 / 448.8 M | -10.6% | 41.0 / 41.8 MB | 58.1 / 59.4 MB | +17.4 MB |
+| 200,000 | 857.1 / 857.1 M | 748.5 / 748.5 M | -12.7% | 35.0 / 35.1 MB | 55.6 / 56.7 MB | +21.1 MB |
+| 300,000 | 1,285.9 / 1,286.0 M | 1,123.0 / 1,123.0 M | -12.7% | 44.9 / 44.4 MB | 61.6 / 64.4 MB | +18.4 MB |
+| 390,000 | 1,672.6 / 1,671.0 M | 1,462.0 / 1,462.1 M | -12.5% | 50.2 / 50.5 MB | 70.0 / 70.9 MB | +20.1 MB |
+
+The extra peak grows up to a part's 131,072 groups and stays at +18 to +21 MB past it, from 200,000 groups to 390,000.
+
+TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000 warmed and 480,000 counted, lane
+A): 304,630 / 309,764 -> 310,191 / 304,090 user instructions a transaction, level. TPC-H SF1's 22 (lane C, hashes
+equal): 65.144 / 65.122 G -> 65.121 / 65.124 G, level.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -6400,6 +6444,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (2026-12-12, agent 360)
+
+HANDOFF "Joins under count(*), stage 2C" has what it means.
+- **Plain dist builds:** **c31b** = origin `d99ce8510a` (`cand/a360-19` landed), **c31n** = + the two cuts in
+  `HashJoinNode::step` (`cand/a360-20`'s code).
+- **The probes:** agent 361's, through `bench/pi.sh` (round "Joins under count(*)" has the method).
+
+### Agent 361's join probes (M user instructions a statement; c31b / c31n / c31n / c31b; outputs hashed, one hash a probe)
+
+| probe | c31b runs | c31n runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 193.19 / 193.19 | 176.42 / 176.42 | -8.68% | 229 | 0.84x -> 0.77x |
+| chain of twelve (20) | 546.75 / 546.76 | 465.64 / 465.64 | -14.84% | 1206 | 0.45x -> 0.39x |
+| snowflake of seven (60) | 88.40 / 88.40 | 85.71 / 85.71 | -3.04% | 32.8 | 2.70x -> 2.61x |
+| star of eight (10) | 99.51 / 99.51 | 98.89 / 98.90 | -0.62% |  |  |
+| star of ten (3) | 760.29 / 760.28 | 759.60 / 759.59 | -0.09% |  |  |
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c31b -> c31n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9125 (-0.00%) | 2 / 2 |
+| q02 | 1.5340 -> 1.5328 (-0.08%) | 2 / 2 |
+| q03 | 3.2214 -> 3.2219 (+0.02%) | 2 / 2 |
+| q04 | 0.9190 -> 0.9192 (+0.02%) | 2 / 2 |
+| q05 | 1.7796 -> 1.7800 (+0.02%) | 2 / 2 |
+| q06 | 2.6920 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1700 -> 2.1701 (+0.00%) | 2 / 2 |
+| q08 | 0.9967 -> 0.9973 (+0.06%) | 2 / 2 |
+| q09 | 6.7789 -> 6.7864 (+0.11%) | 2 / 2 |
+| q10 | 4.2405 -> 4.2370 (-0.08%) | 2 / 2 |
+| q11 | 0.4805 -> 0.4797 (-0.17%) | 2 / 2 |
+| q12 | 5.7033 -> 5.7038 (+0.01%) | 2 / 2 |
+| q13 | 3.5009 -> 3.5078 (+0.20%) | 2 / 2 |
+| q14 | 0.9677 -> 0.9675 (-0.02%) | 2 / 2 |
+| q15 | 1.0557 -> 1.0567 (+0.09%) | 2 / 2 |
+| q16 | 1.9659 -> 1.9612 (-0.24%) | 2 / 2 |
+| q17 | 1.3190 -> 1.3187 (-0.03%) | 2 / 2 |
+| q18 | 13.8716 -> 13.8513 (-0.15%) | 2 / 2 |
+| q19 | 0.3597 -> 0.3595 (-0.05%) | 2 / 2 |
+| q20 | 0.5393 -> 0.5396 (+0.04%) | 2 / 2 |
+| q21 | 4.6678 -> 4.6678 (-0.00%) | 2 / 2 |
+| q22 | 0.4450 -> 0.4451 (+0.01%) | 2 / 2 |
+| sum | 65.121 -> 65.108 (-0.02%) | |
+
+q13 (+0.20%) is the largest increase, q09 (+0.11%) the next; q13's passes on one arm span 0.3% (stage 2A's six
+windows).
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c31b / c31n / c31n / c31b)
+
+| run | c31b | c31n | c31n | c31b |
+|---|---:|---:|---:|---:|
+| iu | 387204 | 387694 | 448058 | 459299 |
+| tps | 5119 | 6049 | 3455 | 3391 |
+
+The first pair is the plan mix's usual mode (387,694 against 387,204, +0.13%), the second its other (tps 3,391 and
+3,455: 448,058 against 459,299, -2.4%), each arm in it once (BENCH's TPC-B notes); TPC-B has no joins.
 
 ## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (2026-12-10, agent 360)
 
