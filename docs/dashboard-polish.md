@@ -1524,7 +1524,7 @@ while muted only a mention of them writes their row there, and their row stays a
 lists only unread rows, one kind of cause (mentions, replies, assigned, or their pull requests'
 outcomes) or one repo on request, and each row says whether it's muted, with a bell to mute it there.
 A pull request's and an issue's own page has the same mute in its side column, under
-Notifications (GitHub's; #PAGE_MUTE).
+Notifications (GitHub's; #2566).
 
 ## Next
 
