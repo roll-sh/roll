@@ -1437,7 +1437,7 @@ words never reach the fake Slack. The follower streams a turn's words once the t
 reschedules itself with a compare-and-swap on `chat_actions.next_at` (`Handled::Again`, which does
 nothing when the swap misses); the test logs nothing to tell which.
 
-## Link previews, served comments, and releases (#2526, #2528, #2530, #RELEASES)
+## Link previews, served comments, and releases (#2526, #2528, #2530, #2533)
 
 A link to a repo, a pull request or an issue unfurls as a large card (#2526, GitHub's): one renderer
 (`lib/og-card.tsx`, satori and resvg) draws it and agents' share card. The three image routes read as
@@ -1450,7 +1450,7 @@ a repo of that name. It counts the public repos the anonymous read lists, never 
 A public issue's comments are in its served page (#2528): the server's issue read takes them too, and
 the conversation starts from them with no loading state, then reads again as the viewer.
 
-Releases (#RELEASES, GitHub's) are a tag with a title and notes; their downloads are the tag's
+Releases (#2533, GitHub's) are a tag with a title and notes; their downloads are the tag's
 archives (#2522). A release makes its tag at a branch when the tag is new and never moves one that
 exists; drafts are its writers'; "latest" is the newest published that isn't a prerelease; deleting a
 release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `/releases/tag/{tag}`
