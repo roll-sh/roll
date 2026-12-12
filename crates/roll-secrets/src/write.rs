@@ -1572,15 +1572,11 @@ impl Secrets {
         }
     }
 
-    /// Prepare and apply `items` to `env_slug` as one change, refusing a protected environment
-    /// unless `force` (an approved request, a rotation).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit(&self, project: &str, env_slug: &str, items: Vec<Item>, via: Via, message: &str, if_seq: Option<i64>, force: bool, caller: &Caller) -> Result<Applied> {
-        self.commit_with(project, env_slug, items, &[], via, message, if_seq, force, caller)
-    }
 
-    /// [`Self::commit`], checking each key's expected version in the same transaction
-    /// (`if_version`: the key moved since it was read, so the change is refused as `stale`).
+    /// Prepare and apply `items` to `env_slug` as one change, refusing a protected environment
+    /// unless `force` (an approved request, a rotation), and checking each key's expected version
+    /// in the same transaction (`if_version`: the key moved since it was read, so the change is
+    /// refused as `stale`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_with(&self, project: &str, env_slug: &str, items: Vec<Item>, expect: &[(usize, i64)], via: Via, message: &str, if_seq: Option<i64>, force: bool, caller: &Caller) -> Result<Applied> {
         self.commit_then(project, env_slug, items, expect, via, message, if_seq, force, caller, &|_, _, _, _| Ok(()))
