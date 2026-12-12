@@ -202,13 +202,20 @@ server.
    request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
    many of its requests wait at once.
 
-   **A `_bulk` whose client goes completes**, as Elasticsearch's does (`RestBulkAction` runs it
-   on a plain client, and a bulk's task isn't cancellable), so every item of a bulk the node
-   received lands. It runs on its worker taken out of the reactor (`block_in_place`), where its
-   connection isn't polled, so its request stays in flight while its items apply: it keeps its
-   cluster's `max_in_flight` permit (no unload runs under them), and what it applied becomes
-   durable as any write's does. While it waits on an endpoint it holds no pool or node slot, as above; what it holds is
-   the permit, its thread and the endpoint call, and it takes the slots back for its items.
+   **A write whose client goes completes**, as Elasticsearch's does: Elasticsearch cancels
+   only searches when their connection closes (`RestCancellableNodeClient`), and runs every
+   other request it received to its end. So a `_bulk`, a single-document write (`_doc`,
+   `_create`, `_update`, a delete), a by-query run, an index's creation or mapping, a `_flush`
+   or a snapshot taken with `wait_for_completion` lands whole. Once the node has the whole
+   request, a write runs on a task of its own holding its lease
+   (`search_server::node::Lease::acquire_and_serve`): dropping the connection drops only the
+   wait for the answer. The lease keeps the request in flight until the write ends and is
+   durable, so its cluster's `max_in_flight` permit stays taken and no unload runs under it.
+   While it waits on an endpoint it holds no pool or node slot, as above. What it holds is the
+   permit, the task and the endpoint call, and it takes the slots back for the work after.
+   Searches (and an async search's submit) still stop with their client, as on Elasticsearch,
+   and so does a call to an inference endpoint, which stores nothing
+   (`search_es::rest::cancels_with_client`).
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

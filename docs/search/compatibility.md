@@ -1665,6 +1665,20 @@ Checked against Elasticsearch 9.5.5 (captures in
   exactly as Elasticsearch's; a non-cancellable task answers `doesn't support cancellation`.
   `_cat/tasks` lists the real tasks. A client that disconnects cancels its search; a graceful
   stop lets requests run for 10 s, then cancels what still runs.
+- A client that disconnects stops only a search, as on Elasticsearch, which cancels only what
+  runs on a `RestCancellableNodeClient`. Everything else the node received runs to its end. The
+  rows marked ✓ were checked on Elasticsearch 9.5.5: a mock inference endpoint held each call
+  for 15 s, and the client gave up after 2 s.
+
+  | Request | When its client disconnects |
+  | --- | --- |
+  | `_search`, `_msearch`, `_count`, templates, scrolls, `_knn_search`, `_terms_enum`, `_pit`, `_rank_eval`, `_mvt`, ES\|QL, SQL, EQL, `_async_search` submit | stops (task cancelled) |
+  | `_bulk`, `_doc` ✓, `_create` ✓, `_update` ✓, `DELETE` of a document | completes, the document lands |
+  | `_update_by_query` ✓, `_delete_by_query`, `_reindex` (remote too) | completes |
+  | index creation, mappings, settings, aliases, `_refresh`, `_flush`, `_forcemerge`, `_open`/`_close`, resizes, rollovers | completes |
+  | `_snapshot` create and restore with `wait_for_completion` | completes |
+  | `PUT _inference/…` ✓ (its check call to the endpoint), pipelines, `_ingest/…/_simulate` | completes |
+  | `POST _inference/…` (a call to the endpoint) | roll closes the upstream call. Elasticsearch let it answer ✓; it stores nothing either way |
 - A node can cap how long one request that searches runs, so that no tenant's request holds a
   worker of a node that many tenants share. Elasticsearch has no such cap. The cap is the node
   setting `roll.search.max_time` (rolld's `--search-max-time`): 60 s on a daemon with an
