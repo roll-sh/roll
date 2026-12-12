@@ -36015,6 +36015,17 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-21`** (plain dist, **r54** on `7f4085a617`; a bare count reads a column block's rows from
+its entries):
+- Format 5's `count(*)` over a 1M-row table in column blocks is -5.35%, now +0.58% against format 4
+  (was +6.22%).
+- **Left, a gap for the flip table:** `count(*)` over a modelled heap with displaced rows (agent 362's
+  scout table: +8.1% against format 4). Its chunks read through `DisplacedFill`, whose `fill_count` is
+  the trait's default and makes the rows.
+- The next lever there is a counting path for `DisplacedFill`: the inner source's count, less the
+  displaced rows passed over in the chunk, plus those put in it. It applies to both formats.
+- The default stays off.
+
 **`cand/a356-20`** (plain dist, **r52** on `817aad1e89`; an aggregating scan's row path reads a
 column block's row from its columns): on the row path format 5 is now under format 4, the wide scan
 -10.4%, the LIKE-filtered one -8.4% and agent 362's mm_filter -1.2% (they were +8.8%, +11.6% and
@@ -36323,6 +36334,67 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a bare count reads a column block's rows from its entries (`cand/a356-21`, agent 356)
+
+Builds, plain dist: **h29** origin's `7f4085a617`, **r54** this candidate on it (`1e37b4d07c`). BENCH
+"Storage format 5, cand/a356-21" has every cell. Agent 352 agreed the storage lines (`storage/mod.rs`,
+`sst.rs`, `batch.rs`) and agent 351 the `txn/mod.rs` one.
+
+**Where it was.** Agent 352's `f044cf93ed` counts a row block's rows without making them
+(`Scan::fill_count`, `Block::run_count`). A reader of column blocks never counted:
+- `Reader::can_count` asked for no lazy rows;
+- `Scan::fill_count` returned to `fill_batch` when the scan had column blocks (`merge.cols`).
+
+So format 5's bare `count(*)` made every row: +6.2% against format 4 over a 1M-row table in column
+blocks, and +66% on gate2's count steps before (B) (now level, those read row blocks since).
+
+**What changed:**
+- `Scan::fill_count_cols` (`fill_count`'s copy for a scan with column blocks):
+  - heads found as `fill_batch_lazy` finds them (`position::<true>`, no row made);
+  - a block's rows after its head counted from its entries (`Block::run_count`: a column block keeps a
+    row block's entries, restarts and trailer, and holds no deletion and no value stored out of line);
+  - any other row filled into rows dropped unmade and counted.
+- `fill_count` keeps format 4's loop as it was.
+- `Block::run_count`'s assertion no longer refuses a column block.
+- `Reader::can_count` takes a reader of column blocks once its batch is taken (the lazy rows still note
+  the taken batch until the next fill; `next_count` clears them), from a source that may count after its
+  lazy fills: `FillRows::counts_after_lazy`, true for the store's `Scan`, `TxnScan` and `BulkFill` over
+  them, false by default.
+
+**A worker panic on the way.**
+- The first form let any lazy reader count.
+- A modelled heap's chunks with displaced rows read through `DisplacedFill`, whose `fill_count` is the
+  trait's default: it fills again over rows it holds from the lazy fills. With format 5,
+  `SELECT count(*) FROM wide` (agent 362's scout table) stopped its workers (`RowBatch::get`, an index
+  into an emptied buffer).
+- `counts_after_lazy` keeps `DisplacedFill` (and `KeyedFill`, `ListFill`, `IndexChunk`) on today's path.
+- **Mutant:** `counts_after_lazy` true on `DisplacedFill` fails `counts_over_column_blocks_match_serial`'s
+  wide table: the workers panic at batch.rs:669, and the count comes back as "a parallel scan worker
+  stopped".
+
+**Measured** (r54 against h29, exact counts, user instructions a query; results equal in every arm):
+- Format 5's `count(*)` over a 1M-row table in column blocks: **-5.35%** (104.9 -> 99.3 M). Against
+  format 4: +0.58% (h29: +6.22%).
+- Format 5's `count(*)` over the wide table (200,000 rows, 50 columns): level. Its chunks read
+  through `DisplacedFill`; against format 4 it stays +8.1%.
+- Every other cell level both ways (within 0.08%).
+- gate2: the bulk script, the TPC-H-data reads and the 22 level both ways (format 5's 22 +0.06 /
+  +0.05%). q11 and q13 moved past 0.3% in gate2 and were counted exactly: within their run-to-run
+  spread, on paths the change doesn't reach (neither is a bare count; BENCH has the counts).
+
+**Tests:**
+- `storage::column_blocks_count_their_rows` counts a table's column blocks in fills of every size
+  against a plain scan's rows:
+  - the column blocks alone;
+  - with newer versions and deletions in the memtable and in an L0 file;
+  - at an older snapshot;
+  - several versions kept in the blocks;
+  - a range cut inside blocks.
+- `parallel_scan::counts_over_column_blocks_match_serial` checks a table loaded by inserts (so it
+  reaches column blocks) and the wide table, serial, parallel and without vectors. It covers deletions
+  and updates and a snapshot from before them, and with the switch on asserts the rows counted over
+  column blocks.
 
 ## Storage format 5: an aggregating scan's row path reads a column block's row from its columns (`cand/a356-20`, agent 356)
 

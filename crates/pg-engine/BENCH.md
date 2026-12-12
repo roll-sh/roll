@@ -10330,6 +10330,40 @@ ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
 
+## Storage format 5, cand/a356-21: a bare count reads a column block's rows from its entries (2026-12-12, agent 356)
+
+HANDOFF "Storage format 5: a bare count reads a column block's rows from its entries". Plain dist on
+`7f4085a617`: **h29** that head, **r54** the candidate (`1e37b4d07c`). Earlier forms: r53 (`c575766030`,
+any lazy reader counted: format 5's `count(*) FROM wide` stopped its workers).
+
+**Cells** (`s344/bench/gq.sh`: `wide` is agent 362's scout table, 200,000 rows, and `bulk` 1M rows of
+mm_filter's shape, each loaded by 8 INSERTs so a compaction writes column blocks; each query 10 times in
+one message under perf stat, user instructions of the server's cgroup a query):
+
+| query | h29 format 4 | r54 format 4 | h29 format 5 | r54 format 5 |
+|---|---|---|---|---|
+| `SELECT sum(c37), count(c50), max(c2) FROM wide` | 387,703,660 | 387,649,578 | 319,351,935 | 319,289,096 |
+| `SELECT max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE 'v1%'` | 328,227,888 | 328,198,369 | 282,239,747 | 282,179,509 |
+| `SELECT max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE 'value 1%'` | 705,005,191 | 704,960,217 | 700,191,311 | 700,132,504 |
+| `SELECT sum(c37), count(c50) FROM wide` | 363,032,602 | 362,945,348 | 288,314,830 | 288,278,525 |
+| `SELECT sum(a) FROM bulk` | 315,210,932 | 315,172,783 | 309,736,534 | 309,731,454 |
+| `SELECT count(*), sum(id) FROM bulk WHERE a > 100` | 394,645,731 | 394,583,174 | 388,871,251 | 388,841,414 |
+| `SELECT count(*) FROM bulk` | 98,754,841 | 98,741,678 | 104,929,210 | 99,319,144 |
+| `SELECT count(*) FROM wide` | 56,180,508 | 56,133,884 | 60,730,979 | 60,691,958 |
+
+**gate2** (h29 against r54, two alternating pairs; g36 for the bulk script and the reads, g36b for TPC-H,
+whose client was `bench-h29` after g36's `bench-r2` was gone):
+- Switch off: the bulk script level (`create_index` -0.15 / -0.59%, `update_half` -0.25 / +0.03%); the
+  TPC-H-data reads level (range +0.16 / +0.09%, range1k +0.01 / +0.08%, point +0.30 / +0.86%);
+  the 22 level: every query within 0.2%, except q11 -1.03 / +0.38%, q13 +0.75 / -0.48% and q19
+  +0.06 / +0.46% (the pairs disagree).
+- Format 5: the bulk script level (`analyze` -1.03 / -0.00%, the count steps within 0.08%);
+  the 22 +0.06 / +0.05% (57.570 -> 57.605 G, 57.559 -> 57.589 G); q11 +1.26 / +0.58% and q13 +0.42 /
+  +0.44%, so counted exactly after (`tpch/cnt2.sh`, two runs each, h29 then r54): q11 1,325.6 / 1,323.4 M
+  against 1,323.6 / 1,330.8 M (+0.21%; r54's two runs 0.54% apart), q13 10,150.2 / 10,151.2 M against
+  10,203.6 / 10,176.9 M (+0.39%; r54's two runs 0.26% apart). Neither is a bare count (`Pre::counts`
+  takes no group keys): the change's path isn't taken. The rest within 0.17%.
+
 ## Storage format 5, cand/a356-20: an aggregating scan's row path reads a column block's row from its columns (2026-12-09, agent 356)
 
 HANDOFF "Storage format 5: an aggregating scan's row path reads a column block's row from its
