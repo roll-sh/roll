@@ -2062,6 +2062,47 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## A DELETE's dead tuple past the model (2026-12-12, agent 351)
+
+HANDOFF "Tables past the model: a DELETE's dead tuple, and the update that prunes it and stays" has
+the change. Plain dist builds:
+- **b40**: origin `2096d744dc`.
+- **n80**: `b1fcd94721`, the change on b40 (the code handed in, replayed).
+- **n78 / n79**: the first build, before the cuts: n78 = `f30b21f0df` (cand/a351-44 on
+  `668449dcb8`), n79 = `68ccb0c9fd` on `2096d744dc`. n79 against n78 crossed an origin change
+  (cand/a362-33), so the first build's TPC-B pair isn't the change's.
+
+The bulk script, G instructions a step, B/N/N/B:
+
+| step | b40 | n80 | |
+|---|---|---|---|
+| delete_quarter | 3.622 / 3.622 | 3.823 / 3.823 | +5.55% |
+| update_half | 9.743 / 9.746 | 9.757 / 9.757 | +0.13% |
+| create_index | 2.228 / 2.225 | 2.216 / 2.210 | -0.61% |
+| the others | | | within +-0.4% (truncate and drop_table, under 0.01 G, aside) |
+
+The first build: delete_quarter 3.622 / 3.621 (n78) -> 3.912 / 3.912 (n79), +8.0%.
+
+`delete_quarter` deletes 250,000 rows past the model: +201 M is about 800 instructions a row (the
+first build: 1,160). Its profile (`instructions:upp`, period 100,003, roll's connection threads
+1.383 -> 1.584 G):
+
+| | M |
+|---|---:|
+| `est_deleted`, inlined in `delete_batch_rows` (the key's hash, the record's row entry, `moved`, the row's entry cleared) | +86.0 |
+| `storage::row::stored_tuple_len` (the row's tuple length from its stored bytes) | +68.4 |
+| `EstHeap::run_tid` (the first build's `rowid_tid`: +23 M) | +16.4 |
+| `Record::deleted_on` | +13.4 |
+| `scan::stored_tid` | +6.5 |
+
+TPC-B-like, 32 clients, 480,000 seeded, exact instructions a transaction on the connection threads,
+B/N/N/B: b40 270,247 / 271,115; n80 267,611 / 266,328 (level; TPC-B runs no DELETE).
+
+362's repro (420,000 rows past the model, its six steps; `~/.cache/a351/probes/ouprobe.sh`): with
+n80 every page holds as many tuples as 18.6's (pages 636, 1273, 1910, 2547: 141 / 141 / 142 / 141;
+page 2949: 134); the sum is still `1.200000002939596e+18` (18.6: `1.2000000029395932e+18`), the rows'
+order within pages (cand/a351-46).
+
 ## An index-only scan past the model after a VACUUM (2026-12-09, agent 351)
 
 HANDOFF "Tables past the model: an index-only scan after a VACUUM fetches nothing" has the change.

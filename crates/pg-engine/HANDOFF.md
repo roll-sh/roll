@@ -10846,6 +10846,66 @@ dead tuple, so an update on that page went to the end where 18.6 prunes and stay
 **Lines replaced** (for the push guard): in `exec/sizing.rs`, `placed`'s appended branch, three
 lines from `3028e9f42f` (2026-11-15).
 
+## Tables past the model: a DELETE's dead tuple, and the update that prunes it and stays (agent 351)
+
+`cand/a351-45`: one code commit and this section, on origin's `d99ce8510a`. BENCH "A DELETE's
+dead tuple past the model" has the runs. The second difference found in agent 362's float-sum
+repro (the first was the shared ctids, cand/a351-44).
+
+**The difference.** PostgreSQL 18.6's heap_delete leaves the deleted version on its page. An
+update whose read of the page runs heap_page_prune_opt (free space under a tenth of a page) removes
+it, its line pointer LP_DEAD, and the new version fits there: a HOT update on the same page. Past
+the model (≈400,000 versions) the pages record (`estpages::Record`) knew only what updates did to a
+page, so an update on a page a DELETE had left a dead tuple on found it loaded and full, and put
+its new version at the end of the table. In 362's repro the pages of the rows `DELETE ... WHERE id %
+99991 = 0` removed (636, 1273, 1910, 2547) had one tuple fewer than 18.6's, and page 2949 four more.
+
+**What changed** (`exec/sizing.rs`, `exec/sizing/estpages.rs`, `exec/dml.rs`):
+- `est_deleted`, from `deleted` and `deleted_rows`, finds each deleted row's page as an update finds
+  its old version's: the record's row entry, `moved`, the TID it is stored with, else its run
+  (`EstHeap::run_tid`, which looks at the previous row's run and the next first: a bulk DELETE's
+  rows come in key order). `Record::deleted_on` adds the dead version to the page (`Dead::dead`,
+  its bytes, the deleter's xid), a page not kept starting as loaded (`Page::loaded`, shared with
+  `update_on`), the previous row's slot looked at first. The row's own entry goes.
+- A bulk DELETE sizes each row from its stored bytes (`stored_tuple_len`), decoding it only where a
+  value needs that; a table of fixed-length NOT NULL columns is sized once (`BulkDelete::fixed`),
+  for rows that hold every column (one stored before an ADD COLUMN is shorter).
+- The kept record's form is unchanged: its `Dead` fields hold a deleted version.
+- A row placed nowhere (no record entry, `moved`, stored TID or row id) is left out, as before.
+  A primary-key table's bulk-deleted rows were checked: a 20-row bulk DELETE of a 20,000-row table
+  past a 5,000-version model gives 18.6's places for the updated neighbours (`(2,227)` ... `(24,227)`;
+  before, `(88,113)` ...).
+
+**Cost** (BENCH has the runs): the bulk script's `delete_quarter` (250,000 rows past the model)
+3.622 -> 3.823 G, +5.55%, about 800 instructions a deleted row; its other steps level; TPC-B level
+(it runs no DELETE). By the step's profile, of +201 M: `est_deleted` (the key's hash, the record's
+row entry, the `moved` lookup, the row's entry cleared) +86 M, `stored_tuple_len` +68 M, `run_tid`
++16 M, `deleted_on` +13 M, `stored_tid` +6.5 M. A first build cost +8.0% (1,160 a row); the run and
+page-slot hints, the rows collected once and the fixed-length shortcut took it here. Approximating
+the dead bytes (the stored row's length, or the page's as-loaded row size) would save most of the
+sizing, but it decides the very fits this change is for, so it stays exact (the coordinator's call).
+
+**Tests** (PostgreSQL 18.6): `big_tables::an_update_stays_where_a_delete_left_room`, a table keyed
+by row ids and one with a primary key, a row deleted alone and three in one statement, then updates
+of their pages' neighbours (`(0,227)=101 (2,227)=501 (6,227)=1501`; roll gave `(13,63)..(13,65)`),
+and the scan's order; modelled and past the model. A mutant that drops `est_deleted` fails it.
+
+**362's repro after this and cand/a351-44:** every page holds as many tuples as 18.6's. The sum still
+differs (`1.200000002939596e+18` against `1.2000000029395932e+18`): the order of rows within pages
+(row 99983 at `(2745,94)` in 18.6, `(2745,99)` here), because an UPDATE past the model places its
+new versions in key order, not in the order 18.6's scan reaches the old ones. That is cand/a351-46.
+
+**Left:**
+- an UPDATE past the model places its new versions in key order (above; cand/a351-46);
+- a system column in an aggregate's FILTER (`SELECT count(*) FILTER (WHERE (ctid::text::point)[0]
+  >= 88) FROM t` fails with "column \"ctid\" does not exist", 18.6 runs it): agent 361's binder
+  fix, cand/a361-27.
+
+**Lines replaced** (for the push guard): in `exec/dml.rs` and `exec/sizing.rs`, the bulk DELETE's
+call of `deleted_rows` and its signature, a line each from `0257cd8880` (agent 321, 2026-11-25); in
+`exec/sizing/estpages.rs`, `update_on`'s three as-loaded lines from `6d1921a99a` (agent 331,
+2026-11-26), moved unchanged into `Page::loaded`.
+
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
 `cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
