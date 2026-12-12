@@ -1142,7 +1142,7 @@ impl Sealer {
     /// Whether `sealed` opens with the current key alone.
     fn opens_current(&self, aad: &str, sealed: &str) -> bool {
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sealed) else { return false };
-        let Some(rest) = raw.strip_prefix(b"rav1") else { return false };
+        let Some(rest) = raw.strip_prefix(b"rav1").filter(|r| r.len() >= 28) else { return false };
         self.0.sealing().0.open(aad.as_bytes(), rest).is_some()
     }
 
