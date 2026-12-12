@@ -2,6 +2,7 @@ import { Check, Globe, Lock, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-re
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { viewerBots, type MemoryEntry } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
@@ -119,7 +120,9 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
   const [text, setText] = useState(m.text);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const confirm = async (ownerWide: boolean) => {
+  const confirmNote = async (ownerWide: boolean) => {
+    // Every repository's turns read it from then on, a private repo's too: asked first.
+    if (ownerWide && !(await confirmAction("Confirm this note for every repository? Every turn of this bot reads it as its own note, in private repositories too.", { action: "Confirm for every repository" }))) return;
     setBusy(true);
     setError(null);
     try {
@@ -213,12 +216,12 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
           </div>
           <span className="flex shrink-0 gap-0.5 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
             {m.untrusted && (
-              <button type="button" disabled={busy} onClick={() => void confirm(false)} aria-label="Confirm" title="Confirm: turns read it as its own note" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+              <button type="button" disabled={busy} onClick={() => void confirmNote(false)} aria-label="Confirm" title="Confirm: turns read it as its own note" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
                 <Check className="size-3.5" />
               </button>
             )}
             {m.repo && (
-              <button type="button" disabled={busy} onClick={() => void confirm(true)} aria-label="Confirm for every repository" title="Confirm for every repository" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+              <button type="button" disabled={busy} onClick={() => void confirmNote(true)} aria-label="Confirm for every repository" title="Confirm for every repository" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
                 <Globe className="size-3.5" />
               </button>
             )}
