@@ -214,9 +214,10 @@ server.
    While it waits on an endpoint it holds no pool or node slot, as above. What it holds is the
    permit, the task and the endpoint call, and it takes the slots back for the work after.
    A call to an inference endpoint completes too, as Elasticsearch lets it answer. Searches (and
-   an async search's submit) still stop with their client, as on Elasticsearch. So does any
-   other request that only reads, known by its action (`indices:data/read/…`, `…:monitor/…`;
-   `search_es::rest::on_disconnect`), since stopping it changes nothing a client can see. A
+   an async search's submit) still stop with their client, as on Elasticsearch. So does a
+   `POST` known to only read: its listed action reads (`indices:data/read/…`, `…:monitor/…`;
+   never an action guessed from the API's name; `search_es::rest::on_disconnect`). Stopping it
+   changes nothing a client can see, and anything not known to read completes. A
    write whose client went away has no connection left, so a graceful stop's HTTP drain doesn't
    wait for it: `Node::shutdown` does, up to its deadline, then unloads by force.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard

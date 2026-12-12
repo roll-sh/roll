@@ -988,28 +988,29 @@ pub struct OnDisconnect {
     pub stops: bool,
 }
 
-/// [`OnDisconnect`] for `method` `uri` on a cluster of `dialect`. A request that only reads is
-/// told by its action, the name authorization knows it by ([`privileges::action_of`]):
-/// `indices:data/read/…`, `indices:monitor/…` or `cluster:monitor/…`, or one of the reads
-/// Elasticsearch files under an admin action (`_analyze`, a datafeed's preview, the security
-/// queries); a `GET` or `HEAD` always does. A `DELETE` never only reads (closing a scroll or a
-/// point in time frees it), and neither does a call to an inference endpoint, which
-/// Elasticsearch lets answer.
+/// [`OnDisconnect`] for `method` `uri` on a cluster of `dialect`. Besides a search, only a
+/// `POST` known to read stops: its action, the name authorization knows it by, is listed
+/// ([`privileges::listed_action`], never a name-built guess) and reads (`indices:data/read/…`,
+/// `indices:monitor/…` or `cluster:monitor/…`), or it's one of the reads Elasticsearch files
+/// under an admin action (`_analyze`, a datafeed's preview, the security queries). A call to an
+/// inference endpoint completes, as Elasticsearch lets it answer. Completing is the safe side:
+/// a read that runs on costs a permit and some CPU, a write cut short can leave a state save
+/// without its publish.
+///
+/// [`privileges::listed_action`]: crate::xpack::security::privileges::listed_action
 pub fn on_disconnect(dialect: Dialect, method: &str, uri: &str) -> OnDisconnect {
     let Some(api) = api_of(dialect, method, uri) else { return OnDisconnect::default() };
     let searches = runs_searches(api);
     let reads = || {
         let name = api.name();
-        match method.to_ascii_uppercase().as_str() {
-            "GET" | "HEAD" => return true,
-            "DELETE" => return false,
-            _ if name.starts_with("inference.") => return false,
-            _ => {}
+        if !method.eq_ignore_ascii_case("POST") || name.starts_with("inference.") {
+            return false;
         }
-        let (_, action) = crate::xpack::security::privileges::action_of(name);
-        ["indices:data/read/", "indices:monitor/", "cluster:monitor/"].iter().any(|p| action.starts_with(p))
-            || matches!(name, "indices.analyze" | "ml.preview_datafeed")
-            || name.starts_with("security.query_")
+        if matches!(name, "indices.analyze" | "ml.preview_datafeed") || name.starts_with("security.query_") {
+            return true;
+        }
+        crate::xpack::security::privileges::listed_action(name)
+            .is_some_and(|(_, action)| ["indices:data/read/", "indices:monitor/", "cluster:monitor/"].iter().any(|p| action.starts_with(p)))
     };
     OnDisconnect { searches, stops: searches || reads() }
 }

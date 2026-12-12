@@ -165,4 +165,35 @@ fn what_a_disconnect_stops() {
         assert!(!on_disconnect(d, m, uri).stops, "{m} {uri} should complete");
     }
     assert!(on_disconnect(es, "POST", "/i/_search").searches && !on_disconnect(es, "POST", "/_analyze").searches);
+    // Every route of both dialects: no `PUT` or `DELETE` stops, nothing whose action writes
+    // stops, and a `_flush` (a `GET` one too) completes.
+    let mut wrong = Vec::new();
+    for d in [es, os] {
+        for api in routes::ALL_APIS {
+            for ps in api.spec_in(d).paths {
+                let mut path = String::new();
+                let mut rest = ps.path;
+                while let Some(i) = rest.find('{') {
+                    let j = i + rest[i..].find('}').unwrap();
+                    path.push_str(&rest[..i]);
+                    path.push_str(match &rest[i + 1..j] {
+                        "index" => "i",
+                        "task_type" => "text_embedding",
+                        _ => "x1",
+                    });
+                    rest = &rest[j + 1..];
+                }
+                path.push_str(rest);
+                for m in Method::ALL.into_iter().filter(|m| ps.methods & m.bit() != 0) {
+                    let Routed::Found(r) = routes::route_in(d, m, &path) else { continue };
+                    let action = crate::xpack::security::privileges::action_of(r.api.name()).1;
+                    let completes = matches!(m.as_str(), "PUT" | "DELETE") || action.starts_with("indices:data/write/") || r.api == Api::IndicesFlush;
+                    if completes && on_disconnect(d, m.as_str(), &path).stops {
+                        wrong.push(format!("{d:?} {} {path} ({action})", m.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "these stop with their client but change something:\n{}", wrong.join("\n"));
 }
