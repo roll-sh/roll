@@ -671,6 +671,7 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `thread` | exact `Thread` keys, linked to its review | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks` |
 | `push` | created, refused (`accepted: false`, `reason`) and deleted refs | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `webhooks.rs::pushes_are_webhook_events` |
 | `comment` | exact `{action, comment, subject}` and `Comment` keys; created (with acks, and each summoned bot's tracking comment), edited, deleted | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `webhooks.rs::a_comments_life_reaches_webhooks` |
+| `release` | exact `{action, release}` and `Release` keys; published (the latest), a draft created then published, edited, deleted | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks` |
 | `bot` | exact `{action, bot, session, turn}` keys; `session.opened`, `turn.queued`, `turn.started`, `turn.finished` in order, the state each made; a chat's words blanked | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `bots.rs::a_mention_runs_a_turn_on_the_fake_provider_and_reports` |
 | `bot_request` | exact `{action, bot, session, request}` keys; `answered` (a chat's words blanked) | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks` |
 | `ping` (webhooks only) | signed, on creation and on request | `webhooks.rs::webhooks_deliver_signed_events` |

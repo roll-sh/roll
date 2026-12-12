@@ -1656,7 +1656,7 @@ export interface LeakScan {
 
 // ── webhooks and commit statuses ──
 
-export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking"] as const;
+export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "release"] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 
 export interface Webhook {
@@ -2013,6 +2013,8 @@ export interface CodeEvents {
   bot: { action: string; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; turn: unknown };
   /** One of a bot session's requests opened or moved on. */
   bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
+  /** A release published, a draft saved, edited or deleted (Releases). */
+  release: { action: "published" | "created" | "edited" | "deleted"; release: Release };
 }
 
 // ── client ──
@@ -2395,7 +2397,7 @@ export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 
 
 export type EventHandlers = { [K in keyof CodeEvents]?: (data: CodeEvents[K]) => void } & { open?: (open: boolean) => void };
 
-const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request"];
+const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request", "release"];
 
 /** Route one raw event to its handler; unknown kinds and bad JSON are dropped. */
 export function dispatchEvent(handlers: EventHandlers, kind: string, data: string) {

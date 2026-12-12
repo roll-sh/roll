@@ -1472,6 +1472,38 @@
             }
           },
           "title": "bot_request"
+        },
+        {
+          "fields": [
+            "repo",
+            "action",
+            "release.tag",
+            "release.prerelease"
+          ],
+          "kind": "release",
+          "sample": {
+            "action": "published",
+            "release": {
+              "author": {
+                "display_name": "Ada",
+                "name": "ada"
+              },
+              "body": "Faster landings.",
+              "changeset": "cs_0123456789abcd",
+              "created_at": 1762000000,
+              "draft": false,
+              "git": "0123456789abcdef0123456789abcdef01234567",
+              "id": "rel_0123456789abcd",
+              "latest": true,
+              "name": "1.4",
+              "prerelease": false,
+              "published_at": 1762000000,
+              "tag": "v1.4.0"
+            },
+            "repo": "acme/app",
+            "repo_id": "rep_0123456789abcd"
+          },
+          "title": "release"
         }
       ],
       "source": "code",
