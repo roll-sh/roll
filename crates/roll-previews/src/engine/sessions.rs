@@ -136,7 +136,7 @@ impl Engine {
     /// visitor's request lines, so its timeline has no waterfall.
     pub async fn keep_apps_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         let now = self.store.now_ms()?;
-        self.keep_session(id, user, visitor, service, why, bytes, Vec::new(), now).await
+        self.keep_session(id, user, visitor, service, why, bytes, crate::recording::Proxied { received: now, ..Default::default() }).await
     }
 
     /// The oldest a session may have been kept and still be read (ms): the project's `days` ago.
