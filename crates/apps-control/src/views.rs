@@ -3,7 +3,8 @@
 //! no-traffic deployment of its own ([`Apps::view_deployment`]), with some of the environment's
 //! variables given values of its own (sealed as a view's are, never listed). It's shut in
 //! whatever the environment's egress (`template`: `roll` with no host listed, no
-//! `ROLL_PREVIEW_KEY`), reached only at its own URL or by roll previews' browser
+//! `ROLL_PREVIEW_KEY`, a network of its own with only its links' relays,
+//! [`crate::view_network_name`], and none of the service's names), reached only at its own URL or by roll previews' browser
 //! ([`Apps::reachable_view`]), and never switched to: nothing makes it the active deployment.
 //! Its instances are the environment's, metered with its own. It goes when it's deleted, with its
 //! environment or service, or a day after anyone last asked for it (the prune's).
@@ -99,8 +100,18 @@ impl Apps {
         if let Some(l) = self.lives().into_iter().find(|l| l.service == service && l.env == env) {
             l.drop_viewed(&dep).await;
         }
+        self.drop_view_networks(&[dep]).await;
         self.changed(service);
         Ok(())
+    }
+
+    /// Views' own networks, once their instances are gone (the runtime keeps one something
+    /// still runs on). What a crashed process left goes with the runtime's sweep of networks
+    /// nothing is on.
+    pub(crate) async fn drop_view_networks(&self, deployments: &[String]) {
+        for d in deployments {
+            self.deps.runtime.remove_network(&crate::view_network_name(d)).await;
+        }
     }
 
     /// `{name, deployment, status, url, error?}`: `status` is `starting`, `ready` or `failed`.

@@ -951,6 +951,10 @@ export interface Egress {
   hosts?: string[];
 }
 
+/** `POST …/environments/{env}/preview-seed`: a preview's failed or cancelled seed set due again;
+ * `now`: it runs now, else after the next deploy that goes live. */
+export type PreviewSeedAgain = { seed: "due"; now: boolean };
+
 export interface Environment extends EnvironmentSummary {
   service: string;
   branch: string | null;
@@ -1075,7 +1079,7 @@ export interface Environment extends EnvironmentSummary {
   /** How each check stands on its owner. */
   check_states?: UptimeCheckState[];
   /** A preview's first-deploy command: where it is (absent: not a preview, or nothing to run). */
-  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string; error?: string };
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "cancelled"; job?: string; error?: string };
   heartbeats?: Heartbeat[];
   heartbeat_states?: HeartbeatState[];
   /** When it's paused by the clock (weekly windows). */

@@ -507,7 +507,7 @@ impl Secrets {
             Err(Error::Conflict("approval_required", _)) => {
                 let mut asker = landing.clone();
                 asker.principal = requester.clone();
-                self.open_request_hooked(&project, &slug, &path, message, items, &[], &asker, &|c, request| claim(c, serde_json::json!({ "request": request }), format!("answered secret request {id}: change request {request} in {slug}")))?;
+                self.open_request_hooked(&project, &slug, &path, message, items, &[], None, &asker, &|c, request| claim(c, serde_json::json!({ "request": request }), format!("answered secret request {id}: change request {request} in {slug}")))?;
                 Ok(())
             }
             Err(e) => Err(e),

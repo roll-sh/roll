@@ -1272,6 +1272,12 @@ pub enum AppsCmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Run a preview's seed (`preview_seed`) again after it failed or was cancelled: now, or
+    /// after the next deploy goes live (`-e pv-…`).
+    Seed {
+        #[command(flatten)]
+        target: Target,
+    },
     /// Drop roll's cached answers (on-demand revalidation): these paths (`/blog/*` for a prefix)
     /// and those tagged `--tag` (the app's `Cache-Tag` or `Surrogate-Key`), or everything.
     Purge {
@@ -6202,6 +6208,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
         AppsCmd::Wake { target } => {
             let svc = service(api, &target).await?;
             api.post(&format!("{}/wake", env_path(&svc, &target.env)), json!({})).await?
+        }
+        AppsCmd::Seed { target } => {
+            let svc = service(api, &target).await?;
+            api.post(&format!("{}/preview-seed", env_path(&svc, &target.env)), json!({})).await?
         }
         AppsCmd::Restart { target, instance } => {
             let svc = service(api, &target).await?;

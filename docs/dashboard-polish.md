@@ -1431,19 +1431,43 @@ third of loaded runs: `agents-mac-click.test.tsx` rendered a terminal, whose `im
 outlived the test. It stands in for the terminal now, as two other agents tests did (#2520; a module
 that throws on import proves which test starts it).
 
-Left for chat ops (agents' area): `code-control/tests/chatops.rs::rollie_streams_a_bots_answer_and_stops_it`
+Left for chat ops (agents' area), and still failing alone at a load of 14 on 12-12: `code-control/tests/chatops.rs::rollie_streams_a_bots_answer_and_stops_it`
 times out at its first "the stream" in two runs of three on main, at a load of 20 too: the bot's first
 words never reach the fake Slack. The follower streams a turn's words once the turn has its run, and
 reschedules itself with a compare-and-swap on `chat_actions.next_at` (`Handled::Again`, which does
 nothing when the swap misses); the test logs nothing to tell which.
 
+## Link previews, served comments, and releases (#2526, #2528, #2530, #2533)
+
+A link to a repo, a pull request or an issue unfurls as a large card (#2526, GitHub's): one renderer
+(`lib/og-card.tsx`, satori and resvg) draws it and agents' share card. The three image routes read as
+a crawler does, anonymously, so a private or missing repo's card is one generic card that names
+nothing, and a private repo's pull request is never read. A pull request's or issue's preview
+describes it by its own body (`excerpt`), not the repo's description. A person's or org's card
+(#2530) is `/opengraph-image/{owner}`, under the reserved name: `/{owner}/opengraph-image` would hide
+a repo of that name. It counts the public repos the anonymous read lists, never `repos_count`.
+
+A public issue's comments are in its served page (#2528): the server's issue read takes them too, and
+the conversation starts from them with no loading state, then reads again as the viewer.
+
+Releases (#2533, GitHub's) are a tag with a title and notes; their downloads are the tag's
+archives (#2522). A release makes its tag at a branch when the tag is new and never moves one that
+exists; drafts are its writers'; "latest" is the newest published that isn't a prerelease; deleting a
+release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `/releases/tag/{tag}`
+is one (GitHub's addresses), `/releases/new` makes one, and the repo's home shows the latest. Agents
+have `list_releases` and `create_release`.
+
+Main's pull-request page was at its budget (1,120 KiB), so any new route put it over: the release
+pages are one splat route whose loader loads with them (`lib/releases-load.ts`), their calls a module
+of their own (`lib/releases-api.ts`), and the pull-request page loads a preview's panel (its flows and
+`previews-api`) only when it has one: 1,080 KiB now. The repo page is at its 630.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Left from the tenth review:** an issue's comments aren't in its served page (a crawler sees its
-   title, body and author only); no preview image for a repo, profile, pull request or issue link
-   (GitHub makes a card); no releases.
+1. **Left from the tenth review:** a release sends no webhook or event, and a tag on the Tags tab
+   doesn't name its release.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

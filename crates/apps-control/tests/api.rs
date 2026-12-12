@@ -2488,7 +2488,8 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
 
 /// A preview's first-deploy command (Heroku review apps' `postdeploy`): once in a pv- environment
 /// after its first deploy goes live, as a job, never on its later deploys or in production; the
-/// default branch's command, never the change's; a failure said on the preview while its
+/// default branch's command, never the change's; once after a restart, one a lost process ran
+/// ended as interrupted, and run again when asked; a failure said on the preview while its
 /// deployment stays live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_previews_seed_runs_once_after_its_first_deploy() {
@@ -2519,6 +2520,29 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!((ran("exit 0"), ran("exit 7")), (1, 0), "once, the default branch's, never production's: {:?}", w.fake.commands_made.lock());
     assert!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1.get("preview_seed").is_none());
+    // A restart or a takeover (`resume_service`) runs a due seed once; one `running` whose job
+    // no process has ends failed as interrupted, and `POST …/preview-seed` runs it again: now,
+    // its deployment live and current.
+    let key = format!("preview_seed:{id}/pv-3:{}", w.apps.store.environment(&id, "pv-3").unwrap().created_at);
+    w.apps.store.update_state(&key, |_| Some(json!({"status": "due"}).to_string())).unwrap();
+    w.apps.resume_service(&id).await;
+    get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    w.apps.resume_service(&id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ran("exit 0"), 2, "once");
+    w.apps.store.update_state(&key, |_| Some(json!({"status": "running", "job": "job_gone"}).to_string())).unwrap();
+    w.apps.resume_service(&id).await;
+    let e = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "failed").await;
+    assert!(e["preview_seed"]["error"].as_str().unwrap().contains("interrupted"), "{e}");
+    let again = format!("{pv}/preview-seed");
+    let (st, r) = call(&w.api, "POST", &again, None).await;
+    assert_eq!((st, r["now"].as_bool()), (StatusCode::OK, Some(true)), "{r}");
+    get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    assert_eq!(ran("exit 0"), 3);
+    // A succeeded one runs again only on fresh data (a reset); production has none.
+    let (st, r) = call(&w.api, "POST", &again, None).await;
+    assert!(st == StatusCode::CONFLICT && r.to_string().contains("data reset"), "{st} {r}");
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/preview-seed"), None).await.0, StatusCode::BAD_REQUEST);
     // A seed that fails is said on the preview and in its log; its deployment stays live.
     w.code.push("c3c3c3c3c3c3", "a failing seed", &[("roll.toml", &seed("exit 3"))]);
     let pv4 = format!("/v1/apps/services/{id}/environments/pv-4");
@@ -2541,7 +2565,8 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
 
 /// A preview's data reset (roll previews' reset, `POST …/data/reset`): each template preview it
 /// links emptied (a fresh volume, new passwords) and its seed due again, run by the next deploy
-/// once the database is back up; safe twice, a 200 with nothing to empty, a preview's only.
+/// once the database is back up; safe twice (a second reset before anything deployed empties it
+/// once), a seed under way cancelled (its job stopped), a 200 with nothing to empty, a preview's only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_previews_data_reset_empties_its_template_previews() {
     let w = world_full(|cfg| cfg.template_previews = 4, true, |_| {}).await;
@@ -2573,10 +2598,24 @@ async fn a_previews_data_reset_empties_its_template_previews() {
     assert!(w.fake.volume(&volume).is_none_or(|v| v != b"the seed's rows"), "emptied");
     let after = password().await;
     assert!(after.is_string() && after != before, "new passwords: {after}");
-    // Safe twice.
+    // Safe twice: before anything deployed (roll previews resets each service that links it) it's
+    // emptied once.
     let (st, r) = call(&w.api, "POST", &reset, None).await;
-    assert_eq!((st, &r["seed"]), (StatusCode::OK, &json!("due")), "{r}");
-    // The next deploy runs the seed again.
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert_eq!(password().await, after, "made again once");
+    // A reset while the seed runs cancels it (its job stopped), and resets all the same.
+    let app_path = format!("/v1/apps/services/{app_id}");
+    assert!(call(&w.api, "PATCH", &app_path, Some(json!({"run": {"preview_seed": "sleep 3600"}}))).await.0.is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &app_id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+    let running = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "running").await;
+    let job = running["preview_seed"]["job"].as_str().unwrap().to_string();
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert_ne!(password().await, after, "a deploy took its passwords: emptied again");
+    get_until(&w.api, &format!("{pv}/jobs/{job}"), |j| j["status"] == "canceled").await;
+    // The next deploy runs the seed again, once.
+    assert!(call(&w.api, "PATCH", &app_path, Some(json!({"run": {"preview_seed": "exit 0"}}))).await.0.is_success());
     deploy().await;
     assert_eq!(w.fake.commands_made.lock().iter().filter(|(c, ..)| c == "exit 0").count(), 2);
     // Nothing to empty: a 200 all the same; a lasting environment's data isn't a preview's.
@@ -2899,10 +2938,12 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
 }
 
 /// Preview databases across every project are held to the node's cap
-/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`): past it a new one is refused before it's made, saying how
-/// many are open and the cap, and `GET /v1/apps/health` counts them.
+/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`), counting what holds a volume (a deleted template service's
+/// too): past it a preview comes up without the database, as with `ROLL_APPS_TEMPLATE_PREVIEWS=0`
+/// (its `pv-` environment made, a deploy into it `inactive` saying why, the linking service without
+/// the link's variables), and `GET /v1/apps/health` counts them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_preview_database_past_the_nodes_cap_is_refused() {
+async fn a_preview_database_past_the_nodes_cap_comes_up_without_it() {
     let w = world_with(|cfg| cfg.template_previews_node = 2).await;
     let other = w.ws.create("", "beta", "", None).unwrap().id;
     // roll previews (the operator, in process) makes each template's `pv-<id>` environment.
@@ -2928,13 +2969,33 @@ async fn a_preview_database_past_the_nodes_cap_is_refused() {
         let (st, e) = operator(pv(id, "pv-1")).await;
         assert_eq!(st, StatusCode::OK, "{e}");
     }
+    // A deleted template service's previews keep their volumes (48 hours): still counted.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{}", dbs[0]), None).await.0, StatusCode::NO_CONTENT);
     let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
     assert_eq!(h["template_previews"], json!({"open": 2, "cap": 2}), "{h}");
-    let (st, e) = operator(pv(&dbs[0], "pv-2")).await;
-    assert_eq!((st, &e["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{e}");
-    let said = e["error"].as_str().unwrap_or_default();
-    assert!(said.contains("2 template previews are open") && said.contains("allows 2 (ROLL_APPS_TEMPLATE_PREVIEWS_NODE"), "{e}");
-    assert_eq!(call(&w.api, "GET", &pv(&dbs[0], "pv-2"), None).await.0, StatusCode::NOT_FOUND, "nothing made");
+    // Past the cap, another project's preview comes up all the same, without its database.
+    let app = json!({ "project": other, "name": "blog", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} });
+    let (st, app) = call(&w.api, "POST", "/v1/apps/services", Some(app)).await;
+    assert_eq!(st, StatusCode::CREATED, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{}", dbs[1]), Some(json!({}))).await;
+    for svc in [&dbs[1], &app_id] {
+        let (st, e) = operator(pv(svc, "pv-2")).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (st, d) = call(&w.api, "POST", &format!("{}/deploys", pv(svc, "pv-2")), Some(json!({}))).await;
+        assert!(st.is_success(), "{d}");
+        let d = settled(&w, svc, "pv-2", d["id"].as_str().unwrap()).await;
+        if *svc == dbs[1] {
+            assert_eq!(d["status"], "inactive", "{d}");
+            assert!(d["message"].as_str().is_some_and(|m| m.contains("at their cap")), "{d}");
+        } else {
+            assert_eq!(d["status"], "active", "{d}");
+        }
+    }
+    let (_, v) = call(&w.api, "GET", &format!("{}/variables/values", pv(&app_id, "pv-2")), None).await;
+    assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"]["open"], 2, "a left-out one holds nothing: {h}");
 }
 
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
@@ -7871,7 +7932,8 @@ async fn a_deployment_without_traffic_answers_on_its_own_url_until_put_live() {
 }
 
 /// A named view (roll previews' flows runs on a copy of a preview's data): the active deployment's
-/// image again on the given values, reached only at its own URL, shut in on an open environment
+/// image again on the given values, reached only at its own URL, shut in on a network of its own
+/// under none of the service's names (beside a preview with `egress: roll`)
 /// and without the preview's key; the operator's alone; the same name and body answer it again,
 /// another body is a 409; gone after DELETE (a second DELETE too) and with its environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7904,7 +7966,8 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
             panic!("{name} never started")
         }
     };
-    let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true}))).await;
+    // A preview with `egress: roll`: its services share a closed network, under their names.
+    let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "egress": {"mode": "roll"}}))).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let vars = json!({"set": {"DATABASE_URL": "postgres://preview", "ROLL_PREVIEW_KEY": "pk", "FAKE_ECHO": "DATABASE_URL,ROLL_PREVIEW_KEY"}});
     assert!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(vars)).await.0.is_success());
@@ -7926,8 +7989,13 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     let own = w.apps.store.view(&id, "pv-abc", "flows-1").unwrap().unwrap().deployment;
     let (name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, s)| *dep == own && *s == FakeState::Running).expect("the view's instance");
     let spec = w.fake.spec(&name).unwrap();
-    let closed = apps_control::closed_network_name(&w.project, "pv-abc");
-    assert_eq!((spec.closed, spec.network.as_deref()), (true, Some(closed.as_str())), "shut in, though the environment's egress is open");
+    // On a network of its own, under none of the service's names: no live service of the
+    // preview answers its calls or sends it theirs.
+    let (closed, own_net) = (apps_control::closed_network_name(&w.project, "pv-abc"), apps_control::view_network_name(&own));
+    assert_eq!((spec.closed, spec.network.as_deref(), spec.aliases.len()), (true, Some(own_net.as_str()), 0), "shut in on its own network");
+    let (live_name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, _)| *dep == d["id"]).expect("the live instance");
+    let live_spec = w.fake.spec(&live_name).unwrap();
+    assert_eq!((live_spec.network.as_deref(), live_spec.aliases.first().map(String::as_str)), (Some(closed.as_str()), Some("web")));
     assert!(!spec.vars.iter().any(|(k, _)| k == "ROLL_PREVIEW_KEY" || k == "HTTPS_PROXY"), "{:?}", spec.vars);
     // No traffic: the environment still serves its own deployment on its own values.
     let (_, live) = visit(&w, &h, "/").await;
@@ -7945,6 +8013,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     assert_eq!(visit(&w, &host(&v["url"]), "/").await.0, StatusCode::NOT_FOUND);
     assert!(!w.fake.instances(&id).iter().any(|(_, dep, s)| *dep == own && *s == FakeState::Running), "its instance stopped");
     assert_eq!(w.apps.store.deploy_overrides(&own).unwrap(), None, "its values went with it");
+    assert!(!w.fake.networks().contains(&own_net), "its network went with it");
     assert_eq!(operator("DELETE", &view, None).await.0, StatusCode::NO_CONTENT);
     // And with its environment.
     assert_eq!(operator("PUT", &format!("{base}/views/flows-2"), Some(body)).await.0, StatusCode::CREATED);
@@ -7952,6 +8021,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     let second = w.apps.store.view(&id, "pv-abc", "flows-2").unwrap().unwrap().deployment;
     assert!(call(&w.api, "DELETE", &base, None).await.0.is_success());
     assert_eq!((w.apps.store.view_of(&second).unwrap(), w.apps.store.deploy_overrides(&second).unwrap()), (None, None));
+    assert!(!w.fake.networks().contains(&apps_control::view_network_name(&second)));
 }
 
 /// An h2c app (a gRPC server) is spoken HTTP/2 to, with `te: trailers`, and its trailers reach

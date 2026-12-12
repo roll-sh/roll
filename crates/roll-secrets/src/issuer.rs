@@ -496,7 +496,7 @@ impl Issuer {
         let (kid, pair) = signer(db, keys)?;
         let now = db.now_ms()? / 1000;
         let mut jti = [0u8; 16];
-        getrandom::fill(&mut jti).map_err(|e| Error::Internal(e.to_string()))?;
+        roll_crypto::random(&mut jti);
         let header = json!({ "alg": "RS256", "typ": "JWT", "kid": kid });
         let mut claims = json!({ "iss": self.url, "sub": sub, "aud": audience, "iat": now, "nbf": now, "exp": now + ttl_s, "jti": b64(&jti) });
         if let (Some(c), Json::Object(extra)) = (claims.as_object_mut(), extra) {
