@@ -1535,7 +1535,7 @@ the body to object storage as it comes (2 GiB a file, 100 a release, one name ea
 counted, a draft's files are its writers', and deleting the release takes them. The release's card
 lists them above its source code, with an upload for its writers (#2577).
 
-## The thirteenth review (#REVIEW13)
+## The thirteenth review (#2580)
 
 A Fable subagent read what landed after the twelfth (release files, releases' fixes, the inbox's
 mutes, filters and triage, archives, cards, token downloads). It found no reader seeing what they
