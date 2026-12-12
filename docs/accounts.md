@@ -124,6 +124,20 @@ None of these is ever logged, `Debug`-printed or echoed in an error. Mail bodies
 are logged nowhere; rolld logs only which kind of mail went out. Expired codes, OAuth states and a
 user's ended sessions are deleted by the next write of the same kind, so no sweeper runs.
 
+### Key rotation
+
+After the deployment key is rotated (docs/secrets.md, "Key rotation": the new key as
+`ROLL_SECRET_KEY`, the old one as `ROLL_SECRET_KEY_PREVIOUS`), the three sealed kinds above (TOTP
+seeds, SSO client secrets, enterprise sign-ins' grants) are sealed again with the new key
+(`src/reseal.rs`, on roll-keyring's sweep): every node runs a few pages of 250 a minute, each page
+one write that replaces a value only while it's still the one it read, with its cursor in
+`reseal_cursors`; a node that still has `ROLL_SECRET_KEY_NEXT` set reseals nothing. `GET
+/v1/accounts` answers the operator and admins `reseal: {key, resealed, unopened, finished_at}`:
+`resealed` is `"all"` once a pass under the current key (`key`, its id: a hash, never the key)
+finished with every value opened, else how many it sealed again so far; `unopened` counts values no
+key opens (a key dropped too soon), `null` without a deployment key. From `"all"` on, accounts no
+longer needs the previous key.
+
 ## Sessions
 
 The dashboard is at `https://roll.sh` and the API at `https://api.roll.sh`: different origins, the
@@ -1043,7 +1057,7 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}}`: which sign-ins are configured |
+| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}}`: which sign-ins are configured; to the operator and admins also `reseal: {key, resealed: "all" \| number \| null, unopened, finished_at}` ("Key rotation") |
 | `GET /v1/accounts/session` | | `{status: "anonymous"}`, `MfaRequired` or `SignedIn` (always 200) |
 | `POST /v1/accounts/invites/peek` | `{token}` | `{email, expires_at}`; 404 for a used, revoked, expired or unknown invite |
 | `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
@@ -1196,7 +1210,7 @@ account has yet, is the operator's log only.
 | `ROLL_ACCOUNTS_MAIL_FROM`, `ROLL_ACCOUNTS_OUTBOX` | see "Mail" |
 | `ROLL_ACCOUNTS_GITHUB_CLIENT_ID`, `ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET` | a GitHub OAuth app; callback `<api>/v1/accounts/oauth/github/callback` |
 | `ROLL_ACCOUNTS_GOOGLE_CLIENT_ID`, `ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET` | a Google OAuth client (web); callback `<api>/v1/accounts/oauth/google/callback` |
-| `ROLL_SECRET_KEY` | seals TOTP seeds and SSO client secrets; TOTP and SSO are off without it. rolld hands accounts the deployment key, so the same key wrapped by a key service or given by a sealed start works too, and a rotation's previous and next keys open what the old key sealed (docs/secrets.md, "Encryption" and "Key rotation") |
+| `ROLL_SECRET_KEY` | seals TOTP seeds and SSO client secrets; TOTP and SSO are off without it. rolld hands accounts the deployment key, so the same key wrapped by a key service or given by a sealed start works too, and a rotation's previous and next keys open what the old key sealed until it's sealed again with the new one ("Key rotation" above; docs/secrets.md, "Encryption" and "Key rotation") |
 | `ROLL_ACCOUNTS_SSO_ALLOW_PRIVATE` | `1`: SSO providers on private addresses and plain http (local development and tests only) |
 | `ROLL_ACCOUNTS_DOH` | the DNS-over-HTTPS endpoint (`application/dns-json`) SSO domains' TXT records are read from (default Cloudflare's) |
 | `ROLL_CODE_PUBLIC_URL`, `ROLL_WEB_URL` | the API's and the dashboard's public URLs (the edge sets `https://api.<domain>` and `https://<domain>`). `ROLL_WEB_URL` unset with `ROLL_DASHBOARD_ORIGIN` set is that list's first origin (never a request's Host), and rolld logs the one in effect at start: invites, sign-in mails, passkeys and OAuth's metadata name it |
