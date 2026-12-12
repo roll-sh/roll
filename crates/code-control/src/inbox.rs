@@ -103,8 +103,8 @@ pub(crate) fn mentioned(code: &Code, r: &RepoRow, text: &str) -> Result<Vec<Stri
 }
 
 /// Who a new comment on a subject tells, in the comment's own write: the people it mentions, then
-/// everyone else in the conversation (the people who commented, an issue's assignee). Never its
-/// author.
+/// whoever opened the issue or pull request, then everyone else in the conversation (the people
+/// who commented, an issue's assignee). Never its author.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, author: &str, comment: &str, mentioned: &[String]) -> code_sql::Result<()> {
     let mut told: HashSet<&str> = HashSet::from([author]);
@@ -113,11 +113,15 @@ pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, autho
             put(c, to, "mention", kind, subject, repo, author, Some(comment))?;
         }
     }
-    let mut people: Vec<String> = c.query(
+    // Whoever opened it hears first (GitHub and Linear subscribe the author): its body isn't a comment.
+    let table = if kind == "work" { "work_items" } else { "changes" };
+    let opener: Option<String> = c.query(&format!("SELECT opened_by FROM {table} WHERE id = ?"), [subject], |r| r.get(0))?.into_iter().next().flatten();
+    let mut people: Vec<String> = opener.into_iter().collect();
+    people.extend(c.query(
         "SELECT author FROM comments WHERE subject_kind = ? AND subject_id = ? AND tracking = 0 GROUP BY author ORDER BY MAX(created_at) DESC",
         params![kind, subject],
-        |r| r.get(0),
-    )?;
+        |r| r.get::<_, String>(0),
+    )?);
     if kind == "work" {
         let assignee: Option<String> = c.query("SELECT assignee FROM work_items WHERE id = ?", [subject], |r| r.get(0))?.into_iter().next().flatten();
         people.extend(assignee);
@@ -226,6 +230,8 @@ struct ListQuery {
     done: Option<bool>,
     /// Rows updated before this `cursor` (the last row's on the page before): the next page.
     before: Option<i64>,
+    /// The last row's `id` with `before`: rows of the same millisecond after it come next, never skipped.
+    before_id: Option<String>,
     limit: Option<usize>,
 }
 
@@ -247,6 +253,8 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     let Some(me) = person(&code, &caller)? else { return Ok(Json(Vec::new())) };
     let limit = q.limit.unwrap_or(50).clamp(1, LIST_MAX);
     let before = q.before.unwrap_or(i64::MAX);
+    // `(updated_at, id)`: the order's own key, so rows sharing a millisecond are never skipped.
+    let before_id = if q.before.is_some() { q.before_id.clone().unwrap_or_default() } else { String::new() };
     let which = if q.done.unwrap_or(false) {
         "AND done_at IS NOT NULL"
     } else if q.all.unwrap_or(false) {
@@ -256,15 +264,15 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     };
     let sql = format!(
         "SELECT id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at, read_at, done_at FROM inbox \
-         WHERE owner_id = ? AND updated_at < ? {which} ORDER BY updated_at DESC, id DESC LIMIT ?"
+         WHERE owner_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?)) {which} ORDER BY updated_at DESC, id DESC LIMIT ?"
     );
     // Pages of rows until the answer is full: rows in repos the caller can't read now (a repo they
     // left) are skipped, and must never hide the ones after them.
-    let mut cursor = before;
+    let mut cursor = (before, before_id);
     let mut repos: HashMap<String, Option<RepoRow>> = HashMap::new();
     let mut out = Vec::new();
     for _ in 0..PAGES {
-        let rows: Vec<Row> = code.db.sql().query(&sql, params![me, cursor, SCAN as i64], |r| {
+        let rows: Vec<Row> = code.db.sql().query(&sql, params![me, cursor.0, cursor.0, cursor.1, SCAN as i64], |r| {
             Ok(Row {
                 id: r.get(0)?,
                 kind: r.get(1)?,
@@ -280,7 +288,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
         })?;
         let page = rows.len();
         if let Some(last) = rows.last() {
-            cursor = last.at;
+            cursor = (last.at, last.id.clone());
         }
         let fresh: Vec<String> = rows.iter().map(|r| r.repo.clone()).filter(|r| !repos.contains_key(r)).collect();
         let found = readable(&code, &caller, fresh.iter().cloned())?;
