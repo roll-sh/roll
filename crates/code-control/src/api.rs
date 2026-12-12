@@ -1202,6 +1202,8 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
         Err(resp) => return Ok(*resp),
     };
     let repo_id = r.id.clone();
+    // A draft release is its writers' until it's published: a reader's stream never carries one.
+    let writer = code.check_write(&caller, &r).is_ok();
     let landed = futures::stream::unfold((code.store.subscribe(&r.id), code.clone()), |(mut rx, code)| async move {
         loop {
             match rx.recv().await {
@@ -1215,10 +1217,10 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
             }
         }
     });
-    let control = futures::stream::unfold((code.subscribe(), repo_id), |(mut rx, repo_id)| async move {
+    let control = futures::stream::unfold((code.subscribe(), repo_id), move |(mut rx, repo_id)| async move {
         loop {
             match rx.recv().await {
-                Ok(e) if e.repo_id == repo_id => return Some(((e.kind, e.data), (rx, repo_id))),
+                Ok(e) if e.repo_id == repo_id && (writer || !(e.kind == "release" && e.data["release"]["draft"] == true)) => return Some(((e.kind, e.data), (rx, repo_id))),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
             }

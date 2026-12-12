@@ -399,8 +399,10 @@ export interface Release {
   /** The newest published release that isn't a prerelease. */
   latest: boolean;
   author: { name: string; display_name: string } | null;
-  /** Its tag's changeset now; null once the tag is gone. */
+  /** Its tag's changeset now; null once the tag is gone, or for a draft whose tag isn't made yet. */
   changeset: string | null;
+  /** A draft's: the changeset its tag is made at when it's published (the tag doesn't exist yet). */
+  target: string | null;
   git: string | null;
   created_at: number;
   /** Null for a draft. */
