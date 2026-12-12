@@ -468,19 +468,34 @@ impl Code {
 
     // ── facts about a change's diff ──
 
-    /// Where `head` left the default branch: its first ancestor (first-parent walk) that's on
-    /// the default branch.
+    /// Where `head` left the default branch: the newest commit both have (their best common
+    /// ancestor, as `git merge-base` and GitHub's three-dot compare take it). A branch that merged
+    /// the default branch left it at what it merged, not where it was first cut: a first-parent
+    /// walk went back to the cut, and counted everything the default branch did since as the
+    /// branch's (its changed paths, its review, and roll secrets' push check). `None` when they
+    /// share nothing within [`MAX_MERGE_BASE_WALK`] of the branch's own commits.
     pub fn merge_base(&self, r: &RepoRow, head: &ChangesetId) -> Result<Option<ChangesetId>> {
         let Some(main) = self.head(r)? else { return Ok(None) };
-        let mut cur = Some(*head);
-        for _ in 0..MAX_MERGE_BASE_WALK {
-            let Some(id) = cur else { break };
-            if self.store.is_ancestor(&r.id, &id, &main)? {
-                return Ok(Some(id));
+        // Every path back from `head`, stopping at the first commit on each that the default
+        // branch has: those are the candidates, the rest are the branch's own.
+        let (mut queue, mut seen, mut bases) = (std::collections::VecDeque::from([*head]), std::collections::HashSet::new(), Vec::<(u64, ChangesetId)>::new());
+        while let Some(id) = queue.pop_front() {
+            if !seen.insert(id) {
+                continue;
             }
-            cur = self.store.meta(&r.id, &id)?.and_then(|m| m.cs.parents.first().copied());
+            if seen.len() > MAX_MERGE_BASE_WALK {
+                return Ok(None);
+            }
+            let Some(meta) = self.store.meta(&r.id, &id)? else { continue };
+            if self.store.is_ancestor(&r.id, &id, &main)? {
+                bases.push((meta.generation, id));
+            } else {
+                queue.extend(meta.cs.parents.iter().copied());
+            }
         }
-        Ok(None)
+        // The best is the newest: a commit's descendants all have higher generations, so no other
+        // candidate comes after it (ties, a criss-cross, take the smaller id, to be stable).
+        Ok(bases.into_iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))).map(|(_, id)| id))
     }
 
     /// The paths `head` changes relative to its merge base (everything it adds on a branch
