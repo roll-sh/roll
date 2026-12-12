@@ -125,20 +125,6 @@ each page uses those words when it's next touched. Storage's routes are one nest
 rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
 catalogue's.
 
-1. **What a person decides for a bot or a goal is a session's** (in progress) (bots and goals, #2469–#2519;
-   OWASP's agentic "human in the loop bypass"). no-tool.txt says approving a plan "is never an
-   agent's, nor a bot's" (code-control/src/no-tool.txt:223), answering a bot's request "is never an
-   agent's" (:191, the request can be whose plan pays), and an undo "never a bot's" (:217). The routes
-   refuse only bots: `approve` checks `refuse_bot_approve` (bots/goals.rs:618), `answer` checks
-   `caller.bot()` (bots/requests.rs:472-476), and the rows are `write`
-   (roll-access/src/catalog.rs:2886, 2920; plan approve by the `/v1/code/work/{id}/` prefix row, :2781, and prefix-reviewed.txt:337).
-   An agent token (`agent:<name>`) or a person's scoped token passes, so an agent working a goal can
-   approve its lead's plan and set its budget aside, or answer a bot's credential choice. Decided
-   2026-12-12 (safest): `POST /v1/code/work/{id}/plan/approve`, `…/bots/requests/{id}/answer`,
-   `…/bots/{handle}/actions/{id}/undo` and `PUT …/bots/me` get `.session_only(…)` rows naming their
-   dashboard pages, and the routes refuse an agent token and roll code's own owner tokens too (only a
-   signed-in person's session, or the operator), each with a 403 that names the page. Estop stays
-   `write` for any token: stopping is the safe direction.
 2. **A bot's memory can't carry outsiders' words into other repos** (bots §7.8; OWASP's memory
    poisoning). A turn adds to its bot's memory with `remember`, owner-wide when `repo` is null
    (bots/memory.rs:152-155, 203-227), and every later turn in any of the owner's repos loads it
@@ -162,14 +148,6 @@ catalogue's.
    of a tool's routes), so `Risk::of` decides as for roll's own tools, and sets `destructiveHint` from
    it for clients that read hints; a rolld test holds every fronted tool to its routes' actions, and
    docs/mcp.md drops "roll code's tools carry hints only".
-4. **Lockdown withholds an outside subject's title in bot sessions.** (in progress) `subject_of`
-   (bots/api.rs:406-420) answers a change's or an issue's `title` without its `outside` mark, unlike
-   goals' `WorkRef` (bots/goals.rs:198-201). `bot_session` (`code_bot_session`), the bots inbox,
-   the digest and a bot's activity answer it, so `?lockdown=1` shows a fork's or a stranger's
-   GitHub issue's title. Decided 2026-12-12: `subject_of` carries `outside` (the change's
-   `!trusted`, the item's `outside`), and a turn's `message`, `summary` and `left` in a session whose
-   subject is outside are marked too (its output is the outsider's task's), so `lockdown::withhold`
-   takes them out.
 5. **A read token can't make its person leave an org or a project, or publish their membership.** (in progress)
    `PATCH /v1/orgs/{org}/members/me` (new) and `DELETE …/members/me` are `read`
    (catalog.rs:1568-1569; the project's leave at :1539), chosen so any member may, whatever their
