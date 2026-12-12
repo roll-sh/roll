@@ -1002,7 +1002,9 @@ POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, pare
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
 GET   /v1/code/repos/{owner}/{repo}/work/{number} → WorkItem
-GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?} → WorkItem
+GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?,
+      duplicate_of?: number | null} → WorkItem    `duplicate_of`: another issue of the repo (closes this one unless `state` is given;
+      reopening drops it). A WorkItem has `author` (the person who opened it through the API, or null) and `duplicate_of`
       assignee: a person's name who can read the repo, or null (400 otherwise). delegate: a bot (its id,
       handle or owner/handle; 400 `not_a_bot`), or null. Delegating asks the bot as the caller (Bots): in the
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody

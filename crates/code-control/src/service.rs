@@ -1547,6 +1547,29 @@ impl Code {
                 w.claimed_by = None;
             }
         }
+        // A duplicate of another issue (its number, this repo): closes it unless a state was given
+        // (GitHub's "close as duplicate"); null takes the mark off, and reopening drops it.
+        match patch.get("duplicate_of") {
+            None => {}
+            Some(Value::Null) => w.duplicate_of = None,
+            Some(v) => {
+                let n = v.as_i64().filter(|n| *n > 0).ok_or_else(|| Error::Invalid("duplicate_of is an issue's number, or null".into()))?;
+                if n as u64 == w.number {
+                    return Err(Error::Invalid("an issue isn't a duplicate of itself".into()));
+                }
+                if self.db.work_by_number(&w.repo_id, n as u64)?.is_none() {
+                    return Err(Error::Invalid(format!("there's no issue #{n} in this repo")));
+                }
+                w.duplicate_of = Some(n);
+                if patch.get("state").is_none() {
+                    w.state = WorkState::Closed;
+                    w.lease_until = None;
+                }
+            }
+        }
+        if w.state == WorkState::Open && patch.get("duplicate_of").is_none() {
+            w.duplicate_of = None;
+        }
         self.db.update_work(&w)?;
         let w = self.work_or_404(&w.id)?;
         self.emit_work(&w);
