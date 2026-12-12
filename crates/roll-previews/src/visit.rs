@@ -359,6 +359,9 @@ mod tests {
         fn maker_reaches(&self, user: &str, _project: &str) -> bool {
             user == "usr_ada" && self.project.load(Ordering::SeqCst)
         }
+        fn names_of(&self, user: &str) -> anyhow::Result<Vec<String>> {
+            Ok(if user == "usr_ada" { vec!["ada".into()] } else { Vec::new() })
+        }
     }
 
     /// A page load goes to roll's dashboard to sign in (the link's token lets nobody in, and is
@@ -960,6 +963,36 @@ mod tests {
         let note: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!((note["recording"]["at"].as_u64(), note["recording"]["events"].as_array().map(Vec::len)), (Some(1600), Some(2)), "it ends at the moment: {body}");
         assert_eq!(p.engine.sessions(&p.id).unwrap().len(), 1, "the session stays");
+    }
+
+    /// A session roll apps' proxy hands in through rolld's port (`Engine::keep_apps_session`: a
+    /// roll person apps let in by their own session, with no visit of previews') is kept as
+    /// previews' proxy keeps one: nothing while the rule is off, then named by its person's
+    /// handle, a few samples at most, listed and watched in roll cleaned as any session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_from_roll_apps_is_kept_capped_and_listed_as_the_proxys() {
+        let p = pair();
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let rule = |on| Settings { access: Access::Team, sessions: crate::settings::SessionsRule { on, days: 3 }, ..Default::default() };
+        p.store.put_settings(&project, &rule(false)).unwrap();
+        let _ = p.store.sealer.set(Arc::new(Hex));
+        let _ = p.engine.visitors.set(Arc::new(Ada { project: AtomicBool::new(true), signed_in: AtomicBool::new(true) }));
+        let keep = |why: &'static str| p.engine.keep_apps_session(&p.id, "usr_ada", "person:usr_ada", "web", why, session_page());
+        assert_eq!(keep("error").await.unwrap(), None, "the rule off: none kept");
+        p.store.put_settings(&project, &rule(true)).unwrap();
+        let session = keep("error,whatever").await.unwrap().expect("kept with the rule on");
+        for _ in 0..crate::recording::SAMPLED_KEPT + 2 {
+            keep("sample").await.unwrap();
+        }
+        let list = p.engine.sessions(&p.id).unwrap();
+        assert_eq!(list.len(), 1 + crate::recording::SAMPLED_KEPT, "a few samples, as the proxy's");
+        let s = list.iter().find(|s| s.id == session).unwrap();
+        assert_eq!((s.by.as_str(), s.path.as_str(), s.why.clone(), s.ms), ("ada", "/checkout", vec!["error".to_string()], 4000));
+        let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert!(status == 200 && body.contains(&session), "{body}");
+        let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{session}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Payment failed") && !body.contains("typed.example") && !body.contains("steal()"), "{body}");
     }
 
     /// What a canvas draws (a signature, someone's chart) is kept only where the project turned

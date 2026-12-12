@@ -475,6 +475,21 @@ pub trait FeedbackNotes: Send + Sync {
     /// leaving: the token the note claims, `None` where nothing is kept, or why not (an HTTP
     /// status and a line). Refused for a preview that doesn't run on `service`.
     async fn keep_recording(&self, service: &str, env: &str, visitor: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)>;
+    /// How many days roll previews keeps a team visitor's sessions without a note on `env`
+    /// (`pv-<id>`)'s pages ("Sessions kept without a note": the project's `sessions` rule on,
+    /// recordings kept sealed, a head nobody needs to approve or one a writer approved), or
+    /// `None` where it keeps none. Refused (`None`) for a preview that doesn't run on `service`.
+    async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
+        None
+    }
+    /// A team visitor's session from `env`'s page (`POST /__roll/session?why=`), at most
+    /// [`crate::feedback::RECORDING_MAX`] bytes, kept by roll previews as its own proxy keeps one
+    /// (`Engine::keep_session`): `user` the roll person (`usr_…`) roll apps let in by their
+    /// session, `visitor` their visit (counted as a note's uploads are), `why` the page's word.
+    /// The session's id, `None` where nothing is kept, or why not (an HTTP status and a line).
+    async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+        Err((404, "roll previews keeps no sessions here".into()))
+    }
 }
 
 /// roll previews' share links (someone outside the team, until the link ends) for a preview
