@@ -6,6 +6,7 @@
  */
 
 import { createServerFn } from "@tanstack/react-start";
+import { createBotsApi } from "./bots-api";
 import { serverCode } from "./code-server";
 import { createReleasesApi } from "./releases-api";
 import { serverApi } from "./roll-api";
@@ -55,7 +56,13 @@ export const loadWork = createServerFn({ method: "GET" })
 
 export const loadWorkItem = createServerFn({ method: "GET" })
   .validator((d: { repo: string; number: number }) => d)
-  .handler(({ data }) => readWorkItem(serverCode(), data.repo, data.number));
+  .handler(async ({ data }) => {
+    const read = await readWorkItem(serverCode(), data.repo, data.number);
+    // Its comments in the served page (GitHub's): a crawler and a slow phone read the conversation,
+    // not a spinner. Anonymous like the rest; a failed read leaves them to the browser.
+    const comments = read.item ? await createBotsApi(serverApi()).comments({ kind: "work", id: read.item.id }).catch(() => null) : null;
+    return { ...read, comments };
+  });
 
 export const search = createServerFn({ method: "GET" })
   .validator((d: { repo: string; query: Query }) => d)

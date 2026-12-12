@@ -1322,7 +1322,7 @@ mod tests {
         // Letters and digits (CQL's plain fallback takes nothing else), strong enough for OpenSearch.
         let pw = || {
             let mut b = [0u8; 18];
-            getrandom::fill(&mut b).unwrap();
+            roll_crypto::random(&mut b);
             b.iter().map(|x| format!("{x:02x}")).collect::<String>() + "Aa1"
         };
         for root in &roots {

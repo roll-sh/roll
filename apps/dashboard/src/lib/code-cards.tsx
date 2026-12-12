@@ -34,3 +34,12 @@ export async function workCard(full: string, number: number) {
   const line = [r.full_name, w.author?.name, w.state === "done" ? "done" : w.state === "closed" ? "closed" : "open", w.labels.slice(0, 3).join(", ")].filter(Boolean).join("  ·  ");
   return ogCard({ kicker: `code · issue #${w.number}`, title: w.title, line });
 }
+
+/** A person's or org's profile: who, what they say, how many public repos (never a private count). */
+export async function ownerCard(name: string) {
+  const o = await serverCode().owner(name).catch(() => null);
+  if (!o) return ogCard({ kicker: "code", title: "Someone on roll", line: "roll code" });
+  const title = o.display_name || o.name;
+  const line = [`@${o.name}`, o.bio, plural(o.repos.length, "public repository", "public repositories")].filter(Boolean).join("  ·  ");
+  return ogCard({ kicker: o.kind === "org" ? "code · organization" : "code · person", title, line });
+}

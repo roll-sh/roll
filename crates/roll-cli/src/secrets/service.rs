@@ -267,7 +267,7 @@ pub fn install(i: Install<'_>) -> anyhow::Result<()> {
                 eprintln!("roll secrets agent: someone else made {}: it has a new request token (apps read it again)", token_file.display());
             }
             let mut b = [0u8; 32];
-            getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("system randomness: {e}"))?;
+            roll_crypto::random(&mut b);
             write_new(&token_file, &token_sddl, &format!("{}\n", b.iter().map(|x| format!("{x:02x}")).collect::<String>()))?;
         }
         let login_path = login_file(i.name);

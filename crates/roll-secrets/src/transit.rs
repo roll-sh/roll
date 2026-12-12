@@ -563,7 +563,7 @@ impl Secrets {
             (Some(_), k) => return Err(Error::BadRequest(format!("a key is brought only into an aes256-gcm96 key, not a {} one", k.name()))),
             (None, KeyType::Aes256Gcm96) => {
                 let mut key = zeroize::Zeroizing::new(vec![0u8; 32]);
-                getrandom::fill(key.as_mut_slice()).map_err(|e| Error::Internal(e.to_string()))?;
+                roll_crypto::random(key.as_mut_slice());
                 key
             }
             (None, k) => asym::generate(k)?,
@@ -852,7 +852,7 @@ impl Secrets {
         check_context(context.as_deref())?;
         let key = self.transit_open(project, name)?;
         let mut data = zeroize::Zeroizing::new([0u8; 32]);
-        getrandom::fill(data.as_mut()).map_err(|e| Error::Internal(e.to_string()))?;
+        roll_crypto::random(data.as_mut());
         let ciphertext = key.encrypt(data.as_ref(), context.as_deref())?;
         self.audit_now(project, caller, "transit.datakey", None, None, &[], &format!("made a data key with {name}"));
         Ok(json!({ "plaintext": base64::engine::general_purpose::STANDARD.encode(data.as_ref()), "ciphertext": ciphertext }))

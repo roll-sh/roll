@@ -28,6 +28,7 @@ import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
+import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-image/$owner'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
@@ -207,6 +208,11 @@ const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
 const OauthDeviceRoute = OauthDeviceRouteImport.update({
   id: '/oauth/device',
   path: '/oauth/device',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OpengraphImageOwnerRoute = OpengraphImageOwnerRouteImport.update({
+  id: '/opengraph-image/$owner',
+  path: '/opengraph-image/$owner',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsIndexRoute = ProductsIndexRouteImport.update({
@@ -673,6 +679,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
+  '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -778,6 +785,7 @@ export interface FileRoutesByTo {
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
+  '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -885,6 +893,7 @@ export interface FileRoutesById {
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
+  '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -993,6 +1002,7 @@ export interface FileRouteTypes {
     | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
+    | '/opengraph-image/$owner'
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
@@ -1098,6 +1108,7 @@ export interface FileRouteTypes {
     | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
+    | '/opengraph-image/$owner'
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
@@ -1204,6 +1215,7 @@ export interface FileRouteTypes {
     | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
+    | '/opengraph-image/$owner'
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
@@ -1311,6 +1323,7 @@ export interface RootRouteChildren {
   DashboardTasksRoute: typeof DashboardTasksRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
+  OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
   ProductsProductRoute: typeof ProductsProductRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
@@ -1506,6 +1519,13 @@ declare module '@tanstack/react-router' {
       path: '/oauth/device'
       fullPath: '/oauth/device'
       preLoaderRoute: typeof OauthDeviceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/opengraph-image/$owner': {
+      id: '/opengraph-image/$owner'
+      path: '/opengraph-image/$owner'
+      fullPath: '/opengraph-image/$owner'
+      preLoaderRoute: typeof OpengraphImageOwnerRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/': {
@@ -2220,6 +2240,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardTasksRoute: DashboardTasksRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
+  OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,
   ProductsProductRoute: ProductsProductRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,

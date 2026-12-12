@@ -142,7 +142,8 @@ export async function work(repo: Repo, tab: read.WorkTab = "active", page: { bef
 }
 
 export async function workItem(repo: Repo, number: number) {
-  if (inBrowser(repo)) return read.readWorkItem(viewerCode(), repo.full_name, number);
+  // A private repo's comments are the conversation's own read, as the viewer.
+  if (inBrowser(repo)) return { ...(await read.readWorkItem(viewerCode(), repo.full_name, number)), comments: null };
   const { loadWorkItem } = await import("./repo-server");
   return loadWorkItem({ data: { repo: repo.full_name, number } });
 }

@@ -845,8 +845,10 @@ impl Secrets {
         db.ensure_schema(placeholders::SCHEMA)?;
         db.ensure_schema(rotators::SCHEMA)?;
         db.ensure_schema(totp::SCHEMA)?;
-        // The seed's version its checks count against: a new seed starts with none.
+        // The seed its checks count against (its value's fingerprint; `version` before): a new
+        // seed starts with none, a new comment or tag doesn't.
         db.add_column("totp_checks", "version", "INTEGER")?;
+        db.add_column("totp_checks", "fp", "TEXT")?;
         db.add_column("rotators", "test", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(saas::SCHEMA)?;
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;

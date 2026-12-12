@@ -2454,6 +2454,8 @@ impl Apps {
         }
         let sid = id.to_string();
         let envs = self.db(move |s| s.environments(&sid)).await?;
+        let sid = id.to_string();
+        let views = self.db(move |s| s.view_deployments(&sid, None)).await?;
         // Its jobs' ids, for their logs: the rows go with the service.
         let mut jobs = Vec::new();
         for e in &envs {
@@ -2471,6 +2473,7 @@ impl Apps {
         for name in self.deps.runtime.list(Some(id)).await {
             self.deps.runtime.remove(&name).await;
         }
+        self.drop_view_networks(&views).await;
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
@@ -4142,6 +4145,9 @@ impl Apps {
             self.drop_cache_objects(gone);
         }
         self.drop_check_failures(service, Some(env)).await;
+        // Its views' networks go after their instances (the rows go with it).
+        let (sid, e) = (service.to_string(), env.to_string());
+        let views = self.db(move |s| s.view_deployments(&sid, Some(&e))).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         self.audited(audit, move |s| s.delete_environment(&sid, &e)).await?;
         // Its seed's record: a seed still running finds it gone and writes nothing back.
@@ -4163,6 +4169,7 @@ impl Apps {
         for name in self.deps.runtime.list_env(service, env).await {
             self.deps.runtime.remove(&name).await;
         }
+        self.drop_view_networks(&views).await;
         // Its last backup before the volume goes (kept a week), its instances stopped first; a
         // preview's goes with it, never backed up.
         let sid = service.to_string();
@@ -7428,6 +7435,13 @@ pub fn network_name(project: &str, env: &str) -> String {
 /// environment's name has, so it's never another environment's open network.
 pub fn closed_network_name(project: &str, env: &str) -> String {
     format!("roll-apps-closed-{}.{env}", project.strip_prefix("prj_").unwrap_or(project))
+}
+
+/// A view's own network ([`crate::views`]), one per view (by its deployment): closed, holding
+/// its instance and its links' relays to roll's databases and nothing else of the preview's, so
+/// a flows run on copies reaches no live service and no live service reaches it.
+pub fn view_network_name(deployment: &str) -> String {
+    format!("roll-apps-view-{}", deployment.strip_prefix("dep_").unwrap_or(deployment))
 }
 
 /// A free spot on a project's canvas for a new card (the same grid the dashboard uses).
