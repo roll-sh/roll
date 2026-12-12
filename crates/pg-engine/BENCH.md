@@ -7866,6 +7866,60 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 41: an aggregate without GROUP BY feeds its one group's states (2026-12-12, agent 362)
+
+HANDOFF "Sorts and groupings, round 41" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 6.5 foreign cores: **b49**
+origin `b41ad797f2` (with agent 360's count over a hash join, `cand/a360-19`), **n50** the
+change on it. Results equal in every cell. Workers off unless said; `bulk` is the 1M-row
+table, `kv` 100,000 rows.
+
+| statement | b49 | n50 | |
+|---|---|---|---|
+| `SELECT sum(a), count(*) FROM (SELECT a FROM bulk OFFSET 0) t` | 2.2921 | 2.1270 | -7.20% |
+| `SELECT sum(a * 2 + id), string_agg(b, '') FILTER (WHERE id < 0) FROM bulk` | 2.8416 | 2.6618 | -6.33% |
+| `SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON x.id = y.id` | 7.7369 | 7.5718 | -2.13% |
+| the same `WHERE x.c > 1`, workers on | 6.9494 | 6.7888 | -2.31% |
+| `SELECT sum(r) FROM (SELECT row_number() OVER (PARTITION BY a % 1000 ORDER BY c) AS r FROM bulk) t`, workers on | 7.3783 | 7.2108 | -2.27% |
+| 20,000 runs of `(SELECT sum(v) FROM kv i WHERE i.id = k.id)` | 0.5203 | 0.5050 | -2.94% |
+| 20,000 runs of a `count(*)` over a grouping with `count(DISTINCT v)` | 0.9223 | 0.9105 | -1.28% |
+| 20,000 runs of a `max(length(s))` over a grouping with `string_agg(t, ',' ORDER BY t)` | 0.9707 | 0.9584 | -1.27% |
+| `SELECT sum(a) FROM bulk`, workers on (in parts: not this path) | 0.3160 | 0.3161 | +0.02% |
+| `SELECT sum(a) FROM bulk` (in parts on this thread) | 0.3117 | 0.3116 | -0.02% |
+| `SELECT sum(a), count(b), avg(c) FROM bulk` (in parts) | 0.4412 | 0.4413 | +0.01% |
+| `SELECT sum(a), count(*) FROM bulk WHERE c > 0.5` (in parts) | 0.6390 | 0.6390 | +0.00% |
+| `SELECT count(DISTINCT a), sum(a) FROM bulk` (the pre-sorted stream) | 3.8554 | 3.8554 | +0.00% |
+| `SELECT max(b), min(b) FROM bulk`, workers on | 0.5328 | 0.5328 | +0.00% |
+| the wide scan | 0.3814 | 0.3814 | +0.01% |
+| the 100,000 groups | 1.4441 | 1.4114 | -2.27% |
+| groups by a text column | 0.8568 | 0.8566 | -0.03% |
+| `SELECT count(DISTINCT b) FROM bulk` | 5.2313 | 5.2313 | +0.00% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.2132 | 2.2131 | -0.00% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.6633 | 3.6633 | -0.00% |
+
+Agent 360's join-chain probes (M user instructions a statement, `count(*)` over joins of 9 and
+of 12 tables, workers off; each arm twice): chain9 193.19, 193.19 -> 193.19, 193.19; chain12
+546.76, 546.76 -> 546.75, 546.75; the outputs' hashes equal. They don't run this path: since
+`cand/a360-19` the join counts its own rows.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.115 -> 65.107 G (-0.01%),
+every result hash equal; q11 -1.83%, q20 -0.71%, q13 +0.26%, q15 -0.20%, q16 +0.19%, q10
+-0.11%, the rest within 0.06%.
+
+**The variant before it** (n49: the same rows' loops as a branch inside `AggNode::run`,
+the group made through `run`'s `new_group!`):
+
+| statement | b49 | n49 | |
+|---|---|---|---|
+| the sum over a subquery | 2.2920 | 2.1320 | -6.98% |
+| the sum beside a FILTER aggregate | 2.8416 | 2.6644 | -6.24% |
+| count and sum over a join | 7.7372 | 7.5879 | -1.93% |
+| 20,000 runs of the correlated sum | 0.5187 | 0.5139 | -0.93% |
+| the 100,000 groups | 1.4511 | 1.4638 | +0.87% |
+| the same, a second hold | 1.4440 | 1.4567 | +0.88% |
+
+and the 22 65.120 -> 65.118 G (-0.00%; q16 +0.34%, q11 -0.30%).
+
 ## Sorts and groupings, round 40: a serial scan's min / max keeps its parts after an UPDATE (2026-12-09, agent 362)
 
 HANDOFF "Sorts and groupings, round 40" has what it means. Plain dist builds, G user

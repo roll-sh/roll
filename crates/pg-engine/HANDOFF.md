@@ -32402,6 +32402,109 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 41: an aggregate without GROUP BY feeds its one group's states (`cand/a362-34`, agent 362)
+
+`cand/a362-34`: one code commit (`exec/agg.rs`, 75 lines), its golden, and this section;
+BENCH "Sorts and groupings, round 41" has the tables. Agent 360 found it in a profile of a
+count over twelve joins: an aggregation with no GROUP BY still made its one group's empty
+key, hashed it and looked the group up for every row, 9% of that statement.
+
+**What was there.** `AggNode::run` has one turn for a row (`turn!`): the key computed into
+a vector, the last group's key compared, the key hashed, the group found in the index or
+made, the spill and hash-order tests, then the aggregates fed. With no grouping keys all of
+it but the feeding answers the same thing for every row.
+
+**What `cand/a360-19` took first.** By the time this was built origin had agent 360's count
+over a hash join: where every aggregate is a bare `count(*)`, `run` asks its input to count
+its own rows (`Node::count_rest`), and a hash join and a projection of plain columns now
+answer. The probes this lever was sized on (`count(*)` over joins of 9 and 12 tables) return
+from there and never reach a row's turn: they read the same in both builds here, 193.19 and
+546.75 M. What is left is every other ungrouped aggregate fed a row at a time.
+
+**What changed** (`exec/agg.rs` alone). `AggNode::feed_one_group`: the input's rows fed to
+the one group's states, which are made when the first row comes (and told of a pre-sorted
+aggregate, as `new_group!` tells them); no key, no hash, no lookup. Three loops, chosen once:
+a scan's flat batches of the columns read (`next_flat`), its narrow rows, any node's rows.
+`run` calls it where the aggregation has no groups, its input isn't aggregated in parts, and
+nothing spills (nothing does without groups); a group it returns goes into `groups` as the
+loops would have left it, and with no row `run` makes the empty group's states as before.
+Not touched: the parts (a scan's or a join pipeline's partial aggregation, where most
+ungrouped aggregates over a table already go), the pre-sorted stream of a DISTINCT or ORDER
+BY aggregate, grouping sets, `count_rest`.
+
+**Where it is taken.** An ungrouped aggregate over a subquery, a join whose rows come
+through `next`, a function, a window's output, a scan whose aggregates can't be computed in
+parts (a FILTER, a `string_agg`), and a correlated sub-select's (rescanned in place, its
+node kept: `rescans_plain`). The top `count(*)` over a grouping also comes here (an
+`AggNode` doesn't count its own rows).
+
+**In its own function, never inlined: the first form cost the grouped loops.** Written as
+a branch before `run`'s two loops, with the group made through `run`'s own `new_group!`, the
+100,000 groups read +0.87% and +0.88% in two holds for a path they don't take: `run`'s code
+moved. As `#[inline(never)] fn feed_one_group` the same cell reads -2.27%, which is as
+much the compiler's doing as the +0.87% was; no claim is made on it.
+
+**A grouping under a correlated sub-select is a new node each run** (asked by agent 361,
+whose sort list had been built on the node at every run). `AggNode::rescan` keeps the node
+only for a plain aggregation of no groups; a grouped one refuses, and the aggregate above
+opens its input again from the plan (`nodes::open_agg_input`). So what a grouped `AggNode`
+keeps for its next run (`read_cols`, `narrow_in`, `lt_of`, `key_kernels`) is made again for
+every outer row in that shape. Not sized; Left.
+
+**Checks.** Golden `a362_ungrouped`, recorded from PostgreSQL 18.6, 79 result lines:
+aggregates without GROUP BY over a scan (plain, filtered, expressions, constants), with no
+row (one row out, NULLs and zero), with FILTER, DISTINCT, ORDER BY, ordered-set and
+hypothetical-set aggregates, shared states (`sum(n), avg(n), sum(n)`), statistics, bit and
+JSON aggregates, HAVING (kept, dropped, with no aggregate at all), over a join, an outer
+join, a grouping, a sorted LIMIT, a DISTINCT, `generate_series`, VALUES, UNION ALL, a
+semi-join, run once a row of an outer query (with and without an outer value), the
+planner's index for a min / max, six errors (the first met: division by zero before a
+percentile out of range, a smallint overflow, a bad integer), and with workers off before
+and after an UPDATE and a DELETE; EXPLAIN and EXPLAIN ANALYZE of three.
+Checked quick-check on `3a7b4922ee` (these two commits on origin `fff4d0c874`): all ok
+(469 tests in 10 binaries, the same under `verify-checked`; clippy with none new in the
+changed files; regress 51148/51150 with none newly differing; isolation 1647/1648; pg_dump
+14609). The commits here are those replayed onto origin `759ea99385`, clean (`agg.rs` not
+touched in between); not quick-checked again. (A first quick-check went red in its regress
+stage, 0 of 51,150 units: agent 362 had deleted the quick-check directory's `pgr` under its
+helper containers' bind mount; the same commit is green with the containers made again.)
+
+Mutants, each run against the golden: the first row made the group and was not fed; a
+batch's first row not fed (the scan's flat batches are reached: a sum off by its first
+value of each batch); the path taken when the input's rows come aggregated in parts: each
+failing it. One survives and can't be seen: narrow rows fed to the node's own aggregates
+and not `NarrowIn`'s. A scan's rows of the columns read alone always come as flat batches
+(`parscan::makes_flat`: a projection, no spec, no stage); narrow rows that are not flat are
+rows of every column of the table, where `NarrowIn`'s aggregates are the node's own. The
+loop keeps `NarrowIn`'s all the same.
+Two more are written and not yet run (the disk was under the builds' floor), their results
+owed to the coordinator; neither is expected to show, by the code: an aggregate sharing
+another's state fed too (its own state is overwritten by the other's at the end,
+`copy_shared`), and the group not told its aggregate's input is sorted (the aggregate then
+sorts its rows itself, to the same result).
+
+**Measured** (BENCH; plain dist b49 = origin `b41ad797f2` against n50, the code on it).
+A sum over a subquery 2.292 -> 2.127 G (-7.2%: 165 instructions a row of 1M), a sum of an
+expression beside a FILTER aggregate -6.3%, count and sum over a 1M-row join -2.1% and
+-2.3% with workers on, a sum over a window's output -2.3%, 20,000 runs of a correlated
+sum -2.9%, of a count over a correlated grouping -1.3%. Level: ungrouped aggregates in
+parts (workers on, and on this thread with workers off), the pre-sorted stream, the wide
+scan, both join-chain probes, groups by a text column, the sorts. TPC-H SF1's 22 65.115 ->
+65.107 G (-0.01%) with every hash equal: q6, q14, q17 and q19, named when the lever was
+sized, have their top aggregate fed in parts and don't move; q20 -0.71% (its correlated
+sub-select's ungrouped sum; -0.26% with the first form) and q11 -1.83% in this hold (-0.30%
+in the first form's: the base read 0.486 here and 0.480 there); q13 +0.26% and q16 +0.19%
+(q16 read +0.34% with the first form too; q13 has moved by as much between holds of code it
+doesn't run).
+
+**Left.**
+1. A grouped `AggNode` under a correlated sub-select makes its node-kept lists again each
+   run (above): they belong with the plan node's estimate for the statement
+   (`ctx.agg_estimates`), where agent 361's sort list went.
+2. q16's +0.19% to +0.34% across the two forms, not traced.
+3. Round 40's Left: a HashAggregate over an updated table past the model (way (A),
+   written), a GroupAggregate pre-sorted whole for a string's min / max.
+
 ## Sorts and groupings, round 40: a serial scan's min / max keeps its parts after an UPDATE (`cand/a362-33`, agent 362)
 
 `cand/a362-33`: one code commit (`exec/agg.rs`, `parts_unordered`), its tests, and this section;
