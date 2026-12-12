@@ -259,14 +259,16 @@ fn public(v: &Value) -> Value {
     Value::Obj(m)
 }
 
-/// `GET` over `{name}` (a comma-separated list of names and wildcards): every name must exist,
-/// a wildcard may match nothing.
-fn get(ctx: &Ctx, family: &str, what: &str, key: &str) -> EsResult<Reply> {
+/// `GET` over `names` (`{name}`, a comma-separated list of names and wildcards; `None`: all):
+/// every name must exist, a wildcard may match nothing.
+/// `visible`: whether a wildcard (or naming none) reaches a name; a concrete name was
+/// authorized before the handler.
+fn get(ctx: &Ctx, family: &str, what: &str, key: &str, names: Option<Vec<String>>, visible: impl Fn(&str) -> bool) -> EsResult<Reply> {
     let st = ctx.state();
     let all = hash_ordered(&st, family);
     let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let out: Vec<Value> = match ctx.list_param("name").filter(|n| !n.is_empty()) {
-        None => all.iter().map(|v| public(v)).collect(),
+    let out: Vec<Value> = match names.filter(|n| !n.is_empty()) {
+        None => all.iter().filter(|v| visible(&name_of(v))).map(|v| public(v)).collect(),
         Some(names) => {
             if let Some(missing) = names.iter().find(|n| !n.contains('*') && !all.iter().any(|v| name_of(v) == **n)) {
                 return Err(EsError::resource_not_found(format!("{what} [{missing}] not found")));
@@ -274,7 +276,7 @@ fn get(ctx: &Ctx, family: &str, what: &str, key: &str) -> EsResult<Reply> {
             all.iter()
                 .filter(|v| {
                     let n = name_of(v);
-                    names.iter().any(|p| crate::xcontent::filter::glob_match(p, &n))
+                    names.iter().any(|p| if p.contains('*') { crate::xcontent::filter::glob_match(p, &n) && visible(&n) } else { *p == n })
                 })
                 .map(|v| public(v))
                 .collect()
@@ -330,7 +332,8 @@ pub async fn put_data_source(ctx: &Ctx<'_>) -> EsResult<Reply> {
 }
 
 pub fn get_data_source(ctx: &Ctx) -> EsResult<Reply> {
-    get(ctx, DATA_SOURCES, "data source", "data_sources")
+    // Cluster-wide: the action is checked on no name, so the names may come from the query too.
+    get(ctx, DATA_SOURCES, "data source", "data_sources", ctx.list_param("name"), |_| true)
 }
 
 /// `DELETE _query/data_source/{name}`: refused while a dataset still uses it.
@@ -508,13 +511,32 @@ pub async fn put_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::acknowledged()
 }
 
+/// `GET _query/dataset[/{name}]`: naming none, or a wildcard, lists only the datasets the caller
+/// may read, as Elasticsearch narrows them.
 pub fn get_dataset(ctx: &Ctx) -> EsResult<Reply> {
-    get(ctx, DATASETS, "dataset", "datasets")
+    get(ctx, DATASETS, "dataset", "datasets", Some(dataset_names(ctx)), caller_may(ctx))
 }
 
-/// `DELETE _query/dataset/{name}`: names and wildcards (a wildcard may match nothing).
+/// The dataset names a request names, read exactly as security authorized them
+/// ([`crate::xpack::esql::view_expressions`]: the path's `{name}`, split but not trimmed, `*`
+/// when it names none): never from the query string or trimmed, which would serve a name
+/// security never checked (`GET _query/dataset?name=other`).
+fn dataset_names(ctx: &Ctx) -> Vec<String> {
+    crate::xpack::esql::view_expressions(ctx)
+}
+
+/// Whether the caller may act on a dataset of that name with the request's action.
+fn caller_may(ctx: &Ctx) -> impl Fn(&str) -> bool + use<> {
+    let (_, action) = crate::xpack::security::privileges::action_of(ctx.api.name());
+    crate::xpack::security::index_filter(ctx, &action)
+}
+
+/// `DELETE _query/dataset/{name}`: names and wildcards (a wildcard may match nothing, and only
+/// reaches the datasets the caller may delete).
 pub async fn delete_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    let names: Vec<String> = ctx.list_param("name").unwrap_or_default();
+    let names = dataset_names(ctx);
+    let may = caller_may(ctx);
+    let reachable: std::collections::HashSet<String> = ctx.state().metadata.xpack.iter(DATASETS).map(|(k, _)| k.clone()).filter(|k| may(k)).collect();
     ctx.cluster
         .update(move |st| {
             if let Some(n) = names.iter().find(|n| !n.contains('*') && st.metadata.xpack.get(DATASETS, n).is_none()) {
@@ -525,7 +547,7 @@ pub async fn delete_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 .xpack
                 .iter(DATASETS)
                 .map(|(k, _)| k.clone())
-                .filter(|k| names.iter().any(|p| crate::xcontent::filter::glob_match(p, k)))
+                .filter(|k| names.iter().any(|p| if p.contains('*') { crate::xcontent::filter::glob_match(p, k) && reachable.contains(k) } else { p == k }))
                 .collect();
             for k in doomed {
                 store::remove(st, DATASETS, &k);
@@ -539,6 +561,75 @@ pub async fn delete_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who may manage data sources and datasets, as Elasticsearch 9.5.5 (federation on) answers:
+    /// a data source needs the cluster's `manage`, a dataset the index privileges of its name
+    /// (and `manage` for its data source when made), so a monitor-only role gets 403 on every
+    /// one; a dataset role's wildcards and listing reach only its own names.
+    #[tokio::test]
+    async fn only_their_privileges_manage_data_sources_and_datasets() {
+        use base64::Engine;
+        let cfg = crate::ClusterConfig {
+            unsealed_secrets: true,
+            node_settings: vec![("esql.federation.enabled".into(), "true".into())],
+            ..crate::ClusterConfig::new("fed")
+        };
+        let c = Cluster::open(cfg, std::sync::Arc::new(crate::MemoryStore::new())).await.unwrap();
+        let call = async |m: &str, uri: &str, body: &str, user: Option<&str>| {
+            let mut req = if body.is_empty() { crate::EsRequest::new(m, uri) } else { crate::EsRequest::json(m, uri, body.to_string()) };
+            if let Some(u) = user {
+                req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:pw123456")))));
+            }
+            let r = crate::rest::handle(&c, req).await;
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let dataset = r#"{"data_source":"ds1","resource":"s3://b/k.parquet"}"#;
+        for (m, uri, body) in [
+            ("PUT", "/_query/data_source/ds1", r#"{"type":"s3","settings":{"auth":"anonymous"}}"#),
+            ("PUT", "/_query/dataset/d1a", dataset),
+            ("PUT", "/_query/dataset/d2a", dataset),
+            ("PUT", "/_security/role/mon", r#"{"cluster":["monitor"],"indices":[{"names":["*"],"privileges":["monitor","view_index_metadata"]}]}"#),
+            ("PUT", "/_security/user/mon", r#"{"password":"pw123456","roles":["mon"]}"#),
+            ("PUT", "/_security/role/dsm", r#"{"cluster":["manage"],"indices":[{"names":["d1*"],"privileges":["manage_dataset"]}]}"#),
+            ("PUT", "/_security/user/dsm", r#"{"password":"pw123456","roles":["dsm"]}"#),
+            ("PUT", "/_security/role/cre", r#"{"indices":[{"names":["d1*"],"privileges":["create_dataset"]}]}"#),
+            ("PUT", "/_security/user/cre", r#"{"password":"pw123456","roles":["cre"]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, None).await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+        }
+        let refused = |a: &str, on: &str, by: &str| format!("action [{a}] is unauthorized for user [mon] with effective roles [mon]{on}, this action is granted by the {by}");
+        for (m, uri, reason) in [
+            ("PUT", "/_query/data_source/ds2", refused("cluster:admin/esql/data_source/put", "", "cluster privileges [manage,all]")),
+            ("GET", "/_query/data_source", refused("cluster:admin/esql/data_source/get", "", "cluster privileges [manage,all]")),
+            ("DELETE", "/_query/data_source/ds1", refused("cluster:admin/esql/data_source/delete", "", "cluster privileges [manage,all]")),
+            ("PUT", "/_query/dataset/d9", refused("indices:admin/esql/dataset/put", " on indices [d9]", "index privileges [create_dataset,manage_dataset,manage,all]")),
+            ("GET", "/_query/dataset", refused("indices:admin/esql/dataset/get", " on indices [*]", "index privileges [read_dataset_metadata,manage_dataset,manage,all]")),
+            ("DELETE", "/_query/dataset/d1a", refused("indices:admin/esql/dataset/delete", " on indices [d1a]", "index privileges [delete_dataset,manage_dataset,manage,all]")),
+        ] {
+            let (s, b) = call(m, uri, if m == "PUT" && uri.contains("dataset") { dataset } else if m == "PUT" { r#"{"type":"s3","settings":{"auth":"anonymous"}}"# } else { "" }, Some("mon")).await;
+            assert_eq!(s, 403, "{m} {uri}: {b}");
+            assert!(b.contains(&format!("\"reason\":\"{reason}\"")), "{m} {uri}: {b}");
+        }
+        // A dataset role reaches its own names: it makes one, lists and deletes by wildcard only
+        // its own, and is refused another's by name.
+        assert_eq!(call("PUT", "/_query/dataset/d1b", dataset, Some("dsm")).await.0, 200);
+        let (s, b) = call("GET", "/_query/dataset/d1a,d2a", "", Some("dsm")).await;
+        assert_eq!(s, 403, "{b}");
+        assert!(b.contains("on indices [d2a]"), "{b}");
+        // A name in the query string is no name: security never checked it.
+        let (s, b) = call("GET", "/_query/dataset?name=d2a", "", Some("dsm")).await;
+        assert!(s == 403 || !b.contains("\"d2a\""), "{s} {b}");
+        // A dataset role without the cluster's `manage` may not bind a dataset to a data source.
+        let (s, b) = call("PUT", "/_query/dataset/d1c", dataset, Some("cre")).await;
+        assert_eq!(s, 403, "{b}");
+        assert!(b.contains("\"reason\":\"action [cluster:admin/esql/dataset/authorize_datasource] is unauthorized for user [cre]\""), "{b}");
+        let (_, b) = call("GET", "/_query/dataset", "", Some("dsm")).await;
+        assert!(b.contains("\"d1a\"") && b.contains("\"d1b\"") && !b.contains("\"d2a\""), "{b}");
+        assert_eq!(call("DELETE", "/_query/dataset/d*", "", Some("dsm")).await.0, 200);
+        let (_, b) = call("GET", "/_query/dataset", "", None).await;
+        assert!(b.contains("\"d2a\"") && !b.contains("\"d1a\"") && !b.contains("\"d1b\""), "{b}");
+    }
 
     #[test]
     fn names_fail_like_elasticsearch() {
