@@ -27,7 +27,8 @@ enum Ctx {
 /// Functions whose result is other tokens (a string, perhaps) a browser puts in their place.
 const SUBSTITUTIONS: &[&str] = &["var", "env", "attr", "if", "inherit"];
 
-/// The preview's own host the cleaner keeps fonts from by URL: what's kept of a font must be on it.
+/// The preview's own host the cleaner keeps fonts from by any URL: what's kept of a font must be
+/// on it, or another site's by `https:` (roll fetches those itself when it keeps a recording).
 const OWN: &str = "https://own.example";
 
 /// A URL as a browser's URL parser has it: C0 controls and spaces trimmed, tabs and newlines gone.
@@ -35,7 +36,7 @@ fn allowed(value: &str, font: bool) -> bool {
     let v: String = value.trim_matches(|c: char| c <= ' ').chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
     let v = v.to_ascii_lowercase();
     if font {
-        return v.starts_with("data:font/") || v.starts_with(&format!("{OWN}/"));
+        return v.starts_with("data:font/") || v.starts_with(&format!("{OWN}/")) || v.starts_with("https:");
     }
     v.starts_with("https:") || v.starts_with("data:image/") || (v.starts_with('#') && v.len() > 1)
 }

@@ -574,6 +574,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("report_check", "POST", "/v1/code/changes/{id}/checks"),
     ("set_commit_status", "POST", "/v1/code/repos/{owner}/{repo}/statuses/{rev}"),
     ("list_refs", "GET", "/v1/code/repos/{owner}/{repo}/refs"),
+    ("list_releases", "GET", "/v1/code/repos/{owner}/{repo}/releases"),
+    ("create_release", "POST", "/v1/code/repos/{owner}/{repo}/releases"),
     ("create_repo", "POST", "/v1/code/repos"),
     ("request_ai_review", "POST", "/v1/code/changes/{id}/ai-review"),
     ("get_change", "GET", "/v1/code/changes/{id}/review-requests"),
@@ -1206,6 +1208,25 @@ fn every_tool() -> Vec<Value> {
             true,
         ),
         tool("list_refs", "List branches and tags", "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.", json!({ "repo": repo }), &["repo"], true),
+        tool(
+            "list_releases",
+            "List releases",
+            "A repository's releases, newest first: each one's tag, title, notes, draft and prerelease, and the changeset its tag is at. Drafts only for writers; page on with `before` (the last one's id).",
+            json!({ "repo": repo, "before": s("Only releases made before this one (its id): the next page"), "limit": int("At most this many, 1-100 (30)") }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "create_release",
+            "Create a release",
+            "Publish a release of a tag (or save a draft): the tag is made at `target` when it doesn't exist yet. Its source archives are the repo's /archive/{tag}.zip and .tar.gz.",
+            json!({
+                "repo": repo, "tag": s("The tag, such as v1.2.0"), "target": s("Where a new tag is made: a branch, tag or changeset (the default branch)"),
+                "name": s("Title (the tag when empty)"), "body": s("Release notes (markdown)"), "draft": boolean("Save it unpublished"), "prerelease": boolean("Mark it not ready for production"),
+            }),
+            &["repo", "tag"],
+            false,
+        ),
         tool(
             "create_repo",
             "Create a repository",
@@ -2181,6 +2202,14 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "list_refs" => {
             let base = c.repo(args)?;
             pass(c.get(&format!("{base}/refs")).await)
+        }
+        "list_releases" => {
+            let base = c.repo(args)?;
+            pass(c.get(&format!("{base}/releases{}", query(&[("before", opt(args, "before")), ("limit", opt(args, "limit"))]))).await)
+        }
+        "create_release" => {
+            let base = c.repo(args)?;
+            pass(c.post(&format!("{base}/releases"), body_of(args, &["repo"])).await)
         }
         "create_repo" => pass(c.post("/v1/code/repos", body_of(args, &[])).await),
         "request_ai_review" => {

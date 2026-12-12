@@ -173,6 +173,48 @@ mod team_access_tests {
     }
 }
 
+#[cfg(test)]
+mod page_fetch_tests {
+    use axum::http::{StatusCode, header::LOCATION};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// Another site's font a preview's replay shows is fetched by rolld's guarded client only:
+    /// never from an address written out as a private one (it never reaches the resolver), nor
+    /// over `http:`, and never following a redirect (even where private addresses are allowed:
+    /// the webhooks' local-development hook); a font answered whole is fetched, for roll to check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_sites_font_is_fetched_only_from_a_public_address_without_redirects() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let font = [b"wOF2\0\x01\0\0".as_slice(), &64u32.to_be_bytes(), &[0; 52]].concat();
+        let (h, f) = (hits.clone(), font.clone());
+        let app = axum::Router::new()
+            .route(
+                "/f.woff2",
+                axum::routing::get(move || {
+                    h.fetch_add(1, SeqCst);
+                    let f = f.clone();
+                    async move { f }
+                }),
+            )
+            .route("/moved", axum::routing::get(|| async { (StatusCode::FOUND, [(LOCATION, "/f.woff2")]) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let get = |allow_private: bool, url: String| tokio::task::spawn_blocking(move || crate::secrets::page_fetch(allow_private).get(&url, 384 << 10).map_err(|e| e.to_string()));
+        for url in [format!("https://127.0.0.1:{port}/f.woff2"), format!("https://localhost:{port}/f.woff2"), format!("https://[::1]:{port}/f.woff2"), format!("http://127.0.0.1:{port}/f.woff2")] {
+            let e = get(false, url.clone()).await.unwrap().unwrap_err();
+            assert!(e.contains("private address") || e.contains("public https://"), "{url}: {e}");
+        }
+        assert_eq!(hits.load(SeqCst), 0, "nothing reached");
+        let e = get(true, format!("http://127.0.0.1:{port}/moved")).await.unwrap().unwrap_err();
+        assert!(e.contains("302"), "{e}");
+        assert_eq!(hits.load(SeqCst), 0, "the redirect not followed");
+        let got = get(true, format!("http://127.0.0.1:{port}/f.woff2")).await.unwrap().unwrap();
+        assert_eq!(roll_previews::recording::assets::outside_font(&got), Some("font/woff2"));
+    }
+}
+
 /// Open the store and start the engine: branches through this node's API, services as
 /// containers through roll code's isolation (Docker or Fargate), roll code's changes as the
 /// source, and roll code's preview backend in front of its own single-container previews.
@@ -293,6 +335,8 @@ pub fn start(
         leader,
     );
     runtime.attach(&engine);
+    // A replay's photos past 1 MiB shrunk outside rolld, in roll's browsers image.
+    let _ = engine.shrinker.set(runtime.clone());
     // Its services' spans, read as roll apps reads its own.
     let _ = engine.span_reader.set(Arc::new(services::AppsSpans));
     // roll apps' proxy lists a preview page's notes from the engine (`Engine::notes_for`).

@@ -1464,6 +1464,12 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
     visitors' tokens), Ed25519, and RSA keys roll makes (its OIDC issuer, Snowflake key pairs:
     parsing and encoding them stays `rsa`'s, which does no cryptography with them).
   - jsonwebtoken: its aws-lc provider (feature `aws_lc_rs`), installed at startup.
+  - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
+    a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,
+    nonces, tokens and names. That covers roll-secrets, the key shares, rolld's and the CLI's
+    secrets code, TOTP seeds and roll apps' SSH host key. The seal's v2 (P-256) draws from aws-lc
+    itself, and its v1 (X25519) isn't in a FIPS build. A roll-crypto test fails on any
+    other source of randomness there.
   - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
     both prefer when they have it. A passkey's attestation chain is checked with the FIPS
     provider's algorithms.
@@ -1949,8 +1955,9 @@ URI.
     writer here never guesses at, or locks, a seed the services of another project check codes
     against.
   - Each code is accepted once: a code (or an older one) after one was accepted answers `false`.
-    A new seed (a new version of the key) starts afresh: the old seed's last code and lock don't
-    count against it.
+    A new seed (a different value) starts afresh: the old seed's last code and lock don't count
+    against it. A new comment, tag or expiry is the same seed, so it keeps both; a check that
+    finds the seed set again while it ran answers 409 `stale`.
   - Five wrong codes in 15 minutes lock the seed until that window ends (429 `rate_limited`, a right
     code too), counted per seed in the database every node shares (`totp_checks`), so asking another
     node gives no more guesses. A lock is checked before the seed is opened.
@@ -2169,6 +2176,10 @@ claim rule pins `ref`, `job_workflow_ref`, `workflow_ref` or `environment` (GitL
 `ref_protected` or `environment`) without one, so a job on any branch anyone who may push there
 makes logs in; one wider than a repository is `identity_refused` and doesn't log in; logins still
 work; `key` is its id, `environment` and `path` empty, the detail the claims to pin),
+`ca_public_domain` (a warning: a private TLS CA made before CAs refused a top-level or public
+domain, whose domains name one, `com`, `github.io` or a single label such as `internal`; it keeps
+signing; `key` is its name, `environment` and `path` empty, the detail the domains; make a CA for a
+domain of your own and move to it),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -2294,10 +2305,13 @@ project.
   says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
   `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
   A key the target lacks is what promoting is for, so its name never does. Each row's
-  `source_stamp` is the source key as the plan saw it (a digest of its version, comment, tags, link
-  and expiry; never of a value). The apply sends the reviewed keys back as `expect: {KEY: stamp}`,
-  and then copies exactly what was reviewed: a source key written since (by a person, a rotation
-  or a sync), gone, or another that now differs is 409 `stale` naming them, and nothing moves.
+  `source_stamp` is the key as the plan saw it in both places (a digest of the source's version,
+  comment, tags, link and expiry and of the target's own version; never of a value). The apply
+  sends the reviewed keys back as `expect: {KEY: stamp}`, and then copies exactly what was
+  reviewed over exactly what was shown: a source key written since (by a person, a rotation or a
+  sync), gone, or another that now differs, or a target key written since, is 409 `stale` naming
+  them, and nothing moves. The target is checked again in the write that applies (or in the one
+  that opens the change request).
   Without `expect` the apply copies what the source holds when it runs. Doppler and Infisical
   don't copy across environments blind either: Doppler's change requests show "the sets of secret
   changes presented in a diff format" before anything merges
@@ -6170,6 +6184,17 @@ has the commit before roll hears of it, so a value found is a leak.
   adds since its merge base: the check stays failing while the branch still adds a value, so a
   clean commit on top doesn't hide it. Lines are cut into candidates as `roll secrets scan` cuts
   them.
+  - **The merge base** is the newest commit the branch shares with the default branch, as
+    `git merge-base` and GitHub's three-dot compare take it. After merging the default branch,
+    that's what it merged.
+  - **Why it changed (2026-12-12).** It used to be the first commit on the branch's first-parent
+    chain that the default branch had. A merge's first parent is the branch itself, so that walk
+    went back to where the branch was first cut and counted everything the default branch did
+    since as the branch's. A long branch that merged main ran out of candidates in main's own
+    files ("Read 0 new commits and the branch since it left the default branch … past 20000
+    candidates") and failed without having found anything.
+  - **No merge base.** A branch that shares no commit with the default branch close enough to
+    find (5,000 of its own commits) is named as unread, never read whole.
 - **Bounds.** At most 1,000 commits, 256 MiB read, files up to 64 MiB, lines up to 8 MiB and
   20,000 candidates a push (one scan). What isn't read is named in the check run and the check
   fails ("Couldn't read all of this push"): never passed unread. Binary files aren't text and
@@ -9581,7 +9606,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?, expect?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written; with `expect` (each reviewed key's `source_stamp`, by key), 409 `stale` (naming the keys) when the source moved since the plan |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?, expect?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written; with `expect` (each reviewed key's `source_stamp`, by key), 409 `stale` (naming the keys) when the source or the target moved since the plan |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
@@ -9853,7 +9878,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
@@ -9876,7 +9901,7 @@ type Compare = { from: string; to: string; path: string; rows: { key: string; st
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; may_review: boolean /* the caller may approve or reject it now, on their standing role */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
-type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */; source_stamp: string /* the source key as the plan saw it: back in `expect` */ })[] }; // POST …/promote with dry_run
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */; source_stamp: string /* the key as the plan saw it in the source and the target: back in `expect` */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

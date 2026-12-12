@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 111] = [
+const TOOLS: [&str; 113] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -28,20 +28,20 @@ const TOOLS: [&str; 111] = [
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "make_bot", "change_bot",
     "delete_bot", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
-    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners",
+    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
 const AGENT_TOOLS: usize = 47;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 44] = [
+const READ_ONLY: [&str; 45] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
     "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "list_routines",
-    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage", "list_ci_runners",
+    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage", "list_ci_runners", "list_releases",
 ];
 
 struct Client<'a> {
@@ -626,6 +626,10 @@ async fn tools_map_onto_their_routes() {
     let w = c.tool("create_work", json!({ "repo": repo, "title": "Add d", "body": "please", "labels": ["feat"], "priority": 2 })).await;
     let wid = w["id"].as_str().unwrap().to_string();
     assert_eq!(a.ok("GET", &format!("/v1/code/work/{wid}"), None).await, w);
+    // A release as its route makes it, listed as its route lists it.
+    let rel = c.tool("create_release", json!({ "repo": repo, "tag": "v1.0.0", "body": "notes" })).await;
+    assert_eq!((rel["tag"].as_str(), rel["body"].as_str()), (Some("v1.0.0"), Some("notes")), "{rel}");
+    assert_eq!(c.tool("list_releases", json!({ "repo": repo })).await["items"], a.ok("GET", &format!("{p}/releases"), None).await);
     let ch = c
         .tool(
             "create_change",
@@ -1174,6 +1178,8 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("review", json!({ "change": ch, "verdict": "comment", "body": "c" }), post(format!("/v1/code/changes/{ch}/reviews"), json!({ "verdict": "comment", "body": "c" })), false),
                 ("request_ai_review", json!({ "change": ch }), post(format!("/v1/code/changes/{ch}/ai-review"), json!({})), false),
                 ("list_refs", json!({ "repo": f.repo }), get(format!("{p}/refs")), true),
+                ("list_releases", json!({ "repo": f.repo }), get(format!("{p}/releases")), true),
+                ("create_release", json!({ "repo": f.repo, "tag": "v1" }), post(format!("{p}/releases"), json!({ "tag": "v1" })), false),
                 ("enqueue_change", json!({ "change": ch }), post(format!("/v1/code/changes/{ch}/enqueue"), json!({})), false),
                 ("dequeue_change", json!({ "change": ch }), ("DELETE", format!("/v1/code/changes/{ch}/enqueue"), None), false),
                 ("close_change", json!({ "change": ch }), post(format!("/v1/code/changes/{ch}/close"), json!({})), false),
@@ -1699,6 +1705,8 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("list_repos", "repos"),
         ("create_repo", "the caller's repo"),
         ("list_refs", "branches writers pushed (roll's own refs are never listed)"),
+        ("list_releases", "releases writers made"),
+        ("create_release", "a release the caller made"),
         ("get_repo_audit", "writers' and roll's actions"),
         ("get_reviewer", "the repo's settings"),
         ("get_review_rules", "the default branch's review rules"),
