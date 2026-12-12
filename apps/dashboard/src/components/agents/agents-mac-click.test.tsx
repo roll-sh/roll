@@ -5,13 +5,18 @@
  */
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setActiveClient } from "@/lib/agents-client";
 import { agentsSurface, resetAgentsSurface } from "@/lib/agents-surface";
 import { approval, mirrored, node, project, run, terminal, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
 import { macClick } from "@/test/mac-click";
 import { AgentsSurface } from "./agents-page";
+
+// xterm needs a real canvas, and the terminal on the surface would otherwise start importing it
+// (`terminal.tsx`): an import still resolving when the test's environment is torn down failed the
+// whole run with "Cannot read properties of undefined (reading 'config')" under load.
+vi.mock("./terminal", async (orig) => ({ ...(await orig<typeof import("./terminal")>()), TerminalView: () => <div>terminal</div>, TerminalNode: () => <div>terminal</div> }));
 
 beforeEach(() => {
   localStorage.clear();

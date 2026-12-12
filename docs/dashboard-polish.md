@@ -1407,19 +1407,26 @@ once a kind per person, one read a page; chips under the conversation's heading 
 a picker on `pop`. Their people are in the order they reacted: times kept in milliseconds (a test
 caught the second's tie the previews test has).
 
+## An issue's author and duplicate, a pull request's branch (#2512, #2517)
+
+An issue names the person who opened it (`author`, from `opened_by`, set when a person creates it
+through the API: "ana opened it 2 days ago" on its page, "by ana" in the list) and closes as a
+duplicate of #N as a field (`duplicate_of`, which closes it unless a state is given and reopening
+drops; the `update_work` tool takes it), not a comment (#2512). A pull request names the branch it
+came from, "wants to land this on `main` from `feature/x`", and its public page `feature/x → main`
+(#2517): the API had `branch` all along; the dashboard's type didn't.
+
+The pull request page is at 1,119 of its 1,120 KiB: the next thing on it pays for itself.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Who opened an issue, and what it's tied to** (server, then the dashboard): a `WorkItem` keeps no
-   author (GitHub's "ana opened this issue", and its served page's byline), a duplicate is only a
-   comment (GitHub records `duplicate of #n`), and an issue list's "blocked" mark needs
-   `blocked_by` on `WorkItem`.
-2. **Left from the tenth review:** an issue names no author and its comments aren't in the served
-   page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
-   request shows changeset ids, not branch names (the change carries none); no preview image for a
-   repo, profile, pull request or issue link (GitHub makes a card); no archive download or
-   releases.
+1. **An issue list's "blocked" mark** (Linear's): the list can't tell which issues wait on others
+   (`work_blockers` is read one issue at a time); the list's answer needs it (server).
+2. **Left from the tenth review:** an issue's comments aren't in its served page (a crawler sees its
+   title, body and author only); no preview image for a repo, profile, pull request or issue link
+   (GitHub makes a card); no archive download or releases.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
 3. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
