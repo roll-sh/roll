@@ -47,6 +47,17 @@ impl Template {
         }
     }
 
+    /// The variable its official image starts without authentication, or not at all, without
+    /// (on an empty data directory): an environment of it never runs until it has one
+    /// ([`crate::Apps::template_env_off`]).
+    pub fn root_password(self) -> &'static str {
+        match self {
+            Template::Mysql => "MYSQL_ROOT_PASSWORD",
+            Template::Mongodb => "MONGO_INITDB_ROOT_PASSWORD",
+            Template::Rabbitmq => "RABBITMQ_DEFAULT_PASS",
+        }
+    }
+
     /// The port it listens on, on the project's network.
     pub fn port(self) -> u16 {
         match self {

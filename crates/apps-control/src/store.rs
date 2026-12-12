@@ -3100,6 +3100,57 @@ impl Store {
         Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize)
     }
 
+    /// A template preview left out at the node's cap ([`crate::template_previews::LEFT_OUT`])
+    /// taken back in when both caps have room for it now, counted in the write that takes its mark
+    /// off (as [`Store::put_environment_capped`] counts one it makes). Whether it was.
+    pub fn take_left_out_if_room(&self, service: &str, env: &str, cap: &PreviewCap) -> Result<bool> {
+        let k = format!("{}{service}/{env}", crate::template_previews::LEFT_OUT);
+        self.write(|c| {
+            if cap.cap == 0 || c.query_row("SELECT 1 FROM state WHERE key = ?", [k.as_str()], |_| Ok(())).optional()?.is_none() {
+                return Ok(false);
+            }
+            // It isn't counted while it's left out: room is one place more than what's open.
+            let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
+            let all = c.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize;
+            if open >= cap.cap || all >= cap.node {
+                return Ok(false);
+            }
+            c.execute("DELETE FROM state WHERE key = ?", [k.as_str()])?;
+            Ok(true)
+        })
+    }
+
+    /// What a data reset does with template preview `env` of `service` ([`crate::Apps::reset_plan`]),
+    /// read and decided in one write: None, it has no ephemeral one of that name; `Some(true)`, the
+    /// one a reset made that no deployment of the project's other services in `env` was made
+    /// since ([`crate::template_previews::kept_by_reset`]), kept; `Some(false)`, deleted, so its
+    /// reset's mark goes now.
+    pub fn reset_plan_one(&self, service: &str, env: &str) -> Result<Option<bool>> {
+        let k = format!("{}{service}/{env}", crate::template_previews::RESET_MADE);
+        self.write(|c| {
+            let Some(row) = c.query_row(&format!("SELECT {ENV_COLS} FROM environments WHERE service = ? AND name = ?"), [service, env], env_row).optional()?.filter(|r| r.ephemeral) else { return Ok(None) };
+            let made = c.query_row("SELECT value FROM state WHERE key = ?", [k.as_str()], |r| r.get::<_, String>(0)).optional()?;
+            if made == Some(row.created_at.to_string()) {
+                let project: String = c.query_row("SELECT project FROM services WHERE id = ?", [service], |r| r.get(0))?;
+                let used = c
+                    .query_row("SELECT 1 FROM deployments d JOIN services s ON s.id = d.service WHERE s.project = ? AND s.template IS NULL AND d.env = ? AND d.created_at >= ? LIMIT 1", params![project, env, row.created_at], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_some();
+                if !used {
+                    return Ok(Some(true));
+                }
+            }
+            c.execute("DELETE FROM state WHERE key = ?", [k.as_str()])?;
+            Ok(Some(false))
+        })
+    }
+
+    /// Whether `env` of `service` has variable `name` in roll apps' rows (moved to roll secrets
+    /// or not), or keeps its variables in roll secrets ([`EnvStore`]).
+    pub fn holds_variable(&self, service: &str, env: &str, name: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, name], |_| Ok(())).optional()?.is_some() || self.env_store(service, env)?.is_some())
+    }
+
     /// [`Store::put_environment`]; with `cap`, a new one is a template preview: counted against
     /// the project's cap (refused past it) and the node's (every project's: made left out past it,
     /// [`crate::template_previews::LEFT_OUT`]) in the same write, and marked made for the previews
@@ -4812,13 +4863,14 @@ impl Store {
         })
     }
 
-    /// `set`, every one sealed, unless `env` has any of `names` already: in one write, so two
-    /// callers at once never make two sets (a template preview's passwords). Whether it set them.
+    /// `set`, every one sealed, unless `env` has any of `names` already (one moved to roll secrets
+    /// too: never written over): in one write, so two callers at once never make two sets (a
+    /// template environment's passwords). Whether it set them.
     pub fn seed_variables(&self, service: &str, env: &str, names: &[&str], set: &BTreeMap<String, String>) -> Result<bool> {
         let sealed: Vec<(String, String, String)> = set.iter().map(|(k, v)| (k.clone(), self.sealer.seal(&Self::aad(service, env, k), v), reference_of(v))).collect();
         self.write(|c| {
             for n in names {
-                if c.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ? AND moved = 0", [service, env, n], |_| Ok(())).optional()?.is_some() {
+                if c.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n], |_| Ok(())).optional()?.is_some() {
                     return Ok(false);
                 }
             }
@@ -6585,8 +6637,10 @@ impl Store {
     /// Moves an environment's password hash from `old` to `new` unless it changed in between, and
     /// answers the hash stored afterwards (another sign-in's rehash may have won).
     pub fn rehash_password(&self, service: &str, env: &str, old: &str, new: &str) -> Result<Option<String>> {
-        self.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])?;
-        Ok(self.db.query_row("SELECT password_hash FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+        self.write(|c| {
+            c.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])?;
+            Ok(c.query_row("SELECT password_hash FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+        })
     }
 
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {
