@@ -1,7 +1,8 @@
 //! Resealing under a rotated deployment key (docs/secrets.md, "Key rotation"; docs/previews.md,
 //! "Credentials at rest"): everything roll previews keeps sealed that only another key opens (the
-//! rotation's previous key) is sealed again with the current one, so `ROLL_SECRET_KEY_PREVIOUS`
-//! can go. Each column's associated data is what its own code seals it to:
+//! rotation's previous key) is sealed again with the current one. A finished pass reports this
+//! pass's progress only: whether the previous key can go is docs/secrets.md's "Key rotation". Each
+//! column's associated data is what its own code seals it to:
 //!
 //! - `settings.json`: the rules' pasted values (`env`, `env_for`), `replay_login`'s body and
 //!   `github.login`'s and `github.logins`' steps, each sealed on its own inside the rules
@@ -298,7 +299,7 @@ mod tests {
         reads(&rotated);
         drop(rotated);
 
-        // The previous key gone: everything still opens.
+        // With the new key alone, everything opens.
         reads(&keyed(&file, DeploymentKeys::from(NEW)));
     }
 }
