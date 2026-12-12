@@ -14,7 +14,7 @@ import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
-import { repoHead } from "@/lib/code-meta";
+import { excerpt, repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -45,7 +45,7 @@ export const Route = createFileRoute("/$owner/$repo/work/$number")({
   },
   head: ({ match, loaderData, params: { number } }) => {
     const w = loaderData?.item;
-    return repoHead(match, w ? `${w.title} · #${w.number}` : `Issue ${number}`);
+    return repoHead(match, w ? `${w.title} · #${w.number}` : `Issue ${number}`, { description: w && excerpt(w.body), card: `work/${number}` });
   },
   component: IssuePage,
   pendingComponent: () => <TableSkeleton rows={4} />,
