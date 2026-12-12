@@ -10,7 +10,8 @@
 //! still the one read (a value written meanwhile is the current key's already), so nodes take
 //! pages in turn. (Two nodes can do one page under Postgres's read committed: each value stays
 //! right through its compare-and-swap, and only the counts can be off.) Sealing needs no I/O, so a
-//! write that runs again only seals again. Only a node that seals with the rotation's new key
+//! write that runs again only seals again. A column whose table isn't there (made only once it's
+//! used) is passed over. Only a node that seals with the rotation's new key
 //! reseals ([`Resealer::rotating`]). Once a pass under the current key finishes, every value older
 //! than the rotation opens with it ([`Sweep::status`]); one that found values no key opened runs
 //! again when a node opens with a key no pass under the current key had (a key put back, or
@@ -153,7 +154,9 @@ impl<R: Resealer> Sweep<'_, R> {
             self.put(c, &at, &cur)?;
             return Ok(false);
         };
-        let rows = page(c, column, cur.after.as_deref())?;
+        // A table a product makes only once it's used (roll code's GitHub App's): nothing in it
+        // is older than the current key.
+        let rows = if c.has_column(column.table, column.col)? { page(c, column, cur.after.as_deref())? } else { Vec::new() };
         for row in &rows {
             let (k, sealed) = (&row[..row.len() - 1], &row[row.len() - 1]);
             match self.resealed_value(column, k, sealed) {
