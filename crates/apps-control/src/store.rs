@@ -1143,7 +1143,8 @@ impl Sealer {
     fn opens_current(&self, aad: &str, sealed: &str) -> bool {
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sealed) else { return false };
         let Some(rest) = raw.strip_prefix(b"rav1").filter(|r| r.len() >= 28) else { return false };
-        self.0.sealing().0.open(aad.as_bytes(), rest).is_some()
+        let (nonce, ct) = rest.split_at(12);
+        self.0.sealing().0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).is_ok()
     }
 
     fn open(&self, aad: &str, sealed: &str) -> Result<String> {
