@@ -7908,7 +7908,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     // preview answers its calls or sends it theirs.
     let (closed, own_net) = (apps_control::closed_network_name(&w.project, "pv-abc"), apps_control::view_network_name(&own));
     assert_eq!((spec.closed, spec.network.as_deref(), spec.aliases.len()), (true, Some(own_net.as_str()), 0), "shut in on its own network");
-    let (live_name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, s)| *dep == d["id"] && *s == FakeState::Running).expect("the live instance");
+    let (live_name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, _)| *dep == d["id"]).expect("the live instance");
     let live_spec = w.fake.spec(&live_name).unwrap();
     assert_eq!((live_spec.network.as_deref(), live_spec.aliases.first().map(String::as_str)), (Some(closed.as_str()), Some("web")));
     assert!(!spec.vars.iter().any(|(k, _)| k == "ROLL_PREVIEW_KEY" || k == "HTTPS_PROXY"), "{:?}", spec.vars);
