@@ -155,9 +155,10 @@ export async function readCommits(code: CodeApi, repo: string, rev: string, path
 export const BRANCHES_READ = 60;
 
 /** A repo's branches and tags (GitHub's Branches and Tags), each with its latest changeset when it's among the first BRANCHES_READ. */
-export async function readBranches(code: CodeApi, repo: string) {
-  const refs = await orNull(code.refs(repo));
-  if (!refs) return { refs: null, now: nowSeconds() };
+export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string) {
+  // Which tags have a release (the newest 100 the caller sees): a tag's row links to its own.
+  const [refs, releases] = await Promise.all([orNull(code.refs(repo)), rel.list(repo, { limit: 100 }).catch(() => [])]);
+  if (!refs) return { refs: null, released: [], now: nowSeconds() };
   const latest = new Map<string, ChangesetSummary | null>();
   const queue = refs.slice(0, BRANCHES_READ);
   await Promise.all(
@@ -165,7 +166,7 @@ export async function readBranches(code: CodeApi, repo: string) {
       for (let r = queue.shift(); r; r = queue.shift()) latest.set(r.name, (await orNull(code.log(repo, { rev: r.name, limit: 1 })))?.items[0] ?? null);
     }),
   );
-  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), now: nowSeconds() };
+  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), released: releases.map((x) => x.tag), now: nowSeconds() };
 }
 
 export async function readChangeset(code: CodeApi, repo: string, id: string) {

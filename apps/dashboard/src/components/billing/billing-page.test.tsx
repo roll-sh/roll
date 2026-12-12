@@ -7,12 +7,15 @@ import type { Org, OrgRole } from "@/lib/orgs-api";
 import { orgsState } from "@/lib/org-scope";
 import { BillingPage, leave } from "./billing-page";
 
-const { billing, orgs } = vi.hoisted(() => ({
+const { billing, orgs, sandboxes } = vi.hoisted(() => ({
   billing: { plans: vi.fn(), summary: vi.fn(), statement: vi.fn(), setCap: vi.fn(), checkout: vi.fn(), portal: vi.fn() },
   orgs: { get: vi.fn(), list: vi.fn() },
+  // The owner's sandboxes name its machines on the bill; one it no longer has stays its id.
+  sandboxes: { list: vi.fn(async () => ({ sandboxes: [{ machine: "mch_web", name: "web-sandbox" }] })) },
 }));
 vi.mock("@/lib/billing-api", async (orig) => ({ ...(await orig()), billingApi: billing }));
 vi.mock("@/lib/orgs-api", async (orig) => ({ ...(await orig()), orgsApi: orgs }));
+vi.mock("@/lib/sandboxes-api", async (orig) => ({ ...(await orig()), sandboxesApi: sandboxes }));
 vi.mock("@/lib/accounts-session", async (orig) => ({
   ...(await orig()),
   useSession: () => ({ status: "signed_in", user: { id: "usr_grace", handle: "grace" } }),
@@ -201,6 +204,8 @@ describe("an org's billing page", () => {
     await userEvent.click(await screen.findByRole("button", { name: /November 2026/ }));
     expect(await screen.findByText("mch_web")).toBeInTheDocument();
     expect(screen.getByText("mch_db")).toBeInTheDocument();
+    // A machine the owner's sandbox runs as is named by it, its id under the name.
+    expect(screen.getAllByText("web-sandbox").length).toBeGreaterThan(0);
     const total = (label: string) => document.querySelector(`[data-total="${label}"]`) as HTMLElement;
     // Each figure is the API's own amount (in its title) shown rounded to the cent, never re-added.
     expect(total("Usage")).toHaveAttribute("title", "$127.331234568");

@@ -23,6 +23,7 @@ pub struct MemRepo {
 pub struct Mem {
     pub repos: Mutex<HashMap<String, MemRepo>>,
     pub plans: Mutex<Vec<usize>>,
+    pub pause_plan: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Each push's options and pusher.
     pub pushes: Mutex<Vec<(Vec<String>, Option<String>)>>,
 }
@@ -82,6 +83,8 @@ impl GitBackend for Mem {
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
+        let pause = self.pause_plan.lock().unwrap().clone();
+        if let Some(pause) = pause { pause.notified().await; }
         let plan = code_git::walk::plan_fetch(self, repo, req).await?;
         self.plans.lock().unwrap().push(plan.objects.len());
         Ok(plan)

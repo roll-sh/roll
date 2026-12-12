@@ -1455,21 +1455,26 @@ archives (#2522). A release makes its tag at a branch when the tag is new and ne
 exists; drafts are its writers'; "latest" is the newest published that isn't a prerelease; deleting a
 release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `/releases/tag/{tag}`
 is one (GitHub's addresses), `/releases/new` makes one, and the repo's home shows the latest. Agents
-have `list_releases` and `create_release`.
+have `list_releases` and `create_release`. A tag on the Tags tab links its release, or offers its
+writers to make one (#2538). A `release` event (published, a draft created, edited, deleted) goes to
+the repo's stream, its webhooks and automations, promised in the write that made it (#2540).
 
 Main's pull-request page was at its budget (1,120 KiB), so any new route put it over: the release
 pages are one splat route whose loader loads with them (`lib/releases-load.ts`), their calls a module
 of their own (`lib/releases-api.ts`), and the pull-request page loads a preview's panel (its flows and
 `previews-api`) only when it has one: 1,080 KiB now. The repo page is at its 630.
 
+A statement's machine lines name the sandbox each machine runs as (`components/billing/machine-names.ts`:
+the owner's sandboxes, read once, their `machine` to their name), its id under the name; a machine
+the owner no longer has stays its id. Billing's usage feed carries no names, so the dashboard joins
+them, for the people who see the lines (#2543).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Left from the tenth review:** a release sends no webhook or event, and a tag on the Tags tab
-   doesn't name its release.
-   From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
-   lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
+1. **A twelfth review** of the week's surfaces (releases, link previews, the inbox, reactions) against
+   GitHub's and Linear's, by a subagent with no stake in them.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

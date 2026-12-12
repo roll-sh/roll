@@ -695,6 +695,19 @@ message the person also sees.
 | Never manages the owner, except changing bots in a turn as §4.4 says | `check_manage` (`service.rs:170`), unchanged: `manages` is false; owner settings, credentials, endpoints, the pool, members, tokens and billing take `admin_owner`, which refuses a bot; bots only through `bots/manage.rs` | existing; `not_yours_to_change`, `beyond_your_rights` |
 | Agent commands it may send | `agents/policy.rs` `agent_may`, unchanged: no full access, terminals, file writes, request answers, projects, endpoints or gateway | existing |
 
+What a person decides for a bot or a goal is decided in their signed-in session, or by the
+operator's own token: approving a goal's plan, answering a bot's request (whose plan pays, a
+question, a plan), undoing a bot's action and their own plan for bots (`PUT …/bots/me`). No token
+decides them, whoever holds it: not a bot's, an agent's (`agent:<name>`), an automation's, a review
+app's, an owner's `rlc_…` or a person's own scoped or OAuth one (an agent working a goal would
+approve its own lead's plan and set its budget aside). A chat button a person pressed (docs/code/chatops.md)
+is their session (rolld's gate acts for them). Each route refuses a bot first with its own code,
+then any other token with `403 needs_session`, "… needs your signed-in session: <page>", after it
+found what it acts on (who can't see it still gets its 404): `Code::person_decides`, reading
+`api::Via`. rolld's gate refuses the same rows first (`session_only` in roll-access's catalogue,
+docs/permissions.md). The emergency stops stay any writer's, tokens too: stopping is the safe
+direction.
+
 ### 4.3 A bot's change needs a person
 
 There's a new rule in `Code::blockers` (`crates/code-control/src/queue.rs:225`), next to
@@ -1851,12 +1864,12 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person; a bot's turn, its person's own | `Partial<ScheduledAskInput>` → `ScheduledAsk`; 204 | | ADMIN |
 | `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
 | `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
-| `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin | → `BotAction` | 403 for a bot; 404; 409 `undone`, `in_use`, `not_undoable` | W |
-| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none | `{option, text}` → `BotRequest` | 409 `answered`, 410 `expired` | W |
+| `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
+| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token); 409 `answered`, 410 `expired` | W, session only |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
 | `GET …/bots/me` | member (an org) | → `MemberSetup` | | R |
-| `PUT …/bots/me` | the member themselves | `{home, providers}` → `MemberSetup` | 400 `not_your_home` (a machine they don't own) | W |
+| `PUT …/bots/me` | the member themselves, in their session (§4.2) | `{home, providers}` → `MemberSetup` | 400 `not_your_home` (a machine they don't own); 403 `needs_session` (a token) | W, session only |
 | `GET …/bots/seats?month=` | admin (an org) | → `Seat[]` | | ADMIN |
 
 ### 8.2 The pool: `/v1/code/agents/{org}/bots/pool…`
@@ -1900,7 +1913,7 @@ decide by method. The new paths under them are listed in `prefix-reviewed.txt` o
 | `PUT /v1/code/work/{id}/blockers` | writer, bot (its goal's children) | `{blocked_by: string[]}` → same | 400 `cycle` | W |
 | `GET /v1/code/work/{id}/plan` | reader | → `Plan` | 404 | R |
 | `PUT /v1/code/work/{id}/plan` | writer, the goal's lead | `{text, children, budget_usd, base_rev}` → `Plan` | 409 `stale_rev` | W |
-| `POST /v1/code/work/{id}/plan/approve` | writer (a person) | `{rev}` → `Plan` | 403 `bot_approve`, 409 `stale_rev` | W |
+| `POST /v1/code/work/{id}/plan/approve` | writer (a person), in their session (§4.2) | `{rev}` → `Plan` | 403 `bot_approve`, `needs_session` (any other token); 409 `stale_rev` | W, session only |
 | `GET /v1/code/changes/{id}/bot-sessions`, `/v1/code/work/{id}/bot-sessions` | reader | → `Session[]`, whole: what every tracking comment shows, in one answer | | R |
 | `GET /v1/code/repos/{o}/{r}/mentionable?q=` | reader | → `Mentionable[]` (people and the bots the caller may summon here, 20; the delegate picker reads it too) | | R |
 | `POST /v1/code/changes/{id}/review-requests` (existing) | unchanged | a bot reviewer now opens a session | | unchanged |
@@ -2391,10 +2404,12 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 | --- | --- | --- | --- |
 | §8.1 reads | agents | R | `owner` from the path |
 | bot create, edit, delete, avatar, instructions, memory edit/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
-| memory add, sessions, messages, stop, report, request answer, estop on, `bots/me` | agents | W | `owner` |
+| memory add, sessions, messages, stop, report, estop on | agents | W | `owner` |
+| request answer, undo, `PUT bots/me` | agents | W, `session_only` (naming the inbox, the bot's page, the "You" tab) | `owner` |
 | the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |
 | `POST/PATCH/DELETE …/bots/pool`, account admin fields | agents | ADMIN | `owner` |
-| comments, blockers, plan, plan approve, bot-sessions, mentionable | code | R / W by method, through the existing prefix rows | the repo |
+| comments, blockers, plan, bot-sessions, mentionable | code | R / W by method, through the existing prefix rows | the repo |
+| plan approve | code | W, `session_only` (naming the inbox), its own row | the repo |
 | public bots, activity, inbox, digest | code | R | `owner`, or none (inbox and digest: the caller's own) |
 
 `rolld/tests/auth.rs` fails until every one of these has its row. Run it with `pnpm test:code`
@@ -2919,7 +2934,8 @@ export interface BotUsage {
 }
 export interface AuditEntry { id: number; actor: string; action: string; detail: Record<string, unknown>; at: number }
 
-export interface Subject { kind: SubjectKind; id: string | null; repo: string | null; number: number | null; title: string } // id: null for a chat
+export interface Subject { kind: SubjectKind; id: string | null; repo: string | null; number: number | null; title: string;
+  outside?: boolean } // id: null for a chat; outside: a change or issue by someone who can't push (lockdown withholds its title)
 export interface SessionCreate {
   subject: { kind: "change" | "work"; id: string };   // talking to a bot is its chat: ChatSend
   message: string; model?: string | null; key: string;
@@ -2977,10 +2993,12 @@ export interface Turn {
   reply: string | null;       // its report's summary; while it runs, what it has written so far
   steers: { text: string; by: string; at: number }[];
   created_at: number; started_at: number | null; ended_at: number | null;
+  outside?: true;             // its session's subject is outside: lockdown withholds message and reply
 }
 export interface Report {
   status: "done" | "failed" | "needs_input"; summary: string;
   changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
+  outside?: true;             // as its turn's: lockdown withholds summary and left
 }
 export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other";
 export interface LiveStep {

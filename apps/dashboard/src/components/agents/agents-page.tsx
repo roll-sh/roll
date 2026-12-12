@@ -1230,8 +1230,8 @@ function CanvasViewBody({
   const collapsed = useMemo(() => {
     if (display.projects === "all") return { graph: folded, unused: new Map<string, readonly string[]>() };
     const keep = new Set([...(display.keep ?? []), ...(filter.projects ?? []), ...(focused ? [focused] : [])]);
-    return collapseUnused(folded, (p) => keep.has(p));
-  }, [folded, display.projects, display.keep, filter.projects, focused]);
+    return collapseUnused(folded, (p) => keep.has(p) || !!data.projects.get(p)?.value.clone_status);
+  }, [folded, display.projects, display.keep, filter.projects, focused, data.projects]);
   // Kept while its shape is (`sameGraph`): the canvas renders again only when that changes.
   const shaped = useRef<Graph | null>(null);
   // Forks and subagents show on their thread's card, not as cards of their own.

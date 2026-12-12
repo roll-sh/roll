@@ -9,8 +9,7 @@
 //! grows (inflated entries, delta results, thin-pack bases) and released as they're freed; the
 //! git server charges its memory budget through it.
 //!
-//! Writing is undeltified, like Scion: the server never computes deltas, which keeps serving
-//! O(bytes) and lets any cache answer with stored objects.
+//! The server can delta adjacent versions with one linear prefix/suffix comparison.
 
 use crate::object::{Kind, Object, ObjectId};
 use bytes::Bytes;
@@ -777,9 +776,51 @@ impl Writer {
 
     /// One undeltified entry.
     pub fn entry(&mut self, kind: Kind, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(entry_bound(data.len()));
+        self.encode(kind.pack_type(), None, data)
+    }
+
+    /// A REF_DELTA against an earlier blob in this pack. Use it only when the two copy
+    /// instructions leave little literal data. Both scratch and compressed output then
+    /// fit within the full entry's charge.
+    pub(crate) fn delta(&mut self, base: &Object, obj: &Object) -> Option<Vec<u8>> {
+        fn size(out: &mut Vec<u8>, mut n: usize) {
+            while n >= 128 {
+                out.push((n as u8) | 128);
+                n >>= 7;
+            }
+            out.push(n as u8);
+        }
+        fn copy(out: &mut Vec<u8>, offset: usize, len: usize) {
+            if len > 0 {
+                out.push(0xff);
+                out.extend_from_slice(&(offset as u32).to_le_bytes());
+                out.extend_from_slice(&(len as u32).to_le_bytes()[..3]);
+            }
+        }
+        let (a, b) = (&base.data[..], &obj.data[..]);
+        if obj.kind != Kind::Blob || b.len() < 1024 || b.len() > 2 << 20 {
+            return None;
+        }
+        let prefix = 128 * a.as_chunks::<128>().0.iter().zip(b.as_chunks::<128>().0).take_while(|(x, y)| x == y).count();
+        let suffix = 128 * a[prefix..].rchunks_exact(128).zip(b[prefix..].rchunks_exact(128)).take_while(|(x, y)| x == y).count();
+        let literal = &b[prefix..b.len() - suffix];
+        if literal.len() > b.len() / 4 { return None; }
+        let mut delta = Vec::with_capacity(literal.len() + literal.len() / 127 + 32);
+        size(&mut delta, a.len());
+        size(&mut delta, b.len());
+        copy(&mut delta, 0, prefix);
+        for chunk in literal.chunks(127) {
+            delta.push(chunk.len() as u8);
+            delta.extend_from_slice(chunk);
+        }
+        copy(&mut delta, a.len() - suffix, suffix);
+        Some(self.encode(7, Some(base.id), &delta))
+    }
+
+    fn encode(&mut self, ty: u8, base: Option<ObjectId>, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(entry_bound(data.len()) + if base.is_some() {20} else {0});
         let mut size = data.len() as u64;
-        let mut c = (kind.pack_type() << 4) | (size & 15) as u8;
+        let mut c = (ty << 4) | (size & 15) as u8;
         size >>= 4;
         while size > 0 {
             out.push(c | 0x80);
@@ -787,11 +828,17 @@ impl Writer {
             size >>= 7;
         }
         out.push(c);
+        if let Some(base) = base { out.extend_from_slice(&base.0); }
         let mut z = ZlibEncoder::new(out, self.level);
         z.write_all(data).expect("write to Vec");
         let out = z.finish().expect("write to Vec");
         self.hasher.update(&out);
         out
+    }
+
+    /// Bytes of self-contained entries already emitted in this pack.
+    pub(crate) fn reuse(&mut self, entries: &[u8]) {
+        self.hasher.update(entries);
     }
 
     /// The trailing checksum.

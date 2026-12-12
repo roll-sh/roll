@@ -123,16 +123,28 @@ fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>) -
 }
 
 /// The newest published release that isn't a prerelease (GitHub's "Latest").
+const LATEST: &str = "SELECT id FROM releases WHERE repo_id = ? AND draft = 0 AND prerelease = 0 ORDER BY published_ms DESC, id DESC LIMIT 1";
+
 fn latest_id(code: &Code, repo: &str) -> Result<Option<String>> {
-    Ok(code
-        .db
-        .sql()
-        .query_row(
-            "SELECT id FROM releases WHERE repo_id = ? AND draft = 0 AND prerelease = 0 ORDER BY published_ms DESC, id DESC LIMIT 1",
-            params![repo],
-            |r| r.get(0),
-        )
-        .optional()?)
+    Ok(code.db.sql().query_row(LATEST, params![repo], |r| r.get(0)).optional()?)
+}
+
+/// A `release` event (docs/code/http-api.md, "Events"): what happened and the release as it is
+/// now. `view` is read before the write (it reads the store); its `latest` is decided in the
+/// write's transaction, where the event is promised to webhooks (`webhooks::Promises`).
+fn event(action: &str, view: &Value) -> Value {
+    json!({ "action": action, "release": view })
+}
+
+/// Promise `action`'s event for the release `id` in the write `c`, with `view`'s `latest` as the
+/// transaction leaves it. Returns the event to emit once the write is in.
+fn promise(c: &code_sql::Conn<'_>, promised: &mut crate::webhooks::Promises, repo: &str, id: &str, action: &str, view: &Value) -> code_sql::Result<Value> {
+    let latest: Option<String> = c.query_row(LATEST, params![repo], |r| r.get(0)).optional()?;
+    let mut v = view.clone();
+    v["latest"] = json!(latest.as_deref() == Some(id));
+    let ev = event(action, &v);
+    promised.promise(c, repo, "release", id, Some(&ev))?;
+    Ok(ev)
 }
 
 fn one(code: &Code, repo: &str, clause: &str, key: &str) -> Result<Option<Row>> {
@@ -248,16 +260,24 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
         created_ms: now,
         published_ms: (!n.draft).then_some(now),
     };
-    let inserted = code.db.sql().write(|c| {
-        Ok::<_, Error>(c.execute(
+    let before = view(&code, &r, &x, None)?;
+    let action = if x.draft { "created" } else { "published" };
+    let made = code.db.sql().write(|c| {
+        let mut promised = crate::webhooks::Promises::default();
+        let n = c.execute(
             &format!("INSERT INTO releases (repo_id, {COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"),
             params![r.id, x.id, x.tag, x.name, x.body, x.draft as i64, x.prerelease as i64, x.created_by, x.created_ms, x.published_ms],
-        )?)
+        )?;
+        if n == 0 {
+            return Ok::<_, Error>(None);
+        }
+        let ev = promise(c, &mut promised, &r.id, &x.id, action, &before)?;
+        Ok(Some((promised, ev)))
     })?;
-    if inserted == 0 {
-        return Err(Error::Coded(409, "release_exists", format!("{} has a release already", x.tag)));
-    }
-    Ok((StatusCode::CREATED, Json(view(&code, &r, &x, latest_id(&code, &r.id)?.as_deref())?)))
+    let Some((mut promised, ev)) = made else { return Err(Error::Coded(409, "release_exists", format!("{} has a release already", x.tag))) };
+    let shown = ev["release"].clone();
+    code.emit_kept(&mut promised, &r.id, "release", ev);
+    Ok((StatusCode::CREATED, Json(shown)))
 }
 
 #[derive(Deserialize)]
@@ -273,6 +293,7 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
     let r = code.writable(&caller, &owner, &repo)?;
     let p: Patch = parsed(b)?;
     let mut x = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
+    let was_draft = x.draft;
     if let Some(n) = p.name {
         x.name = n.trim().to_string();
     }
@@ -292,23 +313,39 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
     if let Some(pre) = p.prerelease {
         x.prerelease = pre;
     }
-    code.db.sql().write(|c| {
+    let before = view(&code, &r, &x, None)?;
+    let action = if was_draft && !x.draft { "published" } else { "edited" };
+    let (mut promised, ev) = code.db.sql().write(|c| {
+        let mut promised = crate::webhooks::Promises::default();
         c.execute(
             "UPDATE releases SET name = ?, body = ?, draft = ?, prerelease = ?, published_ms = ? WHERE id = ? AND repo_id = ?",
             params![x.name, x.body, x.draft as i64, x.prerelease as i64, x.published_ms, x.id, r.id],
         )?;
-        Ok::<_, Error>(())
+        let ev = promise(c, &mut promised, &r.id, &x.id, action, &before)?;
+        Ok::<_, Error>((promised, ev))
     })?;
-    Ok(Json(view(&code, &r, &x, latest_id(&code, &r.id)?.as_deref())?))
+    let shown = ev["release"].clone();
+    code.emit_kept(&mut promised, &r.id, "release", ev);
+    Ok(Json(shown))
 }
 
 /// `DELETE /releases/{id}`: the release goes, its tag stays.
 async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(String, String, String)>) -> Result<StatusCode> {
     let r = code.writable(&caller, &owner, &repo)?;
-    let gone = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])?))?;
-    if gone == 0 {
-        return Err(Error::NotFound(format!("release {id}")));
-    }
+    let x = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
+    let before = view(&code, &r, &x, None)?;
+    let gone = code.db.sql().write(|c| {
+        let mut promised = crate::webhooks::Promises::default();
+        if c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])? == 0 {
+            return Ok::<_, Error>(None);
+        }
+        // Gone: never the latest any more.
+        let ev = event("deleted", &before);
+        promised.promise(c, &r.id, "release", &id, Some(&ev))?;
+        Ok(Some((promised, ev)))
+    })?;
+    let Some((mut promised, ev)) = gone else { return Err(Error::NotFound(format!("release {id}"))) };
+    code.emit_kept(&mut promised, &r.id, "release", ev);
     Ok(StatusCode::NO_CONTENT)
 }
 

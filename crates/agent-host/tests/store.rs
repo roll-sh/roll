@@ -5,6 +5,7 @@ use agent_proto::*;
 
 fn project(id: &str, name: &str) -> Entity {
     Entity::Project(Project {
+        clone_status: None,
         id: ProjectId(id.into()),
         name: name.into(),
         path: format!("/src/{name}"),

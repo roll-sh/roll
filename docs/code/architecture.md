@@ -737,6 +737,27 @@ That ref is never stored, so there's nothing to fetch first, and the push lands 
 base the agent had. A push to any other branch updates that branch and creates or revises its
 change; deleting the branch closes the change.
 
+### Serving clones
+
+Upload-pack starts the pack section before planning when the protocol permits. Protocol v2
+clients that negotiate `sideband-all` can also receive progress before shallow boundaries.
+An idle sideband sends a keepalive every ten seconds. A disconnect drops the producer.
+
+For a fresh clone, code-store reads the derived commit graph in pages and walks the requested
+tips, then reads unique trees in batches. A depth-one clone skips the graph scan. Lazy blob
+requests check membership in batches and read each blob only when writing the pack. A 32 MiB
+LRU caches object lists by repo id, wants, depth and filter. Incremental fetches still walk
+from wants to haves.
+
+The writer compares adjacent versions of a file and copies common prefixes and suffixes
+with Git REF_DELTA instructions, with at most 16 links in a chain. A router keeps up to four
+sets of pack entries, each up to 512 MiB and 262,144 ids, in private temporary files.
+One writer fills the cache as bytes go out. A clone of a later head can stream a cached
+set followed by new entries if every cached id is still wanted and the set covers at least
+half the plan. The header and checksum always cover the current request. Every request still passes authorization and plans the objects, including
+tags, before a matching pack can be reused. Cache misses and unwritable disks take the
+ordinary streaming path. Neither cache runs in the lander.
+
 ### git server memory
 
 The git server (`code-git`) never buffers a pack whole. A push's pack is parsed as it arrives

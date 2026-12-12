@@ -247,7 +247,12 @@ a replay is still catching up. A frame the daemon can't read (a newer relay's fr
 command, or garbage) is skipped and the link stays up; a command among them gets an `invalid`
 reply. The relay does the same after `hello`: a daemon frame it can't read is skipped, a reply
 among them gives its waiters an `internal` error at once (not the timeout), and an entities batch
-keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s). A daemon that is stopping
+keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
+Before a fleet sleep the relay requests a reconnect (1012) so a checkpoint can capture the daemon
+between connections. In the sandbox image the daemon also samples wall time every 200 ms. After
+a gap of at least 3 s it redials immediately, even if the old socket still looks open and the
+guest's monotonic clock paused. This needs no extra network heartbeats.
+A daemon that is stopping
 (SIGTERM: a sandbox going to sleep, `docker stop`) sends the records its shutdown wrote, runs no new
 command (they stay waiting on the relay, which sends them again on the next link), and closes the
 link once the relay has acknowledged every record up to its newest `seq` (3 s at most). The relay's close codes say what to do:
@@ -1003,7 +1008,15 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   existing complete checkout of the same repo at the path is kept; any other non-empty directory
   is refused. The clone is made in a temporary directory next to the path and moved into place
   once complete, so a failed or killed clone leaves nothing there. It goes on as long as git
-  reports progress (two minutes without any give up). The project records `repo`. The command's
+  reports progress (two minutes without any give up). The project records `repo`.
+  The dashboard asks for `background: true`. The daemon stores the project with
+  `clone_status.status = "cloning"` before replying, then mirrors Git's receiving percentage
+  up to four times a second. It fetches depth one, clears the status after the checkout is
+  installed, and fetches the remaining history using the same grant. A failed transfer or a
+  restart before checkout leaves a failed project. Adding it again with a fresh command id
+  retries. Local commands need no credentials to read the files. If the second fetch fails
+  the checkout stays shallow.
+  By default callers such as bots and automations wait for a full checkout. The command's
   30 s reply wait may run out on a big clone; the daemon finishes anyway and a retry with the
   same id gets its receipt. A clone or push that fails on the way (the network, the server, no
   progress) is `internal` and leaves no receipt, so a retry with the same id runs again; a
@@ -1011,7 +1024,7 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
 - Projects report `git.remote` without credentials, a query or a fragment
   (`https://ada:ghp_…@github.com/ada/app.git` is `https://github.com/ada/app.git`).
 - **Starting a repo from the canvas.** `POST /v1/code/agents/{owner}/machines/{machine}/projects
-  {id, repo: {name, description?, visibility?}, path?, name?}` creates the repo through
+  {id, repo: {name, description?, visibility?}, path?, name?, background?}` creates the repo through
   `POST /v1/code/repos` on the caller's behalf (a 409 means a retry, or a repo of that name: it is
   cloned as it is), lands a first commit (a README) when the repo has no history, so worktrees and
   publishing work at once, and sends `project.add` with `clone`, answering its `Reply`. MCP:
@@ -1675,8 +1688,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     those being deleted or asked to be. Sleeping is the service's (`POST …/sleep`: a memory
     checkpoint that wakes in about 200 ms), and a start wakes it. A start with copied secrets read
     again sends only that change (`env_change`: `set` and `unset`, merged into what the machine was
-    made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
-    change reaches a fresh boot rather than a checkpoint that still holds the old values. While a
+    made with). The service discards a sleeping machine's checkpoint and boots with the new env
+    in response to that one request. While a
     machine's `desired` and `state` disagree (asked to run but still asleep, or the other way) it's
     on its way, and the reconciler waits. Errors: unreachable, 5xx (`no_capacity` too), 409
     `invalid_state` and the tenant's own 429 are retried; 400 `invalid_spec` and 401 aren't. A
@@ -1746,7 +1759,10 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   "Sandboxes").
 - **The reconciler** (one per owner, on the node holding `agents:<owner id>`; kicked by the
   owner's requests, started by taking the lease, on a single node by `Code::start_sandboxes`)
-  looks every 30 s: it creates what isn't created yet (retrying capacity errors, adopting a create
+  looks every 30 s. A create or command wake gets its own look under the same per-sandbox lock
+  so it can start while another machine is busy. The first hello during a boot or wake triggers
+  a fresh look. The relay publishes online immediately, and the backend confirms running for
+  metering. The reconciler creates what isn't created yet (retrying capacity errors, adopting a create
   whose answer was lost by roll's id, failing one the backend refuses or that takes over 15
   minutes), starts a sandbox that should run but stopped on its own, puts an idle one to sleep,
   records the backend's status into
@@ -2026,9 +2042,8 @@ The surface has three views:
   workspace's, `services.projects`: those holding a repo of those groups, only those repos kept)
   come first, each with a link to its page: one with a single repo clones it, one with several
   opens to them, and their repos aren't listed again below. A project card whose repo is in exactly one roll project says "In
-  <project>", linking to its page (`roll-projects.ts`). A clone or a create shows its steps with their time (the daemon
-  answers `project.add` when the clone is done; there is no finer progress on the wire). It ends
-  on the project: Start an agent there, Open settings, or Add another. Pull merged changes is
+  <project>", linking to its page (`roll-projects.ts`). A pending project stays on the canvas
+  with its clone progress. Once ready, the dialog offers Start an agent, Open settings or Add another. Pull merged changes is
   offered on the way, on for a clone and off for a folder.
 
   **A machine that can't run an agent** (`readiness` in `lib/agents-setup.ts`, `ProviderSetup` in

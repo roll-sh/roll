@@ -155,10 +155,13 @@ impl Code {
                     }
                 }
                 tracing::info!(sandbox = %s.id, was = s.desired.as_str(), "waking a sandbox for a command");
+                self.kick_sandbox(&s.owner_id, &s.id);
+            } else if s.status == SandboxStatus::Running {
+                // It may have stopped outside roll since the last look.
+                self.kick_sandboxes(&s.owner_id);
             }
             self.sandboxes.stopped_links.lock().remove(&s.machine_id).flatten()
         };
-        self.kick_sandboxes(&s.owner_id);
         let wait = self.config.sandboxes.wake_timeout;
         if self.agents.linked(&m.id, stale, tokio::time::Instant::now() + wait).await {
             return None;

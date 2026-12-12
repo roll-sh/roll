@@ -4142,9 +4142,29 @@ service's: "Notes on every preview", below).
       the converge that readied the head, so its release has run and its seed's rows are there;
       neither runs on a copy. The flows wake nothing of the preview's own: only `<service>@flows`
       starts (the run's other pages wake the first service, as they always have).
-    - **Where it can't.** A first service on roll apps (its proxy takes no run from roll), or a
-      branch whose product can't copy one (queues and tasks), and the flows run on the preview's
-      own service and data, as before, and what they write stays. Never some branches copied and
+    - **On roll apps.** A service roll apps runs (its proxy takes no run from roll) gets the same
+      copies, and its flows run in a view of its `pv-` environment instead of `<service>@flows`
+      (roll apps' `PUT …/views/flows-<n>`, docs/apps/http-api.md "Views"; `n` the run's, as the
+      copies' `-f`, `-f2`… names): the environment's active deployment again, its image never
+      rebuilt, with the copies' variables over the environment's own (the branches' names as roll
+      swaps them for `<service>@flows`, and each link to a branched parent from its copy, as a
+      deploy sets them; only names the environment has, never `ROLL_PREVIEW_KEY`). roll asks for it
+      again every 0.5 s until it's `ready` (within the flows' time: past it, the run is `late`),
+      then the browser joins that view's instance on the service's holder (`ShotOptions.view`),
+      never the live one. A view is shut in whatever the environment's egress, takes no traffic
+      but its own and has the environment's `untrusted` (a fork's preview runs no flows anyway).
+      It's deleted with the copies after the run, whatever happened: the run failed, or the flows'
+      time ran out. One a crash left goes by its name, as the copies do: before a run makes
+      `flows-<n>`, and every `flows-<n>` of the preview's services with its leftover copies. Each
+      run is a view of its own (side by side up to roll apps' 8 an environment).
+    - **Where it can't.** A branch whose product can't copy one (queues and tasks), or a service
+      on roll apps where no view can be had: a roll apps that predates views (its health has no
+      `views: true`), a view that fails or can't be made (the environment at its 8, `limit_reached`;
+      a runtime that can't shut one in, Fargate's 409), or a holder that predates views (its hop
+      answers 404, and the run is never taken in the live instance instead). The flows then run on
+      the preview's own service and data, as before, and what they write stays; nothing is held
+      (the view and the copies go first), and the activity says why ("…: web runs on roll apps,
+      which here takes no run on a copy of the data (it predates views)"). Never some branches copied and
       the others shared: a run on copies beside the real queue would be a second consumer of it,
       taking messages the preview's own service should. Each such run says so: in the activity
       ("its flows ran on the preview's own data, and what they wrote stays: queue:jobs can't be
@@ -4186,8 +4206,8 @@ service's: "Notes on every preview", below).
       scripts, fetch and XHR answers: 40 bodies, 2 MiB each and 8 MiB in all, each path once, as
       `shot.js` keeps them) comes back with its pictures and is looked through for the preview's
       secret values with Chromium's (`check_served`): before 2026-12-09 only Chromium's were.
-    - **Not on the preview's own data.** Where a service's flows ran on its own data (roll apps,
-      a branch that can't be copied), no other engine replays them: it would write into what
+    - **Not on the preview's own data.** Where a service's flows ran on its own data (a roll apps
+      with no view to be had, a branch that can't be copied), no other engine replays them: it would write into what
       people use once an engine more. The activity says so.
     - **Best effort.** A copy that fails or a browser that breaks in another engine leaves
       Chromium's results standing, said in the activity ("its flows on web couldn't be replayed
@@ -4480,7 +4500,7 @@ service's: "Notes on every preview", below).
         Never on a warm service, and never with longer limits: the second try starts as cold as
         the first and main's did, so a change that made the cold start slower, or a flow that now
         takes 25 s, fails both tries and holds; only chance is forgiven. Not where the flows ran
-        on the preview's own data (roll apps, a branch that can't be copied): a second try would
+        on the preview's own data (a roll apps with no view to be had, a branch that can't be copied): a second try would
         write a second time into what people use, so the failure stands, and the activity says it
         wasn't tried again and why. Nor where a page of the flows it would replay sent a write
         (POST, PUT, PATCH, DELETE, anything but GET, HEAD and OPTIONS) to another host than its own
@@ -4662,7 +4682,11 @@ service's: "Notes on every preview", below).
   `a_flows_writes_never_reach_the_data_the_next_run_starts_from`,
   `data_a_person_wrote_isnt_lost_to_a_flows_run`,
   `a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so`,
-  `a_leftover_flows_copy_is_found_where_its_product_made_it` (`tests/engine.rs`), `preview-flows.test.tsx` (`says when a flow ran on the preview's own
+  `a_leftover_flows_copy_is_found_where_its_product_made_it`,
+  `a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both`,
+  `a_roll_apps_without_views_runs_flows_on_the_previews_own_data_and_says_so` (`tests/engine.rs`),
+  `a_flows_view_gets_the_copies_variables_under_its_environments_names` (rolld's
+  `previews::services::tests`), `preview-flows.test.tsx` (`says when a flow ran on the preview's own
   data`). The checkpoint's origin check (`shot.js`) was checked by hand in
   headless Chromium.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated

@@ -100,7 +100,7 @@ export async function release(repo: Repo, tag: string) {
 }
 
 export async function branches(repo: Repo) {
-  if (inBrowser(repo)) return read.readBranches(viewerCode(), repo.full_name);
+  if (inBrowser(repo)) return read.readBranches(viewerCode(), viewerReleases(), repo.full_name);
   const { loadBranches } = await import("./repo-server");
   return loadBranches({ data: { repo: repo.full_name } });
 }

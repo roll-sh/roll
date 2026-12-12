@@ -236,6 +236,25 @@ impl Code {
         Ok(stopped)
     }
 
+    /// A new sandbox or a wake should not queue behind another machine's slow
+    /// backend call. Keep the periodic pass for recovery and take the same lock.
+    pub(super) fn kick_sandbox(&self, owner_id: &str, id: &str) {
+        {
+            let running = self.sandboxes.reconcilers.lock();
+            let Some(rc) = running.get(owner_id) else {
+                drop(running);
+                return self.kick_sandboxes(owner_id);
+            };
+            rc.kicked.store(true, Ordering::SeqCst);
+        }
+        let (Some(me), Some(backend)) = (self.me.upgrade(), self.sandboxes.backend.clone()) else { return };
+        let key = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
+        let id = id.to_string();
+        tokio::spawn(async move {
+            me.while_owner(&key, me.reconcile_locked(&*backend, &id)).await;
+        });
+    }
+
     /// Have the owner's reconciler look now (starting it if it isn't running here).
     pub(crate) fn kick_sandboxes(&self, owner_id: &str) {
         if self.sandboxes.backend.is_none() {
@@ -280,15 +299,16 @@ impl Code {
     /// One look at every sandbox of the owner: how many aren't deleted yet.
     async fn reconcile_owner(&self, owner_id: &str) -> usize {
         let Some(backend) = self.sandboxes.backend.clone() else { return 0 };
-        let ids = match store::live(self.db.sql(), owner_id) {
-            Ok(r) => r.into_iter().map(|s| s.id).collect::<Vec<_>>(),
+        let mut rows = match store::live(self.db.sql(), owner_id) {
+            Ok(r) => r,
             Err(e) => {
                 tracing::warn!(owner = %owner_id, error = %e, "reading sandboxes");
                 return 1;
             }
         };
-        for id in ids {
-            self.reconcile_locked(&*backend, &id).await;
+        rows.sort_by_key(|s| !matches!(s.status, SandboxStatus::Creating | SandboxStatus::Starting));
+        for row in rows {
+            self.reconcile_locked(&*backend, &row.id).await;
         }
         store::live_count(self.db.sql(), owner_id).map_or(1, |n| n.max(0) as usize)
     }
@@ -305,6 +325,10 @@ impl Code {
     /// One look at a sandbox at a time (the reconciler's or a request's), on its latest record: a
     /// slow create holds up only its own sandbox.
     async fn reconcile_locked(&self, b: &dyn SandboxBackend, id: &str) {
+        let ready = self.sandboxes.namespaces_ready.notified();
+        if self.config.sandboxes.wait_for_namespaces && self.sandboxes.namespaces.get().is_none() {
+            ready.await;
+        }
         let lock = self.sandboxes.lock(id);
         let _one = lock.lock().await;
         match store::sandbox(self.db.sql(), id) {
@@ -384,7 +408,16 @@ impl Code {
             (desired, SandboxStatus::Running | SandboxStatus::Creating | SandboxStatus::Starting) if desired.is_stopped() => {
                 // The daemon on that link is on its way down: a wake waits for the next one.
                 self.sandboxes.stopped_links.lock().insert(s.machine_id.clone(), self.agents.link_conn(&s.machine_id));
-                Some(if desired == Desired::Asleep { b.sleep(&backend_id).await } else { b.stop(&backend_id).await })
+                Some(if desired == Desired::Asleep {
+                    // Get the reconnect into the checkpoint. Older images otherwise wait for
+                    // 60 s of silence on a socket whose peer disappeared while they slept.
+                    if b.name() == "machines" {
+                        self.agents.reconnect(&s.machine_id);
+                    }
+                    b.sleep(&backend_id).await
+                } else {
+                    b.stop(&backend_id).await
+                })
             }
             _ => None,
         };
@@ -507,7 +540,7 @@ impl Code {
             }
             spec.account = account.to_string();
         }
-        match b.create(&spec).await {
+        match b.create_missing(&spec).await {
             Ok(id) => {
                 tracing::info!(sandbox = %s.id, backend = %s.backend, id = %id, account = account.unwrap_or("-"), "created a sandbox");
                 if let Some(why) = unresolved {

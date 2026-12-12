@@ -18,7 +18,7 @@
 
 import { ArrowUpRight, BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
 import { Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
+import { cloneLabel, commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
 import { hideAgents, setAgentsView } from "@/lib/agents-surface";
 import type { ProjectChoice, RepoChoice, RepoGroup } from "@/lib/agents-services";
 import { Portrait } from "../repo/avatar";
@@ -37,7 +37,7 @@ import { ADD_MACHINE_EVENT } from "./settings-ui";
 import { Select, Switch } from "./ui";
 import { SlidePages } from "./slide-pages";
 import { Dialog } from "./ui/dialog";
-import { useAgents } from "./use-agents";
+import { useAddedProject, useAgents } from "./use-agents";
 
 /** A roll code repo name: what the server takes (letters, digits, `.`, `_`, `-`; not starting with a dot). */
 export function repoNameProblem(name: string): string | null {
@@ -80,14 +80,14 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
   const m = wanted ? machines.find((x) => x.id === wanted) : (machines.find((x) => x.id === dev?.id) ?? machines[0]);
   const offline = wanted && !m ? client.data.machines.get(wanted)?.value : undefined;
   const [added, setAdded] = useState<string | null>(null);
-  const project = added ? client.data.projects.get(added)?.value : undefined;
+  const project = useAddedProject(added);
   const state = m ? machineState(m) : null;
   return (
     <Dialog
       open={open}
       onExited={onExited}
       onClose={onClose}
-      title={project ? "Project added" : "Add a project"}
+      title={project?.clone_status ? "Adding a project" : project ? "Project added" : "Add a project"}
       lead={project ? undefined : m ? `Agents work in a project: one of your roll projects or repos cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
     >
       {/* The form gives way to where it ended (and back, for another), sliding; the dialog eases to fit. */}
@@ -161,7 +161,8 @@ function NoMachine({ offline, others, onPick, onClose }: { offline: Machine | un
 
 /** Where it ended: the project, and what to do next. */
 function Added({ project, machine, onClose, onAnother }: { project: Project; machine: Machine; onClose: () => void; onAnother: () => void }) {
-  const { startNew } = useAgents();
+  const { startNew, client } = useAgents();
+  const [retryError, setRetryError] = useState("");
   const where = project.repo ? `${project.repo.owner}/${project.repo.repo}` : shortPath(project.path, machine.info?.home);
   return (
     <div className="space-y-4" role="status">
@@ -173,10 +174,22 @@ function Added({ project, machine, onClose, onAnother }: { project: Project; mac
             <MachineIcon machine={machine} className="size-3" /> {machine.name} · {where}
           </span>
         </span>
-        <Check className="size-4 shrink-0 text-ok" aria-label="Added" />
+        {project.clone_status ? (
+          <span className={`shrink-0 text-[12px] ${project.clone_status.status === "failed" ? "text-danger" : "text-accent"}`}>{cloneLabel(project.clone_status)}</span>
+        ) : (
+          <Check className="size-4 shrink-0 text-ok" aria-label="Added" />
+        )}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {startNew && reachable(machine) && (
+        {project.clone_status?.status === "failed" && project.repo && (
+          <button type="button" className={primary} onClick={() => {
+            setRetryError("");
+            void client.run(machine.id, { type: "project.add", path: project.path, clone: project.repo!, background: true }, "created")
+              .catch((e: Error) => setRetryError(e.message));
+          }}>Try again</button>
+        )}
+        {retryError && <span role="alert" className="text-[12px] text-danger">{retryError}</span>}
+        {!project.clone_status && startNew && reachable(machine) && (
           <button
             type="button"
             autoFocus
@@ -217,11 +230,11 @@ function AddProjectForm({ machine, onAdded }: { machine: Machine; onAdded: (proj
   const autoPull = pull ?? page.at !== "folder";
   // The project exists once added; turning auto-pull on is best effort (its settings say).
   const added = async (id: string) => {
+    onAdded(id);
     const existing = client.data.projects.get(id)?.value.settings;
     if (autoPull && !existing?.auto_pull) {
-      await client.send(machine.id, { type: "project.update", project: id, settings: { ...(existing ?? NO_SETTINGS), auto_pull: true } }).catch(() => null);
+      void client.send(machine.id, { type: "project.update", project: id, settings: { ...(existing ?? NO_SETTINGS), auto_pull: true } }).catch(() => null);
     }
-    onAdded(id);
   };
   const back = services && (
     <button type="button" onClick={() => setPage({ at: "pick" })} className="-ml-1 inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[12px] text-subtle transition-colors hover:text-fg">
@@ -592,7 +605,7 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
   const clone = async (o: string, name: string) => {
     const key = `${o}/${name}`;
     if (!ids.has(key)) ids.set(key, commandId());
-    const reply = await client.send(machine.id, { type: "project.add", path: "", clone: { owner: o, repo: name } }, ids.get(key));
+    const reply = await client.send(machine.id, { type: "project.add", path: "", background: true, clone: { owner: o, repo: name } }, ids.get(key));
     await onAdded(expectOk<{ type: "created"; id: string }>(reply, "created").id);
   };
   const pickRepo = (r: RepoChoice) => {
@@ -960,6 +973,7 @@ function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & 
         void act("create", async () => {
           const reply = await services.createProject(owner, machine.id, {
             id,
+            background: true,
             repo: { name: name.trim(), description: description.trim() || undefined, visibility: priv ? "private" : "public" },
           });
           const created = expectOk<{ type: "created"; id: string }>(reply, "created");

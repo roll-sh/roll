@@ -96,7 +96,7 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
     };
     let hub = code.agents.hub(&machine.owner_id);
     super::pull::start(&code);
-    let attached = {
+    let (attached, resume_from) = {
         let _order = hub.order.lock().await;
         // The hello's info is stored before the machine reads online: nobody sees it online
         // without its providers (a bot's home checked against them, the dashboard's pickers).
@@ -104,7 +104,7 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
             Ok(Some(m)) => {
                 let attached = code.agents.attach(&machine.id, &machine.owner_id);
                 code.publish_machine(&m);
-                attached
+                (attached, m.seq)
             }
             Ok(None) => return close(socket, CLOSE_REVOKED, "the machine was revoked").await,
             Err(e) => {
@@ -113,11 +113,13 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
             }
         }
     };
-    // The newest seq as of now (the hello's write doesn't change it).
-    let resume_from = match store::machine(code.db.sql(), &machine.id) {
-        Ok(Some(m)) => m.seq,
-        _ => machine.seq,
-    };
+    if let Some(sandbox) = &machine.sandbox {
+        tracing::info!(machine = %machine.id, tier = sandbox.tier.as_str(), "sandbox relay hello");
+        if matches!(sandbox.status, agent_proto::SandboxStatus::Creating | agent_proto::SandboxStatus::Starting) {
+            // The daemon can beat the next look by a full reconcile interval.
+            code.kick_sandboxes(&machine.owner_id);
+        }
+    }
     let welcome = RelayFrame::Welcome { machine: MachineId(machine.id.clone()), owner: owner.name.clone(), resume_from };
     // The owner's gateway: a new sandbox joins when the owner said so, a member a move left
     // without a key joins again, an old gateway is forgotten (in the background).
