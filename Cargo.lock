@@ -102,6 +102,7 @@ dependencies = [
  "pg-storage",
  "rand 0.8.8",
  "reqwest",
+ "roll-crypto",
  "roll-seal",
  "roll-tls",
  "rusqlite",
@@ -109,7 +110,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.10.9",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -331,11 +331,9 @@ dependencies = [
 name = "apps-control"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "aho-corasick",
  "anyhow",
  "apps-build",
- "argon2 0.5.3",
  "async-trait",
  "aws-config",
  "aws-credential-types",
@@ -361,7 +359,6 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
@@ -376,6 +373,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-fetch",
  "roll-intercept",
  "roll-keyring",
@@ -393,7 +391,6 @@ dependencies = [
  "s3-store",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -775,6 +772,7 @@ checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -1639,7 +1637,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex 2.0.1",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1789,6 +1787,12 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+
+[[package]]
+name = "bytecount"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "bytemuck"
@@ -2114,12 +2118,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "hex",
- "hmac 0.12.1",
  "reqwest",
- "ring",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -2151,10 +2153,10 @@ dependencies = [
  "comrak",
  "croner",
  "diffy",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "http-body 1.1.0",
  "http-body-util",
  "hyper 1.12.0",
@@ -2167,6 +2169,7 @@ dependencies = [
  "roll-auth",
  "roll-billing",
  "roll-cluster",
+ "roll-crypto",
  "roll-fetch",
  "roll-keyring",
  "roll-net",
@@ -2176,7 +2179,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2188,6 +2191,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -2202,11 +2206,10 @@ dependencies = [
  "comrak",
  "entities",
  "hex",
- "hmac 0.12.1",
  "reqwest",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2225,6 +2228,7 @@ dependencies = [
  "flate2",
  "futures",
  "reqwest",
+ "roll-crypto",
  "sha1 0.10.7",
  "tempfile",
  "thiserror 2.0.21",
@@ -2244,15 +2248,13 @@ dependencies = [
  "code-forge",
  "crypto_box",
  "hex",
- "hmac 0.12.1",
- "jsonwebtoken",
  "parking_lot",
  "rand 0.8.8",
  "reqwest",
+ "roll-crypto",
  "rsa 0.9.10",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2304,12 +2306,11 @@ dependencies = [
  "pg-storage",
  "redis-control",
  "reqwest",
+ "roll-crypto",
  "roll-fetch",
  "roll-keyring",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
@@ -2322,7 +2323,6 @@ dependencies = [
 name = "code-review"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "axum",
@@ -2332,10 +2332,10 @@ dependencies = [
  "getrandom 0.4.3",
  "parking_lot",
  "reqwest",
+ "roll-crypto",
  "roll-keyring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2373,10 +2373,9 @@ dependencies = [
  "hex",
  "parking_lot",
  "pg-storage",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2419,6 +2418,19 @@ dependencies = [
  "ryu",
  "serde",
  "static_assertions",
+]
+
+[[package]]
+name = "compact_str"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
+dependencies = [
+ "castaway",
+ "cfg-if",
+ "itoa",
+ "static_assertions",
+ "zmij",
 ]
 
 [[package]]
@@ -2520,6 +2532,12 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cow-utils"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "417bef24afe1460300965a25ff4a24b8b45ad011948302ec221e8a0a81eb2c79"
 
 [[package]]
 name = "cpubits"
@@ -4670,6 +4688,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_segmenter"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82d07aafccd67af15d02512a6adf5896fbc5ed00f2e99b471d2efa14016db3db"
+dependencies = [
+ "icu_collections",
+ "icu_locale_fallback",
+ "icu_provider",
+ "icu_segmenter_data",
+ "potential_utf",
+ "smallvec",
+ "utf8_iter",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_segmenter_data"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae293c039020f9ec10710af98d29ce6aa2051486638b49c9a6409f3b4a9e98ad"
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4785,6 +4825,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "http 1.5.0",
@@ -4958,6 +4999,7 @@ version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
@@ -5528,17 +5570,15 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "hmac 0.12.1",
- "jsonwebtoken",
  "rand 0.8.8",
  "reqwest",
  "roll-auth",
+ "roll-crypto",
  "roll-net",
  "rsa 0.9.10",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5716,16 +5756,15 @@ dependencies = [
  "bytes",
  "crc32fast",
  "getrandom 0.4.3",
- "hmac 0.12.1",
  "parking_lot",
  "rcgen",
  "regex",
+ "roll-crypto",
  "roll-tls",
  "rusqlite",
  "rustls-native-certs",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -5742,16 +5781,15 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "hmac 0.12.1",
  "lapin",
  "mq-amqp",
  "mq-core",
  "parking_lot",
  "regex",
  "reqwest",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -5837,10 +5875,10 @@ dependencies = [
  "futures",
  "futures-util",
  "lapin",
- "md-5",
  "mq-amqp",
  "mq-core",
  "parking_lot",
+ "roll-crypto",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6019,6 +6057,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nonmax"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
+
+[[package]]
 name = "noop_proc_macro"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6037,7 +6081,6 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
- "hmac 0.12.1",
  "nosql-cql",
  "nosql-engine",
  "nosql-storage",
@@ -6045,8 +6088,8 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-traits",
  "parking_lot",
+ "roll-crypto",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -6106,7 +6149,6 @@ dependencies = [
  "bcrypt",
  "bytes",
  "futures",
- "md-5",
  "nosql-cql",
  "nosql-lua",
  "nosql-storage",
@@ -6116,8 +6158,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "regex",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "roll-crypto",
  "tempfile",
  "tokio",
  "tracing",
@@ -6443,9 +6484,9 @@ name = "oci-proto"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6532,6 +6573,204 @@ name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
+name = "oxc_allocator"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fff8d79a61ccac3b777cc79317a3f1b8afdaa86489532d427c7eb42e1370790a"
+dependencies = [
+ "allocator-api2",
+ "hashbrown 0.17.1",
+ "oxc_data_structures",
+ "rustc-hash",
+]
+
+[[package]]
+name = "oxc_ast"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a343abb24d332d5b4cb71cb73ebec6844bb52e18d35e7e96395a09cbd55e27bc"
+dependencies = [
+ "bitflags",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_estree",
+ "oxc_regular_expression",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+]
+
+[[package]]
+name = "oxc_ast_macros"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19676b79dfb20271f963e1e66becb6532e7ba87b888d0542a7e20a79cf037fbe"
+dependencies = [
+ "phf 0.14.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "oxc_ast_visit"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28c94c27823c5f321eb4e9bf51bec581cf0d22522b6ac6e42276cb5cda0729d0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_span",
+ "oxc_syntax",
+]
+
+[[package]]
+name = "oxc_data_structures"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "829101f9ff612a0a01f66bd0d92ae42841c124317b2cd067e00e358588e2380f"
+
+[[package]]
+name = "oxc_diagnostics"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "867139409477751e9bb583922d335357948a3797ed425db7ed76a3f314f1e5b4"
+dependencies = [
+ "bytecount",
+ "cow-utils",
+ "itoa",
+ "memchr",
+ "oxc_span",
+ "percent-encoding",
+ "smallvec",
+ "textwrap",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "oxc_ecmascript"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbccdfc89f27c4121dcd58bde8065fc786e044adb02bf72e3597eff3eb12eab4"
+dependencies = [
+ "itoa",
+ "memchr",
+ "num-bigint 0.5.1",
+ "num-traits",
+ "oxc_ast",
+ "oxc_data_structures",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+ "zmij_ecma",
+]
+
+[[package]]
+name = "oxc_estree"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50a08e107a7d8406ed92b6c6b5fe52091486797e9c403c28a8ecc9f656ff070e"
+
+[[package]]
+name = "oxc_index"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c448ca664753487e107221c172cb54ac55b500d6a8d7d126507a837f626c1f26"
+dependencies = [
+ "nonmax",
+ "serde",
+]
+
+[[package]]
+name = "oxc_parser"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bba04afea1b900540dd4e2cd75d86ffff57f9e4c1dcfe68702314c9a81841da"
+dependencies = [
+ "bitflags",
+ "cow-utils",
+ "memchr",
+ "num-bigint 0.5.1",
+ "num-traits",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_ecmascript",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+ "rustc-hash",
+ "seq-macro",
+]
+
+[[package]]
+name = "oxc_regular_expression"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6418c95b350802b0696d4ce7aa498c5b6be62ee15d1668956d1d350eff095d49"
+dependencies = [
+ "bitflags",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_span",
+ "oxc_str",
+ "phf 0.14.0",
+ "rustc-hash",
+ "unicode-id-start",
+]
+
+[[package]]
+name = "oxc_span"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "109cc73d34598dd5f93f5cfcbca2c4ab139b78aec59cece5ff65212ece878f92"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_estree",
+]
+
+[[package]]
+name = "oxc_str"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4f292499ebd8bfdd7259a34e8156b8d00a4f555718d527f4858eb5db8847ec2"
+dependencies = [
+ "compact_str 0.10.0",
+ "hashbrown 0.17.1",
+ "memchr",
+ "oxc_allocator",
+ "oxc_estree",
+ "oxc_span",
+]
+
+[[package]]
+name = "oxc_syntax"
+version = "0.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9af4778625a495c0460feb876b5f206436405e5acb5831b7a77c6a5317c547d3"
+dependencies = [
+ "bitflags",
+ "cow-utils",
+ "nonmax",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_estree",
+ "oxc_index",
+ "oxc_span",
+ "oxc_str",
+ "phf 0.14.0",
+ "unicode-id-start",
+ "zmij_ecma",
+]
 
 [[package]]
 name = "p12-keystore"
@@ -6642,9 +6881,9 @@ dependencies = [
  "pg-storage",
  "roll-auth",
  "roll-billing",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -6857,19 +7096,18 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "humantime",
  "pg-proxy",
  "pg-storage",
  "postgres-protocol",
  "reqwest",
  "roll-auth",
+ "roll-crypto",
  "roll-edge",
  "roll-net",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
@@ -6945,6 +7183,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
 dependencies = [
+ "phf_macros",
  "phf_shared 0.14.0",
  "serde",
 ]
@@ -6967,6 +7206,19 @@ checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
 dependencies = [
  "fastrand",
  "phf_shared 0.14.0",
+]
+
+[[package]]
+name = "phf_macros"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fa8d0ca26d424d27630da600c6624696e7dec8bf7b3b492b383c5dc49e5e085"
+dependencies = [
+ "phf_generator",
+ "phf_shared 0.14.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7768,6 +8020,7 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "aws-lc-rs",
  "pem 4.0.0",
  "ring",
  "rustls-pki-types",
@@ -7862,12 +8115,11 @@ dependencies = [
  "redis-lua",
  "redis-proto",
  "regex",
+ "roll-crypto",
  "rustc_apfloat",
  "ryu",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "snowball",
  "tracing",
  "xxhash-rust",
@@ -8049,7 +8301,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -8068,15 +8320,13 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "http-body-util",
  "ipnet",
- "jsonwebtoken",
  "percent-encoding",
  "reqwest",
- "ring",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-keyring",
  "roll-net",
  "roll-oidc",
@@ -8086,7 +8336,6 @@ dependencies = [
  "roll-workspace",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8099,9 +8348,7 @@ dependencies = [
 name = "roll-accounts"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
- "argon2 0.5.3",
  "async-trait",
  "aws-config",
  "aws-sdk-sesv2",
@@ -8117,17 +8364,17 @@ dependencies = [
  "percent-encoding",
  "rcgen",
  "reqwest",
- "ring",
  "roll-auth",
+ "roll-crypto",
  "roll-keyring",
  "roll-net",
  "roll-oidc",
+ "roll-tls",
  "roll-workspace",
  "rustls-pki-types",
  "rustls-webpki 0.103.15",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8150,11 +8397,10 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "qrcode",
- "ring",
+ "roll-crypto",
  "roll-secrets-ref",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tower-http 0.7.1",
  "tracing",
  "url",
@@ -8170,13 +8416,12 @@ dependencies = [
  "chrono",
  "code-sql",
  "hex",
- "hmac 0.12.1",
  "http-body-util",
  "reqwest",
  "roll-auth",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8189,7 +8434,6 @@ dependencies = [
 name = "roll-cli"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "agent-host",
  "agent-proto",
  "aho-corasick",
@@ -8214,8 +8458,6 @@ dependencies = [
  "code-sql",
  "futures",
  "getrandom 0.4.3",
- "hkdf 0.12.4",
- "hmac 0.12.1",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
@@ -8232,12 +8474,12 @@ dependencies = [
  "pg-storage",
  "regex",
  "reqwest",
- "ring",
  "roll-access",
  "roll-accounts",
  "roll-auth",
  "roll-billing",
  "roll-cluster",
+ "roll-crypto",
  "roll-fetch",
  "roll-gateway",
  "roll-keyshares",
@@ -8261,7 +8503,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
@@ -8287,19 +8528,42 @@ dependencies = [
  "code-sql",
  "futures",
  "hex",
- "hmac 0.12.1",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
  "libc",
  "parking_lot",
  "reqwest",
- "sha2 0.10.9",
+ "roll-crypto",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "roll-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2 0.5.3",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "ed25519-dalek 2.2.0",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "jsonwebtoken",
+ "md-5",
+ "p256 0.13.2",
+ "pbkdf2 0.12.2",
+ "rand 0.8.8",
+ "ring",
+ "rsa 0.9.10",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
@@ -8319,7 +8583,6 @@ dependencies = [
 name = "roll-edge"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "aws-credential-types",
  "aws-sigv4",
@@ -8340,13 +8603,12 @@ dependencies = [
  "pg-storage",
  "rcgen",
  "reqwest",
- "ring",
+ "roll-crypto",
  "roll-dns-update",
  "roll-keyring",
  "roll-tls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -8420,7 +8682,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
- "sha2 0.10.9",
+ "roll-crypto",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -8441,17 +8703,16 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
- "ring",
  "roll-access",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-fetch",
  "roll-mcp-bridge",
  "roll-net",
  "roll-secrets-ref",
  "roll-workspace",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower",
@@ -8477,7 +8738,7 @@ name = "roll-oidc"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "ring",
+ "roll-crypto",
  "serde_json",
  "tracing",
 ]
@@ -8509,21 +8770,27 @@ dependencies = [
  "code-sql",
  "code-store",
  "cssparser",
+ "diffy",
  "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "humantime",
  "hyper 1.12.0",
  "hyper-util",
  "image",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
  "parking_lot",
  "percent-encoding",
  "pg-storage",
- "ring",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-intercept",
  "roll-net",
  "roll-oidc",
@@ -8531,7 +8798,6 @@ dependencies = [
  "roll-workspace",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8572,8 +8838,6 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.4.3",
  "hickory-proto",
- "hkdf 0.12.4",
- "hmac 0.12.1",
  "http-body-util",
  "httpdate",
  "instant-acme",
@@ -8582,8 +8846,8 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "regex",
- "ring",
  "roll-auth",
+ "roll-crypto",
  "roll-debug-scan",
  "roll-dns-update",
  "roll-keyshares",
@@ -8599,7 +8863,6 @@ dependencies = [
  "s3-proto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -8618,10 +8881,9 @@ name = "roll-secrets-chain"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "ring",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8641,7 +8903,7 @@ dependencies = [
  "cryptoki",
  "rand 0.8.8",
  "reqwest",
- "ring",
+ "roll-crypto",
  "roll-keyring",
  "roll-tls",
  "rsa 0.9.10",
@@ -8657,6 +8919,7 @@ name = "roll-tls"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "roll-crypto",
  "tokio-rustls 0.26.6",
 ]
 
@@ -8671,9 +8934,9 @@ dependencies = [
  "hex",
  "http-body-util",
  "roll-auth",
+ "roll-crypto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8712,7 +8975,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hickory-resolver",
- "hmac 0.12.1",
  "http-body 1.1.0",
  "http-body-util",
  "hyper 1.12.0",
@@ -8746,7 +9008,6 @@ dependencies = [
  "object_store",
  "packages-control",
  "parking_lot",
- "pbkdf2 0.12.2",
  "pg-control",
  "pg-proxy",
  "pg-storage",
@@ -8757,12 +9018,12 @@ dependencies = [
  "redis-control",
  "redis-server",
  "reqwest",
- "ring",
  "roll-access",
  "roll-accounts",
  "roll-auth",
  "roll-billing",
  "roll-cluster",
+ "roll-crypto",
  "roll-dns-update",
  "roll-edge",
  "roll-gateway",
@@ -8793,7 +9054,6 @@ dependencies = [
  "search-store",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "stream-broker",
  "tasks",
  "tempfile",
@@ -9146,7 +9406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
 dependencies = [
  "ring",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -9157,7 +9417,7 @@ checksum = "64ca1bc8749bd4cf37b5ce386cc146580777b4e8572c7b97baf22c83f444bee9"
 dependencies = [
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -9169,7 +9429,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -9218,14 +9478,13 @@ dependencies = [
  "md-5",
  "memchr",
  "reqwest",
- "ring",
+ "roll-crypto",
  "s3-image",
  "s3-proto",
  "s3-server",
  "s3-store",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -9275,7 +9534,7 @@ dependencies = [
  "moxcms",
  "ravif",
  "rgb",
- "sha2 0.10.9",
+ "roll-crypto",
 ]
 
 [[package]]
@@ -9286,14 +9545,11 @@ dependencies = [
  "bytes",
  "crc-fast",
  "hex",
- "hmac 0.12.1",
  "httpdate",
- "md-5",
  "p256 0.13.2",
  "quick-xml",
+ "roll-crypto",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "zeroize",
 ]
 
@@ -9314,7 +9570,6 @@ name = "s3-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2 0.5.3",
  "aws-config",
  "aws-sdk-s3",
  "aws-sdk-s3control",
@@ -9328,7 +9583,6 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "http-body 1.1.0",
  "image",
  "ipnet",
@@ -9341,9 +9595,9 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "reqwest",
- "ring",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "rsa 0.9.10",
  "s3-image",
  "s3-proto",
@@ -9353,7 +9607,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower",
@@ -9368,7 +9621,6 @@ dependencies = [
 name = "s3-store"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "aws-config",
@@ -9379,14 +9631,13 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "http-body 1.1.0",
  "md-5",
  "pg-storage",
+ "roll-crypto",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9488,7 +9739,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da046153aa2352493d6cb7da4b6e5c0c057d8a1d0a9aa8560baffdd945acd414"
 dependencies = [
  "ring",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -9636,16 +9887,15 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hex",
- "hmac 0.12.1",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
- "jsonwebtoken",
  "parking_lot",
  "rand 0.8.8",
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-net",
  "roll-otlp",
  "roll-secrets",
@@ -9659,7 +9909,6 @@ dependencies = [
  "search-store",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "stream-broker",
  "tempfile",
  "thiserror 2.0.21",
@@ -9689,7 +9938,6 @@ dependencies = [
 name = "search-es"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "aws-credential-types",
@@ -9709,17 +9957,12 @@ dependencies = [
  "futures",
  "futures-util",
  "hickory-resolver",
- "hkdf 0.12.4",
- "hmac 0.12.1",
  "html5ever",
  "indexmap",
  "itoa",
- "jsonwebtoken",
  "libc",
- "md-5",
  "memchr",
  "parking_lot",
- "pbkdf2 0.12.2",
  "psl",
  "quick-xml",
  "rand 0.8.8",
@@ -9728,6 +9971,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "reqwest",
+ "roll-crypto",
  "roll-keyring",
  "roll-net",
  "roll-oidc",
@@ -9744,8 +9988,6 @@ dependencies = [
  "search-test-support",
  "serde_json",
  "serde_yaml_ng",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "socket2 0.6.5",
  "tokio",
  "tokio-postgres",
@@ -9799,11 +10041,10 @@ dependencies = [
  "indexmap",
  "libm",
  "regex-syntax",
+ "roll-crypto",
  "ryu",
  "search-test-support",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "unicode-normalization",
 ]
 
@@ -9829,7 +10070,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
- "ring",
+ "roll-crypto",
  "roll-tls",
  "search-codec",
  "search-embed",
@@ -9838,7 +10079,6 @@ dependencies = [
  "search-painless",
  "search-store",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -10300,6 +10540,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "smawk"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
+
+[[package]]
 name = "snap"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10476,24 +10722,22 @@ dependencies = [
  "code-sql",
  "futures",
  "getrandom 0.4.3",
- "hmac 0.12.1",
  "http-body 1.1.0",
  "kafka-protocol",
  "libc",
  "libmimalloc-sys",
  "mimalloc",
- "pbkdf2 0.12.2",
  "pg-storage",
  "rcgen",
  "rdkafka",
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-tls",
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "stream-log",
  "tempfile",
  "thiserror 2.0.21",
@@ -10717,17 +10961,16 @@ dependencies = [
  "croner",
  "futures",
  "getrandom 0.4.3",
- "hmac 0.12.1",
  "humantime",
  "lambda_http",
  "object_store",
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10772,6 +11015,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5fed54709c5b3a53d09bb1c113ea4f5ceafd1e772ddcb0030a82e1d56c087b08"
 dependencies = [
  "new_debug_unreachable",
+]
+
+[[package]]
+name = "textwrap"
+version = "0.16.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
+dependencies = [
+ "icu_segmenter",
+ "smawk",
+ "unicode-width",
 ]
 
 [[package]]
@@ -10942,7 +11196,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc"
 dependencies = [
  "ahash",
- "compact_str",
+ "compact_str 0.9.1",
  "daachorse",
  "dary_heap",
  "derive_builder",
@@ -11370,6 +11624,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
+name = "unicode-id-start"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0825d2e09dcae814a4273c1e1435979d414ede25b2ee235b1545da6682483765"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11448,6 +11708,12 @@ name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"
@@ -12133,6 +12399,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
@@ -12320,6 +12587,12 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zmij_ecma"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
 
 [[package]]
 name = "zstd"

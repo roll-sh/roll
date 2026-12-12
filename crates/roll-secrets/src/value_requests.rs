@@ -73,7 +73,7 @@ pub const TOKEN_PREFIX: &str = "rlq_";
 /// The answer token's digest, the only form of it kept. The token is 170 random bits, so looking
 /// the digest up by index leaks nothing a constant-time compare would keep.
 fn token_hash(token: &str) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 
@@ -204,7 +204,7 @@ pub(crate) fn key_aad(project: &str, id: &str) -> String {
 /// one, and nothing else a sender changes (`v`, an encoding) makes a replay look new. Only called
 /// on boxes that opened.
 fn box_digest(b: &Sealed) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     URL_SAFE_NO_PAD.encode(&Sha256::digest(crypto::sealed_epk(b).unwrap_or_default())[..16])
 }
 
@@ -507,7 +507,7 @@ impl Secrets {
             Err(Error::Conflict("approval_required", _)) => {
                 let mut asker = landing.clone();
                 asker.principal = requester.clone();
-                self.open_request_hooked(&project, &slug, &path, message, items, &[], &asker, &|c, request| claim(c, serde_json::json!({ "request": request }), format!("answered secret request {id}: change request {request} in {slug}")))?;
+                self.open_request_hooked(&project, &slug, &path, message, items, &[], None, &asker, &|c, request| claim(c, serde_json::json!({ "request": request }), format!("answered secret request {id}: change request {request} in {slug}")))?;
                 Ok(())
             }
             Err(e) => Err(e),

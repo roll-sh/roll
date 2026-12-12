@@ -10,7 +10,6 @@ use super::{DOC_BYTES_MAX, PAGE_BYTES, Sink, Stop};
 use crate::json::{Map, Value};
 use crate::egress::Egress;
 use crate::s3::{Client, Credentials, Location};
-use md5::Digest;
 
 /// Syncs the configured buckets (or the advanced rules' prefixes); the new cursor
 /// (`{"buckets": {bucket: newest LastModified}}`).
@@ -66,7 +65,7 @@ fn fetchable(key: &str) -> bool {
 
 /// Elastic's id of an object: the MD5 of `bucket/key`, in hex.
 fn doc_id(bucket: &str, key: &str) -> String {
-    md5::Md5::digest(format!("{bucket}/{key}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    roll_crypto::legacy::md5(roll_crypto::legacy::Use::Search, format!("{bucket}/{key}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Listing pages in a row with no key at all (an endpoint paging through nothing) before the

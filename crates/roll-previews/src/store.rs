@@ -562,6 +562,16 @@ CREATE TABLE IF NOT EXISTS replay_asset_uses (
     PRIMARY KEY (preview_id, rec, slot)
 );
 CREATE INDEX IF NOT EXISTS replay_asset_uses_digest ON replay_asset_uses (preview_id, digest);
+-- Why one a recording lists wasn't kept, where roll tried and said (a photo past 1 MiB it couldn't
+-- shrink under it, another site's font it couldn't fetch): what its route's 404 says. Gone with
+-- the recording, as its uses are.
+CREATE TABLE IF NOT EXISTS replay_asset_skips (
+    preview_id TEXT NOT NULL,
+    rec TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    why TEXT NOT NULL,
+    PRIMARY KEY (preview_id, rec, slot)
+);
 -- A preview's key for its replay assets' digests (32 random bytes, base64), sealed.
 CREATE TABLE IF NOT EXISTS replay_asset_keys (
     preview_id TEXT NOT NULL PRIMARY KEY,
@@ -896,8 +906,8 @@ pub struct LiveShare {
 
 /// The SHA-256 (hex) a bypass secret is kept as.
 pub fn bypass_hash(secret: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(secret.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    hex::encode(roll_crypto::sha2::Sha256::digest(secret.as_bytes()))
 }
 
 /// A signed-in visitor's session ([`Store::visit_session`]).
@@ -1351,6 +1361,14 @@ fn prune_replay_assets(c: &Conn<'_>, of: Pruned<'_>) -> code_sql::Result<()> {
         [arg],
     )?;
     c.execute(&format!("DELETE FROM replay_assets WHERE {which} AND NOT EXISTS (SELECT 1 FROM replay_asset_uses u WHERE u.preview_id = replay_assets.preview_id AND u.digest = replay_assets.digest)"), [arg])?;
+    c.execute(
+        &format!(
+            "DELETE FROM replay_asset_skips WHERE {which} \
+             AND NOT EXISTS (SELECT 1 FROM note_recordings r WHERE r.preview_id = replay_asset_skips.preview_id AND r.token = replay_asset_skips.rec) \
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.preview_id = replay_asset_skips.preview_id AND s.id = replay_asset_skips.rec)"
+        ),
+        [arg],
+    )?;
     Ok(())
 }
 
@@ -2327,7 +2345,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -3647,8 +3665,8 @@ impl Store {
     /// The password of the preview's SMTP sign-in (`SMTP_PASSWORD`, its id the user): a keyed
     /// hash only roll makes, so nothing needs storing and nobody else's code can send as it.
     pub fn mail_password(&self, id: &str) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"smtp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
@@ -3659,8 +3677,8 @@ impl Store {
     /// derives the same one, and no project's says anything of another's. With no deployment key
     /// the store's key is this process's own, so a restart changes it (local development).
     pub fn mask_salt(&self, project: &str) -> Result<crate::mask::Salt> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"mask:");
         m.update(project.as_bytes());
         Ok(crate::mask::Salt::new(hex::encode(m.finalize().into_bytes())))
@@ -3669,8 +3687,8 @@ impl Store {
     /// The token in a preview's OpenTelemetry intake's path (`…/otlp/{token}`), derived as its SMTP
     /// password is (nothing kept; a new signing key changes them all).
     pub fn trace_token(&self, id: &str) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"otlp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
@@ -3685,7 +3703,7 @@ impl Store {
     /// (`egress_forks`): whoever wrote that code could carry the key out in a page a reviewer's
     /// browser leaves with, and then talk to their own code from outside, around the egress rule.
     pub fn service_key(&self, id: &str) -> Result<Option<String>> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let Ok(r) = self.row(id) else { return Ok(None) };
         if r.desired == crate::Desired::Deleted {
             return Ok(None);
@@ -3693,7 +3711,7 @@ impl Store {
         if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
             return Ok(None);
         }
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"service:");
         m.update(id.as_bytes());
         m.update(b":");
@@ -3707,8 +3725,8 @@ impl Store {
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id
     /// and name with the store's key: one service's never gets another's tokens.
     pub fn oidc_token(&self, id: &str, service: &str) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"oidc:");
         m.update(id.as_bytes());
         m.update(b":");
@@ -3719,8 +3737,8 @@ impl Store {
     /// The signature of an unsubscribe link's `parts` (`notes` mail's one-click link), derived
     /// from the store's key as a preview's SMTP password is: every node checks it, nothing kept.
     pub fn unsubscribe_mac(&self, parts: &[&str]) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"unsubscribe:");
         for p in parts {
             m.update(p.as_bytes());
@@ -4083,7 +4101,7 @@ impl Store {
 
     /// The link to the screenshot taken at `at`.
     fn link_at(&self, id: &str, at: i64, variant: Option<&str>) -> Result<(i64, String)> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let exp = at + SCREENSHOT_LINK_MS;
         Ok((exp, hex::encode(self.link_mac(id, exp, variant)?.finalize().into_bytes())))
     }
@@ -4092,7 +4110,7 @@ impl Store {
     /// screenshot there is now (a link names one screenshot: `exp` is 30 days after it was taken),
     /// and the preview is still public and live.
     pub fn screenshot_link_ok(&self, id: &str, exp: i64, sig: &str, variant: Option<&str>) -> Result<bool> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let Ok(sig) = hex::decode(sig) else { return Ok(false) };
         if exp <= self.now_ms()? || self.link_mac(id, exp, variant)?.verify_slice(&sig).is_err() {
             return Ok(false);
@@ -4104,9 +4122,9 @@ impl Store {
         Ok(row.desired == Desired::Active && self.settings(&row.project_id)?.access == crate::settings::Access::Public)
     }
 
-    fn link_mac(&self, id: &str, exp: i64, variant: Option<&str>) -> Result<hmac::Hmac<sha2::Sha256>> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+    fn link_mac(&self, id: &str, exp: i64, variant: Option<&str>) -> Result<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         // A plain screenshot's message is what it always was, so links already posted still work.
         match variant {
             None => m.update(format!("screenshot\n{id}\n{exp}").as_bytes()),
@@ -5070,10 +5088,10 @@ impl Store {
     /// project's [`crate::recording::PROJECT_SESSION_BYTES`] with the sessions (each asset its
     /// sessions show once), and isn't kept past it. Only while `rec` is kept, in the same write.
     pub fn keep_replay_asset(&self, id: &str, rec: &str, slot: &str, kind: &str, bytes: &[u8]) -> Result<AssetKept> {
-        use hmac::Mac as _;
+        use roll_crypto::hmac::Mac as _;
         let Some(sealer) = self.sealer.get() else { return Ok(AssetKept::Gone) };
         let Some(key) = self.replay_asset_key(id)? else { return Ok(AssetKept::Gone) };
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
         mac.update(bytes);
         let digest = hex::encode(mac.finalize().into_bytes());
         let aad = replay_asset_aad(id, &digest);
@@ -5117,6 +5135,26 @@ impl Store {
             c.execute("INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, rec, slot) DO NOTHING", params![id, rec, slot, digest])?;
             Ok(if stored.is_some() { AssetKept::Shared } else { AssetKept::New })
         })
+    }
+
+    /// Why recording `rec`'s picture or font at `slot` wasn't kept (`why`: a reason roll wrote,
+    /// never the page's words), only while `rec` is kept, in the same write.
+    pub fn skip_replay_asset(&self, id: &str, rec: &str, slot: &str, why: &str) -> Result<()> {
+        let why: String = why.chars().take(200).collect();
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO replay_asset_skips (preview_id, rec, slot, why) \
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM note_recordings WHERE preview_id = ?1 AND token = ?2) OR EXISTS (SELECT 1 FROM sessions WHERE preview_id = ?1 AND id = ?2) \
+                 ON CONFLICT (preview_id, rec, slot) DO UPDATE SET why = excluded.why",
+                params![id, rec, slot, why],
+            )?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Why recording `rec`'s picture or font at `slot` wasn't kept, when roll said.
+    pub fn replay_asset_skip(&self, id: &str, rec: &str, slot: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT why FROM replay_asset_skips WHERE preview_id = ? AND rec = ? AND slot = ?", [id, rec, slot], |r| r.get(0)).optional())?)
     }
 
     /// The preview's key for its replay assets' digests, made the first time: `None` when it
@@ -5307,7 +5345,9 @@ impl Store {
     pub fn save_session_filter(&self, project: &str, name: &str, filter: &serde_json::Value, by: &str) -> Result<SavedFilter> {
         let saved = SavedFilter { id: format!("pvsf_{}", new_token()), name: name.to_string(), filter: filter.clone(), by: by.to_string(), at: self.now_ms()? };
         let json = json_of(filter)?;
-        self.db.write(|c| {
+        // Listed in the order they were made: one saved in the same millisecond as the project's
+        // newest is a millisecond after it, so `at` never ties within a project.
+        let at = self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
             if n >= SAVED_FILTERS {
                 return Err(Error::Conflict(format!("the project has {SAVED_FILTERS} saved filters: delete one first")));
@@ -5315,10 +5355,12 @@ impl Store {
             if c.query_row("SELECT 1 FROM session_filters WHERE project_id = ? AND name = ?", [project, name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a filter named {name:?}")));
             }
-            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, saved.at])?;
-            Ok(())
+            let newest: Option<i64> = c.query_row("SELECT MAX(at) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
+            let at = saved.at.max(newest.map_or(0, |t| t + 1));
+            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, at])?;
+            Ok(at)
         })?;
-        Ok(saved)
+        Ok(SavedFilter { at, ..saved })
     }
 
     /// `project`'s saved filters of its sessions, in the order they were made.
@@ -6486,7 +6528,7 @@ mod tests {
         assert!(!store.screenshot_link_ok(id, exp, &diff, None).unwrap() && !store.screenshot_link_ok(id, exp, &sig, Some("diff=base")).unwrap());
         let past = store.now_ms().unwrap() - 1;
         let stale = hex::encode({
-            use hmac::Mac;
+            use roll_crypto::hmac::Mac;
             store.link_mac(id, past, None).unwrap().finalize().into_bytes()
         });
         assert!(!store.screenshot_link_ok(id, past, &stale, None).unwrap(), "expired");
@@ -6783,14 +6825,14 @@ mod tests {
     fn a_flows_coverage_keeps_its_newest_heads_within_the_projects_bytes() {
         use crate::coverage::{Covered, HEADS_KEPT, PROJECT_BYTES};
         let (_dir, s) = store();
-        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], unmapped: vec![] };
+        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], ..Default::default() };
         for n in 0..=HEADS_KEPT {
             s.keep_flow_coverage("prj_1", "checkout", "web", &format!("cs_{n}"), "d", &one(n)).unwrap();
         }
         let at = |flow: &str, rev: &str| s.flow_coverage("prj_1", "web", rev).unwrap().into_iter().any(|(f, ..)| f == flow);
         assert!(!at("checkout", "cs_0") && (1..=HEADS_KEPT).all(|n| at("checkout", &format!("cs_{n}"))), "the oldest head's went");
         // Flows of about a MiB each at one head: past the project's bytes the oldest go.
-        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), unmapped: vec![] };
+        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), ..Default::default() };
         let n = PROJECT_BYTES / serde_json::to_string(&big).unwrap().len() + 2;
         for f in 0..n {
             s.keep_flow_coverage("prj_1", &format!("f{f}"), "web", "cs_big", "d", &big).unwrap();

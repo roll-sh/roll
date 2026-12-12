@@ -180,8 +180,19 @@ server.
    toward `queue_size`), but it's never refused; the pool's task time counts only the spans a
    slot was held. An internal call (`rest::handle` inside a handler) runs inside its caller's
    slots: its waits and fan-outs are the caller's own, and a pool slot it takes is given back and
-   taken back with the caller's (the request's own pool slot, the node's, then its internal calls'
-   outermost first, the order they were taken in). An internal call (EQL's point in time and
+   taken back with the caller's. Every pool slot comes back first (in a fixed order: `search`,
+   `write`, `get`, `analyze`), then the node's, as the server admits a request; an internal call
+   that has to queue for its pool queues as a remote wait, holding none of its caller's slots
+   while every branch of the request waits (a branch that queues while a sibling runs keeps the
+   node's slot until every branch waits: held by running work, not a cycle). The fixed order
+   holds at take-back. At an internal call's admission it holds only because an internal call
+   takes no pool ranked above one its request holds (a write's enrich reload: `write`, then a
+   `_search`; a debug build fails one that does), since the slot it's granted is held while the
+   request takes back the rest. So, while every branch waits, a request never holds a node-wide
+   slot while it queues in its cluster's pools: before, a
+   `_search` taking back its `search` slot then the node's, and a chat answer or watch
+   `_execute` taking back the node's then its internal `_search`'s `search` slot, could each
+   hold what the other queued for and stall every running slot of the node. An internal call (EQL's point in time and
    pages, SQL's and MVT's `_search`) whose request holds a slot of the same pool already runs on
    that slot instead of admitting again, so
    callers holding every slot never wait on their own internal calls. Such a call counts as no
@@ -190,6 +201,14 @@ server.
    lock, a turn) is what another request waits for while it holds slots, so a wait for another
    request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
    many of its requests wait at once.
+
+   **A `_bulk` whose client goes completes**, as Elasticsearch's does (`RestBulkAction` runs it
+   on a plain client, and a bulk's task isn't cancellable), so every item of a bulk the node
+   received lands. It runs on its worker taken out of the reactor (`block_in_place`), where its
+   connection isn't polled, so its request stays in flight while its items apply: it keeps its
+   cluster's `max_in_flight` permit (no unload runs under them), and what it applied becomes
+   durable as any write's does. While it waits on an endpoint it holds no pool or node slot, as above; what it holds is
+   the permit, its thread and the endpoint call, and it takes the slots back for its items.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

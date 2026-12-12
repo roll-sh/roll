@@ -87,7 +87,7 @@ const UNPINNED: [&str; 4] = ["api_key", "rate_limit", "num_allocations", "adapti
 /// resource and deployment, a target, a host…) and all of its task settings (they can carry
 /// headers, and `custom`'s request). Strict on purpose: binding again costs a click.
 fn pin(endpoint: &Json) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     fn canonical(v: &Json, out: &mut String) {
         match v {
             Json::Object(m) => {

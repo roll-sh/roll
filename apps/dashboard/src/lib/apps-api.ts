@@ -74,6 +74,8 @@ export interface AppsHealth {
   /** Values no key the node has opens. */
   unopened: number;
   finished_at: number | null;
+  /** Preview databases open across every project, and this node's cap on them (an older node leaves it out). */
+  template_previews?: { open: number; cap: number };
 }
 
 /**
@@ -1073,7 +1075,7 @@ export interface Environment extends EnvironmentSummary {
   /** How each check stands on its owner. */
   check_states?: UptimeCheckState[];
   /** A preview's first-deploy command: where it is (absent: not a preview, or nothing to run). */
-  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string; error?: string };
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "cancelled"; job?: string; error?: string };
   heartbeats?: Heartbeat[];
   heartbeat_states?: HeartbeatState[];
   /** When it's paused by the clock (weekly windows). */

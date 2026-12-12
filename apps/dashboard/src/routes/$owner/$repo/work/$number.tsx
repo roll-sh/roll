@@ -14,7 +14,7 @@ import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
-import { repoHead } from "@/lib/code-meta";
+import { excerpt, repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -38,14 +38,14 @@ export const Route = createFileRoute("/$owner/$repo/work/$number")({
     const n = Number(params.number);
     if (!Number.isSafeInteger(n) || n < 1) throw notFound();
     const data = await import("@/lib/repo-data");
-    const { item, now } = await data.workItem(repo, n);
+    const { item, now, comments } = await data.workItem(repo, n);
     // The pull request with this number, when it isn't an issue (the shared numbers, as above).
     if (!item && (await data.change(repo, params.number))) throw redirect({ to: "/$owner/$repo/changes/$number", params, statusCode: 308 });
-    return { item: or404(item), now };
+    return { item: or404(item), now, comments };
   },
   head: ({ match, loaderData, params: { number } }) => {
     const w = loaderData?.item;
-    return repoHead(match, w ? `${w.title} · #${w.number}` : `Issue ${number}`);
+    return repoHead(match, w ? `${w.title} · #${w.number}` : `Issue ${number}`, { description: w && excerpt(w.body), card: `work/${number}` });
   },
   component: IssuePage,
   pendingComponent: () => <TableSkeleton rows={4} />,
@@ -53,14 +53,14 @@ export const Route = createFileRoute("/$owner/$repo/work/$number")({
 
 function IssuePage() {
   const repo = Route.useRouteContext().repo;
-  const { item: w, now } = Route.useLoaderData();
+  const { item: w, now, comments: served } = Route.useLoaderData();
   const viewer = useViewer();
   const router = useRouter();
   const signedIn = viewer.status === "signed_in";
   const handle = signedIn ? viewer.handle : null;
   const writer = canChange(viewer, repo);
   // One read of the comments and sessions for the thread and the delegate beside it.
-  const conv = useConversation({ kind: "work", id: w.id, repo: repo.full_name }, handle);
+  const conv = useConversation({ kind: "work", id: w.id, repo: repo.full_name }, handle, served);
   const sessions = conv.state.status === "ready" ? conv.state.sessions : [];
   const bots = conv.state.status !== "absent";
   // A lead's goal: its strip above the comments, and the lead's comment links to the team view.
@@ -83,10 +83,28 @@ function IssuePage() {
         <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted">
           <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-2 px-2.5 text-[12px] text-fg/85">
             <Icon className="size-3.5" />
-            {label}
+            {w.state === "closed" && w.duplicate_of ? (
+              <>
+                Closed as duplicate of{" "}
+                <Link href={`/${repo.full_name}/work/${w.duplicate_of}`} className="hover:underline">
+                  #{w.duplicate_of}
+                </Link>
+              </>
+            ) : (
+              label
+            )}
           </span>
           <span>
-            opened {ago(w.created_at, now)}
+            {w.author ? (
+              <>
+                <Link href={`/${w.author.name}`} className="font-medium text-fg/85 hover:underline">
+                  {w.author.display_name || w.author.name}
+                </Link>{" "}
+                opened it {ago(w.created_at, now)}
+              </>
+            ) : (
+              <>opened {ago(w.created_at, now)}</>
+            )}
             {w.updated_at - w.created_at > 60 && <> · updated {ago(w.updated_at, now)}</>}
           </span>
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
@@ -95,12 +113,7 @@ function IssuePage() {
               <IssueClose
                 open={open}
                 onState={(state) => update({ state })}
-                onDuplicate={async (n) => {
-                  // The comment says which, its #N a link to it; then it closes as not planned.
-                  const posted = await conv.post(`Duplicate of #${n}`, new Map());
-                  if (posted !== true) throw new Error(typeof posted === "string" ? posted : "The comment didn't post: try again");
-                  await update({ state: "closed" });
-                }}
+                onDuplicate={(n) => update({ duplicate_of: n })}
               />
             </span>
           )}

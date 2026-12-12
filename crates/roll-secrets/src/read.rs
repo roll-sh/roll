@@ -119,6 +119,8 @@ pub(crate) struct Stored {
     pub environment: String,
     pub path: String,
     pub version: i64,
+    /// The value's fingerprint: a different value is a different seed, a new comment isn't.
+    pub fp: String,
 }
 
 #[derive(Clone, Debug)]
@@ -584,7 +586,7 @@ impl Stamps {
     /// The basis a reader's delta compares: the digest's, and whether the reader is a runtime (it
     /// reads sensitive keys).
     fn basis(&self, caller: &Caller) -> String {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(self.basis);
         h.update([caller.runtime as u8]);
@@ -631,7 +633,7 @@ struct StampWalk<'a> {
 
 impl StampWalk<'_> {
     fn node(&mut self, e: &Entry, depth: usize) -> Option<Node> {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         if !self.exact || e.row.link.as_ref().is_some_and(|l| follows(self.branches, l)) {
             self.exact = false;
             return None;
@@ -866,7 +868,7 @@ enum Reuse {
 /// imports, its required keys, and for each folder another project shares into it, that project's
 /// change number and whether it still shares it.
 fn digest_state(c: &Conn<'_>, project: &str, dead: &crate::exports::Dead) -> Result<String> {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let seq = |p: &str| c.query_row("SELECT seq FROM projects WHERE project_id = ?", [p], |r| r.get::<_, i64>(0)).optional();
     let mut h = Sha256::new();
     h.update(format!("{:?}\n", seq(project)?));
@@ -1221,7 +1223,7 @@ impl Secrets {
         }
         let (v, problem) = r.entry(e);
         let leases = r.finish(slug)?;
-        let stored = Stored { id: e.row.id.clone(), project: e.row.project_id.clone(), environment: e.env.clone(), path: e.row.path.clone(), version: e.row.version };
+        let stored = Stored { id: e.row.id.clone(), project: e.row.project_id.clone(), environment: e.env.clone(), path: e.row.path.clone(), version: e.row.version, fp: e.row.fp.clone() };
         Ok((stored, v, problem.into_iter().map(|p| Problem { key: key.into(), problem: p }).collect(), leases))
     }
 
@@ -1712,7 +1714,7 @@ impl Secrets {
     }
 
     fn compute_digest(&self, project: &str, slug: &str, path: &str, dek: &Dek, caller: &Caller) -> Result<Digested> {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         use std::cell::{Cell, OnceCell, RefCell};
         use std::rc::Rc;
         let owner = caller.owner();

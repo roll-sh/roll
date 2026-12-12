@@ -7,7 +7,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use s3_server::{Config, Server};
 use s3_store::{Store, StoreConfig};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const ACCESS: &str = "rolltestadmin";

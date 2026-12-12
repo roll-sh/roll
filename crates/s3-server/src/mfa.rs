@@ -14,7 +14,7 @@
 use s3_store::Store;
 use s3_store::iam::MfaDevice;
 
-pub(crate) use roll_auth::totp::{base32_decode, consecutive, new_seed, parse_code, qr_png};
+pub(crate) use roll_auth::totp::{Algorithm, consecutive, keep, kept, new_seed, parse_code, qr_png};
 use roll_auth::totp::step_of;
 
 /// Wrong codes a device takes within [`FAIL_WINDOW_MS`] before it refuses every code until the
@@ -63,8 +63,10 @@ async fn check_once(store: &Store, account: &str, serial: &str, code: &str, owne
         return Ok(None);
     }
     let Some(code) = parse_code(code) else { return Ok(Some(false)) };
-    let Some(seed) = base32_decode(&d.seed) else { return Ok(Some(false)) };
-    let Some(step) = step_of(&seed, code, now_s) else { return Ok(Some(false)) };
+    // A device keeps its algorithm: SHA-256 when a FIPS build made it, whose codes are the only
+    // ones a FIPS build checks (docs/secrets.md, "A FIPS build").
+    let Some((alg, seed)) = kept(&d.seed) else { return Ok(Some(false)) };
+    let Some(step) = step_of(alg, &seed, code, now_s) else { return Ok(Some(false)) };
     store.use_mfa_step(account, serial, step).await.map(Some)
 }
 
@@ -76,9 +78,9 @@ fn belongs(d: &MfaDevice, owner: Option<&str>) -> bool {
         }
 }
 
-/// `otpauth://` for authenticator apps.
+/// `otpauth://` for authenticator apps, of a new device's seed.
 pub(crate) fn otpauth_uri(account: &str, user: &str, seed: &str) -> String {
-    roll_auth::totp::otpauth_uri("roll", &format!("roll:{user}@{account}"), seed)
+    roll_auth::totp::otpauth_uri("roll", &format!("roll:{user}@{account}"), seed, Algorithm::NEW)
 }
 
 #[cfg(test)]

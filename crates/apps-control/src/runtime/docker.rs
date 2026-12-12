@@ -2140,9 +2140,15 @@ const HELPER_ROLES: [&str; 4] = ["usage", "backup", "export", "restore"];
 
 /// Whether volume `name` exists: only an answer that lists none says no. Docker failing to answer
 /// (restarting, a timeout) is an error, never "not there".
+/// Whether Docker holds volume `name`. With no `docker` on this machine there's none: a rolld
+/// that never ran a container (no Docker, as the tests start it) still makes environments.
 async fn volume_exists(name: &str) -> anyhow::Result<bool> {
     let only = format!("name=^{}$", regex_escape(name));
-    let out = docker(&["volume", "ls", "-q", "--filter", &only]).await?;
+    let out = match docker(&["volume", "ls", "-q", "--filter", &only]).await {
+        Ok(out) => out,
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(false),
+        Err(e) => return Err(e),
+    };
     Ok(out.lines().any(|l| l.trim() == name))
 }
 
@@ -2344,7 +2350,7 @@ pub fn open_builder_name(project: &str) -> String {
 /// socket is (this home's): two rollds on one host (a test's, a developer's) never take each
 /// other's relay.
 fn open_build_key(scratch: &std::path::Path) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let home = Sha256::digest(scratch.with_file_name("egress").to_string_lossy().as_bytes());
     format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
 }

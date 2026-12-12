@@ -253,8 +253,8 @@ pub(crate) fn stream_exists(e: anyhow::Error, name: &str) -> KafkaError {
 
 fn cluster_id_for(stream_id: &str) -> String {
     use base64::Engine;
-    use sha2::Digest;
-    let h = sha2::Sha256::digest(stream_id.as_bytes());
+    use roll_crypto::sha2::Digest;
+    let h = roll_crypto::sha2::Sha256::digest(stream_id.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&h[..16])
 }
 

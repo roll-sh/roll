@@ -1787,6 +1787,209 @@ mod tests {
         assert_eq!(store.replay_assets_kept(&id).unwrap(), (0, 0));
     }
 
+    /// A JPEG of `w`×`h` pixels as its header says, `len` bytes, whole as roll checks one.
+    fn jpeg(w: u16, h: u16, len: usize) -> Vec<u8> {
+        let head = [&[0xff, 0xd8, 0xff, 0xc0, 0, 17, 8][..], &h.to_be_bytes(), &w.to_be_bytes(), &[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]].concat();
+        [head.clone(), vec![0; len - head.len() - 2], vec![0xff, 0xd9]].concat()
+    }
+
+    /// A WebP of `w`×`h` pixels as its header says (`VP8X`), whole as roll checks one.
+    fn webp_of(w: u32, h: u32) -> Vec<u8> {
+        [b"RIFF".as_slice(), &22u32.to_le_bytes(), b"WEBPVP8X", &10u32.to_le_bytes(), &[0; 4], &(w - 1).to_le_bytes()[..3], &(h - 1).to_le_bytes()[..3]].concat()
+    }
+
+    /// The sandbox, as rolld's runtime is it: what it was asked (bytes, scale, side), and a WebP
+    /// of the size asked, or still past 1 MiB for a photo of 3,000,000 bytes.
+    struct Shrinks(parking_lot::Mutex<Vec<(usize, f64, u32)>>);
+
+    #[async_trait::async_trait]
+    impl crate::ports::Shrinker for Shrinks {
+        async fn shrink(&self, photos: Vec<crate::recording::assets::Shrink>) -> anyhow::Result<Vec<Result<Vec<u8>, String>>> {
+            Ok(photos
+                .iter()
+                .map(|p| {
+                    self.0.lock().push((p.bytes.len(), p.scale, p.side));
+                    let (w, h) = crate::recording::assets::dimensions(p.kind, &p.bytes).unwrap();
+                    if p.bytes.len() == 3_000_000 { Err("still past 1 MiB".into()) } else { Ok(webp_of((f64::from(w) * p.scale).round() as u32, (f64::from(h) * p.scale).round() as u32)) }
+                })
+                .collect())
+        }
+    }
+
+    /// A replay's photo past 1 MiB is kept shrunk to the largest size it was shown at (twice its
+    /// CSS pixels; the recorder's size clamped, never the page's word past 4096), outside rolld,
+    /// and served as that WebP to whoever reads the note; one that can't be shrunk under 1 MiB, or
+    /// whose header says it's a decompression bomb (never sent to be decoded), isn't kept, and its
+    /// route says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replays_photo_past_1_mib_is_kept_shrunk_to_its_shown_size_or_says_why_not() {
+        let Pair { _dir, store, engine, app, id, rt, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        let shrinks = Arc::new(Shrinks(parking_lot::Mutex::new(Vec::new())));
+        let _ = engine.shrinker.set(shrinks.clone());
+        let host = "web-pr1-shop.preview.test";
+        let own = format!("http://{host}");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                    let (kind, body) = match path.as_str() {
+                        "/hero.jpg" => ("image/jpeg", jpeg(4000, 3000, 2_500_000)),
+                        "/wide.jpg" => ("image/jpeg", jpeg(4000, 3000, 2_000_000)),
+                        "/stubborn.jpg" => ("image/jpeg", jpeg(3000, 2000, 3_000_000)),
+                        "/bomb.jpg" => ("image/jpeg", jpeg(20000, 20000, 2_000_000)),
+                        _ => ("text/plain", b"no".to_vec()),
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, kind) = (r.status().as_u16(), r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
+                (status, kind, axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap().to_vec())
+            }
+        };
+        let as_ada = |mut req: Request<axum::body::Body>| {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req
+        };
+        // The hero shown at 640×480 and at 320×240: its largest; the wide one in a box past
+        // any screen.
+        let recording = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" },
+                { "i": 3, "p": 2, "n": "img", "a": { "src": "/hero.jpg", "data-roll-box": "640x480" } },
+                { "i": 4, "p": 2, "n": "img", "a": { "src": "/hero.jpg", "data-roll-box": "320x240" } },
+                { "i": 5, "p": 2, "n": "img", "a": { "src": "/wide.jpg", "data-roll-box": "900000x2" } },
+                { "i": 6, "p": 2, "n": "img", "a": { "src": "/stubborn.jpg", "data-roll-box": "300x200" } },
+                { "i": 7, "p": 2, "n": "img", "a": { "src": "/bomb.jpg", "data-roll-box": "300x300" } },
+            ] },
+        ] });
+        let cookie = format!("roll_access_{id}={}; roll_own_{id}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(&id).unwrap().unwrap().token);
+        let (status, _, body) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, cookie).body(axum::body::Body::from(recording.to_string())).unwrap()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        for _ in 0..100 {
+            if store.replay_asset_skip(&id, &token, "p3").unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(store.claim_recording(&id, &token, "team", "rev_1").unwrap());
+        let picture = |n: usize| send(as_ada(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/pictures/{n}")).body(axum::body::Body::empty()).unwrap()));
+        // Shrunk to twice the largest box it was shown in (1280×960 of 4000×3000), and served so.
+        let (status, kind, hero) = picture(0).await;
+        assert_eq!((status, kind.as_str()), (200, "image/webp"), "{}", String::from_utf8_lossy(&hero));
+        assert_eq!(crate::recording::assets::dimensions("image/webp", &hero), Some((1280, 960)));
+        // The wide one's box clamped to 4096 CSS pixels: twice that is past it, so it keeps its
+        // own size, re-encoded.
+        let (status, _, wide) = picture(1).await;
+        assert_eq!((status, crate::recording::assets::dimensions("image/webp", &wide)), (200, Some((4000, 3000))));
+        let asked = shrinks.0.lock().clone();
+        assert_eq!(asked, [(2_500_000, 0.32, 1281), (2_000_000, 1.0, 4001), (3_000_000, 0.2, 601)], "the bomb never sent to be decoded");
+        // Still past 1 MiB shrunk, and a bomb by its header: not kept, and their routes say why.
+        let (status, _, why) = picture(2).await;
+        assert_eq!(status, 404);
+        assert!(String::from_utf8_lossy(&why).contains("still past 1 MiB"), "{}", String::from_utf8_lossy(&why));
+        let (status, _, why) = picture(3).await;
+        assert_eq!(status, 404);
+        assert!(String::from_utf8_lossy(&why).contains("20000×20000 pixels"), "{}", String::from_utf8_lossy(&why));
+    }
+
+    /// A page's font from another site past the recorder's `data:` budget (or one the visitor's
+    /// browser couldn't read) is listed by its `https:` URL and fetched once from that site when
+    /// the recording is kept, through rolld's guarded client only (never asked for the preview's
+    /// own host's font), kept only when its bytes are a font, and served to whoever reads the note;
+    /// one whose site answers something else isn't kept, and its route says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_sites_font_past_the_recorders_budget_is_fetched_from_its_site_when_kept() {
+        let Pair { _dir, store, app, engine, id, rt, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        struct Sites(parking_lot::Mutex<Vec<String>>);
+        impl roll_oidc::Fetch for Sites {
+            fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+                self.0.lock().push(format!("{url} {limit}"));
+                match url {
+                    "https://fonts.example/far.woff2" => Ok(woff2(200 << 10)),
+                    "https://fonts.example/page.woff2" => Ok(b"<html>not a font</html>".to_vec()),
+                    _ => Err("refused".into()),
+                }
+            }
+        }
+        let sites = Arc::new(Sites(parking_lot::Mutex::new(Vec::new())));
+        let _ = engine.outside.set(sites.clone());
+        let host = "web-pr1-shop.preview.test";
+        let own = format!("http://{host}");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = woff2(4 << 10);
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: font/woff2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, kind) = (r.status().as_u16(), r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
+                (status, kind, axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap().to_vec())
+            }
+        };
+        let as_ada = |mut req: Request<axum::body::Body>| {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req
+        };
+        let faces = format!(
+            "@font-face{{font-family:Own;src:url(\"{own}/own.woff2\")}}@font-face{{font-family:Far;src:url(\"https://fonts.example/far.woff2\") format(\"woff2\")}}\
+             @font-face{{font-family:Page;src:url(\"https://fonts.example/page.woff2\")}}@font-face{{font-family:Plain;src:url(\"http://fonts.example/plain.woff2\")}}"
+        );
+        let recording = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": faces },
+            ] },
+        ] });
+        let cookie = format!("roll_access_{id}={}; roll_own_{id}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(&id).unwrap().unwrap().token);
+        let (status, _, body) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, cookie).body(axum::body::Body::from(recording.to_string())).unwrap()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        for _ in 0..100 {
+            if store.replay_asset_skip(&id, &token, "f2").unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(store.claim_recording(&id, &token, "team", "rev_1").unwrap());
+        let (_, _, got) = send(as_ada(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording")).body(axum::body::Body::empty()).unwrap())).await;
+        let got: serde_json::Value = serde_json::from_slice(&got).unwrap();
+        // Another site's by `https:` only (an `http:` one is left out, `none`).
+        assert_eq!(got["recording"]["fonts"], serde_json::json!([format!("{own}/own.woff2"), "https://fonts.example/far.woff2", "https://fonts.example/page.woff2"]), "{got}");
+        // Asked of its site once each, within a font's cap; the preview's own font never.
+        assert_eq!(*sites.0.lock(), ["https://fonts.example/far.woff2 393216", "https://fonts.example/page.woff2 393216"]);
+        let font = |n: usize| send(as_ada(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/fonts/{n}")).body(axum::body::Body::empty()).unwrap()));
+        assert_eq!(font(1).await, (200, "font/woff2".to_string(), woff2(200 << 10)));
+        let (status, _, why) = font(2).await;
+        assert_eq!(status, 404);
+        assert!(String::from_utf8_lossy(&why).contains("isn't a WOFF2, WOFF, TrueType or OpenType font"), "{}", String::from_utf8_lossy(&why));
+        // Never read live from another site: what it kept is what it serves.
+        assert_eq!(sites.0.lock().len(), 2);
+    }
+
     /// A private preview's session replay shows its page's own pictures (its host answers the
     /// player's frame nothing): roll lists the ones it shows when it keeps it, and serves each to
     /// whoever reads the note, read through roll's own way in. Only those: never one a masked
@@ -2023,10 +2226,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ci_opens_a_private_preview_with_its_oidc_token() {
         use base64::Engine as _;
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
         let gh = crate::settings::GITHUB_ACTIONS;
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-        let rng = ring::rand::SystemRandom::new();
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let key = || {
             let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap()

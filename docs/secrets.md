@@ -1397,8 +1397,9 @@ roll secrets unseal                                   # each holder: their share
     and TLS goes through rustls on that module. What the module can't do is refused, never done
     another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build
     (`roll-seal-v2-p256`, "Sealed boxes"), and the six clients make P-256 keys when asked. (Built:
-    step 1, TLS, roll secrets' own keys and the startup check; then the sealed box. See "A FIPS
-    build" below for what's left and the open questions.)
+    step 1, TLS, roll secrets' own keys and the startup check; then the sealed box; then step 2,
+    every other product's cryptography through roll-crypto. See "A FIPS build" below for what's
+    decided and what's left.)
   - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
     each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
     a packaging choice that changes no format for anyone who doesn't use it.
@@ -1423,7 +1424,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   keys") are made, sign, verify and encrypt (RSA-OAEP) on aws-lc in every build, so in a FIPS build
   on the module: RSA key generation at 2048, 3072 and 4096 bits, PKCS#1 v1.5 and PSS over SHA-256,
   SHA-384 and SHA-512, OAEP with SHA-256, and ECDSA P-256 with SHA-256 are all approved there, and
-  none of these key types is refused. (An AES key's Ed25519 signatures are the open question below.)
+  none of these key types is refused. (An AES key's Ed25519 signatures are on the module too:
+  Decided 3.)
 - **Sealed boxes** ("Sealed boxes"): only `roll-seal-v2-p256`, ECDH P-256, HKDF-SHA256 and
   AES-256-GCM on the module (crates/roll-seal's `fips`, which rolld's and roll's `fips` turn on;
   Cargo unifies it, so agent-proto's sealing in rolld's relay is FIPS too). An X25519 key is
@@ -1445,24 +1447,91 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   builds the module. CI builds the ordinary build only; the FIPS build is gated locally (Go from
   the `golang:1.25` image).
 
-**Not covered yet.** Everything else's cryptography. Of the crates rolld and roll link, `sha2` is
-used directly by 40, `hmac` by 22, `ring` by 14, `aes-gcm` by 10, `rsa` by 9, `jsonwebtoken` and
-`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1 (these
-counts are from before the sealed box moved; its X25519 is compiled out of a FIPS build). The
-AWS SDK also makes its own TLS config (aws-lc-rs, the FIPS module in a FIPS build but its own cipher
-suites). Moving these is the next steps' work, except where an open question below decides it.
+- **Everything else's cryptography** (step 2) goes through one crate, `crates/roll-crypto`. It was
+  chosen over a feature in each of the 40-odd crates: there's one place to read, and its `fips`
+  feature unifies across the build like roll-tls's (roll-tls's `fips` turns it on), so no product
+  can stay behind. In an ordinary build each primitive is the crate roll always used, unchanged, so
+  an ordinary build writes byte for byte what it wrote before. In a FIPS build the same calls go to
+  aws-lc-rs on the module:
+  - `sha2` and `hmac`: `roll_crypto::sha2` and `roll_crypto::hmac` keep RustCrypto's `Digest` and
+    `Mac` traits on the module's SHA-2 and HMAC, so every caller reads the same.
+  - ring (signatures, HMAC, digests, AEAD, randomness): `roll_crypto::ring` is ring in an ordinary
+    build and aws-lc-rs, which mirrors ring's API, in a FIPS build.
+  - HKDF-SHA256, PBKDF2 (Kafka's and MongoDB's SCRAM, Elasticsearch's password hashes),
+    AES-256-GCM (every product's sealed values: roll apps, roll code's provider keys, roll accounts'
+    TOTP seeds, the edge's certificates, roll search, S3's session tokens and local SSE-C,
+    the CLI's fallback files and shares), ECDSA P-256 (roll apps' provenance, cosign checks and
+    visitors' tokens), Ed25519, and RSA keys roll makes (its OIDC issuer, Snowflake key pairs:
+    parsing and encoding them stays `rsa`'s, which does no cryptography with them).
+  - jsonwebtoken: its aws-lc provider (feature `aws_lc_rs`), installed at startup.
+  - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
+    a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,
+    nonces, tokens and names. That covers roll-secrets, the key shares, rolld's and the CLI's
+    secrets code, TOTP seeds and roll apps' SSH host key. The seal's v2 (P-256) draws from aws-lc
+    itself, and its v1 (X25519) isn't in a FIPS build. A roll-crypto test fails on any
+    other source of randomness there.
+  - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
+    both prefer when they have it. A passkey's attestation chain is checked with the FIPS
+    provider's algorithms.
+  - The AWS SDK's TLS: its connector takes rustls' aws-lc provider and cuts it to its own list of
+    suites. With rustls' `fips` on (unified across the build), that provider is the FIPS one, whose
+    suites and key exchanges are only the module's approved ones, so the SDK's list is too. A
+    roll-tls test checks it.
 
-**Open questions** (for the user; nothing changes for them until they're decided):
-- **MD5 and SHA-1, which protocols require.** S3's `Content-MD5` and ETags need MD5 (`md-5` in 7
-  crates: s3-api, s3-proto, s3-server, s3-store, mq-stomp, nosql-engine, search-es). git object ids,
-  Redis scripts and Painless need SHA-1 (`sha1` in 8). FIPS usually allows them for non-security
-  uses. Does a FIPS build keep them there, or refuse those features?
-- **argon2 password hashes** (roll-accounts, S3 IAM users, roll apps): argon2 isn't approved. Does a
-  FIPS build hash new passwords with PBKDF2 and still verify argon2, or refuse argon2 hashes?
-- **Ed25519** (roll-access, roll-secrets): FIPS 186-5 approves it. Does a FIPS build keep it, or move
-  to ECDSA P-256?
-- ~~**The X25519 sealed box**~~ (decided, under the user's word to choose what's best: all six
-  clients got `roll-seal-v2-p256` in the same step as the server; built, "Sealed boxes").
+  roll-crypto's tests check the moved primitives against the standards' known answers and that a
+  FIPS build's types are the module's; roll-tls's test checks the AWS SDK's provider.
+
+**Decided** (2026-12-09; the user asked for what's best for the project):
+1. **MD5 and SHA-1 only where they protect nothing.** `roll_crypto::legacy` is the one place roll
+   uses them, and every use names why. A FIPS build keeps the uses that aren't security
+   (`legacy::Use`): S3's `Content-MD5`, ETags and checksums (`x-amz-checksum-sha1`, BitTorrent
+   pieces), git object ids, Redis scripts' SHA-1 and `DEBUG DIGEST`, Painless, ES|QL and ingest
+   processors' `md5`/`sha1`, CQL's name-based UUIDs and statement ids, STOMP's destination hashing,
+   and identifiers a protocol makes of a key or certificate (IAM's SSH key fingerprints, `x5t`,
+   OCSP's CertID, AWS's SAML `namequalifier`). It never uses them for anything that protects data
+   (`legacy::Protects`), and refuses those, saying why:
+   - S3's signature version 2 (HMAC-SHA1): sign with SigV4.
+   - TOTP over HMAC-SHA1: a FIPS build makes SHA-256 seeds (`algorithm=SHA256`) for roll accounts'
+     authenticator apps and IAM's virtual MFA devices, kept with their algorithm. A seed an
+     ordinary build made is SHA-1, so its person signs in with a recovery code and sets the app up
+     again. A roll secrets TOTP secret with `algorithm=SHA1` is refused.
+   - SAML responses signed with RSA-SHA1 or with SHA-1 digests.
+   - MD5-crypt (`$1$`) password hashes in roll nosql, and CQL's `mask_hash` with MD2, MD5 or SHA-1.
+
+   A test (`md5_and_sha1_only_through_legacy`) fails on MD5 or SHA-1 anywhere else in the crates.
+2. **Passwords: PBKDF2 in a FIPS build.** `roll_crypto::password` hashes new passwords with
+   PBKDF2-HMAC-SHA256 at 600,000 iterations (OWASP's Password Storage Cheat Sheet) and a 16-byte
+   salt (`$pbkdf2-sha256$i=600000,l=32$…`); an ordinary build keeps argon2id, unchanged. Both
+   builds verify both kinds, so neither locks out what the other wrote. At the next successful
+   sign-in, a FIPS build moves an argon2id hash to PBKDF2: an IAM user's console password, and a
+   roll apps environment's password (that environment's other visitors sign in again once, as
+   after a new password). roll accounts' email codes are used once, so nothing is moved there.
+   Secrets shorter than 14 bytes (a six-digit code) are hashed the same way, though SP 800-132's
+   approval starts at 14. No password or hash is logged or echoed.
+3. **Ed25519 stays** (FIPS 186-5 approves it). aws-lc's FIPS 3.0 module has it inside its
+   boundary (`crypto/fipsmodule/curve25519`, with its service indicator and self-test), so in a
+   FIPS build roll-access's (the audit chain, the events key) and roll secrets' (the audit key,
+   SSH CAs) sign and verify on the module. Ed25519 is deterministic, so the signatures are the
+   same.
+4. **The sealed box: a P-256 ECDH box in all six clients at once.** Built as its own step
+   (`roll-seal-v2-p256`: "Sealed boxes" above).
+
+**Left** (each with why):
+- **agent-host** isn't a FIPS build target: it opens both sealed boxes ("Sealed boxes" above).
+- **SigV4a** (s3-proto, s3-server): its key is derived from the secret with P-256 scalar arithmetic
+  and its key types run through s3-proto's API, so its ECDSA stays `p256`'s for now.
+- **Nonces a format fixes.** S3's session tokens (the nonce is inside the header, which is the
+  associated data) and local SSE-C chunks (a counter under each segment's own key) are sealed in
+  the module, but outside its approved GCM, which wants the module to make the nonce (IG C.H).
+  Changing either format is a later step.
+- **Formats other products' clients write**: bcrypt (a Cassandra link's roles in roll secrets,
+  roll search's users, roll nosql's roles), SHA-crypt (roll nosql) and BLAKE2b (OpenSearch's
+  masked fields) aren't approved algorithms, and refusing them would break those products'
+  clients and stored users.
+- **SHA-512/224 and SHA-3** (CQL's `mask_hash`, roll nosql's own SHA-3): aws-lc-rs has no
+  SHA-512/224, and the SHA-3 is roll nosql's own.
+- **GitHub's Actions secrets** take only libsodium's sealed box (X25519, XSalsa20-Poly1305), which
+  the module doesn't have: a FIPS build refuses to set them.
 
 ## Model
 
@@ -1886,8 +1955,9 @@ URI.
     writer here never guesses at, or locks, a seed the services of another project check codes
     against.
   - Each code is accepted once: a code (or an older one) after one was accepted answers `false`.
-    A new seed (a new version of the key) starts afresh: the old seed's last code and lock don't
-    count against it.
+    A new seed (a different value) starts afresh: the old seed's last code and lock don't count
+    against it. A new comment, tag or expiry is the same seed, so it keeps both; a check that
+    finds the seed set again while it ran answers 409 `stale`.
   - Five wrong codes in 15 minutes lock the seed until that window ends (429 `rate_limited`, a right
     code too), counted per seed in the database every node shares (`totp_checks`), so asking another
     node gives no more guesses. A lock is checked before the seed is opened.
@@ -2106,6 +2176,10 @@ claim rule pins `ref`, `job_workflow_ref`, `workflow_ref` or `environment` (GitL
 `ref_protected` or `environment`) without one, so a job on any branch anyone who may push there
 makes logs in; one wider than a repository is `identity_refused` and doesn't log in; logins still
 work; `key` is its id, `environment` and `path` empty, the detail the claims to pin),
+`ca_public_domain` (a warning: a private TLS CA made before CAs refused a top-level or public
+domain, whose domains name one, `com`, `github.io` or a single label such as `internal`; it keeps
+signing; `key` is its name, `environment` and `path` empty, the detail the domains; make a CA for a
+domain of your own and move to it),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -2231,10 +2305,13 @@ project.
   says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
   `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
   A key the target lacks is what promoting is for, so its name never does. Each row's
-  `source_stamp` is the source key as the plan saw it (a digest of its version, comment, tags, link
-  and expiry; never of a value). The apply sends the reviewed keys back as `expect: {KEY: stamp}`,
-  and then copies exactly what was reviewed: a source key written since (by a person, a rotation
-  or a sync), gone, or another that now differs is 409 `stale` naming them, and nothing moves.
+  `source_stamp` is the key as the plan saw it in both places (a digest of the source's version,
+  comment, tags, link and expiry and of the target's own version; never of a value). The apply
+  sends the reviewed keys back as `expect: {KEY: stamp}`, and then copies exactly what was
+  reviewed over exactly what was shown: a source key written since (by a person, a rotation or a
+  sync), gone, or another that now differs, or a target key written since, is 409 `stale` naming
+  them, and nothing moves. The target is checked again in the write that applies (or in the one
+  that opens the change request).
   Without `expect` the apply copies what the source holds when it runs. Doppler and Infisical
   don't copy across environments blind either: Doppler's change requests show "the sets of secret
   changes presented in a diff format" before anything merges
@@ -9518,7 +9595,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?, expect?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written; with `expect` (each reviewed key's `source_stamp`, by key), 409 `stale` (naming the keys) when the source moved since the plan |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?, expect?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written; with `expect` (each reviewed key's `source_stamp`, by key), 409 `stale` (naming the keys) when the source or the target moved since the plan |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
@@ -9790,7 +9867,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
@@ -9813,7 +9890,7 @@ type Compare = { from: string; to: string; path: string; rows: { key: string; st
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; may_review: boolean /* the caller may approve or reject it now, on their standing role */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
-type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */; source_stamp: string /* the source key as the plan saw it: back in `expect` */ })[] }; // POST …/promote with dry_run
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */; source_stamp: string /* the key as the plan saw it in the source and the target: back in `expect` */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

@@ -29,7 +29,7 @@ use anyhow::{Context, anyhow};
 use clap::{Parser, ValueEnum};
 use pg_storage::{Objects, StorageConfig};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::net::SocketAddr;

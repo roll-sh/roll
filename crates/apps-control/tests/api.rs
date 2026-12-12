@@ -33,6 +33,8 @@ struct FakeCode {
     statuses: Mutex<Vec<(String, String, String)>>,
     /// What a commit's checks say (CI).
     ci: Mutex<Option<apps_control::integrations::Ci>>,
+    /// What outside CI's commit statuses alone say (a landing off the default branch).
+    outside: Mutex<Option<apps_control::integrations::Ci>>,
     /// `acme/site`'s gitlinks: a path and the commit it pins.
     links: Mutex<BTreeMap<String, String>>,
     /// Its other repos: whether each is public, and its files.
@@ -46,6 +48,10 @@ type OtherRepo = (bool, BTreeMap<String, String>);
 
 impl FakeCode {
     fn push(&self, sha: &str, message: &str, files: &[(&str, &str)]) {
+        self.push_on("main", sha, message, files);
+    }
+
+    fn push_on(&self, branch: &str, sha: &str, message: &str, files: &[(&str, &str)]) {
         self.pushed.lock().insert(sha.to_string(), files.iter().map(|(k, _)| k.to_string()).collect());
         for (k, v) in files {
             self.files.lock().insert(k.to_string(), v.to_string());
@@ -53,7 +59,7 @@ impl FakeCode {
         *self.head.lock() = (sha.to_string(), message.to_string());
         let mut l = self.landings.lock();
         let seq = l.len() as i64 + 1;
-        l.push(Landing { seq, repo: "acme/site".into(), branch: "main".into(), revision: Revision { sha: sha.into(), message: message.into() }, author: Some("Ada Lovelace".into()) });
+        l.push(Landing { seq, repo: "acme/site".into(), branch: branch.into(), revision: Revision { sha: sha.into(), message: message.into() }, author: Some("Ada Lovelace".into()) });
     }
 }
 
@@ -133,6 +139,9 @@ impl Sources for FakeCode {
     }
     async fn ci(&self, _repo: &str, _sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
         Ok(self.ci.lock().clone().unwrap_or(apps_control::integrations::Ci::None))
+    }
+    async fn statuses(&self, _repo: &str, _sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
+        Ok(self.outside.lock().clone().unwrap_or(apps_control::integrations::Ci::None))
     }
     async fn touches(&self, _repo: &str, _from: &str, to: &str, patterns: &[String]) -> anyhow::Result<bool> {
         let changed = self.pushed.lock().get(to).cloned().unwrap_or_default();
@@ -2428,7 +2437,7 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
     assert_eq!(body["cookie"], "theme=dark", "the app never sees the token");
     // An automation's bypass (CI's end-to-end tests): its header lets a request in, no cookie.
     let bypass = "ci-bypass-secret-0123456789";
-    let sha = { use sha2::Digest; sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let sha = { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let (st, _) = call(&w.api, "PUT", &base, Some(json!({"access": {"token": token, "bypass_sha256": sha}}))).await;
     assert_eq!(st, StatusCode::OK);
     let with = |v: &str| {
@@ -2444,7 +2453,7 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
     // only: its exact path with its token, any method, no cookie, the token out of the query the
     // app sees.
     let hook = "whsec-preview-0123456789";
-    let hsha = { use sha2::Digest; sha2::Sha256::digest(hook.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let hsha = { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(hook.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let webhooks = |path: &str| json!({"ephemeral": true, "access": {"token": token, "webhooks": [{"path": path, "token_sha256": hsha}]}});
     assert_eq!(call(&w.api, "PUT", &base, Some(webhooks("/hooks/stripe"))).await.0, StatusCode::BAD_REQUEST, "a pv- environment's only");
     let pv = format!("/v1/apps/services/{id}/environments/pv-7");
@@ -2532,7 +2541,8 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
 
 /// A preview's data reset (roll previews' reset, `POST …/data/reset`): each template preview it
 /// links emptied (a fresh volume, new passwords) and its seed due again, run by the next deploy
-/// once the database is back up; safe twice, a 200 with nothing to empty, a preview's only.
+/// once the database is back up; safe twice (a second reset before anything deployed empties it
+/// once), a seed under way cancelled (its job stopped), a 200 with nothing to empty, a preview's only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_previews_data_reset_empties_its_template_previews() {
     let w = world_full(|cfg| cfg.template_previews = 4, true, |_| {}).await;
@@ -2564,10 +2574,24 @@ async fn a_previews_data_reset_empties_its_template_previews() {
     assert!(w.fake.volume(&volume).is_none_or(|v| v != b"the seed's rows"), "emptied");
     let after = password().await;
     assert!(after.is_string() && after != before, "new passwords: {after}");
-    // Safe twice.
+    // Safe twice: before anything deployed (roll previews resets each service that links it) it's
+    // emptied once.
     let (st, r) = call(&w.api, "POST", &reset, None).await;
-    assert_eq!((st, &r["seed"]), (StatusCode::OK, &json!("due")), "{r}");
-    // The next deploy runs the seed again.
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert_eq!(password().await, after, "made again once");
+    // A reset while the seed runs cancels it (its job stopped), and resets all the same.
+    let app_path = format!("/v1/apps/services/{app_id}");
+    assert!(call(&w.api, "PATCH", &app_path, Some(json!({"run": {"preview_seed": "sleep 3600"}}))).await.0.is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &app_id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+    let running = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "running").await;
+    let job = running["preview_seed"]["job"].as_str().unwrap().to_string();
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert_ne!(password().await, after, "a deploy took its passwords: emptied again");
+    get_until(&w.api, &format!("{pv}/jobs/{job}"), |j| j["status"] == "canceled").await;
+    // The next deploy runs the seed again, once.
+    assert!(call(&w.api, "PATCH", &app_path, Some(json!({"run": {"preview_seed": "exit 0"}}))).await.0.is_success());
     deploy().await;
     assert_eq!(w.fake.commands_made.lock().iter().filter(|(c, ..)| c == "exit 0").count(), 2);
     // Nothing to empty: a 200 all the same; a lasting environment's data isn't a preview's.
@@ -2887,6 +2911,67 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(call(&w.api, "GET", &pv(&id, "pv-5"), None).await.0, StatusCode::NOT_FOUND, "the seeded preview went with the restore");
     assert!(w.fake.volume(&apps_control::volume_name(&id, "pv-5")).is_none_or(|v| v != b"production's rows"), "production's rows went");
+}
+
+/// Preview databases across every project are held to the node's cap
+/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`), counting what holds a volume (a deleted template service's
+/// too): past it a preview comes up without the database, as with `ROLL_APPS_TEMPLATE_PREVIEWS=0`
+/// (its `pv-` environment made, a deploy into it `inactive` saying why, the linking service without
+/// the link's variables), and `GET /v1/apps/health` counts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_database_past_the_nodes_cap_comes_up_without_it() {
+    let w = world_with(|cfg| cfg.template_previews_node = 2).await;
+    let other = w.ws.create("", "beta", "", None).unwrap().id;
+    // roll previews (the operator, in process) makes each template's `pv-<id>` environment.
+    let operator = |path: String| {
+        let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(json!({"ephemeral": true}).to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let pv = |svc: &str, env: &str| format!("/v1/apps/services/{svc}/environments/{env}");
+    let mut dbs = Vec::new();
+    for project in [&w.project, &other] {
+        let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "db", "template": "mysql" }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{db}");
+        dbs.push(db["id"].as_str().unwrap().to_string());
+    }
+    // One in each project: both under the project's cap (5), and the node's two.
+    for id in &dbs {
+        let (st, e) = operator(pv(id, "pv-1")).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+    }
+    // A deleted template service's previews keep their volumes (48 hours): still counted.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{}", dbs[0]), None).await.0, StatusCode::NO_CONTENT);
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"], json!({"open": 2, "cap": 2}), "{h}");
+    // Past the cap, another project's preview comes up all the same, without its database.
+    let app = json!({ "project": other, "name": "blog", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} });
+    let (st, app) = call(&w.api, "POST", "/v1/apps/services", Some(app)).await;
+    assert_eq!(st, StatusCode::CREATED, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{}", dbs[1]), Some(json!({}))).await;
+    for svc in [&dbs[1], &app_id] {
+        let (st, e) = operator(pv(svc, "pv-2")).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (st, d) = call(&w.api, "POST", &format!("{}/deploys", pv(svc, "pv-2")), Some(json!({}))).await;
+        assert!(st.is_success(), "{d}");
+        let d = settled(&w, svc, "pv-2", d["id"].as_str().unwrap()).await;
+        if *svc == dbs[1] {
+            assert_eq!(d["status"], "inactive", "{d}");
+            assert!(d["message"].as_str().is_some_and(|m| m.contains("at their cap")), "{d}");
+        } else {
+            assert_eq!(d["status"], "active", "{d}");
+        }
+    }
+    let (_, v) = call(&w.api, "GET", &format!("{}/variables/values", pv(&app_id, "pv-2")), None).await;
+    assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"]["open"], 2, "a left-out one holds nothing: {h}");
 }
 
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
@@ -3604,6 +3689,20 @@ async fn deploys_report_on_their_commit_and_can_wait_for_ci() {
     let (_, log) = (0, get_until(&w.api, &format!("{base}/logs"), |l| l.to_string().contains("its check ci/test failed")).await);
     assert!(log.to_string().contains("d2d2d2d2d2d2"));
     assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["revision"], "c1c1c1c1c1c1");
+    // An environment on another branch: roll CI's post-merge run checks only main's landings, so
+    // outside CI's statuses alone decide a landing there (roll CI's verdict, pending, never comes).
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    let (_, env) = call(&w.api, "PUT", &staging, Some(json!({"branch": "staging", "wait_for_ci": true}))).await;
+    assert_eq!((&env["branch"], &env["wait_for_ci"]), (&json!("staging"), &json!(true)), "{env}");
+    *w.code.ci.lock() = Some(Ci::Pending);
+    *w.code.outside.lock() = Some(Ci::Pending);
+    w.code.push_on("staging", "e3e3e3e3e3e3", "on staging", &[("server.js", "v4")]);
+    get_until(&w.api, &staging, |e| e["waiting_for_ci"] == "e3e3e3e3e3e3").await;
+    *w.code.outside.lock() = Some(Ci::Passed);
+    let env = get_until(&w.api, &staging, |e| e["waiting_for_ci"].is_null() && e["active"]["revision"] == "e3e3e3e3e3e3").await;
+    assert_eq!(env["active"]["revision"], "e3e3e3e3e3e3");
+    let (_, log) = call(&w.api, "GET", &format!("{staging}/logs"), None).await;
+    assert!(log.to_string().contains("roll CI checks only main's landings"), "{log}");
 }
 
 /// A volume is backed up to object storage and restored from it, the environment asleep
@@ -4353,7 +4452,7 @@ async fn a_password_lets_visitors_in() {
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"access": {"password": "short"}}))).await.0, StatusCode::BAD_REQUEST);
     let (st, env) = call(&w.api, "PUT", &base, Some(json!({"access": {"password": "correct horse"}}))).await;
     assert_eq!((st, env["private"].as_bool(), env["password"].as_bool()), (StatusCode::OK, Some(true), Some(true)), "{env}");
-    assert!(!env.to_string().contains("argon2"), "never returned: {env}");
+    assert!(!env.to_string().contains("argon2") && !env.to_string().contains("pbkdf2"), "never returned: {env}");
     let h = host(&env["url"]);
     let send = |method: &'static str, path: &'static str, cookie: Option<String>, body: Option<String>, ip: &'static str| {
         let mut r = Request::builder().method(method).uri(path).header("host", h.clone());
@@ -4661,7 +4760,7 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!(as_person("POST", format!("{envs}/pv-someone/deploys"), json!({})).await, StatusCode::NOT_FOUND);
     let pv = format!("/v1/apps/services/{}/environments/pv-1", svc["id"].as_str().unwrap());
     let bypass = "ci-bypass-secret-0123456789";
-    let sha = { use sha2::Digest; sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let sha = { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(bypass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let (_, e) = call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true, "access": {"signed_in": false, "token": "visitor-token-0123456789abc", "bypass_sha256": sha}}))).await;
     let h = host(&e["url"]);
     let send = |name: &str, secret: Option<&str>, body: Vec<u8>| {
@@ -4790,7 +4889,7 @@ async fn a_private_previews_services_reach_each_other() {
         }
     }
     w.apps.set_visitor_sign_in(Arc::new(Start));
-    let sha = |v: &str| { use sha2::Digest; sha2::Sha256::digest(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let sha = |v: &str| { use roll_crypto::sha2::Digest; roll_crypto::sha2::Sha256::digest(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
     let (token, key) = ("visitor-token-0123456789abc", "rpk_0123456789abcdef0123");
     let as_operator = |path: String, body: Value, person: bool| {
         let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
@@ -5122,7 +5221,7 @@ async fn a_domains_records_are_written_with_the_customers_token() {
 /// deleted when the CNAME then fails. Every call that reached a provider is in the audit trail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     struct Keys;
     #[async_trait]
     impl apps_control::integrations::SecretSource for Keys {
@@ -6282,7 +6381,7 @@ async fn sse_chunk(body: &mut Body) -> String {
 /// with the `audit` source the audit trail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_log_drain_gets_the_runtime_output_signed() {
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let w = world().await;
     let got: Arc<parking_lot::Mutex<Vec<(axum::http::HeaderMap, bytes::Bytes)>>> = Default::default();
     let vendor: Arc<parking_lot::Mutex<Vec<(axum::http::HeaderMap, bytes::Bytes)>>> = Default::default();
@@ -6343,7 +6442,7 @@ async fn a_log_drain_gets_the_runtime_output_signed() {
     let line = lines.iter().find(|l| l["text"].as_str().is_some_and(|t| t.contains("listening on"))).unwrap_or_else(|| panic!("{lines:?}"));
     assert_eq!((line["service_name"].as_str(), line["environment"].as_str()), (Some("api"), Some("production")));
     let (h, b) = got.lock()[0].clone();
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(h["x-roll-timestamp"].as_bytes());
     mac.update(b".");
     mac.update(&b);
@@ -7331,7 +7430,7 @@ async fn on_call_targets_open_and_close_incidents() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_deploy_is_sent_to_the_projects_targets_signed_and_retried() {
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let w = world().await;
     // A receiver that answers 200, and one that keeps failing.
     let got: Arc<parking_lot::Mutex<Vec<(axum::http::HeaderMap, Value)>>> = Default::default();
@@ -7412,7 +7511,7 @@ async fn a_failed_deploy_is_sent_to_the_projects_targets_signed_and_retried() {
     assert!(body["text"].as_str().unwrap().contains("health check"), "{body}");
     // Signed: HMAC-SHA256 of "<timestamp>.<body>" with the target's secret.
     let raw = serde_json::to_vec(&body).unwrap();
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(h["x-roll-timestamp"].as_bytes());
     mac.update(b".");
     mac.update(&raw);
@@ -7809,7 +7908,8 @@ async fn a_deployment_without_traffic_answers_on_its_own_url_until_put_live() {
 }
 
 /// A named view (roll previews' flows runs on a copy of a preview's data): the active deployment's
-/// image again on the given values, reached only at its own URL, shut in on an open environment
+/// image again on the given values, reached only at its own URL, shut in on a network of its own
+/// under none of the service's names (beside a preview with `egress: roll`)
 /// and without the preview's key; the operator's alone; the same name and body answer it again,
 /// another body is a 409; gone after DELETE (a second DELETE too) and with its environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7842,7 +7942,8 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
             panic!("{name} never started")
         }
     };
-    let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true}))).await;
+    // A preview with `egress: roll`: its services share a closed network, under their names.
+    let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "egress": {"mode": "roll"}}))).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let vars = json!({"set": {"DATABASE_URL": "postgres://preview", "ROLL_PREVIEW_KEY": "pk", "FAKE_ECHO": "DATABASE_URL,ROLL_PREVIEW_KEY"}});
     assert!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(vars)).await.0.is_success());
@@ -7864,8 +7965,13 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     let own = w.apps.store.view(&id, "pv-abc", "flows-1").unwrap().unwrap().deployment;
     let (name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, s)| *dep == own && *s == FakeState::Running).expect("the view's instance");
     let spec = w.fake.spec(&name).unwrap();
-    let closed = apps_control::closed_network_name(&w.project, "pv-abc");
-    assert_eq!((spec.closed, spec.network.as_deref()), (true, Some(closed.as_str())), "shut in, though the environment's egress is open");
+    // On a network of its own, under none of the service's names: no live service of the
+    // preview answers its calls or sends it theirs.
+    let (closed, own_net) = (apps_control::closed_network_name(&w.project, "pv-abc"), apps_control::view_network_name(&own));
+    assert_eq!((spec.closed, spec.network.as_deref(), spec.aliases.len()), (true, Some(own_net.as_str()), 0), "shut in on its own network");
+    let (live_name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, _)| *dep == d["id"]).expect("the live instance");
+    let live_spec = w.fake.spec(&live_name).unwrap();
+    assert_eq!((live_spec.network.as_deref(), live_spec.aliases.first().map(String::as_str)), (Some(closed.as_str()), Some("web")));
     assert!(!spec.vars.iter().any(|(k, _)| k == "ROLL_PREVIEW_KEY" || k == "HTTPS_PROXY"), "{:?}", spec.vars);
     // No traffic: the environment still serves its own deployment on its own values.
     let (_, live) = visit(&w, &h, "/").await;
@@ -7883,6 +7989,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     assert_eq!(visit(&w, &host(&v["url"]), "/").await.0, StatusCode::NOT_FOUND);
     assert!(!w.fake.instances(&id).iter().any(|(_, dep, s)| *dep == own && *s == FakeState::Running), "its instance stopped");
     assert_eq!(w.apps.store.deploy_overrides(&own).unwrap(), None, "its values went with it");
+    assert!(!w.fake.networks().contains(&own_net), "its network went with it");
     assert_eq!(operator("DELETE", &view, None).await.0, StatusCode::NO_CONTENT);
     // And with its environment.
     assert_eq!(operator("PUT", &format!("{base}/views/flows-2"), Some(body)).await.0, StatusCode::CREATED);
@@ -7890,6 +7997,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     let second = w.apps.store.view(&id, "pv-abc", "flows-2").unwrap().unwrap().deployment;
     assert!(call(&w.api, "DELETE", &base, None).await.0.is_success());
     assert_eq!((w.apps.store.view_of(&second).unwrap(), w.apps.store.deploy_overrides(&second).unwrap()), (None, None));
+    assert!(!w.fake.networks().contains(&apps_control::view_network_name(&second)));
 }
 
 /// An h2c app (a gRPC server) is spoken HTTP/2 to, with `te: trailers`, and its trailers reach
@@ -10571,8 +10679,8 @@ async fn firewall_rules_decide_in_order() {
     let html = String::from_utf8(page.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     let seed = html.split("const seed=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| panic!("{html}")).to_string();
     assert!(html.contains("\"/shop?x=1\""), "it goes back where it was asked: {html}");
-    use sha2::Digest;
-    let ok = |n: &u64| sha2::Sha256::digest(format!("{seed}:{n}").as_bytes()).iter().take(3).fold((0u32, true), |(z, go), b| if !go { (z, false) } else if *b == 0 { (z + 8, true) } else { (z + b.leading_zeros(), false) }).0 >= apps_control::challenge::BITS;
+    use roll_crypto::sha2::Digest;
+    let ok = |n: &u64| roll_crypto::sha2::Sha256::digest(format!("{seed}:{n}").as_bytes()).iter().take(3).fold((0u32, true), |(z, go), b| if !go { (z, false) } else if *b == 0 { (z + 8, true) } else { (z + b.leading_zeros(), false) }).0 >= apps_control::challenge::BITS;
     let nonce = (0u64..).find(ok).unwrap();
     let answer = |nonce: u64| Request::builder().method("POST").uri(apps_control::challenge::PATH).header("host", h.as_str()).header("content-type", "application/x-www-form-urlencoded").body(Body::from(format!("seed={seed}&nonce={nonce}"))).unwrap();
     assert_eq!(w.public.clone().oneshot(answer(nonce + 1)).await.unwrap().status(), StatusCode::FORBIDDEN, "a wrong answer");
@@ -11665,10 +11773,10 @@ async fn a_trees_edge_settings_only_tighten_its_environment() {
 /// pointer's sha256 and size, and built in the pointer's place; without it, the pointer stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_git_url_services_lfs_objects_are_built_in_place() {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let w = world().await;
     let asset = "binary model weights";
-    let oid = hex::encode(sha2::Sha256::digest(asset.as_bytes()));
+    let oid = hex::encode(roll_crypto::sha2::Sha256::digest(asset.as_bytes()));
     let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", asset.len());
     let git = Arc::new(GitHost::default());
     git.commit(&[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "x"), ("model.bin", &pointer)]);
@@ -13453,13 +13561,13 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         type Error = Unsigned;
         async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, mut data: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
             use russh::keys::signature::Signer as _;
-            use sha2::Digest as _;
+            use roll_crypto::sha2::Digest as _;
             let string = |out: &mut Vec<u8>, b: &[u8]| {
                 out.extend_from_slice(&(b.len() as u32).to_be_bytes());
                 out.extend_from_slice(b);
             };
             let trailer = [[self.1].as_slice(), &7u32.to_be_bytes()].concat();
-            let signed = [sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &sha2::Sha256::digest(&data)].concat();
+            let signed = [roll_crypto::sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &roll_crypto::sha2::Sha256::digest(&data)].concat();
             let sig: russh::keys::ssh_key::Signature = self.0.try_sign(&signed).map_err(|_| Unsigned)?;
             let mut blob = Vec::new();
             string(&mut blob, b"sk-ssh-ed25519@openssh.com");
@@ -13988,4 +14096,47 @@ async fn an_image_in_rolls_registry_pulls_pinned_with_a_minted_login() {
     let (_, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await;
     let d = settled(&w, &sid, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(d["status"], "failed", "{d}");
+}
+
+/// The `mcp` environment (docs/apps/README.md, "The mcp environment"): only roll's MCP gateway
+/// makes an `mcp-` service or changes it, and the operator can't either. Reads stay open, and so
+/// does removing the service. Only `mcp-` services run in `mcp`, and they run nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_mcp_gateway_changes_the_mcp_environment() {
+    let w = world().await;
+    let gateway = |method: &str, path: String, body: Value| {
+        let req = Request::builder().method(method).uri(path).header("content-type", "application/json").extension(apps_control::mcp_env::Gateway).body(Body::from(body.to_string())).unwrap();
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let new = json!({ "project": w.project, "name": "mcp-tracker", "source": { "kind": "upload" } });
+    let (s, out) = call(&w.api, "POST", "/v1/apps/services", Some(new.clone())).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("PATCH /v1/mcp/upstreams/{id}"), "{out}");
+    let (s, svc) = gateway("POST", "/v1/apps/services".into(), new).await;
+    assert_eq!(s, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/mcp");
+    assert_eq!(gateway("PUT", env.clone(), json!({})).await.0, StatusCode::OK);
+    let vars = json!({ "set": { "TOKEN": "t0ken" }, "seal": ["TOKEN"] });
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(gateway("PATCH", format!("{env}/variables"), vars).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "GET", &format!("{env}/variables"), None).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "GET", &format!("{env}/variables/values"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "run": { "max_instances": 3 } }))).await.0, StatusCode::FORBIDDEN);
+    // It runs nowhere else, even deployed by the gateway.
+    let (s, out) = gateway("POST", format!("/v1/apps/services/{id}/environments/production/deploys"), json!({})).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("runs only in its mcp environment"), "{out}");
+    // No other service runs in mcp, or is renamed into an mcp- one.
+    let (_, web) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": { "kind": "upload" } }))).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    let (s, out) = gateway("PUT", format!("/v1/apps/services/{web}/environments/mcp"), json!({})).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("only a stdio MCP server's service"), "{out}");
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{web}"), Some(json!({ "name": "mcp-web" }))).await.0, StatusCode::FORBIDDEN);
+    // Removing it stays open.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
 }

@@ -817,7 +817,7 @@ pub struct ItemCuration {
 
 /// The hash of a prompt's or a resource's definition, as [`definition_hash`] is a tool's.
 pub fn item_hash(kind: ItemKind, definition: &Value) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let mut text = format!("{}\0", kind.as_str());
     for k in kind.hashed() {
         text.push_str(k);
@@ -825,7 +825,7 @@ pub fn item_hash(kind: ItemKind, definition: &Value) -> String {
         canonical(definition.get(*k).unwrap_or(&Value::Null), &mut text);
         text.push('\0');
     }
-    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    hex::encode(roll_crypto::sha2::Sha256::digest(text.as_bytes()))
 }
 
 /// Why a prompt or a resource an upstream lists can't be pinned, if it can't: its name is what a
@@ -1061,7 +1061,7 @@ const HASHED: [&str; 6] = ["name", "title", "description", "inputSchema", "outpu
 /// schemas and annotations, written with every object's keys in order (so the same definition
 /// hashes the same however the upstream orders it).
 pub fn definition_hash(definition: &Value) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let mut text = String::new();
     for k in HASHED {
         text.push_str(k);
@@ -1069,7 +1069,7 @@ pub fn definition_hash(definition: &Value) -> String {
         canonical(definition.get(k).unwrap_or(&Value::Null), &mut text);
         text.push('\0');
     }
-    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    hex::encode(roll_crypto::sha2::Sha256::digest(text.as_bytes()))
 }
 
 fn canonical(v: &Value, out: &mut String) {
@@ -1100,6 +1100,35 @@ fn canonical(v: &Value, out: &mut String) {
         }
         other => out.push_str(&other.to_string()),
     }
+}
+
+/// The alert an upstream found unlike its review raises (docs/mcp.md, "When a pin is held").
+pub const CHANGED_ALERT: &str = "upstream_changed";
+/// Where claims of what was alerted are kept (`settings`), by upstream: `<prefix><upstream>:…`.
+const CHANGE_CLAIM: &str = "mcp_upstream_change:";
+/// How many times an upstream was found unlike its review, on any node: what an open
+/// `subscriptions/listen` compares to tell its client `tools/list_changed`.
+const CHANGES: &str = "mcp_upstream_changes";
+/// Items one alert names at most (the rest are counted).
+const CHANGES_MAX: usize = 64;
+
+/// One item of an upstream as an `upstream_changed` alert and an `mcp.upstream.held` audit row
+/// name it: its kind and name, what happened, and the scan's finding kinds of what it lists now.
+/// Never a span of its text.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Change {
+    /// `tool`, `prompt` or `resource`.
+    pub kind: &'static str,
+    pub name: String,
+    /// `changed`, `gone` or `new` (held), or `shadowing` (another upstream's names, found when that
+    /// one was registered or reviewed: alerted, never held).
+    pub change: &'static str,
+    /// The scan's finding kinds, each once.
+    pub findings: Vec<&'static str>,
+    /// What it's alerted once for beside its kind and name: the pinned hash and the hash it lists
+    /// now (or a digest of its findings).
+    #[serde(skip)]
+    pub claim: String,
 }
 
 impl Access {
@@ -1360,6 +1389,13 @@ impl Access {
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
     }
 
+    /// [`Self::set_upstream_stdio`]'s `stdio`, only while it's still `from` (a change made
+    /// meanwhile wins): whether it was.
+    pub fn swap_upstream_stdio(&self, id: &str, from: &Value, to: &Value) -> Result<bool> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET stdio = ? WHERE id = ? AND stdio = ?", params![to.to_string(), id, from.to_string()])?))?;
+        Ok(n > 0)
+    }
+
     /// A stdio upstream's bridge's new bearer, sealed; the one it replaces is kept as the previous
     /// until the next.
     pub fn set_upstream_bridge(&self, id: &str, sealed: &str) -> Result<()> {
@@ -1389,6 +1425,9 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_down WHERE upstream_id = ?", [id])?;
             // What it recorded goes with it: nobody reads an upstream's records once it's gone.
             c.execute("DELETE FROM mcp_upstream_recordings WHERE upstream_id = ?", [id])?;
+            // And what was alerted about it: nothing is about it any more.
+            let claims = format!("{CHANGE_CLAIM}{id}:");
+            c.execute("DELETE FROM settings WHERE substr(key, 1, ?) = ?", params![claims.len() as i64, claims])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
         if n == 0 {
@@ -1740,6 +1779,150 @@ impl Access {
             rule: None,
             user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
         });
+    }
+
+    /// One row of the audit log for a stdio upstream's deployment (source `gateway`): `replaced`,
+    /// a message roll didn't send because what's live in its service (`deployment`) isn't a
+    /// deployment roll's gateway made; `redeployed`, the gateway deploying again on its own an
+    /// upstream registered before it kept its deployment (route `mcp.stdio.<what>`).
+    pub fn stdio_event(&self, what: &str, upstream: &str, service: &str, deployment: Option<&str>) {
+        let (decision, status) = if what == "replaced" { ("refused", 502) } else { (what, 202) };
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: None,
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: format!("mcp.stdio.{what}"),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(upstream.to_string()),
+            decision: decision.into(),
+            approval: None,
+            status,
+            args: Some(serde_json::json!({ "service": service, "deployment": deployment })),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            connection: None,
+            rule: None,
+            user: None,
+        });
+    }
+
+    /// What `up` lists found unlike its review (`changes`: changed, gone or new): each item alerted
+    /// once for what it is now ([`Change::claim`], claimed in the store, so no node alerts it
+    /// twice), as one `upstream_changed` alert and one `mcp.upstream.held` audit row, and counted
+    /// for open listens ([`Access::upstream_changes`]). The items alerted now.
+    pub fn upstream_held(&self, up: &Upstream, changes: &[Change]) -> Result<Vec<Change>> {
+        let claimed = self.claim_changes(up, changes, true)?;
+        if claimed.is_empty() {
+            return Ok(claimed);
+        }
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: None,
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: "mcp.upstream.held".into(),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(up.id.clone()),
+            decision: "held".into(),
+            approval: None,
+            status: 200,
+            args: Some(serde_json::json!({ "upstream": up.name, "items": claimed.iter().take(CHANGES_MAX).collect::<Vec<_>>(), "count": claimed.len() })),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            user: None,
+            connection: None,
+            rule: None,
+        });
+        self.changed_alert(up, &claimed, None);
+        Ok(claimed)
+    }
+
+    /// `up`'s pinned tools found naming `by`'s (`changes`, each `shadowing`) when `by` was
+    /// registered or reviewed: alerted once per tool and findings, never held (a well-chosen name
+    /// must not take another's tools offline). The items alerted now.
+    pub fn upstream_shadowed(&self, up: &Upstream, by: &Upstream, changes: &[Change]) -> Result<Vec<Change>> {
+        let claimed = self.claim_changes(up, changes, false)?;
+        if !claimed.is_empty() {
+            self.changed_alert(up, &claimed, Some(by));
+        }
+        Ok(claimed)
+    }
+
+    /// How many times any upstream was found unlike its review (0: never).
+    pub fn upstream_changes(&self) -> Result<i64> {
+        let v: Option<String> = self.store.db.read(|c| c.query_row("SELECT value FROM settings WHERE key = ?", [CHANGES], |r| r.get(0)).optional())?;
+        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Claim each of `changes` not alerted before, in one write; `count`: one more change for
+    /// open listens when any was.
+    fn claim_changes(&self, up: &Upstream, changes: &[Change], count: bool) -> Result<Vec<Change>> {
+        let key = |ch: &Change| format!("{CHANGE_CLAIM}{}:{}:{}:{}:{}", up.id, ch.kind, ch.change, ch.name, ch.claim);
+        // Read first: a listing read again finds what it found last time, already told.
+        let fresh: Vec<&Change> = self.store.db.read(|c| {
+            let mut out = Vec::new();
+            for ch in changes {
+                if c.query_row("SELECT 1 FROM settings WHERE key = ?", [key(ch)], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+                    out.push(ch);
+                }
+            }
+            Ok::<_, Error>(out)
+        })?;
+        if fresh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = code_sql::now_ms().to_string();
+        self.store.db.write(|c| {
+            let mut out = Vec::new();
+            for &ch in &fresh {
+                if c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![key(ch), now])? == 1 {
+                    out.push(ch.clone());
+                }
+            }
+            if count && !out.is_empty() {
+                let had: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?", [CHANGES], |r| r.get(0)).optional()?;
+                let next = had.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) + 1;
+                c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![CHANGES, next.to_string()])?;
+            }
+            Ok::<_, Error>(out)
+        })
+    }
+
+    /// One `upstream_changed` alert about `up`: on its project's admins' feeds (each theirs, the
+    /// operator's feed has every alert), or the operator's alone for one of the deployment's or
+    /// a project with none. `by`: the upstream whose names were found (shadowing).
+    fn changed_alert(&self, up: &Upstream, items: &[Change], by: Option<&Upstream>) {
+        let mut data = serde_json::json!({ "upstream": up.id, "server": up.name, "project": up.project, "items": items.iter().take(CHANGES_MAX).collect::<Vec<_>>(), "count": items.len() });
+        if let Some(by) = by {
+            data["by"] = serde_json::json!({ "upstream": by.id, "server": by.name });
+        }
+        let admins: Vec<String> = match (&up.project, self.workspace.get()) {
+            (Some(p), Some(ws)) => match ws.members(roll_workspace::Scope::All, p, false) {
+                Ok(members) => members.into_iter().filter(|m| !m.inactive && matches!(m.role, roll_auth::roles::Role::Admin | roll_auth::roles::Role::Owner)).map(|m| m.user).collect(),
+                Err(e) => {
+                    tracing::warn!(upstream = %up.id, error = %e, "reading a project's admins to alert");
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        };
+        if admins.is_empty() {
+            return self.alert(CHANGED_ALERT, data);
+        }
+        for admin in &admins {
+            self.alert_for(CHANGED_ALERT, data.clone(), Some(admin));
+        }
     }
 
     /// The tools pinned for an upstream, by id.

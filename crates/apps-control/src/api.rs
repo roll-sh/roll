@@ -206,7 +206,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/domains"), get(domains).post(add_domain))
         .route(&format!("{env}/domains/{{host}}/verify"), post(verify_domain))
         .route(&format!("{env}/domains/{{host}}"), axum::routing::delete(delete_domain).patch(patch_domain))
-        .route_layer(axum::middleware::from_fn_with_state(apps.clone(), on_owner));
+        .route_layer(axum::middleware::from_fn_with_state(apps.clone(), on_owner))
+        // Before the owner: the gateway's mark is the node that took the request's to see.
+        .route_layer(axum::middleware::from_fn_with_state(apps.clone(), crate::mcp_env::guard));
     let transfer_routes = Router::new()
         .route("/v1/apps/transfers/{tid}/accept", post(accept_transfer))
         .route("/v1/apps/transfers/{tid}/cancel", post(cancel_transfer))
@@ -646,6 +648,7 @@ async fn project_services(State(apps): S, Path(project): Path<String>) -> R {
 
 async fn create_service(State(apps): S, ext: Extensions, b: Bytes) -> R {
     let b = body(&b)?;
+    crate::mcp_env::may_make(&ext, b["name"].as_str().unwrap_or_default())?;
     let values: Vec<&str> = b["variables"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).collect();
     if let (Some(project), Some(name)) = (b["project"].as_str(), b["name"].as_str())
         && values.iter().any(|v| v.contains("${{"))
@@ -664,6 +667,7 @@ async fn create_project_service(State(apps): S, Path(project): Path<String>, ext
     {
         return Err(Error::BadRequest("project in the body isn't the path's".into()));
     }
+    crate::mcp_env::may_make(&ext, v["name"].as_str().unwrap_or_default())?;
     let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy);
     v["project"] = Value::String(project);
     let s = apps.create_service(v, actor(&ext), Some(asker(&ext)), deploys).await?;
@@ -675,7 +679,9 @@ async fn get_service(State(apps): S, Path(id): Path<String>) -> R {
 }
 
 async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let s = apps.patch_service(&id, body(&b)?, actor(&ext)).await?;
+    let b = body(&b)?;
+    crate::mcp_env::may_make(&ext, b["name"].as_str().unwrap_or_default())?;
+    let s = apps.patch_service(&id, b, actor(&ext)).await?;
     apps.settings_changed();
     ok(s)
 }
@@ -2317,11 +2323,13 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
 /// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
 /// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
 /// many values were moved onto the current one so far. `views: true`: what this roll apps can do,
-/// for a client that checks before it asks (roll previews' flows).
+/// for a client that checks before it asks (roll previews' flows). `template_previews`: how many
+/// preview databases are open and this node's cap on them (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`).
 async fn health(State(apps): S) -> R {
     let r = apps.db(|s| s.resealed()).await?;
     let resealed = if r.all { json!("all") } else { json!(r.resealed) };
-    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true }))
+    let template_previews = apps.template_previews_health().await?;
+    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true, "template_previews": template_previews }))
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's

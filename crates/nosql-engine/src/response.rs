@@ -88,8 +88,7 @@ pub struct ResultMetadata {
 impl ResultMetadata {
     /// The result metadata id (v5): an MD5 over the column specs.
     pub fn id(&self) -> [u8; 16] {
-        use md5::{Digest, Md5};
-        let mut h = Md5::new();
+        let mut h = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::Cql);
         for c in &self.columns {
             h.update(c.keyspace.as_bytes());
             h.update([0]);

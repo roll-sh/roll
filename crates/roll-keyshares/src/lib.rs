@@ -27,7 +27,7 @@
 //! rather than taken from a crate: the workspace has no audited Shamir crate, and the maintained
 //! ones bring their own share encodings without set ids or checks.
 
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// What every share starts with.
@@ -121,8 +121,8 @@ fn key_check(set: &[u8; 8], key: &[u8]) -> [u8; CHECK_LEN] {
 /// Split `key` into `shares` shares, any `threshold` of which give it back.
 pub fn split(key: &[u8], shares: usize, threshold: usize) -> Result<Vec<String>, KeyShareError> {
     let mut set = [0u8; 8];
-    getrandom::fill(&mut set).expect("system randomness");
-    split_with(key, shares, threshold, set, |c| getrandom::fill(c).expect("system randomness"))
+    roll_crypto::random(&mut set);
+    split_with(key, shares, threshold, set, roll_crypto::random)
 }
 
 /// [`split`] with the set id and the coefficients' source given (the vectors below).

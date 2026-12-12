@@ -14,7 +14,7 @@
 //! is off (the key wasn't touched) is refused, as `ssh-keygen -Y verify` and sshd refuse it.
 
 use base64::Engine as _;
-use ring::signature as sig;
+use roll_crypto::ring::signature as sig;
 
 /// The namespace roll's challenges are signed in (`ssh-keygen -n roll-ssh-key`): a signature made
 /// for anything else (git commits, `file`) never proves a key here.
@@ -31,8 +31,8 @@ pub struct Digests {
 
 impl Digests {
     pub fn of(message: &[u8]) -> Digests {
-        use sha2::Digest as _;
-        Digests { sha256: sha2::Sha256::digest(message).into(), sha512: sha2::Sha512::digest(message).into() }
+        use roll_crypto::sha2::Digest as _;
+        Digests { sha256: roll_crypto::sha2::Sha256::digest(message).into(), sha512: roll_crypto::sha2::Sha512::digest(message).into() }
     }
 }
 
@@ -154,7 +154,7 @@ fn check(key: &[u8], signature: &[u8], data: &[u8]) -> Result<(), &'static str> 
 /// A hardware key's signature: `k` past its type (the key, then its application), `bytes` the
 /// signature proper, `flags_counter` the five bytes after it.
 fn check_sk(kind: &[u8], mut k: Reader<'_>, bytes: &[u8], flags_counter: &[u8], data: &[u8]) -> bool {
-    use sha2::Digest as _;
+    use roll_crypto::sha2::Digest as _;
     let ed = kind == SK_ED25519;
     let public = if ed { k.string().filter(|p| p.len() == 32) } else { k.string().filter(|c| *c == b"nistp256").and_then(|_| k.string()) };
     let (Some(public), Some(application)) = (public, k.string()) else { return false };
@@ -162,9 +162,9 @@ fn check_sk(kind: &[u8], mut k: Reader<'_>, bytes: &[u8], flags_counter: &[u8], 
         return false;
     }
     let mut signed = [0u8; 32 + 5 + 32];
-    signed[..32].copy_from_slice(&sha2::Sha256::digest(application));
+    signed[..32].copy_from_slice(&roll_crypto::sha2::Sha256::digest(application));
     signed[32..37].copy_from_slice(flags_counter);
-    signed[37..].copy_from_slice(&sha2::Sha256::digest(data));
+    signed[37..].copy_from_slice(&roll_crypto::sha2::Sha256::digest(data));
     if ed {
         return sig::UnparsedPublicKey::new(&sig::ED25519, public).verify(&signed, bytes).is_ok();
     }
@@ -256,7 +256,7 @@ mod tests {
 
     /// An SSHSIG blob made in-process with an Ed25519 key, over `message` in `namespace`.
     fn ed25519_sig(seed: u8, namespace: &str, hash: &str, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        use ring::signature::KeyPair as _;
+        use roll_crypto::ring::signature::KeyPair as _;
         let pair = sig::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
         let mut key = Vec::new();
         string(&mut key, b"ssh-ed25519");
@@ -359,19 +359,19 @@ mod tests {
     /// `pkcs8`) whose public key names `application`, signing as if its application were `signs_as`,
     /// with `flags` and counter 7, over `message` in roll's namespace.
     fn sk_sig(ed: bool, application: &str, signs_as: &str, flags: u8, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        use ring::signature::KeyPair as _;
-        use sha2::Digest as _;
-        let rng = ring::rand::SystemRandom::new();
+        use roll_crypto::ring::signature::KeyPair as _;
+        use roll_crypto::sha2::Digest as _;
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let mut key = Vec::new();
         let digest = Digests::of(message).sha512;
         let mut data = b"SSHSIG".to_vec();
         for part in [NAMESPACE.as_bytes(), b"", b"sha512", &digest] {
             string(&mut data, part);
         }
-        let mut signed = sha2::Sha256::digest(signs_as).to_vec();
+        let mut signed = roll_crypto::sha2::Sha256::digest(signs_as).to_vec();
         signed.push(flags);
         signed.extend_from_slice(&7u32.to_be_bytes());
-        signed.extend_from_slice(&sha2::Sha256::digest(&data));
+        signed.extend_from_slice(&roll_crypto::sha2::Sha256::digest(&data));
         let (kind, bytes): (&[u8], Vec<u8>) = if ed {
             let pair = sig::Ed25519KeyPair::from_seed_unchecked(&[3; 32]).unwrap();
             string(&mut key, SK_ED25519);

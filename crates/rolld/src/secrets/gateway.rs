@@ -777,23 +777,23 @@ mod tests {
     }
 
     /// A cluster's service-account issuer (ES256), its keys pinned on an identity as a cluster's are.
-    struct Issuer(ring::signature::EcdsaKeyPair);
+    struct Issuer(roll_crypto::ring::signature::EcdsaKeyPair);
 
     impl Issuer {
         fn new() -> Issuer {
-            use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-            let rng = ring::rand::SystemRandom::new();
+            use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+            let rng = roll_crypto::ring::rand::SystemRandom::new();
             let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
             Issuer(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap())
         }
         fn jwks(&self) -> Json {
-            use ring::signature::KeyPair;
+            use roll_crypto::ring::signature::KeyPair;
             let p = self.0.public_key().as_ref();
             json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "x": b64(&p[1..33]), "y": b64(&p[33..65]) }] })
         }
         fn sign(&self, claims: Json) -> String {
             let signed = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-            let sig = self.0.sign(&ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
+            let sig = self.0.sign(&roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
             format!("{signed}.{}", b64(sig.as_ref()))
         }
     }
@@ -1101,7 +1101,7 @@ mod tests {
         let url = format!("clickhouse://admin:pw@localhost:{ch}/");
         let (hub, g, u, c) = (nodes[o].hub.clone(), gw.clone(), url.clone(), ca.clone());
         tokio::task::spawn_blocking(move || hub.call(&g, Call::DbSetPassword { url: u, ca: Some(c), role: "app".into(), password: "Fake0password0for0test".into() })).await.unwrap().unwrap();
-        let hash: String = <sha2::Sha256 as sha2::Digest>::digest(b"Fake0password0for0test").iter().map(|b| format!("{b:02x}")).collect();
+        let hash: String = <roll_crypto::sha2::Sha256 as roll_crypto::sha2::Digest>::digest(b"Fake0password0for0test").iter().map(|b| format!("{b:02x}")).collect();
         let got = seen.lock().unwrap().join("\n");
         assert!(got.contains(&format!("admin: ALTER USER `app` IDENTIFIED WITH sha256_hash BY '{hash}'")) && !got.contains("Fake0password"), "{got}");
         assert!(lines.lock().unwrap().iter().any(|l| l.contains(&format!("open localhost:{ch}"))), "the gateway dialed ClickHouse");
@@ -1322,7 +1322,7 @@ mod tests {
         // Letters and digits (CQL's plain fallback takes nothing else), strong enough for OpenSearch.
         let pw = || {
             let mut b = [0u8; 18];
-            getrandom::fill(&mut b).unwrap();
+            roll_crypto::random(&mut b);
             b.iter().map(|x| format!("{x:02x}")).collect::<String>() + "Aa1"
         };
         for root in &roots {

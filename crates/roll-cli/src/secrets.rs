@@ -6456,7 +6456,7 @@ fn policy_value(p: &Value, n: Option<usize>) -> anyhow::Result<String> {
         let mut out = String::with_capacity(len);
         let mut buf = [0u8; 64];
         while out.len() < len {
-            getrandom::fill(&mut buf).expect("system randomness");
+            roll_crypto::random(&mut buf);
             for b in buf {
                 if (b as usize) < limit && out.len() < len {
                     out.push(alphabet[b as usize % alphabet.len()] as char);
@@ -6476,7 +6476,7 @@ fn random_value(n: usize) -> anyhow::Result<String> {
     let mut out = String::with_capacity(n);
     let mut buf = [0u8; 64];
     while out.len() < n {
-        getrandom::fill(&mut buf).expect("system randomness");
+        roll_crypto::random(&mut buf);
         for b in buf {
             if b < 248 && out.len() < n {
                 out.push(ALPHABET[(b % 62) as usize] as char);
@@ -7063,11 +7063,11 @@ async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyho
     let file = private_temp(&dir, &read.text)?;
     let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| (if cfg!(windows) { "notepad" } else { "vi" }).into());
     #[cfg(windows)]
-    let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.path().display())).status().with_context(|| format!("running {editor}"))?;
+    let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.display())).status().with_context(|| format!("running {editor}"))?;
     #[cfg(not(windows))]
-    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor}{} \"$1\"", editor_private_flags(&editor))).arg("sh").arg(file.path()).status().with_context(|| format!("running {editor}"))?;
+    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor}{} \"$1\"", editor_private_flags(&editor))).arg("sh").arg(&*file).status().with_context(|| format!("running {editor}"))?;
     anyhow::ensure!(status.success(), "{editor} exited with {status}: nothing applied");
-    let edited = std::fs::read_to_string(file.path())?;
+    let edited = std::fs::read_to_string(&file)?;
     drop(file);
     let ops = edit_ops(&read, &edited)?;
     if ops.is_empty() {
@@ -7189,8 +7189,9 @@ fn edit_ops(read: &EditRead, edited: &str) -> anyhow::Result<Vec<Value>> {
 
 /// A new temporary file in `dir` holding `text`, that only this user can open: 0600 on Unix, an
 /// access list of the user and the Administrators on Windows, set before its first byte (as
-/// [`write_private`]). Removed when it's dropped.
-fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+/// [`write_private`]). Answered closed, so the editor can open it (on Windows the handle that made
+/// it shares nothing), and removed when it's dropped.
+fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::TempPath> {
     use std::io::Write;
     let mut file = tempfile::Builder::new().prefix("roll-secrets-").suffix(".env").make_in(dir, |path| {
         let mut o = std::fs::OpenOptions::new();
@@ -7205,25 +7206,21 @@ fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::N
     crate::sys::acl::private(file.as_file()).context("making the temporary file private")?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
-    Ok(file)
+    Ok(file.into_temp_path())
 }
 
 /// A value encrypted for a share: (base64url(nonce ‖ ciphertext), base64url(key)). AES-256-GCM
 /// with `roll-share-v1` as associated data, the dashboard's share page's format.
 fn share_seal(value: &str) -> (String, String) {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
-    getrandom::fill(&mut key).expect("system randomness");
-    getrandom::fill(&mut nonce).expect("system randomness");
-    let ct = aes_gcm::Aes256Gcm::new_from_slice(&key).expect("32 bytes").encrypt(&nonce.into(), Payload { msg: value.as_bytes(), aad: b"roll-share-v1" }).expect("encrypt");
-    (B64.encode([&nonce[..], &ct].concat()), B64.encode(key))
+    let key = zeroize::Zeroizing::new(roll_crypto::random_array::<32>());
+    let sealed = roll_crypto::aead::Aes256Gcm::new(&key).seal(b"roll-share-v1", value.as_bytes());
+    (B64.encode(sealed), B64.encode(key.as_ref()))
 }
 
 /// `roll secrets open <link>`: one of the share's opens, decrypted here.
 async fn open_share(api: &Api, link: &str) -> anyhow::Result<()> {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     let (head, key) = link.trim().rsplit_once('#').context("a share's link ends with #<key>")?;
@@ -7232,10 +7229,10 @@ async fn open_share(api: &Api, link: &str) -> anyhow::Result<()> {
     let v = api.call(Method::POST, &format!("/v1/secrets/shares/{}/open", enc(id)), None).await?;
     let raw = B64.decode(s(&v["ciphertext"])).context("the share isn't base64url")?;
     anyhow::ensure!(raw.len() > 12, "the share is too short");
-    let plain = aes_gcm::Aes256Gcm::new_from_slice(&key)
+    let plain = roll_crypto::aead::Aes256Gcm::new_from_slice(&key)
         .expect("32 bytes")
-        .decrypt(raw[..12].into(), Payload { msg: &raw[12..], aad: b"roll-share-v1" })
-        .map_err(|_| anyhow::anyhow!("the link's key doesn't open this share"))?;
+        .open(b"roll-share-v1", &raw)
+        .ok_or_else(|| anyhow::anyhow!("the link's key doesn't open this share"))?;
     print!("{}", String::from_utf8_lossy(&plain));
     if !plain.ends_with(b"\n") {
         println!();

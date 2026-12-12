@@ -15,7 +15,7 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { Change, ReviewStatus } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows, type CheckRow } from "@/lib/ci";
-import { repoHead } from "@/lib/code-meta";
+import { excerpt, repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
@@ -38,7 +38,7 @@ export const Route = createFileRoute("/$owner/$repo/changes/$number")({
   },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
-    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`);
+    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`, { description: c && excerpt(c.body), card: `changes/${number}` });
   },
   component: ChangePage,
   pendingComponent: () => <TableSkeleton />,
@@ -79,8 +79,10 @@ function ChangeView() {
             opened {ago(c.created_at, now)}
             {c.revision > 1 && ` · revision ${c.revision}`}
           </span>
-          <span className="font-mono text-[11px] text-subtle">
-            {shortId(c.base)} → {shortId(c.head)}
+          {/* The branch it came from and where it lands (GitHub's), its changesets on hover; a change made
+              through the API has no branch, so its changesets. */}
+          <span className="font-mono text-[11px] text-subtle" title={`${shortId(c.base)} → ${shortId(c.head)}`}>
+            {c.branch ? `${c.branch} → ${repoRecord.default_branch}` : `${shortId(c.base)} → ${shortId(c.head)}`}
           </span>
           {changeOrigin(c) && <OriginLink origin={changeOrigin(c)!} className="text-[12px]" iconClassName="size-3" />}
         </div>

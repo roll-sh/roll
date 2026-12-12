@@ -4,7 +4,7 @@
 
 use super::Problem;
 use base64::Engine;
-use hmac::Mac as _;
+use roll_crypto::hmac::Mac as _;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -139,13 +139,13 @@ impl Jwk {
 
     /// RFC 7638: the key authorization's second half, and the key's identity on a CA.
     pub fn thumbprint(&self) -> String {
-        use sha2::Digest;
-        b64(&sha2::Sha256::digest(self.canonical().as_bytes()))
+        use roll_crypto::sha2::Digest;
+        b64(&roll_crypto::sha2::Sha256::digest(self.canonical().as_bytes()))
     }
 
     /// Check `sig` over `msg` with `alg`, which must suit the key.
     pub fn verify(&self, alg: &str, msg: &[u8], sig: &[u8]) -> Result<(), Problem> {
-        use ring::signature as rs;
+        use roll_crypto::ring::signature as rs;
         let ok = match (self, alg) {
             (Jwk::Ec { x, y }, "ES256") => {
                 let point = [&[4u8][..], x, y].concat();
@@ -173,15 +173,15 @@ impl Jwk {
 pub(crate) fn verify_mac(alg: &str, key: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Problem> {
     macro_rules! check {
         ($d:ty) => {{
-            let mut m = hmac::Hmac::<$d>::new_from_slice(key).expect("any key length");
+            let mut m = roll_crypto::hmac::Hmac::<$d>::new_from_slice(key).expect("any key length");
             m.update(msg);
             m.verify_slice(sig).is_ok()
         }};
     }
     let ok = match alg {
-        "HS256" => check!(sha2::Sha256),
-        "HS384" => check!(sha2::Sha384),
-        "HS512" => check!(sha2::Sha512),
+        "HS256" => check!(roll_crypto::sha2::Sha256),
+        "HS384" => check!(roll_crypto::sha2::Sha384),
+        "HS512" => check!(roll_crypto::sha2::Sha512),
         _ => return Err(Problem::new("badSignatureAlgorithm", 400, "an external account binding is signed with HS256, HS384 or HS512")),
     };
     if ok { Ok(()) } else { Err(Problem::unauthorized("the external account binding's MAC doesn't verify")) }
@@ -192,7 +192,7 @@ pub(crate) fn verify_mac(alg: &str, key: &[u8], msg: &[u8], sig: &[u8]) -> Resul
 pub(crate) fn new_nonce(key: &[u8], now_ms: i64) -> String {
     let mut raw = [0u8; 40];
     raw[..8].copy_from_slice(&now_ms.to_be_bytes());
-    getrandom::fill(&mut raw[8..24]).expect("system randomness");
+    roll_crypto::random(&mut raw[8..24]);
     let tag = nonce_tag(key, &raw[..24]);
     raw[24..].copy_from_slice(&tag);
     b64(&raw)
@@ -201,14 +201,14 @@ pub(crate) fn new_nonce(key: &[u8], now_ms: i64) -> String {
 /// When a nonce was made, if roll made it.
 pub(crate) fn nonce_time(key: &[u8], nonce: &str) -> Option<i64> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(nonce).ok().filter(|r| r.len() == 40)?;
-    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("any key length");
+    let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key).expect("any key length");
     m.update(&raw[..24]);
     m.verify_truncated_left(&raw[24..]).ok()?;
     Some(i64::from_be_bytes(raw[..8].try_into().ok()?))
 }
 
 fn nonce_tag(key: &[u8], msg: &[u8]) -> [u8; 16] {
-    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("any key length");
+    let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key).expect("any key length");
     m.update(msg);
     let full = m.finalize().into_bytes();
     let mut t = [0u8; 16];

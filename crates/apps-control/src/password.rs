@@ -1,12 +1,10 @@
 //! A password for an environment (Vercel's and Netlify's password protection; docs/apps/
-//! README.md, "A password for an environment"): `access: {password}` keeps its argon2id hash
-//! only, roll's own page asks a visitor for it in place of the 401, and the right one sets a
+//! README.md, "A password for an environment"): `access: {password}` keeps its hash only
+//! (`roll_crypto::password`: argon2id, PBKDF2-HMAC-SHA256 in a FIPS build), roll's own page asks a visitor for it in place of the 401, and the right one sets a
 //! host-only cookie signed for seven days (a changed password ends every session). Each client
 //! gets ten tries every ten minutes per environment. The token link and signing in stay ways in.
 
 use crate::Apps;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
@@ -20,26 +18,20 @@ const DAYS: i64 = 7;
 const TRIES: u32 = 10;
 const WINDOW_MS: i64 = 10 * 60 * 1000;
 
-fn hasher() -> Argon2<'static> {
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19_456, 2, 1, None).expect("valid argon2 parameters"))
-}
-
 pub async fn hash(password: &str) -> Result<String, String> {
     let pw = zeroize::Zeroizing::new(password.to_string());
-    tokio::task::spawn_blocking(move || {
-        let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(|e| format!("randomness: {e}"))?;
-        let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
-        hasher().hash_password(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || roll_crypto::password::hash(pw.as_bytes())).await.map_err(|e| e.to_string())?
+}
+
+/// Whether `password` is the one `hash` was made from, and whether to store a new hash.
+pub(crate) async fn check(password: &str, hash: &str) -> roll_crypto::password::Check {
+    let pw = zeroize::Zeroizing::new(password.to_string());
+    let hash = hash.to_string();
+    tokio::task::spawn_blocking(move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await.unwrap_or(roll_crypto::password::Check { matches: false, rehash: false })
 }
 
 pub(crate) async fn verify(password: &str, hash: &str) -> bool {
-    let pw = zeroize::Zeroizing::new(password.to_string());
-    let hash = hash.to_string();
-    tokio::task::spawn_blocking(move || PasswordHash::new(&hash).is_ok_and(|h| hasher().verify_password(pw.as_bytes(), &h).is_ok())).await.unwrap_or(false)
+    check(password, hash).await.matches
 }
 
 pub fn cookie(env: &str) -> String {
@@ -91,10 +83,28 @@ impl Apps {
             }
             t.1 += 1;
         }
-        if given.is_empty() || given.len() > 200 || !verify(&given, hash).await {
+        let checked = if given.is_empty() || given.len() > 200 { None } else { Some(check(&given, hash).await).filter(|c| c.matches) };
+        let Some(checked) = checked else {
             return page(StatusCode::UNAUTHORIZED, &to, "Wrong password. Try again.");
-        }
+        };
         self.password_tries.lock().remove(&key);
+        // A FIPS build moves an argon2id hash to PBKDF2 at its first right password: the session
+        // is signed over the hash stored after (others' sessions end once, as with a new password).
+        // Two visitors at that moment both rehash; the one whose write lost signs over the winner's.
+        let mut hash = hash.to_string();
+        if checked.rehash
+            && let Ok(new) = self::hash(&given).await
+        {
+            let (sid, e, old, h) = (service.to_string(), env.to_string(), hash.clone(), new.clone());
+            if let Ok(Some(stored)) = self.db(move |s| s.rehash_password(&sid, &e, &old, &h)).await
+                && stored != hash
+                && (stored == new || check(&given, &stored).await.matches)
+            {
+                self.set_access_cache(service, env, None);
+                hash = stored;
+            }
+        }
+        let hash = hash.as_str();
         let Some(k) = self.pass_key().await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
         let until = now / 1000 + DAYS * 86_400;
         let secure = if self.cfg.scheme == "https" { "; Secure" } else { "" };

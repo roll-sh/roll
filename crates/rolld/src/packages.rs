@@ -23,8 +23,8 @@ fn env(k: &str) -> Option<String> {
 }
 
 fn sha256_hex(s: &str) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(s.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    format!("{:x}", roll_crypto::sha2::Sha256::digest(s.as_bytes()))
 }
 
 pub struct PackagesNode {

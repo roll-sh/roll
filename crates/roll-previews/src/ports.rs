@@ -667,6 +667,12 @@ pub trait Source: Send + Sync {
     async fn files_between(&self, _repo: &str, _from: &str, _to: &str) -> anyhow::Result<Option<Vec<(String, bool)>>> {
         Ok(None)
     }
+    /// File `path` of `repo` at `revision`, if it's a file there no longer than `max` bytes
+    /// (`None`: not, or not known): what a change's push changed in a file its flows' scripts name
+    /// is read from it (docs/previews.md, "Flows picked by what a change's code reaches").
+    async fn file_at(&self, _repo: &str, _revision: &str, _path: &str, _max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Where `head` of `repo` left the default branch (`None`: not known).
     async fn merge_base(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
@@ -1151,6 +1157,15 @@ pub trait Sealer: Send + Sync {
         use base64::Engine as _;
         self.open(aad, sealed).and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
     }
+}
+
+/// What shrinks a replay's photos past [`crate::recording::assets::PICTURE_MAX`] outside rolld's
+/// process (docs/previews.md, "Its pictures and fonts, from roll"): rolld's runtime, in roll's
+/// browsers image with no network. Each picture's WebP, or why it wasn't made, in the order asked;
+/// what comes back is the page's picture, checked again ([`crate::recording::assets::shrunk_ok`]).
+#[async_trait]
+pub trait Shrinker: Send + Sync {
+    async fn shrink(&self, pictures: Vec<crate::recording::assets::Shrink>) -> anyhow::Result<Vec<Result<Vec<u8>, String>>>;
 }
 
 /// What reads an OpenTelemetry export request (OTLP/HTTP: protobuf or JSON, gzip or not) into

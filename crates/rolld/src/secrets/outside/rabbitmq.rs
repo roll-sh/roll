@@ -11,7 +11,7 @@ use super::https::{Https, secret};
 use super::{TIMEOUT, Via};
 use hyper::Method;
 use serde_json::{Value as Json, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// The most of one answer read.
 const ANSWER_MAX: usize = 256 * 1024;
@@ -95,7 +95,7 @@ async fn call(c: &Conn, method: Method, segments: &[&str], body: Option<Json>) -
 fn password_hash(password: &str) -> String {
     use base64::Engine as _;
     let mut salt = [0u8; 4];
-    getrandom::fill(&mut salt).expect("system randomness");
+    roll_crypto::random(&mut salt);
     let mut h = Sha256::new();
     h.update(salt);
     h.update(password.as_bytes());

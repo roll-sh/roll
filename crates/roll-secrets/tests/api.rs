@@ -394,13 +394,13 @@ impl FakeKeyVendors {
     /// Cognito's JSON API, each call SigV4-signed (checked by s3-proto's verifier) with a session
     /// [`FakeSts`] gave: ASIA<n>, secret-<n>, token-<n>.
     fn cognito(&self, method: &str, headers: &[(&str, &Secret)], body: Option<(&str, &Secret)>) -> (u16, Value) {
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let error = |code: &str| (400, json!({ "__type": format!("com.amazonaws.cognito#{code}"), "message": "fake" }));
         let (content_type, body) = body.map(|(t, b)| (t, b.expose().to_string())).unwrap_or_default();
         let mut hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.expose())).collect();
         hs.extend([("host", "cognito-idp.eu-west-1.amazonaws.com"), ("content-type", content_type)]);
         let req = s3_proto::sigv4::Request { method, path: "/", query: "", headers: &hs };
-        let hash: String = sha2::Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let hash: String = roll_crypto::sha2::Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         let n = hs.iter().find(|(k, _)| *k == "authorization").and_then(|(_, a)| a.split("Credential=ASIA").nth(1)).and_then(|r| r.split('/').next()).unwrap_or_default().to_string();
         let signed = s3_proto::sigv4::authenticate_service(&req, chrono::Utc::now().timestamp(), "cognito-idp", &hash, |ak| (ak == format!("ASIA{n}")).then(|| format!("secret-{n}")));
         let token = hs.iter().find(|(k, _)| *k == "x-amz-security-token").map(|(_, t)| *t);
@@ -841,10 +841,10 @@ struct FakeSnowflake {
 fn snowflake_public(key: &rsa::RsaPrivateKey) -> (String, String) {
     use base64::Engine;
     use rsa::pkcs8::EncodePublicKey;
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let der = key.to_public_key().to_public_key_der().unwrap();
     let b64 = base64::engine::general_purpose::STANDARD;
-    (b64.encode(der.as_bytes()), format!("SHA256:{}", b64.encode(sha2::Sha256::digest(der.as_bytes()))))
+    (b64.encode(der.as_bytes()), format!("SHA256:{}", b64.encode(roll_crypto::sha2::Sha256::digest(der.as_bytes()))))
 }
 
 impl FakeSnowflake {
@@ -866,7 +866,7 @@ impl FakeSnowflake {
         }
         let claims: Value = serde_json::from_slice(&b64.decode(parts[1]).unwrap_or_default()).unwrap_or_default();
         let sig = b64.decode(parts[2]).unwrap_or_default();
-        let signed = ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, pkcs1).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).is_ok();
+        let signed = roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, pkcs1).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).is_ok();
         signed && claims["iss"] == format!("MYORG-ACCT.ROLL_ADMIN.{fp}") && claims["sub"] == "MYORG-ACCT.ROLL_ADMIN"
     }
 
@@ -1462,23 +1462,23 @@ impl roll_secrets::directories::Directory for FakeDirectory {
 }
 
 /// An ES256 key of the fake issuer, its JWKS, and tokens it signs.
-struct Issuer(ring::signature::EcdsaKeyPair);
+struct Issuer(roll_crypto::ring::signature::EcdsaKeyPair);
 
 impl Issuer {
     fn new() -> Issuer {
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-        let rng = ring::rand::SystemRandom::new();
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         Issuer(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap())
     }
     fn jwks(&self) -> Value {
-        use ring::signature::KeyPair;
+        use roll_crypto::ring::signature::KeyPair;
         let p = self.0.public_key().as_ref();
         json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "x": b64(&p[1..33]), "y": b64(&p[33..65]) }] })
     }
     fn sign(&self, claims: Value) -> String {
         let signed = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let sig = self.0.sign(&ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
+        let sig = self.0.sign(&roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
         format!("{signed}.{}", b64(sig.as_ref()))
     }
 }
@@ -2201,6 +2201,9 @@ async fn every_write_is_a_version_and_an_environment_rolls_back_to_any_change() 
     assert!(st == StatusCode::CONFLICT && e["code"] == "stale", "{e}");
     let (st, e) = api.call(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "A", "value": "y", "if_version": now - 1 }] }))).await;
     assert!(st == StatusCode::CONFLICT && e["code"] == "stale", "{e}");
+    // `if_seq` too (`roll secrets edit --request`): the environment changed after #1.
+    let (st, e) = api.call(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "A", "value": "y" }], "if_seq": 1 }))).await;
+    assert!(st == StatusCode::CONFLICT && e["code"] == "stale", "{e}");
     api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "A", "value": "y", "if_version": now }] }))).await;
 
     // A set without a value changes only a key that is there.
@@ -2643,6 +2646,10 @@ async fn the_grid_flags_differences_and_promote_copies_them() {
     let p = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["NEW"], "expect": expect(&["NEW"]) }))).await;
     assert_eq!(p["change"]["kind"], "promote");
     assert_eq!(api.values("staging", "/").await["values"]["NEW"], "n");
+    // A target key written since the plan is a 409 too: the plan showed the older value.
+    api.set("staging", "API_URL", "https://staging-2.example.test").await;
+    let (s, e) = api.call(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["API_URL"], "expect": expect(&["API_URL"]) }))).await;
+    assert!(s == StatusCode::CONFLICT && e["code"] == "stale" && e.to_string().contains("API_URL"), "{s} {e}");
 
     // Typed keys: a value that doesn't fit is refused by key (never echoed); one that only fits
     // once resolved is checked then, so roll run won't start with it.
@@ -4370,7 +4377,7 @@ async fn an_old_head_put_back_over_cut_rows_leaves_a_gap_that_verify_reports_fro
 #[tokio::test]
 async fn a_signing_key_added_to_the_database_vouches_for_no_digest_and_isnt_published() {
     use base64::Engine as _;
-    use ring::signature::KeyPair as _;
+    use roll_crypto::ring::signature::KeyPair as _;
     use roll_secrets::chain;
     let api = Api::new().await;
     api.set("production", "A", "v").await;
@@ -4379,8 +4386,8 @@ async fn a_signing_key_added_to_the_database_vouches_for_no_digest_and_isnt_publ
 
     // A database writer adds a digest key of their own, older than roll's so roll's still signs...
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-    let der = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+    let der = roll_crypto::ring::signature::Ed25519KeyPair::generate_pkcs8(&roll_crypto::ring::rand::SystemRandom::new()).unwrap();
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
     let x = b64(pair.public_key().as_ref());
     api.db.write(|c| c.execute("INSERT INTO audit_keys (kid, sealed_dek, private, x, legacy, created_at) VALUES ('ak_theirs', 'v1:AAAA', ?, ?, '', 0)", code_sql::params![vec![0u8], x])).unwrap();
     // ...edits row #1, recomputes every hash after it and signs the digest again with that key.
@@ -6438,8 +6445,8 @@ async fn a_cloud_account_trusts_one_projects_token() {
     let (header, claims): (Value, Value) = (serde_json::from_slice(&b64(parts[0])).unwrap(), serde_json::from_slice(&b64(parts[1])).unwrap());
     let jwks = api.ok(Method::GET, "/v1/secrets/oidc/jwks", None).await;
     let key = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == header["kid"]).expect("the signing key is published");
-    let public = ring::signature::RsaPublicKeyComponents { n: b64(key["n"].as_str().unwrap()), e: b64(key["e"].as_str().unwrap()) };
-    public.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64(parts[2])).expect("roll's signature");
+    let public = roll_crypto::ring::signature::RsaPublicKeyComponents { n: b64(key["n"].as_str().unwrap()), e: b64(key["e"].as_str().unwrap()) };
+    public.verify(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64(parts[2])).expect("roll's signature");
     assert_eq!((claims["iss"].as_str(), claims["sub"].clone(), header["alg"].as_str()), (Some(ISSUER_URL), json!(format!("roll-secrets:{}", api.project)), Some("RS256")));
     assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 300);
     // An account a key links to stays, and a lease can't outlive its token.
@@ -6600,7 +6607,7 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
         let ca_pem = devices["certificate"].as_str().unwrap();
         let (_, pem) = parse_x509_pem(ca_pem.as_bytes()).unwrap();
         let ca = x509_cert::Certificate::from_der(&pem.contents).unwrap();
-        let sha1 = |b: &[u8]| der::asn1::OctetString::new(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()).unwrap();
+        let sha1 = |b: &[u8]| der::asn1::OctetString::new(roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()).unwrap();
         let (name_hash, key_hash) = (sha1(&ca.tbs_certificate.subject.to_der().unwrap()), sha1(ca.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes()));
         let ask = |serial: &str| x509_ocsp::Request {
             req_cert: x509_ocsp::CertId {
@@ -6623,7 +6630,7 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
         let x509_ocsp::CertStatus::Revoked(info) = &basic.tbs_response_data.responses[0].cert_status else { unreachable!() };
         assert_eq!(info.revocation_reason, Some(x509_cert::ext::pkix::CrlReason::KeyCompromise), "the reason given");
         let public = ca.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes();
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the CA");
+        roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the CA");
     }
     // A CA a key links to stays.
     assert_eq!(api.call(Method::DELETE, &format!("/cas/{}", ca["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
@@ -7250,6 +7257,9 @@ async fn a_totp_key_hands_out_its_current_code_to_whoever_may_reveal_it() {
     assert_eq!(said.len(), 7, "{audit}");
     assert!(said.contains(&"checked a one-time code of REGISTRY_TOTP: already used") && !audit.to_string().contains(&right), "{audit}");
 
+    // A new comment is the same seed: the lock holds (it was a writer's way to more guesses).
+    api.ok(Method::PUT, "/environments/production/secrets/REGISTRY_TOTP", Some(json!({ "comment": "the registry's second factor" }))).await;
+    assert_eq!(verify(t.code_at(now + 30).to_string(), Some(writer.clone())).await.0, StatusCode::TOO_MANY_REQUESTS, "a comment resets nothing");
     // A new seed starts afresh: the old one's lock and last code don't hold it (the 76th review, 2.5).
     const SEED_2: &str = "otpauth://totp/roll:ci?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6";
     api.set("production", "REGISTRY_TOTP", SEED_2).await;
@@ -7307,7 +7317,7 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
     let public = api.ok(Method::GET, "/transit/cards/public", None).await;
     let raw = base64::engine::general_purpose::STANDARD.decode(public[1]["public_key"].as_str().unwrap()).unwrap();
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&sig["roll:v2:".len()..]).unwrap();
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw).verify(b"invoice 7", &bytes).expect("a stock Ed25519 check passes");
+    roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ED25519, raw).verify(b"invoice 7", &bytes).expect("a stock Ed25519 check passes");
     // HMACs: stable for one input (a blind index), checked only by writers.
     let mac = |input: &[u8]| api.ok(Method::POST, "/transit/cards/hmac", Some(json!({ "input": b64(input) })));
     let m = mac(b"ada@example.com").await["hmac"].clone();
@@ -7379,13 +7389,13 @@ async fn rsa_and_ecdsa_keys_sign_for_jwt_tooling_across_a_rotation() {
     let ps = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "hash_algorithm": "sha2-512" }))).await["signature"].clone();
     let pk = api.ok(Method::GET, "/transit/jwt-rsa/public", None).await;
     assert_eq!((pk[0]["jwk"]["kty"].as_str(), pk[0]["jwk"]["kid"].as_str()), (Some("RSA"), Some("jwt-rsa:v1")));
-    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 1)).verify(token, &raw(&rs)).expect("RS256");
-    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PSS_2048_8192_SHA512, public(&pk, 1)).verify(token, &raw(&ps)).expect("PS512, PSS being the default");
+    roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 1)).verify(token, &raw(&rs)).expect("RS256");
+    roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::RSA_PSS_2048_8192_SHA512, public(&pk, 1)).verify(token, &raw(&ps)).expect("PS512, PSS being the default");
     // OAEP from outside (the rsa crate, with the context as its label) opens in roll.
     let outside = {
         use rsa::pkcs8::DecodePublicKey;
         let key = rsa::RsaPublicKey::from_public_key_pem(pk[0]["pem"].as_str().unwrap()).unwrap();
-        key.encrypt(&mut rand::thread_rng(), rsa::Oaep::new_with_label::<sha2::Sha256, _>("order:42"), b"a data key").unwrap()
+        key.encrypt(&mut rand::thread_rng(), rsa::Oaep::new_with_label::<roll_crypto::sha2::Sha256, _>("order:42"), b"a data key").unwrap()
     };
     let opened = api.ok(Method::POST, "/transit/jwt-rsa/decrypt", Some(json!({ "ciphertext": format!("roll:v1:{}", URL_SAFE_NO_PAD.encode(&outside)), "context": "order:42" }))).await;
     assert_eq!(opened["plaintext"], b64(b"a data key"));
@@ -7404,7 +7414,7 @@ async fn rsa_and_ecdsa_keys_sign_for_jwt_tooling_across_a_rotation() {
     let rs2 = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "signature_algorithm": "pkcs1v15" }))).await["signature"].clone();
     assert!(rs2.as_str().unwrap().starts_with("roll:v2:"));
     let pk = api.ok(Method::GET, "/transit/jwt-rsa/public", None).await;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 2)).verify(token, &raw(&rs2)).expect("v2's key");
+    roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 2)).verify(token, &raw(&rs2)).expect("v2's key");
     api.ok(Method::PATCH, "/transit/jwt-rsa", Some(json!({ "min_decrypt_version": 2 }))).await;
     assert_eq!(check(rs, json!({ "signature_algorithm": "pkcs1v15" })).await["valid"], false, "a retired version");
 
@@ -7417,8 +7427,8 @@ async fn rsa_and_ecdsa_keys_sign_for_jwt_tooling_across_a_rotation() {
     assert_eq!((jwk["crv"].as_str(), jwk["alg"].as_str(), raw(&jws).len()), (Some("P-256"), Some("ES256"), 64));
     let point = [vec![4u8], URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap(), URL_SAFE_NO_PAD.decode(jwk["y"].as_str().unwrap()).unwrap()].concat();
     assert_eq!(point, public(&pk, 1), "the JWK and the PEM are the same key");
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &point).verify(token, &raw(&jws)).expect("ES256 (JWS)");
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &point).verify(token, &raw(&der)).expect("ES256 (DER)");
+    roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ECDSA_P256_SHA256_FIXED, &point).verify(token, &raw(&jws)).expect("ES256 (JWS)");
+    roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1, &point).verify(token, &raw(&der)).expect("ES256 (DER)");
     api.ok(Method::POST, "/transit/jwt-ec/rotate", None).await;
     let verify = |sig: &Value, m: &str| api.ok(Method::POST, "/transit/jwt-ec/verify", Some(json!({ "input": b64(token), "signature": sig, "marshaling_algorithm": m })));
     assert_eq!((verify(&jws, "jws").await["valid"].clone(), verify(&der, "asn1").await["valid"].clone()), (json!(true), json!(true)), "v1's, after the rotation");
@@ -8003,7 +8013,7 @@ async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroy
         use der::{Decode, Encode};
         let (_, pem) = x509_parser::pem::parse_x509_pem(renewed["previous"][0]["certificate"].as_str().unwrap().as_bytes()).unwrap();
         let first = x509_cert::Certificate::from_der(&pem.contents).unwrap();
-        let sha1 = |b: &[u8]| der::asn1::OctetString::new(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()).unwrap();
+        let sha1 = |b: &[u8]| der::asn1::OctetString::new(roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()).unwrap();
         let ask = x509_ocsp::Request {
             req_cert: x509_ocsp::CertId {
                 hash_algorithm: x509_cert::spki::AlgorithmIdentifierOwned { oid: der::oid::ObjectIdentifier::new_unwrap("1.3.14.3.2.26"), parameters: None },
@@ -8018,7 +8028,7 @@ async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroy
         let answer = x509_ocsp::OcspResponse::from_der(&answer).unwrap();
         let basic = x509_ocsp::BasicOcspResponse::from_der(answer.response_bytes.expect("answered").response.as_bytes()).unwrap();
         let public = first.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes();
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the older key");
+        roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the older key");
     }
     let audit = api.ok(Method::GET, "/audit?action=project.data_key", None).await;
     let said: Vec<&str> = audit.as_array().unwrap().iter().map(|a| a["summary"].as_str().unwrap()).collect();
@@ -9883,8 +9893,8 @@ fn roll_token(jwks: &Value, token: &str) -> (Value, Value, bool) {
     let parts: Vec<&str> = token.split('.').collect();
     let (header, claims): (Value, Value) = (serde_json::from_slice(&b64(parts[0])).unwrap(), serde_json::from_slice(&b64(parts[1])).unwrap());
     let signed = jwks["keys"].as_array().unwrap().iter().filter(|k| k["kid"] == header["kid"]).any(|k| {
-        let public = ring::signature::RsaPublicKeyComponents { n: b64(k["n"].as_str().unwrap()), e: b64(k["e"].as_str().unwrap()) };
-        public.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64(parts[2])).is_ok()
+        let public = roll_crypto::ring::signature::RsaPublicKeyComponents { n: b64(k["n"].as_str().unwrap()), e: b64(k["e"].as_str().unwrap()) };
+        public.verify(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64(parts[2])).is_ok()
     });
     (header, claims, signed)
 }

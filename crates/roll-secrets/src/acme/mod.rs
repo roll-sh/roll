@@ -350,7 +350,7 @@ fn rfc3339(ms: i64) -> String {
 
 fn token() -> String {
     let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).expect("system randomness");
+    roll_crypto::random(&mut raw);
     b64(&raw)
 }
 
@@ -382,7 +382,7 @@ impl Secrets {
         // One key for every node (any node checks a nonce another gave out). It only proves that
         // roll made a nonce; a used nonce is refused by its row, whoever made it.
         let mut fresh = [0u8; 32];
-        getrandom::fill(&mut fresh).expect("system randomness");
+        roll_crypto::random(&mut fresh);
         let stored: Vec<u8> = self.db.write(|c| {
             c.execute("INSERT INTO acme_keys (name, secret) VALUES ('nonce', ?) ON CONFLICT (name) DO NOTHING", params![fresh.to_vec()])?;
             Ok::<_, Error>(c.query_row("SELECT secret FROM acme_keys WHERE name = 'nonce'", (), |r| r.get(0))?)
@@ -866,9 +866,9 @@ impl Secrets {
                 }
             }
             "dns-01" => {
-                use sha2::Digest;
+                use roll_crypto::sha2::Digest;
                 let name = format!("_acme-challenge.{value}");
-                let digest = b64(&sha2::Sha256::digest(key_auth.as_bytes()));
+                let digest = b64(&roll_crypto::sha2::Sha256::digest(key_auth.as_bytes()));
                 let records = checks.txt(&name).map_err(|e| Problem::new("dns", 400, format!("looking up TXT {name}: {e}")))?;
                 if records.iter().take(TXT_MAX).any(|r| r.trim() == digest) {
                     Ok(())
@@ -877,8 +877,8 @@ impl Secrets {
                 }
             }
             "tls-alpn-01" => {
-                use sha2::Digest;
-                let digest: [u8; 32] = sha2::Sha256::digest(key_auth.as_bytes()).into();
+                use roll_crypto::sha2::Digest;
+                let digest: [u8; 32] = roll_crypto::sha2::Sha256::digest(key_auth.as_bytes()).into();
                 checks.tls_alpn(value, &digest).map_err(|e| match e {
                     AlpnFailure::Tls(m) => Problem::new("tls", 400, format!("tls-alpn-01 with {value}:443: {m}")),
                     AlpnFailure::Incorrect(m) => Problem::new("incorrectResponse", 403, format!("tls-alpn-01 with {value}:443: {m}")),

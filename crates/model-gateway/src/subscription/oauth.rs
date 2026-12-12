@@ -7,7 +7,7 @@ use crate::net::Net;
 use base64::Engine;
 use rand::RngCore;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::time::Duration;
 use zeroize::Zeroizing;
 

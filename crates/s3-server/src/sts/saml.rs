@@ -192,9 +192,9 @@ fn verify_signature(doc: &Doc, sig: NodeId, target: NodeId, keys: &[Vec<u8>]) ->
         return Err(bad("only exclusive canonicalization (without comments) is supported"));
     }
     let sm = one(doc, si, DS, "SignatureMethod")?;
-    let alg: &'static ring::signature::RsaParameters = match attr(doc, sm, "Algorithm") {
-        Some(RSA_SHA256) => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-        Some(RSA_SHA1) => &ring::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY,
+    let alg: &'static roll_crypto::ring::signature::RsaParameters = match attr(doc, sm, "Algorithm") {
+        Some(RSA_SHA256) => &roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        Some(RSA_SHA1) => roll_crypto::legacy::rsa_pkcs1_sha1(roll_crypto::legacy::Protects::Saml).map_err(|r| bad(&r.to_string()))?,
         _ => return Err(bad("only RSA-SHA256 and RSA-SHA1 signatures are supported")),
     };
     let refs: Vec<NodeId> = doc.children(si, DS, "Reference").collect();
@@ -217,8 +217,8 @@ fn verify_signature(doc: &Doc, sig: NodeId, target: NodeId, keys: &[Vec<u8>]) ->
     let want = STANDARD.decode(doc.text_of(dv).chars().filter(|c| !c.is_whitespace()).collect::<String>()).map_err(|_| bad("DigestValue isn't base64"))?;
     let canonical = doc.exc_c14n(target, Some(sig), &inclusive(doc, *t2));
     let got: Vec<u8> = match attr(doc, dm, "Algorithm") {
-        Some(SHA256) => sha2::Sha256::digest(canonical.as_bytes()).to_vec(),
-        Some(SHA1) => sha1_digest(canonical.as_bytes()),
+        Some(SHA256) => roll_crypto::sha2::Sha256::digest(canonical.as_bytes()).to_vec(),
+        Some(SHA1) => roll_crypto::legacy::sha1_protecting(roll_crypto::legacy::Protects::Saml, canonical.as_bytes()).map_err(|r| bad(&r.to_string()))?.to_vec(),
         _ => return Err(bad("only SHA-256 and SHA-1 digests are supported")),
     };
     if !ct_eq_bytes(&got, &want) {
@@ -226,16 +226,13 @@ fn verify_signature(doc: &Doc, sig: NodeId, target: NodeId, keys: &[Vec<u8>]) ->
     }
     let signed = doc.exc_c14n(si, None, &inclusive(doc, cm));
     let value = STANDARD.decode(doc.text_of(sv).chars().filter(|c| !c.is_whitespace()).collect::<String>()).map_err(|_| bad("SignatureValue isn't base64"))?;
-    if keys.iter().any(|k| ring::signature::UnparsedPublicKey::new(alg, k).verify(signed.as_bytes(), &value).is_ok()) {
+    if keys.iter().any(|k| roll_crypto::ring::signature::UnparsedPublicKey::new(alg, k).verify(signed.as_bytes(), &value).is_ok()) {
         Ok(())
     } else {
         Err(bad("it doesn't verify with the provider's signing certificates"))
     }
 }
 
-fn sha1_digest(b: &[u8]) -> Vec<u8> {
-    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()
-}
 
 /// The provider's signing keys (PKCS#1 RSA public keys).
 fn keys_of(p: &SamlProviderEntry) -> Vec<Vec<u8>> {
@@ -425,7 +422,7 @@ const ATTRIBUTE_KEYS: &[(&str, &str)] = &[
 /// `saml:namequalifier`: Base64(SHA-1(issuer + account id + "/" + provider name)), as AWS
 /// computes it.
 pub(crate) fn name_qualifier(issuer: &str, account: &str, provider: &str) -> String {
-    STANDARD.encode(sha1_digest(format!("{issuer}{account}/{provider}").as_bytes()))
+    STANDARD.encode(roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Fingerprint, format!("{issuer}{account}/{provider}")))
 }
 
 /// The endpoints assertions may be for, and the audiences they may name.
@@ -556,7 +553,7 @@ mod tests {
         // AWS's documented example shape: Base64(SHA1(issuer + account + "/" + provider)).
         let q = name_qualifier("https://idp.example.com", "123456789012", "MyIdP");
         assert_eq!(q.len(), 28);
-        assert_eq!(q, STANDARD.encode(sha1_digest(b"https://idp.example.com123456789012/MyIdP")));
+        assert_eq!(q, STANDARD.encode(roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Fingerprint, b"https://idp.example.com123456789012/MyIdP")));
     }
 
     /// A response signed by another implementation (signxml, on lxml's exclusive

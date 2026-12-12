@@ -139,10 +139,10 @@ async fn service_account() -> (String, String, Arc<TokenServer>) {
                 }
                 let form: std::collections::HashMap<&str, &str> = body.split('&').filter_map(|kv| kv.split_once('=')).collect();
                 assert_eq!(form.get("grant_type").copied(), Some("urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"));
-                let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+                let mut v = roll_crypto::jwt::Validation::new(roll_crypto::jwt::Algorithm::RS256);
                 v.set_audience(&[s.uri.as_str()]);
                 v.set_issuer(&["roll-test@test-project.iam.gserviceaccount.com"]);
-                let claims = jsonwebtoken::decode::<Value>(form["assertion"], &jsonwebtoken::DecodingKey::from_rsa_pem(public.as_bytes()).unwrap(), &v).expect("a JWT signed with the account's key");
+                let claims = roll_crypto::jwt::decode::<Value>(form["assertion"], &roll_crypto::jwt::DecodingKey::from_rsa_pem(public.as_bytes()).unwrap(), &v).expect("a JWT signed with the account's key");
                 assert_eq!(claims.claims["scope"], "https://www.googleapis.com/auth/devstorage.full_control");
                 assert_eq!(claims.header.kid.as_deref(), Some("key-1"));
                 let n = s.issued.fetch_add(1, Ordering::Relaxed) + 1;
@@ -452,11 +452,11 @@ async fn an_azure_repository_keeps_snapshots_in_a_container() {
 /// An account SAS for Azurite's account (blob service, every resource type, read to create),
 /// signed as Azure's documentation spells it for version 2019-02-02.
 fn account_sas() -> String {
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let (version, expiry) = ("2019-02-02", "2099-01-01T00:00:00Z");
     let to_sign = format!("{AZURITE_ACCOUNT}\nrwdlac\nb\nsco\n\n{expiry}\n\nhttps,http\n{version}\n");
     let key = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, AZURITE_KEY).unwrap();
-    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+    let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&key).unwrap();
     m.update(to_sign.as_bytes());
     let sig = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, m.finalize().into_bytes());
     format!("sv={version}&ss=b&srt=sco&sp=rwdlac&se={}&spr=https,http&sig={}", urlencoding::encode(expiry), urlencoding::encode(&sig))

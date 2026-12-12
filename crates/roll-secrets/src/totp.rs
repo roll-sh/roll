@@ -17,8 +17,8 @@ use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Wrong codes and the last step accepted, per seed (the secret row holding it, at its `version`:
-/// a new seed starts afresh): shared by every node, so a guesser gets no more tries by asking
+/// Wrong codes and the last step accepted, per seed (the secret row holding it, at its value's
+/// fingerprint `fp`: a new seed starts afresh, a new comment, tag or expiry doesn't): shared by every node, so a guesser gets no more tries by asking
 /// another.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS totp_checks (
@@ -166,20 +166,24 @@ pub fn parse(v: &str) -> std::result::Result<Totp, &'static str> {
     if t.secret.len() < MIN_SECRET || t.secret.len() > MAX_SECRET {
         return Err("a TOTP secret is 16–205 base32 characters (80–1024 bits)");
     }
+    if t.algorithm == Algorithm::Sha1 && roll_crypto::legacy::hmac_sha1(roll_crypto::legacy::Protects::Totp, b"", b"").is_err() {
+        return Err("a FIPS build doesn't do TOTP over HMAC-SHA1 (algorithm=SHA1, the default): only SHA256 or SHA512");
+    }
     Ok(t)
 }
 
 impl Totp {
     /// The code for the step holding `unix` seconds (RFC 6238, T0 = 0).
     pub fn code_at(&self, unix: u64) -> Zeroizing<String> {
-        let alg = match self.algorithm {
-            Algorithm::Sha1 => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-            Algorithm::Sha256 => ring::hmac::HMAC_SHA256,
-            Algorithm::Sha512 => ring::hmac::HMAC_SHA512,
+        let step = (unix / self.period).to_be_bytes();
+        let sign = |alg| roll_crypto::ring::hmac::sign(&roll_crypto::ring::hmac::Key::new(alg, &self.secret), &step).as_ref().to_vec();
+        let tag = match self.algorithm {
+            // `parse` refuses SHA-1 in a FIPS build (docs/secrets.md, "A FIPS build").
+            Algorithm::Sha1 => roll_crypto::legacy::hmac_sha1(roll_crypto::legacy::Protects::Totp, &self.secret, &step).expect("parse refuses SHA-1 TOTP in a FIPS build").to_vec(),
+            Algorithm::Sha256 => sign(roll_crypto::ring::hmac::HMAC_SHA256),
+            Algorithm::Sha512 => sign(roll_crypto::ring::hmac::HMAC_SHA512),
         };
-        let key = ring::hmac::Key::new(alg, &self.secret);
-        let tag = ring::hmac::sign(&key, &(unix / self.period).to_be_bytes());
-        let h = tag.as_ref();
+        let h = tag.as_slice();
         let o = usize::from(h[h.len() - 1] & 0x0f);
         let n = u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]) % 10u32.pow(self.digits);
         Zeroizing::new(format!("{n:0width$}", width = self.digits as usize))
@@ -273,16 +277,16 @@ impl Secrets {
             let there = if stored.project == project { format!("{}:{}", stored.environment, stored.path) } else { format!("project {}'s {}:{}", stored.project, stored.environment, stored.path) };
             return Err(Error::Forbidden(format!("{key}'s seed is set in {there}: checking its codes needs write there, as setting it does")));
         }
-        let (secret_id, version) = (stored.id, stored.version);
+        let (secret_id, version, fp) = (stored.id, stored.version, stored.fp);
         let now = self.db.now_ms()?;
         let locked = |failures: i64, from: i64| failures >= FAILURES_MAX && from > now - LOCK_MS;
         // What this seed's checks counted: a row of an older seed counts nothing.
         let throttle = |c: &code_sql::Conn<'_>| {
-            c.query_row("SELECT failures, failures_from, used_step, version FROM totp_checks WHERE secret_id = ?", [&secret_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?))
+            c.query_row("SELECT failures, failures_from, used_step, fp FROM totp_checks WHERE secret_id = ?", [&secret_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
             })
             .optional()
-            .map(|r| r.filter(|(.., v)| *v == Some(version)).map(|(f, from, used, _)| (f, from, used)))
+            .map(|r| r.filter(|(.., f)| f.as_deref() == Some(fp.as_str())).map(|(f, from, used, _)| (f, from, used)))
         };
         let too_many = || Error::TooMany(format!("too many wrong codes for {key}: try again in {} minutes", LOCK_MS / 60_000));
         // Before the seed is parsed: a locked seed costs a guesser's checks nothing more.
@@ -304,8 +308,14 @@ impl Secrets {
             Wrong,
             Used,
             Locked,
+            Changed,
         }
         let outcome = self.db.write(|c| {
+            // A seed set while this one was checked: its row isn't this check's to write.
+            let current = c.query_row("SELECT fp FROM secrets WHERE id = ?", [&secret_id], |r| r.get::<_, String>(0)).optional()?;
+            if current.as_deref() != Some(fp.as_str()) {
+                return Ok::<_, Error>(Outcome::Changed);
+            }
             let (failures, from, used) = throttle(c)?.unwrap_or((0, now, None));
             let (failures, from) = if from > now - LOCK_MS { (failures, from) } else { (0, now) };
             if locked(failures, from) {
@@ -317,9 +327,9 @@ impl Secrets {
                 None => (Outcome::Wrong, failures + 1, used),
             };
             c.execute(
-                "INSERT INTO totp_checks (secret_id, project_id, failures, failures_from, used_step, version) VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (secret_id) DO UPDATE SET failures = excluded.failures, failures_from = excluded.failures_from, used_step = excluded.used_step, version = excluded.version",
-                params![secret_id, stored.project, failures, from, used, version],
+                "INSERT INTO totp_checks (secret_id, project_id, failures, failures_from, used_step, version, fp) VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (secret_id) DO UPDATE SET failures = excluded.failures, failures_from = excluded.failures_from, used_step = excluded.used_step, version = excluded.version, fp = excluded.fp",
+                params![secret_id, stored.project, failures, from, used, version, fp],
             )?;
             Ok(outcome)
         })?;
@@ -328,6 +338,7 @@ impl Secrets {
             Outcome::Wrong => (false, "wrong"),
             Outcome::Used => (false, "already used"),
             Outcome::Locked => return Err(too_many()),
+            Outcome::Changed => return Err(Error::Conflict("stale", format!("{key}'s seed was set again meanwhile: check the code again"))),
         };
         self.audit_now(project, &narrowed, "secrets.totp_verify", Some(slug), Some(&path), &[key.to_string()], &format!("checked a one-time code of {key}: {said}"));
         Ok(Verified { valid })

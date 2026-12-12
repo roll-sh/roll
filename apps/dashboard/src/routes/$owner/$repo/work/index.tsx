@@ -128,9 +128,18 @@ function WorkList() {
                             {l}
                           </span>
                         ))}
+                        {!!w.blocked && w.state !== "done" && w.state !== "closed" && (
+                          <span
+                            title={w.blocked === 1 ? "Waits on an issue that isn't done" : `Waits on ${w.blocked} issues that aren't done`}
+                            className="rounded-full border border-danger/40 px-2 py-px text-[11px] font-normal text-danger"
+                          >
+                            blocked
+                          </span>
+                        )}
                       </p>
                       <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[12px] text-subtle">
-                        <span className="font-mono">#{w.number}</span>· {stateLabel[w.state]} · opened {ago(w.created_at, now)}
+                        <span className="font-mono">#{w.number}</span>· {w.state === "closed" && w.duplicate_of ? `duplicate of #${w.duplicate_of}` : stateLabel[w.state]} · opened {ago(w.created_at, now)}
+                        {w.author && <> by {w.author.name}</>}
                         {w.state === "claimed" && w.claimed_by && (
                           <span className="inline-flex items-center gap-1 text-muted">
                             · <Bot className="size-3.5 text-accent" /> {w.claimed_by}

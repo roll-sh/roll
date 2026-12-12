@@ -833,12 +833,12 @@ impl GoogleSecrets {
         let der = base64::engine::general_purpose::STANDARD
             .decode(pem.lines().filter(|l| !l.starts_with("-----")).collect::<String>())
             .map_err(|_| bad("the service account's private_key isn't PEM"))?;
-        let pair = ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|_| bad("the service account's private_key isn't an RSA PKCS#8 key"))?;
+        let pair = roll_crypto::ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|_| bad("the service account's private_key isn't an RSA PKCS#8 key"))?;
         let now = chrono::Utc::now().timestamp();
         let claims = json!({ "iss": email, "scope": "https://www.googleapis.com/auth/cloud-platform", "aud": self.0.google_token, "iat": now, "exp": now + 3600 });
         let signing = format!("{}.{}", b64.encode(br#"{"alg":"RS256","typ":"JWT"}"#), b64.encode(claims.to_string()));
-        let mut sig = vec![0; pair.public().modulus_len()];
-        pair.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing the token request failed".into()))?;
+        let mut sig = vec![0; roll_crypto::ring::rsa_modulus_len(&pair)];
+        pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing the token request failed".into()))?;
         let jwt = format!("{signing}.{}", b64.encode(sig));
         let form = format!("grant_type={}&assertion={jwt}", urlencoding::encode("urn:ietf:params:oauth:grant-type:jwt-bearer"));
         let req = self.0.client.post(&self.0.google_token).header("content-type", "application/x-www-form-urlencoded").body(form);
@@ -2097,7 +2097,7 @@ impl Ssm {
 /// string to sign.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sigv4(host: &str, region: &str, service: &str, amz_target: &str, amz_date: &str, body: &[u8], access_key: &str, secret: &str, token: Option<&str>) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let payload: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
     let (signed, token_line) = match token {
         Some(t) => ("content-type;host;x-amz-date;x-amz-security-token;x-amz-target", format!("x-amz-security-token:{t}\n")),
@@ -3004,7 +3004,7 @@ mod tests {
                 };
             }
             if let Some(target) = headers.get("x-amz-target") {
-                use sha2::{Digest, Sha256};
+                use roll_crypto::sha2::{Digest, Sha256};
                 let hs: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string())).collect();
                 let hs: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 let req = s3_proto::sigv4::Request { method: method.as_str(), path: uri.path(), query: uri.query().unwrap_or(""), headers: &hs };
@@ -3183,7 +3183,7 @@ mod tests {
         let (signed, sig) = jwt.rsplit_once('.').unwrap();
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let key = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(private.to_public_key());
+        let key = rsa::pkcs1v15::VerifyingKey::<roll_crypto::sha2::Sha256>::new(private.to_public_key());
         key.verify(signed.as_bytes(), &rsa::pkcs1v15::Signature::try_from(b64.decode(sig).unwrap().as_slice()).unwrap()).expect("RS256 by the service account");
         let claims: Json = serde_json::from_slice(&b64.decode(signed.split('.').nth(1).unwrap()).unwrap()).unwrap();
         assert_eq!((claims["iss"].as_str(), claims["aud"].as_str()), (Some("sync@shop-prod.iam.gserviceaccount.com"), Some(format!("{base}/token").as_str())));
@@ -3704,7 +3704,7 @@ mod tests {
             let jwks = self.secrets.get()?.oidc_jwks().ok()?;
             let key = jwks["keys"].as_array()?.iter().find(|k| k["kid"] == header["kid"])?;
             let (n, e) = (b64.decode(key["n"].as_str()?).ok()?, b64.decode(key["e"].as_str()?).ok()?);
-            ring::signature::RsaPublicKeyComponents { n, e }.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &b64.decode(sig).ok()?).ok()?;
+            roll_crypto::ring::signature::RsaPublicKeyComponents { n, e }.verify(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &b64.decode(sig).ok()?).ok()?;
             let ours = claims["sub"].as_str()?.starts_with(&format!("roll-secrets:{}:sync:syn_", self.project.get()?));
             (claims["iss"] == ISSUER && claims["aud"] == aud && (ours || aud.ends_with("/providers/loose"))).then_some(claims)
         }

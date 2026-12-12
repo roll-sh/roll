@@ -4,10 +4,10 @@
 
 use crate::model::{Comment, Installation, Issue, Label, PullRequest, Repository, User};
 use crate::{Error, Result};
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 
 /// Check `X-Hub-Signature-256: sha256=<hex>` against an HMAC-SHA256 of the raw body. The
 /// comparison is constant-time.

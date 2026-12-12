@@ -1139,8 +1139,8 @@ impl Apps {
         let bytes = serde_json::to_vec(&body).expect("JSON");
         let mut req = self.notify_client.post(url).header("content-type", "application/json");
         if let Some(s) = secret.filter(|_| t.kind == "webhook") {
-            use hmac::Mac;
-            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(s.as_bytes()).expect("any key");
+            use roll_crypto::hmac::Mac;
+            let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(s.as_bytes()).expect("any key");
             let ts = (code_sql::now_ms() / 1000).to_string();
             mac.update(ts.as_bytes());
             mac.update(b".");

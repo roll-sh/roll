@@ -154,7 +154,10 @@ impl Function for MaskFn {
                         "Hash algorithm not found: {algorithm}"
                     )));
                 };
-                Ok(arg(args, 0).map(|v| Bytes::from(digest.hash(v))))
+                match arg(args, 0) {
+                    None => Ok(None),
+                    Some(v) => digest.hash(v).map(|h| Some(Bytes::from(h))).map_err(|r| Error::invalid(r.to_string())),
+                }
             }
             Kind::Inner | Kind::Outer => {
                 let padding = match arg(args, 3) {
@@ -305,20 +308,26 @@ impl Digest {
         })
     }
 
-    fn hash(self, v: &[u8]) -> Vec<u8> {
-        use sha2::Digest as _;
-        match self {
-            Digest::Md2 => md2(v).to_vec(),
-            Digest::Md5 => <md5::Md5 as md5::Digest>::digest(v).to_vec(),
-            Digest::Sha1 => sha1::Sha1::digest(v).to_vec(),
-            Digest::Sha224 => sha2::Sha224::digest(v).to_vec(),
-            Digest::Sha256 => sha2::Sha256::digest(v).to_vec(),
-            Digest::Sha384 => sha2::Sha384::digest(v).to_vec(),
-            Digest::Sha512 => sha2::Sha512::digest(v).to_vec(),
-            Digest::Sha512_224 => sha2::Sha512_224::digest(v).to_vec(),
-            Digest::Sha512_256 => sha2::Sha512_256::digest(v).to_vec(),
+    /// A FIPS build refuses MD2, MD5 and SHA-1 here: masking protects a value
+    /// (`roll_crypto::legacy::Protects::Masking`).
+    fn hash(self, v: &[u8]) -> Result<Vec<u8>, roll_crypto::legacy::Refused> {
+        use roll_crypto::legacy::{self, Protects};
+        use roll_crypto::sha2::Digest as _;
+        Ok(match self {
+            Digest::Md2 => {
+                legacy::md5_protecting(Protects::Masking, b"")?;
+                md2(v).to_vec()
+            }
+            Digest::Md5 => legacy::md5_protecting(Protects::Masking, v)?.to_vec(),
+            Digest::Sha1 => legacy::sha1_protecting(Protects::Masking, v)?.to_vec(),
+            Digest::Sha224 => roll_crypto::sha2::Sha224::digest(v).to_vec(),
+            Digest::Sha256 => roll_crypto::sha2::Sha256::digest(v).to_vec(),
+            Digest::Sha384 => roll_crypto::sha2::Sha384::digest(v).to_vec(),
+            Digest::Sha512 => roll_crypto::sha2::Sha512::digest(v).to_vec(),
+            Digest::Sha512_224 => roll_crypto::sha2::Sha512_224::digest(v).to_vec(),
+            Digest::Sha512_256 => roll_crypto::sha2::Sha512_256::digest(v).to_vec(),
             Digest::Sha3(bits) => sha3(v, bits),
-        }
+        })
     }
 }
 
@@ -467,7 +476,7 @@ mod tests {
     /// Digests of `hello` from `cassandra:5.0.9`'s `mask_hash(txt, …)`.
     #[test]
     fn digests_match_the_jdk() {
-        let h = |a: &str| hex(&Digest::named(a).unwrap().hash(b"hello"));
+        let h = |a: &str| hex(&Digest::named(a).unwrap().hash(b"hello").unwrap());
         assert_eq!(h("MD2"), "a9046c73e00331af68917d3804f70655");
         assert_eq!(h("md5"), "5d41402abc4b2a76b9719d911017c592");
         assert_eq!(h("SHA"), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");

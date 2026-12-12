@@ -15,8 +15,8 @@
 
 use super::{TIMEOUT, Via, tls_config};
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -401,7 +401,7 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 async fn login(c: &mut Conn, user: &str, password: &str, db: &str) -> Result<(), String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut raw = [0u8; 24];
-    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    roll_crypto::random(&mut raw);
     let nonce = b64.encode(raw);
     let first_bare = format!("n={},r={nonce}", user.replace('=', "=3D").replace(',', "=2C"));
     let start = c
@@ -417,7 +417,7 @@ async fn login(c: &mut Conn, user: &str, password: &str, db: &str) -> Result<(),
     }
     let salt = b64.decode(s).map_err(|_| "the server's SCRAM reply is malformed")?;
     let mut salted = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut salted);
+    roll_crypto::kdf::pbkdf2(roll_crypto::kdf::Prf::Sha256, password.as_bytes(), &salt, iterations, &mut salted);
     let client_key = hmac(&salted, b"Client Key");
     let stored = Sha256::digest(&client_key);
     let without_proof = format!("c=biws,r={r}");
