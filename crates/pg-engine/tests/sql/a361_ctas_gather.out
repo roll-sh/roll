@@ -1,0 +1,192 @@
+> CREATE TABLE a361c_x (id int, a int, c float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361c_x SELECT i, i % 1000, (i * 13) % 1000 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> VACUUM ANALYZE a361c_x
+-- VACUUM
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a361c_b AS SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a361c_x'
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) CREATE TABLE a361c_t1 AS SELECT count(*) AS n FROM a361c_x WHERE c < 8
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361c_x
+                    Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> CREATE TABLE a361c_t1 AS SELECT count(*) AS n FROM a361c_x WHERE c < 8
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+3 | 20000
+-- SELECT 1
+
+> SELECT count(*) AS n INTO a361c_t2 FROM a361c_x WHERE c < 8
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+6 | 40000
+-- SELECT 1
+
+> CREATE MATERIALIZED VIEW a361c_m AS SELECT count(*) AS n FROM a361c_x WHERE c < 8
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+9 | 60000
+-- SELECT 1
+
+> REFRESH MATERIALIZED VIEW a361c_m
+-- REFRESH MATERIALIZED VIEW
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+12 | 80000
+-- SELECT 1
+
+> CREATE TABLE a361c_t3 AS SELECT id, a FROM a361c_x WHERE c < 8
+-- SELECT 160
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+15 | 100000
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a361c_t3
+count:int8 | sum:int8
+160 | 1583120
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) CREATE TABLE a361c_t4 AS SELECT count(*) AS n FROM a361c_x WHERE c < 8
+QUERY PLAN:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Seq Scan on a361c_x (actual rows=53.33 loops=3)
+                    Filter: (c < '8'::double precision)
+                    Rows Removed by Filter: 6613
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+18 | 120000
+-- SELECT 1
+
+> PREPARE a361c_p AS SELECT count(*) AS n FROM a361c_x WHERE c < 8
+-- PREPARE
+
+> CREATE TABLE a361c_t5 AS EXECUTE a361c_p
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+21 | 140000
+-- SELECT 1
+
+> CREATE TABLE a361c_t6 AS SELECT count(*) AS n FROM a361c_x WHERE c < 8 WITH NO DATA
+-- CREATE TABLE AS
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+21 | 140000
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE TABLE a361c_t7 AS SELECT count(*) AS n FROM a361c_x WHERE c < 8
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+22 | 160000
+-- SELECT 1
+
+> SELECT n FROM a361c_t1 UNION ALL SELECT n FROM a361c_t2 UNION ALL SELECT n FROM a361c_m UNION ALL SELECT n FROM a361c_t4 UNION ALL SELECT n FROM a361c_t5 UNION ALL SELECT n FROM a361c_t7
+n:int8
+160
+160
+160
+160
+160
+160
+-- SELECT 6
+
+> DEALLOCATE a361c_p
+-- DEALLOCATE
+
+> DROP MATERIALIZED VIEW a361c_m
+-- DROP MATERIALIZED VIEW
+
+> DROP TABLE a361c_x, a361c_t1, a361c_t2, a361c_t3, a361c_t4, a361c_t5, a361c_t6, a361c_t7
+-- DROP TABLE
+

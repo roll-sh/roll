@@ -3884,6 +3884,27 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## CREATE TABLE AS under a Gather: what starting its Gathers costs (2026-12-11, agent 361)
+
+HANDOFF "CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers" has the change:
+statistics and what other backends see, on DDL paths only. No dist pair (no query runs through those paths);
+the verify builds of one tree, **vb** with the three calls undone and **va** with them (cand/a361-26's code).
+`a361g_t`: 1,000,000 rows of `(id, k, t, f)`, `k` of 40 values. max_parallel_workers_per_gather 2,
+parallel_setup_cost 0, min_parallel_table_scan_size 0. M user instructions of the server a statement
+(`pinstr.sh`; each statement after a DROP TABLE IF EXISTS of its target), a figure a server start, the server
+left to settle before each.
+
+| | vb | va |
+|---|---|---|
+| `CREATE TABLE ... AS SELECT id, k FROM a361g_t WHERE k = 3` (Gather, 25,000 rows) | 646.3, 646.8 | 647.4, 646.9 |
+| `... AS SELECT k, count(*), sum(f) FROM a361g_t GROUP BY k` (Gather Merge) | 635.8, 635.5 | 635.9, 636.1 |
+| `... AS SELECT 1` (no Gather) | 19.70, 19.83 | 19.74, 19.77 |
+| `... AS SELECT id, k, f FROM a361g_t WHERE f >= 0` (Seq Scan, 1,000,000 rows) | 9,551, 9,493 | 9,384, 9,379 |
+
+The last row's table is flushed and compacted in and past its window (the cells measured right after it read
+1,100 to 3,700 M in either build: they are measured apart above); on another state of the data directory the
+same statement read 12,329 and 15,239 M on va. Not a figure to compare builds by.
+
 ## The Sort below a GroupAggregate: its tuple as PostgreSQL lists it (2026-12-10, agent 361)
 
 HANDOFF "The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and
