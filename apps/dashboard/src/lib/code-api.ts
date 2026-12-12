@@ -2157,6 +2157,9 @@ export function createCodeApi(
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
     applySuggestion: (thread: string, comment?: string) =>
       call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
+    applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
+      call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),
     /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
     inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
       call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),

@@ -193,6 +193,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/threads/{id}/comments` | 201, 400, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `POST /v1/code/threads/{id}/resolve` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `POST /v1/code/threads/{id}/unresolve` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status` |
+| `POST /v1/code/changes/{id}/suggestions/apply` | 200, 400, 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `POST /v1/code/threads/{id}/apply` | 200, 401, 403, 404, 409, 422 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `GET /v1/code/owners/{owner}/review-apps` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status`, `review.rs::review_apps_lifecycle_and_deliveries` |
 | `POST /v1/code/owners/{owner}/review-apps` | 201, 400, 401, 403, 404, 409, 422 | `review.rs::every_review_route_answers_every_status`, `review.rs::review_apps_lifecycle_and_deliveries` |
