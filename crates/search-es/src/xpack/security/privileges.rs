@@ -274,6 +274,13 @@ pub enum Scope {
 /// The transport action a REST API performs: Elasticsearch's name from [`super::actions`], else
 /// one built from the API's name.
 pub fn action_of(api: &str) -> (Scope, String) {
+    listed_action(api).unwrap_or_else(|| guessed_action(api))
+}
+
+/// [`action_of`] when it's known: Elasticsearch's name from [`super::actions`], or one of roll's
+/// fixed ones. `None`: [`action_of`] would build one from the API's name, a guess (a family's
+/// APIs filed as reads by a name prefix) that must never decide anything but authorization.
+pub fn listed_action(api: &str) -> Option<(Scope, String)> {
     use Scope::*;
     let fixed: Option<(Scope, &str)> = match api {
         "info" | "ping" => Some((Cluster, "cluster:monitor/main")),
@@ -447,12 +454,16 @@ pub fn action_of(api: &str) -> (Scope, String) {
     };
     let es = super::actions::action_name(api).filter(|_| api != "indices.analyze");
     if let Some((s, a)) = fixed {
-        return (s, es.unwrap_or(a).to_string());
+        return Some((s, es.unwrap_or(a).to_string()));
     }
-    if let Some(a) = es {
-        let template = a.starts_with("indices:admin/template/") || a.starts_with("indices:admin/index_template/");
-        return (if a.starts_with("indices:") && !template { Index } else { Cluster }, a.to_string());
-    }
+    let a = es?;
+    let template = a.starts_with("indices:admin/template/") || a.starts_with("indices:admin/index_template/");
+    Some((if a.starts_with("indices:") && !template { Index } else { Cluster }, a.to_string()))
+}
+
+/// The action [`action_of`] builds from an API's name when none is listed.
+fn guessed_action(api: &str) -> (Scope, String) {
+    use Scope::*;
     let (family, name) = api.split_once('.').unwrap_or(("", api));
     let read = name.starts_with("get")
         || name.starts_with("list")
