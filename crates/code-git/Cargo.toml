@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
@@ -15,11 +16,12 @@ bytes.workspace = true
 flate2.workspace = true
 futures.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
-sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Tests only: digests to check against.
+sha1.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

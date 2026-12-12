@@ -121,6 +121,12 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment_if(&sid, &e)?))).await?;
+        crate::mcp_env::check_env(&svc.name, env)?;
+        // What runs in it is the gateway's upload ([`crate::mcp_env::guard`]), never a hook's,
+        // a push's or a watch's.
+        if env == crate::mcp_env::ENV && by.trigger != Trigger::Upload {
+            return Err(Error::Forbidden(format!("a deploy into the {env} environment is an upload of roll's MCP gateway")));
+        }
         let row = match row {
             Some(r) => r,
             // Deploying into an environment makes it; never a `pv-` one, which is roll previews' own
@@ -333,6 +339,7 @@ impl Apps {
     /// service's current settings (Railway's promotion: staging's tested image to production).
     pub async fn promote(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_mcp_env(service, env).await?;
         self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -2250,7 +2257,7 @@ impl Apps {
         let commit = build_env.iter().position(|(k, _)| k == "ROLL_GIT_COMMIT").map(|i| build_env.remove(i));
         build_env.sort();
         let env_hash = {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             let mut h = Sha256::new();
             for (k, v) in &build_env {
                 h.update(k.as_bytes());
@@ -2348,7 +2355,7 @@ impl Apps {
                 tokio::fs::copy(&own_ignore, dir.join("Dockerfile.isolated.dockerignore")).await?;
             }
             let layers = {
-                use sha2::{Digest, Sha256};
+                use roll_crypto::sha2::{Digest, Sha256};
                 Sha256::digest(format!("layers:{cache_ns}")).iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
             };
             (copy.to_string_lossy().into_owned(), log.redacting(&cache_ns), Some(layers))
@@ -2497,7 +2504,7 @@ impl Apps {
             && let Some(digest) = self.deps.runtime.image_id(&image).await
             && let Ok(dockerfile) = std::fs::read(job.context.join(&job.dockerfile)).or_else(|_| std::fs::read(&job.dockerfile))
         {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             let built = crate::provenance::Built {
                 image: &image,
                 digest: &digest,
@@ -4531,8 +4538,8 @@ pub(crate) struct Serving {
 }
 
 fn ca_digest(pem: &str) -> String {
-    use sha2::Digest;
-    hex::encode(&sha2::Sha256::digest(pem.as_bytes())[..12])
+    use roll_crypto::sha2::Digest;
+    hex::encode(&roll_crypto::sha2::Sha256::digest(pem.as_bytes())[..12])
 }
 
 /// The host's roots (the instance's own may be older or missing) and the interception CA.
@@ -4746,7 +4753,7 @@ mod skip_tests {
 /// web service and a worker of one repository share a build; the environment's name
 /// (`ROLL_ENVIRONMENT`) is in, so a preview's build is never production's.
 async fn build_key(job: &BuildJob, dockerfile: &str, builder: &str) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let context = job.context.clone();
     let mut h = tokio::task::spawn_blocking(move || -> anyhow::Result<Sha256> {
         let mut h = Sha256::new();

@@ -1,0 +1,138 @@
+use super::*;
+use crate::hmac::Mac as _;
+use crate::sha2::Digest as _;
+
+#[test]
+fn an_argon2_hash_verifies_and_a_fips_build_rehashes_it_to_pbkdf2() {
+    // An argon2id hash as an ordinary build makes them (and roll accounts, IAM users and roll
+    // apps stored them before a FIPS build).
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let pw = b"correct horse battery staple";
+    let argon2id = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(19_456, 2, 1, None).unwrap());
+    let old_hash = argon2id.hash_password(pw, &SaltString::encode_b64(&[7u8; 16]).unwrap()).unwrap().to_string();
+    let old = password::verify(pw, &old_hash);
+    assert!(old.matches);
+    assert!(!password::verify(b"correct horse battery stapler", &old_hash).matches);
+    assert_eq!(old.rehash, FIPS, "only a FIPS build moves argon2 hashes");
+    let new = password::hash(pw).unwrap();
+    assert!(new.starts_with(if FIPS { "$pbkdf2-sha256$i=600000,l=32$" } else { "$argon2id$v=19$m=19456,t=2,p=1$" }), "{new}");
+    assert!(!new.contains("correct"));
+    let again = password::verify(pw, &new);
+    assert!(again.matches && !again.rehash);
+    assert!(!password::verify(b"x", &new).matches);
+    // Either build reads the other's: a FIPS build's hash in an ordinary one, and back.
+    let pbkdf2 = "$pbkdf2-sha256$i=1000,l=32$AAECAwQFBgcICQoLDA0ODw$ppsXnjrdPB4KryJ6DrOqKqhkWrhv7PbKAMF1Eml8cZ4";
+    let c = password::verify(b"correct horse battery staple", pbkdf2);
+    assert!(c.matches, "a PBKDF2 hash verifies in every build");
+    assert_eq!(c.rehash, FIPS, "fewer iterations than today's");
+}
+
+/// What a FIPS build moved runs on the module: the module is in FIPS mode, the types are the
+/// module's, and every primitive gives the standards' known answers (so the ordinary build's
+/// bytes too).
+#[test]
+fn the_moved_primitives_are_the_modules_and_give_the_known_answers() {
+    require_fips().unwrap();
+    if FIPS {
+        for name in [std::any::type_name::<sha2::Sha256>(), std::any::type_name::<hmac::Hmac<sha2::Sha256>>()] {
+            assert!(name.contains("roll_crypto::sha2::fips") || name.contains("roll_crypto::hmac::fips"), "{name}");
+        }
+        assert!(std::any::type_name::<ring::hmac::Key>().starts_with("aws_lc_rs::"));
+    }
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    // FIPS 180-2's SHA-256 and SHA-512 of "abc".
+    assert_eq!(hex(&sha2::Sha256::digest(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let mut h = sha2::Sha512::new();
+    h.update(b"ab");
+    h.update(b"c");
+    assert!(hex(&h.finalize()).starts_with("ddaf35a193617aba"));
+    // RFC 4231 test case 2 (HMAC-SHA256), through `Mac` and the one-shot.
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"Jefe").unwrap();
+    m.update(b"what do ya want for nothing?");
+    let tag = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    assert_eq!(hex(&m.clone().finalize().into_bytes()), tag);
+    assert!(m.verify_slice(&hmac::sha256(b"Jefe", b"what do ya want for nothing?")).is_ok());
+    // RFC 5869 test case 1 (HKDF-SHA256).
+    let mut okm = [0u8; 42];
+    kdf::hkdf_sha256(Some(&(0u8..=12).collect::<Vec<_>>()), &[0x0b; 22], &(0xf0u8..=0xf9).collect::<Vec<_>>(), &mut okm);
+    assert_eq!(hex(&okm), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    // RFC 7914 §11's PBKDF2-HMAC-SHA256 ("passwd", "salt", 1 iteration).
+    let mut out = [0u8; 16];
+    kdf::pbkdf2(kdf::Prf::Sha256, b"passwd", b"salt", 1, &mut out);
+    assert_eq!(hex(&out), "55ac046e56e3089fec1691c22544b605");
+    // RFC 8032 §7.1 test 1 (Ed25519).
+    let seed: [u8; 32] = (0..32).map(|i| u8::from_str_radix(&"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<_>>().try_into().unwrap();
+    let key = ed25519::SigningKey::from_bytes(&seed);
+    assert_eq!(hex(&key.public()), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let sig = key.sign(b"");
+    assert!(hex(&sig).starts_with("e5564300c360ac72"));
+    assert!(ed25519::verify(&key.public(), b"", &sig));
+    // AES-256-GCM: one seals, the other opens, with and without a chosen nonce.
+    let k = aead::Aes256Gcm::new(&[7u8; 32]);
+    let sealed = k.seal(b"aad", b"value");
+    assert_eq!(sealed.len(), aead::NONCE + 5 + aead::TAG);
+    assert_eq!(k.open(b"aad", &sealed).unwrap().as_slice(), b"value");
+    assert!(k.open(b"other", &sealed).is_none());
+    // NIST's GCM test case 13 (a zero key and nonce, no data): the tag only.
+    assert_eq!(hex(&aead::Aes256Gcm::new(&[0u8; 32]).seal_with_nonce(&[0u8; 12], b"", b"")), "530f8afbc74536b9a963b4f1c4cb738b");
+    // An RSA key the build made signs with it, through ring's API.
+    let der = rsa::generate_pkcs8(2048).unwrap();
+    let pair = ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap();
+    let mut s = vec![0u8; ring::rsa_modulus_len(&pair)];
+    pair.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), b"m", &mut s).unwrap();
+}
+
+/// MD5 and SHA-1 only through `legacy`, which names every use: nothing else in the crates names
+/// them (a dependency, a path, ring's or aws-lc's SHA-1 constants). Tests are out of scope.
+#[test]
+fn md5_and_sha1_only_through_legacy() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // The last: MD5's and SHA-1's first state word, which an implementation of either of them has.
+    const NAMES: &[&str] = &["md5::", "md_5::", "sha1::", "SHA1_FOR_LEGACY", "HMAC_SHA1", "Hmac<Sha1>", "Hmac::<Sha1>", "0x67452301"];
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(crates).unwrap().flatten() {
+        let dir = entry.path();
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        if name == "roll-crypto" || !dir.join("Cargo.toml").exists() {
+            continue;
+        }
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let deps = manifest.split("[dev-dependencies]").next().unwrap_or_default();
+        for line in deps.lines() {
+            let dep = line.split(['=', '.', ' ']).next().unwrap_or_default();
+            if dep == "md-5" || dep == "sha1" {
+                found.push(format!("{name}/Cargo.toml: {}", line.trim()));
+            }
+        }
+        let mut walk = vec![dir.join("src")];
+        while let Some(d) = walk.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    walk.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // Everything from the first test module on is tests.
+                    let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                    for (n, line) in code.lines().enumerate() {
+                        let bytes = line.as_bytes();
+                        for pat in NAMES {
+                            for (at, _) in line.match_indices(pat) {
+                                // A crate's path counts at its start (`legacy::sha1(` is no `sha1::`); a
+                                // constant or a type anywhere.
+                                let before = at.checked_sub(1).map(|i| bytes[i]);
+                                let a_path = pat.ends_with("::");
+                                if !(a_path && before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')) && !line.trim_start().starts_with("//") {
+                                    found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "MD5 or SHA-1 outside roll_crypto::legacy (name the use there; a FIPS build refuses what protects something): {found:#?}");
+}
+

@@ -20,7 +20,7 @@ use axum::Router;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use serde_json::{Value, json};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -87,7 +87,7 @@ struct Doc {
 impl Doc {
     fn new(v: &Value, kind: &'static str) -> Doc {
         let body = serde_json::to_vec(v).unwrap_or_default();
-        let hash = sha2::Sha256::digest(&body);
+        let hash = roll_crypto::sha2::Sha256::digest(&body);
         let tag = format!("\"{}\"", hash[..16].iter().map(|b| format!("{b:02x}")).collect::<String>());
         Doc { body: body.into(), etag: HeaderValue::from_str(&tag).unwrap_or_else(|_| HeaderValue::from_static("\"0\"")), kind }
     }

@@ -49,7 +49,8 @@ pub fn verify(password: &str, hash: &str, dialect: Dialect) -> bool {
         crypt_sha(password, rest, Sha::S256)
     } else if let Some(rest) = hash.strip_prefix("$1$") {
         let salt = rest.split('$').next().unwrap_or("");
-        Some(md5_crypt(password.as_bytes(), salt))
+        // A FIPS build refuses MD5-crypt: it protects a password.
+        md5_crypt(password.as_bytes(), salt)
     } else {
         None
     };
@@ -107,10 +108,10 @@ enum Sha {
 
 impl Sha {
     fn digest(self, data: &[u8]) -> Vec<u8> {
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         match self {
-            Sha::S256 => sha2::Sha256::digest(data).to_vec(),
-            Sha::S512 => sha2::Sha512::digest(data).to_vec(),
+            Sha::S256 => roll_crypto::sha2::Sha256::digest(data).to_vec(),
+            Sha::S512 => roll_crypto::sha2::Sha512::digest(data).to_vec(),
         }
     }
 }
@@ -230,10 +231,10 @@ fn b64_24(out: &mut String, b2: u8, b1: u8, b0: u8, n: usize) {
 }
 
 /// MD5-crypt (`$1$`).
-fn md5_crypt(pw: &[u8], salt: &str) -> String {
-    use md5::{Digest, Md5};
+fn md5_crypt(pw: &[u8], salt: &str) -> Option<String> {
+    roll_crypto::legacy::md5_protecting(roll_crypto::legacy::Protects::Md5Crypt, b"").ok()?;
     let salt = &salt.as_bytes()[..salt.len().min(8)];
-    let md5 = |d: &[u8]| -> Vec<u8> { Md5::digest(d).to_vec() };
+    let md5 = |d: &[u8]| -> Vec<u8> { roll_crypto::legacy::md5_protecting(roll_crypto::legacy::Protects::Md5Crypt, d).expect("checked above").to_vec() };
     let fin = md5(&[pw, salt, pw].concat());
     let mut ctx = [pw, b"$1$", salt].concat();
     let mut pl = pw.len() as isize;
@@ -276,7 +277,7 @@ fn md5_crypt(pw: &[u8], salt: &str) -> String {
         b64_24(&mut out, fin[x], fin[y], fin[z], 4);
     }
     b64_24(&mut out, 0, 0, fin[11], 2);
-    out
+    Some(out)
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -346,7 +347,7 @@ mod tests {
         // `openssl passwd -1 -salt saltsalt password`.
         assert_eq!(
             md5_crypt(b"password", "saltsalt"),
-            "$1$saltsalt$qjXMvbEw8oaL.CzflDtaK/"
+            (!roll_crypto::FIPS).then(|| "$1$saltsalt$qjXMvbEw8oaL.CzflDtaK/".to_string())
         );
     }
 

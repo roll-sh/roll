@@ -34,7 +34,7 @@ impl Ingress {
     /// The sandbox's socket directory: named by a digest of its name, so the socket's path stays
     /// short whatever the sandbox is called.
     fn socket_dir(&self, sandbox: &str) -> PathBuf {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let h = Sha256::digest(sandbox.as_bytes());
         self.dir.join(h.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
     }

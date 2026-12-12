@@ -2920,11 +2920,11 @@ async fn a_leaked_token_is_revoked() {
         // signed with one of GitHub's published keys revokes each live token and answers which were real;
         // an unsigned or wrongly signed one changes nothing.
         use base64::Engine as _;
-        use ring::signature::KeyPair as _;
+        use roll_crypto::ring::signature::KeyPair as _;
         // GitHub's key list, served locally: one P-256 key as SubjectPublicKeyInfo PEM.
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
+        let pkcs8 = roll_crypto::ring::signature::EcdsaKeyPair::generate_pkcs8(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = roll_crypto::ring::signature::EcdsaKeyPair::from_pkcs8(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
         let mut spki = vec![0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00];
         spki.extend_from_slice(pair.public_key().as_ref());
         let pem = format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----", base64::engine::general_purpose::STANDARD.encode(&spki));
@@ -3284,7 +3284,7 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
     der.extend_from_slice(&seed);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let claims = json!({ "iss": kid, "sub": kid, "aud": made["token_endpoint"], "exp": now + 60, "jti": "one" });
-    let jwt = jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA), &claims, &jsonwebtoken::EncodingKey::from_ed_der(&der)).unwrap();
+    let jwt = roll_crypto::jwt::encode(&roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::EdDSA), &claims, &roll_crypto::jwt::EncodingKey::from_ed_der(&der)).unwrap();
     let assert_with = |jwt: String| {
         let d = &d;
         async move { d.form("/v1/access/oauth/token", &[("grant_type", "client_credentials"), ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"), ("client_assertion", &jwt)]).await }
@@ -3400,10 +3400,10 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
 #[tokio::test]
 async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     use base64::Engine;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     let d = Daemon::new(50);
-    let rng = ring::rand::SystemRandom::new();
-    let pair = |rng: &ring::rand::SystemRandom| {
+    let rng = roll_crypto::ring::rand::SystemRandom::new();
+    let pair = |rng: &roll_crypto::ring::rand::SystemRandom| {
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
         let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap().public_key().as_ref().to_vec();
         (pkcs8.as_ref().to_vec(), point)
@@ -3428,9 +3428,9 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let mint = |key: &[u8], claims: Value| {
-        let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        let mut h = roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::ES256);
         h.kid = Some("gh1".into());
-        jsonwebtoken::encode(&h, &claims, &jsonwebtoken::EncodingKey::from_ec_der(key)).unwrap()
+        roll_crypto::jwt::encode(&h, &claims, &roll_crypto::jwt::EncodingKey::from_ec_der(key)).unwrap()
     };
     let claims = |sub: &str, aud: &str, exp: i64| json!({ "iss": gh, "sub": sub, "aud": aud, "exp": exp, "iat": now, "repository_owner_id": "42" });
     let sign_in = |jwt: String| {
@@ -3477,10 +3477,10 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
 #[tokio::test]
 async fn a_workload_signs_in_as_sep_1933_profiles_it() {
     use base64::Engine;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     let d = Daemon::new(50);
-    let rng = ring::rand::SystemRandom::new();
-    let pair = |rng: &ring::rand::SystemRandom| {
+    let rng = roll_crypto::ring::rand::SystemRandom::new();
+    let pair = |rng: &roll_crypto::ring::rand::SystemRandom| {
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
         let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap().public_key().as_ref().to_vec();
         (pkcs8.as_ref().to_vec(), point)
@@ -3502,7 +3502,7 @@ async fn a_workload_signs_in_as_sep_1933_profiles_it() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let mint = |key: &[u8], sub: &str, aud: &str, exp: i64| {
         let claims = json!({ "iss": k8s, "sub": sub, "aud": aud, "exp": exp, "iat": now, "jti": format!("{sub}-{aud}-{exp}") });
-        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256), &claims, &jsonwebtoken::EncodingKey::from_ec_der(key)).unwrap()
+        roll_crypto::jwt::encode(&roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::ES256), &claims, &roll_crypto::jwt::EncodingKey::from_ec_der(key)).unwrap()
     };
     let mcp = format!("{issuer}/v1/mcp");
     let sign_in = |jwt: String, extra: Vec<(&'static str, String)>| {
@@ -4128,13 +4128,13 @@ async fn a_spent_bootstrap_token_or_machine_credential_ends_its_chain() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     use base64::Engine;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     let d = Daemon::new(50);
     d.people.add("usr_alice", "alice");
     d.people.add("usr_bob", "bob");
     d.people.add("usr_root", "root");
     d.people.set_admin("usr_root", true);
-    let rng = ring::rand::SystemRandom::new();
+    let rng = roll_crypto::ring::rand::SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap().public_key().as_ref().to_vec();
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
@@ -4158,10 +4158,10 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     assert_eq!((listed["audience"].as_str(), listed["token_endpoint"].as_str()), (Some(api.as_str()), Some(format!("{api}/v1/access/oauth/token").as_str())), "what the provider is set up with");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let idjag = |claims: Value| {
-        let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        let mut h = roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::ES256);
         h.kid = Some("okta1".into());
         h.typ = Some("oauth-id-jag+jwt".into());
-        jsonwebtoken::encode(&h, &claims, &jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref())).unwrap()
+        roll_crypto::jwt::encode(&h, &claims, &roll_crypto::jwt::EncodingKey::from_ec_der(pkcs8.as_ref())).unwrap()
     };
     let claims = |jti: &str, email: &str, aud: &str, client: &str| json!({ "iss": okta, "sub": "00u1alice", "aud": aud, "client_id": client, "jti": jti, "exp": now + 300, "iat": now, "email": email, "email_verified": true, "resource": api });
     let sign_in = |assertion: String, secret: String| {
@@ -5090,7 +5090,7 @@ async fn a_credential_read_as_the_caller_is_asked_for() {
 async fn claude_signs_a_member_in_with_its_own_assertion() {
     {
         use base64::Engine;
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
         struct Docs(std::collections::HashMap<String, String>);
         impl roll_oidc::Fetch for Docs {
             fn get(&self, url: &str, _limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
@@ -5099,7 +5099,7 @@ async fn claude_signs_a_member_in_with_its_own_assertion() {
         }
         let d = Daemon::new(50);
         d.people.add("usr_alice", "alice");
-        let rng = ring::rand::SystemRandom::new();
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let key = |kid: &str| {
             let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
@@ -5144,10 +5144,10 @@ async fn claude_signs_a_member_in_with_its_own_assertion() {
         let api = d.access.config.api_url.trim_end_matches('/').to_string();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let sign = |pkcs8: &[u8], kid: &str, typ: Option<&str>, claims: Value| {
-            let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+            let mut h = roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::ES256);
             h.kid = Some(kid.into());
             h.typ = typ.map(String::from);
-            jsonwebtoken::encode(&h, &claims, &jsonwebtoken::EncodingKey::from_ec_der(pkcs8)).unwrap()
+            roll_crypto::jwt::encode(&h, &claims, &roll_crypto::jwt::EncodingKey::from_ec_der(pkcs8)).unwrap()
         };
         // As Claude signs it: no email_verified, `sub` opaque, a minute's life.
         let claims = |iss: &str, client: &str, jti: &str| json!({ "iss": iss, "sub": "opaque-7", "email": "alice@acme.test", "aud": [api], "client_id": client, "iat": now, "nbf": now - 15, "exp": now + 45, "jti": jti });
@@ -5204,7 +5204,7 @@ async fn claude_signs_a_member_in_with_its_own_assertion() {
         // Claude. Only roll's admins consent, only for Claude's client and callback; codes and tokens are
         // used once, and an issuer that isn't Claude's is refused without spending the token.
         use base64::Engine;
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let d = Daemon::new(50);
         d.people.add("usr_dee", "dee");
         let client = "https://claude.ai/oauth/mcp-oauth-client-metadata";
@@ -5212,7 +5212,7 @@ async fn claude_signs_a_member_in_with_its_own_assertion() {
         let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
         assert!(meta["scopes_supported"].as_array().unwrap().iter().any(|s| s == "ema_issuer:manage"), "{meta}");
         let verifier = "v".repeat(50);
-        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(verifier.as_bytes()));
         let api = d.access.config.api_url.trim_end_matches('/').to_string();
         let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
         let consent = |redirect: &str| json!({ "client_id": client, "redirect_uri": redirect, "code_challenge": challenge, "state": "s1", "resource": format!("{api}/v1/mcp"), "ema_domains": ["acme.test"], "rules": rules });

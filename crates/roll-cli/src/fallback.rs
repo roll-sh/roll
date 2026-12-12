@@ -8,8 +8,7 @@
 //! the token, with the file's own salt and info `roll-fallback-v1`; AES-256-GCM seals the values
 //! with everything else in the file as associated data, so none of it can be swapped or edited.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -53,8 +52,8 @@ pub fn secret(token: Option<&str>) -> anyhow::Result<String> {
 
 fn cipher(secret: &str, salt: &[u8]) -> Aes256Gcm {
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), secret.as_bytes()).expand(INFO, key.as_mut()).expect("32 bytes is a valid length");
-    Aes256Gcm::new_from_slice(key.as_ref()).expect("a 32-byte key")
+    roll_crypto::kdf::hkdf_sha256(Some(salt), secret.as_bytes(), INFO, key.as_mut());
+    Aes256Gcm::new(&key)
 }
 
 fn aad(h: &Header) -> Vec<u8> {
@@ -68,11 +67,10 @@ fn b64() -> base64::engine::GeneralPurpose {
 /// Write `values` for `header` to `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one.
 pub fn write(file: &Path, secret: &str, header: Header, values: &Map<String, Value>) -> anyhow::Result<()> {
     let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
     getrandom::fill(&mut salt).context("randomness")?;
-    getrandom::fill(&mut nonce).context("randomness")?;
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(values)?);
-    let ct = cipher(secret, &salt).encrypt(Nonce::from_slice(&nonce), Payload { msg: &plain, aad: &aad(&header) }).map_err(|_| anyhow::anyhow!("sealing the fallback"))?;
+    let sealed = cipher(secret, &salt).seal(&aad(&header), &plain);
+    let (nonce, ct) = sealed.split_at(roll_crypto::aead::NONCE);
     let out = File { header, salt: b64().encode(salt), nonce: b64().encode(nonce), ct: b64().encode(ct) };
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing next to {}", file.display()))?;
@@ -108,12 +106,8 @@ pub fn read(file: &Path, secret: &str, want: &Header, now: i64, max_age_ms: i64)
     }
     let unb64 = |s: &str| b64().decode(s).context("the fallback file is damaged");
     let (salt, nonce, ct) = (unb64(&f.salt)?, unb64(&f.nonce)?, unb64(&f.ct)?);
-    if nonce.len() != 12 {
-        bail!("the fallback file is damaged");
-    }
-    let plain = zeroize::Zeroizing::new(
-        cipher(secret, &salt).decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad(h) }).map_err(|_| anyhow::anyhow!("{} doesn't open with this token (or ROLL_FALLBACK_KEY), or was changed", file.display()))?,
-    );
+    let Ok(nonce) = <[u8; roll_crypto::aead::NONCE]>::try_from(nonce.as_slice()) else { bail!("the fallback file is damaged") };
+    let plain = cipher(secret, &salt).open_with_nonce(&nonce, &aad(h), &ct).ok_or_else(|| anyhow::anyhow!("{} doesn't open with this token (or ROLL_FALLBACK_KEY), or was changed", file.display()))?;
     let values: Map<String, Value> = serde_json::from_slice(&plain).context("the fallback file is damaged")?;
     Ok((values, f.header))
 }

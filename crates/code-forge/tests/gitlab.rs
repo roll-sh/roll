@@ -11,7 +11,7 @@ use code_forge::draft::{ChangeState, DraftState};
 use code_forge::event::{Event, Headers};
 use code_forge::gitlab::{self, Client, Token};
 use code_forge::{CommitState, CommitStatus, Forge, ForgeError, HookSpec, NewChange, PageRequest, Position, RepoPath, Secret, Side, Thread, Verdict};
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use code_forge::body::Body as B;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -570,7 +570,7 @@ fn deliveries_need_the_token_and_a_good_signature() {
     let token = gitlab::signing_token(&Secret::new("s3cret"));
     let key = base64::engine::general_purpose::STANDARD.decode(token.expose().strip_prefix("whsec_").unwrap()).unwrap();
     assert_eq!(key.len(), 32);
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&key).unwrap();
     mac.update(b"msg_1.1744578123.");
     mac.update(body);
     let sig = format!("v1,{}", base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()));

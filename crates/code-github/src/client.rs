@@ -1494,8 +1494,12 @@ pub struct ActionsKey {
 
 /// `value` as GitHub takes an Actions secret: a libsodium sealed box (`crypto_box_seal`: a fresh
 /// X25519 key pair, XSalsa20-Poly1305, nonce BLAKE2b-24(epk ‖ pk)) to the base64 public `key`,
-/// in base64.
+/// in base64. A FIPS build refuses: aws-lc's FIPS module has neither X25519 nor XSalsa20-Poly1305,
+/// and GitHub takes no other box (docs/secrets.md, "A FIPS build").
 pub fn seal_secret(key: &str, value: &str) -> Result<String> {
+    if roll_crypto::FIPS {
+        return Err(Error::Config("a FIPS build can't seal GitHub secrets: GitHub takes only libsodium's sealed box (X25519, XSalsa20-Poly1305), which aws-lc's FIPS module doesn't have".into()));
+    }
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     let raw: [u8; 32] = STANDARD

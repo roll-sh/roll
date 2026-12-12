@@ -2211,8 +2211,8 @@ async fn peek_push(body: Body) -> (bytes::Bytes, axum::body::BodyDataStream) {
 }
 
 fn sha2_of(b: &[u8]) -> [u8; 32] {
-    use sha2::Digest;
-    sha2::Sha256::digest(b).into()
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(b).into()
 }
 
 /// A path parameter, percent-decoded (`RawPathParams` keeps them as sent).
