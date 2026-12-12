@@ -421,7 +421,7 @@ pub struct Store {
 
 /// What a cluster's sealed password is bound to: its row, so a password can't be moved into
 /// another cluster's.
-fn password_kind(id: &str) -> String {
+pub(crate) fn password_kind(id: &str) -> String {
     format!("search_cluster_password:{id}")
 }
 
@@ -962,6 +962,12 @@ impl Store {
             c.execute("DELETE FROM search_site_crawls WHERE owner = '(no owner)'", params![])?;
             Ok(())
         })?;
+        // The reseal after a deployment-key rotation (`crate::reseal`): the catalog's cursor per
+        // key, and which clusters' states were resealed under which key.
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS search_reseal (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_reseal_clusters (cluster_id TEXT NOT NULL, key TEXT NOT NULL, resealed INTEGER NOT NULL, unopened INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cluster_id, key))",
+        )?;
         // Catalogs written before `code-sql` lack nothing but may lack the index on parents
         // (created above); their extra columns (`seq`) and tables (`search_tombstones`) are unused.
         let store = Self { db, sealer, former, rollup_from };
@@ -1501,6 +1507,24 @@ impl Store {
     pub async fn set_wake_at(&self, name: &str, at: Option<i64>) -> anyhow::Result<()> {
         self.db.write(|x| x.execute("UPDATE search_clusters SET wake_at = ?2 WHERE name = ?1", params![name, at]))?;
         Ok(())
+    }
+
+    /// The store's key and the former one (a node's own, on a single node given the deployment's
+    /// since), for the reseal (`crate::reseal`).
+    pub(crate) fn sealers(&self) -> (&Sealer, Option<&Sealer>) {
+        (&self.sealer, self.former.as_deref())
+    }
+
+    /// Up to `limit` live clusters whose state no load has resealed under key `key` yet
+    /// (`crate::reseal`), by id after `after`.
+    pub(crate) async fn reseal_pending(&self, key: &str, after: &str, limit: i64) -> anyhow::Result<Vec<SearchCluster>> {
+        let sql = format!(
+            "SELECT {READ_COLS} FROM search_clusters c WHERE {LIVE} AND id > ?2 \
+             AND NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1) ORDER BY id LIMIT ?3"
+        );
+        let mut v = self.db.read(|x| x.query(&sql, params![key, after, limit], row))?;
+        self.reveal(v.iter_mut())?;
+        Ok(v)
     }
 
     /// Sleeping clusters with a background job due by `now_ms`.

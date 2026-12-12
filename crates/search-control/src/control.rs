@@ -1237,6 +1237,7 @@ impl Control {
         control.start_always_on();
         control.start_job_wakes();
         control.start_site_rechecks();
+        control.start_reseal();
         Ok(control)
     }
 

@@ -2054,6 +2054,10 @@ on the watchdog's machine, are folded in):
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
+- what the reseal after a key rotation leaves ([architecture, "Key rotation"](architecture.md#key-rotation)):
+  deleted clusters kept for restoring are resealed only once restored, so they hold `resealed` back
+  from `all` for up to the deleted-retention window. Resealing their saved state without
+  restoring them needs a claim like restore's and purge's;
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state

@@ -658,6 +658,46 @@ node can't open fails that read: the error names the cluster, but neither the va
 `Debug` output of a cluster, a node's credentials and a presented `Authorization` header prints
 `<redacted>` in place of the secret.
 
+### Key rotation
+
+After the deployment key rotates (docs/secrets.md, "Key rotation"), the previous key
+(`ROLL_SECRET_KEY_PREVIOUS`) still opens what it sealed, and search seals all of it again with the
+new key, so the previous key can go (`search-control` `reseal.rs`). Only a node that seals with the
+new key does this: one where an older key opens and no next key is set. Search keeps sealed values
+in two places, and each gets a pass that fits it.
+
+- **The catalog.** Clusters' passwords, remotes' credentials, export targets' headers and alert
+  rules' webhook secrets go through roll-keyring's shared sweep (`roll_keyring::reseal`). It takes
+  pages of 250 rows in one write each, and replaces each value only while it's still the one read.
+  It keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single
+  node, values its own former key (`<home>/search/key`) sealed move onto the deployment's key the
+  same way.
+- **Each cluster's state.** Everything a cluster's own APIs seal is in its state in object
+  storage: watches' HTTP secrets, connector, Fleet and inference secrets, ML Commons connectors'
+  credentials, notification channels and secure settings, realms' secrets, browser keys' signing
+  secrets, connectors' sensitive configuration and repositories' credentials (`search-es`
+  `seal::reseal_cluster`, which lists every place). Only the cluster's owner may write that state,
+  through its fenced state updates. So every load on a rotating node reseals the cluster in one
+  state update, before the cluster serves, and records it in `search_reseal_clusters` under the
+  key's id.
+- **Sleeping clusters.** A sleeping cluster's saved state is written only by its owner, so it
+  can't be rewritten without loading it. Every minute each node walks the catalog's live clusters
+  that no load has recorded, by id. It reseals the ones loaded on it, and wakes the ones placed on
+  it, at most 6 a minute, one after the other. Each woken cluster goes back to sleep once
+  resealed, unless it's always on or a request came in. A cluster loaded or placed elsewhere is
+  that node's to do. A wake is billed as any load is (a second or two of loaded time), and a
+  spend-capped cluster is woken too.
+
+A value that no key opens is counted as `unopened` and left as it is, never an error that stops a
+pass. That includes an SMTP credential whose account was pointed at another server since it was
+set. `GET /v1/search` shows the operator
+`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending}}`.
+`all` means that neither the catalog nor any cluster's state holds a value that only another key
+opens, and that every value opened. Deleted clusters kept for restoring aren't loaded, so they
+count as `deleted_pending` until they're restored (and loaded) or purged. Snapshots and a
+cluster's older saved states (its point-in-time history) keep what they were taken with: a secret
+restored from before the rotation opens only while the previous key is set.
+
 ## Who sees a cluster
 
 roll's control plane (`/v1/search`, `search-control` `api.rs`) answers the operator, roll's admin

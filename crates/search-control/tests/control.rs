@@ -10807,3 +10807,55 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
     e.control.shutdown().await.unwrap();
 }
+
+/// After a deployment-key rotation, roll search seals again with the new key what only the
+/// previous one opens: the catalog's (a cluster's password) and a sleeping cluster's own (a
+/// connector secret: woken on its node, resealed, asleep again). `GET /v1/search` says `"all"`, and
+/// everything opens with the new key alone.
+#[tokio::test]
+async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
+    let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret(old);
+        c.unsealed_secrets = false;
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({"name": "rot"})).await;
+    let (user, pw) = creds(&c);
+    let (s, v) = e.es(&user, &pw, reqwest::Method::POST, "/_connector/_secret", Some(json!({"value": "conn-1"}))).await;
+    assert_eq!(s, 200, "{v}");
+    let secret = v["id"].as_str().unwrap().to_string();
+    e.control.shutdown().await.unwrap();
+
+    let start = |sealer| {
+        let (mut cfg, objects) = (e.cfg.clone(), e.objects.clone());
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            cfg.http_port = listener.local_addr().unwrap().port();
+            cfg.sealer = sealer;
+            let control = Control::new(cfg, objects).await.unwrap();
+            tokio::spawn(search_server::serve(listener, control.node.clone(), search_server::ListenOptions::default()));
+            control
+        }
+    };
+    let rotated = search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
+    let control = start(rotated).await;
+    let before = control.resealed().unwrap();
+    assert!(before["resealed"] != "all" && before["clusters"]["pending"] == 1, "{before}");
+    while control.store.reseal_page().unwrap() {}
+    control.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert!(control.node.loaded().is_empty(), "asleep again");
+    let after = control.resealed().unwrap();
+    let key = search_control::Sealer::from_secret(new).unwrap().key_id();
+    assert_eq!((&after["key"], &after["resealed"], &after["unopened"], &after["clusters"]["pending"]), (&json!(key), &json!("all"), &json!(0), &json!(0)), "{after}");
+    control.shutdown().await.unwrap();
+    drop(control);
+
+    // The previous key gone: the password and the connector secret open.
+    let control = start(search_control::Sealer::from_secret(new)).await;
+    let r = e.http.get(format!("http://127.0.0.1:{}/_connector/_secret/{secret}", control.cfg.http_port)).basic_auth(&user, Some(&pw)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["value"], "conn-1");
+    control.shutdown().await.unwrap();
+}

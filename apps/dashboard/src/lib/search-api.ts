@@ -79,6 +79,15 @@ export interface SearchInfo {
   storage?: string;
   loaded?: number;
   cache?: { used_bytes: number; budget_bytes: number };
+  /** The operator's (and admins') only: the reseal after a deployment-key rotation
+   * (docs/search/architecture.md, "Key rotation"). `"all"` once nothing needs the previous key. */
+  reseal?: {
+    key: string;
+    resealed: "all" | number;
+    unopened: number;
+    finished_at: number | null;
+    clusters: { pending: number; deleted_pending: number };
+  };
 }
 
 /** Loaded in memory, or asleep (scaled to zero; wakes on the next request). */

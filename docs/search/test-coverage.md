@@ -40,7 +40,7 @@ token) and `pnpm test:mcp-sweep` (every route with a tool answers its tool's arg
 
 | Route | Tests |
 | --- | --- |
-| `GET /v1/search` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::lifecycle` |
+| `GET /v1/search` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::lifecycle`, `control.rs::a_rotation_reseals_the_catalog_and_sleeping_clusters` (`reseal` after a key rotation: the catalog and a sleeping cluster resealed, `"all"`, everything opening with the new key alone), `cluster.rs::a_reseal_wakes_only_the_clusters_placed_on_the_node`, `search-es` `seal.rs::a_rotation_reseals_what_the_previous_key_sealed` |
 | `GET /v1/search/clusters` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::lifecycle`, `control.rs::opensearch_flavor_and_cluster_hook_shape`, +4 more |
 | `POST /v1/search/clusters` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::results_across_clusters_equal_one_clusters`, `control.rs::keys_reach_only_what_they_were_given`, `control.rs::reads_beyond_the_request_take_the_callers_privileges`, +88 more, dashboard `clusters.test.tsx` |
 | `GET /v1/search/usage` | `control.rs::cost_follows_use` |
