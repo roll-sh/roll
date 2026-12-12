@@ -1506,14 +1506,18 @@ generic at once, but a card drawn lately comes from memory (the last 64, by what
 conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.tsx`'s `cardFor`;
 13 ms either way against a stub API) (#2552).
 
+A tag a release makes (or takes back) is a `push` event, as a git push of it is, so webhooks and
+automations keyed on tags hear of a release's. An archive leaves out a path with a `\`, a NUL or a
+drive letter (an extractor on Windows reads them as directories) and holds a path a pushed tree
+repeats once (#2557).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - A tag made from a release sends no `push` event; archives' entry names keep `\` and drive
-     letters; a release's source links can't carry a token (private repos by token).
+   - A release's source links can't carry a token (a private repo read by token, not a session).
    - Completeness: release assets, generated notes, a tag picker; inbox mute, mark unread, filters,
      live updates, keyboard triage; cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
