@@ -20,6 +20,8 @@ const PAGE: usize = 256;
 pub struct ClonePlan {
     pub objects: Vec<Oid>,
     pub shallow: Vec<Oid>,
+    /// Commits and trees precede the blobs.
+    pub blob_start: usize,
 }
 
 impl Store {
@@ -36,33 +38,89 @@ impl Store {
         Ok(rows)
     }
 
-    /// A batch in pack order. A blob's membership and size are checked in the same
-    /// query, before any reads of object storage.
-    pub async fn git_objects(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<Vec<Option<(Kind, Bytes)>>> {
+    /// Fetch membership, inline data and blob sizes in one round trip per page.
+    /// No object-storage request is made for an id outside the repo.
+    pub async fn git_objects(&self, repo: &str, ids: &[Oid], limit: Option<u64>) -> anyhow::Result<Vec<Option<(Kind, Bytes)>>> {
         let mut found = HashMap::new();
-        for (table, kind) in [("git_commits", Kind::Commit), ("trees", Kind::Tree)] {
-            let missing: Vec<_> = ids.iter().copied().filter(|o| !found.contains_key(o)).collect();
-            for (id, data) in self.git_rows::<Vec<u8>>(repo, &missing, table, "data")? {
-                found.insert(id, (kind, Bytes::from(data)));
+        for page in ids.chunks(PAGE) {
+            let marks = vec!["?"; page.len()].join(",");
+            let mut args = Vec::new();
+            for _ in 0..4 {
+                args.push(Text(repo));
+                args.extend(page.iter().map(|o| Blob(&o.0)));
+            }
+            let sql = format!(
+                "SELECT oid, 1, data, 0 FROM git_commits WHERE repo = ? AND oid IN ({marks})
+                 UNION ALL SELECT oid, 2, data, 0 FROM trees WHERE repo = ? AND oid IN ({marks})
+                 UNION ALL SELECT oid, 3, NULL, size FROM blobs WHERE repo = ? AND oid IN ({marks})
+                 UNION ALL SELECT oid, kind, data, 0 FROM git_raw WHERE repo = ? AND oid IN ({marks})"
+            );
+            for (id, kind, data, size) in self.db.query(&sql, args, |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, i64>(3)?))
+            })? {
+                let id = Oid::from_bytes(&id).ok_or_else(|| anyhow::anyhow!("invalid git oid"))?;
+                let kind = Kind::from_code(kind).ok_or_else(|| anyhow::anyhow!("invalid git kind"))?;
+                found.insert(id, (kind, data.map(Bytes::from), size as u64));
             }
         }
-        found.insert(EMPTY_TREE, (Kind::Tree, Bytes::new()));
-        let missing: Vec<_> = ids.iter().copied().filter(|o| !found.contains_key(o)).collect();
-        let sizes = self.git_rows::<i64>(repo, &missing, "blobs", "size")?;
-        let reads = futures::stream::iter(ids.iter().copied().map(|id| {
-            let object = found.remove(&id);
-            let size = sizes.get(&id).map(|s| *s as u64);
+        found.insert(EMPTY_TREE, (Kind::Tree, Some(Bytes::new()), 0));
+        // An ordinary read must make progress on a large object. Read it
+        // alone, even if a run of small objects made the next batch long.
+        let mut left = limit.unwrap_or(8 << 20);
+        let count = ids.iter().take_while(|id| {
+            let n = found.get(*id).map_or(0, |(_, data, size)| data.as_ref().map_or(*size, |b| b.len() as u64));
+            if n > left { return false; }
+            left -= n;
+            true
+        }).count();
+        let count = if limit.is_none() && !ids.is_empty() { count.max(1) } else { count };
+        let reads = futures::stream::iter(ids[..count].iter().copied().map(|id| {
+            let row = found.get(&id).cloned();
             async move {
-                if object.is_some() {
-                    return Ok(object);
+                match row {
+                    Some((kind, Some(data), _)) => Ok(Some((kind, data))),
+                    Some((Kind::Blob, None, size)) => Ok(Some((Kind::Blob, self.read_blob(repo, &id, size).await?))),
+                    _ => Ok(None),
                 }
-                if let Some(size) = size {
-                    return Ok(Some((Kind::Blob, self.read_blob(repo, &id, size).await?)));
-                }
-                self.raw_object(repo, &id)
             }
         }));
         reads.buffered(32).collect::<Vec<_>>().await.into_iter().collect()
+    }
+
+    /// The offline packer can read the next page while feeding Git. Size batches
+    /// from stored lengths, never from an average or a peer's declaration.
+    pub fn git_batches<'a>(&'a self, repo: &'a str, ids: &'a [Oid])
+        -> futures::stream::BoxStream<'a, anyhow::Result<Vec<(Kind, Bytes)>>>
+    {
+        let groups = futures::stream::iter(ids.chunks(PAGE)).map(move |page| {
+            let mut sizes = self.git_rows::<i64>(repo, page, "blobs", "size")?;
+            for table in ["trees", "git_commits"] {
+                let missing: Vec<_> = page.iter().copied().filter(|o| !sizes.contains_key(o)).collect();
+                sizes.extend(self.git_rows::<i64>(repo, &missing, table, "length(data)")?);
+            }
+            sizes.insert(EMPTY_TREE, 0);
+            let mut groups = Vec::new();
+            let (mut start, mut bytes) = (0, 0);
+            for (i, id) in page.iter().enumerate() {
+                let size = *sizes.get(id).ok_or_else(|| anyhow::anyhow!("missing object {id}"))?;
+                anyhow::ensure!((0..=100 << 20).contains(&size), "object too large for offline pack");
+                if i > start && bytes + size > 8 << 20 {
+                    groups.push(page[start..i].to_vec());
+                    start = i;
+                    bytes = 0;
+                }
+                bytes += size;
+            }
+            groups.push(page[start..].to_vec());
+            anyhow::Ok(groups)
+        });
+        groups.flat_map(|result| futures::stream::iter(match result {
+            Ok(groups) => groups.into_iter().map(Ok).collect::<Vec<_>>(),
+            Err(e) => vec![Err(e)],
+        })).map(move |group| async move {
+            self.git_objects(repo, &group?, None).await?.into_iter()
+                .map(|o| o.ok_or_else(|| anyhow::anyhow!("missing git object"))).collect()
+        }).buffered(2).boxed()
     }
 
     /// Returns None for a mixed or unusual want that needs the general walk.
@@ -76,7 +134,14 @@ impl Store {
     ) -> anyhow::Result<Option<Arc<ClonePlan>>> {
         // The graph rooted at an oid is immutable. Ref-dependent include-tag decisions
         // stay outside the cache, as does authorization.
-        let key = (repo.to_owned(), wants.to_vec(), depth, trees, blobs);
+        // Git may repeat HEAD and enumerate branch tips in a different order
+        // from the owner that warmed this plan. Both walks have the same closure.
+        let mut tips = wants.to_vec();
+        if tips.len() <= 4096 {
+            tips.sort_unstable();
+            tips.dedup();
+        }
+        let key = (repo.to_owned(), tips, depth, trees, blobs);
         if let Some(plan) = self.clone_cache.get(&key) {
             return Ok(Some(plan));
         }
@@ -208,6 +273,7 @@ impl Store {
             tokio::task::yield_now().await;
         }
         plan.objects.extend(roots);
+        plan.blob_start = plan.objects.len();
         // Keep versions of the same file adjacent for the pack writer.
         files.sort_by_key(|x| x.0);
         plan.objects.extend(files.into_iter().map(|(_, id)| id));

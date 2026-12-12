@@ -150,9 +150,84 @@ async fn a_bot_pushes_only_its_own_branches() {
     assert!(main.starts_with(git(home, &w, &["rev-parse", "HEAD~1"]).trim()), "main didn't move: {main}");
 }
 
+async fn wait_for_pack(a: &common::App, seconds: u64) {
+    use tokio::time::{Duration, sleep, timeout};
+    let repo = a.code.find_repo("acme", "web").unwrap();
+    let pointer = a.dir.path().join(format!("objects/code/{}/clone/v1/current", repo.id));
+    timeout(Duration::from_secs(seconds), async {
+        while !pointer.exists() { sleep(Duration::from_millis(50)).await; }
+    }).await.expect("owner did not publish the clone pack");
+}
+
+fn pack_deltas(home: &std::path::Path, dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
+        .map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "idx"))
+        .map(|p| git(home, dir, &["verify-pack", "-v", p.to_str().unwrap()])
+            .lines().filter(|l| l.split_whitespace().count() == 7).count()).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clones_reuse_only_wanted_deltas_after_refs_move() {
+    use std::{io::Write, process::{Command, Stdio}};
+    let a = app(None);
+    a.repo("acme", "web").await;
+    let url = format!("{}/git/acme/web.git", a.serve().await);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    git(home, home, &["init", "-q", "source"]);
+    let source = home.join("source");
+    let mut child = Command::new("git").args(["fast-import", "--quiet"]).current_dir(&source)
+        .stdin(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for n in 0..80 {
+        writeln!(input, "commit refs/heads/main\ncommitter A <a@example.org> {} +0000\ndata 4\nedit", 1700000000 + n).unwrap();
+        // Changes at both ends defeat the live writer's prefix/suffix shortcut.
+        let data = format!("{n}\n{}{n}\n", "a long line of shared content\n".repeat(512));
+        writeln!(input, "M 100644 inline file\ndata {}\n{data}", data.len()).unwrap();
+        if n == 0 {
+            for i in 0..150 { writeln!(input, "M 100644 inline f{i}\ndata {}\n{i}", i.to_string().len()).unwrap(); }
+        }
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    git(home, &source, &["reset", "--keep", "main"]);
+    git(home, &source, &["checkout", "-qb", "side"]);
+    write(&source, "excluded", "only on side\n");
+    git(home, &source, &["add", "excluded"]);
+    git(home, &source, &["commit", "-qm", "side"]);
+    let excluded = git(home, &source, &["rev-parse", "HEAD:excluded"]);
+    git(home, &source, &["push", "-q", &url, "main", "side"]);
+    wait_for_pack(&a, 45).await;
+
+    git(home, home, &["clone", "-q", &url, "full"]);
+    assert!(pack_deltas(home, &home.join("full")) > 50);
+    git(home, &source, &["checkout", "-q", "main"]);
+    write(&source, "file", "a new tip\n");
+    git(home, &source, &["commit", "-qam", "move past the pack"]);
+    git(home, &source, &["push", "-q", &url, "main", ":side"]);
+    for (name, flags) in [("later", vec![]), ("partial", vec!["--filter=blob:none", "--no-checkout"]), ("short", vec!["--depth=1"])] {
+        let mut args = vec!["clone", "-q"];
+        args.extend(flags);
+        args.extend([&url, name]);
+        git(home, home, &args);
+        let dir = home.join(name);
+        assert_eq!(git(home, &dir, &["rev-parse", "HEAD"]), git(home, &source, &["rev-parse", "HEAD"]));
+        if name == "partial" {
+            let ids = git(home, &dir, &["rev-list", "--objects", "--missing=print", "HEAD"]);
+            assert!(ids.lines().any(|l| l.starts_with('?')));
+            git(home, &dir, &["checkout", "-q", "main"]);
+        } else {
+            assert!(!git_raw(home, &dir, &["cat-file", "-e", excluded.trim()]).status.success());
+        }
+        if name == "short" { assert_eq!(git(home, &dir, &["rev-list", "--count", "HEAD"]).trim(), "1"); }
+        if name == "later" { assert!(pack_deltas(home, &dir) > 50); }
+        assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "a new tip\n");
+        git(home, &dir, &["fsck", "--strict"]);
+    }
+}
+
 /// Repeatable real-client benchmark. Run with cargo test -p code-control --test git
-/// clone_benchmark -- --ignored --nocapture. Set ROLL_CLONE_SOURCE to push a local repo's
-/// HEAD instead (its unpacked push must fit the server's receive budget).
+/// clone_benchmark -- --ignored --nocapture. Set ROLL_CLONE_SOURCE to import HEAD and origin's branches from a local clone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "clone throughput benchmark"]
 async fn clone_benchmark() {
@@ -182,8 +257,60 @@ async fn clone_benchmark() {
     };
     let head = git(home, &source, &["rev-parse","HEAD"]);
     let start = Instant::now();
-    git(home, &source, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+    if std::env::var_os("ROLL_CLONE_SOURCE").is_some() {
+        // A real history can exceed receive-pack's inflated push limit. Feed the
+        // store bounded batches, then import the commits once all trees exist.
+        use code_store::{Expect, Kind};
+        use std::io::{BufRead, BufReader, Read};
+        let repo = a.code.find_repo("acme", "web").unwrap().id;
+        let ids = home.join("ids");
+        assert!(Command::new("git").current_dir(&source)
+            .args(["rev-list", "--objects", "--no-object-names", "HEAD", "--remotes=origin"])
+            .stdout(std::fs::File::create(&ids).unwrap()).status().unwrap().success());
+        let mut child = Command::new("git").current_dir(&source).args(["cat-file", "--batch"])
+            .stdin(std::fs::File::open(ids).unwrap()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = BufReader::new(child.stdout.take().unwrap());
+        let (mut batch, mut commits, mut size) = (Vec::new(), Vec::new(), 0);
+        loop {
+            let mut line = String::new();
+            if input.read_line(&mut line).unwrap() == 0 { break; }
+            let mut fields = line.split_whitespace().skip(1);
+            let kind = match fields.next().unwrap() {
+                "commit" => Kind::Commit, "tree" => Kind::Tree, "blob" => Kind::Blob, _ => unreachable!(),
+            };
+            let n = fields.next().unwrap().parse::<u64>().unwrap();
+            let mut data = Vec::new();
+            (&mut input).take(n + 1).read_to_end(&mut data).unwrap();
+            assert_eq!(data.pop(), Some(b'\n'));
+            if kind == Kind::Commit {
+                commits.push((kind, data.into()));
+            } else {
+                size += n;
+                batch.push((kind, data.into()));
+                if size >= 32 << 20 {
+                    a.code.store.import_git(&repo, std::mem::take(&mut batch)).await.unwrap();
+                    size = 0;
+                }
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        batch.extend(commits);
+        a.code.store.import_git(&repo, batch).await.unwrap();
+        let cs = a.code.store.changeset_of_git(&repo, &head.trim().parse().unwrap()).unwrap().unwrap();
+        a.code.store.update_ref(&repo, "refs/heads/main", Expect::Absent, Some(cs)).await.unwrap();
+        for line in git(home, &source, &["for-each-ref", "--format=%(objectname) %(refname:strip=3)", "refs/remotes/origin"]).lines() {
+            let (id, name) = line.split_once(' ').unwrap();
+            if name == "HEAD" || name == "main" { continue; }
+            let cs = a.code.store.changeset_of_git(&repo, &id.parse().unwrap()).unwrap().unwrap();
+            a.code.store.update_ref(&repo, &format!("refs/heads/{name}"), Expect::Absent, Some(cs)).await.unwrap();
+        }
+    } else {
+        git(home, &source, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+    }
     eprintln!("import {:?}", start.elapsed());
+    let start = Instant::now();
+    wait_for_pack(&a, 1800).await;
+    eprintln!("background pack {:?}", start.elapsed());
     let fetch = format!("0012command=fetch\n00010032want {}\n0009done\n0000", head.trim());
     let start = Instant::now();
     let mut response = reqwest::Client::new().post(format!("{url}/git-upload-pack")).header("git-protocol", "version=2").body(fetch).send().await.unwrap();
@@ -203,6 +330,7 @@ async fn clone_benchmark() {
         let bytes: u64 = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
             .filter(|f| f.path().extension().is_some_and(|e| e == "pack"))
             .map(|f| f.metadata().unwrap().len()).sum();
-        eprintln!("{name} checkout {elapsed:?}, {bytes} pack bytes");
+        let deltas = pack_deltas(home, &dir);
+        eprintln!("{name} checkout {elapsed:?}, {bytes} pack bytes, {deltas} deltas");
     }
 }

@@ -32,7 +32,7 @@ ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/roll/
 # tini forwards SIGTERM so a stopping node drains. No docker CLI: roll's own checks and previews
 # (`roll.toml`) don't run on these nodes (README.md, "Checks and previews").
 RUN chmod 755 /etc/roll && chmod 644 /etc/roll/rds-global-bundle.pem \
- && apt-get update && apt-get install -y --no-install-recommends ca-certificates tini && rm -rf /var/lib/apt/lists/* \
+ && apt-get update && apt-get install -y --no-install-recommends ca-certificates git tini && rm -rf /var/lib/apt/lists/* \
  && useradd --system --home /data --create-home --uid 10001 roll
 COPY --from=build /usr/local/bin/rolld /usr/local/bin/rolld
 # The health check: GET /v1/code/health on the API port, without curl (bash's /dev/tcp).

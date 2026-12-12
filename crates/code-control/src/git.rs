@@ -78,7 +78,7 @@ fn kind_to_store(k: code_git::Kind) -> Kind {
     }
 }
 
-fn kind_to_git(k: Kind) -> code_git::Kind {
+pub(crate) fn kind_to_git(k: Kind) -> code_git::Kind {
     match k {
         Kind::Commit => code_git::Kind::Commit,
         Kind::Tree => code_git::Kind::Tree,
@@ -159,10 +159,10 @@ impl GitBackend for GitAdapter {
         Ok(obj.map(|(kind, data)| Object { id: *oid, kind: kind_to_git(kind), data }))
     }
 
-    async fn read_objects(&self, repo: &str, oids: &[ObjectId]) -> GitResult<Vec<Option<Object>>> {
+    async fn read_objects(&self, repo: &str, oids: &[ObjectId], limit: Option<u64>) -> GitResult<Vec<Option<Object>>> {
         let r = self.repo(repo)?;
         let ids = oids.iter().map(to_store).collect::<Vec<_>>();
-        let read = self.code.store.git_objects(&r.id, &ids).await.map_err(internal)?;
+        let read = self.code.store.git_objects(&r.id, &ids, limit).await.map_err(internal)?;
         Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
     }
 
@@ -198,6 +198,14 @@ impl GitBackend for GitAdapter {
             Err(e) if e.downcast_ref::<code_store::NotFound>().is_some() => code_git::walk::plan_fetch(self, repo, req).await,
             Err(e) => Err(internal(e)),
         }
+    }
+
+    async fn stored_entries(
+        &self, repo: &str, req: &FetchRequest, objects: &mut Vec<ObjectId>, lease: &Arc<code_git::Lease>,
+    ) -> anyhow::Result<Option<futures::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>>>> {
+        let r = self.repo(repo)?;
+        self.code.schedule_pack(&r.id);
+        self.code.pack_entries(&r.id, req, objects, lease).await
     }
 
     async fn receive(&self, repo: &str, mut req: ReceiveRequest) -> GitResult<ReceiveOutcome> {
