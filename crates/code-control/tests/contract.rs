@@ -748,6 +748,12 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     // Deleted, its download is gone.
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{aid}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await.0, StatusCode::NOT_FOUND);
+    // A draft's files are its writers': a reader gets a 404.
+    let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
+    let did = draft["id"].as_str().unwrap().to_string();
+    let res = a.send(Request::builder().method("POST").uri(format!("{p}/releases/{did}/assets?name=secret.bin")).header("authorization", "Bearer root").body(Body::from(&b"s"[..])).unwrap()).await;
+    let secret: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(a.raw("GET", &format!("{p}/releases/{did}/assets/{}", secret["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
     // A release deleted takes its files.
     let res = upload("notes.txt", b"n", root).await;
     let kept: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();

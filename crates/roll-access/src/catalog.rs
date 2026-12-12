@@ -2733,6 +2733,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
+    row("POST", "/v1/code/inbox/undone", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
