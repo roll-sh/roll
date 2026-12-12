@@ -1189,7 +1189,10 @@ What was decided, and why (2026-12-02):
       an audit that couldn't run stops the build too (it couldn't say none were invalid). npm
       itself exits 1 on a missing signature, so roll reads its answer rather than its exit code.
       It reads npm's signing keys and sigstore's trusted root through sigstore's TUF repository,
-      as npm always does (the build's egress proxy reaches public hosts on 443).
+      as npm always does (the build's egress proxy reaches public hosts on 443). Decided
+      2026-12-12: that's the one host a build reaches beyond the registries, and it's allowed:
+      the check can't verify a signature without that root, the host is npm's own fixed choice
+      rather than anything the package names, and what it answers is itself signed.
     - **Provenance is shown, not required.** Most MCP packages have none. npm's comes from the
       same audit (a verified attestation with a provenance predicate; unknown, `null`, from an
       npm without `--include-attestations`). PyPI's is a file's PEP 740 `provenance` in the
