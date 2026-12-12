@@ -23,6 +23,13 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, ro
 -- An expression over the window's value sorted on: the windows' input in its target list's order.
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) + 1 AS r FROM a361w_t ORDER BY 2, id;
 SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) + 1 AS r FROM a361w_t ORDER BY 2, id LIMIT 4;
+-- The columns the other entries read follow the keys in the select list's order, not the table's; with every
+-- column of the table read too.
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t, id, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT f, id, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t, id, row_number() OVER (PARTITION BY k ORDER BY f) AS r FROM a361w_t ORDER BY r, id;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT f, t, k, id, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id, k, t, f, count(*) OVER (PARTITION BY k) AS r FROM a361w_t ORDER BY r, id;
 -- Under a WHERE, descending, and the rows.
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, rank() OVER (PARTITION BY k ORDER BY f DESC) AS r FROM a361w_t WHERE id % 3 = 0 ORDER BY r DESC, id LIMIT 6;
 SELECT id, rank() OVER (PARTITION BY k ORDER BY f DESC) AS r FROM a361w_t WHERE id % 3 = 0 ORDER BY r DESC, id LIMIT 6;
@@ -37,4 +44,5 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM (SELECT id, row_number() OVER (PARTI
 SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS r FROM a361w_t ORDER BY r, id LIMIT 9) s WHERE id > 3;
 -- A computed key's value is carried, not a NULL in its place.
 SELECT id, r FROM (SELECT id, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS r FROM a361w_t ORDER BY r, id LIMIT 4) s;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS r FROM a361w_t ORDER BY r, id;
 DROP TABLE a361w_t;
