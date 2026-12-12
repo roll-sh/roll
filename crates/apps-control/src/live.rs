@@ -2550,6 +2550,17 @@ impl EnvLive {
         (cap > 0.0).then(|| used / cap * 100.0)
     }
 
+    /// A deleted view's deployment: forgotten, and its instances stopped now, in use or not.
+    pub async fn drop_viewed(&self, deployment: &str) {
+        self.viewed.lock().remove(deployment);
+        let gone: Vec<Arc<Inst>> = self.instances().into_iter().filter(|i| i.deployment == deployment).collect();
+        for i in &gone {
+            let _ = self.runtime.stop(&i.name, Duration::from_secs(5)).await;
+            self.runtime.remove(&i.name).await;
+            self.insts.lock().retain(|x| !Arc::ptr_eq(x, i));
+        }
+    }
+
     /// Instances of deployments asked for by their own URL go a minute after their last
     /// request, and the deployment is forgotten once none is left.
     async fn reap_viewed(&self) {

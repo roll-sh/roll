@@ -33,6 +33,8 @@ POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a
 POST /v1/apps/services/{id}/environments/{env}/data/reset                      operator plumbing for roll previews' resets
 POST /v1/apps/transfers/{tid}/accept                                           a person's call (approving, accepting, cutting off): taking another owner's service in gives it this project's secrets of its names, its network and its bill
 GET /v1/apps/ssh                                                               the dashboard's and `roll apps ssh-keyscan` (the SSH listener's address and host key, for a person's own known_hosts)
+GET /v1/apps/health                                                            the operator's (health, migrations, process control; what this roll apps can do: views)
+* /v1/apps/services/{id}/environments/{env}/views/{name}                       operator plumbing for roll previews' flows (the operator's alone: a view runs a preview's code on copies of its data)
 GET /v1/apps/services/{id}/changes                                             the dashboard's (a server-sent change stream)
 GET /v1/apps/services/{id}/transfers                                           covered by apps_list_transfers (GET /v1/apps/projects/{project}/transfers, both sides)
 GET /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live

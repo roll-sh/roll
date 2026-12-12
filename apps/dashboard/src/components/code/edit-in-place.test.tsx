@@ -1,7 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
-import { EditableBody, EditableTitle } from "./edit-in-place";
+import { EditableBody, EditableTitle, IssueClose } from "./edit-in-place";
 
 /** An issue's title, edited where it's shown: a save that fails keeps what was typed and says why;
  *  one that works puts the title back. */
@@ -64,4 +64,20 @@ it("drops a template that arrives after the description was written", async () =
   await act(async () => arrive("## Summary\n"));
   expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Fixes #12");
   expect(screen.queryByText(/from the repo's template/)).toBeNull();
+});
+
+/** An issue closes the way it ended (GitHub's close reasons): completed, not planned, or a
+ *  duplicate of another, whose number it asks for. */
+it("closes an issue as completed, not planned or a duplicate", async () => {
+  const onState = vi.fn().mockResolvedValue(undefined);
+  const onDuplicate = vi.fn().mockResolvedValue(undefined);
+  render(<IssueClose open onState={onState} onDuplicate={onDuplicate} />);
+  await userEvent.click(screen.getByRole("button", { name: "Close as completed" }));
+  expect(onState).toHaveBeenLastCalledWith("done");
+  await userEvent.click(screen.getByRole("button", { name: "Not planned" }));
+  expect(onState).toHaveBeenLastCalledWith("closed");
+  await userEvent.click(screen.getByRole("button", { name: "Duplicate…" }));
+  expect(screen.getByRole("button", { name: "Close as duplicate" })).toBeDisabled();
+  await userEvent.type(screen.getByLabelText("Duplicate of issue number"), "#12{Enter}");
+  expect(onDuplicate).toHaveBeenCalledWith(12);
 });

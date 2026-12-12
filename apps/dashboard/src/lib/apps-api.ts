@@ -64,6 +64,19 @@ export interface Advice {
 }
 
 /**
+ * The reseal under the current deployment key (`GET /v1/apps/health`; docs/secrets.md, "Key
+ * rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key.
+ */
+export interface AppsHealth {
+  /** The current deployment key's id (a hash, never the key). */
+  key: string;
+  resealed: "all" | number;
+  /** Values no key the node has opens. */
+  unopened: number;
+  finished_at: number | null;
+}
+
+/**
  * roll apps' SSH listener (`GET /v1/apps/ssh`; docs/apps/README.md, "Plain SSH, scp and rsync"):
  * where people's own `ssh`, `scp`, `sftp` and `rsync` reach it (`host`, `port`, `known_hosts`: null
  * when it's off), and its host key to pin, the same on every node.
@@ -1193,6 +1206,18 @@ export interface BuildStep {
   failed?: true;
 }
 
+/** A preview environment's view (docs/apps/http-api.md, "Views"): roll previews' flows runs on
+ * copies of its data. Operator only, so the dashboard never calls it; the type is the contract. */
+export interface View {
+  name: string;
+  /** The deployment it runs again (never its own). */
+  deployment: string;
+  status: "starting" | "ready" | "failed";
+  url: string | null;
+  /** With `failed`: why. */
+  error?: string;
+}
+
 export interface Deployment {
   id: string;
   service: string;
@@ -2195,6 +2220,7 @@ export interface LogQuery {
 export const appsApi = {
   ...servicesApi,
   overview: () => call<Overview>("GET", "/v1/apps"),
+  health: () => call<AppsHealth>("GET", "/v1/apps/health"),
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
   /** The SSH listener's address and host key. */
