@@ -782,15 +782,29 @@ pub async fn put_view(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::acknowledged()
 }
 
-/// The expressions a view get or delete names: its `{name}` list split at commas and never
-/// trimmed (` v1` and `\t` are names, which a role must cover as written), `*` for none or for
-/// `_all` alone (`_all` in a list is a name), as Elasticsearch resolves views (index abstractions
-/// there: `views_crud_as_index_actions`).
-pub fn view_expressions(ctx: &Ctx) -> Vec<String> {
-    match ctx.path_param("name") {
-        None | Some("" | "_all") => vec!["*".to_string()],
-        Some(list) => list.split(',').map(str::to_string).collect(),
+/// The expressions a view or dataset get or delete names: its `name` (the path's `{name}`, else
+/// the `?name=` query parameter, as Elasticsearch reads either) split at commas and never trimmed
+/// (` v1` and `\t` are names, which a role must cover as written), trailing empty ones dropped
+/// (Java's `split`), `*` for none or for `_all` alone (`_all` in a list is a name), as
+/// Elasticsearch resolves views (index abstractions there: `views_crud_as_index_actions`).
+/// Security and the handlers both read the names here, so they never disagree. An empty one
+/// before a name is Elasticsearch's 400.
+pub fn view_expressions(ctx: &Ctx) -> EsResult<Vec<String>> {
+    let list = match ctx.param("name") {
+        None | Some("" | "_all") => return Ok(vec!["*".to_string()]),
+        Some(list) => list,
+    };
+    let mut out: Vec<String> = list.split(',').map(str::to_string).collect();
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
     }
+    if out.is_empty() {
+        return Ok(vec!["*".to_string()]);
+    }
+    if out.iter().any(String::is_empty) {
+        return Err(EsError::invalid_index_name("", "expression cannot be empty"));
+    }
+    Ok(out)
 }
 
 /// The concrete view names among `exprs`, each authorized as given; a wildcard is narrowed to
@@ -825,7 +839,7 @@ fn requested_views(ctx: &Ctx, st: &crate::meta::ClusterState) -> EsResult<Vec<St
     let (_, action) = crate::xpack::security::privileges::action_of(ctx.api.name());
     let visible = crate::xpack::security::index_filter(ctx, &action);
     let listing: Vec<&str> = datasources::hash_ordered(st, VIEWS).into_iter().filter_map(|v| v.get("name").and_then(Value::as_str)).collect();
-    resolve_views(&listing, &view_expressions(ctx), visible)
+    resolve_views(&listing, &view_expressions(ctx)?, visible)
 }
 
 /// `GET _query/view[/{name}]`: views in Elasticsearch's `HashMap` order; every concrete name
@@ -843,7 +857,7 @@ pub fn get_view(ctx: &Ctx) -> EsResult<Reply> {
 /// concrete name is missing.
 pub async fn delete_view(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let doomed = requested_views(ctx, &ctx.state())?;
-    let names: Vec<String> = view_names(&view_expressions(ctx)).map(str::to_string).collect();
+    let names: Vec<String> = view_names(&view_expressions(ctx)?).map(str::to_string).collect();
     ctx.cluster
         .update(move |st| {
             if let Some(n) = names.iter().find(|n| st.metadata.xpack.get(VIEWS, n).is_none()) {

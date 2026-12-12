@@ -483,6 +483,37 @@ impl Results {
 
 #[cfg(test)]
 mod tests {
+    /// An owner with only an index's `read` reaches its own async results (get, stop, delete),
+    /// as on Elasticsearch: the handlers check the owner, not a cluster privilege.
+    #[tokio::test]
+    async fn an_owner_with_only_read_reaches_its_own_results() {
+        use base64::Engine;
+        let c = crate::Cluster::in_memory("own").await;
+        let call = async |m: &str, uri: &str, body: &str, user: bool| {
+            let mut req = if body.is_empty() { crate::EsRequest::new(m, uri) } else { crate::EsRequest::json(m, uri, body.to_string()) };
+            if user {
+                req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("rd:pw123456"))));
+            }
+            let r = crate::rest::handle(&c, req).await;
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        for (m, uri, body) in [
+            ("PUT", "/i/_doc/1?refresh=true", r#"{"n":1}"#),
+            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("PUT", "/_security/user/rd", r#"{"password":"pw123456","roles":["rd"]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, false).await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+        }
+        let (s, b) = call("POST", "/_query/async", r#"{"query":"FROM i | LIMIT 1","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#, true).await;
+        assert_eq!(s, 200, "{b}");
+        let id = crate::json::parse(b.as_bytes()).unwrap().unwrap().get("id").and_then(crate::json::Value::as_str).unwrap().to_string();
+        for (m, uri) in [("GET", format!("/_query/async/{id}")), ("POST", format!("/_query/async/{id}/stop")), ("DELETE", format!("/_query/async/{id}"))] {
+            let (s, b) = call(m, &uri, "", true).await;
+            assert_eq!(s, 200, "{m} {uri}: {b}");
+        }
+    }
+
     use super::*;
     use crate::obj;
 

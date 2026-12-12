@@ -514,15 +514,8 @@ pub async fn put_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
 /// `GET _query/dataset[/{name}]`: naming none, or a wildcard, lists only the datasets the caller
 /// may read, as Elasticsearch narrows them.
 pub fn get_dataset(ctx: &Ctx) -> EsResult<Reply> {
-    get(ctx, DATASETS, "dataset", "datasets", Some(dataset_names(ctx)), caller_may(ctx))
-}
-
-/// The dataset names a request names, read exactly as security authorized them
-/// ([`crate::xpack::esql::view_expressions`]: the path's `{name}`, split but not trimmed, `*`
-/// when it names none): never from the query string or trimmed, which would serve a name
-/// security never checked (`GET _query/dataset?name=other`).
-fn dataset_names(ctx: &Ctx) -> Vec<String> {
-    crate::xpack::esql::view_expressions(ctx)
+    // Named exactly as security checked them (`view_expressions`, which it reads too).
+    get(ctx, DATASETS, "dataset", "datasets", Some(crate::xpack::esql::view_expressions(ctx)?), caller_may(ctx))
 }
 
 /// Whether the caller may act on a dataset of that name with the request's action.
@@ -534,7 +527,7 @@ fn caller_may(ctx: &Ctx) -> impl Fn(&str) -> bool + use<> {
 /// `DELETE _query/dataset/{name}`: names and wildcards (a wildcard may match nothing, and only
 /// reaches the datasets the caller may delete).
 pub async fn delete_dataset(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    let names = dataset_names(ctx);
+    let names = crate::xpack::esql::view_expressions(ctx)?;
     let may = caller_may(ctx);
     let reachable: std::collections::HashSet<String> = ctx.state().metadata.xpack.iter(DATASETS).map(|(k, _)| k.clone()).filter(|k| may(k)).collect();
     ctx.cluster
@@ -617,9 +610,10 @@ mod tests {
         let (s, b) = call("GET", "/_query/dataset/d1a,d2a", "", Some("dsm")).await;
         assert_eq!(s, 403, "{b}");
         assert!(b.contains("on indices [d2a]"), "{b}");
-        // A name in the query string is no name: security never checked it.
+        // A name in the query string is a name, checked as one (both layers read it alike).
         let (s, b) = call("GET", "/_query/dataset?name=d2a", "", Some("dsm")).await;
-        assert!(s == 403 || !b.contains("\"d2a\""), "{s} {b}");
+        assert_eq!(s, 403, "{b}");
+        assert!(b.contains("on indices [d2a]"), "{b}");
         // A dataset role without the cluster's `manage` may not bind a dataset to a data source.
         let (s, b) = call("PUT", "/_query/dataset/d1c", dataset, Some("cre")).await;
         assert_eq!(s, 403, "{b}");

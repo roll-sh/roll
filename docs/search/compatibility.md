@@ -97,8 +97,11 @@ Elasticsearch 9.5.5 authorizes them (checked with federation on):
   `create_dataset`, `read_dataset_metadata`, `delete_dataset`, `manage_dataset`, `manage` and
   `all` grant them, and a put also needs the cluster's
   `cluster:admin/esql/dataset/authorize_datasource` (`manage`).
-- A wildcard, or naming none, reaches only the caller's datasets. Their names are read only
-  from the path, exactly as security checks them, never from a `?name=` query parameter.
+- A wildcard, or naming none, reaches only the caller's datasets.
+- Names come from `{name}`, else a `?name=` query parameter, and are read the same way by
+  security and the handler. This applies to views too. Names are never trimmed. A trailing
+  empty name is dropped. An empty name before another is Elasticsearch's 400
+  `invalid_index_name_exception` "expression cannot be empty".
 
 Before this, a role with only `monitor` could make and delete both. A data source stores no secret
 value today: a put with one gets Elasticsearch's 503, because cluster-state encryption is missing.
