@@ -800,7 +800,9 @@ async fn a_stopped_runs_output_up_to_the_stop_is_kept() {
 async fn one_token_on_two_processes_each_gets_its_own_sealed_values_and_the_newer_link_wins() {
     let toml = "[checks.a]\nimage = \"busybox\"\nrun = \"a\"\nsecrets = \"staging\"\n[checks.b]\nimage = \"busybox\"\nrun = \"b\"\nsecrets = \"staging\"\n";
     let w = world(toml).await;
-    let via = Arc::new(Via { here: AtomicUsize::new(0), secrets: Some(Arc::new(Secrets::default())) });
+    let secrets = Arc::new(Secrets::default());
+    w.app.code.set_secret_env(secrets.clone());
+    let via = Arc::new(Via { here: AtomicUsize::new(0), secrets: Some(secrets) });
     let token = register(&w, "box").await;
     enable(&w, "box", json!(["staging"])).await;
     let mut ws_a = link(&w, &token).await;
