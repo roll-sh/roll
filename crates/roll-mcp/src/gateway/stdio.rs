@@ -697,7 +697,7 @@ impl Gateway {
         let before = up.stdio.clone().unwrap_or_else(|| server.view(&service));
         // What it installed stays until its new deployment's is read, so a change is shown against it.
         let mut after = server.view(&service);
-        if let Some(p) = before.get("packages") {
+        if let Some(p) = before.get("packages").filter(|_| !matches!(server.run, Run::Image(_))) {
             after["packages"] = p.clone();
         }
         let lock = if server.refresh || matches!(server.run, Run::Image(_)) { None } else { self.kept_lock(&up.id, &server.run).await? };
