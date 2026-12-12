@@ -1153,7 +1153,7 @@ pub fn session_log(json: &str, masks: Option<&[String]>, proxied: &Proxied) -> S
     rec.events = rest;
     let mut apart = Vec::new();
     for r in timed {
-        match join(&r, &lines, &page) {
+        match join(&r, &lines, page) {
             Some(n) => lines[n].res = Some(r),
             None => apart.push(r),
         }
