@@ -791,7 +791,7 @@ impl Apps {
             let Ok(pruned) = self.db(move |s| s.prune_deployments(&sid, keep, day_ago)).await else { continue };
             for p in pruned {
                 if p.view {
-                    self.drop_view_networks(&[p.id.clone()]).await;
+                    self.drop_view_networks(std::slice::from_ref(&p.id)).await;
                 }
                 // Its row keeps the key until the object is gone (a failed delete is tried again).
                 if let Some(k) = &p.source
