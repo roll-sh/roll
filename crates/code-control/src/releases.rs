@@ -182,18 +182,29 @@ fn one_in(c: &code_sql::Conn<'_>, repo: &str, id: &str) -> code_sql::Result<Opti
     c.query_row(&format!("SELECT {COLS} FROM releases WHERE repo_id = ? AND id = ?"), params![repo, id], row).optional()
 }
 
-/// Make `tag` at `cs` (it didn't exist). The caller removes it again with [`unmake_tag`] when
-/// the release it was made for isn't stored.
-async fn make_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId) -> Result<()> {
-    code.store
-        .update_ref(&r.id, &format!("refs/tags/{tag}"), Expect::Absent, Some(cs))
-        .await
-        .map_err(|e| Error::Conflict(format!("the tag {tag} couldn't be made: {e:#}")))
+/// Make `tag` at `cs` (it didn't exist), and say so as a git push of it would (a `push` event:
+/// webhooks and automations keyed on tags hear of a release's too). The caller removes it again
+/// with [`unmake_tag`] when the release it was made for isn't stored.
+async fn make_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId, by: Option<&str>) -> Result<()> {
+    let name = format!("refs/tags/{tag}");
+    code.store.update_ref(&r.id, &name, Expect::Absent, Some(cs)).await.map_err(|e| Error::Conflict(format!("the tag {tag} couldn't be made: {e:#}")))?;
+    let after = code.store.info(&r.id, &cs)?.and_then(|i| i.git_commit).map(|g| g.hex());
+    code.emit(&r.id, "push", json!({ "ref": name, "before": null, "after": after, "pusher": by, "accepted": true, "reason": null }));
+    Ok(())
 }
 
-/// Take back a tag this request made, if it's still where it was made.
-async fn unmake_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId) {
-    let _ = code.store.update_ref(&r.id, &format!("refs/tags/{tag}"), Expect::Is(cs), None).await;
+/// Take back a tag this request made, if it's still where it was made (a `push` deleting it).
+async fn unmake_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId, by: Option<&str>) {
+    let name = format!("refs/tags/{tag}");
+    if code.store.update_ref(&r.id, &name, Expect::Is(cs), None).await.is_ok() {
+        let before = code.store.info(&r.id, &cs).ok().flatten().and_then(|i| i.git_commit).map(|g| g.hex());
+        code.emit(&r.id, "push", json!({ "ref": name, "before": before, "after": null, "pusher": by, "accepted": true, "reason": null }));
+    }
+}
+
+/// Who a release's tag is pushed by, as a git push names its pusher: the caller's owner name.
+fn pusher(code: &Code, caller: &Caller) -> Option<String> {
+    code.credit(caller).and_then(|c| code.db.owner_by_id(&c.owner_id).ok().flatten()).map(|o| o.name)
 }
 
 #[derive(Deserialize)]
@@ -300,7 +311,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
             if n.draft {
                 target = Some(cs_id(&cs));
             } else {
-                make_tag(&code, &r, &tag, cs).await?;
+                make_tag(&code, &r, &tag, cs, pusher(&code, &caller).as_deref()).await?;
                 made = Some(cs);
             }
         }
@@ -335,7 +346,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     // Another request's release of the tag won the race, or the write failed: the tag this one
     // made goes again.
     if let (false, Some(cs)) = (matches!(stored, Ok(Some(_))), made) {
-        unmake_tag(&code, &r, &x.tag, cs).await;
+        unmake_tag(&code, &r, &x.tag, cs, pusher(&code, &caller).as_deref()).await;
     }
     let (mut promised, ev) = stored?.ok_or_else(|| Error::Coded(409, "release_exists", format!("{} has a release already", x.tag)))?;
     let shown = ev["release"].clone();
@@ -390,7 +401,7 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
     if before.draft && p.draft == Some(false) && code.store.get_ref(&r.id, &format!("refs/tags/{}", before.tag))?.is_none() {
         let at = before.target.as_deref().unwrap_or(&r.default_branch);
         let cs = code.resolve_rev(&r, at)?;
-        make_tag(&code, &r, &before.tag, cs).await?;
+        make_tag(&code, &r, &before.tag, cs, pusher(&code, &caller).as_deref()).await?;
         made = Some(cs);
     }
     let s = seen(&code, &r, &before)?;
@@ -409,7 +420,7 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         Ok(Some((promised, ev)))
     });
     if let (false, Some(cs)) = (matches!(written, Ok(Some(_))), made) {
-        unmake_tag(&code, &r, &before.tag, cs).await;
+        unmake_tag(&code, &r, &before.tag, cs, pusher(&code, &caller).as_deref()).await;
     }
     let (mut promised, ev) = written?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
     let shown = ev["release"].clone();

@@ -5,8 +5,9 @@
 //! It streams as it's built: a blocking task walks the tree, reads each blob and writes the archive
 //! into a small channel the response reads, so a large repo never sits in memory. A tree past
 //! [`MAX_FILES`] or [`MAX_BYTES`] is a 413 before anything is read (clone it instead). Pushed trees
-//! are hostile: a path with an empty, `.` or `..` part is left out, submodules have no files here,
-//! and a symlink is a symlink entry (never followed).
+//! are hostile: a path with an empty, `.` or `..` part, a `\` or NUL, or a drive letter (`C:`) is
+//! left out (an extractor on Windows reads them as directories), a path the tree repeats is there
+//! once, submodules have no files here, and a symlink is a symlink entry (never followed).
 //!
 //! Each archive holds a blocking thread while it's built, so they're bounded: at most
 //! [`MAX_BUILDING`] at once on a node, and each takes one of its caller's stream slots (the event
@@ -65,9 +66,11 @@ fn parse(spec: &str) -> Option<(&str, Format)> {
     spec.strip_suffix(".tar.gz").map(|rev| (rev, Format::TarGz))
 }
 
-/// A path an archive may hold: relative, no empty, `.` or `..` part.
+/// A path an archive may hold: relative, no empty, `.` or `..` part, no `\` or NUL (Windows'
+/// separator, a C string's end), and no drive letter to start it.
 fn safe(path: &str) -> bool {
-    !path.is_empty() && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+    let drive = path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
+    !path.is_empty() && !drive && !path.contains(['\\', '\0']) && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Parts, Path((owner, repo, spec)): Path<(String, String, String)>) -> Result<Response> {
@@ -152,6 +155,8 @@ fn list(store: &code_store::Store, repo: &str, cs: &ChangesetId) -> Result<Vec<I
         ));
     }
     items.sort_by(|a, b| a.path.cmp(&b.path));
+    // A pushed tree can repeat a name: each path once (a zip refuses a second entry of a name).
+    items.dedup_by(|a, b| a.path == b.path);
     Ok(items)
 }
 
@@ -222,6 +227,22 @@ impl Write for Chunks {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(std::io::Error::other("the download was closed")),
             Err(_) => Err(std::io::Error::other("the download stalled")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe;
+
+    /// What an extractor could write outside its folder, or read as one, stays out.
+    #[test]
+    fn hostile_paths_stay_out() {
+        for ok in ["a.txt", "src/lib.rs", "a/b.c/d", ".github/x.yml", "C"] {
+            assert!(safe(ok), "{ok}");
+        }
+        for bad in ["", "/a", "a//b", "a/./b", "../x", "a/..", "..\\..\\x", "a\\b", "C:\\x", "c:x", "a\0b"] {
+            assert!(!safe(bad), "{bad:?}");
         }
     }
 }

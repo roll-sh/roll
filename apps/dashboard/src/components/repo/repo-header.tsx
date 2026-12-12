@@ -12,6 +12,7 @@ import { RetryImport } from "../code/retry-import";
 import { VisibilityBadge } from "../code/shared";
 import { Portrait } from "./avatar";
 import { CopyBlock, CopyLine } from "./clone-box";
+import { DownloadLink } from "../code/download-link";
 import { Dropdown } from "./dropdown";
 import { LiveStrip } from "./live";
 import { PAGE, Slash } from "./public-header";
@@ -151,12 +152,12 @@ function Clone({ repo }: { repo: Repo }) {
       </p>
       <p className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px]">
         {/* GitHub's Download ZIP: the default branch's files, without git (…/archive/{rev}.zip). */}
-        <a href={archiveUrl(repo, "zip")} download className="inline-flex items-center gap-1.5 text-accent hover:underline">
+        <DownloadLink href={archiveUrl(repo, "zip")} open={repo.visibility === "public"} className="inline-flex items-center gap-1.5 text-accent hover:underline">
           <Download className="size-3.5" strokeWidth={1.5} /> Download ZIP
-        </a>
-        <a href={archiveUrl(repo, "tar.gz")} download className="text-muted hover:text-fg hover:underline">
+        </DownloadLink>
+        <DownloadLink href={archiveUrl(repo, "tar.gz")} open={repo.visibility === "public"} className="text-muted hover:text-fg hover:underline">
           tar.gz
-        </a>
+        </DownloadLink>
       </p>
       <p className="mt-4 text-[13px] font-semibold tracking-[-0.015em]">Land without a checkout</p>
       <div className="mt-2">

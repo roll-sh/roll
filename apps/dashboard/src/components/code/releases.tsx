@@ -1,5 +1,6 @@
 import { FileArchive, Tag } from "lucide-react";
 import { useState } from "react";
+import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { releaseHref, treeHref } from "@/components/repo/paths";
@@ -23,7 +24,24 @@ function Badge({ children, strong = false }: { children: string; strong?: boolea
  * One release (GitHub's): its title, what it is (latest, a prerelease, a draft), who published
  * it when, its notes and its source archives. Its writers edit, publish or delete it here.
  */
-export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }: { repo: string; release: Release; now: number; writer: boolean; linked: boolean; onChanged: (r: Release | null) => void }) {
+export function ReleaseCard({
+  repo,
+  open,
+  release: r,
+  now,
+  writer,
+  linked,
+  onChanged,
+}: {
+  repo: string;
+  /** The repo is public: its downloads are plain links (`DownloadLink`). */
+  open: boolean;
+  release: Release;
+  now: number;
+  writer: boolean;
+  linked: boolean;
+  onChanged: (r: Release | null) => void;
+}) {
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -110,9 +128,9 @@ export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }
           <ul className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
             {(["zip", "tar.gz"] as const).map((ext) => (
               <li key={ext}>
-                <a href={archive(repo, r.tag, ext)} download className="inline-flex items-center gap-1.5 text-accent hover:underline">
+                <DownloadLink href={archive(repo, r.tag, ext)} open={open} className="inline-flex items-center gap-1.5 text-accent hover:underline">
                   <FileArchive className="size-3.5" strokeWidth={1.5} /> Source code ({ext})
-                </a>
+                </DownloadLink>
               </li>
             ))}
           </ul>
