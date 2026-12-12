@@ -54,10 +54,10 @@ pub static LINKED_RUNS: AtomicU64 = AtomicU64::new(0);
 /// (`Scan::fill_count_cols`; tests check which path ran).
 pub static COUNT_COLS: AtomicU64 = AtomicU64::new(0);
 
-/// Column-block runs `Cursor::run_into_cols` took up to a stop (another source's head or the
+/// Column-block runs `Cursor::run_into_cols` took with a stop (another source's head or the
 /// range's end; tests).
 #[cfg(test)]
-static COL_RUN_STOPPED: AtomicU64 = AtomicU64::new(0);
+static COL_RUN_WITH_STOP: AtomicU64 = AtomicU64::new(0);
 
 /// The table a key is of, for `Store::untouched`: its first 4 bytes, a range deletion's
 /// marker's those of the range's start.
@@ -4553,7 +4553,7 @@ impl Cursor {
             if n < max {
                 let (m, ver) = b.run_rows_col(pos, ts, max - n, batch, buf, lazy, stop);
                 #[cfg(test)]
-                COL_RUN_STOPPED.fetch_add((stop.is_some() && m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
+                COL_RUN_WITH_STOP.fetch_add((stop.is_some() && m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
                 if m > 0 {
                     n += m;
                     last = ver;
@@ -9813,7 +9813,7 @@ mod tests {
                 }
             }
         };
-        let stopped = COL_RUN_STOPPED.load(Ordering::Relaxed);
+        let stopped = COL_RUN_WITH_STOP.load(Ordering::Relaxed);
         // An L0 file over the blocks: updates (one in seven), deletions (one in eleven, and the
         // blocks' first and last rows of every other block).
         let mut w: Vec<(Vec<u8>, Option<Bytes>)> = (0..n).filter(|i| i % 7 == 3).map(|i| (key(i), Some(row(i, 1)))).collect();
@@ -9836,7 +9836,7 @@ mod tests {
         s.commit(m, |_| Ok(())).unwrap();
         check("the memtable and an L0 file over the blocks", s.visible_ts());
         check("the memtable and an L0 file over the blocks, the snapshot before", t0);
-        assert!(COL_RUN_STOPPED.load(Ordering::Relaxed) > stopped, "no column-block run stopped at another source's head");
+        assert!(COL_RUN_WITH_STOP.load(Ordering::Relaxed) > stopped, "no column-block run stopped at another source's head");
     }
 
     /// A bare count over a table's column blocks (storage format 5, `Scan::fill_count_cols`)
