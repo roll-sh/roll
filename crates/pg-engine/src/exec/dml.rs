@@ -6378,6 +6378,9 @@ struct BulkDelete {
     /// How much a tuple of the table may be past its stored row's bytes, when its column types
     /// bound that (`toast_gone`).
     slack: Option<usize>,
+    /// Every row's tuple length, when every column is stored, NOT NULL and of a fixed length
+    /// (`sizing::deleted_rows`' `sized` needs no row read then).
+    fixed: Option<usize>,
     /// The batch: each row's key and stored bytes, one after the other, and where each ends.
     buf: Vec<u8>,
     ends: Vec<(u32, u32)>,
@@ -6677,9 +6680,16 @@ impl BulkDelete {
             )
         });
         let n = t.columns.len();
+        let fixed = t.columns.iter().all(|c| c.not_null && !c.dropped && !c.virtual_gen).then(|| {
+            t.columns.iter().try_fold(crate::catalog::relsize::tuple_header(n, false), |off, c| {
+                let (len, align) = crate::catalog::relsize::type_layout(&c.ty);
+                (len > 0).then(|| ((off + align - 1) & !(align - 1)) + len as usize)
+            })
+        });
         Some(BulkDelete {
             need,
             slack: bounded.then_some(32 + n.div_ceil(8) + 16 * n),
+            fixed: fixed.flatten(),
             types: t.columns.iter().map(|c| c.ty.clone()).collect(),
             none: vec![false; t.columns.len()],
             toast_locked: std::cell::Cell::new(false),
@@ -7039,7 +7049,20 @@ impl DeleteNode {
             bulk.toast_locked.set(g);
             Ok(g)
         };
-        super::sizing::deleted_rows(&t, indexes, &gone_keys, &mut was_gone, ctx)?;
+        // (Each row's tuple length from its stored bytes where they size it, else from its
+        // values, and its stored TID: the page past the model it leaves a dead tuple on.)
+        let mut sized = |j: usize| -> Result<(usize, Option<crate::catalog::heapsim::Tid>)> {
+            let bytes = bulk.row(gone[j]).1;
+            let data = super::scan::row_data_fast(bytes);
+            // (A row stored before a column was added has fewer, and a shorter tuple.)
+            let whole = || data.is_some_and(|d| crate::storage::sst::get_varint(d, &mut 0).is_ok_and(|n| n as usize >= bulk.types.len()));
+            let len = match bulk.fixed.filter(|_| whole()).or_else(|| data.and_then(|d| crate::storage::row::stored_tuple_len(d, &bulk.types, &bulk.none))) {
+                Some(len) => len,
+                None => super::sizing::row_tuple_len(&t, &decode_table_row(&t, bytes)?, ctx),
+            };
+            Ok((len, super::scan::stored_tid(bytes)))
+        };
+        super::sizing::deleted_rows(&t, indexes, &gone_keys, &mut was_gone, &mut sized, ctx)?;
         // (Row logging starts with the transaction's id, which its first write takes: asked
         // once the batch's rows are locked.)
         let logged = crate::repl::log::logs_delete(&t, ctx);

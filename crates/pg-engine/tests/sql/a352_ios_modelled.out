@@ -129,11 +129,11 @@ pg_stat_force_next_flush:void
 
 -- SELECT 1
 
-> SELECT indexrelname, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
-indexrelname:name | idx_scan:int8 | idx_tup_fetch:int8
-a352m_b | 1 | 0
-a352m_k | 2 | 0
-a352m_m | 8 | 3936
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352m_b | 1 | 20000 | 0
+a352m_k | 2 | 40000 | 0
+a352m_m | 8 | 81046 | 3936
 -- SELECT 3
 
 > DELETE FROM a352m_t WHERE id % 1000 = 9
@@ -157,11 +157,11 @@ pg_stat_force_next_flush:void
 
 -- SELECT 1
 
-> SELECT indexrelname, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
-indexrelname:name | idx_scan:int8 | idx_tup_fetch:int8
-a352m_b | 1 | 0
-a352m_k | 2 | 0
-a352m_m | 10 | 7832
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352m_b | 1 | 20000 | 0
+a352m_k | 2 | 40000 | 0
+a352m_m | 10 | 121086 | 7832
 -- SELECT 3
 
 > BEGIN

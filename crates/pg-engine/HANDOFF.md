@@ -10846,6 +10846,66 @@ dead tuple, so an update on that page went to the end where 18.6 prunes and stay
 **Lines replaced** (for the push guard): in `exec/sizing.rs`, `placed`'s appended branch, three
 lines from `3028e9f42f` (2026-11-15).
 
+## Tables past the model: a DELETE's dead tuple, and the update that prunes it and stays (agent 351)
+
+`cand/a351-45`: one code commit and this section, on origin's `d99ce8510a`. BENCH "A DELETE's
+dead tuple past the model" has the runs. The second difference found in agent 362's float-sum
+repro (the first was the shared ctids, cand/a351-44).
+
+**The difference.** PostgreSQL 18.6's heap_delete leaves the deleted version on its page. An
+update whose read of the page runs heap_page_prune_opt (free space under a tenth of a page) removes
+it, its line pointer LP_DEAD, and the new version fits there: a HOT update on the same page. Past
+the model (≈400,000 versions) the pages record (`estpages::Record`) knew only what updates did to a
+page, so an update on a page a DELETE had left a dead tuple on found it loaded and full, and put
+its new version at the end of the table. In 362's repro the pages of the rows `DELETE ... WHERE id %
+99991 = 0` removed (636, 1273, 1910, 2547) had one tuple fewer than 18.6's, and page 2949 four more.
+
+**What changed** (`exec/sizing.rs`, `exec/sizing/estpages.rs`, `exec/dml.rs`):
+- `est_deleted`, from `deleted` and `deleted_rows`, finds each deleted row's page as an update finds
+  its old version's: the record's row entry, `moved`, the TID it is stored with, else its run
+  (`EstHeap::run_tid`, which looks at the previous row's run and the next first: a bulk DELETE's
+  rows come in key order). `Record::deleted_on` adds the dead version to the page (`Dead::dead`,
+  its bytes, the deleter's xid), a page not kept starting as loaded (`Page::loaded`, shared with
+  `update_on`), the previous row's slot looked at first. The row's own entry goes.
+- A bulk DELETE sizes each row from its stored bytes (`stored_tuple_len`), decoding it only where a
+  value needs that; a table of fixed-length NOT NULL columns is sized once (`BulkDelete::fixed`),
+  for rows that hold every column (one stored before an ADD COLUMN is shorter).
+- The kept record's form is unchanged: its `Dead` fields hold a deleted version.
+- A row placed nowhere (no record entry, `moved`, stored TID or row id) is left out, as before.
+  A primary-key table's bulk-deleted rows were checked: a 20-row bulk DELETE of a 20,000-row table
+  past a 5,000-version model gives 18.6's places for the updated neighbours (`(2,227)` ... `(24,227)`;
+  before, `(88,113)` ...).
+
+**Cost** (BENCH has the runs): the bulk script's `delete_quarter` (250,000 rows past the model)
+3.622 -> 3.823 G, +5.55%, about 800 instructions a deleted row; its other steps level; TPC-B level
+(it runs no DELETE). By the step's profile, of +201 M: `est_deleted` (the key's hash, the record's
+row entry, the `moved` lookup, the row's entry cleared) +86 M, `stored_tuple_len` +68 M, `run_tid`
++16 M, `deleted_on` +13 M, `stored_tid` +6.5 M. A first build cost +8.0% (1,160 a row); the run and
+page-slot hints, the rows collected once and the fixed-length shortcut took it here. Approximating
+the dead bytes (the stored row's length, or the page's as-loaded row size) would save most of the
+sizing, but it decides the very fits this change is for, so it stays exact (the coordinator's call).
+
+**Tests** (PostgreSQL 18.6): `big_tables::an_update_stays_where_a_delete_left_room`, a table keyed
+by row ids and one with a primary key, a row deleted alone and three in one statement, then updates
+of their pages' neighbours (`(0,227)=101 (2,227)=501 (6,227)=1501`; roll gave `(13,63)..(13,65)`),
+and the scan's order; modelled and past the model. A mutant that drops `est_deleted` fails it.
+
+**362's repro after this and cand/a351-44:** every page holds as many tuples as 18.6's. The sum still
+differs (`1.200000002939596e+18` against `1.2000000029395932e+18`): the order of rows within pages
+(row 99983 at `(2745,94)` in 18.6, `(2745,99)` here), because an UPDATE past the model places its
+new versions in key order, not in the order 18.6's scan reaches the old ones. That is cand/a351-46.
+
+**Left:**
+- an UPDATE past the model places its new versions in key order (above; cand/a351-46);
+- a system column in an aggregate's FILTER (`SELECT count(*) FILTER (WHERE (ctid::text::point)[0]
+  >= 88) FROM t` fails with "column \"ctid\" does not exist", 18.6 runs it): agent 361's binder
+  fix, cand/a361-27.
+
+**Lines replaced** (for the push guard): in `exec/dml.rs` and `exec/sizing.rs`, the bulk DELETE's
+call of `deleted_rows` and its signature, a line each from `0257cd8880` (agent 321, 2026-11-25); in
+`exec/sizing/estpages.rs`, `update_on`'s three as-loaded lines from `6d1921a99a` (agent 331,
+2026-11-26), moved unchanged into `Page::loaded`.
+
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
 `cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
@@ -28857,6 +28917,72 @@ lsm-states' oltp cells are within ±0.6% of origin. A TPC-B transaction at 32 cl
 quick-check with `QC_CHECKED=1` (with this candidate's quick-check line, so the store's tests and the
 checked build ran), crash-binary.
 
+## An index scan's run of equal keys counts each of its rows in idx_tup_read (agent 352)
+
+After an UPDATE, a key's versions sit in the index next to each other. An index scan that takes a run of equal
+keys out in heap order (the modelled heap's order, `next_raw` and the two by-reference paths) counted the run's
+first row against the entries it walked (`Kills::passed`) and none of the others. So pg_stat_user_indexes'
+idx_tup_read came out below PostgreSQL 18.6's after an UPDATE or a DELETE, and the golden
+`a352_ios_modelled` had stopped comparing it there (cand/a352-25). cand/a352-27, first commit.
+
+**What changed** (`exec/scan.rs`): after `k.passed(&prefix)` at the three run sites, `k.rows_read(run.len() - 1)`
+counts the run's other rows too.
+
+**Test**: `a352_ios_modelled` compares idx_tup_read again after the UPDATE and the DELETE, recorded from 18.6
+(a352m_m: 81,046 and 121,086).
+
+## A partial index's implied quals are left out at execution (agent 352)
+
+PostgreSQL leaves the restriction clauses a partial index's predicate implies out of an index scan's plan
+(check_index_predicates keeps them out of indrestrictinfo; create_indexscan_plan uses it). roll's EXPLAIN already
+left them out (`ScanDesc`), but the executor still evaluated them in the scan's filter. For an index-only scan
+whose implied qual reads a column the index doesn't hold, that filter meant fetching every row, since
+cand/a352-25 lets an index-only scan make its rows from entries only when the entries hold every column the filter
+reads. Agent 361's report. cand/a352-27, second commit.
+
+**What changed.**
+
+- `sql/plan.rs`: `ScanPlan::pred_implied: Option<Arc<(u32, Vec<Expr>)>>`: the partial index's oid and the
+  restriction clauses its predicate implies.
+- `sql/paths.rs`: `apply` clears it first, and for a chosen index path on a partial index records the rel's quals
+  that `IndexInfo::implies` accepts. `rechoose` / `unchosen` carry or clear it. `dml.rs`, `syscat.rs` and
+  `select.rs`'s literals set it to `None`.
+- `exec/scan.rs`: `pred_reduced` gives `open_scan_as` a copy of the plan without those conjuncts in its filter,
+  only when the scan uses that same index and has no row mark, `with_key` or `current_of`. A conjunct is left out
+  only when it is the same expression (`Expr::same_as`) as one recorded. `PRED_IMPLIED_LEFT_OUT` counts them.
+- A partial hash index: PostgreSQL keeps its implied quals as a Filter (no amoptionalkey, so check_index_predicates
+  leaves them in indrestrictinfo). roll's EXPLAIN dropped the line, through `IndexInfo::implies_plan`, which had no
+  hash exception. The `ScanDesc` filter now uses `implies`, and `implies_plan` is folded into it. Both lines came
+  in with `96d465601d`; agent 361 found it and OK'd the change.
+
+Not left out (PostgreSQL's is_target_rel): an UPDATE's, a DELETE's and a FOR UPDATE's scan, which recheck their
+quals.
+
+**Rewritten forms.** A probe of the counter (not kept) found every form tried left out, with the right count:
+`b < 5 + 5`, `10 > b`, `b < 10::bigint`, the qual written twice (both left out), a prepared `b < $1` run with
+10, and a prepared statement's generic plan (six executions). No form tried reached the executor different from
+the planner's. A conjunct that did would stay in the filter and be evaluated.
+
+**Tests.**
+
+- `stored_filters::partial_index_implied_quals_are_left_out`: the counter moves for an implied qual, not for
+  `b < 5`, which the predicate doesn't imply, nor for an UPDATE's scan; counts right.
+- `a352_partial_implied` (recorded from 18.6): a fully implied qual (an Index Only Scan, no Filter); one only partly
+  implied (`Filter: (b > 3)`); a qual implying an OR predicate; a constant expression; an index-only scan whose
+  implied qual reads a column the index doesn't hold; a partial hash index with and without costs, `b < 5` under
+  it, and its bitmap form; an UPDATE's, a DELETE's and a FOR UPDATE's scan.
+- Mutant: `apply` recording every restriction clause as implied makes `a352_partial_implied` fail (plain,
+  shuffled and wire).
+
+**Measured** (BENCH "A partial index's implied quals left out"): 20,000 nested-loop rescans of the partial index
+-50.3% (1,372 M -> 681 M user instructions), the per-rescan copy of the plan included; a point read through it
+-19.3%; a plain point read level.
+
+**Checks** (on the code, `c123310527` on origin `2096d744dc`; replayed onto `d99ce8510a` with the same diff):
+stored_filters, every `a352_` golden, the mutant, quick-check with `QC_CHECKED=1` (196 tests plain and checked,
+regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). Agents 356 and 361 OK'd the
+scan.rs and planner lines first.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -30971,6 +31097,69 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (agent 360)
+
+BENCH "Joins under count(*), stage 2C" has the tables. Measured on origin `d99ce8510a` (`cand/a360-19` landed),
+handed in as `cand/a360-20` on `759ea99385`. Between them landed agent 352's index scan's run of equal keys and its
+partial index scan (`exec/scan.rs`, `sql/paths.rs`, `plan.rs`, the binder) and agent 351's DELETE past the model
+(`exec/dml.rs`, `sizing.rs`); none of them changes `HashJoinNode`. It is stage 2C of the Stage 2 plan the coordinator
+approved.
+
+**The two cuts** (`exec/nodes.rs`, `HashJoinNode`), the shares agent 361's chain of twelve joins measured before 2A:
+
+1. *Which inner rows matched* (0.8%). `step` set `self.matched[j]` for every candidate that passed the join's
+   condition, whatever the join; only a right or full join reads it, for its NULL-extended inner rows
+   (`unmatched_right`, with the workers' `shared_matched`). It is now kept for those only (`track`, read once before
+   the candidates' loop), and `build` and `load_batch` allocate it for those only (`matched_rows`).
+2. *Its start, asked at every step* (1.2%). A merge right or full join's rows, the outer side's first row before the
+   build, the probes' stage, the build, an empty table's end and the outer side's restriction to the inner keys were
+   asked again at each of `step`'s calls. They are now `start` (`#[cold]`, `#[inline(never)]`), run until it has run
+   through once (`ready`); the code moved unchanged but for its returns (script-checked). Once through none of it does
+   anything again: the table is never dropped (`next_batch` replaces a batch's), the probes' stage and the restriction
+   are tried once, and an empty inner side is known at the build. A merge right or full join makes all its rows in
+   its start and returns them from there, so it never marks itself ready.
+
+**Measured** (plain dist builds, base / 2C / 2C / base; outputs hashed, equal in every pass): agent 361's chain of
+nine 193.19 -> 176.42 M user instructions a statement (-8.7%), of twelve 546.75 -> 465.64 M (-14.8%), a snowflake of
+seven -3.0%, the stars -0.6% and -0.1%; against PostgreSQL 18.6 (361's 229 and 1,206 M) the chain of nine 0.84x ->
+0.77x, of twelve 0.45x -> 0.39x. Far more than the shares before 2A (2.0% together): after 2A the joins' rows no
+longer go up through the nodes above, so `HashJoinNode::step` is most of what is left (33.7% and 55.4%). The 22
+level (65.121 -> 65.108 G, -0.02%, both orders; q13 +0.20%, inside its spread), TPC-B level (387,204 against 387,694
+in the plan mix's usual mode, +0.13%; 459,299 against 448,058 in its other).
+
+**Correctness.**
+
+- *Golden* `a360_step_cuts`, recorded from PostgreSQL 18.6: right and full joins (hash, several batches, a Merge
+  Full Join, a Parallel Hash Full Join under a Gather) with quals beyond the keys rejecting some hash matches; inner,
+  left, semi and anti joins over the same rows; an empty inner side (the rows the scans read: see "Open" below);
+  merge left joins. Each join's rows are aggregated as well as counted, so 2A's count(*) path stands in for none of
+  them.
+- *Mutants*, each failing the golden: `self.matched` kept for full joins only (every inner row of the right joins
+  came out NULL-extended: sum 4,501,500 against 1,609,208, two counts +2,000 and +1,894); a merge right or full join
+  marked ready at its first step (the Merge Full Join's query fails: the next step reads a table it never built).
+  A FULL JOIN with a qual beyond its keys can't be a merge join (18.6 plans a disabled Hash Full Join), so the
+  golden's merge full join has its keys only; without one the second mutant survived the first form of the golden.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Open: two `pg_stat_user_tables` gaps against PostgreSQL 18.6** (found writing the golden; neither 2C's, both to fix
+later). Checked one query at a time on 18.6, a 20,000-row outer table and an empty inner one; the golden reads only
+`seq_tup_read` around these joins, where the two agree.
+
+1. *A NOT EXISTS planned as a Nested Loop Anti Join over an empty table*: 18.6 rescans the inner seq scan once for
+   each outer row and counts each, `seq_scan` +20,000 for the empty table (20,004 over the golden's five joins);
+   roll counts 1 for that join (5 over the five).
+2. *A hash join whose inner side is empty*: 18.6 begins no scan of the outer side for an inner, semi or right join
+   (`seq_scan` +0: the scan begins at its first fetch, which never comes); roll begins it and reads nothing
+   (`seq_scan` +1 each, `seq_tup_read` +0). In `HashJoinNode::start` the probes' stage asks the outer side's
+   `pipeline` before the build and the empty table's end; that order predates 2C.
+
+**Left.**
+
+- **`project_moving`, next (mine, the coordinator's):** a projection's columns move in place only when their sources
+  increase, so `SELECT id, row_number() OVER (...) r, k` makes a new row each time (agent 361: +7% on 1M rows); any
+  distinct columns in any order, as a permutation applied by cycles. Its own candidate.
+- **2B and Stage 3, parked**, and **agent 362's ungrouped aggregate**: as in stage 2A, below.
 
 ## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (agent 360)
 
