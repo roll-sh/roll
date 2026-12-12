@@ -1520,7 +1520,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     fn bind_statement_body(&mut self, n: &pb::Node) -> Result<Analyzed> {
-        self.want_sys |= mentions_sys_column(n);
+        self.want_sys |= mentions_sys_column(n, None);
         // A relation with rules: the statements they make of it (planned already).
         if let Some((plan, cols)) = self.bind_rewritten(n)? {
             self.check_untyped_params()?;
@@ -2957,52 +2957,29 @@ pub fn unify_types(types: &[DataType], context: &str) -> Result<DataType> {
     }
 }
 
-/// Whether a statement references ctid / xmin / xmax / cmin / cmax anywhere.
-fn mentions_sys_column(n: &pb::Node) -> bool {
-    let Some(ne) = n.node.as_ref() else {
-        return false;
-    };
-    // pg_query's walker doesn't descend into RETURNING lists (of the statement, or of a
-    // data-modifying WITH query in it).
-    let returning_sys = |list: &Option<pb::ReturningClause>| {
-        crate::sql::binder::ast::returning(list)
-            .iter()
-            .any(mentions_sys_column)
-    };
-    // Nor into window definitions or an aggregate's ORDER BY (WITHIN GROUP too).
-    fn window_sys(w: &pb::WindowDef) -> bool {
-        w.partition_clause.iter().chain(&w.order_clause).any(mentions_sys_column)
-    }
-    let own = match ast::inner(n) {
-        Some(pg_query::NodeEnum::WindowDef(w)) => window_sys(w),
-        Some(pg_query::NodeEnum::InsertStmt(s)) => returning_sys(&s.returning_clause),
-        Some(pg_query::NodeEnum::UpdateStmt(s)) => returning_sys(&s.returning_clause),
-        Some(pg_query::NodeEnum::DeleteStmt(s)) => returning_sys(&s.returning_clause),
-        Some(pg_query::NodeEnum::MergeStmt(s)) => returning_sys(&s.returning_clause),
-        _ => false,
-    };
-    own || ne.nodes().into_iter().any(|(node, _, _, _)| match node {
-        // (pg_query's walker doesn't descend into COLLATE either: look at its argument.)
-        pg_query::NodeRef::CollateClause(c) => c.arg.as_deref().is_some_and(mentions_sys_column),
-        // (Nor into an indirection's argument: `(f(xmin)).field`.)
-        pg_query::NodeRef::AIndirection(a) => a.arg.as_deref().is_some_and(mentions_sys_column),
-        pg_query::NodeRef::ColumnRef(c) => match c.fields.last().and_then(ast::inner) {
-            Some(pg_query::NodeEnum::String(s)) => {
-                crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == s.sval)
-            }
+/// Whether a statement references ctid / xmin / xmax / cmin / cmax anywhere: its tables' scans carry
+/// them then. Every node of it is looked at (`nodewalk::any`, generated from the parse tree's types):
+/// pg_query's own walk is for the tables a statement names and skips most of an expression's children
+/// (an aggregate's FILTER, `ARRAY[...]`, a CASE's argument, VALUES rows, ON CONFLICT, ...).
+///
+/// The walk recurses as deep as the tree goes: `text_len` is the length of the text the tree was
+/// parsed from when that isn't the running statement's (a view's query, a policy's expression).
+fn mentions_sys_column(n: &pb::Node, text_len: Option<usize>) -> bool {
+    let walk = || {
+        crate::sql::nodewalk::any(n, &mut |n| match ast::inner(n) {
+            Some(pg_query::NodeEnum::ColumnRef(c)) => match c.fields.last().and_then(ast::inner) {
+                Some(pg_query::NodeEnum::String(s)) => {
+                    crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == s.sval)
+                }
+                _ => false,
+            },
             _ => false,
-        },
-        pg_query::NodeRef::InsertStmt(s) => returning_sys(&s.returning_clause),
-        pg_query::NodeRef::UpdateStmt(s) => returning_sys(&s.returning_clause),
-        pg_query::NodeRef::DeleteStmt(s) => returning_sys(&s.returning_clause),
-        pg_query::NodeRef::MergeStmt(s) => returning_sys(&s.returning_clause),
-        pg_query::NodeRef::FuncCall(f) => {
-            f.agg_order.iter().any(mentions_sys_column) || f.over.as_deref().is_some_and(window_sys)
-        }
-        pg_query::NodeRef::WindowDef(w) => window_sys(w),
-        pg_query::NodeRef::SelectStmt(s) => s.window_clause.iter().any(mentions_sys_column),
-        _ => false,
-    })
+        })
+    };
+    match text_len {
+        Some(len) => crate::stack::with_headroom(crate::stack::tree_headroom(len), walk),
+        None => crate::stack::with_tree_headroom(walk),
+    }
 }
 
 /// Scope entry for a table, with columns at row positions 0.. (the table's physical layout).

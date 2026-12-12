@@ -116,6 +116,8 @@ BASE=$(git merge-base "${QC_BASE:-origin/docs/postgres-architecture-strategy}" H
 tests_for() {
   case $1 in
     crates/pg-engine/Cargo.toml|Cargo.toml|Cargo.lock) echo ALL CRASH ;;
+    # The memtable's skiplist: the store's tests and the lib's (storage::tests).
+    vendor/crossbeam-skiplist/*) echo crash_bulk storage_linked_gc crash_ctids storage_format storage_read_once lib ;;
     # A shared test module: the test files that include it by #[path], else every one.
     crates/pg-engine/tests/common/*)
       u=$(grep -l "#\[path = \"common/${1##*/}\"\]" crates/pg-engine/tests/*.rs 2>/dev/null | sed 's,.*/,,; s,\.rs$,,')
@@ -158,7 +160,8 @@ SEL="golden wire wire_waits ${QC_TESTS:-}"
 [ -n "${QC_ALL:-}" ] && SEL="$SEL ALL"
 ENGINE=0
 while read -r f; do
-  case $f in crates/pg-engine/*|Cargo.toml|Cargo.lock) ENGINE=1 ;; esac
+  # (The vendored skiplist is the memtable's: an engine change. vendor/kafka-protocol isn't the engine's.)
+  case $f in crates/pg-engine/*|Cargo.toml|Cargo.lock|vendor/crossbeam-skiplist/*) ENGINE=1 ;; esac
   SEL="$SEL $(tests_for "$f")"
   # The lib's unit tests cost a second build of the engine (cfg(test)): only for a changed file
   # that has some.

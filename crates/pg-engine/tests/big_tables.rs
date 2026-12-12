@@ -1489,6 +1489,46 @@ fn rows_inserted_after_new_versions_on_the_fill_page() {
     }
 }
 
+/// An update on a page a DELETE left a dead tuple on stays there, as PostgreSQL 18.6's
+/// heap_page_prune_opt makes the room (its answers below): a table keyed by row ids and one
+/// with a primary key, one row deleted alone and three in one statement, modelled and past the
+/// model. (Past the model the pages record didn't know a deleted tuple: the new versions went
+/// to the end.)
+#[test]
+fn an_update_stays_where_a_delete_left_room() {
+    let steps: [(&str, &[&str]); 2] = [
+        (
+            "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM {t} WHERE id IN (101, 501, 1501, 3000)",
+            &["[Text(\"(0,227)=101 (2,227)=501 (6,227)=1501 (13,62)=3000\")]"],
+        ),
+        ("SELECT string_agg(id::text, ',') FROM (SELECT id FROM {t} OFFSET 2990) s", &["[Text(\"2995,2996,2997,2998,2999,3000\")]"]),
+    ];
+    for big in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let go = || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            for (t, key) in [("di", ""), ("dp", " PRIMARY KEY")] {
+                run(
+                    &mut s,
+                    &format!(
+                        "CREATE TABLE {t} (id int{key}, v int) WITH (autovacuum_enabled = off);
+INSERT INTO {t} SELECT g, g FROM generate_series(1, 3000) g;
+DELETE FROM {t} WHERE id = 100;
+DELETE FROM {t} WHERE id % 1000 = 500;
+UPDATE {t} SET v = v + 1 WHERE id IN (101, 501, 1501)"
+                    ),
+                );
+                for (q, want) in steps {
+                    let q = q.replace("{t}", t);
+                    assert_eq!(rows(&mut s, &q), want, "{q}, too big to model: {big}");
+                }
+            }
+        };
+        if big { with_max_versions(1000, go) } else { go() }
+    }
+}
+
 /// A multi-insert COPY into unique indexes empty as it starts (`dml::FreshUnique`: its keys
 /// checked against those it entered) still waits for another transaction writing one of its
 /// keys, then fails when that one commits (a transaction has ended since the COPY began: the

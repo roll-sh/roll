@@ -4574,7 +4574,7 @@ impl Binder<'_, '_> {
         self.check_view_restricted(v)?;
         let node = ast::parse_stmt(&v.query)?;
         // A view reading ctid / xmin / …: its tables' scans carry them.
-        self.want_sys |= super::mentions_sys_column(&node);
+        self.want_sys |= super::mentions_sys_column(&node, Some(v.query.len()));
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         self.levels.push(lvl);
@@ -4958,6 +4958,7 @@ impl Binder<'_, '_> {
                     table: t.clone(),
                     index: None,
                     filter: None,
+                    pred_implied: None,
                     with_key: false,
                     reverse: false,
                     mark,
@@ -5076,6 +5077,7 @@ impl Binder<'_, '_> {
                             table: t.clone(),
                             index: None,
                             filter: None,
+                            pred_implied: None,
                             with_key: false,
                             reverse: false,
                             mark,
