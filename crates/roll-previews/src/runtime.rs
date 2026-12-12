@@ -132,6 +132,8 @@ const BROWSERS_DOCKERFILE: &str = "FROM {image}\nRUN npm install -g --no-audit -
 /// How long building [`BROWSERS_IMAGE`] may take (a registry that doesn't answer isn't waited on).
 const BROWSERS_BUILD: Duration = Duration::from_secs(180);
 const BROWSERS_JS: &str = include_str!("browsers.js");
+/// A replay's photos past 1 MiB shrunk by Chromium in [`BROWSERS_IMAGE`] (`shrink.js`).
+const SHRINK_JS: &str = include_str!("shrink.js");
 /// axe-core's WCAG rules for the screenshot's session (vendored, MPL-2.0): 640 KB, past what one
 /// environment variable may hold, so it goes in on the container's stdin.
 const AXE_JS: &str = include_str!("../vendor/axe-core/axe.min.js");
@@ -2462,6 +2464,85 @@ fn merge_story_shards(shards: Vec<(Vec<crate::ports::PageShot>, crate::Skipped)>
 
 /// How many of a change's first stories the other browsers take (`story:<id>@<browser>`).
 pub const STORIES_IN_BROWSERS: usize = 5;
+
+/// How long one run shrinking a recording's photos may take: Chromium's start, then each photo.
+fn shrink_for(photos: usize) -> Duration {
+    Duration::from_secs(20 + 15 * photos as u64)
+}
+
+/// The reasons `shrink.js` gives that roll repeats (what the sandbox writes is the page's picture's
+/// doing: anything else is said as the last).
+const SHRINK_WHYS: [&str; 3] = ["it doesn't decode", "still past 1 MiB", "it couldn't be drawn"];
+
+/// A replay's photos past 1 MiB (docs/previews.md, "Its pictures and fonts, from roll"), shrunk in
+/// `image` (roll's browsers image, [`BROWSERS_IMAGE`]) by Chromium, which decodes pages' pictures
+/// for a living, so rolld's process never decodes one: one container for them all, with no
+/// network (`--network none`), no capabilities, read-only but a small /tmp, 1 GiB and one CPU,
+/// within [`shrink_for`]; the photos go in on its stdin and come back a line each, read up to
+/// their caps. Each one's WebP (within [`crate::recording::assets::PICTURE_MAX`], checked again by
+/// whoever keeps it), or why not, in order.
+pub async fn shrink_in(image: &str, photos: &[crate::recording::assets::Shrink]) -> anyhow::Result<Vec<Result<Vec<u8>, String>>> {
+    use base64::Engine as _;
+    use crate::recording::assets::PICTURE_MAX;
+    let mut id = [0u8; 6];
+    getrandom::fill(&mut id)?;
+    let run = format!("roll-previews-shrink-{}", hex::encode(id));
+    let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "-i".into(), "--name".into(), run.clone(), "--network".into(), "none".into()];
+    args.extend(["--label".into(), format!("{}=preview", code_preview::docker::LABEL)]);
+    if let Some(l) = code_preview::docker::home_label() {
+        args.extend(["--label".into(), l]);
+    }
+    args.extend(["--cap-drop".into(), "ALL".into(), "--security-opt".into(), "no-new-privileges".into(), "--read-only".into(), "--tmpfs".into(), "/tmp:rw,size=256m".into()]);
+    args.extend(code_preview::docker::limits(1024, 1.0));
+    args.extend(["--env".into(), "HOME=/tmp".into(), "--env".into(), format!("ROLL_SHRINK_JS={SHRINK_JS}"), image.into(), "sh".into(), "-c".into(), r#"node -e "$ROLL_SHRINK_JS""#.into()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut input = String::new();
+    for p in photos {
+        let line = serde_json::json!({ "d": base64::engine::general_purpose::STANDARD.encode(&p.bytes), "type": p.kind, "scale": p.scale, "side": p.side, "max": PICTURE_MAX });
+        input.push_str(&line.to_string());
+        input.push('\n');
+    }
+    let within = shrink_for(photos.len());
+    let max = photos.len() * (PICTURE_MAX * 4 / 3 + 256) + 4096;
+    let out = match tokio::time::timeout(within, docker_with_input(&argv, input, max)).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            code_preview::docker::remove(&run).await;
+            return Err(e);
+        }
+        Err(_) => {
+            code_preview::docker::remove(&run).await;
+            anyhow::bail!("shrinking took over {} s", within.as_secs());
+        }
+    };
+    #[derive(serde::Deserialize)]
+    struct Line {
+        #[serde(default)]
+        webp: Option<String>,
+        #[serde(default)]
+        why: Option<String>,
+    }
+    let mut lines = out.lines().map(|l| serde_json::from_str::<Line>(l).ok());
+    Ok(photos
+        .iter()
+        .map(|_| match lines.next().flatten() {
+            Some(Line { webp: Some(b), .. }) => base64::engine::general_purpose::STANDARD.decode(b.trim()).ok().filter(|b| b.len() <= PICTURE_MAX).ok_or_else(|| SHRINK_WHYS[2].to_string()),
+            Some(Line { why: Some(w), .. }) => Err(SHRINK_WHYS.iter().find(|k| **k == w).unwrap_or(&SHRINK_WHYS[2]).to_string()),
+            _ => Err(SHRINK_WHYS[2].to_string()),
+        })
+        .collect())
+}
+
+#[async_trait::async_trait]
+impl crate::ports::Shrinker for Runtime {
+    /// Only where previews run in Docker, in [`BROWSERS_IMAGE`] (built once a node, as the other
+    /// browsers' screenshots build it).
+    async fn shrink(&self, photos: Vec<crate::recording::assets::Shrink>) -> anyhow::Result<Vec<Result<Vec<u8>, String>>> {
+        anyhow::ensure!(self.iso.name() == "docker", "photos are shrunk only where previews run in Docker");
+        self.browsers_image().await?;
+        shrink_in(BROWSERS_IMAGE, &photos).await
+    }
+}
 
 /// A container of the other browsers' image in service `name`'s network, locked down (no
 /// capabilities, read-only but its /tmp, 1 GiB and one CPU), its URL the service's.

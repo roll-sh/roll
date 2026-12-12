@@ -562,6 +562,16 @@ CREATE TABLE IF NOT EXISTS replay_asset_uses (
     PRIMARY KEY (preview_id, rec, slot)
 );
 CREATE INDEX IF NOT EXISTS replay_asset_uses_digest ON replay_asset_uses (preview_id, digest);
+-- Why one a recording lists wasn't kept, where roll tried and said (a photo past 1 MiB it couldn't
+-- shrink under it, another site's font it couldn't fetch): what its route's 404 says. Gone with
+-- the recording, as its uses are.
+CREATE TABLE IF NOT EXISTS replay_asset_skips (
+    preview_id TEXT NOT NULL,
+    rec TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    why TEXT NOT NULL,
+    PRIMARY KEY (preview_id, rec, slot)
+);
 -- A preview's key for its replay assets' digests (32 random bytes, base64), sealed.
 CREATE TABLE IF NOT EXISTS replay_asset_keys (
     preview_id TEXT NOT NULL PRIMARY KEY,
@@ -1351,6 +1361,14 @@ fn prune_replay_assets(c: &Conn<'_>, of: Pruned<'_>) -> code_sql::Result<()> {
         [arg],
     )?;
     c.execute(&format!("DELETE FROM replay_assets WHERE {which} AND NOT EXISTS (SELECT 1 FROM replay_asset_uses u WHERE u.preview_id = replay_assets.preview_id AND u.digest = replay_assets.digest)"), [arg])?;
+    c.execute(
+        &format!(
+            "DELETE FROM replay_asset_skips WHERE {which} \
+             AND NOT EXISTS (SELECT 1 FROM note_recordings r WHERE r.preview_id = replay_asset_skips.preview_id AND r.token = replay_asset_skips.rec) \
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.preview_id = replay_asset_skips.preview_id AND s.id = replay_asset_skips.rec)"
+        ),
+        [arg],
+    )?;
     Ok(())
 }
 
@@ -2327,7 +2345,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -5117,6 +5135,26 @@ impl Store {
             c.execute("INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, rec, slot) DO NOTHING", params![id, rec, slot, digest])?;
             Ok(if stored.is_some() { AssetKept::Shared } else { AssetKept::New })
         })
+    }
+
+    /// Why recording `rec`'s picture or font at `slot` wasn't kept (`why`: a reason roll wrote,
+    /// never the page's words), only while `rec` is kept, in the same write.
+    pub fn skip_replay_asset(&self, id: &str, rec: &str, slot: &str, why: &str) -> Result<()> {
+        let why: String = why.chars().take(200).collect();
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO replay_asset_skips (preview_id, rec, slot, why) \
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM note_recordings WHERE preview_id = ?1 AND token = ?2) OR EXISTS (SELECT 1 FROM sessions WHERE preview_id = ?1 AND id = ?2) \
+                 ON CONFLICT (preview_id, rec, slot) DO UPDATE SET why = excluded.why",
+                params![id, rec, slot, why],
+            )?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Why recording `rec`'s picture or font at `slot` wasn't kept, when roll said.
+    pub fn replay_asset_skip(&self, id: &str, rec: &str, slot: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT why FROM replay_asset_skips WHERE preview_id = ? AND rec = ? AND slot = ?", [id, rec, slot], |r| r.get(0)).optional())?)
     }
 
     /// The preview's key for its replay assets' digests, made the first time: `None` when it

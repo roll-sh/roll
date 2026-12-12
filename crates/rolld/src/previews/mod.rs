@@ -293,6 +293,8 @@ pub fn start(
         leader,
     );
     runtime.attach(&engine);
+    // A replay's photos past 1 MiB shrunk outside rolld, in roll's browsers image.
+    let _ = engine.shrinker.set(runtime.clone());
     // Its services' spans, read as roll apps reads its own.
     let _ = engine.span_reader.set(Arc::new(services::AppsSpans));
     // roll apps' proxy lists a preview page's notes from the engine (`Engine::notes_for`).

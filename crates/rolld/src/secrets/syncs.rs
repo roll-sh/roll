@@ -451,7 +451,11 @@ const ANSWER_MAX: usize = 64 * 1024;
 
 impl Hooks {
     fn new(allow_private: bool) -> Hooks {
-        let mut b = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).user_agent("roll-secrets-sync");
+        Hooks::with_agent(allow_private, "roll-secrets-sync")
+    }
+
+    fn with_agent(allow_private: bool, agent: &str) -> Hooks {
+        let mut b = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).user_agent(agent);
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
         }
@@ -473,10 +477,15 @@ impl Hooks {
     /// GET `url` (the same guards: https, public addresses, no redirects), a 2xx only, at most
     /// `limit` bytes: an OIDC issuer's discovery document and keys.
     fn get_bounded(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        self.get_accepting(url, limit, "application/json")
+    }
+
+    /// [`Hooks::get_bounded`], asking for `accept`.
+    fn get_accepting(&self, url: &str, limit: usize, accept: &str) -> Result<Vec<u8>> {
         let u = self.url(url)?;
         let host = u.host_str().unwrap_or_default().to_string();
         block_on(async {
-            let mut resp = self.client.get(u).header("accept", "application/json").send().await.map_err(|e| Error::Link(format!("{host}: {}", e.without_url())))?;
+            let mut resp = self.client.get(u).header("accept", accept).send().await.map_err(|e| Error::Link(format!("{host}: {}", e.without_url())))?;
             if !resp.status().is_success() {
                 return Err(Error::Link(format!("{host} answered {}", resp.status())));
             }
@@ -870,6 +879,24 @@ impl OidcFetch {
 impl roll_oidc::Fetch for OidcFetch {
     fn get(&self, url: &str, limit: usize) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         self.0.get_bounded(url, limit).map_err(|e| Box::new(e) as _)
+    }
+}
+
+/// The guarded client for what a page names on another site (roll previews: a replay's fonts from
+/// other sites, fetched once when the recording is kept): `https:` only, public addresses only
+/// (the literal-host check, then `PublicOnly`), no redirects, 15 s, a 2xx, its body bounded by the
+/// caller. Private addresses (and `http:`) only where webhooks may reach them.
+pub struct PageFetch(Hooks);
+
+impl PageFetch {
+    pub fn new(allow_private: bool) -> PageFetch {
+        PageFetch(Hooks::with_agent(allow_private, "roll-previews"))
+    }
+}
+
+impl roll_oidc::Fetch for PageFetch {
+    fn get(&self, url: &str, limit: usize) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.get_accepting(url, limit, "*/*").map_err(|e| Box::new(e) as _)
     }
 }
 
