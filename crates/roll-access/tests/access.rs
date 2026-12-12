@@ -6350,7 +6350,7 @@ async fn an_unusual_request_asks_when_the_policy_says() {
 /// upstream credential, hook secret and a person's tokens) is moved onto the current key, so the
 /// previous one can go; the admins' checkup says when.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rotated_key_reseals_what_access_keeps_so_the_previous_key_can_go() {
+async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
     use code_review::secret::Sealer;
     use roll_access::reseal::{EVENT_SUB, SINK, UPSTREAM, aad};
     use roll_access::upstreams::{hook_bound, tokens_bound};

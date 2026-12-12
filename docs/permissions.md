@@ -2616,8 +2616,8 @@ from the grants and two counts (networks, machine clients), so a fix shows at on
 #### Key rotation
 
 After a deployment-key rotation (docs/secrets.md, "Key rotation"), what roll-access keeps sealed
-with `ROLL_SECRET_KEY` and never writes again is resealed under the new key, so
-`ROLL_SECRET_KEY_PREVIOUS` can go (`roll-access/src/reseal.rs`, roll-keyring's shared sweep, as roll
+with `ROLL_SECRET_KEY` and never writes again is resealed under the new key, one step towards the
+previous key being dropped (`roll-access/src/reseal.rs`, roll-keyring's shared sweep, as roll
 apps', accounts' and code's): audit sinks' signing secrets and collector headers, MCP Events
 webhooks' signing secrets, MCP tasks' results, and the MCP gateway's sealed values (upstream
 credentials, roll's OAuth client secrets, stdio bridge bearers, hook secrets, people's tokens,
@@ -2625,8 +2625,11 @@ sign-ins under way, recorded calls). Every node may run it, a few pages of 250 a
 a compare-and-swap; only a node that seals with the new key does. The checkup's answer says where it
 is to whoever sees every token (the operator, an admin, a token of neither's):
 `reseal: {key, resealed: "all" | n, unopened, finished_at}` (`null` without a deployment key; left
-out of a person's own checkup). `resealed: "all"` means nothing roll-access keeps needs the previous
-key; `unopened` counts values no key this node holds opens.
+out of a person's own checkup). `resealed: "all"` means the pass found nothing roll-access keeps still
+under the previous key; `unopened` counts values no key this node holds opens. It isn't, on its own,
+a sign that `ROLL_SECRET_KEY_PREVIOUS` may be dropped: during a rolling restart a node not yet
+restarted still seals new writes with the old key. docs/secrets.md, "Key rotation", says when that's
+safe.
 
 ### New networks
 
