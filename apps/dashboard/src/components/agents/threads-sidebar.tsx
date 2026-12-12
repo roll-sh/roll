@@ -12,7 +12,7 @@
 import { AlarmClock, AlarmClockOff, Archive, ArchiveRestore, Check, ChevronDown, Eraser, ChevronRight, MoreHorizontal, PanelLeft, PanelLeftClose, Plus, Undo2, X } from "lucide-react";
 import { memo, startTransition, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { reachable, type Command, type Machine, type MachineId, type Project, type Thread } from "@/lib/agents-api";
+import { cloneLabel, reachable, type Command, type Machine, type MachineId, type Project, type Thread } from "@/lib/agents-api";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import {
   cantPark,
@@ -733,10 +733,11 @@ function ProjectGroupBody({
         <button type="button" onClick={() => onToggle(group.project.id)} aria-expanded={!collapsed} className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-fg" aria-label={`${collapsed ? "Show" : "Hide"} ${group.project.name}`}>
           <ProjectIcon project={group.project} className="size-4" />
           <span className="truncate text-[12px] font-medium text-muted">{group.project.name}</span>
+          {group.project.clone_status && <span className="shrink-0 text-[11px]">{cloneLabel(group.project.clone_status)}</span>}
           {collapsed ? <ChevronRight className="size-3 shrink-0" /> : <ChevronDown className="size-3 shrink-0 opacity-0 group-hover/p:opacity-100" />}
         </button>
         {machine && <MachineChip machine={machine} />}
-        {onNew && (
+        {onNew && !group.project.clone_status && (
           <button type="button" onClick={() => onNew(group.project.id)} title={`New agent in ${group.project.name}`} aria-label={`New agent in ${group.project.name}`} className="grid size-6 place-items-center rounded-md opacity-0 transition group-hover/p:opacity-100 hover:bg-panel-2 hover:text-fg focus-visible:opacity-100 [@media(hover:none)]:opacity-100">
             <Plus className="size-3.5" strokeWidth={1.5} />
           </button>

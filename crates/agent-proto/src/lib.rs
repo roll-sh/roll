@@ -210,6 +210,9 @@ impl Entity {
 /// A directory on a machine that threads run in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// Absent once the working tree is usable. Progress is git's receiving percentage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_status: Option<CloneStatus>,
     pub id: ProjectId,
     pub name: String,
     /// Absolute path on the machine.
@@ -230,6 +233,13 @@ pub struct Project {
     pub logo: Option<ProjectLogo>,
     pub created_at: Millis,
     pub updated_at: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CloneStatus {
+    Cloning { progress: Option<u8> },
+    Failed,
 }
 
 /// A project's settings (T3 Code's per-project settings: `defaultAutoPull`,
@@ -2177,6 +2187,9 @@ pub enum Command {
     /// access ([`CodeGrant`]).
     #[serde(rename = "project.add")]
     ProjectAdd {
+        /// Reply once the project is stored. Callers that need a usable checkout wait by default.
+        #[serde(default, skip_serializing_if = "is_false")]
+        background: bool,
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,

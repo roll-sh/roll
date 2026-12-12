@@ -23,7 +23,7 @@ RUN --mount=type=cache,id=roll-agent-target,sharing=locked,target=/src/target \
     cargo build --profile "$PROFILE" -p roll-cli --bin roll \
  && dir=$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE") \
  && cp "target/$dir/roll" /usr/local/bin/roll \
- && strip --strip-debug /usr/local/bin/roll
+ && strip --strip-unneeded /usr/local/bin/roll
 
 # CLIProxyAPI (MIT, github.com/router-for-me/CLIProxyAPI) for an org's pool: the project's own
 # release build without plugins, pinned. The archive is checked against the digest GitHub lists for
@@ -44,16 +44,16 @@ RUN set -eu; \
       arm64) asset=aarch64; tarball="$CLIPROXYAPI_ARM64_TARBALL"; binary="$CLIPROXYAPI_ARM64_BINARY" ;; \
       *) echo "no pinned CLIProxyAPI for $arch" >&2; exit 1 ;; \
     esac; \
-    mkdir -p /out/lib /out/doc /tmp/cpa; \
+    mkdir -p /out/usr/local/lib/cliproxyapi /out/usr/share/doc/cliproxyapi /out/etc/roll /tmp/cpa; \
     curl -fsSL --proto '=https' -o /tmp/cpa.tar.gz \
       "https://github.com/router-for-me/CLIProxyAPI/releases/download/v${CLIPROXYAPI_VERSION}/CLIProxyAPI_${CLIPROXYAPI_VERSION}_linux_${asset}_no-plugin.tar.gz"; \
     echo "$tarball  /tmp/cpa.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/cpa.tar.gz -C /tmp/cpa cli-proxy-api LICENSE; \
     echo "$binary  /tmp/cpa/cli-proxy-api" | sha256sum -c -; \
-    install -m 0755 /tmp/cpa/cli-proxy-api /out/lib/cli-proxy-api; \
-    install -m 0644 /tmp/cpa/LICENSE /out/doc/LICENSE; \
+    install -m 0755 /tmp/cpa/cli-proxy-api /out/usr/local/lib/cliproxyapi/cli-proxy-api; \
+    install -m 0644 /tmp/cpa/LICENSE /out/usr/share/doc/cliproxyapi/LICENSE; \
     printf '# The pinned CLIProxyAPI this image carries to host a pool (deploy/agent/Dockerfile).\n# `roll agent up` reads it through ROLL_AGENT_POOL when config.toml has no [pool].\n# No url and no listen: only this sandbox reaches it (docs/code/bots.md §6.3).\n[pool]\nproxy = "/usr/local/lib/cliproxyapi/cli-proxy-api"\nsha256 = "%s"\nversion = "v%s"\n' \
-      "$binary" "$CLIPROXYAPI_VERSION" > /out/pool.toml
+      "$binary" "$CLIPROXYAPI_VERSION" > /out/etc/roll/pool.toml
 
 FROM node:24-trixie-slim
 # The provider CLIs, pinned: a new version is a new image (and a new ROLL_MACHINES_IMAGE digest).
@@ -70,10 +70,10 @@ RUN apt-get update \
  && npm cache clean --force \
  && git config --system init.defaultBranch main \
  && useradd --create-home --uid 10001 --shell /bin/bash roll
+# machined fetches layers one at a time. Keep the pinned proxy and its metadata
+# together, and the frequently changing daemon last.
+COPY --from=cliproxyapi /out/ /
 COPY --from=build /usr/local/bin/roll /usr/local/bin/roll
-COPY --from=cliproxyapi /out/lib/cli-proxy-api /usr/local/lib/cliproxyapi/cli-proxy-api
-COPY --from=cliproxyapi /out/doc/LICENSE /usr/share/doc/cliproxyapi/LICENSE
-COPY --from=cliproxyapi /out/pool.toml /etc/roll/pool.toml
 USER roll
 WORKDIR /home/roll
 # IS_SANDBOX: Claude Code allows full access in a sandbox it's told about (it refuses as root

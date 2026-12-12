@@ -48,6 +48,9 @@ async fn clone_push_fetch_branch_delete() {
     write(&a, "src/lib.rs", "pub fn hello() {}\n");
     write(&a, "src/deep/nested/mod.rs", "// nested\n");
     write(&a, "data/big.txt", big_file());
+    for i in 0..140 {
+        write(&a, &format!("data/{i}.txt"), format!("{}{i}", "common".repeat(300)));
+    }
     write(&a, "bin/run.sh", "#!/bin/sh\necho hi\n");
     git(home, &a, &["update-index", "--add", "--chmod=+x", "bin/run.sh"]);
     git(home, &a, &["add", "-A"]);
@@ -73,6 +76,12 @@ async fn clone_push_fetch_branch_delete() {
     assert_eq!(mem.last_plan(), 4, "incremental fetch should send 4 objects");
     git(home, &b, &["merge", "-q", "--ff-only", "origin/main"]);
     git(home, &b, &["fsck", "--strict"]);
+
+    // A fresh clone of the moved head can reuse the previous clone's entries.
+    git(home, home, &["clone", "-q", &url, "after"]);
+    let after = home.join("after");
+    assert_eq!(head(home, &after, "HEAD"), head(home, &a, "HEAD"));
+    git(home, &after, &["fsck", "--strict"]);
 
     // A branch, then delete it.
     git(home, &b, &["checkout", "-qb", "feature"]);

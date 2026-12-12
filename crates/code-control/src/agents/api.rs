@@ -845,7 +845,7 @@ async fn create_project(
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
     if caller.agent().is_some() {
-        let add = agent_proto::Command::ProjectAdd { path: String::new(), name: None, clone: None };
+        let add = agent_proto::Command::ProjectAdd { background: false, path: String::new(), name: None, clone: None };
         super::policy::agent_may(&add, None).map_err(Error::Forbidden)?;
     }
     let m = live_machine(&code, &o, &machine)?;

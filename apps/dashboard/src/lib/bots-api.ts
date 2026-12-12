@@ -265,6 +265,9 @@ export interface Subject {
   number: number | null;
   /** A chat's is "Chat"; "" for a change or issue that's gone. */
   title: string;
+  /** A change or issue by someone who can't push to the repo (a fork's, a stranger's GitHub
+   * issue): its title, and what the session's turns were asked and said, are theirs. */
+  outside?: boolean;
 }
 export interface SessionCreate {
   subject: { kind: "change" | "work"; id: string };
