@@ -1455,7 +1455,9 @@ archives (#2522). A release makes its tag at a branch when the tag is new and ne
 exists; drafts are its writers'; "latest" is the newest published that isn't a prerelease; deleting a
 release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `/releases/tag/{tag}`
 is one (GitHub's addresses), `/releases/new` makes one, and the repo's home shows the latest. Agents
-have `list_releases` and `create_release`.
+have `list_releases` and `create_release`. A tag on the Tags tab links its release, or offers its
+writers to make one (#2538). A `release` event (published, a draft created, edited, deleted) goes to
+the repo's stream, its webhooks and automations, promised in the write that made it (#2540).
 
 Main's pull-request page was at its budget (1,120 KiB), so any new route put it over: the release
 pages are one splat route whose loader loads with them (`lib/releases-load.ts`), their calls a module
@@ -1466,9 +1468,7 @@ of their own (`lib/releases-api.ts`), and the pull-request page loads a preview'
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Left from the tenth review:** a release sends no webhook or event, and a tag on the Tags tab
-   doesn't name its release.
-   From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
+1. **Left from the eleventh review:** a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
