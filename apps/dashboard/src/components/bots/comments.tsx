@@ -17,6 +17,7 @@ import { AckRow } from "./ack-row";
 import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
+import { ReactionBar, useReactions, type Reactions } from "./reactions";
 import { TrackingComment, type ViewerSeat } from "./tracking-comment";
 import { useConversation, type ConvSubject, type Shown } from "./use-conversation";
 
@@ -58,6 +59,8 @@ export function ConversationView({
 }) {
   const signin = useSigninHref();
   const { state, mine, post, drop, refresh } = conv;
+  // The page's reactions in one read: the issue's or pull request's, and its comments'.
+  const reactions = useReactions(subject.kind, subject.id, signedIn && !!viewer.handle);
   const bots = useRef(new Map<string, { owner: string; handle: string }>());
   // A link to one comment (`#cmt_…`, its time's link; the inbox's) lands on it once the comments
   // are in: the browser's own jump came before they were.
@@ -92,6 +95,9 @@ export function ConversationView({
         {title}
         {people > 0 && <span className="font-mono text-[12px] font-normal text-subtle tabular-nums">{people}</span>}
       </h2>
+      <div className="mb-3.5 empty:hidden">
+        <ReactionBar reactions={reactions} />
+      </div>
       <ol className="space-y-3">
         {comments.map((c) =>
           c.tracking ? (
@@ -100,7 +106,7 @@ export function ConversationView({
             </li>
           ) : (
             <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
-              <CommentCard comment={c} target={c.id === target} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
+              <CommentCard comment={c} reactions={reactions} target={c.id === target} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
             </li>
           ),
         )}
@@ -154,6 +160,7 @@ function CommentCard({
   subject,
   mine,
   target,
+  reactions,
   onChanged,
 }: {
   comment: Shown;
@@ -165,6 +172,7 @@ function CommentCard({
   mine: boolean;
   /** The comment the page's link named: marked as `:target` marks one clicked to. */
   target?: boolean;
+  reactions?: Reactions;
   onChanged: () => void;
 }) {
   const bot = c.author.kind === "bot" ? c.author : null;
@@ -223,6 +231,11 @@ function CommentCard({
       </header>
       <div className="px-4 pt-1.5 pb-3">
         <EditableBody repo={subject.repo} value={c.body} canEdit={saved} onSave={(body) => viewerBots.editComment(subject, c.id, body).then(onChanged)} className="text-[13.5px]" />
+        {reactions && !c.pending && !c.failed && (
+          <div className="mt-2 empty:hidden">
+            <ReactionBar reactions={reactions} comment={c.id} />
+          </div>
+        )}
       </div>
       {c.failed && (
         <p className="flex items-center gap-3 px-4 pb-3 text-[12.5px] text-danger">
