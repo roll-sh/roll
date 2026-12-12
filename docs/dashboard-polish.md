@@ -1383,41 +1383,50 @@ Main was red from #2479 on: `webhooks.rs::a_comments_life_reaches_webhooks` took
 saw for the person's, and the bot's own edit of its tracking comment now comes first. #2490 makes
 each wait name its event.
 
+## Your work across repos, and suggestions in one revision (#2498, #2501)
+
+The inbox has two more views (#2498): Pull requests, the open ones a person opened (`opened_by`)
+in every repo they read, and Issues, the open ones given to them (`GET /v1/code/me/changes`,
+`/me/work`; GitHub's Pull requests and Issues pages, Linear's My issues). A reviewer's suggestions
+apply as one revision (#2501, GitHub's "Add suggestion to batch"): Add to batch beside Apply, a strip
+above the files to apply them together; the server applies each file's from the bottom up, refuses
+two on the same lines (409), resolves every thread, and the single apply is a batch of one.
+
+The gates passed but for `roll-previews`' `saved_session_filters_are_their_projects`, which orders
+two filters saved in the same millisecond by time alone and failed in four of them (on main too):
+the previews thread's tie to break. #2501 first failed CI's `web` on a test's type that
+`apps/dashboard`'s own `tsc` doesn't check: run the repo's `pnpm typecheck` before a push.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Your work across repos** (GitHub's Pull requests and Issues pages, Linear's My issues): "my
-   open pull requests" (by `opened_by`, #2485) and "issues assigned to me", across the repos a person
-   reads, as views of the inbox (server and dashboard). An issue list's "blocked" mark needs
-   `blocked_by` on `WorkItem` (server).
-2. **Suggestions in one revision** (GitHub's "Add suggestion to batch"): each Apply makes its own
-   revision (`POST …/threads/{id}/apply`); several at once needs a route that takes many (server).
-3. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on
-   an issue, a pull request or a comment): fields and a route each (server).
-4. **Left from the tenth review:** an issue names no author and its comments aren't in the served
+1. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on
+   an issue, a pull request or a comment): fields and a route each (server). An issue list's
+   "blocked" mark needs `blocked_by` on `WorkItem` (server).
+2. **Left from the tenth review:** an issue names no author and its comments aren't in the served
    page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
    request shows changeset ids, not branch names (the change carries none); no preview image for a
    repo, profile, pull request or issue link (GitHub makes a card); no archive download or
    releases.
    From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
    lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
-5. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+3. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-6. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-7. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-8. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-9. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
