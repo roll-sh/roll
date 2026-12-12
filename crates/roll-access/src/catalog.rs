@@ -2779,6 +2779,10 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/threads/{id}/", "code", M, one(PG, "thread")),
     row("*", "/v1/code/work/{id}", "code", M, one(PG, "work")),
     row("*", "/v1/code/work/{id}/", "code", M, one(PG, "work")),
+    // Approving a goal's plan (docs/code/bots.md §8.3) sets its budget aside and starts its lead:
+    // a person's call in their signed-in session, never a token's (an agent working the goal
+    // could approve its own lead's plan).
+    row("POST", "/v1/code/work/{id}/plan/approve", "code", W, one(PG, "work")).session_only("approving a goal's plan", "/dashboard/bots/inbox"),
     row("GET", "/v1/code/owners", "code", R, Tgt::Product),
     row("POST", "/v1/code/owners", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}", "code", R, Tgt::Product),
@@ -2874,16 +2878,18 @@ static ROWS: &[Row] = &[
     // What a bot used this month: its members read it (no message, no transcript).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
-    // admins'. A member's own plan for bots is theirs to set: write. Seats and the audit log are
-    // the admins'. Answering a request a bot made (a credential choice, a question) is write.
+    // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
+    // the audit log are the admins'. Answering a request a bot made (a credential choice, a
+    // question, a goal's plan) is a person's call in their session, never a token's (an agent's
+    // could pick whose plan pays or approve its lead's plan), as roll code refuses too.
     row("GET", "/v1/code/agents/{owner}/bots/settings", "agents", R, one(&["owner"], "owner")),
     row("PUT", "/v1/code/agents/{owner}/bots/settings", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/me", "agents", R, one(&["owner"], "owner")),
-    row("PUT", "/v1/code/agents/{owner}/bots/me", "agents", W, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/me", "agents", W, one(&["owner"], "owner")).session_only("setting your own plan for bots", "/dashboard/bots/settings?owner={owner}&tab=you"),
     row("GET", "/v1/code/agents/{owner}/bots/seats", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/audit", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/options", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/requests/{id}/answer", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/requests/{id}/answer", "agents", W, one(&["owner"], "owner")).session_only("answering a bot's request", "/dashboard/bots/inbox"),
     // Stopping (§5.9): any member pulls an emergency stop (write; the route lets only an admin
     // turn one off); pausing and resuming a bot is its admins'.
     row("POST", "/v1/code/agents/{owner}/bots/estop", "agents", W, one(&["owner"], "owner")),
@@ -2916,8 +2922,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", W, one(&["owner"], "owner")),
     // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
-    // as the route decides; a grant needs write.
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", "agents", W, one(&["owner"], "owner")),
+    // as the route decides, in their signed-in session.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", "agents", W, one(&["owner"], "owner")).session_only("undoing a bot's action", "/dashboard/bots/{owner}/{handle}"),
     // An org's pool (§6.3): reading it is read, setting it up, changing and removing it its
     // admins'. A member adds and tunes their own account (write); the sign-in's poll is write
     // too, because its answer is what files the account. Nothing here answers a credential: a

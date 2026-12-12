@@ -184,11 +184,11 @@ GET /v1/code/agents/{owner}/bots/{handle}/usage                                 
 GET /v1/code/agents/{owner}/bots/settings                                       the dashboard's Settings → Bots; a turn reads them itself
 PUT /v1/code/agents/{owner}/bots/settings                                       a person's: how an owner's bots pay is its admins' call
 GET /v1/code/agents/{owner}/bots/me                                             a person's own plan for bots, set up in the dashboard
-PUT /v1/code/agents/{owner}/bots/me                                             a person's: only they offer their own plan, never an agent for them
+PUT /v1/code/agents/{owner}/bots/me                                             a person's, in their signed-in session: only they offer their own plan, never a token (an agent's or their own)
 GET /v1/code/agents/{owner}/bots/seats                                          the admins' seat usage page
 GET /v1/code/agents/{owner}/bots/audit                                          a person's: the admins' audit log, read in the dashboard
 GET /v1/code/agents/{owner}/bots/options                                        the dashboard's New bot form
-POST /v1/code/agents/{owner}/bots/requests/{id}/answer                          a person's call: whose plan pays and what a bot is told back is never an agent's
+POST /v1/code/agents/{owner}/bots/requests/{id}/answer                          a person's call, in their signed-in session: whose plan pays and what a bot is told back is never a token's (an agent's or their own)
 GET /v1/code/bots/inbox                                                         a person's Needs you, in the dashboard
 GET /v1/code/bots/digest                                                        a person's day across their owners, in the dashboard
 POST /v1/code/agents/{owner}/bots/estop                                         a person's: stopping every bot is a person's call, never an agent's
@@ -214,13 +214,13 @@ GET /v1/code/changes/{id}/comments                                              
 DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation
 PATCH /v1/code/changes/{id}/comments/{cid}                                      a person's: editing their comment (a bot's tracking comment is edited by roll)
 POST /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run                   a person's: Run now on the bot's page (ask_bot asks a bot)
-POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo                    a person's: undoing what a bot did for them is their call, never a bot's
+POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo                    a person's, in their signed-in session: undoing what a bot did for them is their call, never a token's
 GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
 GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
 GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page
 GET /v1/code/work/{id}/blockers                                                 no tool yet (set_work_blockers writes them; get_work's caller reads the issue)
 GET /v1/code/work/{id}/plan                                                     no tool yet (update_work_plan writes it; a lead's turn is told the revision it builds on)
-POST /v1/code/work/{id}/plan/approve                                            a person's call: approving a plan is never an agent's, nor a bot's
+POST /v1/code/work/{id}/plan/approve                                            a person's call, in their signed-in session: approving a plan is never a token's (an agent's, a bot's or their own)
 GET /v1/code/work/{id}/goal                                                     the team view's read (the dashboard); a lead's sweep turn carries the same digest
 GET /v1/code/work/{id}/bot-sessions                                             no tool yet (bot_session reads one)
 GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)

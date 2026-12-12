@@ -9,7 +9,7 @@
 use super::comments::{Kept, emit_comments};
 use super::ways::{Queue, Queued, named_bot, queue_turn};
 use super::{BotRow, bot_by_id, parse_json};
-use crate::api::Body;
+use crate::api::{Body, Via};
 use crate::db::now;
 use crate::model::{Change, ChangeState, CheckStatus, RepoRow, WorkItem, WorkState};
 use crate::review::{ReviewerKind, Verdict};
@@ -613,10 +613,12 @@ async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<
     plan_json(&code, &w.id, &list).map(Json).ok_or_else(|| Error::NotFound("the plan".into()))
 }
 
-/// `POST /v1/code/work/{id}/plan/approve` (§8.3): `{rev}`, by a person who writes the repo.
-async fn approve(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+/// `POST /v1/code/work/{id}/plan/approve` (§8.3): `{rev}`, by a person who writes the repo, in
+/// their signed-in session (never a token: an agent working the goal approves no plan).
+async fn approve(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path(id): Path<String>, Body(b): Body) -> Result<Json<Value>> {
     Code::refuse_bot_approve(&caller)?;
     let (r, w) = code.writable_work(&caller, &id)?;
+    code.person_decides(&caller, via, "Approving a goal's plan", "/dashboard/bots/inbox")?;
     let rev = b.get("rev").and_then(Value::as_i64).ok_or_else(|| Error::Invalid("rev is the plan revision you approve".into()))?;
     let by = caller_id(&caller)?;
     let lead = goal_by_id(&code, &w.id)?.and_then(|g| bot_by_id(code.db.sql(), &g.bot_id).ok().flatten());

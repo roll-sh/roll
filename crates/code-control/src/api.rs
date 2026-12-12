@@ -64,6 +64,32 @@ impl FromRequestParts<Arc<Code>> for Caller {
     }
 }
 
+/// How a request came, beside who it is ([`Caller`]): what a person decides for a bot or a goal
+/// takes their signed-in session (docs/code/bots.md §4.2, [`Code::person_decides`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// A person's signed-in session (rolld's gate signed it in, with no token of its own).
+    Session,
+    /// A scoped or OAuth grant (`rlt_`, `rlo_`): a person's own token too, or the operator's.
+    Grant,
+    /// A bearer token roll code reads itself (an owner's `rlc_`, an agent's or a bot's, an
+    /// automation's, a review app's, the operator's own), or none.
+    Bearer,
+}
+
+impl<St: Send + Sync> FromRequestParts<St> for Via {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &St) -> Result<Self, Self::Rejection> {
+        Ok(match roll_auth::Grant::on(&parts.extensions) {
+            Some(g) if g.kind == roll_auth::GrantKind::Session => Via::Session,
+            Some(_) => Via::Grant,
+            None if token(parts).is_none() && parts.extensions.get::<roll_auth::SignedIn>().is_some() => Via::Session,
+            None => Via::Bearer,
+        })
+    }
+}
+
 /// The JSON body, or a 400 that says what's wrong with it.
 pub(crate) struct Body(pub(crate) Value);
 
