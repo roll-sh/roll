@@ -2156,6 +2156,12 @@ pub struct Policy {
     /// guarded: a script's flow is the code a person wrote.
     #[serde(default, skip_serializing_if = "flow::FlowGuard::is_ask")]
     pub flow_guard: flow::FlowGuard,
+    /// What else the flow guard holds (docs/mcp.md, "Flow guard", "Acting on outside text"): an
+    /// agent's call at one of these actions, once its token read outside text in the last hour
+    /// (private data or not), asks a person as `flow_guard` says (`refuse` refuses it, `off` lets
+    /// it go). `["delete"]` when left out; `[]` holds nothing more. `read` and `scan` aren't taken.
+    #[serde(default, skip_serializing_if = "flow::Acts::is_default")]
+    pub flow_guard_acts: flow::Acts,
     /// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): a token's or agent's first use
     /// in 30 days of a product, an action or an upstream tool, or a spike against its own month, is
     /// an `unusual` alert (`alert`, the default), and asks a person first (`ask`). People's sessions
@@ -2374,6 +2380,14 @@ impl ApprovalRule {
 pub struct Actions(u8);
 
 impl Actions {
+    pub const fn of(actions: &[Action]) -> Actions {
+        let (mut bits, mut i) = (0u8, 0);
+        while i < actions.len() {
+            bits |= 1 << actions[i] as u8;
+            i += 1;
+        }
+        Actions(bits)
+    }
     pub fn has(self, a: Action) -> bool {
         self.0 & (1 << a as u8) != 0
     }
@@ -2433,6 +2447,9 @@ impl Policy {
         }
         if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 || self.never.len() > 50 {
             return Some("at most 50 approval rules, 50 agent rules, 50 OAuth clients and 50 guardrails".into());
+        }
+        if self.flow_guard_acts.0.has(Action::Read) || self.flow_guard_acts.0.has(Action::Scan) {
+            return Some("flow_guard_acts lists write, delete, reveal, deploy or admin (never read or scan)".into());
         }
         if let Some((e, why)) = self.oauth_clients.iter().find_map(|e| client_entry_problem(e).map(|w| (e, w))) {
             return Some(format!("oauth_clients: {e:?}: {why}"));

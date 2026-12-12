@@ -2,6 +2,7 @@ import { createFileRoute, notFound, redirect, useRouter } from "@tanstack/react-
 import type { ReactNode } from "react";
 import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
+import { MuteToggle } from "@/components/code/mute-toggle";
 import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
@@ -193,6 +194,11 @@ function IssuePage() {
               <span className="text-subtle">None yet</span>
             )}
           </Side>
+          {signedIn && (
+            <Side title="Notifications">
+              <MuteToggle kind="work" id={w.id} />
+            </Side>
+          )}
         </aside>
       </div>
     </div>

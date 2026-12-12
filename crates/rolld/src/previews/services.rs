@@ -496,7 +496,7 @@ impl roll_previews::ports::Apps for RollApps {
         anyhow::ensure!(!set.is_empty(), "its environment has none of the copies' variables");
         let v = self.api.call(Method::PUT, &format!("{path}/views/{}", seg(name)), Some(json!({ "deployment": deployment, "variables": set }))).await?;
         Ok(Some(match v["status"].as_str() {
-            Some("ready") => roll_previews::ports::ViewStatus::Ready,
+            Some("ready") => roll_previews::ports::ViewStatus::Ready(v["unreached"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).take(40).collect()),
             Some("failed") => roll_previews::ports::ViewStatus::Failed(s(&v["error"]).unwrap_or_else(|| "no reason given".into())),
             _ => roll_previews::ports::ViewStatus::Starting,
         }))
@@ -930,13 +930,36 @@ impl apps_control::integrations::FeedbackNotes for Notes {
     async fn keep_recording(&self, service: &str, env: &str, visitor: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
         let Some(engine) = self.engine.upgrade() else { return Err((503, "roll previews is stopping".into())) };
         let Some((preview, name)) = preview_service_on(&engine, &self.apps, service, env).await else { return Err((404, "this service doesn't run that preview".into())) };
-        match engine.keep_recording(&preview, None, visitor, &name, bytes).await {
-            Ok(token) => Ok(token),
-            Err(roll_previews::Error::Conflict(m)) => Err((429, m)),
-            Err(e) => {
-                let why = e.to_string();
-                Err((axum::response::IntoResponse::into_response(e).status().as_u16(), why))
-            }
+        answered(engine.keep_recording(&preview, None, visitor, &name, bytes).await)
+    }
+
+    /// The days the preview keeps its team's sessions, as previews' own proxy asks
+    /// (`Engine::session_days`: the rule, sealing, the head), for a preview on `service` only.
+    async fn session_days(&self, service: &str, env: &str) -> Option<u32> {
+        let engine = self.engine.upgrade()?;
+        let preview = preview_on(&engine, &self.apps, service, env).await?;
+        let row = engine.store.row(&preview).ok()?;
+        engine.session_days(&row).ok().flatten()
+    }
+
+    /// Kept as previews' own proxy keeps a team visitor's session (`Engine::keep_apps_session`,
+    /// through `Engine::keep_session`), answered as it answers: a rate limit a 429.
+    async fn keep_session(&self, service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+        let Some(engine) = self.engine.upgrade() else { return Err((503, "roll previews is stopping".into())) };
+        let Some((preview, name)) = preview_service_on(&engine, &self.apps, service, env).await else { return Err((404, "this service doesn't run that preview".into())) };
+        answered(engine.keep_apps_session(&preview, user, visitor, &name, why, bytes).await)
+    }
+}
+
+/// An upload's outcome as previews' own proxy answers it: a rate limit a 429, anything else its
+/// own status.
+fn answered(r: roll_previews::Result<Option<String>>) -> Result<Option<String>, (u16, String)> {
+    match r {
+        Ok(kept) => Ok(kept),
+        Err(roll_previews::Error::Conflict(m)) => Err((429, m)),
+        Err(e) => {
+            let why = e.to_string();
+            Err((axum::response::IntoResponse::into_response(e).status().as_u16(), why))
         }
     }
 }

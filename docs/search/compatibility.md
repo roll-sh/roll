@@ -89,7 +89,21 @@ there is Kibana workflow executions stored as queryable data, plus reserved role
 AlertZero workers. ES|QL Data Federation (`FROM` datasets in S3: Parquet, NDJSON, CSV) is
 enabled by default in 9.6, in technical preview with an Enterprise or trial license. roll
 already serves its `_query/data_source` and `_query/dataset` APIs behind `esql.federation.enabled`,
-but querying a dataset isn't implemented (`xpack/esql/datasources.rs`).
+but querying a dataset isn't implemented (`xpack/esql/datasources.rs`). They're authorized as
+Elasticsearch 9.5.5 authorizes them (checked with federation on):
+- Data sources take `cluster:admin/esql/data_source/{put,get,delete}`, which only the cluster's
+  `manage` and `all` grant.
+- Datasets take `indices:admin/esql/dataset/{put,get,delete}` on the dataset's name.
+  `create_dataset`, `read_dataset_metadata`, `delete_dataset`, `manage_dataset`, `manage` and
+  `all` grant them, and a put also needs the cluster's
+  `cluster:admin/esql/dataset/authorize_datasource` (`manage`).
+- A wildcard, or naming none, reaches only the caller's datasets. Their names are read only
+  from the path, exactly as security checks them, never from a `?name=` query parameter.
+
+Before this, a role with only `monitor` could make and delete both. A data source stores no secret
+value today: a put with one gets Elasticsearch's 503, because cluster-state encryption is missing.
+Once roll has that encryption, `GET _query/data_source` must answer secret values masked, as
+Elasticsearch's does.
 
 *Clients* (2026-12-05, against search-dev, each run from its own image; the clients' scenarios
 plus an index template, bulk, search with an aggregation, and an ES|QL query):
@@ -1665,6 +1679,23 @@ Checked against Elasticsearch 9.5.5 (captures in
   exactly as Elasticsearch's; a non-cancellable task answers `doesn't support cancellation`.
   `_cat/tasks` lists the real tasks. A client that disconnects cancels its search; a graceful
   stop lets requests run for 10 s, then cancels what still runs.
+- A client that disconnects stops only a search, as on Elasticsearch, which cancels only what
+  runs on a `RestCancellableNodeClient`. Everything else that changes something runs to its end.
+  roll also stops the other requests that only read, such as `_analyze`, `_transform/_preview`,
+  `_sql/translate` and painless `_execute`. They change nothing, so the client can't tell the
+  difference. The rows marked ✓ were checked on Elasticsearch 9.5.5: a mock inference endpoint
+  held each call for 15 s, and the client gave up after 2 s.
+
+  | Request | When its client disconnects |
+  | --- | --- |
+  | `_search`, `_msearch`, `_count`, templates, scrolls, `_knn_search`, `_terms_enum`, `_pit` (opening one; OpenSearch's `_search/point_in_time` too, a read by its action), `_rank_eval`, `_mvt`, ES\|QL, SQL, EQL, `_async_search` submit | stops (task cancelled) |
+  | `_bulk`, `_doc` ✓, `_create` ✓, `_update` ✓, `DELETE` of a document | completes, the document lands |
+  | `_update_by_query` ✓, `_delete_by_query`, `_reindex` (remote too) | completes |
+  | index creation, mappings, settings, aliases, `_refresh`, `_flush`, `_forcemerge`, `_open`/`_close`, resizes, rollovers | completes |
+  | `_snapshot` create and restore with `wait_for_completion` | completes |
+  | `PUT _inference/…` ✓ (its check call to the endpoint), pipelines, `_ingest/…/_simulate` | completes |
+  | `POST _inference/…` ✓ (a call to the endpoint, streamed ones too), OpenSearch's `_predict` | completes; the upstream call answers |
+  | `DELETE` of a scroll, a point in time or an async result | completes |
 - A node can cap how long one request that searches runs, so that no tenant's request holds a
   worker of a node that many tenants share. Elasticsearch has no such cap. The cap is the node
   setting `roll.search.max_time` (rolld's `--search-max-time`): 60 s on a daemon with an
