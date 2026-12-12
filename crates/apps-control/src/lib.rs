@@ -92,6 +92,7 @@ pub mod ssh;
 pub mod spend;
 pub mod store;
 pub mod traces;
+pub mod views;
 pub mod visit;
 pub mod vitals;
 pub mod csp;

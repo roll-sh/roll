@@ -122,13 +122,13 @@ const FEEDS: &[Feed] = &[
     },
     Feed {
         name: "access.alert",
-        description: "roll alerted the operator: a tool is failing (tool_failing: its server errors jumped), a decoy token was used (decoy_used: someone found where it was planted), a leaked token or secret was revoked (token_revoked, secret_revoked: where it was found), the checkup found something new about a token (checkup_finding: gone broad, unused, roaming…, with its fix), a token's access review is due (review_due: its sponsor confirms it), a token was suspended (suspended: why is person, admin, org_admin, review_missed or sponsor_offboarded), or an agent sent feedback (agent_feedback: what it was doing and what went wrong; withheld in lockdown). The operator's connections hear every alert; a person's own connections hear those about their own tokens and the ones they sponsor. Filter by kinds and tool.",
+        description: "roll alerted the operator: a tool is failing (tool_failing: its server errors jumped), a decoy token was used (decoy_used: someone found where it was planted), a leaked token or secret was revoked (token_revoked, secret_revoked: where it was found), the checkup found something new about a token (checkup_finding: gone broad, unused, roaming…, with its fix), a token's access review is due (review_due: its sponsor confirms it), an upstream MCP server lists something unlike its review (upstream_changed: held and named, never its text, or a pinned tool naming another's), a token was suspended (suspended: why is person, admin, org_admin, review_missed or sponsor_offboarded), or an agent sent feedback (agent_feedback: what it was doing and what went wrong; withheld in lockdown). The operator's connections hear every alert; a person's own connections hear those about their own tokens and the ones they sponsor. Filter by kinds and tool.",
         tool: "access_activity",
         product: "access",
         path: &[],
         after: "/v1/access/alerts?limit=100&after=",
         latest: "/v1/access/alerts?latest=1",
-        filters: &[("kinds", "kind", "Only these kinds (tool_failing, decoy_used, token_revoked, secret_revoked, checkup_finding, review_due, suspended, agent_feedback); all when left out"), ("tool", "tool", "Only alerts about this tool")],
+        filters: &[("kinds", "kind", "Only these kinds (tool_failing, decoy_used, token_revoked, secret_revoked, checkup_finding, review_due, suspended, upstream_changed, agent_feedback); all when left out"), ("tool", "tool", "Only alerts about this tool")],
         payload: || {
             json!({ "type": "object", "properties": {
                 "seq": { "type": "integer" },
@@ -151,6 +151,9 @@ const FEEDS: &[Feed] = &[
                 "due_at": { "type": "integer", "description": "When a review was due (review_due), Unix milliseconds" },
                 "suspends_at": { "type": "integer", "description": "When it's suspended unless confirmed (review_due)" },
                 "sponsor": { "type": ["string", "null"], "description": "Who answers for it (suspended)" },
+                "upstream": { "type": "string", "description": "The upstream MCP server (upstream_changed)" },
+                "server": { "type": "string", "description": "Its name" },
+                "items": { "type": "array", "description": "What it lists unlike its review: {kind, name, change: changed, gone, new or shadowing, findings: the scan's kinds}" },
             } })
         },
         waits: false,

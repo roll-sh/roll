@@ -525,6 +525,20 @@ impl Apps {
     /// counted toward what's kept, pruned a day after its URL was last visited; nothing switches
     /// and no one is told to put it live.
     pub async fn rollback_view(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, variables: std::collections::BTreeMap<String, String>) -> Result<Deployment> {
+        let d = self.view_deployment(service, env, dep, actor, &variables).await?;
+        let (sid, e) = (service.to_string(), env.to_string());
+        let made = self.db(move |s| s.create_deployment(&sid, &e, d, "", None)).await?;
+        // Kept before it runs, so its first instance has them.
+        let (did, v) = (made.id.clone(), variables);
+        self.db(move |s| s.set_deploy_overrides(&did, &v)).await?;
+        self.kick(service, env);
+        self.deployment(service, env, &made.id).await
+    }
+
+    /// What a view of `dep` with `variables` of its own deploys ([`Apps::rollback_view`], a named
+    /// view's too): `dep`'s image and settings again, refused unless it's a web service's
+    /// without a volume and every name is one of the environment's.
+    pub(crate) async fn view_deployment(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, variables: &std::collections::BTreeMap<String, String>) -> Result<NewDeployment> {
         self.refuse_capped(service)?;
         self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
@@ -549,7 +563,7 @@ impl Apps {
         if let Some((k, _)) = variables.iter().find(|(_, v)| v.len() > 64 << 10 || v.contains('\0')) {
             return Err(Error::BadRequest(format!("{k}'s value is at most 64 KiB, without NUL")));
         }
-        let d = NewDeployment {
+        Ok(NewDeployment {
             trigger: Trigger::Rollback,
             revision: old.revision.clone(),
             git: Some(GitOf::From(old.id.clone())),
@@ -563,14 +577,7 @@ impl Apps {
             actor,
             no_traffic: true,
             no_cache: false,
-        };
-        let (sid, e) = (service.to_string(), env.to_string());
-        let made = self.db(move |s| s.create_deployment(&sid, &e, d, "", None)).await?;
-        // Kept before it runs, so its first instance has them.
-        let (did, v) = (made.id.clone(), variables);
-        self.db(move |s| s.set_deploy_overrides(&did, &v)).await?;
-        self.kick(service, env);
-        self.deployment(service, env, &made.id).await
+        })
     }
 
     /// A person deployed (a deploy, a redeploy, a promotion): a hold after a rollback is lifted
@@ -2570,6 +2577,14 @@ impl Apps {
                 }
             }
         }
+        // A named view (a flows run on copies of a preview's data) is shut in whatever the
+        // environment's egress: `roll` with no host listed, and no preview key to call the
+        // preview's own services with, so what it writes stays in its copies.
+        let did = dep.id.clone();
+        let view = self.db(move |s| s.view_of(&did)).await?.is_some();
+        if view {
+            vars.retain(|(k, _)| k != crate::views::PREVIEW_KEY);
+        }
         if run.kind != RunType::Web {
             vars.retain(|(k, _)| k != "PORT");
         }
@@ -2588,14 +2603,14 @@ impl Apps {
         // With `egress` `roll`: a network with no route out, and the listed hosts through its
         // proxy (the variables every HTTP client reads; the app's own win). Nothing outside roll
         // is reached any other way, so a runtime that can't close it never runs it open.
-        let closed = env.egress.closed();
+        let closed = view || env.egress.closed();
         if closed && !self.deps.runtime.closes_egress() {
             return Err(Error::Conflict("its egress is \"roll\", and this node's runtime can't close an environment's network".into()));
         }
         let network = if closed { closed_network_name(&svc.project, &env.name) } else { network_name(&svc.project, &env.name) };
         self.deps.runtime.ensure_network(&network, &svc.id, closed).await.map_err(|e| Error::Internal(e.to_string()))?;
         let mut intercept_hosts = Vec::new();
-        if closed && !env.egress.hosts.is_empty() {
+        if closed && !view && !env.egress.hosts.is_empty() {
             let proxy = self.deps.runtime.egress_proxy(&network, &svc.id, &env.egress.hosts).await.map_err(|e| Error::Internal(e.to_string()))?;
             let sid = svc.project.clone();
             let names: Vec<String> = self.db(move |s| s.services(Some(&sid))).await?.into_iter().map(|s| s.name).collect();

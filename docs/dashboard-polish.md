@@ -1397,13 +1397,24 @@ two filters saved in the same millisecond by time alone and failed in four of th
 the previews thread's tie to break. #2501 first failed CI's `web` on a test's type that
 `apps/dashboard`'s own `tsc` doesn't check: run the repo's `pnpm typecheck` before a push.
 
+## Why an issue closed, and reactions (#2504, #2506)
+
+An issue's one Close set it `closed`, so a finished issue read as not planned and sat in the wrong
+tab. It closes as completed (`done`), not planned (`closed`) or a duplicate of #N (closed, with a
+comment saying which, its #N a link) now (#2504, dashboard-only). Reactions (#2506): GitHub's eight
+on a pull request, an issue or a comment of their conversation, from anyone who reads the repo,
+once a kind per person, one read a page; chips under the conversation's heading and each comment,
+a picker on `pop`. Their people are in the order they reacted: times kept in milliseconds (a test
+caught the second's tie the previews test has).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on
-   an issue, a pull request or a comment): fields and a route each (server). An issue list's
-   "blocked" mark needs `blocked_by` on `WorkItem` (server).
+1. **Who opened an issue, and what it's tied to** (server, then the dashboard): a `WorkItem` keeps no
+   author (GitHub's "ana opened this issue", and its served page's byline), a duplicate is only a
+   comment (GitHub records `duplicate of #n`), and an issue list's "blocked" mark needs
+   `blocked_by` on `WorkItem`.
 2. **Left from the tenth review:** an issue names no author and its comments aren't in the served
    page (a crawler sees title and body only; `WorkItem` has no author: a server field); a pull
    request shows changeset ids, not branch names (the change carries none); no preview image for a
