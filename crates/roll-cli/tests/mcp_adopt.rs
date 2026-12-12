@@ -61,7 +61,7 @@ async fn serve() -> (String, String, Keys, tempfile::TempDir) {
     let access = roll_access::Access::open(&code_sql::Target::Sqlite(dir.path().join("access.db")), Default::default(), config, Default::default()).unwrap();
     let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
-    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), secrets: None, locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: api.clone(), stdio: None };
+    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), secrets: None, locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: api.clone(), origins: Vec::new(), stdio: None };
     let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
     let router = roll_access::api::router(access).merge(roll_mcp::gateway::routes(gateway)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

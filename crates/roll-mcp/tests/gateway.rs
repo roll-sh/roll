@@ -50,6 +50,14 @@ struct Upstream {
 
 type Fake = Arc<Mutex<Upstream>>;
 
+/// A tool's answer as the model reads it: its first text block, which holds the upstream's text
+/// inside roll's boundary, each line of it its own.
+fn said(result: &Value) -> String {
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.starts_with("An MCP server roll fronts answered this, between <untrusted-data-"), "{result}");
+    text.to_string()
+}
+
 fn listed(changed: bool) -> Value {
     json!({ "tools": [
         { "name": "search", "description": "Search issues", "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }, "annotations": { "readOnlyHint": true } },
@@ -280,7 +288,7 @@ impl Daemon {
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
         let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone(), access.clone()));
         let stdio = apps.clone().map(|a| a as Arc<dyn roll_mcp::gateway::stdio::Apps>);
-        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for, api_url: API.into(), web_url: WEB.into(), stdio };
+        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for, api_url: API.into(), web_url: WEB.into(), origins: Vec::new(), stdio };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let kept = access.clone();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
@@ -555,7 +563,7 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
     assert_eq!(d.http(&other, Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
 
     // Lockdown: what the upstream wrote is withheld, and the connection is told so.
-    assert!(d.tool(OPERATOR, "tracker__search").await["content"][0]["text"].as_str().unwrap().contains(INJECTION));
+    assert!(said(&d.tool(OPERATOR, "tracker__search").await).contains(INJECTION));
     let locked = d.rpc(OPERATOR, "/v1/mcp?lockdown=1", "tools/call", json!({ "name": "tracker__search", "arguments": {} })).await;
     assert!(!locked.to_string().contains(INJECTION), "{locked}");
     assert_eq!((locked["content"][0]["text"].as_str(), locked["structuredContent"]["result"].as_str()), (Some(roll_mcp::lockdown::WITHHELD_UPSTREAM), Some(roll_mcp::lockdown::WITHHELD_UPSTREAM)), "{locked}");
@@ -1256,7 +1264,7 @@ async fn a_hung_upstream_never_holds_up_a_call_to_another() {
     let started = std::time::Instant::now();
     let answer = d.tool(OPERATOR, "fine__search").await;
     let took = started.elapsed();
-    assert_eq!((answer["isError"].as_bool(), answer["content"][0]["text"].as_str()), (Some(false), Some("found")), "{answer}");
+    assert!(answer["isError"] == false && said(&answer).contains("\nfound\n"), "{answer}");
     assert!(took < std::time::Duration::from_secs(3), "a call to fine__search took {took:?} with another upstream hung");
 }
 
@@ -1671,7 +1679,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
 
     // A call goes out with the token of the person it acts for.
     let found = d.tool(&alice, "work__search").await;
-    assert_eq!((found["isError"].as_bool(), found["content"][0]["text"].as_str()), (Some(false), Some("the issues of alice")), "{found}");
+    assert!(found["isError"] == false && said(&found).contains("\nthe issues of alice\n"), "{found}");
     let (s, as_root, _) = d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await;
     assert_eq!((s, as_root["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of root")), "{as_root}");
     // Without one, it's refused and nothing is sent: a person who hasn't connected, the
@@ -1686,7 +1694,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
 
     // The upstream stops taking her token: roll renews it and the call goes through as her.
     idp.lock().unwrap().valid.retain(|_, a| a != "alice");
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
     assert_eq!(idp.lock().unwrap().refreshes, 2);
     // Her authorization is withdrawn there: nothing renews it, and her connection waits for her.
     {
@@ -1701,7 +1709,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::OK, "nobody else's connection moved");
     // She connects again and it's hers again.
     assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
 
     // The operator sees who is connected, never a token, and drops one; a person ends their own.
     let (s, who) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/connections"), None).await;
@@ -1848,7 +1856,7 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
     assert_eq!((s, reviewed["tools"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{reviewed}");
     let alice = d.token_of("usr_alice").await;
     assert_eq!(d.names(&alice).await, ["work__create_issue", "work__search"]);
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
     let (s, as_her, _) = d.person("usr_alice", Method::POST, &call, Some(json!({}))).await;
     assert_eq!((s, as_her["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of alice")), "{as_her}");
     let hers = d.connection("usr_alice").await;
@@ -1876,13 +1884,13 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
     assert!(read["stats"]["ema_refusals"].as_u64() >= Some(1) && read["stats"]["last_ema_refusal"]["text"].as_str().unwrap().contains("access_denied"), "{}", read["stats"]);
     *org.refuse.lock().unwrap() = false;
     assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
     assert!(d.connection("usr_alice").await["via"].is_null(), "her own connection now");
 
     // Carol's enterprise sign-in ends (the provider's back-channel logout, roll accounts' hook):
     // her token through it goes, and she gets the Connect prompt.
     let carol = d.token_of("usr_carol").await;
-    assert_eq!(d.tool(&carol, "work__search").await["content"][0]["text"], "the issues of carol");
+    assert!(said(&d.tool(&carol, "work__search").await).contains("\nthe issues of carol\n"));
     org.signed_in.lock().unwrap().remove("usr_carol");
     d.gateway.enterprise_ended(Some("usr_carol"), None).await;
     assert!(d.connection("usr_carol").await.is_null());
@@ -1891,7 +1899,7 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
     // Turned off: every token it made goes; one a person connected for stays.
     assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "ema": null }))).await.0, StatusCode::OK);
     assert_eq!(d.person("usr_root", Method::POST, &call, Some(json!({}))).await.1["code"], "not_connected");
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
 
     let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
     let happened = |what: &str, user: &str, by: &str| log.as_array().unwrap().iter().any(|e| e["decision"] == what && e["resource"] == id.as_str() && e["args"]["user"] == user && e["args"]["by"] == by);

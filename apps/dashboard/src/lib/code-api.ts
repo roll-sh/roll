@@ -1010,6 +1010,8 @@ export interface Change {
   state: ChangeState;
   base: string;
   head: string;
+  /** The git branch it was pushed as (GitHub's "from feature/x"); none for a change made through the API. */
+  branch?: string | null;
   revision: number;
   work_item: string | null;
   github_pr: number | null;
@@ -1854,6 +1856,8 @@ export interface WorkItem {
   author?: WorkPerson | null;
   /** The issue (its number, same repo) it was closed as a duplicate of. */
   duplicate_of?: number | null;
+  /** How many of the issues it waits on aren't done or closed (a list's "blocked" mark). */
+  blocked?: number;
   /** Change ids. */
   changes: string[];
   /** The same changes, named; absent from an API without bots. */

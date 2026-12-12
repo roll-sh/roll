@@ -695,6 +695,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/inbox".into()),
         ("GET", "/v1/code/me/changes".into()),
         ("GET", "/v1/code/me/work".into()),
+        ("GET", format!("{R}/archive/main.zip")),
         ("GET", "/v1/code/changes/chg_x/reactions".into()),
         ("PUT", "/v1/code/changes/chg_x/reactions/heart".into()),
         ("DELETE", "/v1/code/changes/chg_x/comments/cmt_x/reactions/heart".into()),
