@@ -229,8 +229,8 @@ func TestAccessPolicyWritesAndReadsEverySetting(t *testing.T) {
 		OAuthClients:        types.ListValueMust(types.StringType, []attr.Value{types.StringValue("claude.ai")}),
 		ApprovalWaitMinutes: types.Int64Value(60), FlowGuard: types.StringValue("refuse"), Unusual: types.StringValue("ask"),
 		FlowGuardActs: types.SetValueMust(types.StringType, []attr.Value{types.StringValue("delete"), types.StringValue("deploy")}),
-		Never:        types.StringValue(`[{"product":"postgres","actions":["delete"]}]`),
-		ExemptAdmins: types.BoolValue(true), ReviewsEveryDays: types.Int64Value(90),
+		Never:         types.StringValue(`[{"product":"postgres","actions":["delete"]}]`),
+		ExemptAdmins:  types.BoolValue(true), ReviewsEveryDays: types.Int64Value(90),
 	}
 	var d diag.Diagnostics
 	sent := m.body(ctx, &d)
