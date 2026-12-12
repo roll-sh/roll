@@ -123,9 +123,9 @@ pub fn endpoint_error(transport_error: &str) -> &'static str {
 
 /// The subscription key's id: `sub_` and 20 hex characters of the key's SHA-256.
 pub fn sub_id(grant_id: &str, url: &str, name: &str, arguments: &Value) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let key = format!("{grant_id}\0{url}\0{name}\0{}", canonical(arguments));
-    let h = sha2::Sha256::digest(key.as_bytes());
+    let h = roll_crypto::sha2::Sha256::digest(key.as_bytes());
     format!("sub_{}", h.iter().take(10).map(|b| format!("{b:02x}")).collect::<String>())
 }
 
@@ -146,8 +146,8 @@ pub fn secret_key(secret: &str) -> Option<Vec<u8>> {
 /// A Standard Webhooks signature (`v1,<base64>`) of a message.
 pub fn sign(key: &[u8], msg_id: &str, timestamp: i64, body: &[u8]) -> String {
     use base64::Engine;
-    use hmac::Mac;
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key");
+    use roll_crypto::hmac::Mac;
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key");
     mac.update(format!("{msg_id}.{timestamp}.").as_bytes());
     mac.update(body);
     format!("v1,{}", base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
@@ -524,8 +524,8 @@ impl Access {
 /// them.
 pub fn event_msg_id(sub_id: &str, seq: i64) -> String {
     use base64::Engine;
-    use sha2::Digest;
-    let mut mac = sha2::Sha256::new();
+    use roll_crypto::sha2::Digest;
+    let mut mac = roll_crypto::sha2::Sha256::new();
     mac.update(format!("roll-mcp-event\0{sub_id}\0{seq}").as_bytes());
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize());
     format!("msg_event_{}", &b[..22])

@@ -233,7 +233,7 @@ impl Apps {
         // to an earlier set (a value changed, then changed back) make a new one, never the old,
         // superseded one.
         let key = {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             format!("secrets:{}:{active}", Sha256::digest(now.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>())
         };
         match self.redeploy(&svc.id, &env.name, json!({ "message": "the project's secrets changed" }), Some("secrets watch".into()), Some(&key)).await {

@@ -6,7 +6,7 @@ use base64::Engine;
 use common::{As, T, start};
 use reqwest::Method;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 const MIB: usize = 1 << 20;
 

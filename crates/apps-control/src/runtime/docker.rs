@@ -2344,7 +2344,7 @@ pub fn open_builder_name(project: &str) -> String {
 /// socket is (this home's): two rollds on one host (a test's, a developer's) never take each
 /// other's relay.
 fn open_build_key(scratch: &std::path::Path) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let home = Sha256::digest(scratch.with_file_name("egress").to_string_lossy().as_bytes());
     format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
 }

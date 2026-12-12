@@ -2484,9 +2484,7 @@ const SHRINK_WHYS: [&str; 3] = ["it doesn't decode", "still past 1 MiB", "it cou
 pub async fn shrink_in(image: &str, photos: &[crate::recording::assets::Shrink]) -> anyhow::Result<Vec<Result<Vec<u8>, String>>> {
     use base64::Engine as _;
     use crate::recording::assets::PICTURE_MAX;
-    let mut id = [0u8; 6];
-    getrandom::fill(&mut id)?;
-    let run = format!("roll-previews-shrink-{}", hex::encode(id));
+    let run = format!("roll-previews-shrink-{}", hex::encode(roll_crypto::random_array::<6>()));
     let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "-i".into(), "--name".into(), run.clone(), "--network".into(), "none".into()];
     args.extend(["--label".into(), format!("{}=preview", code_preview::docker::LABEL)]);
     if let Some(l) = code_preview::docker::home_label() {

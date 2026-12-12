@@ -150,7 +150,7 @@ fn target<const N: usize>(kind: &str, t: &Json, names: [(&str, bool); N]) -> Res
 
 /// A delivery id from what makes a request the same request: `dlv_` and 32 hex characters.
 fn delivery_id(of: &str) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     format!("dlv_{}", Sha256::digest(of.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
@@ -299,7 +299,7 @@ const REPOSITORIES: &str = "github.repositories";
 
 /// A repository id list, as noted: the same ids in any order are the same list.
 fn repositories_digest(ids: &[u64]) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let mut ids = ids.to_vec();
     ids.sort_unstable();
     let joined = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
@@ -544,11 +544,11 @@ impl Hooks {
 
     /// POST `body` signed; with `keep`, the 2xx answer (at most `keep` bytes), else it's drained.
     fn send_signed(&self, url: &url::Url, who: (&str, &str), delivery: &str, secret: &Value, body: &Json, keep: Option<usize>) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        use hmac::Mac as _;
+        use roll_crypto::hmac::Mac as _;
         let host = url.host_str().unwrap_or_default().to_string();
         let body = serde_json::to_vec(body).expect("JSON");
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().to_string();
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.expose().as_bytes()).expect("any key length");
+        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.expose().as_bytes()).expect("any key length");
         mac.update(ts.as_bytes());
         mac.update(b".");
         mac.update(&body);
@@ -653,8 +653,8 @@ const TRUSTING_MAX: usize = 64;
 impl Trusting {
     /// The client for `pem`, built by `build` when there's none (an error is never kept).
     fn client(&self, pem: &str, build: impl FnOnce() -> Result<reqwest::Client>) -> Result<reqwest::Client> {
-        use sha2::Digest as _;
-        let key: [u8; 32] = sha2::Sha256::digest(pem.as_bytes()).into();
+        use roll_crypto::sha2::Digest as _;
+        let key: [u8; 32] = roll_crypto::sha2::Sha256::digest(pem.as_bytes()).into();
         let now = std::time::Instant::now();
         let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         m.retain(|_, (_, used)| now.duration_since(*used) < TRUSTING_IDLE);

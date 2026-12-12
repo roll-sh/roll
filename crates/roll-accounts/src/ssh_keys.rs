@@ -19,7 +19,7 @@ use crate::{Accounts, Error, Result, new_id, random};
 use base64::Engine as _;
 use code_sql::{OptionalExtension, params};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Keys one person keeps.
 const PER_PERSON: usize = 20;

@@ -906,8 +906,8 @@ impl Apps {
         };
         let ts = (code_sql::now_ms() / 1000).to_string();
         let sig = {
-            use hmac::Mac;
-            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(o.secret.as_bytes()).expect("any key");
+            use roll_crypto::hmac::Mac;
+            let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(o.secret.as_bytes()).expect("any key");
             mac.update(ts.as_bytes());
             mac.update(b".");
             mac.update(&body);
@@ -975,7 +975,7 @@ impl Apps {
     /// PUT to its bucket signed with SigV4 (its sealed keys; roll storage's buckets, AWS's,
     /// any S3-compatible), through the public-only client. Its status, or why it didn't go.
     async fn put_s3(&self, o: &OpenedDrain, batch: &[Value], delivery: &str) -> std::result::Result<u16, String> {
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let key = |k: &str| o.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
         let (Some(access), Some(secret)) = (key(S3_KEYS[0]), key(S3_KEYS[1])) else { return Err("the drain has no S3 keys".into()) };
         let region = key(S3_KEYS[2]).unwrap_or_else(|| "us-east-1".into());
@@ -991,7 +991,7 @@ impl Apps {
             Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or_default()),
             None => parsed.host_str().unwrap_or_default().to_string(),
         };
-        let hash = hex::encode(sha2::Sha256::digest(&body));
+        let hash = hex::encode(roll_crypto::sha2::Sha256::digest(&body));
         let date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let unsigned = [("host", host.as_str()), ("x-amz-content-sha256", hash.as_str()), ("x-amz-date", date.as_str())];
         let identity: aws_smithy_runtime_api::client::identity::Identity = aws_credential_types::Credentials::new(access, secret, None, None, "roll-drain").into();

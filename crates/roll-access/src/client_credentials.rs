@@ -128,7 +128,7 @@ fn unverified_sub(jwt: &str) -> Option<String> {
 
 /// Check an assertion against the client's key: answers its `jti` and expiry.
 pub(crate) fn verify(jwt: &str, jwk: &str, client_id: &str, api: &str) -> Result<(String, i64), Error> {
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+    use roll_crypto::jwt::{Algorithm, DecodingKey, Validation, decode, decode_header};
     let bad = |why: &str| Error::OAuth("invalid_client", format!("the client assertion {why}"));
     // Until the signature checks out, every refusal is the same `invalid_client` an unknown client
     // gets: nothing tells a client that signs with a key (or its kind) from one that doesn't exist.
@@ -136,7 +136,7 @@ pub(crate) fn verify(jwt: &str, jwk: &str, client_id: &str, api: &str) -> Result
     if !matches!(header.alg, Algorithm::EdDSA | Algorithm::ES256 | Algorithm::RS256) {
         return Err(unknown());
     }
-    let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_str(jwk).map_err(|_| unknown())?;
+    let jwk: roll_crypto::jwt::jwk::Jwk = serde_json::from_str(jwk).map_err(|_| unknown())?;
     let key = DecodingKey::from_jwk(&jwk).map_err(|_| unknown())?;
     let mut v = Validation::new(header.alg);
     v.set_audience(&[format!("{api}/v1/access/oauth/token"), api.to_string()]);

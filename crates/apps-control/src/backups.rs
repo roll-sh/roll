@@ -218,8 +218,7 @@ impl Apps {
                     // In a preview: recorded before it's written (so it goes if the preview stops
                     // being the repo's own code), then trust read again (a drop meanwhile saw no
                     // record: this refuses instead), all under the lock a drop takes first.
-                    let lock = this.seed_lock(&service, &env);
-                    let _seeding = lock.lock().await;
+                    let _seeding = this.seed_lock(&service, &env).await;
                     let checked = match env.starts_with("pv-") {
                         true => match this.preview_seeded(&service, &env).await {
                             Ok(()) => this.refuse_untrusted_restore(&project, &env).await,

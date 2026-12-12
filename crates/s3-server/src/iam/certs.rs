@@ -13,7 +13,6 @@ use super::*;
 use crate::x509;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use md5::{Digest, Md5};
 use s3_store::iam::{self as si, ServerCert, SigningCert, SshKey, User, kind};
 
 pub(super) async fn run(c: &Call<'_>, action: &str) -> Result<Option<String>, StsError> {
@@ -439,7 +438,7 @@ fn ssh_pem((n, e): &RsaKey) -> String {
 }
 
 fn fingerprint(k: &RsaKey) -> String {
-    Md5::digest(ssh_blob(k)).iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    roll_crypto::legacy::md5(roll_crypto::legacy::Use::Fingerprint, ssh_blob(k)).iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
 fn ssh_xml(u: &User, k: &SshKey, body: &str) -> String {

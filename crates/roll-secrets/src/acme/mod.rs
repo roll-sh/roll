@@ -866,9 +866,9 @@ impl Secrets {
                 }
             }
             "dns-01" => {
-                use sha2::Digest;
+                use roll_crypto::sha2::Digest;
                 let name = format!("_acme-challenge.{value}");
-                let digest = b64(&sha2::Sha256::digest(key_auth.as_bytes()));
+                let digest = b64(&roll_crypto::sha2::Sha256::digest(key_auth.as_bytes()));
                 let records = checks.txt(&name).map_err(|e| Problem::new("dns", 400, format!("looking up TXT {name}: {e}")))?;
                 if records.iter().take(TXT_MAX).any(|r| r.trim() == digest) {
                     Ok(())
@@ -877,8 +877,8 @@ impl Secrets {
                 }
             }
             "tls-alpn-01" => {
-                use sha2::Digest;
-                let digest: [u8; 32] = sha2::Sha256::digest(key_auth.as_bytes()).into();
+                use roll_crypto::sha2::Digest;
+                let digest: [u8; 32] = roll_crypto::sha2::Sha256::digest(key_auth.as_bytes()).into();
                 checks.tls_alpn(value, &digest).map_err(|e| match e {
                     AlpnFailure::Tls(m) => Problem::new("tls", 400, format!("tls-alpn-01 with {value}:443: {m}")),
                     AlpnFailure::Incorrect(m) => Problem::new("incorrectResponse", 403, format!("tls-alpn-01 with {value}:443: {m}")),

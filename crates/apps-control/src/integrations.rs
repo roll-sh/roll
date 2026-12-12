@@ -146,8 +146,14 @@ pub trait Sources: Send + Sync {
     async fn set_status(&self, _repo: &str, _sha: &str, _status: &CommitStatus) -> anyhow::Result<()> {
         Ok(())
     }
-    /// What the commit's checks say, roll apps' own statuses (`roll/apps…`) left out.
+    /// What the commit's checks say, roll apps' own statuses (`roll/apps…`) left out: roll CI's
+    /// post-merge run on the default branch's landings, and outside CI's commit statuses.
     async fn ci(&self, _repo: &str, _sha: &str) -> anyhow::Result<Ci> {
+        Ok(Ci::None)
+    }
+    /// What outside CI's commit statuses alone say of the commit (roll's deploy statuses left
+    /// out): a landing on another branch, which roll CI's post-merge run never checks.
+    async fn statuses(&self, _repo: &str, _sha: &str) -> anyhow::Result<Ci> {
         Ok(Ci::None)
     }
 }

@@ -26,28 +26,20 @@ pub fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
 
 /// A new P-256 key: its PKCS#8 (DER) and its public key in PEM (as cosign writes `cosign.pub`).
 pub fn new_key() -> (Vec<u8>, String) {
-    use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
-    let secret = loop {
-        let mut b = [0u8; 32];
-        getrandom::fill(&mut b).expect("system randomness");
-        if let Ok(k) = p256::SecretKey::from_slice(&b) {
-            break k;
-        }
-    };
-    let der = secret.to_pkcs8_der().expect("a P-256 key encodes").as_bytes().to_vec();
+    use p256::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
+    // Made by roll_crypto (the module in a FIPS build); `p256` only writes its public half.
+    let der = roll_crypto::ecdsa::generate_pkcs8().to_vec();
+    let secret = p256::SecretKey::from_pkcs8_der(&der).expect("a P-256 key decodes");
     let public = secret.public_key().to_public_key_pem(LineEnding::LF).expect("a P-256 public key encodes");
     (der, public)
 }
 
 /// The statement signed into a DSSE envelope with `key` (PKCS#8 DER).
 pub fn sign(statement: &Value, key: &[u8]) -> anyhow::Result<Value> {
-    use p256::ecdsa::signature::Signer;
-    use p256::pkcs8::DecodePrivateKey;
     let payload = serde_json::to_vec(statement)?;
-    let signing = p256::ecdsa::SigningKey::from_pkcs8_der(key).map_err(|e| anyhow::anyhow!("roll's provenance key: {e}"))?;
-    let sig: p256::ecdsa::Signature = signing.sign(&pae(PAYLOAD_TYPE, &payload));
+    let sig = roll_crypto::ecdsa::sign(key, &pae(PAYLOAD_TYPE, &payload), roll_crypto::ecdsa::Format::Der).ok_or_else(|| anyhow::anyhow!("roll's provenance key isn't a P-256 key"))?;
     let b64 = base64::engine::general_purpose::STANDARD;
-    Ok(json!({ "payloadType": PAYLOAD_TYPE, "payload": b64.encode(&payload), "signatures": [{ "keyid": "", "sig": b64.encode(sig.to_der().as_bytes()) }] }))
+    Ok(json!({ "payloadType": PAYLOAD_TYPE, "payload": b64.encode(&payload), "signatures": [{ "keyid": "", "sig": b64.encode(sig) }] }))
 }
 
 /// What a build's statement says.

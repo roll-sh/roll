@@ -167,8 +167,7 @@ export function EditableBody({
 
 /**
  * Closing an issue the way it ended (GitHub's close reasons): completed (`done`), not planned
- * (`closed`), or a duplicate of another (`closed`, with a comment that says which, its `#N` a link).
- * A finished one reopens.
+ * (`closed`), or a duplicate of another (`duplicate_of`, which closes it). A finished one reopens.
  */
 export function IssueClose({
   open,

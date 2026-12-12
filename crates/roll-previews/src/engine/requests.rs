@@ -1277,7 +1277,7 @@ impl Engine {
     pub(super) async fn kept_assets(&self, id: &str, rec: &str, service: &str, json: &str) -> Result<usize> {
         use crate::recording::assets::{FONT_BYTES, Kind, PICTURE_MAX, SHRINK_AT_MOST, shrunk_ok};
         use futures::StreamExt as _;
-        use sha2::Digest as _;
+        use roll_crypto::sha2::Digest as _;
         let Ok(listed) = serde_json::from_str::<crate::recording::Assets>(json) else { return Ok(0) };
         let hosts = self.preview_origins(id)?;
         let wanted: Vec<(Kind, usize, String)> = listed.fonts.iter().cloned().enumerate().map(|(n, u)| (Kind::Font, n, u)).chain(listed.pictures.iter().cloned().enumerate().map(|(n, u)| (Kind::Picture, n, u))).collect();
@@ -1327,7 +1327,7 @@ impl Engine {
                 }
                 ToKeep::None | ToKeep::Shrink(_) | ToKeep::Shrinking => continue,
             };
-            let digest = sha2::Sha256::digest(&bytes);
+            let digest = roll_crypto::sha2::Sha256::digest(&bytes);
             let new = !seen.contains(&digest);
             if new && (bytes.len() > left || (kind == Kind::Font && bytes.len() > fonts_left)) {
                 continue;
@@ -2326,8 +2326,8 @@ impl Engine {
     /// process's random key, so it names the group without being a hash anyone could match
     /// against guesses of what the error said.
     fn error_fingerprint(&self, id: &str, service: &str, fingerprint: &str) -> String {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.errors_key).expect("any key length");
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.errors_key).expect("any key length");
         for part in [id, service, fingerprint] {
             m.update(part.as_bytes());
             m.update(&[0]);

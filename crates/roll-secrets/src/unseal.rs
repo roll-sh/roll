@@ -514,7 +514,7 @@ mod tests {
     /// `ROLL_SECRET_KEY_SEALED` or a share knows: the split's id and threshold.
     fn forged(set: [u8; 8], key: &str) -> Vec<String> {
         use base64::Engine as _;
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let check = Sha256::new().chain_update(b"roll-key-shares:v1").chain_update(set).chain_update(key).finalize();
         // Every coefficient 0: each share's bytes are the secret itself, and any two combine to it.
         (1..=2u8)

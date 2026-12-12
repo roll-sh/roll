@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto = { workspace = true, features = ["jwt"] }
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
 roll-keyring.workspace = true
@@ -15,7 +16,6 @@ anyhow.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-aes-gcm.workspace = true
 # Inference: SigV4 for Amazon Bedrock and SageMaker (`xpack::inference::services::aws`).
 aws-credential-types.workspace = true
 aws-sigv4.workspace = true
@@ -36,17 +36,14 @@ xxhash-rust.workspace = true
 foldhash.workspace = true
 indexmap.workspace = true
 # Inference: Google service-account JWTs (RS256) for Vertex AI's OAuth tokens.
-jsonwebtoken.workspace = true
 itoa.workspace = true
 # The `gcs` snapshot repository's service account tokens (RS256 JWTs).
 libc.workspace = true
 # The `s3` connector's document ids (Elastic's: the MD5 of `bucket/key`).
-md-5.workspace = true
 memchr.workspace = true
 parking_lot.workspace = true
 zeroize.workspace = true
 # Password hashes of the native realm (`xpack::security`, `{PBKDF2}` format).
-pbkdf2.workspace = true
 rand.workspace = true
 # Reindex from remote clusters (`api::remote`), behind `reindex.remote.whitelist`, and inference
 # services (their hosts are HTTPS).
@@ -65,10 +62,6 @@ search-lucene.workspace = true
 search-painless.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-hkdf.workspace = true
-hmac.workspace = true
 # Telling "no such name" from a resolver that failed (the reindex deny names).
 hickory-resolver.workspace = true
 # The web crawler (`xpack::entsearch::sync::crawler`): pages parsed as browsers parse them into an

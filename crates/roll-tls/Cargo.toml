@@ -9,8 +9,10 @@ publish.workspace = true
 [features]
 # rustls and aws-lc-rs on aws-lc's FIPS module: building it needs CMake and Go (docs/secrets.md,
 # "A FIPS build"). An ordinary build never builds it.
-fips = ["tokio-rustls/fips", "dep:aws-lc-rs", "aws-lc-rs/fips"]
+# It turns roll-crypto's on too: every primitive outside TLS moves with it.
+fips = ["tokio-rustls/fips", "dep:aws-lc-rs", "aws-lc-rs/fips", "roll-crypto/fips"]
 
 [dependencies]
 tokio-rustls.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
+roll-crypto.workspace = true

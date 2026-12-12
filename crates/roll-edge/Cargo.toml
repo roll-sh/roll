@@ -7,10 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
 roll-keyring.workspace = true
-aes-gcm.workspace = true
 anyhow.workspace = true
 aws-credential-types.workspace = true
 # Route 53's DNS-01 requests are signed with SigV4 (acme/route53.rs).
@@ -33,10 +33,8 @@ pg-storage.workspace = true
 roll-dns-update.workspace = true
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
-ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tower.workspace = true

@@ -20,7 +20,7 @@
 
 use crate::s3::{ATTEMPTS, Download, ERROR_BODY_MAX, Error, LIST_ENTRIES_MAX, LIST_KEY_BYTES_MAX, LIST_PAGES_MAX, READ_IDLE, REQUEST_MAX, err, read_bounded, uri_encode};
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ const TOKENS_MAX: usize = 4096;
 #[derive(Clone)]
 pub struct ServiceAccount {
     pub client_email: String,
-    key: jsonwebtoken::EncodingKey,
+    key: roll_crypto::jwt::EncodingKey,
     key_id: Option<String>,
     pub token_uri: reqwest::Url,
     /// What identifies the account in the token cache.
@@ -70,7 +70,7 @@ impl ServiceAccount {
         }
         let client_email = field("client_email").ok_or_else(|| format!("{BAD}: it has no [client_email]"))?.to_string();
         let pem = field("private_key").ok_or_else(|| format!("{BAD}: it has no [private_key]"))?;
-        let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|_| format!("{BAD}: its [private_key] isn't an RSA private key"))?;
+        let key = roll_crypto::jwt::EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|_| format!("{BAD}: its [private_key] isn't an RSA private key"))?;
         let raw_uri = token_uri.filter(|u| !u.is_empty()).or(field("token_uri")).unwrap_or(DEFAULT_TOKEN_URI);
         let uri = url(raw_uri, true, egress).map_err(|e| format!("invalid token_uri: {e}"))?;
         let mut h = Sha256::new();
@@ -168,9 +168,9 @@ impl Client {
         }
         let now = chrono::Utc::now().timestamp();
         let claims = serde_json::json!({"iss": a.client_email, "scope": SCOPE, "aud": a.token_uri.as_str(), "iat": now, "exp": now + 3600});
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        let mut header = roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::RS256);
         header.kid = a.key_id.clone();
-        let assertion = jsonwebtoken::encode(&header, &claims, &a.key).map_err(|_| err("CredentialsError", "the service account's key couldn't sign a token request"))?;
+        let assertion = roll_crypto::jwt::encode(&header, &claims, &a.key).map_err(|_| err("CredentialsError", "the service account's key couldn't sign a token request"))?;
         let body = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}");
         let fetched = self.http.post(a.token_uri.clone()).timeout(Duration::from_secs(60)).header("content-type", "application/x-www-form-urlencoded").body(body).send().await;
         let r = fetched.map_err(|e| err("TokenRequestFailed", crate::s3::transport(&e.without_url())))?;

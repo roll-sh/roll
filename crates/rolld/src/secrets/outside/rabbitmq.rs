@@ -11,7 +11,7 @@ use super::https::{Https, secret};
 use super::{TIMEOUT, Via};
 use hyper::Method;
 use serde_json::{Value as Json, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// The most of one answer read.
 const ANSWER_MAX: usize = 256 * 1024;

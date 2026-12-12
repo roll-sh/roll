@@ -56,12 +56,12 @@ pub fn compare(before: &[u8], after: &[u8]) -> Option<(f64, Option<String>)> {
     }
     let share = differ as f64 / (w as u64 * h as u64) as f64;
     let signature = bbox.map(|r| {
-        use sha2::Digest as _;
+        use roll_crypto::sha2::Digest as _;
         let ((was, was_mean), (is, is_mean)) = (average_hash(&a, r), average_hash(&b, r));
         // The shapes, and how bright each side is (a uniform area's hash is all zeros: a button
         // gone red and one gone blue aren't the same change).
         let raw = format!("{was:016x}{is:016x}{was_mean:02x}{is_mean:02x}");
-        let digest = sha2::Sha256::digest(raw.as_bytes());
+        let digest = roll_crypto::sha2::Sha256::digest(raw.as_bytes());
         digest.iter().take(6).map(|b| format!("{b:02x}")).collect::<String>()
     });
     Some((share, signature))
@@ -118,8 +118,8 @@ const DIFFS_KEPT: usize = 8;
 /// where it's the same as `before`, and every pixel that differs (or that only one of them has)
 /// marked in a solid red, up to [`DIFF_MAX`]. `None` when either isn't a PNG it can read.
 pub fn diff(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
-    use sha2::Digest as _;
-    let key: [u8; 32] = sha2::Sha256::new().chain_update((before.len() as u64).to_be_bytes()).chain_update(before).chain_update(after).finalize().into();
+    use roll_crypto::sha2::Digest as _;
+    let key: [u8; 32] = roll_crypto::sha2::Sha256::new().chain_update((before.len() as u64).to_be_bytes()).chain_update(before).chain_update(after).finalize().into();
     let kept = || DIFFS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, png)| png.clone());
     if let Some(png) = kept() {
         return Some(png);

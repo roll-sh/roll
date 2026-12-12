@@ -351,8 +351,8 @@ async fn answer_thread(code: &Arc<Code>, caller: &Caller, handle: &str, r: &Requ
     let response = thread_response(&pending, option, text)?;
     // The same answer from the same person is one command (a retry after a timeout runs once).
     let digest = {
-        use sha2::Digest;
-        let h = sha2::Sha256::digest(json!([me, option, text]).to_string().as_bytes());
+        use roll_crypto::sha2::Digest;
+        let h = roll_crypto::sha2::Sha256::digest(json!([me, option, text]).to_string().as_bytes());
         hex::encode(&h[..6])
     };
     let by = if me == super::OPERATOR { super::OPERATOR.to_string() } else { caller.identity().unwrap_or_else(|| super::OPERATOR.into()) };

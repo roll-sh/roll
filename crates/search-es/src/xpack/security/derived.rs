@@ -42,7 +42,7 @@ use crate::json::Value;
 use crate::obj;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hkdf::hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 
 /// A derived key's version prefix (`rdk1.<payload>.<mac>`).
 pub const PREFIX: &str = "rdk1.";
@@ -137,7 +137,7 @@ pub fn new_secret() -> String {
 /// The derived key `secret` signs for `payload` (one JSON object, as the helpers write it).
 pub fn sign(secret: &str, payload: &str) -> String {
     let signed = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(payload));
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    let mut mac = <Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(signed.as_bytes());
     format!("{signed}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
 }
@@ -260,7 +260,7 @@ pub fn authenticate(cluster: &Cluster, token: &str) -> EsResult<Principal> {
         return Err(unverified());
     }
     let Some(secret) = signing_secret(cluster, browser, catalog_id, key_id) else { return Err(unverified()) };
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    let mut mac = <Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(t.signed.as_bytes());
     if mac.verify_slice(&t.mac).is_err() {
         return Err(unverified());
@@ -270,7 +270,7 @@ pub fn authenticate(cluster: &Cluster, token: &str) -> EsResult<Principal> {
     }
     let mut derived = narrowed(&st, c, browser, k, now_ms / 1000)?;
     derived.generation = browser.pointer(&[DERIVE, "generation"]).and_then(Value::as_i64).unwrap_or(0);
-    derived.id = <sha2::Sha256 as sha2::Digest>::digest(t.signed.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect();
+    derived.id = <roll_crypto::sha2::Sha256 as roll_crypto::sha2::Digest>::digest(t.signed.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect();
     let mut p = super::api_keys::principal_of(key_id, k);
     if let AuthKind::ApiKey(a) = &mut p.kind {
         a.derived = Some(Box::new(derived));
@@ -713,7 +713,7 @@ mod tests {
         let (secret, payload, key) = (v["secret"].as_str().unwrap(), v["payload"].as_str().unwrap(), v["key"].as_str().unwrap());
         assert_eq!(sign(secret, payload), key);
         let t = split(key).unwrap();
-        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut mac = <Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(t.signed.as_bytes());
         assert!(mac.verify_slice(&t.mac).is_ok());
         assert_eq!(names(key), Some(("Jx2kq3Z0RkKp1M7m0nQv".into(), "shop".into())));

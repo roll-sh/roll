@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
 getrandom.workspace = true
@@ -15,10 +16,7 @@ async-trait.workspace = true
 code-store.workspace = true
 anyhow.workspace = true
 base64.workspace = true
-hmac.workspace = true
-pbkdf2.workspace = true
 bcrypt.workspace = true
-sha2.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -70,7 +68,6 @@ redis-control.workspace = true
 code-sql.workspace = true
 redis-server.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
-ring.workspace = true
 roll-auth.workspace = true
 roll-edge.workspace = true
 # RFC 2136 public certificates: its budgets and the nameserver resolver (secrets/public_ca.rs).
@@ -133,10 +130,11 @@ rdkafka = { workspace = true, optional = true }
 
 [features]
 fleet-e2e = ["dep:rdkafka"]
-# A FIPS build (docs/secrets.md, "A FIPS build"): TLS, roll secrets' keys and every sealed box
-# (P-256 only: roll-seal) on aws-lc's FIPS 140-3 module, checked at startup. Building it needs CMake
-# and Go.
-fips = ["roll-tls/fips", "roll-secrets/fips", "roll-seal/fips"]
+# A FIPS build (docs/secrets.md, "A FIPS build"): TLS, roll secrets' keys, every sealed box (P-256
+# only: roll-seal) and roll-crypto (every other product's cryptography) on aws-lc's FIPS 140-3
+# module, checked at startup. Building it needs CMake and Go. instant-acme (ACME accounts) goes to
+# aws-lc too, which it prefers; roll-secrets' feature takes rcgen.
+fips = ["roll-tls/fips", "roll-secrets/fips", "roll-seal/fips", "instant-acme/fips"]
 
 [dev-dependencies]
 roll-gateway = { workspace = true, features = ["agent"] }

@@ -10,7 +10,6 @@
 use std::rc::Rc;
 
 use base64::Engine as _;
-use sha1::Digest as _;
 
 use super::uri::{parse_uri, parse_url};
 use crate::jackson::{Tok, XContentReader};
@@ -744,7 +743,7 @@ fn community_id(a: &[Value], seed: i32, nine: bool) -> VR {
         bytes.extend_from_slice(&u16_at(if keep { sport } else { dport }, 392)?);
         bytes.extend_from_slice(&u16_at(if keep { dport } else { sport }, 393)?);
     }
-    let mut h = sha1::Sha1::new();
+    let mut h = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Search);
     h.update(seed);
     h.update(&bytes);
     let digest = h.finalize();

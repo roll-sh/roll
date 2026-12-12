@@ -842,7 +842,7 @@ fn hex(bytes: &[u8]) -> String {
 /// The names of `files` in `dir` whose digest isn't the pinned one (or that can't be read),
 /// each with the stamp of the version that was checked (`None`: missing).
 fn mismatched(dir: &Path, files: &[ModelFile]) -> Result<Vec<(String, Stamp)>, String> {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     use std::io::Read;
     let mut bad = Vec::new();
     for f in files {
@@ -852,7 +852,7 @@ fn mismatched(dir: &Path, files: &[ModelFile]) -> Result<Vec<(String, Stamp)>, S
             bad.push((f.name.clone(), None));
             continue;
         };
-        let mut h = sha2::Sha256::new();
+        let mut h = roll_crypto::sha2::Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
         loop {
             let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -874,7 +874,7 @@ fn mismatched(dir: &Path, files: &[ModelFile]) -> Result<Vec<(String, Stamp)>, S
 /// that died mid-download, are removed first. A connection that stalls for `read_timeout`
 /// fails. Returns the names fetched.
 async fn fetch(base: &str, dir: &Path, files: &[ModelFile], read_timeout: Duration) -> Result<Vec<String>, String> {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     use tokio::io::AsyncWriteExt;
     static ATTEMPT: AtomicU64 = AtomicU64::new(0);
     let missing: Vec<&ModelFile> = files.iter().filter(|f| !dir.join(&f.name).is_file()).collect();
@@ -892,7 +892,7 @@ async fn fetch(base: &str, dir: &Path, files: &[ModelFile], read_timeout: Durati
         let mut resp = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("{url}: {e}"))?;
         let part = dir.join(format!("{}.part.{}.{}", f.name, std::process::id(), ATTEMPT.fetch_add(1, Ordering::Relaxed)));
         let mut out = tokio::fs::File::create(&part).await.map_err(|e| format!("{}: {e}", part.display()))?;
-        let mut h = sha2::Sha256::new();
+        let mut h = roll_crypto::sha2::Sha256::new();
         let mut got: u64 = 0;
         let result = async {
             while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{url}: {e}"))? {
@@ -1155,7 +1155,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cached_file_with_the_wrong_digest_is_fetched_again() {
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let root = std::env::temp_dir().join(format!("roll-embed-fetch-{}", std::process::id()));
         let origin = root.join("origin");
         search_embed::tiny::write(&origin).unwrap();
@@ -1163,7 +1163,7 @@ mod tests {
             .iter()
             .map(|n| {
                 let b = std::fs::read(origin.join(n)).unwrap();
-                ModelFile { name: n.to_string(), sha256: hex(&sha2::Sha256::digest(&b)), size: b.len() as u64 }
+                ModelFile { name: n.to_string(), sha256: hex(&roll_crypto::sha2::Sha256::digest(&b)), size: b.len() as u64 }
             })
             .collect();
         let (base, hits) = serve(origin.clone()).await;

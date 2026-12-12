@@ -77,8 +77,8 @@ pub(crate) fn migrate(db: &Db) -> code_sql::Result<()> {
 pub struct AuditKey(Arc<roll_keyring::Ring<Derived>>);
 
 struct Derived {
-    mac: ring::hmac::Key,
-    seal: ring::aead::LessSafeKey,
+    mac: roll_crypto::ring::hmac::Key,
+    seal: roll_crypto::ring::aead::LessSafeKey,
 }
 
 impl Derived {
@@ -87,10 +87,10 @@ impl Derived {
         if secret.len() < 32 {
             return None;
         }
-        let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-        let derive = |label: &str| ring::hmac::sign(&root, label.as_bytes());
-        let mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, derive("roll-access:audit-head:v1").as_ref());
-        let seal = ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, derive("roll-access:audit-key:v1").as_ref()).ok()?);
+        let root = roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let derive = |label: &str| roll_crypto::ring::hmac::sign(&root, label.as_bytes());
+        let mac = roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA256, derive("roll-access:audit-head:v1").as_ref());
+        let seal = roll_crypto::ring::aead::LessSafeKey::new(roll_crypto::ring::aead::UnboundKey::new(&roll_crypto::ring::aead::AES_256_GCM, derive("roll-access:audit-key:v1").as_ref()).ok()?);
         Some(Derived { mac, seal })
     }
 }
@@ -121,19 +121,19 @@ impl AuditKey {
     }
 
     fn mac(&self, msg: &[u8]) -> String {
-        b64(ring::hmac::sign(&self.0.sealing().mac, msg).as_ref())
+        b64(roll_crypto::ring::hmac::sign(&self.0.sealing().mac, msg).as_ref())
     }
 
     fn mac_ok(&self, msg: &[u8], tag: &str) -> bool {
-        unb64(tag).is_some_and(|t| self.0.any(|k| ring::hmac::verify(&k.mac, msg, &t).is_ok()))
+        unb64(tag).is_some_and(|t| self.0.any(|k| roll_crypto::ring::hmac::verify(&k.mac, msg, &t).is_ok()))
     }
 
     fn seal(&self, aad: &str, plain: &[u8]) -> String {
-        use ring::rand::SecureRandom as _;
+        use roll_crypto::ring::rand::SecureRandom as _;
         let mut nonce = [0u8; 12];
-        ring::rand::SystemRandom::new().fill(&mut nonce).expect("system randomness");
+        roll_crypto::ring::rand::SystemRandom::new().fill(&mut nonce).expect("system randomness");
         let mut buf = plain.to_vec();
-        self.0.sealing().seal.seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad.as_bytes()), &mut buf).expect("sealing");
+        self.0.sealing().seal.seal_in_place_append_tag(roll_crypto::ring::aead::Nonce::assume_unique_for_key(nonce), roll_crypto::ring::aead::Aad::from(aad.as_bytes()), &mut buf).expect("sealing");
         let mut out = nonce.to_vec();
         out.extend(buf);
         format!("v1:{}", b64(&out))
@@ -147,8 +147,8 @@ impl AuditKey {
         let (nonce, ct) = raw.split_at(12);
         self.0.open(|k| {
             let mut buf = ct.to_vec();
-            let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-            k.seal.open_in_place(nonce, ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok().map(|p| p.to_vec())
+            let nonce = roll_crypto::ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+            k.seal.open_in_place(nonce, roll_crypto::ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok().map(|p| p.to_vec())
         })
     }
 }
@@ -296,18 +296,18 @@ fn key_rows(c: &Conn<'_>) -> code_sql::Result<Vec<KeyRow>> {
 
 /// The row's key pair when the row is roll's: its private key opens with the deployment key, bound
 /// to its kid and public half, and is the private half of `x`. A row a database writer added isn't.
-fn open_key(key: &AuditKey, r: &KeyRow) -> Option<ring::signature::Ed25519KeyPair> {
-    use ring::signature::KeyPair as _;
+fn open_key(key: &AuditKey, r: &KeyRow) -> Option<roll_crypto::ring::signature::Ed25519KeyPair> {
+    use roll_crypto::ring::signature::KeyPair as _;
     let der = key.open(&key_aad(&r.kid, &r.x), &r.sealed)?;
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&der).ok()?;
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(&der).ok()?;
     (b64(pair.public_key().as_ref()) == r.x).then_some(pair)
 }
 
 fn new_key(key: &AuditKey, now: i64) -> Result<KeyRow> {
-    use ring::signature::KeyPair as _;
+    use roll_crypto::ring::signature::KeyPair as _;
     let failed = || Error::Internal("making the audit log's digest key failed".into());
-    let der = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_| failed())?;
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| failed())?;
+    let der = roll_crypto::ring::signature::Ed25519KeyPair::generate_pkcs8(&roll_crypto::ring::rand::SystemRandom::new()).map_err(|_| failed())?;
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| failed())?;
     let (kid, x) = (crate::new_id("adk"), b64(pair.public_key().as_ref()));
     Ok(KeyRow { sealed: key.seal(&key_aad(&kid, &x), der.as_ref()), kid, x, created_at: now, retired_at: None })
 }
@@ -315,7 +315,7 @@ fn new_key(key: &AuditKey, now: i64) -> Result<KeyRow> {
 /// The key that signs now: the newest of roll's live keys, made when there's none, and replaced
 /// (the old one retired, still published) once it's `rotate_ms` old. The write is the claim: two
 /// nodes don't both rotate.
-fn signer(db: &Db, key: &AuditKey, now: i64, rotate_ms: i64) -> Result<(String, ring::signature::Ed25519KeyPair)> {
+fn signer(db: &Db, key: &AuditKey, now: i64, rotate_ms: i64) -> Result<(String, roll_crypto::ring::signature::Ed25519KeyPair)> {
     let rows = db.read(key_rows)?;
     let current = rows.iter().filter(|r| r.retired_at.is_none()).find_map(|r| open_key(key, r).map(|p| (r, p)));
     let was = current.as_ref().map(|(r, _)| r.kid.clone());

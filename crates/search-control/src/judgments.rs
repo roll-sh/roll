@@ -15,7 +15,7 @@
 use crate::control::{Control, ControlError, Result};
 use crate::evaluate::{Judgment, MAX_QUERIES, MAX_RATINGS};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// What a list's index name starts with.
 pub const PREFIX: &str = "roll-judgments-";
