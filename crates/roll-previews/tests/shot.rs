@@ -265,6 +265,40 @@ fn browsers_or_skip() -> bool {
     here
 }
 
+/// A replay's photo past 1 MiB is shrunk in the browsers image with no network, as rolld asks
+/// (`runtime::shrink_in`): Chromium decodes it and draws it at twice the size it was shown at, a
+/// WebP within 1 MiB that roll's own reading of its header accepts; a picture that doesn't decode
+/// comes back with why, never bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_past_1_mib_is_shrunk_in_the_browsers_image_to_its_shown_size() {
+    use roll_previews::recording::assets::{PICTURE_MAX, big_picture, dimensions, shrunk_ok};
+    if !browsers_or_skip() {
+        return;
+    }
+    // Like a photo: a gradient with grain, 2000×1500 pixels, past 1 MiB as a PNG.
+    let mut img = image::RgbImage::new(2000, 1500);
+    let mut seed = 0x2545_f491_u32;
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let grain = (seed % 32) as u8;
+        *p = image::Rgb([(x / 8) as u8 ^ grain, (y / 6) as u8 ^ grain, grain.wrapping_mul(7)]);
+    }
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    assert!(png.len() > PICTURE_MAX, "{} bytes", png.len());
+    let photo = big_picture("image/png", &png, (400, 300)).unwrap();
+    // Whole by its header and its last chunk, with no pixels in it.
+    let empty = [&png[..33], b"\0\0\0\0IEND\xae\x42\x60\x82".as_slice()].concat();
+    let empty = big_picture("image/png", &empty, (400, 300)).unwrap();
+    let out = roll_previews::runtime::shrink_in(roll_previews::runtime::BROWSERS_IMAGE, &[photo.clone(), empty]).await.unwrap();
+    let webp = out[0].as_ref().unwrap();
+    assert!(shrunk_ok(&photo, webp), "{} bytes", webp.len());
+    assert_eq!(dimensions("image/webp", webp), Some((800, 600)));
+    assert_eq!(out[1], Err("it doesn't decode".to_string()));
+}
+
 /// A flow replays in Firefox and WebKit as in Chromium (`github.flow_browsers`): its order placed
 /// once, its checkpoints passing where its assertions hold, and a step that can't run failing at
 /// its step with why, each checkpoint a page of its own in that engine; what its pages served is

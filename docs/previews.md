@@ -2668,9 +2668,10 @@ project's `days` is deleted, not archived.
 The pictures and fonts a replay shows from the preview's own hosts are kept beside it, once a
 preview, and sealed as bytes (a third more than they are): a page's few fonts (a median one 28 KiB,
 measured on 34 real sites) cost once however many of its 50 sessions show them, and its pictures
-(a median one 23 KiB, a hero photo a few hundred) once each. They're inside each recording's
-2 MiB with its JSON and inside the project's 64 MiB sealed with its sessions, each once ("Its
-pictures and fonts, from roll").
+(a median one 23 KiB, a hero photo a few hundred) once each; a photo past 1 MiB is kept shrunk
+to the size it was shown at, and another site's font past the recorder's budget as roll fetched
+it. They're inside each recording's 2 MiB with its JSON and inside the project's 64 MiB sealed
+with its sessions, each once ("Its pictures and fonts, from roll").
 
 ### Deploy hooks
 
@@ -3309,14 +3310,18 @@ service's: "Notes on every preview", below).
     its `local()` ones: the page's own origin's by its URL, made whole, which roll keeps itself
     ("Its pictures and fonts, from roll", below); another host's as a `data:` URL where the
     recorder can read it (fetched once a page, Latin faces first, while its budget lasts), or by
-    its URL when it can't, which roll keeps when that host is one of the preview's (a `cdn`
-    service's) and leaves out otherwise (`none`), so its text plays in a system font and the
-    player says so. A `data:` font the recorder can't keep (not a font, or the snapshot too big
-    with it) is left out too, and the `<style>` says so (`data-roll-dropped="2 fonts"`). A face
+    its URL when it can't (that host doesn't allow it, or it's past the budget), which roll
+    keeps: from the preview's own host when it's one of the preview's (a `cdn` service's), or
+    fetched from that site when the recording is kept when it's another site's `https:` URL
+    (LogRocket and PostHog keep those too). An `http:` one of another site is left out (`none`),
+    so its text plays in a system font and the player says so. A `data:` font the recorder can't
+    keep (not a font, or the snapshot too big with it) is left out too, and the `<style>` says so
+    (`data-roll-dropped="2 fonts"`). A face
     of a family the page hasn't loaded keeps only its `local()` ones: nothing shows in it.
     Budgets, inside the 2 MiB: CSS 256 KiB a stylesheet with its imports and 384 KiB a snapshot
     (past either: `data-roll-skipped="too big"`); `data:` fonts 96 KiB each and 256 KiB in all
-    (about a third more as base64). The first snapshot waits for the fonts, 3 s at most; a
+    (about a third more as base64; a font past them goes by its URL, which roll fetches itself,
+    up to 384 KiB). The first snapshot waits for the fonts, 3 s at most; a
     stylesheet added later is sent once it and its fonts have loaded.
   - **Rules added through the CSS object model** (a styled-components or Emotion app in
     production adds its rules with `insertRule`, which no DOM mutation shows; rrweb's,
@@ -3483,12 +3488,15 @@ service's: "Notes on every preview", below).
       sent is replaced): its `pictures`, those it shows from its page's own origin (an `<img>`'s,
       a `<source>`'s, an `<input type=image>`'s and an SVG `<image>`'s one picture, a `srcset`'s
       candidate nearest above its recorded width, and the `url()`s its CSS keeps; never one a
-      masked region held, another host's, a `/__roll/` path; 64 at most), and its `fonts`, those
-      its kept `@font-face` rules load from the preview's own services' origins (its page's and
-      the others', 24 at most).
+      masked region held, another host's, a `/__roll/` path; 64 at most) with the largest size
+      each was shown at (`shown`: an `<img>`'s box as the recorder measured it, else the largest
+      viewport the recording has; the recorder's word, so 4096 CSS pixels each way at most), and
+      its `fonts`, those its kept `@font-face` rules load from the preview's own services' origins
+      (its page's and the others') and from other sites by `https:` (24 at most).
     - **Read once, when it's kept**, in the background (the page that sent it isn't kept
       waiting), through roll's own way in as `…/fetch` reads a page: a GET of that path of the
-      service it's on (a picture only from the recording's own service), as it is then. Kept only
+      service it's on (a picture only from the recording's own service), as it is then; another
+      site's font from its site ("Other sites' fonts, fetched by roll", below). Kept only
       a 200 answered whole (all its `Content-Length` says), within its cap, and only what its
       bytes are: a picture the service called an image whose bytes are a whole PNG (its `IEND`
       last), JPEG, GIF, WebP (its RIFF size its length), AVIF (its boxes end to end) or SVG (its
@@ -3505,11 +3513,51 @@ service's: "Notes on every preview", below).
       before; of 228 fonts the median was 28 KiB, the 90th percentile 72 KiB and the largest
       379 KiB. So a picture is kept up to 1 MiB (99.4% of them) and a font up to 384 KiB (all of
       them), a recording's fonts up to 1 MiB in all.
-    - **Not downscaled.** Shrinking a photo to the size it was shown at means decoding a page's
-      picture, which rolld never does in its own process, and a sandbox per picture (a container)
-      costs a second and more where the picture costs its bytes once a preview. The `srcset`
+    - **Photos past 1 MiB, shrunk outside rolld** (LogRocket and PostHog keep them). The `srcset`
       candidate nearest the width it was shown at is the one listed, which is what a responsive
-      page already sized for it.
+      page already sized for it; a picture still past 1 MiB (a hero photo a page didn't size) is
+      read up to 16 MiB and kept shrunk to the largest size it was shown at, twice its CSS pixels
+      (a high-density screen's) and never larger than it is, as a WebP, then held to the same
+      1 MiB, the recording's 2 MiB and the project's 64 MiB as every other kept picture.
+      - **Never decoded in rolld.** rolld reads only its header (a PNG's `IHDR`, a JPEG's frame
+        header, a WebP's frame or canvas, an AVIF's `ispe`), and refuses one that says it holds
+        more than 40 million pixels or 16,384 on a side before anything decodes it (a
+        decompression bomb: a few KiB that would need gigabytes). Only a still PNG, JPEG, WebP or
+        AVIF: a GIF, an animated WebP and an AVIF sequence would lose their motion, and an SVG
+        isn't a photo, so those stay skipped.
+      - **The sandbox is roll's browsers image** (`BROWSERS_IMAGE`, `roll-previews-shot:1.64.1`,
+        the screenshot image with `playwright-core`, built once a node from `BROWSERS_DOCKERFILE`
+        as the other browsers' screenshots build it; unchanged). Chromium decodes pages' pictures
+        for a living, in its own sandboxed decoders, and it's already on every node that takes
+        screenshots, so nothing new is pulled or trusted; a decoder of roll's own (the `image`
+        crate) would decode in a process that holds roll's keys, and a smaller image of one
+        (ImageMagick, libvips) would be a second image to pin, build and patch. One container a
+        recording for all its photos (4 at most), `--network none`, no capabilities, read-only
+        but a 256 MiB `/tmp`, 1 GiB and one CPU, 20 s and 15 s a photo at most; the photos go in
+        on its stdin and come back a line each, read up to their caps (`runtime::shrink_in`,
+        `shrink.js`). What comes back is the page's picture: kept only a whole WebP within 1 MiB
+        whose header says it's no larger than asked, and only the reasons roll knows.
+      - **Or skipped, saying why.** One that can't be shrunk under 1 MiB (or past 16 MiB, a
+        bomb, animated, not decoded, past the 4) isn't kept, and roll keeps why with the
+        recording (`replay_asset_skips`, gone with it): its route's 404 says so ("roll didn't
+        keep that one: 3.0 MiB, past 1.0 MiB: shrunk to 601 pixels at most, still past 1 MiB").
+        Where previews don't run in Docker, none is shrunk, and that's the reason.
+    - **Other sites' fonts, fetched by roll.** A font another site serves that the recorder left
+      as its URL (past its 96 KiB `data:` budget, or one that site doesn't let the visitor's
+      page read) is fetched once from its `https:` URL when the recording is kept, never from the
+      visitor's browser and never when the player asks: the URL is the page's choice, so only
+      through rolld's guarded client (the one roll secrets' webhooks and identities fetch with:
+      public addresses only, a private address written out refused before the resolver and a
+      name resolving only to private ones by `roll_net::PublicOnly`, no redirects, `https:`,
+      15 s, a 2xx), at most 384 KiB (`FONT_MAX`, within the recording's fonts' 1 MiB,
+      `FONT_BYTES`), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
+      font, whatever its `Content-Type` said. Kept, sealed and served as the preview's own fonts
+      are (`…/fonts/{n}`); one not kept says why there. Private addresses only where roll code's
+      webhooks may reach them (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development; an open
+      daemon). A fork's preview's (`trusted: false`) follow the rule its other kept pictures and
+      fonts follow: a note's recording keeps them there too (its page's code chose them, so
+      they're served `outside`, as the rest of its replay is), and a session only at a head a
+      writer approved.
     - **Once a preview.** Each is kept by its digest (HMAC-SHA-256 of its bytes under a key of
       the preview's own, sealed, so a digest says nothing to whoever reads only the database),
       sealed with the deployment key as bytes (a third more as base64, not base64 twice) and bound
@@ -3552,10 +3600,15 @@ service's: "Notes on every preview", below).
       (`Apps::fetch`).
     `visit::tests::a_private_previews_replay_shows_its_own_pictures_to_its_readers`,
     `visit::tests::a_replays_pictures_and_fonts_are_kept_once_a_preview_until_none_shows_them`,
+    `visit::tests::a_replays_photo_past_1_mib_is_kept_shrunk_to_its_shown_size_or_says_why_not`,
+    `visit::tests::another_sites_font_past_the_recorders_budget_is_fetched_from_its_site_when_kept`,
     `store::tests::a_replays_assets_count_once_toward_the_projects_sessions`,
     `recording::assets::tests::an_asset_is_kept_only_whole_and_as_what_its_bytes_are`,
-    `recording::tests::a_replays_fonts_are_kept_only_from_the_previews_own_hosts`,
-    `shot.rs`'s `a_pages_own_fonts_are_recorded_by_url`, `preview-recording.test.ts`.
+    `recording::tests::a_replays_fonts_are_listed_from_its_own_hosts_and_other_sites_by_https`,
+    `shot.rs`'s `a_pages_own_fonts_are_recorded_by_url` and
+    `a_photo_past_1_mib_is_shrunk_in_the_browsers_image_to_its_shown_size`, rolld's
+    `previews::page_fetch_tests::another_sites_font_is_fetched_only_from_a_public_address_without_redirects`,
+    `preview-recording.test.ts`.
   - **Not recorded:** closed shadow roots, another origin's frames, a canvas tainted by another
     origin's pictures, a WebGL canvas's pixels when it doesn't keep its drawing buffer,
     `<video>`, a declaration
@@ -4869,9 +4922,9 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move", t, x, y}`, `{k: "click", t, x, y, sel?}` (`sel`: the element's stable selector, when the recorder could name it), `{k: "input", t, sel, pw?}` (typing into a field, never its value; `pw`: a password field, its `sel` empty when the recorder couldn't name it) and `{k: "key", t, sel, key}` (Enter, Escape or Tab), `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP; only where the project's `replay_canvas` is on) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th); `fonts?`: roll's list of the fonts its `@font-face` rules load from the preview's own services' origins (`…/recording/fonts/{n}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
-| `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`, as its bytes are; 1 MiB at most): as roll kept it when it kept the recording (once a preview, "Its pictures and fonts, from roll"), or read now through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture neither kept nor answered with a 200 whole picture, an SVG holding a masked value, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
-| `GET /v1/previews/{id}/notes/{note}/recording/fonts/{n}` | | the `n`th of the note's session replay's `fonts`, as a font (`font/woff2`, `woff`, `ttf`, `otf` or `collection`, as its bytes are; 384 KiB at most), kept or read as a picture is (from whichever of the preview's services its URL is on), for the player, which plays it as a `data:` font in its `@font-face`. The same headers and 404s. No MCP tool: a page's font for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move", t, x, y}`, `{k: "click", t, x, y, sel?}` (`sel`: the element's stable selector, when the recorder could name it), `{k: "input", t, sel, pw?}` (typing into a field, never its value; `pw`: a password field, its `sel` empty when the recorder couldn't name it) and `{k: "key", t, sel, key}` (Enter, Escape or Tab), `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP; only where the project's `replay_canvas` is on) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th), with `shown?` (`[w, h]` each, by place: the largest CSS size each was shown at, 4096 at most each way); `fonts?`: roll's list of the fonts its `@font-face` rules load from the preview's own services' origins and from other sites by `https:` (`…/recording/fonts/{n}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`, as its bytes are; 1 MiB at most): as roll kept it when it kept the recording (once a preview, "Its pictures and fonts, from roll"; a photo past 1 MiB as a `webp` shrunk to the size it was shown at), or read now through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture neither kept nor answered with a 200 whole picture (saying why roll didn't keep it, where it said: one it couldn't shrink under 1 MiB, say), an SVG holding a masked value, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording/fonts/{n}` | | the `n`th of the note's session replay's `fonts`, as a font (`font/woff2`, `woff`, `ttf`, `otf` or `collection`, as its bytes are; 384 KiB at most), kept or read as a picture is (from whichever of the preview's services its URL is on; another site's only as roll fetched it when it kept the recording, never read now), for the player, which plays it as a `data:` font in its `@font-face`. The same headers and 404s. No MCP tool: a page's font for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, link, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms); `link`: roll's dashboard's player for it ("A link to a session at a moment"). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
 | `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. Its timeline is in `recording.events`: `{k: "error", t, m}` (the page's errors), `{k: "console", t, l, m}` (its `console.error`/`console.warn` lines) and `{k: "nav", t, path}` (where it went), cleaned and masked, and `{k: "req", t, method, path, status, ms}` (the visitor's every request through roll sent in the time it covers, `t` when it was sent: roll's own word), on the recording's clock ("A kept session's errors and requests"); one kept before has fewer or none. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
@@ -6423,7 +6476,10 @@ only the browser runs (`github.browser_paths`) and one roll can see, a single-ru
 when the push changes only functions its flows never ran. Then flows made from Playwright tests: the dashboard reads a spec into a flow's
 steps, listing what it can't import, and `POST …/flows` checks them as an edit's. And sessions: a search reaches what their console said (its masked words, in the sealed summary
 beside each recording), the list filters by a funnel of up to five steps and says how many of the
-sessions it read reached each, and a project keeps named filters of it.
+sessions it read reached each, and a project keeps named filters of it. Then a replay's photos
+past 1 MiB, kept shrunk to the size they were shown at (decoded only in roll's browsers image,
+with no network), and other sites' fonts past the recorder's budget, fetched from their sites
+through rolld's guarded client when the recording is kept.
 
 1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
@@ -6445,14 +6501,9 @@ sessions it read reached each, and a project keeps named filters of it.
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
      would start it from other data than main's.
-2. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
-   PostHog keep those too): a picture past 1 MiB is kept only shrunk to the size it was shown at,
-   which needs a sandbox that decodes it outside rolld (roll keeps pictures and fonts from the
-   preview's own hosts since 2026-12-10), and another site's font past 96 KiB plays in a fallback
-   font.
-3. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+2. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-4. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+3. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 

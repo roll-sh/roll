@@ -1137,6 +1137,15 @@ pub trait Sealer: Send + Sync {
     }
 }
 
+/// What shrinks a replay's photos past [`crate::recording::assets::PICTURE_MAX`] outside rolld's
+/// process (docs/previews.md, "Its pictures and fonts, from roll"): rolld's runtime, in roll's
+/// browsers image with no network. Each picture's WebP, or why it wasn't made, in the order asked;
+/// what comes back is the page's picture, checked again ([`crate::recording::assets::shrunk_ok`]).
+#[async_trait]
+pub trait Shrinker: Send + Sync {
+    async fn shrink(&self, pictures: Vec<crate::recording::assets::Shrink>) -> anyhow::Result<Vec<Result<Vec<u8>, String>>>;
+}
+
 /// What reads an OpenTelemetry export request (OTLP/HTTP: protobuf or JSON, gzip or not) into
 /// spans (rolld: roll apps' reader). An error is the request's fault.
 pub trait SpanReader: Send + Sync {
