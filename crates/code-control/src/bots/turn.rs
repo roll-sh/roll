@@ -1375,7 +1375,7 @@ async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &R
     if ctx.state()["cloning"].as_bool() == Some(true) {
         return Ok(None);
     }
-    let cmd = Command::ProjectAdd { path: String::new(), name: None, clone: Some(RepoRef { owner, repo: name }) };
+    let cmd = Command::ProjectAdd { background: false, path: String::new(), name: None, clone: Some(RepoRef { owner, repo: name }) };
     let grant = match crate::agents::grant_for(code, caller, m, &cmd).await {
         Ok(g) => g.map(|(g, _)| g),
         Err(e) => return Err(failed(code, t, "clone_failed", format!("{} can't be cloned on the home: {e}", repo.full_name())).unwrap_or_else(|o| o)),

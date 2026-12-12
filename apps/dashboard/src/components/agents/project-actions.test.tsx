@@ -103,9 +103,15 @@ describe("putting a project's repo on a machine or a new sandbox", () => {
 
     // Its daemon says hello: the clone goes to it, by the project's repo.
     act(() => h.client.enqueue({ type: "machine", cursor: 9, machine: { ...BOX, online: true, info: machine().info } }));
+    await waitFor(() => expect(sent(h).some((c) => c.type === "project.add")).toBe(true));
+    const checkout = { ...ROLL, id: "prj_on_box" };
+    act(() => h.client.enqueue({ type: "entity", ...mirrored("project", { ...checkout, clone_status: { status: "cloning", progress: 42 } }, 10, BOX.id) }));
+    await within(dialog).findByText(/42%/);
+    expect(within(dialog).queryByRole("button", { name: "Start an agent" })).toBeNull();
+    act(() => h.client.enqueue({ type: "entity", ...mirrored("project", checkout, 11, BOX.id) }));
     await within(dialog).findByText("roll is ready on roll-sandbox.", { exact: false });
     expect(h.command.mock.calls.find(([, , c]) => c.type === "project.add")?.slice(0, 1)).toEqual(["mch_box"]);
-    expect(sent(h).find((c) => c.type === "project.add")).toEqual({ type: "project.add", path: "", clone: { owner: "acme", repo: "roll" } });
+    expect(sent(h).find((c) => c.type === "project.add")).toEqual({ type: "project.add", path: "", background: true, clone: { owner: "acme", repo: "roll" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Start an agent" }));
     expect(startNew).toHaveBeenCalledWith("prj_on_box");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -121,6 +127,7 @@ describe("putting a project's repo on a machine or a new sandbox", () => {
     // The machine the project is on already says so; the asleep one says picking it wakes it.
     expect(within(mine).getByRole("button", { name: /ada-mbp/ })).toHaveTextContent("Has it already");
     await userEvent.click(within(mine).getByRole("button", { name: /nap.*wakes it/ }));
+    act(() => h.client.enqueue({ type: "entity", ...mirrored("project", { ...ROLL, id: "prj_on_box" }, 10, asleep.id) }));
     await within(dialog).findByText("roll is ready on nap.", { exact: false });
     expect(h.command.mock.calls.find(([, , c]) => c.type === "project.add")?.slice(0, 1)).toEqual(["mch_nap"]);
     expect(create).not.toHaveBeenCalled();

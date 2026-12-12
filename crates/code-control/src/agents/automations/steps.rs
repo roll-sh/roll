@@ -400,7 +400,7 @@ impl StartAgent {
                     None => {
                         ctx.log(LogLevel::Info, format!("cloning {}/{} onto the machine", r.owner, r.repo));
                         let path = path.as_deref().map(|p| rendered(ctx, p)).transpose()?.unwrap_or_default();
-                        let reply = ctx.command(&machine, "clone", Command::ProjectAdd { path, name: None, clone: Some(r.clone()) }).await?;
+                        let reply = ctx.command(&machine, "clone", Command::ProjectAdd { background: false, path, name: None, clone: Some(r.clone()) }).await?;
                         let Reply::Created { id } = reply else { return fail("the machine didn't answer with a project") };
                         // The record follows the reply; wait for it to be mirrored.
                         match projects(&ctx.code, &ctx.owner().id).into_iter().find(|(_, p)| p.id.as_str() == id) {

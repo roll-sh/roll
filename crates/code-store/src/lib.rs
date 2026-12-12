@@ -15,6 +15,8 @@
 mod blame;
 mod checkout;
 mod db;
+mod fetch;
+pub use fetch::ClonePlan;
 pub mod git;
 pub mod ids;
 mod import;
@@ -132,6 +134,7 @@ pub struct Store {
     pub(crate) blob_cache: lru::Lru<(Arc<str>, Oid), Bytes>,
     pub(crate) tree_cache: lru::Lru<(Arc<str>, Oid), Arc<Vec<TreeEntry>>>,
     pub(crate) meta_cache: lru::Lru<(Arc<str>, ChangesetId), Arc<Meta>>,
+    clone_cache: lru::Lru<fetch::CloneKey, Arc<ClonePlan>>,
     pub(crate) git_cache: lru::Lru<(Arc<str>, ChangesetId), (Oid, Oid)>,
     pub(crate) landers: Mutex<HashMap<(String, String), mpsc::Sender<lander::Cmd>>>,
     events: Mutex<HashMap<String, broadcast::Sender<Landed>>>,
@@ -172,6 +175,7 @@ impl Store {
             blob_cache: lru::Lru::new(64 << 20),
             tree_cache: lru::Lru::new(64 << 20),
             meta_cache: lru::Lru::new(32 << 20),
+            clone_cache: lru::Lru::new(32 << 20),
             git_cache: lru::Lru::new(8 << 20),
             landers: Mutex::new(HashMap::new()),
             events: Mutex::new(HashMap::new()),
@@ -307,6 +311,14 @@ impl Store {
             return Ok(Some(b));
         }
         let Some(size) = self.blob_size(repo, oid)? else { return Ok(None) };
+        Ok(Some(self.read_blob(repo, oid, size).await?))
+    }
+
+    async fn read_blob(&self, repo: &str, oid: &Oid, size: u64) -> anyhow::Result<Bytes> {
+        let key = (Arc::from(repo), *oid);
+        if let Some(b) = self.blob_cache.get(&key) {
+            return Ok(b);
+        }
         let Some(compressed) = self.objects.get(&Self::blob_key(repo, oid)).await? else {
             anyhow::bail!("blob {oid} missing from object storage");
         };
@@ -315,7 +327,7 @@ impl Store {
         if data.len() <= BLOB_CACHE_MAX {
             self.blob_cache.insert(key, data.clone(), data.len() + 64);
         }
-        Ok(Some(data))
+        Ok(data)
     }
 
     // ── changesets ──

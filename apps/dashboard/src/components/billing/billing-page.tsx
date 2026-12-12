@@ -14,6 +14,7 @@ import { Portrait } from "../repo/avatar";
 import { LoadFailed } from "../loading";
 import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
+import { useMachineNames } from "./machine-names";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
 import { useFollowScope } from "@/lib/org-scope";
@@ -109,6 +110,9 @@ function Ready({
   onSummary: (s: BillingSummary) => void;
 }) {
   const [now] = useState(() => Date.now());
+  // Its machines by name on its lines (they're its sandboxes), for the people who see the lines.
+  const session = useSession();
+  const names = useMachineNames(!manages ? null : owner === "me" ? (session.status === "signed_in" ? session.user.handle : null) : owner.org);
   const [current, setCurrent] = useState<Statement | null>(null);
   const [currentError, setCurrentError] = useState<string | null>(null);
   const [past, setPast] = useState<Statement[] | null>(null);
@@ -191,9 +195,9 @@ function Ready({
                   <LoadFailed what="This month's spend" error={currentError} onRetry={readAgain} className="mx-4 mb-4" />
                 </Card>
               ) : (
-                <SpendBreakdown statement={current} />
+                <SpendBreakdown statement={current} names={names} />
               )}
-              <Statements statements={past} failed={pastFailed} onRetry={readAgain} />
+              <Statements statements={past} failed={pastFailed} onRetry={readAgain} names={names} />
             </>
           ) : (
             <p className="rounded-xl border border-line px-4 py-3 text-[12.5px] text-muted">

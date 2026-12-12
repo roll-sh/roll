@@ -10,7 +10,7 @@
 //! - Sleeping is the service's own (`POST …/sleep`: a memory checkpoint that wakes in about
 //!   200 ms); a start wakes it. A start that changes the env (`start_with`: copied secrets read
 //!   again, or taken out) sends only that change (`env_change`, merged into what the machine was
-//!   made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
+//!   made with). The service drops a sleeping machine's old checkpoint before booting, so the
 //!   change reaches a fresh boot and never a memory checkpoint that still holds the old values.
 //! - Every machine is in a billing account (`account`: the sandbox's namespace's, [`super::billing`]),
 //!   held to that account's plan at machines and billed to it by roll billing. A move is
@@ -270,6 +270,10 @@ impl SandboxBackend for Machines {
         if let Some(id) = self.find(&spec.id).await? {
             return Ok(id);
         }
+        self.create_missing(spec).await
+    }
+
+    async fn create_missing(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
         let account = if spec.account.is_empty() { ROLL_ACCOUNT } else { spec.account.as_str() };
         roll_billing::machines::check_account(account).map_err(|e| BackendError::Permanent(e.message))?;
         let body = json!({
@@ -311,16 +315,11 @@ impl SandboxBackend for Machines {
     }
 
     /// Start it with `change` merged into its env (only the changed keys go). A sleeping machine
-    /// is stopped first: its memory checkpoint holds the old values, and a wake would keep them.
+    /// is stopped first by machines itself (send_env). A separate stop can race that start.
     async fn start_with(&self, backend_id: &str, _spec: &SandboxSpec, change: &EnvChange) -> Result<bool, BackendError> {
         if change.set.is_empty() && change.unset.is_empty() {
             self.start(backend_id).await?;
             return Ok(true);
-        }
-        if let Some(m) = self.get(backend_id).await?
-            && m["state"] == "sleeping"
-        {
-            self.action(backend_id, "stop", &json!({})).await?;
         }
         let env_change = json!({ "set": change.set, "unset": change.unset });
         self.action(backend_id, "start", &json!({ "env_change": env_change })).await?;

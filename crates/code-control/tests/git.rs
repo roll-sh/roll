@@ -149,3 +149,60 @@ async fn a_bot_pushes_only_its_own_branches() {
     let main = git(home, &w, &["ls-remote", "origin", "refs/heads/main"]);
     assert!(main.starts_with(git(home, &w, &["rev-parse", "HEAD~1"]).trim()), "main didn't move: {main}");
 }
+
+/// Repeatable real-client benchmark. Run with cargo test -p code-control --test git
+/// clone_benchmark -- --ignored --nocapture. Set ROLL_CLONE_SOURCE to push a local repo's
+/// HEAD instead (its unpacked push must fit the server's receive budget).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "clone throughput benchmark"]
+async fn clone_benchmark() {
+    use std::{io::Write, process::{Command, Stdio}, time::Instant};
+    let a = app(None);
+    a.repo("acme", "web").await;
+    let url = format!("{}/git/acme/web.git", a.serve().await);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = if let Some(dir) = std::env::var_os("ROLL_CLONE_SOURCE") {
+        std::path::PathBuf::from(dir)
+    } else {
+        git(home, home, &["init", "-q", "source"]);
+        let dir = home.join("source");
+        let mut child = Command::new("git").args(["fast-import", "--quiet"]).current_dir(&dir)
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for n in 0..1200 {
+            writeln!(input, "commit refs/heads/main\ncommitter A <a@example.org> {} +0000\ndata 4\nedit", 1700000000 + n).unwrap();
+            let file = n % 120;
+            let data = (0..1000).map(|i| format!("line {i} in file {file} has value {}\n", if i == 500 {n} else {i})).collect::<String>();
+            writeln!(input, "M 100644 inline src/dir{}/file{file}\ndata {}\n{data}", file % 12, data.len()).unwrap();
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        dir
+    };
+    let head = git(home, &source, &["rev-parse","HEAD"]);
+    let start = Instant::now();
+    git(home, &source, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+    eprintln!("import {:?}", start.elapsed());
+    let fetch = format!("0012command=fetch\n00010032want {}\n0009done\n0000", head.trim());
+    let start = Instant::now();
+    let mut response = reqwest::Client::new().post(format!("{url}/git-upload-pack")).header("git-protocol", "version=2").body(fetch).send().await.unwrap();
+    let chunk = response.chunk().await.unwrap().unwrap();
+    eprintln!("first body bytes {:?}", start.elapsed());
+    assert!(String::from_utf8_lossy(&chunk).contains("packfile"));
+    drop(response);
+    for (name, flags) in [("full", vec![]), ("repeat", vec![]), ("blobless", vec!["--filter=blob:none"]), ("shallow", vec!["--depth=1"])] {
+        let start = Instant::now();
+        let mut args = vec!["clone", "-q"];
+        args.extend(flags);
+        args.extend([&url, name]);
+        git(home, home, &args);
+        let elapsed = start.elapsed();
+        let dir = home.join(name);
+        assert_eq!(git(home, &dir, &["rev-parse","HEAD"]), head);
+        let bytes: u64 = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "pack"))
+            .map(|f| f.metadata().unwrap().len()).sum();
+        eprintln!("{name} checkout {elapsed:?}, {bytes} pack bytes");
+    }
+}

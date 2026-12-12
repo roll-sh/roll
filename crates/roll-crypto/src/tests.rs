@@ -173,9 +173,10 @@ fn production(text: &str) -> &str {
     text
 }
 
-/// roll secrets' randomness comes from the module in a FIPS build (`roll_crypto::random`): keys,
-/// seeds, nonces and tokens alike, in every crate and file that is roll secrets'. Tests are out of
-/// scope.
+/// roll secrets' and roll apps' randomness comes from the module in a FIPS build
+/// (`roll_crypto::random`): keys, seeds, nonces, passwords and tokens alike, in every crate and
+/// file that is roll secrets', and roll apps' control plane (its templates' passwords). Tests are
+/// out of scope.
 #[test]
 fn secrets_randomness_through_roll_crypto() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -184,6 +185,7 @@ fn secrets_randomness_through_roll_crypto() {
     for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
         files.extend(sources(&crates.join(dir)));
     }
+    files.extend(sources(&crates.join("apps-control/src")));
     files.extend(["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs"].map(|f| crates.join(f)));
     let mut found = Vec::new();
     for path in files {
@@ -194,5 +196,5 @@ fn secrets_randomness_through_roll_crypto() {
             }
         }
     }
-    assert!(found.is_empty(), "randomness outside roll_crypto::random in roll secrets (a FIPS build takes it from the module): {found:#?}");
+    assert!(found.is_empty(), "randomness outside roll_crypto::random in roll secrets or roll apps (a FIPS build takes it from the module): {found:#?}");
 }

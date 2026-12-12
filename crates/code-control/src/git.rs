@@ -17,7 +17,6 @@ use code_git::{
     ReceiveRequest, Ref, RefList, RefStatus, RefUpdate,
 };
 use code_store::{ChangesetId, Expect, Kind, Oid};
-use futures::StreamExt;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -162,16 +161,9 @@ impl GitBackend for GitAdapter {
 
     async fn read_objects(&self, repo: &str, oids: &[ObjectId]) -> GitResult<Vec<Option<Object>>> {
         let r = self.repo(repo)?;
-        let store = &self.code.store;
-        let id = r.id.as_str();
-        let reads = futures::stream::iter(oids.iter().copied().map(|oid| async move {
-            let obj = store.git_object(id, &to_store(&oid)).await?;
-            anyhow::Ok(obj.map(|(kind, data)| Object { id: oid, kind: kind_to_git(kind), data }))
-        }))
-        .buffered(32)
-        .collect::<Vec<_>>()
-        .await;
-        reads.into_iter().map(|r| r.map_err(internal)).collect()
+        let ids = oids.iter().map(to_store).collect::<Vec<_>>();
+        let read = self.code.store.git_objects(&r.id, &ids).await.map_err(internal)?;
+        Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
     }
 
     async fn has_object(&self, repo: &str, oid: &ObjectId) -> GitResult<bool> {
@@ -180,13 +172,25 @@ impl GitBackend for GitAdapter {
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-        // Shallow and partial fetches take the generic walk; full and incremental fetches are
-        // answered from changesets (generations + per-changeset file lists).
+        use code_git::Filter;
+        let r = self.repo(repo)?;
+        let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
+        // A depth-one checkout filling in its history can consume the same pack as
+        // a full clone. Re-sending its tip is legal and avoids walking each parent again.
+        let unshallow = req.depth == Some(i32::MAX as u32) && req.client_shallow.len() == 1 && req.wants.contains(&req.client_shallow[0]);
+        if (unshallow || (req.haves.is_empty() && req.client_shallow.is_empty())) && !req.deepen_relative
+            && !matches!(req.filter, Some(Filter::BlobLimit(_)))
+            && let Some(p) = self.code.store.clone_plan(&r.id, &wants, if unshallow { None } else { req.depth }, req.filter != Some(Filter::TreeNone), req.filter.is_none()).await.map_err(internal)?
+        {
+            return Ok(FetchPlan {
+                objects: p.objects.iter().map(to_git).collect(),
+                shallow: p.shallow.iter().map(to_git).collect(),
+                unshallow: req.client_shallow.iter().copied().filter(|id| p.objects.contains(&to_store(id))).collect(),
+            });
+        }
         if req.depth.is_some() || req.filter.is_some() || !req.client_shallow.is_empty() || req.deepen_relative {
             return code_git::walk::plan_fetch(self, repo, req).await;
         }
-        let r = self.repo(repo)?;
-        let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
         let haves: Vec<Oid> = req.haves.iter().map(to_store).collect();
         match self.code.store.objects_for_fetch(&r.id, &wants, &haves) {
             Ok(objects) => Ok(FetchPlan { objects: objects.iter().map(|(o, _)| to_git(o)).collect(), ..FetchPlan::default() }),

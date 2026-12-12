@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS releases (
     created_by TEXT,
     created_ms INTEGER NOT NULL,
     published_ms INTEGER,
+    target TEXT,
     UNIQUE (repo_id, tag)
 );
 CREATE INDEX IF NOT EXISTS releases_repo ON releases (repo_id, created_ms);
@@ -62,9 +63,11 @@ struct Row {
     created_by: Option<String>,
     created_ms: i64,
     published_ms: Option<i64>,
+    /// A draft's: the changeset its tag is made at when it's published (the tag didn't exist).
+    target: Option<String>,
 }
 
-const COLS: &str = "id, tag, name, body, draft, prerelease, created_by, created_ms, published_ms";
+const COLS: &str = "id, tag, name, body, draft, prerelease, created_by, created_ms, published_ms, target";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
@@ -77,7 +80,17 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         created_by: r.get(6)?,
         created_ms: r.get(7)?,
         published_ms: r.get(8)?,
+        target: r.get(9)?,
     })
+}
+
+/// No bot makes, publishes or deletes a release: it would tag and announce code no person
+/// approved (bots push no tags either, `BotCaller::may_push`).
+fn refuse_bot(caller: &Caller) -> Result<()> {
+    match caller.bot() {
+        Some(_) => Err(Error::Coded(403, "bot_release", "Bots don't release. A person publishes a release.".into())),
+        None => Ok(()),
+    }
 }
 
 /// A tag name a release may make: git's rules for a ref's name (`git check-ref-format`), kept short.
@@ -95,8 +108,15 @@ fn valid_tag(t: &str) -> bool {
         && !t.chars().any(|c| c.is_control() || c == ' ' || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
 }
 
-/// A release as the API answers it, with its tag's revision now (null once the tag is gone).
-fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>) -> Result<Value> {
+/// What a release's view reads outside the database: its tag's revision now (none once the tag
+/// is gone, or before a draft's is made) and who made it.
+struct Seen {
+    changeset: Option<String>,
+    git: Option<String>,
+    author: Option<Value>,
+}
+
+fn seen(code: &Code, r: &crate::model::RepoRow, x: &Row) -> Result<Seen> {
     let cs = code.store.get_ref(&r.id, &format!("refs/tags/{}", x.tag))?;
     let git = match &cs {
         Some(cs) => code.store.info(&r.id, cs)?.and_then(|i| i.git_commit).map(|g| g.hex()),
@@ -106,20 +126,30 @@ fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>) -
         Some(id) => code.db.owner_by_id(id)?.map(|o| json!({ "name": o.name, "display_name": o.display_name })),
         None => None,
     };
-    Ok(json!({
+    Ok(Seen { changeset: cs.as_ref().map(cs_id), git, author })
+}
+
+/// A release as the API answers it.
+fn shape(x: &Row, s: &Seen, latest: bool) -> Value {
+    json!({
         "id": x.id,
         "tag": x.tag,
         "name": if x.name.is_empty() { &x.tag } else { &x.name },
         "body": x.body,
         "draft": x.draft,
         "prerelease": x.prerelease,
-        "latest": latest == Some(x.id.as_str()),
-        "author": author,
-        "changeset": cs.as_ref().map(cs_id),
-        "git": git,
+        "latest": latest,
+        "author": s.author,
+        "changeset": s.changeset,
+        "git": s.git,
+        "target": if x.draft { x.target.clone() } else { None },
         "created_at": x.created_ms / 1000,
         "published_at": x.published_ms.map(|m| m / 1000),
-    }))
+    })
+}
+
+fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>) -> Result<Value> {
+    Ok(shape(x, &seen(code, r, x)?, latest == Some(x.id.as_str())))
 }
 
 /// The newest published release that isn't a prerelease (GitHub's "Latest").
@@ -129,26 +159,41 @@ fn latest_id(code: &Code, repo: &str) -> Result<Option<String>> {
     Ok(code.db.sql().query_row(LATEST, params![repo], |r| r.get(0)).optional()?)
 }
 
-/// A `release` event (docs/code/http-api.md, "Events"): what happened and the release as it is
-/// now. `view` is read before the write (it reads the store); its `latest` is decided in the
-/// write's transaction, where the event is promised to webhooks (`webhooks::Promises`).
-fn event(action: &str, view: &Value) -> Value {
-    json!({ "action": action, "release": view })
+/// A `release` event (docs/code/http-api.md, "Events"): what happened and the release as the
+/// write left it.
+fn event(action: &str, release: Value) -> Value {
+    json!({ "action": action, "release": release })
 }
 
-/// Promise `action`'s event for the release `id` in the write `c`, with `view`'s `latest` as the
-/// transaction leaves it. Returns the event to emit once the write is in.
-fn promise(c: &code_sql::Conn<'_>, promised: &mut crate::webhooks::Promises, repo: &str, id: &str, action: &str, view: &Value) -> code_sql::Result<Value> {
+/// Promise `action`'s event for `x` in the write `c` (its `latest` as the transaction leaves it).
+/// Returns the event to emit once the write is in.
+fn promise(c: &code_sql::Conn<'_>, promised: &mut crate::webhooks::Promises, repo: &str, x: &Row, s: &Seen, action: &str) -> code_sql::Result<Value> {
     let latest: Option<String> = c.query_row(LATEST, params![repo], |r| r.get(0)).optional()?;
-    let mut v = view.clone();
-    v["latest"] = json!(latest.as_deref() == Some(id));
-    let ev = event(action, &v);
-    promised.promise(c, repo, "release", id, Some(&ev))?;
+    let ev = event(action, shape(x, s, latest.as_deref() == Some(x.id.as_str())));
+    promised.promise(c, repo, "release", &x.id, Some(&ev))?;
     Ok(ev)
 }
 
 fn one(code: &Code, repo: &str, clause: &str, key: &str) -> Result<Option<Row>> {
     Ok(code.db.sql().query_row(&format!("SELECT {COLS} FROM releases WHERE repo_id = ? AND {clause} = ?"), params![repo, key], row).optional()?)
+}
+
+fn one_in(c: &code_sql::Conn<'_>, repo: &str, id: &str) -> code_sql::Result<Option<Row>> {
+    c.query_row(&format!("SELECT {COLS} FROM releases WHERE repo_id = ? AND id = ?"), params![repo, id], row).optional()
+}
+
+/// Make `tag` at `cs` (it didn't exist). The caller removes it again with [`unmake_tag`] when
+/// the release it was made for isn't stored.
+async fn make_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId) -> Result<()> {
+    code.store
+        .update_ref(&r.id, &format!("refs/tags/{tag}"), Expect::Absent, Some(cs))
+        .await
+        .map_err(|e| Error::Conflict(format!("the tag {tag} couldn't be made: {e:#}")))
+}
+
+/// Take back a tag this request made, if it's still where it was made.
+async fn unmake_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId) {
+    let _ = code.store.update_ref(&r.id, &format!("refs/tags/{tag}"), Expect::Is(cs), None).await;
 }
 
 #[derive(Deserialize)]
@@ -224,9 +269,12 @@ fn check_text(name: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// `POST /releases`: a release of `tag`, made at `target` when the tag doesn't exist yet.
+/// `POST /releases`: a release of `tag`. A published one makes the tag at `target` when it doesn't
+/// exist yet; a draft only remembers where, and makes it when it's published (a draft announces
+/// nothing: GitHub's).
 async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
     let n: New = parsed(b)?;
     let tag = n.tag.trim().to_string();
     if !valid_tag(&tag) {
@@ -236,16 +284,25 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     if one(&code, &r.id, "tag", &tag)?.is_some() {
         return Err(Error::Coded(409, "release_exists", format!("{tag} has a release already")));
     }
-    let full = format!("refs/tags/{tag}");
-    if code.store.get_ref(&r.id, &full)?.is_none() {
-        let target = n.target.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&r.default_branch);
-        let cs = code.resolve_rev(&r, target)?;
-        code.store.update_ref(&r.id, &full, Expect::Absent, Some(cs)).await.map_err(|e| Error::Conflict(format!("the tag {tag} couldn't be made: {e:#}")))?;
-    } else if let Some(t) = n.target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    let asked = n.target.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let (mut target, mut made) = (None, None);
+    match code.store.get_ref(&r.id, &format!("refs/tags/{tag}"))? {
         // A tag that exists stays where it is: a different target is a mistake, not a move.
-        let at = code.store.get_ref(&r.id, &full)?;
-        if at != Some(code.resolve_rev(&r, t)?) {
-            return Err(Error::Coded(409, "tag_exists", format!("the tag {tag} exists and isn't at {t}")));
+        Some(at) => {
+            if let Some(t) = asked {
+                if at != code.resolve_rev(&r, t)? {
+                    return Err(Error::Coded(409, "tag_exists", format!("the tag {tag} exists and isn't at {t}")));
+                }
+            }
+        }
+        None => {
+            let cs = code.resolve_rev(&r, asked.unwrap_or(&r.default_branch))?;
+            if n.draft {
+                target = Some(cs_id(&cs));
+            } else {
+                make_tag(&code, &r, &tag, cs).await?;
+                made = Some(cs);
+            }
         }
     }
     let now = code_store::now_ms();
@@ -259,22 +316,28 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
         created_by: code.credit(&caller).map(|c| c.owner_id),
         created_ms: now,
         published_ms: (!n.draft).then_some(now),
+        target,
     };
-    let before = view(&code, &r, &x, None)?;
+    let s = seen(&code, &r, &x)?;
     let action = if x.draft { "created" } else { "published" };
-    let made = code.db.sql().write(|c| {
+    let stored = code.db.sql().write(|c| {
         let mut promised = crate::webhooks::Promises::default();
         let n = c.execute(
-            &format!("INSERT INTO releases (repo_id, {COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"),
-            params![r.id, x.id, x.tag, x.name, x.body, x.draft as i64, x.prerelease as i64, x.created_by, x.created_ms, x.published_ms],
+            &format!("INSERT INTO releases (repo_id, {COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"),
+            params![r.id, x.id, x.tag, x.name, x.body, x.draft as i64, x.prerelease as i64, x.created_by, x.created_ms, x.published_ms, x.target],
         )?;
         if n == 0 {
             return Ok::<_, Error>(None);
         }
-        let ev = promise(c, &mut promised, &r.id, &x.id, action, &before)?;
+        let ev = promise(c, &mut promised, &r.id, &x, &s, action)?;
         Ok(Some((promised, ev)))
-    })?;
-    let Some((mut promised, ev)) = made else { return Err(Error::Coded(409, "release_exists", format!("{} has a release already", x.tag))) };
+    });
+    // Another request's release of the tag won the race, or the write failed: the tag this one
+    // made goes again.
+    if let (false, Some(cs)) = (matches!(stored, Ok(Some(_))), made) {
+        unmake_tag(&code, &r, &x.tag, cs).await;
+    }
+    let (mut promised, ev) = stored?.ok_or_else(|| Error::Coded(409, "release_exists", format!("{} has a release already", x.tag)))?;
     let shown = ev["release"].clone();
     code.emit_kept(&mut promised, &r.id, "release", ev);
     Ok((StatusCode::CREATED, Json(shown)))
@@ -288,42 +351,67 @@ struct Patch {
     prerelease: Option<bool>,
 }
 
-/// `PATCH /releases/{id}`: its title, notes, draft or prerelease. Publishing a draft dates it.
+impl Patch {
+    /// The release as this patch leaves it, from the row as read in the write.
+    fn apply(&self, mut x: Row, now: i64) -> Result<Row> {
+        if let Some(n) = &self.name {
+            x.name = n.trim().to_string();
+        }
+        if let Some(b) = &self.body {
+            x.body = b.clone();
+        }
+        check_text(&x.name, &x.body)?;
+        if let Some(d) = self.draft {
+            x.published_ms = match (x.draft, d) {
+                (true, false) => Some(now),
+                (_, true) => None,
+                (false, false) => x.published_ms,
+            };
+            x.draft = d;
+        }
+        if let Some(pre) = self.prerelease {
+            x.prerelease = pre;
+        }
+        Ok(x)
+    }
+}
+
+/// `PATCH /releases/{id}`: its title, notes, draft or prerelease. Publishing a draft dates it and
+/// makes its tag (where the draft said, when the tag still doesn't exist). The row is read and
+/// written in one transaction: two edits never undo each other, and an edit of a release just
+/// deleted is a 404.
 async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
     let p: Patch = parsed(b)?;
-    let mut x = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
-    let was_draft = x.draft;
-    if let Some(n) = p.name {
-        x.name = n.trim().to_string();
+    let before = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
+    // Publishing a draft whose tag doesn't exist: make it first, where the draft said.
+    let mut made = None;
+    if before.draft && p.draft == Some(false) && code.store.get_ref(&r.id, &format!("refs/tags/{}", before.tag))?.is_none() {
+        let at = before.target.as_deref().unwrap_or(&r.default_branch);
+        let cs = code.resolve_rev(&r, at)?;
+        make_tag(&code, &r, &before.tag, cs).await?;
+        made = Some(cs);
     }
-    if let Some(b) = p.body {
-        x.body = b;
-    }
-    check_text(&x.name, &x.body)?;
-    if let Some(d) = p.draft {
-        if x.draft && !d {
-            x.published_ms = Some(code_store::now_ms());
-        }
-        if d {
-            x.published_ms = None;
-        }
-        x.draft = d;
-    }
-    if let Some(pre) = p.prerelease {
-        x.prerelease = pre;
-    }
-    let before = view(&code, &r, &x, None)?;
-    let action = if was_draft && !x.draft { "published" } else { "edited" };
-    let (mut promised, ev) = code.db.sql().write(|c| {
+    let s = seen(&code, &r, &before)?;
+    let now = code_store::now_ms();
+    let written = code.db.sql().write(|c| {
         let mut promised = crate::webhooks::Promises::default();
+        let Some(was) = one_in(c, &r.id, &id)? else { return Ok::<_, Error>(None) };
+        let was_draft = was.draft;
+        let x = p.apply(was, now)?;
         c.execute(
             "UPDATE releases SET name = ?, body = ?, draft = ?, prerelease = ?, published_ms = ? WHERE id = ? AND repo_id = ?",
             params![x.name, x.body, x.draft as i64, x.prerelease as i64, x.published_ms, x.id, r.id],
         )?;
-        let ev = promise(c, &mut promised, &r.id, &x.id, action, &before)?;
-        Ok::<_, Error>((promised, ev))
-    })?;
+        let action = if was_draft && !x.draft { "published" } else { "edited" };
+        let ev = promise(c, &mut promised, &r.id, &x, &s, action)?;
+        Ok(Some((promised, ev)))
+    });
+    if let (false, Some(cs)) = (matches!(written, Ok(Some(_))), made) {
+        unmake_tag(&code, &r, &before.tag, cs).await;
+    }
+    let (mut promised, ev) = written?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
     let shown = ev["release"].clone();
     code.emit_kept(&mut promised, &r.id, "release", ev);
     Ok(Json(shown))
@@ -332,15 +420,15 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
 /// `DELETE /releases/{id}`: the release goes, its tag stays.
 async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(String, String, String)>) -> Result<StatusCode> {
     let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
     let x = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
-    let before = view(&code, &r, &x, None)?;
+    let s = seen(&code, &r, &x)?;
     let gone = code.db.sql().write(|c| {
         let mut promised = crate::webhooks::Promises::default();
-        if c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])? == 0 {
-            return Ok::<_, Error>(None);
-        }
-        // Gone: never the latest any more.
-        let ev = event("deleted", &before);
+        // As it was when it went (read in the same write), and never the latest any more.
+        let Some(was) = one_in(c, &r.id, &id)? else { return Ok::<_, Error>(None) };
+        c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])?;
+        let ev = event("deleted", shape(&was, &s, false));
         promised.promise(c, &r.id, "release", &id, Some(&ev))?;
         Ok(Some((promised, ev)))
     })?;

@@ -71,6 +71,12 @@ export function useAgents(): AgentsCtx {
   return c;
 }
 
+/** The command receipt and the mirrored checkout can arrive in either order. */
+export function useAddedProject(id: string | null) {
+  const { client } = useAgents();
+  return useSyncExternalStore(client.subscribe, () => id ? client.data.projects.get(id)?.value : undefined, () => undefined);
+}
+
 /** Send a command for a thread to its machine. */
 export function machineFor(client: AgentsClient, thread: Thread | string): MachineId | undefined {
   const id = typeof thread === "string" ? thread : thread.id;

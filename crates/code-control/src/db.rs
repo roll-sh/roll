@@ -515,6 +515,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Who opened an issue (its author), and the issue it was closed as a duplicate of (its number).
     ("work_items", "opened_by", "TEXT"),
     ("work_items", "duplicate_of", "INTEGER"),
+    // A draft release's target: where its tag is made when it's published (#2533's review).
+    ("releases", "target", "TEXT"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.

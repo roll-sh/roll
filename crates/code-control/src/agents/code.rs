@@ -708,7 +708,7 @@ pub(super) async fn create_project(code: &Arc<Code>, api: Option<&ApiRouter>, ca
         Some(Value::String(n)) => Some(n.clone()),
         Some(_) => return Err(Error::Invalid("name must be a string".into())),
     };
-    let command = Command::ProjectAdd { path, name: label, clone: Some(RepoRef { owner: o.name.clone(), repo: name.to_string() }) };
+    let command = Command::ProjectAdd { background: b["background"].as_bool().unwrap_or(false), path, name: label, clone: Some(RepoRef { owner: o.name.clone(), repo: name.to_string() }) };
     let grant = grant_for(code, caller, m, &command).await?.map(|(g, _)| g);
     Ok(code.machine_command(m, id.to_string(), super::api::sender(caller), command, grant).await)
 }
