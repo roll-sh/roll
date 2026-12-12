@@ -910,7 +910,9 @@ same name reads as the old unique id (which matches nobody), a renamed user as i
 as on AWS. `CanonicalUser` principals aren't checked.
 
 **Passwords** (`password.rs`, `iam/login.rs`): login profiles keep an argon2id PHC string
-(19 MiB, 2 passes, a random salt; hashed on the blocking pool), never the password, and the
+(19 MiB, 2 passes, a random salt; hashed on the blocking pool; PBKDF2-HMAC-SHA256 in a FIPS
+build, which moves an argon2id hash at the user's next sign-in: docs/secrets.md, "A FIPS
+build"), never the password, and the
 last `PasswordReusePrevention` hashes. New passwords are checked against the account's password
 policy, or AWS's default one (8 characters, three of four kinds, not the account's name or
 email address). Nothing logs or echoes a password or a hash (`LoginProfile`'s `Debug` leaves

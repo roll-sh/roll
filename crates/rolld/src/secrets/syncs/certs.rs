@@ -454,7 +454,7 @@ mod tests {
             m.seen.lock().unwrap().push((method.to_string(), pq.clone(), asked.clone()));
             let mut made = m.made.lock().unwrap();
             if let Some(target) = headers.get("x-amz-target") {
-                use sha2::{Digest, Sha256};
+                use roll_crypto::sha2::{Digest, Sha256};
                 let hs: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string())).collect();
                 let hs: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 let req = s3_proto::sigv4::Request { method: method.as_str(), path: uri.path(), query: uri.query().unwrap_or(""), headers: &hs };

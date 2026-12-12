@@ -164,8 +164,8 @@ async fn start_oauth(State(code): S, caller: Caller, Path(owner): Path<String>, 
     let verifier = random_b64(32);
     let sealed = code.seal_linear(&o.id, "verifier", &verifier)?;
     let challenge = {
-        use sha2::Digest;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+        use roll_crypto::sha2::Digest;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(verifier.as_bytes()))
     };
     store::put_state(code.db.sql(), &hash_token(&state), &o.id, &by(&caller), &sealed, &return_to, code_sql::now_ms() + STATE_TTL_MS)?;
     let mut url = url::Url::parse(&cfg.authorize_url).map_err(|e| Error::Unprocessable(format!("ROLL_LINEAR_AUTHORIZE_URL: {e}")))?;

@@ -420,7 +420,7 @@ pub struct Access {
     pub token_hash: Option<String>,
     pub bypass_hash: Option<String>,
     pub signed_in: bool,
-    /// Its password's argon2id hash ([`crate::password`]), never returned.
+    /// Its password's hash ([`crate::password`]: argon2id, PBKDF2 in a FIPS build), never returned.
     pub password_hash: Option<String>,
     /// People a provider vouches for, who needn't be roll's ([`Sso`]).
     pub sso: Option<Sso>,
@@ -2799,7 +2799,7 @@ impl FirewallRule {
     /// What it's counted by ([`Environment::firewall_hits`]): its content, so moving it or
     /// changing another setting keeps its count, and changing it starts a new one.
     pub fn fingerprint(&self) -> u64 {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let d = Sha256::digest(serde_json::to_vec(self).unwrap_or_default());
         u64::from_be_bytes(d[..8].try_into().unwrap_or_default())
     }
@@ -2942,7 +2942,7 @@ impl FirewallRule {
             None
         };
         let value = value.filter(|v| !v.is_empty())?;
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let d = Sha256::digest(value.as_bytes());
         Some(u64::from_be_bytes(d[..8].try_into().expect("8 bytes")))
     }

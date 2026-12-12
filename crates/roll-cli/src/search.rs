@@ -418,10 +418,10 @@ pub enum BrowserKeys {
 /// with the signing secret as written (search-es `xpack::security::derived`, the site-search guide).
 fn derive_key(secret: &str, payload: &str) -> String {
     use base64::Engine;
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let signed = format!("rdk1.{}", b64.encode(payload));
-    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    let mut mac = <roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(signed.as_bytes());
     format!("{signed}.{}", b64.encode(mac.finalize().into_bytes()))
 }

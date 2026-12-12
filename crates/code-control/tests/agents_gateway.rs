@@ -654,7 +654,7 @@ async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoke
         let Command::GatewayClientIssue { name, machine, seal_key: to, public, limits, by } = c else { panic!("not gateway.client.issue: {c:?}") };
         assert_eq!((machine, to, public, limits.daily_tokens, by.is_some()), (None, seal_key(9), true, Some(1000), true));
         let key = roll_auth::credentials::new_secret("rgk_");
-        let hash = { use sha2::Digest; hex::encode(sha2::Sha256::digest(key.as_bytes())) };
+        let hash = { use roll_crypto::sha2::Digest; hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())) };
         let client = GatewayClient { id: format!("gwc_{id_suffix}"), name, public: true, last4: Some(key[key.len() - 4..].into()), ..Default::default() };
         h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box(tag), key_hash: Some(hash) }) }).await;
         key
@@ -1025,7 +1025,7 @@ async fn a_members_page_shows_others_only_as_totals() {
 /// relay. The key.
 async fn answer_issue(h: &mut Daemon, id: String, n: usize) -> String {
     let key = roll_auth::credentials::new_secret("rgk_");
-    let hash = { use sha2::Digest; hex::encode(sha2::Sha256::digest(key.as_bytes())) };
+    let hash = { use roll_crypto::sha2::Digest; hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())) };
     let client = GatewayClient { id: format!("gwc_{n:016x}"), name: format!("key {n}"), public: true, ..Default::default() };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box("K"), key_hash: Some(hash) }) }).await;
     key

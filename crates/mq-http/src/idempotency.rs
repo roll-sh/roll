@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use mq_core::meta::MetaStore;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;

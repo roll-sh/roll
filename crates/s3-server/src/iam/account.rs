@@ -43,7 +43,7 @@ async fn create_device(c: &Call<'_>) -> Result<String, StsError> {
     c.allow("CreateVirtualMFADevice", &serial)?;
     let seed = crate::mfa::new_seed();
     let key = format!("{}{name}", &path[1..]);
-    let d = MfaDevice { name: key.clone(), serial: serial.clone(), seed: seed.clone(), created_at: c.store.now(), tags: c.tags()?, ..Default::default() };
+    let d = MfaDevice { name: key.clone(), serial: serial.clone(), seed: crate::mfa::keep(&seed, crate::mfa::Algorithm::NEW), created_at: c.store.now(), tags: c.tags()?, ..Default::default() };
     let acct = c.account.clone();
     c.store
         .iam_write(move |t| {
@@ -103,8 +103,8 @@ async fn enable(c: &Call<'_>) -> Result<(), StsError> {
         return Err(exists("MFA device is already in use."));
     }
     let (first, second) = codes(c)?;
-    let seed = crate::mfa::base32_decode(&d.seed).ok_or_else(invalid_code)?;
-    let step = crate::mfa::consecutive(&seed, first, second, c.ctx.now_s()).ok_or_else(invalid_code)?;
+    let (alg, seed) = crate::mfa::kept(&d.seed).ok_or_else(invalid_code)?;
+    let step = crate::mfa::consecutive(alg, &seed, first, second, c.ctx.now_s()).ok_or_else(invalid_code)?;
     let acct = c.account.clone();
     let user = u.map(|u| u.name);
     c.store
@@ -138,8 +138,8 @@ async fn resync(c: &Call<'_>) -> Result<(), StsError> {
         return Err(no_such("MFA device isn't enabled for this user."));
     }
     let (first, second) = codes(c)?;
-    let seed = crate::mfa::base32_decode(&d.seed).ok_or_else(invalid_code)?;
-    let step = crate::mfa::consecutive(&seed, first, second, c.ctx.now_s()).ok_or_else(invalid_code)?;
+    let (alg, seed) = crate::mfa::kept(&d.seed).ok_or_else(invalid_code)?;
+    let step = crate::mfa::consecutive(alg, &seed, first, second, c.ctx.now_s()).ok_or_else(invalid_code)?;
     if step <= d.last_step {
         return Err(invalid_code());
     }

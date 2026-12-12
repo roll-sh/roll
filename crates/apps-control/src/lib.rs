@@ -69,6 +69,7 @@ pub mod jobs;
 pub mod live;
 pub mod log_where;
 pub mod logs;
+pub mod mcp_env;
 pub mod metrics;
 pub mod model;
 pub mod net;
@@ -119,7 +120,7 @@ use model::*;
 use parking_lot::Mutex;
 use runtime::{Builder, Runtime};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2597,8 +2598,8 @@ impl Apps {
         }
         let (sid, e) = (svc.id.clone(), env.to_string());
         let vars = self.db(move |s| s.variables(&sid, &e)).await.unwrap_or_default();
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
+        use roll_crypto::sha2::Digest;
+        let mut h = roll_crypto::sha2::Sha256::new();
         h.update(own.unwrap_or_default());
         for (name, maker) in &makers {
             let Some(r) = vars.get(name) else { continue };
@@ -2989,6 +2990,16 @@ impl Apps {
         Ok(out)
     }
 
+    /// [`mcp_env::check_env`] for a service by id (one that isn't there is left to the caller's 404).
+    pub(crate) async fn refuse_mcp_env(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        let sid = service.to_string();
+        match self.db(move |s| s.service(&sid)).await {
+            Ok(row) => mcp_env::check_env(&row.name, env),
+            Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn put_environment(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Environment> {
         self.put_environment_by(service, env, body, None).await
     }
@@ -2996,6 +3007,7 @@ impl Apps {
     /// [`Apps::put_environment`], `by` the person asking (who an egress change is recorded as:
     /// a closed environment's placeholders are made by them).
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
+        self.refuse_mcp_env(service, env).await?;
         let o = body.as_object().cloned().unwrap_or_default();
         only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports", "untrusted"])?;
         // The new settings are checked before anything is written: a 400 changes nothing.
@@ -3350,7 +3362,7 @@ impl Apps {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(Error::BadRequest("access.signed_in is a boolean".into())),
                 };
-                // A password visitors type (Vercel's password protection): its argon2id hash only.
+                // A password visitors type (Vercel's password protection): its hash only (argon2id; PBKDF2 in a FIPS build).
                 let password = match a.get("password") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(p.as_str()),

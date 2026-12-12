@@ -19,8 +19,8 @@
 //! them, so TLS is optional and the secret is what keeps other workloads out.
 
 use anyhow::{Context, bail};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::Sha256;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
