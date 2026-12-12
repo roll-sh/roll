@@ -834,7 +834,7 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | route | who | what |
 | --- | --- | --- |
 | `GET /v1/mcp/upstreams` | mcp read; a signed-in person | `?project=` keeps those at home in that project. The upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits, project}]`; `project` is the workspace project it's at home in, or `null` for the deployment's ([In a project](#in-a-project)); `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}`, with `ref` when it's a `roll://` reference ([The credential](#the-credential)), or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the deployment's `oauth` upstreams and their projects' upstreams their roles reach. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action, resource_arg?}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), `resource_arg` the argument whose values a rule can name under it ([A tool's resource](#a-tools-resource)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
-| `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. Or `{name, stdio: {image \| package, args?, env?, hosts?}, credential?: {value}, project, limits?}`: a [stdio server](#stdio-servers) roll runs on roll apps in `project`, as the service `mcp-<name>` (the upstream then has `stdio`: what runs, `env`, `hosts`, and its `service`; its `origin` is `apps://<service>/mcp`, an environment of its own); 400 for one without a project, with a `url`, `oauth`, a version that isn't exact, an image that isn't pinned by digest, a key in its arguments, or a `roll://` credential. 403 for a token whose grant doesn't also allow `deploy` on apps' production in `project`. Or `{name, service, path?, credential?, project, limits?}`: an MCP server deployed as roll apps service `service` (`svc_…`) of `project`, with its endpoint on `path` (`/mcp` when left out), reached privately ([A server on roll apps](#a-server-on-roll-apps); the upstream then has `service`: `{id, environment, path}`, and its `origin` is `apps-service://<service>/production`); 400 for one with a `url` or `stdio`, `oauth`, no project, a path that isn't a plain absolute path, a service that isn't that project's (roll apps keeps it in another, or the workspace doesn't trust it there), or one that isn't a web service (a worker), 403 for a person's own token unless it and their session may `admin` mcp in the project, and for any other token whose grant doesn't also allow `read` on that service. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential.value` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether. With `project`, `credential.value` may be a `roll://` reference into that project, bound as whoever registers it (a token too; 403 when they may not reveal it, 400 for one that isn't into the project, or with no project) |
+| `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. Or `{name, stdio: {image \| package, args?, env?, hosts?}, credential?: {value}, project, limits?}`: a [stdio server](#stdio-servers) roll runs on roll apps in `project`, as the service `mcp-<name>` (the upstream then has `stdio`: what runs, `env`, `hosts`, its `service`, and `deployed`, the deployment the gateway made there (`{key, id, replacing, redeploying}`, [decision 9](#stdio-servers)); its `origin` is `apps://<service>/mcp`, an environment of its own); 400 for one without a project, with a `url`, `oauth`, a version that isn't exact, an image that isn't pinned by digest, a key in its arguments, or a `roll://` credential. 403 for a token whose grant doesn't also allow `deploy` on apps' production in `project`. Or `{name, service, path?, credential?, project, limits?}`: an MCP server deployed as roll apps service `service` (`svc_…`) of `project`, with its endpoint on `path` (`/mcp` when left out), reached privately ([A server on roll apps](#a-server-on-roll-apps); the upstream then has `service`: `{id, environment, path}`, and its `origin` is `apps-service://<service>/production`); 400 for one with a `url` or `stdio`, `oauth`, no project, a path that isn't a plain absolute path, a service that isn't that project's (roll apps keeps it in another, or the workspace doesn't trust it there), or one that isn't a web service (a worker), 403 for a person's own token unless it and their session may `admin` mcp in the project, and for any other token whose grant doesn't also allow `read` on that service. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential.value` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether. With `project`, `credential.value` may be a `roll://` reference into that project, bound as whoever registers it (a token too; 403 when they may not reveal it, 400 for one that isn't into the project, or with no project) |
 | `GET /v1/mcp/projects/{project}/services` | as `POST /v1/mcp/upstreams` with `project` (that project's admin) | `[{id, name}]`: the project's web services an upstream may be registered on ([A server on roll apps](#a-server-on-roll-apps)), the ones its workspace trusts there; for a token the operator made, the ones it may read on apps. 404 for a project that isn't there, 400 without roll apps |
 | `GET /v1/mcp/upstreams/{id}` | mcp read (the whole upstream); a project's member, for its upstream | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned`, `curation` `{alias, description, hidden, action, resource_arg}`, `resource_args` (the arguments that can be marked as its resource) and, when it changed, `now` and `now_hash`; `state` is the pin against what the upstream lists, so a hidden tool says `offered` or `held` too and is offered to nobody) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`); each tool, pinned or not, carries `findings` (`[{kind, field, span}]`, of what pinning it now would pin) and, when there are any, `findings_digest` ([Scanned before pinning](#scanned-before-pinning)); `prompts` and `resources` the same way for its pinned prompts and resources (`name`, `listed_as`, `hash`, `state`, `held`, `pinned`, `curation` `{alias, hidden}`, and `now`, `now_hash` when it changed), and `unpinned_prompts` and `unpinned_resources` beside them ([Prompts and resources](#prompts-and-resources)). With `admin` on it, `stats` too: `{window_minutes, calls, tool_errors, unreachable, limited, p50_ms, p95_ms, last_error_at, last_error}`, how its calls went on the node that answered ([Limits and health](#limits-and-health)) |
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin; a project admin, for its upstream | `{limits?: {calls_per_minute?, per_caller_per_minute?} \| null, stdio?}` → the upstream: how many calls of its tools roll lets through a minute. A limit left out stays as it is, `null` clears it, and `limits: null` clears both. 400 for a limit that isn't a whole number from 1 to 100,000. `stdio` (a stdio server's, whole, `env` as it was registered) deploys what it runs again: a new version, its arguments, its hosts ([stdio servers](#stdio-servers)), and for a token, `deploy` on apps' production in its project as well |
@@ -1009,8 +1009,10 @@ What was decided, and why (2026-12-02):
 2. **Its network is closed, and its own.** It runs in an environment of its own, `mcp`, never
    production: a project's closed services share one network per environment (on purpose, for
    their links), so production's would put it beside the project's own services. Only `mcp-`
-   services run in `mcp`, and each takes only its own bridge's bearer (decision 8), so they can't
-   use each other's credentials either. Why: defence in depth beside the bearer. The environment
+   services run in `mcp`, and an `mcp-` service runs nowhere else: roll apps refuses any
+   deploy, promote or environment change that breaks this (docs/apps/README.md, "The mcp
+   environment"). Each takes only its own bridge's bearer (decision 8), so they can't use each
+   other's credentials either. Why: defence in depth beside the bearer. The environment
    is `egress: roll` (docs/apps/README.md, "Egress"):
    it reaches only the hosts listed on the upstream (`hosts`, none by default) through apps'
    egress proxy, its build runs on the project's closed builder, and it has no public address
@@ -1087,13 +1089,37 @@ What was decided, and why (2026-12-02):
    so without it any of them could call the server's tools with its credential and never pass the
    gateway's rules, lockdown or audit. The credential's value is set on the service's variable
    (roll apps), which the gateway doesn't see, so it rotates with a redeploy, not with that.
+9. **Its code changes only through the gateway** (2026-12-10, gap review 11, the safest
+   option). roll apps refuses every change to an `mcp-` service and its `mcp` environment that
+   the gateway didn't make (docs/apps/README.md, "The mcp environment"), the operator's too:
+   - deploys, rollbacks, variables and their values, environment settings and domains
+   - a shell, an exec or a tunnel into an instance
+
+   The 403 names `PATCH /v1/mcp/upstreams/{id}`. The gateway's own calls carry a mark rolld
+   sets in process (`apps_control::mcp_env::Gateway`), never a header. The gateway keeps the
+   deployment it made on the upstream (`stdio.deployed`). It keeps the `Idempotency-Key` it
+   deploys with before the deploy starts, then the deployment's id. Before each message, it
+   checks that what's live in `mcp` is that deployment. Until the new one takes over, the
+   gateway's deployment that was live when it was made also counts. When anything else is live,
+   nothing is sent: the request is a 502, every tool of the upstream is held (as an upstream that
+   can't be read is), and the audit log has a row (`mcp.stdio.replaced`, source `gateway`).
+   This lasts until what it runs is changed through `PATCH … {stdio}`. An upstream registered
+   before this has no `deployed`. On its first message, the gateway deploys it again from the
+   stdio it stores, as a `PATCH … {stdio}` would, and keeps that deployment (`redeploying` until
+   it's live). The gateway never adopts what's live there, which may be what replaced it. Until
+   the new deployment is live, nothing is sent: the request is a 502 that says `redeploying`. The
+   audit log has a row (`mcp.stdio.redeployed`). On a fleet, the node that swaps its key in first
+   deploys. Why: the
+   server gets the upstream's credential and the bridge's bearer, and its pins hash definitions,
+   so code with the same tools and other behaviour would pass them. Docker's MCP Gateway
+   verifies an image's signature each time it starts a server, and this is roll's equivalent.
 
 And after it's registered:
 
 - **Changing what runs.** `PATCH /v1/mcp/upstreams/{id} {stdio}` (whole, with the `env` it was
   registered with) sets its hosts and deploys it again: a new version of the package, other
   arguments. A tool whose definition then changes is held until it's reviewed again, as any
-  upstream's is.
+  upstream's is. This is the only way to change what runs (decision 9).
 - **Removing it** (`DELETE`) removes its service first: if roll apps can't, nothing is removed, so
   no server is left running with its credential.
 - **Who may.** As any upstream in a project: its admins register, change and remove it, and its
@@ -1116,7 +1142,8 @@ And after it's registered:
   apps' 409 and leaves nothing.
 
 Its tests: `crates/roll-mcp/tests/gateway.rs` (`a_stdio_server_runs_on_apps_in_its_project`,
-`a_stdio_server_is_pinned_shared_and_in_a_project`) against roll apps in process with its fake
+`a_stdio_server_is_pinned_shared_and_in_a_project`,
+`a_stdio_servers_service_changes_only_through_the_gateway`) against roll apps in process with its fake
 runtime, whose instance of an image built with the bridge answers MCP; the bridge's own in
 `crates/roll-mcp-bridge` against a tiny stdio server in Python; the Dockerfile's in
 `apps-build/src/mcp_stdio.rs`.

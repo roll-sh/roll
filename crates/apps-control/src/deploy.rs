@@ -121,6 +121,12 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e).ok()))).await?;
+        crate::mcp_env::check_env(&svc.name, env)?;
+        // What runs in it is the gateway's upload ([`crate::mcp_env::guard`]), never a hook's,
+        // a push's or a watch's.
+        if env == crate::mcp_env::ENV && by.trigger != Trigger::Upload {
+            return Err(Error::Forbidden(format!("a deploy into the {env} environment is an upload of roll's MCP gateway")));
+        }
         let row = match row {
             Some(r) => r,
             // Deploying into an environment makes it; never a `pv-` one, which is roll previews' own
@@ -333,6 +339,7 @@ impl Apps {
     /// service's current settings (Railway's promotion: staging's tested image to production).
     pub async fn promote(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_mcp_env(service, env).await?;
         self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();

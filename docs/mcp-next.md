@@ -114,14 +114,16 @@ catalogue's.
    click yes): the private mark remembers where its data came from (roll, or an upstream; at most 16,
    past that every upstream call counts); a call to upstream U's read tool sends data out unless every
    live private source is U itself; every answer from an upstream roll signs in to marks private.
-2. **A stdio server's code changes only through the gateway** (in progress; Docker's gateway verifies
-   an image's signature every start). A token with apps `deploy` on `mcp-<name>` can deploy other code,
-   which receives the credential and the bridge's bearer, and the pins (definitions only) still pass.
-   Decided 2026-12-10 (safest): roll apps refuses every write to the `mcp` environment (deploys,
-   variables, settings, exec, values) unless it comes through the gateway's `ForMcp` path, the operator
-   included (they change a server with `PATCH /v1/mcp/upstreams/{id} {stdio}`, still reviewed); the
-   gateway checks the active deployment is the one it made before each message, and a mismatch holds the
-   upstream's tools.
+2. **The gateway reaches stdio servers another node owns.** `apps::ForMcp::route`
+   (crates/rolld/src/apps.rs:1847) calls apps' router in process with `roll_auth::Operator` and
+   `apps_control::mcp_env::Gateway` as extensions. When another node owns the service,
+   `on_owner` (crates/apps-control/src/api.rs:249) forwards the request. The forward carries only
+   the client, `Decided` and `Acting` (`Carry`, crates/roll-cluster/src/forward.rs:55). The
+   owner's gate then sees no operator, so the call fails there. The mark is decided on the first
+   node (`mcp_env::guard` lets a verified hop through), so the mark itself is safe. Decided
+   2026-12-10: the hop carries the gateway's mark as a signed forward attribute the owner
+   verifies (as cluster forwards already verify), never a header. Until then a stdio upstream's
+   service is placed on the gateway's node.
 3. **Upstream answers come back fenced.** An upstream tool's text reaches the model unfenced, unlike
    roll's own data, and `structuredContent.result` keeps invisible characters. Decided 2026-12-10: its
    text blocks (and prompts' and resources' text) go inside one `text::fence` worded "an MCP server roll

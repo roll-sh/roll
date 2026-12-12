@@ -3782,6 +3782,15 @@ impl Store {
         id.map(|id| self.deployment(&id)).transpose()
     }
 
+    /// What's live in an environment: its deployment, and the `Idempotency-Key` it was deployed
+    /// with (none without one); `None` when nothing is (roll's MCP gateway checks its own is).
+    pub fn live_deployment(&self, service: &str, env: &str) -> Result<Option<(String, Option<String>)>> {
+        let active: Option<String> = self.db.query_row("SELECT active FROM environments WHERE service = ? AND name = ?", params![service, env], |r| r.get(0)).optional()?.flatten();
+        let Some(active) = active else { return Ok(None) };
+        let key = self.db.query_row("SELECT key FROM deploy_keys WHERE service = ? AND env = ? AND deployment = ? LIMIT 1", params![service, env, active], |r| r.get(0)).optional()?;
+        Ok(Some((active, key)))
+    }
+
     /// Queue a deployment (superseding queued ones). With `key`, a second call with the same
     /// key answers the first one's deployment instead.
     pub fn create_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>) -> Result<Deployment> {
