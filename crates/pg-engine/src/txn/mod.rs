@@ -5939,6 +5939,12 @@ impl crate::storage::batch::FillRows for TxnScan {
         matches!(&self.inner.lower, Lower::Store(s) if s.has_cols())
     }
 
+    /// (Its count is the store's, or the rows `fill_batch` gives into the caller's batch: it
+    /// holds none between fills but the row it peeked, which both give first.)
+    fn counts_after_lazy(&self) -> bool {
+        true
+    }
+
     fn fill_lazy(&mut self, b: &mut crate::storage::batch::RowBatch, lazy: &mut crate::storage::batch::LazyRows, max: usize) -> Result<()> {
         self.fill_batch_lazy(b, lazy, max)
     }

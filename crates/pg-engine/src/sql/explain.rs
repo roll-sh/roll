@@ -7551,22 +7551,6 @@ impl Builder<'_, '_> {
                     .collect();
                 // (Only the columns read above count.)
                 let mask = self.needed.get(&addr(p));
-                // (And, over windows, the entries that are their PARTITION BY / ORDER BY keys:
-                // sort / group clause entries of the level's target list, resjunk ones too,
-                // which the WindowAgg returns whether or not anything above reads them.)
-                let win_keep: Vec<bool> = match &**input {
-                    Plan::Window { calls, .. } => exprs
-                        .iter()
-                        .map(|e| {
-                            !crate::sql::binder::optimize::pseudo_constant(e)
-                                && calls.iter().any(|w| {
-                                    w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|k| k.same_as(e))
-                                })
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let win_kept = |i: usize| win_keep.get(i).copied().unwrap_or(false);
                 // (Over a grouping, its target list holds the group keys the select list
                 // doesn't, as resjunk entries.)
                 // (Grouping sets' too: the processed target list's resjunk GROUP BY entries.)
@@ -7619,7 +7603,7 @@ impl Builder<'_, '_> {
                     c.node.width = cols
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| mask.is_none_or(|m| m.get(*i).copied().unwrap_or(true)) || win_kept(*i))
+                        .filter(|(i, _)| mask.is_none_or(|m| m.get(*i).copied().unwrap_or(true)))
                         .map(|(_, c)| c.width)
                         .sum::<u32>()
                         + junk_keys;
@@ -7679,7 +7663,7 @@ impl Builder<'_, '_> {
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| {
-                            mask.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true)) || win_kept(*i)
+                            mask.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true))
                         })
                         .map(|(_, n)| self.pick(n, Cx::Output))
                         .collect();
@@ -16570,43 +16554,7 @@ impl Builder<'_, '_> {
         let mut cur = c.node;
         // A scan sorted for the windows returns just the columns needed (CP_SMALL_TLIST):
         // those used above, then the windows' keys.
-        // (The list the binder made for the windows' input, make_window_input_target: the
-        // level's entries that are window keys, whole and in the target list's order, then
-        // the columns the other entries read. Taken as it is where it has only columns; a
-        // computed key's place among them, below.)
-        let target_cols: Option<Vec<usize>> = calls.first().and_then(|w| w.input_target.as_ref()).and_then(|t| {
-            t.iter()
-                .map(|e| match e {
-                    Expr::Col(i, _) if *i < c.internal.len() => Some(*i),
-                    _ => None,
-                })
-                .collect()
-        });
-        if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) && let Some(tc) = &target_cols {
-            let ninput = c.internal.len();
-            // (Less the columns of entries nothing above reads, remove_unused_subquery_outputs;
-            // what the windows themselves read stays.)
-            let need = self.needed.get(&key);
-            let mut read: Vec<usize> = Vec::new();
-            for call in calls {
-                for e in call.partition_by.iter().chain(call.order_by.iter().map(|k| &k.expr)).chain(call.args.iter()) {
-                    read.extend(e.columns());
-                }
-                if let WinFunc::Agg(a) = &call.func {
-                    a.args.iter().chain(a.filter.as_ref()).for_each(|e| read.extend(e.columns()));
-                }
-            }
-            let order: Vec<usize> = tc
-                .iter()
-                .copied()
-                .filter(|&i| read.contains(&i) || need.is_none_or(|n| n.get(i).copied().unwrap_or(true)))
-                .collect();
-            // (Every column of the table too: the Sort's input is this list, not the table's
-            // own order.)
-            if !order.is_empty() && (order.len() < ninput || !order.is_sorted()) {
-                cur.output = order.iter().map(|&i| self.pick(&c.internal[i], Cx::Output)).collect();
-            }
-        } else if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) {
+        if self.o.verbose && cur.is_scan() && wins.iter().any(|w| !w.sort.is_empty()) {
             let ninput = c.internal.len();
             let mut order: Vec<usize> = Vec::new();
             // (make_window_input_target: the windows' plain keys first — in the target

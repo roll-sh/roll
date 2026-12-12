@@ -904,6 +904,82 @@ fn col_rows_aggregate_as_made_rows_inner() {
 }
 
 #[test]
+fn counts_over_column_blocks_match_serial() {
+    on_session_thread(counts_over_column_blocks_match_serial_inner);
+}
+
+/// A parallel bare `count(*)` over a table a compaction put in column blocks counts its rows
+/// from the blocks' entries (`Scan::fill_count_cols`, storage format 5): the serial scan's
+/// counts, after deletions and updates (older versions beside the newer ones), and in a snapshot
+/// taken before them, with and without the column batches. (A chunk over files of row blocks
+/// alone counts as format 4 does; the rows counted over column blocks are asserted.)
+fn counts_over_column_blocks_match_serial_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut w = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    // (Loaded by inserts of 25,000 rows, not one: one commit's run goes to the last level as it
+    // was written, in row blocks; these go through the memtable and its flushes, and the
+    // compaction writes the table as column blocks in a store writing them.)
+    s.query("CREATE TABLE cnt (id int, k int, t text)").unwrap();
+    for c in 0..12 {
+        s.query(&format!("INSERT INTO cnt SELECT i, i % 977, 't' || (i % 31) FROM generate_series({}, {}) i", c * 25_000 + 1, (c + 1) * 25_000)).unwrap();
+    }
+    last_level_only(&s);
+    s.query("ANALYZE cnt").unwrap();
+    const COUNTS: &[&str] = &["SELECT count(*) FROM cnt", "SELECT count(*), count(*) + 1 FROM cnt"];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { COUNTS.iter().map(|q| out(s, q)).collect() };
+    let both = |s: &mut Session, what: &str| {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial = run(s);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let parallel = run(s);
+        let rows = pg_engine::exec::parscan::without_vectors(|| run(s));
+        for (((q, a), b), c) in COUNTS.iter().zip(&serial).zip(&parallel).zip(&rows) {
+            assert_eq!(a, b, "{what}: {q}");
+            assert_eq!(a, c, "{what}: {q}, row by row");
+        }
+        serial[0][0].clone()
+    };
+    let (before, c0) = (pg_engine::exec::parscan::started(), pg_engine::storage::COUNT_COLS.load(Relaxed));
+    assert!(both(&mut s, "column blocks alone").contains("Int8(300000)"));
+    // (A snapshot from before the deletions and updates, held while another session writes.)
+    s.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    assert!(out(&mut s, COUNTS[0])[0].contains("Int8(300000)"));
+    w.query("DELETE FROM cnt WHERE id % 13 = 0; UPDATE cnt SET k = k + 1 WHERE id % 7 = 1").unwrap();
+    assert!(both(&mut s, "a snapshot before the writes").contains("Int8(300000)"));
+    s.query("COMMIT").unwrap();
+    let after = both(&mut s, "after the writes");
+    assert!(after.contains(&format!("Int8({})", 300000 - 300000 / 13)), "{after}");
+    last_level_only(&s);
+    assert_eq!(both(&mut s, "compacted again"), after);
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let c = pg_engine::storage::COUNT_COLS.load(Relaxed) - c0;
+        assert!(c > 300_000, "rows counted over column blocks: {c}");
+    }
+    // (A wide table loaded by inserts, as agent 362's scout's: its chunks read through the
+    // modelled heap's displaced rows (`DisplacedFill`), which counts as it fills, not after
+    // the lazy fills a count starts from; a worker panicked there, `FillRows::counts_after_lazy`.)
+    let cols: Vec<String> = (1..=24).map(|i| if i % 2 == 1 { format!("g % {} AS c{i}", i * 7 + 3) } else { format!("'v' || (g % {}) AS c{i}", i * 13 + 5) }).collect();
+    s.query(&format!("CREATE TABLE cw AS SELECT {} FROM generate_series(1, 0) g", cols.join(", "))).unwrap();
+    for c in 0..8 {
+        s.query(&format!("INSERT INTO cw SELECT {} FROM generate_series({}, {}) g", cols.join(", "), c * 25_000 + 1, (c + 1) * 25_000)).unwrap();
+    }
+    last_level_only(&s);
+    s.query("ANALYZE cw").unwrap();
+    for q in ["SELECT count(*) FROM cw", "SELECT count(*), count(*) + 1 FROM cw"] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial = out(&mut s, q);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        assert_eq!(out(&mut s, q), serial, "{q}");
+        assert_eq!(pg_engine::exec::parscan::without_vectors(|| out(&mut s, q)), serial, "{q}, row by row");
+        assert!(serial[0].contains("Int8(200000)"), "{serial:?}");
+    }
+}
+
+#[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
     let lo = vec![0, 0, 0, 7, 1, 2, 3];
