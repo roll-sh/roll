@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronRight, FileText, FolderUp, GitBranch, Image, LoaderCircle, Search, Sparkles } from "lucide-react";
+import { ArrowLeft, ChevronRight, FileCode, FileText, FolderUp, GitBranch, Image, LoaderCircle, Search, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, codeApi, type GithubInstallation, type Owner, type Repo } from "@/lib/code-api";
 import { STARTERS, starterFiles } from "@/lib/starters";
@@ -6,7 +6,7 @@ import { walkArrows } from "../menu-keys";
 import { Label } from "../workspace/inspector";
 
 /** The ways to a service that aren't a repository picked from the list. */
-export type Way = "image" | "folder" | "starter" | "file";
+export type Way = "image" | "folder" | "function" | "starter" | "file";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export const GIT_URL = /^https:\/\/[^/@\s]+\/\S+$/;
@@ -104,6 +104,7 @@ export function SourcePicker({
   const ways: { way: Way; icon: ReactNode; title: string; sub: string; words: string }[] = [
     { way: "image", icon: <Image className="size-3.5" />, title: "Docker image", sub: "From any registry, pinned by digest", words: "docker image container registry" },
     { way: "folder", icon: <FolderUp className="size-3.5" />, title: "A folder from this computer", sub: "Drop it here, or roll up from a terminal", words: "folder upload drop cli roll up local" },
+    { way: "function", icon: <FileCode className="size-3.5" />, title: "A function", sub: "One file, edited here: no repository", words: "function serverless lambda edit code index.ts inline" },
     { way: "starter", icon: <Sparkles className="size-3.5" />, title: "Start from a starter", sub: `A new repository with ${STARTERS.slice(0, 3).map((s) => s.name).join(", ")}…`, words: `starter new template ${STARTERS.map((s) => s.name).join(" ")}` },
     { way: "file", icon: <FileText className="size-3.5" />, title: "A template or a file", sub: "n8n, Umami…, or a Compose file or roll.toml", words: "template compose roll.toml file import" },
   ];

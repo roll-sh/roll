@@ -1315,6 +1315,24 @@ pub enum AppsCmd {
         #[arg(long, default_value_t = 60)]
         minutes: i64,
     },
+    /// A function (the dashboard's New → Function): `<file>` (.ts, .mts, .js, .mjs or .cjs) as
+    /// its `index`, with the package.json and package-lock.json beside it if there are, deployed
+    /// to the function named `--name` (made if it's new; a new version if it's there) and followed.
+    Function {
+        /// The function's file.
+        file: PathBuf,
+        /// Its service's name (default: the file's name, or its directory's for an index file).
+        #[arg(long)]
+        name: Option<String>,
+        /// The workspace project (default: one named as the function, made if it's new).
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+        #[arg(long, short = 'e', default_value = "production")]
+        env: String,
+        /// Don't follow the build: print the deployment and return.
+        #[arg(long, short = 'd')]
+        detach: bool,
+    },
     /// Run a static site's functions (`netlify/functions/`, `api/`): a service of them from the
     /// same source (the `functions` builder), and the site's environment routing their paths to it.
     Functions {
@@ -2332,6 +2350,64 @@ fn pack(dir: &Path) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     roll_fetch::pack(&mut out, &Default::default(), Some(staging.path()), roll_fetch::Limits::default())?;
     Ok(out)
+}
+
+/// `roll apps function`: the file as a function's `index`, made or deployed as the dashboard's
+/// editor does (docs/apps/README.md, "Functions from the dashboard").
+async fn function(api: &Api, json_out: bool, file: &Path, name: Option<String>, project: Option<String>, env: &str, detach: bool) -> anyhow::Result<()> {
+    let ext = file.extension().and_then(|e| e.to_str()).filter(|e| ["ts", "mts", "js", "mjs", "cjs"].contains(e)).ok_or_else(|| anyhow::anyhow!("{}: a function is a .ts, .mts, .js, .mjs or .cjs file", file.display()))?;
+    let file = std::fs::canonicalize(file).with_context(|| format!("{}", file.display()))?;
+    let dir = file.parent().context("a file has a directory")?.to_path_buf();
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("function");
+    let named = if stem == "index" { dir.file_name().and_then(|n| n.to_str()).unwrap_or("function") } else { stem };
+    let name = name.unwrap_or_else(|| {
+        let n: String = named.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(32).collect();
+        if n.is_empty() { "function".into() } else { n }
+    });
+    // Its service: the one of that name (a function, or it's refused), else a new one.
+    let target = Target { service: Some(name.clone()), project: project.clone(), env: env.to_string() };
+    let svc = match service(api, &target).await {
+        Ok(svc) if svc["source"]["kind"] == "upload" && svc["source"]["function"] == true => svc,
+        Ok(svc) => bail!("{} isn't a function (its source is {}): pass --name to make one", s(&svc["name"]), s(&svc["source"]["kind"])),
+        Err(e) if !e.to_string().starts_with("no service named") => return Err(e),
+        Err(_) => {
+            let project = match &project {
+                Some(p) => project_id(api, p).await?,
+                None => match find_project(api, &name).await? {
+                    Some(p) => p,
+                    None => s(&api.post("/v1/workspace/projects", json!({ "name": name })).await?["id"]),
+                },
+            };
+            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload", "function": true }, "build": { "builder": "functions" }, "run": { "port": 8080 } })).await?;
+            eprintln!("made the function {name} in project {project}");
+            svc
+        }
+    };
+    let staging = tempfile::tempdir()?;
+    std::fs::copy(&file, staging.path().join(format!("index.{ext}")))?;
+    for beside in ["package.json", "package-lock.json"] {
+        if dir.join(beside).is_file() {
+            std::fs::copy(dir.join(beside), staging.path().join(beside))?;
+        }
+    }
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(staging.path()), roll_fetch::Limits::default())?;
+    let message = format!("{} with roll apps function", file.file_name().and_then(|n| n.to_str()).unwrap_or("index"));
+    let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, env))).header("content-type", "application/gzip").header("x-roll-message", urlencoding::encode(&message).into_owned()).body(bundle);
+    if let Some(k) = &api.key {
+        req = req.roll_auth(k);
+    }
+    let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+    let status = res.status();
+    let dep: Value = res.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(anyhow::Error::new(ApiStatus { status, message: dep["error"].as_str().unwrap_or(status.as_str()).to_string(), code: dep["code"].as_str().map(str::to_string) }));
+    }
+    if json_out || detach {
+        println!("{}", serde_json::to_string_pretty(&dep)?);
+        return Ok(());
+    }
+    watch(api, &svc, env, &dep).await
 }
 
 /// The tree `roll up` sends, parents before children, symlinks not followed.
@@ -4578,6 +4654,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
         AppsCmd::Sandbox { cmd } => return sandbox(api, json_out, cmd).await,
         AppsCmd::Data { cmd } => return data(api, json_out, cmd).await,
         AppsCmd::Transfer { cmd } => return transfer(api, json_out, cmd).await,
+        AppsCmd::Function { file, name, project, env, detach } => return function(api, json_out, &file, name, project, &env, detach).await,
         AppsCmd::PrivateNetwork { target, secret, tailscale, login_server, route, remove } => {
             let svc = service(api, &target).await?;
             let path = format!("{}/private-network", env_path(&svc, &target.env));

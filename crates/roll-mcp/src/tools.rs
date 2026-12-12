@@ -544,7 +544,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["projects", "services"] if read => return Area::Every,
         ["services", "deploys"] => "deploy",
         // Reading what a deployment holds (an upload's files, a static build's): watching, not shipping.
-        ["services", "environments", "deploys", "source" | "output"] => "observe",
+        ["services", "environments", "deploys", "source" | "output"] | ["services", "environments", "function"] => "observe",
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
             "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
@@ -2054,6 +2054,7 @@ static TOOLS: &[Tool] = &[
     t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), DATA_TOO, DRY_RUN, OVERRIDE])
     // With data it drops what the databases held since (not only because its action is deploy).
     .destructive(),
+    t("apps_function_files", "A function's files", "A function from the dashboard's files (index.ts and the few beside it) as its newest upload in the environment has them: [{path, text}] and that deployment; none before its first upload. Its source, as the dashboard's editor reads it.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/function", &[SERVICE, ENV]),
     t("apps_deploy_source", "A deployment's source", "What a folder upload (roll up) deployed, kept until the deployment is pruned: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the source")]),
     t("apps_deploy_output", "A static build's files", "What a static build serves (its output), from its site's index: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/output", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the output")]),
     t("apps_pin_deploy", "Pin a deployment", "Keep a deployment from pruning (its image stays, so rolling back to it stays instant), until unpinned.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)")]),
@@ -2322,7 +2323,7 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 /// [`CODE_DATA`]. A test keeps every read-only tool whose name reads like data here or explained.
 pub const DATA: &[&str] = &[
     "apps_analytics", "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_commits", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events",
-    "apps_explain_deploy", "apps_fetch",
+    "apps_explain_deploy", "apps_fetch", "apps_function_files",
     "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_visitors", "apps_wait_cron_run",
     "nosql_diff",
     "postgres_query",

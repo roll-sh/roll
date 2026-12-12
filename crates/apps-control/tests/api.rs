@@ -5618,6 +5618,68 @@ async fn a_preview_environment_answers_under_its_projects_preview_domain() {
     assert_eq!(visit(&w, "web-pr1-shop.preview.acme.dev", "/").await.0, StatusCode::NOT_FOUND);
 }
 
+/// A function from the dashboard (README "Functions from the dashboard"): one file uploaded as
+/// the editor and `roll apps function` upload it becomes a service that answers, the editor reads
+/// it back, an edit deploys a new version, and an upload past its bounds is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_from_one_file_answers_and_an_edit_deploys_it_again() {
+    let w = world().await;
+    let mut made = json!({ "project": w.project, "name": "hello", "source": {"kind": "upload", "function": true} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(made.clone())).await.0, StatusCode::BAD_REQUEST, "a function is built by the functions builder");
+    made["build"] = json!({ "builder": "functions" });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1, json!({ "files": [], "deployment": null }));
+    let upload = |files: Vec<(String, String)>| {
+        let (api, base) = (w.api.clone(), base.clone());
+        async move {
+            let tree = tempfile::tempdir().unwrap();
+            for (path, text) in &files {
+                let f = tree.path().join(path);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, text).unwrap();
+            }
+            let mut bundle = Vec::new();
+            roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+            let req = Request::post(format!("{base}/deploys")).header("content-type", "application/gzip").body(Body::from(bundle)).unwrap();
+            let resp = api.oneshot(req).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+        }
+    };
+    let v1 = "export default () => new Response('one')";
+    let (st, d) = upload(vec![("index.ts".into(), v1.into())]).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let d = settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("functions")), "{d}");
+    assert!(d["plan"]["dockerfile"].as_str().unwrap().contains("ENV ROLL_FUNCTION=/app/index.ts"), "{d}");
+    let h = host(&call(&w.api, "GET", &base, None).await.1["url"]);
+    assert_eq!(visit_deployment(&w, &h, d["id"].as_str().unwrap()).await.0, StatusCode::OK, "it answers");
+    // The editor reads it back, and a save is an upload: a new version, live.
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1, json!({ "files": [{ "path": "index.ts", "text": v1 }], "deployment": d["id"] }));
+    let v2 = vec![("index.ts".to_string(), "import { hi } from './lib/hi.ts';\nexport default () => new Response(hi)".to_string()), ("lib/hi.ts".into(), "export const hi = 'two';".into())];
+    let (_, d2) = upload(v2.clone()).await;
+    let d2 = settled(&w, &id, "production", d2["id"].as_str().unwrap()).await;
+    assert_eq!(d2["status"], "active", "{d2}");
+    assert_ne!(d2["image"], d["image"], "a new version is built");
+    assert_eq!(visit_deployment(&w, &h, d2["id"].as_str().unwrap()).await.1["deployment"], d2["id"]);
+    let files: Vec<Value> = v2.iter().map(|(p, t)| json!({ "path": p, "text": t })).collect();
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["files"], json!(files));
+    // Past its bounds, or not a function's tree: refused before anything is stored or built.
+    let many: Vec<(String, String)> = std::iter::once(("index.ts".to_string(), v1.to_string())).chain((0..20).map(|i| (format!("f{i}.ts"), String::new()))).collect();
+    for (files, why) in [
+        (many, "21 files"),
+        (vec![("index.ts".into(), "x".repeat(256 * 1024 + 1))], "a file over 256 KiB"),
+        (vec![("index.ts".into(), v1.into()), (".env".into(), "KEY=1".into())], "a secret's file"),
+        (vec![("main.ts".into(), v1.into())], "no index"),
+    ] {
+        let (st, r) = upload(files).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{why}: {r}");
+    }
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["deployment"], d2["id"], "nothing new was kept");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roll_up_deploys_an_uploaded_tree() {
     let w = world().await;

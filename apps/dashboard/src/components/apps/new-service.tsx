@@ -12,6 +12,7 @@ import { CopyField, Head, Label } from "../workspace/inspector";
 import { PlanBody } from "./plan-details";
 import { KindTile } from "../workspace/kind";
 import { FolderDeploy } from "./folder-deploy";
+import { NewFunction } from "./new-function";
 import { TemplateList } from "./deploy-repo";
 import { useInstallLine } from "@/lib/install-line";
 import { enterSubmits } from "../ui";
@@ -423,6 +424,16 @@ export function NewServiceSheet({
             </div>
           </>
         )}
+        {view === "function" && (
+          <>
+            <Back title="A function" onBack={() => setView("pick")} />
+            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+              <NewFunction project={project.id} spot={spot} onCreated={(s) => (forgetDrafts(draftAt), onCreated(s))} />
+              <Label>Or from a terminal</Label>
+              <CopyField shown="roll apps function index.ts" value={`roll apps function index.ts --project ${shellQuote(project.name)}`} />
+            </div>
+          </>
+        )}
         {view === "file" && (
           <>
             <Back title="A template or a file" onBack={() => setView("pick")} />
@@ -718,7 +729,7 @@ export function NewServiceSheet({
       </div>
       <div className="flex items-center gap-2 border-t border-line px-3 py-2">
         <span className="mr-auto min-w-0 text-[11px] leading-snug text-subtle">
-          {view === "pick" ? "Nothing is made until you deploy." : view === "folder" ? "Nothing is made until you drop or run it." : view === "file" ? "A project's roll.toml, or a Compose file." : view === "starter" ? "Makes the repository; the service comes next." : "Deploys to production when it's made."}
+          {view === "pick" ? "Nothing is made until you deploy." : view === "folder" ? "Nothing is made until you drop or run it." : view === "function" ? "Deploys to production when it's made." : view === "file" ? "A project's roll.toml, or a Compose file." : view === "starter" ? "Makes the repository; the service comes next." : "Deploys to production when it's made."}
           {quote && view === "set" && (
             <span className="font-mono" title={quote.note}>
               {" "}
