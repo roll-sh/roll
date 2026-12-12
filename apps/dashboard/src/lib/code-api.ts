@@ -2222,6 +2222,8 @@ export function createCodeApi(
         "GET",
         `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, unread: q.unread ? "true" : undefined, reason: q.reason, repo: q.repo, before: q.before, before_id: q.before_id, limit: q.limit })}`,
       ),
+    /** Whether the signed-in person muted a pull request or issue (false for anyone else). */
+    muted: (kind: "change" | "work", id: string) => call<{ muted: boolean }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
     /** Mute (`on`) or unmute a pull request or issue in the person's own inbox (GitHub's Unsubscribe): only a mention reaches them there while muted. */
     setMuted: (kind: "change" | "work", id: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
     /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */

@@ -11,6 +11,7 @@ import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
+import { MuteToggle } from "./mute-toggle";
 import { AcceptVisual, PreviewEnvironmentView } from "./preview-environment";
 import { ChangeAgent } from "./change-agent";
 import { StoreInRoll } from "./store-in-roll";
@@ -701,6 +702,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     )}
                   </div>
                 )}
+                <Part title="Notifications">
+                  <MuteToggle kind="change" id={c.id} />
+                </Part>
               </aside>
             </div>
           </CodeShell>
