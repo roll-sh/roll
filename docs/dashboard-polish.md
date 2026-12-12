@@ -1500,6 +1500,12 @@ nothing for 30 s ends its download, so a slow reader never pins a blocking threa
 hears of comments on it, first among the people told (GitHub's and Linear's author subscription).
 The inbox pages on `(updated_at, id)` (`before_id`), so rows of one millisecond are never skipped.
 
+Link-preview cards were drawn from scratch on every request (satori and resvg on the server's loop,
+about 400 ms): what's on a card is still read on every request, so a repo made private goes
+generic at once, but a card drawn lately comes from memory (the last 64, by what's on them) and a
+conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.tsx`'s `cardFor`;
+13 ms either way against a stub API) (#2552).
+
 A tag a release makes (or takes back) is a `push` event, as a git push of it is, so webhooks and
 automations keyed on tags hear of a release's. An archive leaves out a path with a `\`, a NUL or a
 drive letter (an extractor on Windows reads them as directories) and holds a path a pushed tree
@@ -1511,8 +1517,6 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Link-preview cards render on every request (satori and resvg on the SSR loop): memoize the
-     generic card, an LRU and an `ETag`.
    - A release's source links can't carry a token (a private repo read by token, not a session).
    - Completeness: release assets, generated notes, a tag picker; inbox mute, mark unread, filters,
      live updates, keyboard triage; cards for scripts Geist lacks.

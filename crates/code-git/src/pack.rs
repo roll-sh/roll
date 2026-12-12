@@ -774,6 +774,13 @@ impl Writer {
         (Writer { hasher, level: Compression::fast() }, header)
     }
 
+    /// For streaming into Git's index-pack before an offline repack.
+    pub fn uncompressed(count: u32) -> (Self, Vec<u8>) {
+        let (mut writer, header) = Self::new(count);
+        writer.level = Compression::none();
+        (writer, header)
+    }
+
     /// One undeltified entry.
     pub fn entry(&mut self, kind: Kind, data: &[u8]) -> Vec<u8> {
         self.encode(kind.pack_type(), None, data)

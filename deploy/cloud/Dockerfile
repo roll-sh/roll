@@ -106,9 +106,10 @@ COPY --from=dashboard-assets-merge /history /history
 FROM ${NODE_IMAGE}
 # Amazon RDS's CA bundle, so an outside Postgres on RDS works with sslmode=verify-full.
 ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/roll/rds-global-bundle.pem
-# tini forwards SIGTERM so a stopping node drains; curl reads instance metadata at start.
+# tini forwards SIGTERM so a stopping node drains; curl reads instance metadata at start; git
+# builds the shared clone packs (docs/code/architecture.md).
 RUN chmod 755 /etc/roll && chmod 644 /etc/roll/rds-global-bundle.pem \
- && apt-get update && apt-get install -y --no-install-recommends ca-certificates tini curl && rm -rf /var/lib/apt/lists/* \
+ && apt-get update && apt-get install -y --no-install-recommends ca-certificates git tini curl && rm -rf /var/lib/apt/lists/* \
  && useradd --system --home /data --create-home --uid 10001 roll
 COPY --from=rolld-bin /usr/local/bin/rolld /usr/local/bin/rolld
 COPY --from=dashboard /out /opt/roll/dashboard

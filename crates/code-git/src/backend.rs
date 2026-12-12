@@ -205,11 +205,17 @@ pub trait GitBackend: Send + Sync {
     async fn read_object(&self, repo: &str, oid: &ObjectId) -> GitResult<Option<Object>>;
 
     /// Many objects; the server asks in batches while it streams a pack. Override to fetch in
-    /// parallel.
-    async fn read_objects(&self, repo: &str, oids: &[ObjectId]) -> GitResult<Vec<Option<Object>>> {
+    /// parallel. Return a nonempty prefix. A speculative read (limit set) must
+    /// fit its reservation and may return nothing if the first object is too big.
+    async fn read_objects(&self, repo: &str, oids: &[ObjectId], limit: Option<u64>) -> GitResult<Vec<Option<Object>>> {
         let mut out = Vec::with_capacity(oids.len());
+        let mut left = limit.unwrap_or(u64::MAX);
         for oid in oids {
-            out.push(self.read_object(repo, oid).await?);
+            let object = self.read_object(repo, oid).await?;
+            let n = object.as_ref().map_or(0, |o| o.data.len() as u64);
+            if n > left { break; }
+            left -= n;
+            out.push(object);
         }
         Ok(out)
     }
@@ -223,6 +229,14 @@ pub trait GitBackend: Send + Sync {
     /// lists can answer without reading trees.
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
         crate::walk::plan_fetch(self, repo, req).await
+    }
+
+    /// After planning, remove only ids supplied by a self-contained stream of
+    /// pack entries. A miss or error must leave the plan unchanged.
+    async fn stored_entries(
+        &self, _repo: &str, _req: &FetchRequest, _objects: &mut Vec<ObjectId>, _lease: &std::sync::Arc<crate::Lease>,
+    ) -> anyhow::Result<Option<futures::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>>>> {
+        Ok(None)
     }
 
     /// Applies a push. Rejections go in the outcome; `Err` fails the whole push.

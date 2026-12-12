@@ -283,7 +283,8 @@ person's next request, because nothing is cached.
 ### Remove, and leave
 
 `DELETE …/members/{user}` (admin; an owner needs an owner) or `DELETE …/members/me` (any member
-leaving) does three things in one workspace write:
+leaving, from their signed-in session: a token gets 403 `needs_session`) does three things in one
+workspace write:
 
 - deletes the membership;
 - refuses with 409 `last_owner` when it would leave no owner who can sign in;
@@ -392,7 +393,7 @@ All are under `/v1/workspace`, and each has a catalogue row (`crates/roll-access
 | `GET /projects/{id}/members` | workspace `read`, `{id}` project | `Member[]` (email only for admin) |
 | `PATCH /projects/{id}/members/{user}` | workspace `admin`, `{id}` | `Member`; 403 when either role isn't covered by the caller; 409 `last_owner` |
 | `DELETE /projects/{id}/members/{user}` | workspace `admin`, `{id}` | 204; 409 `last_owner` |
-| `DELETE /projects/{id}/members/me` | workspace `read`, `{id}` | 204: leave; 409 `last_owner` |
+| `DELETE /projects/{id}/members/me` | workspace `read`, `{id}`, session only | 204: leave; 409 `last_owner` |
 | `GET /projects/{id}/invites` | workspace `admin`, `{id}` | `Invite[]` (never a token) |
 | `POST /projects/{id}/invites` | workspace `admin`, `{id}` | 201 `Invite & {url}`; the link is shown once |
 | `DELETE /projects/{id}/invites/{invite}` | workspace `admin`, `{id}` | 204 |
@@ -405,7 +406,8 @@ All are under `/v1/workspace`, and each has a catalogue row (`crates/roll-access
 - The last three are a person's alone, like `/v1/accounts`. They go in permissions.md's
   "Classification" table, as roll's other person-only routes do.
 - `crates/rolld/tests/auth.rs` proves the rest are classified. The `members/me` route needs its own
-  row, so that a viewer can leave.
+  row, so that a viewer can leave. It's `session_only` too: a token narrowed to reading never takes
+  its person out of a project.
 - `docs/workspace.md`'s contract and `apps/dashboard/src/lib/workspace-api.ts` change together, as
   the repo's rule says.
 
