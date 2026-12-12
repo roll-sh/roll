@@ -218,7 +218,7 @@ it("imports a Playwright test as a flow", async () => {
   render(<Flows projectId="prj_1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Import a Playwright test" }));
   const spec = 'test("Sign up", async ({ page }) => {\n  await page.goto("/signup");\n  await page.getByRole("button").click();\n  await page.fill("#email", process.env.SIGNUP_EMAIL!);\n  await expect(page).toHaveScreenshot();\n});';
-  await userEvent.click(screen.getByRole("textbox", { name: "The Playwright test" }));
+  await userEvent.click(await screen.findByRole("textbox", { name: "The Playwright test" }));
   await userEvent.paste(spec);
   expect(screen.getByText("Not imported (1)")).toBeInTheDocument();
   expect(screen.getByRole("textbox", { name: "Value typed into #email" })).toHaveValue("$SIGNUP_EMAIL");

@@ -1,22 +1,21 @@
 import { Download, Upload } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
 import { flowSignIn, flowSpec, specFileName } from "@/lib/flow-playwright";
-import { givenDefault, importBody, importSpec, specName, type ImportedFlow } from "@/lib/flow-playwright-import";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { FIND_FROM, found } from "@/lib/find";
 import { errorText, since } from "./previews-common";
 
-const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
-const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
-const NAME = /^[a-z0-9-]{1,40}$/;
+export const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
+export const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+export const NAME = /^[a-z0-9-]{1,40}$/;
 /** A project's flows take 200 checkpoints in all, 5 a flow (roll's `flows::MAX_FLOW_PAGES`: five
  * runs of 40, taken side by side). */
-const MAX_CHECKPOINTS = 200;
+export const MAX_CHECKPOINTS = 200;
 const FLOW_CHECKPOINTS = 5;
 /** The checkpoints `steps` takes, as roll counts them. */
-const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
+export const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
 
 /** A step as a person reads it: `click #pay`, `type #email: (give a value)`, `checkpoint`,
  * `check: text "Order placed" is visible`. */
@@ -124,6 +123,10 @@ export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
     .map(({ f }) => f);
 }
 
+/** "Import a Playwright test", loaded when it's opened: the change page shows this module's
+ * `FlowResults`, and the importer is weight only the previews settings need. */
+const ImportFlow = lazy(() => import("./preview-flow-import").then((m) => ({ default: m.ImportFlow })));
+
 /** The project's sign-ins, as its settings answer them: what an exported flow signs in with first. */
 type SignIns = Pick<PreviewSettings["github"], "login" | "logins">;
 
@@ -221,15 +224,17 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       {importing ? (
-        <ImportFlow
-          projectId={projectId}
-          others={used}
-          onMade={(f) => {
-            setFlows((all) => [...(all ?? []), f].sort((a, b) => a.name.localeCompare(b.name)));
-            setImporting(false);
-          }}
-          onClose={() => setImporting(false)}
-        />
+        <Suspense fallback={<span className="mt-1.5 block text-[11px] text-subtle">Opening the importer…</span>}>
+          <ImportFlow
+            projectId={projectId}
+            others={used}
+            onMade={(f) => {
+              setFlows((all) => [...(all ?? []), f].sort((a, b) => a.name.localeCompare(b.name)));
+              setImporting(false);
+            }}
+            onClose={() => setImporting(false)}
+          />
+        </Suspense>
       ) : (
         <button type="button" className={`${btn} mt-1.5 inline-flex items-center gap-1.5`} onClick={() => setImporting(true)}>
           <Upload size={14} strokeWidth={1.5} aria-hidden />
@@ -243,7 +248,7 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
   );
 }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
@@ -408,173 +413,6 @@ function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { p
         {!checksOk && <span className="text-[11px] text-subtle">Each check needs what it looks for.</span>}
         {checkAfterLast && <span className="text-[11px] text-subtle">A check after the last checkpoint never runs: put a checkpoint after it.</span>}
       </span>
-      {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
-    </div>
-  );
-}
-
-/** A service a flow can run on: one of the project's previews' (a fork's aside), with its repo. */
-type Where = { repo: string; service: string };
-
-/**
- * "Import a Playwright test" (docs/previews.md, "Made from a Playwright test"): a `.spec.ts` picked
- * or pasted, read in the browser into a flow's steps (`lib/flow-playwright-import.ts`), shown as
- * understood and not imported, its typed values to give (`$X` from the preview's environment for
- * the test's `process.env.X`), then made on the server, which checks the steps as it does an
- * edit's. `others`: the checkpoints the project's flows take now.
- */
-function ImportFlow({ projectId, others, onMade, onClose }: { projectId: string; others: number; onMade: (f: PreviewFlow) => void; onClose: () => void }) {
-  const [source, setSource] = useState("");
-  const [file, setFile] = useState<string | null>(null);
-  const [which, setWhich] = useState(0);
-  const [name, setName] = useState<string | null>(null);
-  const [where, setWhere] = useState<string>("");
-  const [values, setValues] = useState<Record<number, string>>({});
-  const [services, setServices] = useState<Where[] | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    previewsApi.list({ project: projectId }).then(
-      (ps) => {
-        if (!live) return;
-        const all = new Map<string, Where>();
-        for (const p of ps.filter((p) => p.trusted)) for (const s of p.services) all.set(`${p.repo}\u0000${s.name}`, { repo: p.repo, service: s.name });
-        const list = [...all.values()].sort((a, b) => a.repo.localeCompare(b.repo) || a.service.localeCompare(b.service));
-        setServices(list);
-        if (list.length === 1) setWhere(`${list[0].repo}\u0000${list[0].service}`);
-      },
-      (e: unknown) => live && setError(errorText(e)),
-    );
-    return () => {
-      live = false;
-    };
-  }, [projectId]);
-  const tests = source.trim() ? importSpec(source) : [];
-  const flow: ImportedFlow | undefined = tests[Math.min(which, tests.length - 1)];
-  const flowName = name ?? flow?.name ?? "";
-  const at = services?.find((s) => `${s.repo}\u0000${s.service}` === where);
-  const repos = new Set(services?.map((s) => s.repo));
-  const over = flow ? others + checkpoints(flow.steps) > MAX_CHECKPOINTS : false;
-  const read = (text: string, from: string | null) => {
-    setSource(text);
-    setFile(from);
-    setWhich(0);
-    setName(null);
-    setValues({});
-  };
-  const make = async () => {
-    if (!flow || !at) return;
-    setBusy(true);
-    setError(null);
-    try {
-      onMade((await previewsApi.importFlow(projectId, importBody(flow, flowName, at, file ? specName(file) : null, values))).flow);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="mt-2 space-y-2 rounded-md border border-line-2 p-2.5 text-[12px]">
-      <span className="flex flex-wrap items-center gap-2">
-        <label className={`${btn} inline-flex cursor-pointer items-center`}>
-          Pick a .spec.ts
-          <input
-            type="file"
-            accept=".ts,.js,.mjs,.cjs,.mts,.cts"
-            className="sr-only"
-            onChange={async (e) => {
-              const f = e.target.files?.[0];
-              if (f) read(await f.text(), f.name);
-            }}
-          />
-        </label>
-        <span className="text-[11px] text-subtle">{file ? <span className="font-mono">{file}</span> : "or paste it below"}</span>
-        <button type="button" className={`${btn} ml-auto`} onClick={onClose}>
-          Cancel
-        </button>
-      </span>
-      <textarea
-        value={source}
-        onChange={(e) => read(e.target.value, null)}
-        aria-label="The Playwright test"
-        placeholder={'test("checkout", async ({ page }) => {\n  await page.goto("/checkout");\n  …\n});'}
-        spellCheck={false}
-        rows={source ? 4 : 6}
-        className={`${field} block w-full py-1.5 font-mono text-[11.5px]`}
-      />
-      {source.trim() && !flow && <span className="block text-[11px] text-danger">No test(…) in it: roll makes a flow of each test.</span>}
-      {flow && (
-        <>
-          {tests.length > 1 && (
-            <select value={which} onChange={(e) => (setWhich(Number(e.target.value)), setName(null), setValues({}))} aria-label="Which test" className={`${field} h-7 text-[12px]`}>
-              {tests.map((t, i) => (
-                <option key={i} value={i}>
-                  {t.title || `test ${i + 1}`}
-                </option>
-              ))}
-            </select>
-          )}
-          <div>
-            <span className="block text-[11px] text-muted">
-              Understood: <span className="font-mono">{flow.page}</span>, then {plural(flow.steps.length, "step")}
-            </span>
-            <ol className="mt-1 space-y-1">
-              {flow.steps.map((s, i) => {
-                const g = flow.given.find((x) => x.step === i + 1);
-                return (
-                  <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="w-5 shrink-0 text-right font-mono text-[11px] text-subtle">{i + 1}</span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g ? `type ${g.selector}` : stepWords(s)}</span>
-                    {g && (
-                      <input
-                        value={values[g.step] ?? givenDefault(g)}
-                        onChange={(e) => setValues((v) => ({ ...v, [g.step]: e.target.value }))}
-                        placeholder="give it later"
-                        aria-label={`Value typed into ${g.selector}`}
-                        title={g.variable ? `$${g.variable} types the preview's variable ${g.variable}; or type a value that isn't a secret` : "a value that isn't a secret"}
-                        className={`${field} h-7 w-48 font-mono text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
-                      />
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-            {flow.given.some((g) => g.variable) && <span className="mt-1 block text-[11px] text-subtle">$NAME types the preview&apos;s own variable at each run; a value of your own is kept sealed. Empty: give it later in the flow&apos;s editor.</span>}
-          </div>
-          {flow.said.length > 0 && <span className="block text-[11px] text-subtle">{flow.said.join("; ")}.</span>}
-          {flow.skipped.length > 0 && (
-            <div>
-              <span className="block text-[11px] text-muted">Not imported ({flow.skipped.length})</span>
-              <ul className="mt-1 space-y-0.5">
-                {flow.skipped.map((x, i) => (
-                  <li key={i} className="text-[11px]">
-                    <span className="font-mono text-subtle">line {x.line}: </span>
-                    <span className="font-mono">{x.source}</span>
-                    <span className="block text-subtle">{x.why}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          <span className="flex flex-wrap items-center gap-2">
-            <input value={flowName} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-48 font-mono text-[12px]`} spellCheck={false} />
-            <select value={where} onChange={(e) => setWhere(e.target.value)} aria-label="Runs on" className={`${field} h-7 text-[12px]`}>
-              <option value="">{services === null ? "Reading the services…" : services.length ? "Runs on…" : "No preview to run it on yet"}</option>
-              {services?.map((s) => (
-                <option key={`${s.repo}\u0000${s.service}`} value={`${s.repo}\u0000${s.service}`}>
-                  {repos.size > 1 ? `${s.repo}: ${s.service}` : s.service}
-                </option>
-              ))}
-            </select>
-            <button type="button" disabled={busy || !at || !NAME.test(flowName) || over} className={btn} onClick={() => void make()}>
-              {busy ? "Importing…" : "Import"}
-            </button>
-            {over && <span className="text-[11px] text-subtle">The project&apos;s flows take {MAX_CHECKPOINTS} checkpoints in all, and they have {others}.</span>}
-          </span>
-        </>
-      )}
       {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
     </div>
   );
