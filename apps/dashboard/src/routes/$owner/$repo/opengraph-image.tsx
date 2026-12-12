@@ -1,13 +1,13 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { cardResponse } from "@/lib/og-card";
+import { cardFor } from "@/lib/og-card";
 
 /** A public repo's link preview (`og:image`); anything else, a generic card. */
 export const Route = createFileRoute("/$owner/$repo/opengraph-image")({
   server: {
     handlers: {
-      GET: async ({ params: { owner, repo } }) => {
+      GET: async ({ request, params: { owner, repo } }) => {
         const { repoCard } = await import("@/lib/code-cards");
-        return cardResponse(await repoCard(`${owner}/${repo}`));
+        return cardFor(request, await repoCard(`${owner}/${repo}`));
       },
     },
   },

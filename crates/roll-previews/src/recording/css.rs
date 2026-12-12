@@ -1,9 +1,11 @@
 //! A recording's CSS (a `<style>`'s text, a `style=` attribute), cleaned before it's kept. The
 //! recorder inlines a page's stylesheets and fonts so a replay loads nothing (docs/previews.md,
 //! "Feedback on the preview page"); what it sent is still the page's own words. Kept: rules
-//! as they are, images by `https:` or as `data:` images, fonts as `data:` fonts or by a URL on
-//! one of the preview's own hosts (roll keeps those: [`super::assets`]). Left out: `@import`,
-//! any other URL (`javascript:`, `http:`, another host's font), `expression()`, a
+//! as they are, images by `https:` or as `data:` images, fonts as `data:` fonts, by a URL on one
+//! of the preview's own hosts, or by another site's `https:` URL (roll keeps those, the last
+//! fetched from that site when the recording is kept: [`super::assets`]; the player loads none
+//! of them). Left out: `@import`, any other URL (`javascript:`, `http:` but the preview's own
+//! hosts'), `expression()`, a
 //! `var()` or another function a browser fills in inside an `image-set()` (its strings are URLs),
 //! and the properties that once ran code (`behavior`, `-moz-binding`).
 //!
@@ -31,8 +33,8 @@ const NONE: &str = "none ";
 /// Properties that ran code in some browser: renamed to one nobody knows.
 const VECTORS: &[&str] = &["behavior", "-ms-behavior", "-moz-binding", "binding", "-o-link", "-o-link-source"];
 
-/// A `<style>`'s text as it's kept: its fonts by URL only from `hosts` (the origins of the
-/// preview's services, `https://host[:port]`).
+/// A `<style>`'s text as it's kept: its fonts by URL from `hosts` (the origins of the preview's
+/// services, `https://host[:port]`), and from other sites by `https:`.
 pub fn sheet(text: &str, hosts: &[String]) -> String {
     if text.len() > MAX { String::new() } else { clean(text, true, hosts, None) }
 }
@@ -408,20 +410,21 @@ fn skip_at_rule(toks: &[T], mut j: usize) -> usize {
     j
 }
 
-/// A font's URL on one of `hosts`, made whole as a browser makes it (what's kept, and what roll
-/// lists and asks that host for).
-fn host_font(value: &str, hosts: &[String]) -> Option<String> {
+/// A font's URL on one of `hosts` (`http:` or `https:`), or another site's `https:` one, made
+/// whole as a browser makes it (what's kept, and what roll lists and asks that host for), never
+/// with credentials or at roll's own `/__roll/` paths.
+fn kept_font(value: &str, hosts: &[String]) -> Option<String> {
     let v = value.trim_matches(ws);
     if v.len() > URL_MAX || v.chars().any(|c| c.is_control()) {
         return None;
     }
-    let u = url::Url::parse(v).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none())?;
+    let u = url::Url::parse(v).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none() && u.host_str().is_some())?;
     let origin = u.origin().ascii_serialization();
-    (hosts.contains(&origin) && super::picture_path_ok(&u[url::Position::BeforePath..])).then(|| u.to_string())
+    ((hosts.contains(&origin) || u.scheme() == "https") && super::picture_path_ok(&u[url::Position::BeforePath..])).then(|| u.to_string())
 }
 
-/// Whether `value` is a URL a replay may load: in a `@font-face`, a `data:` font only (one on the
-/// preview's own hosts is [`host_font`]'s); elsewhere an `https:` URL, a `data:` image, or a
+/// Whether `value` is a URL a replay may load: in a `@font-face`, a `data:` font only (one by
+/// URL is [`kept_font`]'s); elsewhere an `https:` URL, a `data:` image, or a
 /// place in the document (SVG's `url(#id)`).
 fn url_ok(value: &str, font: bool, images: bool) -> bool {
     let v = value.trim_matches(ws);
@@ -452,10 +455,10 @@ fn url_ok(value: &str, font: bool, images: bool) -> bool {
 }
 
 /// A URL as it's written back: quoted, or `none` when it's not one to keep (the declaration it's
-/// in then means nothing, or nothing loads). A font on one of `hosts` is written whole; each kept
+/// in then means nothing, or nothing loads). A font [`kept_font`] keeps is written whole; each kept
 /// URL that isn't `data:` or `#…` goes in `found` (with whether it's a font's).
 fn url(value: Option<&str>, font: bool, images: bool, hosts: &[String], found: &mut Option<&mut Vec<(bool, String)>>) -> String {
-    let own = value.filter(|_| font).and_then(|v| host_font(v, hosts));
+    let own = value.filter(|_| font).and_then(|v| kept_font(v, hosts));
     let value = own.as_deref().or(value);
     match value.filter(|v| own.is_some() || url_ok(v, font, images)) {
         Some(v) => {
@@ -493,7 +496,7 @@ enum Frame {
 const SUBSTITUTIONS: &[&str] = &["var", "env", "attr", "if", "inherit"];
 
 /// `images`: an image's URL may stay (never in a masked region's own `style=`). `hosts`: where
-/// a font may be kept from by URL ([`host_font`]); `found`: what's kept, by [`urls`].
+/// a font may be kept from by any URL ([`kept_font`]); `found`: what's kept, by [`urls`].
 fn clean(text: &str, images: bool, hosts: &[String], mut found: Option<&mut Vec<(bool, String)>>) -> String {
     let chars = preprocess(text);
     let toks = lex(&chars);

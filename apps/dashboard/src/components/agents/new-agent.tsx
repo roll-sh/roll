@@ -87,7 +87,7 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
   const data = client.data;
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)), [data.machines]);
   // With the machine each one is on (the record's, not the project's own).
-  const projects = useMemo(() => [...data.projects.values()].map((r) => ({ ...r.value, machine: r.machine })), [data.projects]);
+  const projects = useMemo(() => [...data.projects.values()].filter((r) => !r.value.clone_status).map((r) => ({ ...r.value, machine: r.machine })), [data.projects]);
   const threads = useMemo(() => [...data.threads.values()].map((r) => r.value), [data.threads]);
 
   // A machine asked for wins; else, with no project asked for, the Development machine when it has

@@ -18,6 +18,8 @@ describe("the route tree", () => {
     expect(route("/dashboard")).toBe("/dashboard/");
     expect(route("/acme/web/queue")).toBe("/$owner/$repo/queue");
     expect(route("/acme/web/settings")).toBe("/$owner/$repo/settings");
+    expect(route("/acme/web/releases")).toBe("/$owner/$repo/releases/$");
+    expect(router.getMatchedRoutes("/acme/web/releases/tag/release/2026-12")[1]).toMatchObject({ _splat: "tag/release/2026-12" });
     expect(route("/dashboard/code")).toBe("/dashboard/code/");
     expect(route("/dashboard/storage/-/iam")).toBe("/dashboard/storage/-/iam");
     expect(route("/dashboard/storage/photos")).toBe("/dashboard/storage/$bucket");
@@ -27,6 +29,7 @@ describe("the route tree", () => {
     expect(route("/acme/web/opengraph-image")).toBe("/$owner/$repo/opengraph-image");
     expect(route("/acme/web/changes/12/opengraph-image")).toBe("/$owner/$repo/changes/$number/opengraph-image");
     expect(route("/acme/web/work/12/opengraph-image")).toBe("/$owner/$repo/work/$number/opengraph-image");
+    expect(route("/opengraph-image/acme")).toBe("/opengraph-image/$owner");
   });
 
   it("gives a bot's profile its own page, ahead of a repo of the same name", () => {

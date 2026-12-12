@@ -518,28 +518,104 @@ const FLOWS = (() => {
 // what a change's code reaches"): V8's precise coverage, taken since the flow began at each of its
 // checkpoints, of the scripts from the preview's own origin that ran, each counted whole by the
 // files its source map names. A map is fetched only from that origin (or read from a data: URL),
-// bounded, and read as JSON for its `sources` alone: never run, its contents never kept. A script
-// with no map it can read is said by its path (`unmapped`). Written to $OUT.coverage.json as
-// {<flow>: {sources, unmapped, whole}}; `whole` is false where any of it couldn't be read.
+// bounded, and read as JSON for its `sources`, `sourcesContent` (only hashed) and `mappings`:
+// never run, its contents never kept. A script with no map it can read is said by its path
+// (`unmapped`). Where a map's mappings place a script's code and carry its files' contents, each
+// file's lines are said too: which hold code of functions that ran in the flow (or between flows,
+// counted as every flow's) and which only code that never did (`lines`, coverage.rs `Lines`).
+// Written to $OUT.coverage.json as {<flow>: {sources, unmapped, lines, whole}}; `whole` is false
+// where any of it couldn't be read.
 const COVERAGE = process.env.COVERAGE === "1" && PAGES_ONLY;
 const COV_URLS = 500;
 const COV_SOURCES = 4000;
 const MAP_BYTES = 16 << 20;
+const COV_FUNCTIONS = 200000;
+const COV_SEGMENTS = 2000000;
+const COV_LINES = 1 << 20;
+const LINES_BYTES = 256 << 10;
 const scriptMaps = new Map();
 const covered = Object.create(null);
 let covering = false;
+// A worker's code runs where the page's coverage can't see it, and what ran between flows is every
+// flow's: where either can't be read, no flow of the run says lines.
+let linesOff = false;
+// Each script's line starts (UTF-16 offsets), by URL, while every load of it is the same text (by
+// V8's hash); null: not one roll can place (too long, lines a map may count otherwise, changed).
+const lineStarts = new Map();
+const scriptHash = new Map();
+// The scripts' ran ranges since the last take, by flow ("" between flows: every flow's).
+const ranAt = Object.create(null);
 listeners.add((m) => {
   if (m.method !== "Debugger.scriptParsed" || !covering) return;
   const p = m.params || {};
-  if (typeof p.url === "string" && p.url && scriptMaps.size < 5000 && !scriptMaps.has(p.url)) scriptMaps.set(p.url, typeof p.sourceMapURL === "string" ? p.sourceMapURL : "");
+  if (typeof p.url !== "string" || !p.url) return;
+  if (scriptMaps.size < 5000 && !scriptMaps.has(p.url)) scriptMaps.set(p.url, typeof p.sourceMapURL === "string" ? p.sourceMapURL : "");
+  if (scriptHash.has(p.url) && scriptHash.get(p.url) !== p.hash) lineStarts.set(p.url, null);
+  else if (scriptHash.size < 5000) scriptHash.set(p.url, p.hash);
 });
+listeners.add((m) => {
+  const t = m.params?.targetInfo;
+  if ((m.method === "Target.attachedToTarget" || m.method === "Target.targetCreated") && /worker/.test(t?.type || "")) linesOff = true;
+});
+// The ranges of a script's functions that ran (innermost count over 0), merged, or null: all of it.
+const ranRanges = (functions) => {
+  const rs = [];
+  for (const f of functions) {
+    for (const r of Array.isArray(f?.ranges) ? f.ranges : []) {
+      if (Number.isInteger(r?.startOffset) && Number.isInteger(r?.endOffset) && r.endOffset > r.startOffset) rs.push([r.startOffset, r.endOffset, r.count > 0]);
+    }
+    if (rs.length > COV_FUNCTIONS) return null;
+  }
+  rs.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const out = [];
+  const add = (from, to) => {
+    if (to <= from) return;
+    const last = out[out.length - 1];
+    if (last && last[1] >= from) last[1] = Math.max(last[1], to);
+    else out.push([from, to]);
+  };
+  const stack = [];
+  let at = 0;
+  const close = (until) => {
+    while (stack.length && stack[stack.length - 1][1] <= until) {
+      const top = stack.pop();
+      if (top[2]) add(at, top[1]);
+      at = Math.max(at, top[1]);
+    }
+  };
+  for (const r of rs) {
+    close(r[0]);
+    const top = stack[stack.length - 1];
+    // Ranges nest; one that doesn't says nothing roll can place.
+    if (top && r[1] > top[1]) return null;
+    if (top?.[2]) add(at, r[0]);
+    at = r[0];
+    stack.push(r);
+  }
+  close(Infinity);
+  return out;
+};
+// A script's line starts from its text, or null where a map may count its lines otherwise.
+const startsOf = async (sessionId, scriptId) => {
+  const r = await Promise.race([send("Debugger.getScriptSource", { scriptId }, sessionId).catch(() => null), sleep(5000).then(() => null)]);
+  const text = r?.scriptSource;
+  if (typeof text !== "string" || text.length > MAP_BYTES || /[\r\u2028\u2029]/.test(text)) return null;
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  return Int32Array.from(starts);
+};
 // The scripts that ran since the last take (the flow's when `flow` names one), added to its own.
 const takeCoverage = async (sessionId, flow) => {
   if (!covering) return;
   const c = flow ? covered[flow] : null;
   const r = await Promise.race([send("Profiler.takePreciseCoverage", {}, sessionId).catch(() => null), sleep(5000).then(() => null)]);
-  if (!c) return;
-  if (!r || !Array.isArray(r.result)) return void (c.whole = false);
+  if (flow && !c) return;
+  if (!r || !Array.isArray(r.result)) {
+    if (c) c.whole = false;
+    else linesOff = true;
+    return;
+  }
+  const at = (ranAt[flow || ""] ??= new Map());
   for (const s of r.result) {
     if (typeof s.url !== "string" || !Array.isArray(s.functions) || !s.functions.some((f) => f?.ranges?.[0]?.count > 0)) continue;
     let u;
@@ -549,28 +625,97 @@ const takeCoverage = async (sessionId, flow) => {
       continue;
     }
     if (u.origin !== ORIGIN || u.pathname.startsWith("/__roll/")) continue;
-    if (c.urls.size >= COV_URLS && !c.urls.has(s.url)) c.whole = false;
-    else c.urls.add(s.url);
+    if (c) {
+      if (c.urls.size >= COV_URLS && !c.urls.has(s.url)) c.whole = false;
+      else c.urls.add(s.url);
+    }
+    if (!lineStarts.has(s.url) && lineStarts.size < COV_URLS * 2) lineStarts.set(s.url, await startsOf(sessionId, s.scriptId));
+    const ran = ranRanges(s.functions);
+    const was = at.get(s.url);
+    at.set(s.url, ran === null || was === null ? null : [...(was || []), ...ran]);
   }
 };
-// A source map's `sources` (with its `sourceRoot`, an index map's sections' too), or null.
-const mapSources = (text) => {
-  const out = [];
-  const add = (m) => {
-    if (!m || typeof m !== "object" || !Array.isArray(m.sources)) return false;
-    const root = typeof m.sourceRoot === "string" ? m.sourceRoot.replace(/\/?$/, m.sourceRoot ? "/" : "") : "";
-    for (const s of m.sources) if (typeof s === "string") out.push(root + s);
-    return true;
-  };
+// A source map's `sources` (with its `sourceRoot`), each one's content's digest (or null), and its
+// segments decoded (an index map's sections' too, at their offsets), or null.
+const B64 = new Int8Array(128).fill(-1);
+[..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"].forEach((ch, i) => (B64[ch.charCodeAt(0)] = i));
+const digestOf = (text) => require("node:crypto").createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+// Segments as [generated line, generated column, source index, original line] each, in four
+// arrays; false where the mappings aren't ones roll can read whole.
+const decodeMappings = (str, line0, col0, src0, seg) => {
+  if (typeof str !== "string") return false;
+  let line = 0, col = 0, src = 0, oline = 0, ocol = 0;
+  const f = [0, 0, 0, 0, 0];
+  for (let i = 0; i < str.length; ) {
+    const ch = str.charCodeAt(i);
+    if (ch === 59) {
+      line++;
+      col = 0;
+      i++;
+      continue;
+    }
+    if (ch === 44) {
+      i++;
+      continue;
+    }
+    let k = 0;
+    while (i < str.length && str.charCodeAt(i) !== 44 && str.charCodeAt(i) !== 59) {
+      if (k === 5) return false;
+      let v = 0, shift = 0, d;
+      do {
+        if (i >= str.length || shift > 30) return false;
+        const c = str.charCodeAt(i++);
+        d = c < 128 ? B64[c] : -1;
+        if (d < 0) return false;
+        v += (d & 31) * 2 ** shift;
+        shift += 5;
+      } while (d & 32);
+      f[k++] = v % 2 ? -(v - 1) / 2 : v / 2;
+    }
+    if (k !== 1 && k !== 4 && k !== 5) return false;
+    col += f[0];
+    if (k === 1) continue;
+    src += f[1];
+    oline += f[2];
+    ocol += f[3];
+    if (col < 0 || src < 0 || oline < 0 || ocol < 0) return false;
+    if (seg.n >= COV_SEGMENTS) return false;
+    seg.line[seg.n] = line0 + line;
+    seg.col[seg.n] = line === 0 ? col0 + col : col;
+    seg.src[seg.n] = src0 + src;
+    seg.oline[seg.n] = oline;
+    seg.n++;
+  }
+  return true;
+};
+const readMapJson = (text) => {
   let map;
   try {
     map = JSON.parse(text.replace(/^\)\]\}'[^\n]*\n/, ""));
   } catch {
     return null;
   }
+  const out = { sources: [], digests: [], seg: { n: 0, line: new Int32Array(COV_SEGMENTS), col: new Int32Array(COV_SEGMENTS), src: new Int32Array(COV_SEGMENTS), oline: new Int32Array(COV_SEGMENTS) }, placed: true };
+  const add = (m, line0, col0) => {
+    if (!m || typeof m !== "object" || !Array.isArray(m.sources)) return false;
+    const root = typeof m.sourceRoot === "string" ? m.sourceRoot.replace(/\/?$/, m.sourceRoot ? "/" : "") : "";
+    const src0 = out.sources.length;
+    for (const [i, s] of m.sources.entries()) {
+      out.sources.push(typeof s === "string" ? root + s : "");
+      const content = Array.isArray(m.sourcesContent) ? m.sourcesContent[i] : null;
+      out.digests.push(typeof content === "string" ? digestOf(content) : null);
+    }
+    if (out.placed && !decodeMappings(m.mappings, line0, col0, src0, out.seg)) out.placed = false;
+    return true;
+  };
   if (Array.isArray(map?.sections)) {
-    if (!map.sections.every((s) => add(s?.map))) return null;
-  } else if (!add(map)) return null;
+    for (const s of map.sections) {
+      const line0 = s?.offset?.line, col0 = s?.offset?.column;
+      if (!Number.isInteger(line0) || !Number.isInteger(col0) || line0 < 0 || col0 < 0 || !add(s?.map, line0, col0)) return null;
+    }
+  } else if (!add(map, 0, 0)) return null;
+  if (!out.placed) out.seg = null;
+  else for (const k of ["line", "col", "src", "oline"]) out.seg[k] = out.seg[k].slice(0, out.seg.n);
   return out;
 };
 const readMap = async (href) => {
@@ -579,7 +724,7 @@ const readMap = async (href) => {
     if (at < 0 || href.length > MAP_BYTES * 2) return null;
     const body = href.slice(at + 1);
     try {
-      return mapSources(/;base64$/i.test(href.slice(0, at)) ? Buffer.from(body, "base64").toString("utf8") : decodeURIComponent(body));
+      return readMapJson(/;base64$/i.test(href.slice(0, at)) ? Buffer.from(body, "base64").toString("utf8") : decodeURIComponent(body));
     } catch {
       return null;
     }
@@ -609,18 +754,54 @@ const readMap = async (href) => {
       }
       parts.push(value);
     }
-    return mapSources(Buffer.concat(parts).toString("utf8"));
+    return readMapJson(Buffer.concat(parts).toString("utf8"));
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
 };
+// A script's segments' generated offsets (by its line starts), sorted, or null where one is past
+// the script's text (the map isn't this script's).
+const offsetsOf = (seg, starts) => {
+  const order = new Int32Array(seg.n);
+  const off = new Float64Array(seg.n);
+  let sorted = true;
+  for (let i = 0; i < seg.n; i++) {
+    if (seg.line[i] >= starts.length) return null;
+    off[i] = starts[seg.line[i]] + seg.col[i];
+    order[i] = i;
+    if (i && off[i] < off[i - 1]) sorted = false;
+  }
+  if (!sorted) order.sort((a, b) => off[a] - off[b]);
+  return { order, off };
+};
+// Every line state of a file as said: runs of a count and a state, `.` past the last.
+const runsOf = (states) => {
+  let out = "";
+  let last = states.length;
+  while (last > 0 && !states[last - 1]) last--;
+  for (let i = 0; i < last; ) {
+    let j = i;
+    while (j < last && states[j] === states[i]) j++;
+    out += j - i + ".mr"[states[i]];
+    i = j;
+  }
+  return out;
+};
 // Every flow's scripts mapped (20 s for all their maps, 8 at once), to $OUT.coverage.json.
 const writeCoverage = async () => {
   if (!covering) return;
+  const shared = ranAt[""] || new Map();
+  // What ran between flows is every flow's.
+  for (const c of Object.values(covered)) {
+    for (const url of shared.keys()) {
+      if (c.urls.size < COV_URLS || c.urls.has(url)) c.urls.add(url);
+      else c.whole = false;
+    }
+  }
   const urls = [...new Set(Object.values(covered).flatMap((c) => [...c.urls]))];
-  const sources = new Map();
+  const maps = new Map();
   const until = Date.now() + 20000;
   const queue = [...urls];
   const worker = async () => {
@@ -631,23 +812,79 @@ const writeCoverage = async () => {
       try {
         href = ref ? new URL(ref, url).href : /\.[cm]?js$/.test(new URL(url).pathname) ? url.replace(/[?#].*$/, "") + ".map" : null;
       } catch {}
-      sources.set(url, href ? await Promise.race([readMap(href), sleep(Math.max(0, until - Date.now())).then(() => undefined)]) : null);
+      maps.set(url, href ? await Promise.race([readMap(href), sleep(Math.max(0, until - Date.now())).then(() => undefined)]) : null);
     }
   };
   await Promise.all(Array.from({ length: 8 }, worker));
+  // Each script's segments in generated order, where the map places them in this very text.
+  const placed = new Map();
+  for (const [url, m] of maps) {
+    const starts = lineStarts.get(url);
+    if (m && m.seg && starts) placed.set(url, offsetsOf(m.seg, starts));
+  }
   const out = {};
   for (const [flow, c] of Object.entries(covered)) {
     const files = new Set();
     const unmapped = new Set();
     let whole = c.whole;
+    // Each file's line states (0 `.`, 1 `m`, 2 `r`) and digest, as every script naming it says.
+    const lines = new Map();
+    const loose = new Set();
+    const ran = ranAt[flow] || new Map();
     for (const url of c.urls) {
-      const s = sources.get(url);
-      if (s === undefined) whole = false;
-      else if (s === null) unmapped.add(new URL(url).pathname.slice(0, 200));
-      else for (const f of s) files.add(f.slice(0, 601));
+      const m = maps.get(url);
+      if (m === undefined) whole = false;
+      else if (m === null) unmapped.add(new URL(url).pathname.slice(0, 200));
+      else for (const f of m.sources) if (f) files.add(f.slice(0, 601));
+      if (!m || linesOff) continue;
+      const p = placed.get(url);
+      const own = ran.get(url), all = shared.get(url);
+      if (!p || own === null || all === null) {
+        for (const f of m.sources) loose.add(f);
+        continue;
+      }
+      const ranges = [...(own || []), ...(all || [])].sort((a, b) => a[0] - b[0]);
+      let k = 0;
+      for (let i = 0; i < p.order.length; i++) {
+        const s = p.order[i];
+        const at = p.off[s];
+        while (k < ranges.length && ranges[k][1] <= at) k++;
+        const name = m.sources[m.seg.src[s]];
+        if (!name) continue;
+        const digest = m.digests[m.seg.src[s]];
+        const line = m.seg.oline[s];
+        if (!digest || line >= COV_LINES) {
+          loose.add(name);
+          continue;
+        }
+        let l = lines.get(name);
+        if (!l) lines.set(name, (l = { digest, states: [] }));
+        else if (l.digest !== digest) loose.add(name);
+        // Ranges are merged: one starting at or before `at` that ends past it holds it.
+        const state = k < ranges.length && ranges[k][0] <= at ? 2 : 1;
+        if ((l.states[line] || 0) < state) l.states[line] = state;
+      }
+      // A file the map names with no code placed in this script is said by its other scripts.
     }
     if (files.size > COV_SOURCES) whole = false;
-    out[flow] = whole ? { sources: [...files], unmapped: [...unmapped].slice(0, 20), whole } : { sources: [], unmapped: [], whole };
+    const said = {};
+    let bytes = 0;
+    for (const [name, l] of lines) {
+      if (loose.has(name)) continue;
+      const states = Array.from(l.states, (x) => x || 0);
+      const s = l.digest + ":" + runsOf(states);
+      bytes += name.length + s.length;
+      said[name.slice(0, 601)] = s;
+    }
+    out[flow] = whole ? { sources: [...files], unmapped: [...unmapped].slice(0, 20), lines: bytes <= LINES_BYTES ? said : {}, whole } : { sources: [], unmapped: [], whole };
+  }
+  // Within the run's line: past it, the flows with the most lines say none.
+  const room = 3.5 * (1 << 20);
+  let size = JSON.stringify(out).length;
+  for (const flow of Object.keys(out).sort((a, b) => JSON.stringify(out[b].lines || {}).length - JSON.stringify(out[a].lines || {}).length)) {
+    if (size <= room) break;
+    size -= JSON.stringify(out[flow].lines || {}).length - 2;
+    out[flow].lines = {};
   }
   fs.writeFileSync(process.env.OUT + ".coverage.json", JSON.stringify(out));
 };
@@ -1160,6 +1397,10 @@ const tryIt = async (sessionId) => {
     } catch {
       covering = false;
     }
+    // Workers (dedicated, shared, service) only to know there were any.
+    const kinds = [{ type: "worker" }, { type: "shared_worker" }, { type: "service_worker" }];
+    await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: kinds }, sessionId).catch(() => (linesOff = true));
+    await send("Target.setDiscoverTargets", { discover: true, filter: kinds }).catch(() => (linesOff = true));
   }
   mainFrame = (await send("Page.getFrameTree", {}, sessionId)).frameTree.frame.id;
   // In the checks' world, made with each document before its first script.
@@ -1268,7 +1509,7 @@ const tryIt = async (sessionId) => {
     if (flow && !goesOn) {
       live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
       authAsked = false;
-      // What ran before it isn't its.
+      // What ran before it isn't its alone: its lines count it as every flow's.
       await takeCoverage(sessionId, null);
       if (covering) covered[flowAt[1]] = { urls: new Set(), whole: true };
     }

@@ -74,6 +74,24 @@ pub const LOG_NAVS: usize = 50;
 pub const LOG_REQUESTS: usize = crate::runtime::REQUESTS_KEPT;
 pub const LOG_BYTES: usize = 48 << 10;
 pub const SLOW_MS: u64 = 1000;
+/// The requests the page's browser timed (docs/previews.md, "Its visitor's requests, as a
+/// waterfall": Resource Timing, every host's), the page's word: the most a recording keeps (the
+/// newest), the most bytes of them, the longest one (ms; longer is said as this), and the largest
+/// transfer size believed (bytes; larger is said as none). Past the count or the bytes the oldest
+/// go, and the recording says how many went ([`Recording::res_dropped`]).
+pub const LOG_RESOURCES: usize = 300;
+pub const RESOURCE_BYTES: usize = 64 << 10;
+const RESOURCE_MS_MAX: u64 = 10 * 60_000;
+const RESOURCE_SIZE_MAX: u64 = 1 << 40;
+/// The longest origin of another host's request kept (`https://` and a whole host name and port).
+const ORIGIN_MAX: usize = 280;
+/// How far apart (ms) a request the browser timed and roll's proxy line of it may be and still be
+/// one request: the proxy's times are placed on the recording's clock from when its upload came
+/// ([`session_log`]), which the upload's own trip puts a little out.
+pub const JOIN_SLACK_MS: u64 = 500;
+/// What made a request, as the browser says it (`initiatorType`, or `navigation`): anything else
+/// is `other`.
+const RESOURCE_KINDS: [&str; 15] = ["navigation", "fetch", "xmlhttprequest", "beacon", "script", "link", "css", "img", "image", "iframe", "frame", "video", "audio", "track", "other"];
 /// What a kept session's summary says a person did (its `did`, [`LogSummary`]): at most this many
 /// distinct selectors clicked, pages visited and statuses answered (past it, the half done first
 /// and the half done last), and request paths for search.
@@ -118,12 +136,27 @@ pub struct Recording {
     /// [`session_log`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<String>,
-    /// The fonts its `@font-face` rules load from the preview's own hosts (its page's origin and
-    /// its other services'), listed and served as its pictures are
-    /// (`GET …/notes/{note}/recording/fonts/{n}`), [`assets::MAX_FONTS`] at most.
+    /// The largest size each of its `pictures` was shown at, in CSS pixels (`[w, h]`, by place):
+    /// an `<img>`'s box as the recorder measured it (`data-roll-box`), else the largest viewport
+    /// it has (a CSS background's, a `<source>`'s), each way within [`assets::SHOWN_MAX`]. roll's
+    /// own, made with the list: what a photo past [`assets::PICTURE_MAX`] is shrunk to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shown: Vec<[u32; 2]>,
+    /// The fonts its `@font-face` rules load by URL: from the preview's own hosts (its page's
+    /// origin and its other services'), and another site's by `https:` (one past the recorder's
+    /// `data:` budget, or one the visitor's browser couldn't read), listed and served as its
+    /// pictures are (`GET …/notes/{note}/recording/fonts/{n}`), [`assets::MAX_FONTS`] at most.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fonts: Vec<String>,
+    /// How many of the requests its browser timed weren't kept: the recorder's caps (the oldest of
+    /// a segment's past its 150 or 32 KiB) and roll's ([`LOG_RESOURCES`], [`RESOURCE_BYTES`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    res_dropped: u32,
 }
+
+/// A request's phases as its browser timed them, each `[from, ms]` after its start: redirect,
+/// DNS, connect, TLS, request to first byte, download (a phase it didn't have is `[0, 0]`).
+type Phases = [[u64; 2]; 6];
 
 /// The keys a recording names for a flow to press (`{k: "key"}`).
 pub const FLOW_KEYS: [&str; 3] = ["Enter", "Escape", "Tab"];
@@ -161,6 +194,8 @@ pub struct Assets {
     #[serde(default)]
     pub pictures: Vec<String>,
     #[serde(default)]
+    pub shown: Vec<[u32; 2]>,
+    #[serde(default)]
     pub fonts: Vec<String>,
 }
 
@@ -172,6 +207,12 @@ impl Assets {
             assets::Kind::Font => self.fonts.get(n),
         }
         .map(String::as_str)
+    }
+
+    /// The largest CSS size the `n`th picture was shown at (`None`: a recording kept before roll
+    /// said), within [`assets::SHOWN_MAX`] each way whatever the recording says.
+    pub fn shown(&self, n: usize) -> Option<(u32, u32)> {
+        self.shown.get(n).map(|[w, h]| ((*w).clamp(1, assets::SHOWN_MAX), (*h).clamp(1, assets::SHOWN_MAX)))
     }
 }
 
@@ -229,8 +270,41 @@ enum Event {
     /// The page's address changed to `path` (never its query), or a segment started on it.
     Nav { t: u64, path: String },
     /// A request of the visitor's that roll's proxy answered (`t`: when it was sent): roll's own
-    /// word, added as a session is kept ([`session_log`]). One a page sends is dropped.
-    Req { t: u64, method: String, path: String, status: u16, ms: u64 },
+    /// word, added as a session is kept ([`session_log`]). One a page sends is dropped. Where the
+    /// browser timed it too, its `t` and `ms` are the browser's, with what the browser said of it
+    /// (`i`, `z`, `p`: a [`Event::Res`]'s), so it shows once.
+    Req {
+        t: u64,
+        method: String,
+        path: String,
+        status: u16,
+        ms: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        i: String,
+        #[serde(default, skip_serializing_if = "is_zero64")]
+        z: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p: Option<Phases>,
+    },
+    /// A request the page made as its browser timed it (Resource Timing): `t` when it started and
+    /// `ms` how long it took, on the recording's clock; `u` its own origin's path, or another
+    /// host's origin and path (never a query); `i` what made it ([`RESOURCE_KINDS`]); `s` its
+    /// status and `z` its transfer size, where the browser said; `p` its phases where the browser
+    /// gave them (another host's without `Timing-Allow-Origin` has none). The page's word, cleaned
+    /// ([`clean`]), masked and joined to roll's line of it where there is one ([`session_log`]).
+    Res {
+        t: u64,
+        ms: u64,
+        u: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        i: String,
+        #[serde(default, skip_serializing_if = "is_zero16")]
+        s: u16,
+        #[serde(default, skip_serializing_if = "is_zero64")]
+        z: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p: Option<Phases>,
+    },
 }
 
 /// An element (`n`, with its attributes) or a text node (`x`), under `p` (0: the document).
@@ -259,6 +333,14 @@ struct Node {
 }
 
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero16(n: &u16) -> bool {
+    *n == 0
+}
+
+fn is_zero64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -511,7 +593,13 @@ struct Listed {
     origin: String,
     base: Option<url::Url>,
     list: Vec<String>,
-    /// The preview's origins (the page's first): where a font is listed from.
+    /// The largest box each of `list` was shown in (an `<img>`'s), by place: `None` until one
+    /// was measured.
+    boxes: Vec<Option<(u32, u32)>>,
+    /// The largest viewport the recording had: the size of a picture with no box of its own.
+    viewport: (u32, u32),
+    /// The preview's origins (the page's first): where a font is listed from by any URL (another
+    /// site's only by `https:`).
     hosts: Vec<String>,
     fonts: Vec<String>,
 }
@@ -527,28 +615,46 @@ impl Listed {
                 hosts.push(h.clone());
             }
         }
-        Listed { origin, base, list: Vec::new(), hosts, fonts: Vec::new() }
+        Listed { origin, base, list: Vec::new(), boxes: Vec::new(), viewport: (0, 0), hosts, fonts: Vec::new() }
     }
 
-    /// A font a kept `@font-face` loads (made whole already, on one of the preview's hosts).
+    /// A font a kept `@font-face` loads (made whole already): on one of the preview's hosts, or
+    /// another site's by `https:`.
     fn font(&mut self, url: &str) {
-        let on_host = url::Url::parse(url).is_ok_and(|u| self.hosts.contains(&u.origin().ascii_serialization()));
-        if on_host && self.fonts.len() < assets::MAX_FONTS && !self.fonts.iter().any(|f| f == url) {
+        let kept = url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" || self.hosts.contains(&u.origin().ascii_serialization()));
+        if kept && self.fonts.len() < assets::MAX_FONTS && !self.fonts.iter().any(|f| f == url) {
             self.fonts.push(url.to_string());
         }
     }
 
-    fn add(&mut self, raw: &str) {
+    /// A picture shown, in a box of `shown` CSS pixels when the recorder measured one.
+    fn add(&mut self, raw: &str, shown: Option<(u32, u32)>) {
         let Some(base) = &self.base else { return };
         let Ok(mut u) = base.join(raw.trim()) else { return };
         u.set_fragment(None);
-        if self.list.len() >= MAX_PICTURES || !matches!(u.scheme(), "http" | "https") || u.origin().ascii_serialization() != self.origin || !picture_path_ok(&u[url::Position::BeforePath..]) {
+        if !matches!(u.scheme(), "http" | "https") || u.origin().ascii_serialization() != self.origin || !picture_path_ok(&u[url::Position::BeforePath..]) {
             return;
         }
         let u = String::from(u);
-        if u.len() <= PICTURE_URL_MAX && !self.list.contains(&u) {
-            self.list.push(u);
+        let at = match self.list.iter().position(|l| *l == u) {
+            Some(at) => at,
+            None if u.len() <= PICTURE_URL_MAX && self.list.len() < MAX_PICTURES => {
+                self.list.push(u);
+                self.boxes.push(None);
+                self.list.len() - 1
+            }
+            None => return,
+        };
+        if let Some((w, h)) = shown {
+            let b = self.boxes[at].get_or_insert((0, 0));
+            *b = (b.0.max(w.min(assets::SHOWN_MAX)), b.1.max(h.min(assets::SHOWN_MAX)));
         }
+    }
+
+    /// The largest size each listed picture was shown at: its own box, else the viewport's.
+    fn shown(&self) -> Vec<[u32; 2]> {
+        let v = (self.viewport.0.clamp(1, assets::SHOWN_MAX), self.viewport.1.clamp(1, assets::SHOWN_MAX));
+        self.boxes.iter().map(|b| b.map_or([v.0, v.1], |(w, h)| [w.max(1), h.max(1)])).collect()
     }
 
     /// An element's attributes as kept: the one picture it shows (`srcset`'s candidate nearest
@@ -561,12 +667,16 @@ impl Listed {
         if !of.picture {
             return;
         }
-        let width = a.get("data-roll-box").and_then(|b| b.split('x').next()?.parse::<u32>().ok());
+        let shown = a.get("data-roll-box").and_then(|b| {
+            let (w, h) = b.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        });
+        let width = shown.map(|(w, _)| w);
         let set = a.get("srcset").map(|s| candidates(s)).unwrap_or_default();
         let sized = width.and_then(|w| set.iter().filter_map(|(u, d)| Some((*u, d.strip_suffix('w')?.parse::<u32>().ok()?))).filter(|(_, d)| *d >= w).min_by_key(|(_, d)| *d).map(|(u, _)| u));
         let src = a.get("src").or_else(|| a.get("href")).or_else(|| a.get("xlink:href")).map(String::as_str);
         if let Some(u) = sized.or(src).or(set.last().map(|(u, _)| *u)) {
-            self.add(u);
+            self.add(u, shown);
         }
     }
 
@@ -574,10 +684,10 @@ impl Listed {
     fn changed(&mut self, of: &Known, name: &str, value: &str) {
         match name.to_ascii_lowercase().as_str() {
             "style" => self.css(value),
-            "src" | "href" | "xlink:href" if of.picture => self.add(value),
+            "src" | "href" | "xlink:href" if of.picture => self.add(value, None),
             "srcset" if of.picture => {
                 if let Some((u, _)) = candidates(value).last() {
-                    self.add(u);
+                    self.add(u, None);
                 }
             }
             _ => {}
@@ -591,7 +701,7 @@ impl Listed {
             if u.contains(['"', '\\']) {
                 continue;
             }
-            if font { self.font(&u) } else { self.add(&u) }
+            if font { self.font(&u) } else { self.add(&u, None) }
         }
     }
 }
@@ -645,9 +755,11 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
         if seen > MAX_NODES { Err(format!("a recording names {MAX_NODES} nodes at most")) } else { Ok(()) }
     };
     let mut keep = vec![true; rec.events.len()];
+    let at = rec.at;
     for (e, keep) in rec.events.iter_mut().zip(keep.iter_mut()) {
         match e {
-            Event::Snap { nodes, .. } => {
+            Event::Snap { nodes, w, h, .. } => {
+                listed.viewport = (listed.viewport.0.max(*w), listed.viewport.1.max(*h));
                 count(nodes.len())?;
                 known.clear();
                 kept = Kept::default();
@@ -744,15 +856,49 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
             Event::Nav { path, .. } => *path = page_path(path),
             // Only roll says what its proxy answered.
             Event::Req { .. } => *keep = false,
-            Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
+            // What the browser timed, as a kept recording may say it: a request made by the
+            // moment, its URL reduced, its numbers within reason, its phases inside it.
+            Event::Res { t, ms, u, i, s, z, p } => {
+                *ms = (*ms).min(RESOURCE_MS_MAX);
+                if !RESOURCE_KINDS.contains(&i.as_str()) {
+                    *i = "other".into();
+                }
+                if !(100..=599).contains(s) {
+                    *s = 0;
+                }
+                if *z > RESOURCE_SIZE_MAX {
+                    *z = 0;
+                }
+                *p = p.and_then(|p| phases(p, *ms));
+                match resource_url(u, origin) {
+                    Some(c) if *t <= at => *u = c,
+                    _ => *keep = false,
+                }
+            }
+            Event::Size { w, h, .. } => listed.viewport = (listed.viewport.0.max(*w), listed.viewport.1.max(*h)),
+            Event::Scroll { .. } | Event::Move { .. } => {}
         }
     }
     // The last so many of each kind of line: the earliest go.
     keep_last(&rec.events, &mut keep, LOG_ERRORS, |e| matches!(e, Event::Error { .. }));
     keep_last(&rec.events, &mut keep, LOG_CONSOLE, |e| matches!(e, Event::Console { .. }));
     keep_last(&rec.events, &mut keep, LOG_NAVS, |e| matches!(e, Event::Nav { .. }));
+    // The newest requests the browser timed, within their count and bytes; the rest counted.
+    let timed = |e: &Event| matches!(e, Event::Res { .. });
+    let before = keep.iter().zip(&rec.events).filter(|(k, e)| **k && timed(e)).count();
+    keep_last(&rec.events, &mut keep, LOG_RESOURCES, timed);
+    let mut bytes = 0usize;
+    for (e, k) in rec.events.iter().zip(keep.iter_mut()).rev() {
+        if *k && timed(e) {
+            bytes += serde_json::to_string(e).map_or(usize::MAX, |s| s.len() + 1);
+            *k = bytes <= RESOURCE_BYTES;
+        }
+    }
+    let after = keep.iter().zip(&rec.events).filter(|(k, e)| **k && timed(e)).count();
+    rec.res_dropped = rec.res_dropped.min(1_000_000).saturating_add((before - after) as u32);
     let mut keep = keep.into_iter();
     rec.events.retain(|_| keep.next().unwrap_or(false));
+    rec.shown = listed.shown();
     rec.pictures = listed.list;
     rec.fonts = listed.fonts;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
@@ -774,6 +920,35 @@ fn keep_last(events: &[Event], keep: &mut [bool], most: usize, of: impl Fn(&Even
 /// 300 characters at most, from `/`.
 fn page_path(path: &str) -> String {
     format!("/{}", path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect()
+}
+
+/// A request's URL as a recording keeps it: its page's own origin's as its path ([`page_path`]),
+/// another host's as its origin (parsed: an `http:` or `https:` host, its name in ASCII, no user or
+/// password) and path; never a query or a fragment. `None` for anything else.
+fn resource_url(u: &str, origin: Option<&str>) -> Option<String> {
+    if u.starts_with('/') && !u.starts_with("//") {
+        return Some(page_path(u));
+    }
+    let url = url::Url::parse(u).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    let of = url.origin().ascii_serialization();
+    if of.len() > ORIGIN_MAX {
+        return None;
+    }
+    let own = origin.and_then(|o| url::Url::parse(o).ok()).is_some_and(|o| o.origin().ascii_serialization() == of);
+    Some(if own { page_path(url.path()) } else { format!("{of}{}", page_path(url.path())) })
+}
+
+/// A request's phases inside its `ms`: each starts within it and ends by its end; none at all
+/// when the browser gave none (every one `[0, 0]`).
+fn phases(p: Phases, ms: u64) -> Option<Phases> {
+    let p = p.map(|[from, len]| {
+        let from = from.min(ms);
+        [from, len.min(ms - from)]
+    });
+    p.iter().any(|[from, len]| *from > 0 || *len > 0).then_some(p)
 }
 
 /// The most of a page's error or console line a cleaned recording keeps (the recorder's
@@ -799,7 +974,8 @@ fn masked_line(m: &str, masks: &[String]) -> String {
 /// its masks.
 pub fn for_note(json: &str, masks: Option<&[String]>) -> String {
     let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
-    rec.events.retain(|e| !matches!(e, Event::Console { .. }));
+    rec.events.retain(|e| !matches!(e, Event::Console { .. } | Event::Res { .. }));
+    rec.res_dropped = 0;
     let Some(masks) = masks else {
         rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Nav { .. }));
         return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
@@ -853,13 +1029,14 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
     let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
     let first = rec.events.first().map_or(rec.at, |e| e.t());
     let Some(masks) = masks else {
-        rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Console { .. } | Event::Nav { .. }));
+        rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Console { .. } | Event::Nav { .. } | Event::Res { .. }));
         return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
     };
     for e in &mut rec.events {
         match e {
             Event::Error { m, .. } | Event::Console { m, .. } => *m = masked_line(m, masks),
             Event::Nav { path, .. } => *path = page_path(&code_control::ci::mask(path, masks)),
+            Event::Res { u, .. } => *u = masked_url(u, masks),
             _ => {}
         }
     }
@@ -872,7 +1049,7 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
         }
         let sent = l.at - l.ms as i64;
         let Some(t) = u64::try_from(rec.at as i64 - (received - sent)).ok().filter(|t| (first..=rec.at).contains(t)) else { continue };
-        let e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms };
+        let e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms, i: String::new(), z: 0, p: None };
         let n = serde_json::to_string(&e).map_or(usize::MAX, |s| s.len() + 1);
         if n > budget {
             break;
@@ -880,6 +1057,24 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
         budget -= n;
         added.push(e);
     }
+    // The browser's own timing of each of roll's lines, so a request shows once; the rest (other
+    // hosts', and its own roll has no line of) beside them.
+    let (timed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut rec.events).into_iter().partition(|e| matches!(e, Event::Res { .. }));
+    rec.events = rest;
+    let mut joined = vec![false; added.len()];
+    let mut apart = Vec::new();
+    for r in timed {
+        match join(&r, &added, &joined) {
+            Some(n) => {
+                joined[n] = true;
+                if let (Event::Res { t, ms, i, z, p, .. }, Event::Req { t: rt, ms: rms, i: ri, z: rz, p: rp, .. }) = (r, &mut added[n]) {
+                    (*rt, *rms, *ri, *rz, *rp) = (t, ms, i, z, p);
+                }
+            }
+            None => apart.push(r),
+        }
+    }
+    added.extend(apart);
     // In time with the rest, after what happened at the same moment.
     added.sort_by_key(Event::t);
     let mut events = Vec::with_capacity(rec.events.len() + added.len());
@@ -893,6 +1088,38 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
     events.extend(added);
     rec.events = events;
     serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
+}
+
+/// Which of roll's lines (`reqs`, none `joined` yet) a request the browser timed (`r`) is: one of
+/// its page's own origin's with the same path, a method it could have been made with (a
+/// `fetch`, an XHR or a beacon any; whatever else made it, a `GET`), and times overlapping (within
+/// [`JOIN_SLACK_MS`]); the nearest in time.
+fn join(r: &Event, reqs: &[Event], joined: &[bool]) -> Option<usize> {
+    let Event::Res { t, ms, u, i, .. } = r else { return None };
+    if !u.starts_with('/') {
+        return None;
+    }
+    let any = matches!(i.as_str(), "fetch" | "xmlhttprequest" | "beacon" | "other");
+    reqs.iter()
+        .enumerate()
+        .filter(|(n, _)| !joined[*n])
+        .filter_map(|(n, q)| match q {
+            Event::Req { t: qt, ms: qms, method, path, .. }
+                if page_path(path) == *u && (any || method == "GET") && *qt <= t + ms + JOIN_SLACK_MS && *t <= qt + qms + JOIN_SLACK_MS =>
+            {
+                Some((n, qt.abs_diff(*t)))
+            }
+            _ => None,
+        })
+        .min_by_key(|(_, d)| *d)
+        .map(|(n, _)| n)
+}
+
+/// A request's URL kept with the preview's values masked in it (`masks`), as a page's path is: its
+/// path, or another host's origin and its path.
+fn masked_url(u: &str, masks: &[String]) -> String {
+    let at = u.find("://").map_or(0, |s| u[s + 3..].find('/').map_or(u.len(), |n| s + 3 + n));
+    format!("{}{}", code_control::ci::mask(&u[..at], masks), page_path(&code_control::ci::mask(&u[at..], masks)))
 }
 
 /// A failed or slow request.
@@ -1078,7 +1305,7 @@ pub fn log_summary(json: &str) -> LogSummary {
 impl Event {
     fn t(&self) -> u64 {
         match self {
-            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Console { t, .. } | Event::Nav { t, .. } | Event::Req { t, .. } => *t,
+            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Console { t, .. } | Event::Nav { t, .. } | Event::Req { t, .. } | Event::Res { t, .. } => *t,
         }
     }
 }
@@ -1123,15 +1350,17 @@ pub fn unpack(packed: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts and `https:`
-    /// images, and nothing that loads another stylesheet, a font from anywhere, or runs; however
+    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts, `https:`
+    /// images and other sites' `https:` fonts (the player loads neither: roll serves what it
+    /// kept), and nothing that loads another stylesheet, an `http:` font, or runs; however
     /// it's spelled, in the snapshot, a mutation and a `style=` attribute.
     #[test]
     fn inlined_css_keeps_data_fonts_and_https_images_and_nothing_else() {
         let sheet = concat!(
             r#"@import url("https://evil.example/a.css"); @\69mport "/b.css"; @IM/**/PORT "/c.css";"#,
             r#"@font-face{font-family:Own;src:url("data:font/woff2;base64,d09GMgABAAAAAA") format("woff2")}"#,
-            r#"@font-face{font-family:Far;src:url(https://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Far;src:url(http://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Wide;src:url(https://fonts.example/wide.woff2) format("woff2")}"#,
             r#"@font-face{font-family:Odd;src:url(data:application/x-evil;base64,AAAA)}"#,
             r#".hero{background:url("https://cdn.example/hero.png") no-repeat}.dot{background:url(data:image/png;base64,iVBORw0KGgo=)}"#,
             r#".bad{background:u\72l(javascript:alert(1));width:EXPRESSION(alert(1));-moz-BINDING:url(https://cdn.example/x.xml#x);cursor:url(http://evil.example/c.cur),auto}"#,
@@ -1150,25 +1379,27 @@ mod tests {
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
-        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
+        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "url(\\\"https://fonts.example/wide.woff2\\\")", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
     }
 
     /// A replay's fonts from the preview's own hosts (its page's origin and its other services')
-    /// are kept by URL and listed for roll to keep; another host's is left out (`none`: its text
-    /// plays in a fallback font), as is one at roll's own path, and a page's own list is never
+    /// and from other sites by `https:` are kept by URL and listed for roll to keep; another
+    /// site's by `http:` is left out (`none`: its text plays in a fallback font), as is one at
+    /// roll's own path, and a page's own list is never
     /// what's kept. The lists survive what keeping does next (a note's masking, a session's
     /// timeline), which masks the lines too: until 2026-12-09 a recording that listed a picture
     /// didn't read back there (`pictures` was a field it refused), so its lines went unmasked.
     #[test]
-    fn a_replays_fonts_are_kept_only_from_the_previews_own_hosts() {
+    fn a_replays_fonts_are_listed_from_its_own_hosts_and_other_sites_by_https() {
         let (own, api) = ("http://web.pv.test", "http://api.pv.test");
         let css = format!(
             "@font-face{{font-family:A;src:url(\"{own}/a.woff2\") format(\"woff2\")}}@font-face{{font-family:B;src:url({api}/fonts/b.woff2),local(B)}}\
-             @font-face{{font-family:C;src:url(\"https://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}"
+             @font-face{{font-family:C;src:url(\"http://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}\
+             @font-face{{font-family:E;src:url(\"https://fonts.example/e.woff2\")}}"
         );
-        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/c.woff2"], "events": [
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/z.woff2"], "events": [
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
                 { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": css },
                 { "i": 5, "p": 1, "n": "body" }, { "i": 6, "p": 5, "n": "img", "a": { "src": "/hero.png" } },
@@ -1178,9 +1409,9 @@ mod tests {
         ] });
         let out = super::clean(rec.to_string().as_bytes(), Some(own), &[api.to_string()], false).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2")]), "{out}");
+        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2"), "https://fonts.example/e.woff2"]), "{out}");
         let style = v["events"][0]["nodes"][3]["x"].as_str().unwrap();
-        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("fonts.example") && !style.contains("__roll"), "{style}");
+        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("http://fonts.example") && !style.contains("__roll"), "{style}");
         let masks = ["sk_live_123".to_string()];
         let note: serde_json::Value = serde_json::from_str(&super::for_note(&out, Some(&masks))).unwrap();
         let session: serde_json::Value = serde_json::from_str(&super::session_log(&out, Some(&masks), &[], 0)).unwrap();
@@ -1473,5 +1704,77 @@ mod tests {
         assert!(log.console_lines.iter().all(|l| !l.contains("sk_live_42")) && log.console_lines.iter().filter(|l| l.starts_with("token")).count() == 1, "{:?}", log.console_lines);
         assert!(log.console_lines.iter().any(|l| l.starts_with(&format!("line {} ", super::LOG_CONSOLE - 3))) && !log.console_lines.iter().any(|l| l.starts_with("line 0 ")), "the oldest go first");
         assert!(super::log_summary(&super::session_log(&json, None, &[], 0)).console_lines.is_empty(), "none without its masks");
+    }
+
+    /// What a page's browser timed is untrusted: a kept recording has each request's URL reduced
+    /// (its own origin's to its path, another host's to its parsed origin and path, never a query,
+    /// a fragment or a password; no other scheme), its numbers within reason, its phases inside it
+    /// and none made up, the newest within the count, and says how many went; a kept session's
+    /// paths are masked with the preview's values.
+    #[test]
+    fn a_recordings_timed_requests_are_cleaned_and_capped() {
+        let res = |t: u64, u: &str| serde_json::json!({ "k": "res", "t": t, "ms": 40, "u": u, "i": "fetch" });
+        let mut events = vec![
+            serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] }),
+            serde_json::json!({ "k": "res", "t": 1, "ms": 999_999_999, "u": "https://app.test/api/items/sk_live_9?token=sk_live_9#top", "i": "<script>", "s": 999, "z": u64::MAX, "p": [[0, 0], [0, 0], [0, 0], [0, 0], [5, 50], [999_999_999_999u64, 7]] }),
+            serde_json::json!({ "k": "res", "t": 2, "ms": 30, "u": "https://ada:hunter2@CDN.Example.com:8443/lib/sk_live_9.js?v=1#x", "i": "script", "s": 200, "z": 1234, "p": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]] }),
+            res(3, "javascript:alert(1)"),
+            res(4, "data:text/plain,hi"),
+            res(5, "https://"),
+            res(2_000, "/after/the/moment"),
+        ];
+        let over = 50;
+        events.extend((0..super::LOG_RESOURCES + over).map(|n| res(10 + n as u64, &format!("/api/n/{n}?q=1"))));
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "res_dropped": 7, "events": events });
+        let json = super::clean(rec.to_string().as_bytes(), Some("https://app.test"), &[], false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let timed: Vec<&serde_json::Value> = v["events"].as_array().unwrap().iter().filter(|e| e["k"] == "res").collect();
+        assert_eq!(timed.len(), super::LOG_RESOURCES, "the newest within the count");
+        assert_eq!(timed.last().unwrap()["u"], format!("/api/n/{}", super::LOG_RESOURCES + over - 1), "its own origin's as a path, no query");
+        assert!(timed.iter().map(|e| e.to_string().len() + 1).sum::<usize>() <= super::RESOURCE_BYTES);
+        // 7 the recorder dropped, and past the count the 2 cleaned ones and the oldest 50.
+        assert_eq!(v["res_dropped"], 7 + over + 2, "says how many went");
+        assert!(!json.contains("javascript") && !json.contains("data:text") && !json.contains("/after/the/moment"), "{json}");
+
+        // Within the count, the two cleaned ones as they're kept.
+        let mut few = rec.clone();
+        few["events"].as_array_mut().unwrap().truncate(7);
+        let json = super::clean(few.to_string().as_bytes(), Some("https://app.test"), &[], false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let timed: Vec<&serde_json::Value> = v["events"].as_array().unwrap().iter().filter(|e| e["k"] == "res").collect();
+        assert_eq!(timed.len(), 2, "{json}");
+        assert_eq!(*timed[0], serde_json::json!({ "k": "res", "t": 1, "ms": super::RESOURCE_MS_MAX, "u": "/api/items/sk_live_9", "i": "other", "p": [[0, 0], [0, 0], [0, 0], [0, 0], [5, 50], [super::RESOURCE_MS_MAX, 0]] }), "numbers within reason, phases inside it");
+        assert_eq!(*timed[1], serde_json::json!({ "k": "res", "t": 2, "ms": 30, "u": "https://cdn.example.com:8443/lib/sk_live_9.js", "i": "script", "s": 200, "z": 1234 }), "another host by its origin, no phases made up");
+        assert!(!json.contains("hunter2") && !json.contains("token") && !json.contains("v=1"), "{json}");
+
+        // Kept as a session's: masked with the preview's values; without them, none.
+        let kept = super::session_log(&json, Some(&["sk_live_9".to_string()]), &[], 0);
+        assert!(kept.contains(r#""u":"/api/items/***""#) && kept.contains(r#""u":"https://cdn.example.com:8443/lib/***.js""#), "{kept}");
+        assert!(!super::session_log(&json, None, &[], 0).contains(r#""k":"res""#));
+    }
+
+    /// A request roll's proxy answered and its page's browser timed shows once: roll's line with
+    /// the browser's timing and phases. One it can't be (another method, another host's) shows as
+    /// the browser timed it, beside it.
+    #[test]
+    fn a_request_the_browser_timed_joins_rolls_line_of_it() {
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] },
+            { "k": "res", "t": 385, "ms": 50, "u": "/api/pay", "i": "img" },
+            { "k": "res", "t": 390, "ms": 120, "u": "/api/items", "i": "fetch", "z": 900, "p": [[0, 0], [2, 3], [5, 10], [8, 7], [20, 80], [100, 20]] },
+            { "k": "res", "t": 396, "ms": 50, "u": "https://cdn.test/api/items", "i": "fetch" },
+        ] });
+        let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
+        // Both sent 600 ms before the upload came, at 400 on the recording's clock.
+        let line = |method: &str, path: &str| crate::RequestLine { at: 9_500, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 100, trace: None };
+        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(&[][..]), &[line("GET", "/api/items"), line("POST", "/api/pay")], 10_000)).unwrap();
+        let of = |k: &str| kept["events"].as_array().unwrap().iter().filter(|e| e["k"] == k).cloned().collect::<Vec<_>>();
+        let reqs = of("req");
+        assert_eq!(reqs.len(), 2, "{kept}");
+        let items = reqs.iter().find(|r| r["path"] == "/api/items").unwrap();
+        assert_eq!((&items["t"], &items["ms"], &items["status"], &items["z"]), (&390.into(), &120.into(), &200.into(), &900.into()), "{items}");
+        assert_eq!(items["p"][4], serde_json::json!([20, 80]), "{items}");
+        let res: Vec<String> = of("res").iter().map(|r| r["u"].as_str().unwrap().to_string()).collect();
+        assert_eq!(res, ["/api/pay", "https://cdn.test/api/items"], "a GET isn't roll's POST, another host's isn't roll's");
     }
 }

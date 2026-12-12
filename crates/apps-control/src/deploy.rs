@@ -138,13 +138,19 @@ impl Apps {
                 self.db(move |s| s.environment(&sid, &e)).await?
             }
         };
-        // A template preview where this node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): nothing
-        // runs. Answered `inactive`, saying so, so a preview comes up without the database.
-        if self.template_preview_off(&svc, &row) {
-            let d = NewDeployment { trigger: by.trigger, revision: None, message: "skipped: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)".into(), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
+        // An environment of a template that runs nothing (a preview's left out: this node makes
+        // none, or it was made at the node's cap; or one without its root password): answered
+        // `inactive`, saying so, so a preview comes up without the database.
+        if let Some(off) = self.template_env_off(&svc, &row).await? {
+            let why = off.why();
+            let d = NewDeployment { trigger: by.trigger, revision: None, message: format!("skipped: {why}"), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
             let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
             let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
-            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("not deployed: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0), so the preview's services that link it go without it");
+            let line = match off {
+                crate::template_previews::Off::LeftOut(_) => format!("not deployed: {why}; the preview's services that link it go without it (left out)"),
+                crate::template_previews::Off::NoPassword(_) => format!("not deployed: {why}"),
+            };
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(line);
             return Ok(dep);
         }
         let mut message = message.unwrap_or_default();
@@ -266,7 +272,7 @@ impl Apps {
     /// deploy's does (one table of keys per environment for both).
     pub async fn redeploy(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>, key: Option<&str>) -> Result<Deployment> {
         self.refuse_capped(service)?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         // Where approvals are asked for, it waits at ready for them.
         let waits = self.waits_for_approval(service, env).await?;
@@ -340,7 +346,7 @@ impl Apps {
     pub async fn promote(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_mcp_env(service, env).await?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
         let over = o.remove("override").is_some_and(|v| v == true);
@@ -410,7 +416,7 @@ impl Apps {
     #[allow(clippy::too_many_arguments)]
     pub async fn rollback(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, keep_variables: bool, over: bool, who: Option<crate::integrations::Asker<'_>>) -> Result<Deployment> {
         self.refuse_capped(service)?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let old = self.deployment(service, env, dep).await?;
         let (sid, e) = (service.to_string(), env.to_string());
@@ -540,7 +546,7 @@ impl Apps {
     /// without a volume and every name is one of the environment's.
     pub(crate) async fn view_deployment(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, variables: &std::collections::BTreeMap<String, String>) -> Result<NewDeployment> {
         self.refuse_capped(service)?;
-        self.refuse_template_preview_off(service, env).await?;
+        self.refuse_template_env_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let old = self.deployment(service, env, dep).await?;
         let Some(image) = old.image.clone() else { return Err(Error::Refused(Code::ImageGone, format!("{dep} never built an image"))) };
@@ -790,6 +796,9 @@ impl Apps {
             let sid = svc.id.clone();
             let Ok(pruned) = self.db(move |s| s.prune_deployments(&sid, keep, day_ago)).await else { continue };
             for p in pruned {
+                if p.view {
+                    self.drop_view_networks(std::slice::from_ref(&p.id)).await;
+                }
                 // Its row keeps the key until the object is gone (a failed delete is tried again).
                 if let Some(k) = &p.source
                     && self.delete_upload(k).await
@@ -1609,7 +1618,11 @@ impl Apps {
             // A view with its own values is never something to put live: no one is told.
             let view = { let did = d.id.clone(); self.db(move |s| s.deploy_overrides(&did)).await?.is_some() };
             self.db(move |s| if view { s.set_ready_quiet(&did) } else { s.set_ready(&did, &sid, &en, &data) }).await?;
-            log.stream(Stream::System).line(format!("ready, not live: its own URL is {url}; roll back to it to put it live"));
+            log.stream(Stream::System).line(match view {
+                // (A rollback to a view puts its source live on the environment's own values.)
+                true => format!("ready, not live: a view on its own values at {url}, never put live"),
+                false => format!("ready, not live: its own URL is {url}; roll back to it to put it live"),
+            });
             return Ok(());
         }
         // A gradual rollout needs something to split: the old deployment running and taking
@@ -2568,22 +2581,26 @@ impl Apps {
         }
         let mut vars = resolved.vars;
         // A view's own values (an earlier push on its own copy of the data) over the
-        // environment's, for the names it overrides.
+        // environment's, for the names it overrides, reached as a link's are (a copy's URL on
+        // this host's loopback through its relay).
         let did = dep.id.clone();
-        if let Some(own) = self.db(move |s| s.deploy_overrides(&did)).await? {
-            for (k, v) in own {
-                if let Some(slot) = vars.iter_mut().find(|(n, _)| *n == k) {
-                    slot.1 = v;
-                }
+        let own = self.db(move |s| s.deploy_overrides(&did)).await?;
+        for (k, v) in own.iter().flatten() {
+            if let Some(slot) = vars.iter_mut().find(|(n, _)| n == k) {
+                slot.1 = self.deps.runtime.reach(v);
             }
         }
         // A named view (a flows run on copies of a preview's data) is shut in whatever the
-        // environment's egress: `roll` with no host listed, and no preview key to call the
-        // preview's own services with, so what it writes stays in its copies.
+        // environment's egress: `roll` with no host listed, on a network of its own, and no
+        // preview key to call the preview's own services with, so what it writes stays in its
+        // copies. Fail closed: a link it gives no value of its own is left out (no relay is made
+        // for it on its network), so it never reaches the preview's own data.
         let did = dep.id.clone();
         let view = self.db(move |s| s.view_of(&did)).await?.is_some();
         if view {
-            vars.retain(|(k, _)| k != crate::views::PREVIEW_KEY);
+            let linked = self.view_linked(&svc.id, &resolved.linked).await?;
+            let unreached = crate::views::unreached(&linked, &resolved.sources, &vars, &own.unwrap_or_default());
+            vars.retain(|(k, _)| k != crate::views::PREVIEW_KEY && !unreached.contains(k));
         }
         if run.kind != RunType::Web {
             vars.retain(|(k, _)| k != "PORT");
@@ -2607,7 +2624,15 @@ impl Apps {
         if closed && !self.deps.runtime.closes_egress() {
             return Err(Error::Conflict("its egress is \"roll\", and this node's runtime can't close an environment's network".into()));
         }
-        let network = if closed { closed_network_name(&svc.project, &env.name) } else { network_name(&svc.project, &env.name) };
+        // A view on a network of its own: none of the preview's services is there to call, and
+        // it answers to none of their names.
+        let network = if view {
+            crate::view_network_name(&dep.id)
+        } else if closed {
+            closed_network_name(&svc.project, &env.name)
+        } else {
+            network_name(&svc.project, &env.name)
+        };
         self.deps.runtime.ensure_network(&network, &svc.id, closed).await.map_err(|e| Error::Internal(e.to_string()))?;
         let mut intercept_hosts = Vec::new();
         if closed && !view && !env.egress.hosts.is_empty() {
@@ -2711,7 +2736,9 @@ impl Apps {
             memory_mb: run.memory_mb,
             network: Some(network),
             closed,
-            aliases: vec![svc.name.clone(), format!("{}.{}.internal", svc.name, env.name)],
+            // A view takes none of the service's names: it's reached only through
+            // `Apps::reachable_view` (its own container) and its own URL.
+            aliases: if view { Vec::new() } else { vec![svc.name.clone(), format!("{}.{}.internal", svc.name, env.name)] },
             volume: run.volume.as_ref().map(|v| (volume_name(&svc.id, &env.name), v.mount.clone())),
             // A web service that scales to zero sleeps after `sleep_after`: an instance idle well
             // past that (its node gone) may end itself.

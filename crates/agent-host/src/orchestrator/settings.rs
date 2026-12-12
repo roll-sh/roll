@@ -128,6 +128,9 @@ impl Host {
     /// what they fall back to.
     pub(crate) async fn machine_info(&self) -> MachineInfo {
         let settings = self.machine_settings();
+        // A model list can arrive while we read Git's identity. Report the same
+        // snapshot in the provider picker and the endpoint settings in this hello.
+        let endpoints = self.endpoint_infos();
         let all = self.providers();
         // A known agent's own provider (`acp:grok`) that isn't installed, once the registry
         // installed that agent here (`acp:grok-build`): the installed one stands for it, so it
@@ -170,7 +173,7 @@ impl Host {
             }
             // An endpoint's models, under its name; and the provider's status says it uses it
             // (its own login no longer matters).
-            if let Some(ep) = self.endpoint_of(id) {
+            if let Some(ep) = endpoints.iter().find(|ep| ep.spec.serves(id)) {
                 for m in &ep.models {
                     if !info.models.iter().any(|known| known.id == m.id) {
                         let options = provider.custom_model_options(&m.id, &info.models);
@@ -211,7 +214,7 @@ impl Host {
                 base,
                 providers,
                 config_path: self.config.home.join("config.toml").display().to_string(),
-                endpoints: self.endpoint_infos(),
+                endpoints,
                 gateway: self.gateway_info(),
                 registry: Some(self.registry.installed().iter().map(crate::registry::Installed::wire).collect()),
             })),

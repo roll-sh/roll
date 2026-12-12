@@ -2,10 +2,11 @@ import { useReducedMotion } from "@roll/brand";
 import { ArrowLeftRight, Check, CircleAlert, Link2, MessageSquarePlus, MousePointer2, Navigation, Pause, Play, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyPlain } from "@/lib/clipboard";
-import { fontsNotShown, type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
+import { fontsNotShown, type NoteRecording, type Phase, PHASE_NAMES, phaseBars, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
 import { noteFont, notePicture, noteRecording, sessionFont, sessionLink, sessionPicture, sessionRecording } from "@/lib/previews-api";
 import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
+import { HoverCard } from "../hover";
 import { Connecting } from "../ui";
 
 /** The scrubber's own scale: its end is the note's moment exactly, however long the replay. */
@@ -372,7 +373,9 @@ type RequestLine = Extract<TimelineEntry, { kind: "request" }>;
 /**
  * A replay's timeline beside it (LogRocket's console and network tabs, PostHog's timeline): its
  * console (the page's errors, its console's errors and warnings, and where it went) and its
- * network (every request of the visitor's through roll, as a waterfall over the replay's span),
+ * network (every request of the visitor's through roll and every one its browser timed, other
+ * hosts' with their host, as a waterfall from the first of them to the replay's end, each bar
+ * split into its phases where the browser gave them; a row's hover lists them in ms),
  * each line at its moment, the ones the replay has passed brighter. Pressing one shows the page at
  * that moment. The page's words are text and nothing else.
  */
@@ -384,7 +387,9 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
   const [tab, setTab] = useState<"console" | "network">(said.some((l) => l.kind !== "page") || !requests.length ? "console" : "network");
   const shown = tab === "console" ? said : requests;
   const current = shown.reduce((c, l, i) => (l.t <= at ? i : c), -1);
-  const span = Math.max(1, to - from);
+  // The waterfall starts at the first request (the page's load may be before the replay).
+  const lo = requests.reduce((m, r) => Math.min(m, r.t), from);
+  const span = Math.max(1, to - lo);
   const tabs: { key: "console" | "network"; label: string; count: string }[] = [
     { key: "console", label: "Console", count: errors ? `${errors} ${errors === 1 ? "error" : "errors"}` : String(said.length) },
     { key: "network", label: "Network", count: failed ? `${requests.length}, ${failed} failed` : String(requests.length) },
@@ -407,37 +412,52 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
         ))}
       </div>
       <ol role="tabpanel" aria-label={tab === "console" ? "Console" : "Network"} className="max-h-72 space-y-px overflow-y-auto rounded-md border border-line-2 p-1">
-        {shown.length === 0 && <li className="px-1.5 py-1 text-[11.5px] text-subtle">{tab === "console" ? "Nothing said." : "No requests through roll in it."}</li>}
+        {shown.length === 0 && <li className="px-1.5 py-1 text-[11.5px] text-subtle">{tab === "console" ? "Nothing said." : "No requests in it."}</li>}
         {shown.map((l, i) => {
           const words = l.kind === "error" || l.kind === "console" ? l.text : l.kind === "page" ? l.path : requestWords(l);
           const what = l.kind === "error" ? "Error" : l.kind === "console" ? (l.level === "error" ? "Console error" : "Console warning") : l.kind === "page" ? "Page" : "Request";
+          const row = (
+            <button
+              type="button"
+              onClick={() => onSeek(l.t)}
+              aria-current={i === current || undefined}
+              aria-label={`${clock(l.t - from)} ${what}: ${words}`}
+              title={l.kind === "request" ? undefined : words}
+              className={`flex w-full items-start gap-1.5 rounded px-1.5 py-1 text-left text-[11.5px] transition-colors hover:bg-fg/[0.05] ${i === current ? "bg-fg/[0.06]" : ""} ${l.t <= at ? "text-soft" : "text-subtle"}`}
+            >
+              <span className="w-8 shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{clock(l.t - from)}</span>
+              <LineIcon line={l} />
+              {l.kind === "request" ? (
+                <span className="min-w-0 flex-1">
+                  <span className="block break-words font-mono text-[11px]">
+                    {l.host && <span className="text-subtle">{l.host}</span>}
+                    {words.slice(l.host?.length ?? 0)}
+                  </span>
+                  {/* Its place in the waterfall: when it started, for how long, in its phases. */}
+                  <span className="relative mt-0.5 block h-1 rounded-full bg-fg/[0.06]" aria-hidden="true">
+                    {phaseBars(l, lo, span).map((b, n) => (
+                      <span
+                        key={n}
+                        className={`absolute top-0 h-1 ${b.phase ? "" : `rounded-full ${l.status >= 400 ? "bg-danger" : "bg-fg/35"}`}`}
+                        style={{ left: `${b.left}%`, width: `max(${b.phase ? 1 : 2}px, ${b.width}%)`, ...(b.phase ? { background: PHASE_COLORS[b.phase] } : {}) }}
+                      />
+                    ))}
+                  </span>
+                </span>
+              ) : (
+                <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[11px]" : ""}`}>{words}</span>
+              )}
+            </button>
+          );
           return (
             <li key={`${l.t}:${i}`}>
-              <button
-                type="button"
-                onClick={() => onSeek(l.t)}
-                aria-current={i === current || undefined}
-                aria-label={`${clock(l.t - from)} ${what}: ${words}`}
-                title={words}
-                className={`flex w-full items-start gap-1.5 rounded px-1.5 py-1 text-left text-[11.5px] transition-colors hover:bg-fg/[0.05] ${i === current ? "bg-fg/[0.06]" : ""} ${l.t <= at ? "text-soft" : "text-subtle"}`}
-              >
-                <span className="w-8 shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{clock(l.t - from)}</span>
-                <LineIcon line={l} />
-                {l.kind === "request" ? (
-                  <span className="min-w-0 flex-1">
-                    <span className="block break-words font-mono text-[11px]">{words}</span>
-                    {/* Its place in the replay's span: when it was sent, for how long. */}
-                    <span className="relative mt-0.5 block h-1 rounded-full bg-fg/[0.06]" aria-hidden="true">
-                      <span
-                        className={`absolute top-0 h-1 rounded-full ${l.status >= 400 ? "bg-danger" : "bg-fg/35"}`}
-                        style={{ left: `${Math.min(100, ((l.t - from) / span) * 100)}%`, width: `max(2px, ${Math.min(100, (l.ms / span) * 100)}%)` }}
-                      />
-                    </span>
-                  </span>
-                ) : (
-                  <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[11px]" : ""}`}>{words}</span>
-                )}
-              </button>
+              {l.kind === "request" ? (
+                <HoverCard width={260} className="block" card={() => <RequestCard r={l} />}>
+                  {row}
+                </HoverCard>
+              ) : (
+                row
+              )}
             </li>
           );
         })}
@@ -454,7 +474,48 @@ function LineIcon({ line: l }: { line: TimelineEntry }) {
   return <ArrowLeftRight className={`${cls} ${l.status >= 400 ? "text-danger" : "text-muted"}`} strokeWidth={1.5} aria-hidden="true" />;
 }
 
-/** `POST /api/pay 502 · 1.2 s`. */
+/** `POST /api/pay 502 · 1.2 s`; another host's `https://cdn.example.com/app.js 200 · 80 ms` (the
+ * browser doesn't say a method). */
 function requestWords(l: RequestLine): string {
-  return `${l.method} ${l.path} ${l.status} · ${took(l.ms)}`;
+  return `${l.method ? `${l.method} ` : ""}${l.host ?? ""}${l.path}${l.status ? ` ${l.status}` : ""} · ${took(l.ms)}`;
+}
+
+/** Each phase's colour: the chart tokens, waiting for the first byte the strongest. */
+const PHASE_COLORS: Record<Phase, string> = {
+  redirect: "var(--viz-other)",
+  dns: "var(--viz-3)",
+  connect: "var(--viz-2)",
+  tls: "var(--viz-4)",
+  wait: "var(--viz-1)",
+  download: "color-mix(in oklab, var(--viz-1) 45%, transparent)",
+};
+
+/** A request's hover: what it was, then each phase that took any time in ms, or why it has none. */
+function RequestCard({ r }: { r: RequestLine }) {
+  const phases = r.phases?.filter((p) => p.ms > 0) ?? null;
+  return (
+    <div className="space-y-2 text-[12px]">
+      <p className="break-all font-mono text-[11.5px] text-fg">{requestWords(r)}</p>
+      {phases && phases.length > 0 ? (
+        <dl className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-1">
+          {phases.map((p) => (
+            <div key={p.phase} className="contents">
+              <span className="size-2 rounded-sm" style={{ background: PHASE_COLORS[p.phase] }} aria-hidden="true" />
+              <dt className="text-muted">{PHASE_NAMES[p.phase]}</dt>
+              <dd className="text-right font-mono text-fg tabular-nums">{p.ms} ms</dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <p className="text-muted">
+          {r.phases ? "Every phase took under a millisecond." : r.host ? "No phases: its host doesn't let pages read its timing (Timing-Allow-Origin)." : r.method ? "Timed by roll's proxy: the browser said nothing more of it." : "No phases: the browser gave none."}
+        </p>
+      )}
+      {r.size !== null && (
+        <p className="text-muted">
+          Transferred <span className="font-mono text-fg tabular-nums">{r.size >= 1024 ? `${(r.size / 1024).toFixed(1)} KiB` : `${r.size} B`}</span>
+        </p>
+      )}
+    </div>
+  );
 }

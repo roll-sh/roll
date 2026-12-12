@@ -1,6 +1,7 @@
 [
   {
     "type": "project.add",
+    "background": true,
     "path": "/home/ada/roll",
     "clone": {
       "owner": "acme",

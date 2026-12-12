@@ -79,8 +79,9 @@ A check whose `paths` match nothing that changed is skipped. Its reason names th
 the base, for example "skipped: nothing under crates/**, /Cargo.lock changed since its merge base
 cs_4f1a…". What changed depends on the stage:
 
-- **A change**: the paths it changes since its merge base with the default branch. With no merge
-  base within reach (5,000 first-parent commits), the changed set can't be known in full, and every
+- **A change**: the paths it changes since its merge base with the default branch, the newest
+  commit both have (after merging the default branch, what it merged). With no merge base within
+  reach (5,000 of the branch's own commits), the changed set can't be known in full, and every
   check is affected.
 - **The merge queue's batch**: the paths between the head the batch is built on and its tip. These
   are the union of every member's changes.

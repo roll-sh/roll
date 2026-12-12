@@ -3,7 +3,8 @@
 //! no-traffic deployment of its own ([`Apps::view_deployment`]), with some of the environment's
 //! variables given values of its own (sealed as a view's are, never listed). It's shut in
 //! whatever the environment's egress (`template`: `roll` with no host listed, no
-//! `ROLL_PREVIEW_KEY`), reached only at its own URL or by roll previews' browser
+//! `ROLL_PREVIEW_KEY`, a network of its own with only its links' relays,
+//! [`crate::view_network_name`], and none of the service's names), reached only at its own URL or by roll previews' browser
 //! ([`Apps::reachable_view`]), and never switched to: nothing makes it the active deployment.
 //! Its instances are the environment's, metered with its own. It goes when it's deleted, with its
 //! environment or service, or a day after anyone last asked for it (the prune's).
@@ -11,13 +12,26 @@
 use crate::model::DeployStatus;
 use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The most views an environment has at once: roll previews runs six flows runs side by side.
 pub const MAX_PER_ENV: usize = 8;
 /// What roll previews gives a preview's services to call each other with: never a view's.
 pub const PREVIEW_KEY: &str = "ROLL_PREVIEW_KEY";
+
+/// The variables a view leaves out of what the environment has (`vars`, after its own values
+/// went over them): each a link gave that it gives no value of its own (`own`; `linked`: what
+/// resolved as a link's, and every name the service's links give, which roll previews writes into
+/// a preview's environment as its own variables), and any other that names a link's relay
+/// (`roll-link-<port>:`) but roll's own. Fail closed: what's left out makes no relay on its
+/// network, so nothing of the preview's own data is reached through it.
+pub(crate) fn unreached(linked: &BTreeSet<String>, sources: &HashMap<String, &'static str>, vars: &[(String, String)], own: &BTreeMap<String, String>) -> BTreeSet<String> {
+    vars.iter()
+        .filter(|(k, v)| !own.contains_key(k) && (linked.contains(k) || (sources.get(k) != Some(&"roll") && !crate::runtime::links::ports(&[(k.clone(), v.clone())]).is_empty())))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
 
 /// Only a preview's environment, and a name of `[a-z0-9-]{1,40}`.
 fn check(env: &str, name: &str) -> Result<()> {
@@ -31,6 +45,14 @@ fn check(env: &str, name: &str) -> Result<()> {
 }
 
 impl Apps {
+    /// The names a view of `service` treats as a link's ([`unreached`]): what resolved as one, and
+    /// every variable its links give.
+    pub(crate) async fn view_linked(self: &Arc<Self>, service: &str, resolved: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut linked = resolved.clone();
+        linked.extend(self.links(service).await?.into_iter().flat_map(|l| l.vars));
+        Ok(linked)
+    }
+
     /// `PUT …/environments/{env}/views/{name}` `{deployment, variables}`: the view, made (true)
     /// or already there with the same body (false). The same name with another body is a 409.
     pub async fn put_view(self: &Arc<Self>, service: &str, env: &str, name: &str, body: Value, actor: Option<String>) -> Result<(Value, bool)> {
@@ -99,11 +121,23 @@ impl Apps {
         if let Some(l) = self.lives().into_iter().find(|l| l.service == service && l.env == env) {
             l.drop_viewed(&dep).await;
         }
+        self.drop_view_networks(&[dep]).await;
         self.changed(service);
         Ok(())
     }
 
-    /// `{name, deployment, status, url, error?}`: `status` is `starting`, `ready` or `failed`.
+    /// Views' own networks, once their instances are gone (the runtime keeps one something
+    /// still runs on). What a crashed process left goes with the runtime's sweep of networks
+    /// nothing is on.
+    pub(crate) async fn drop_view_networks(&self, deployments: &[String]) {
+        for d in deployments {
+            self.deps.runtime.remove_network(&crate::view_network_name(d)).await;
+        }
+    }
+
+    /// `{name, deployment, status, url, unreached, error?}`: `status` is `starting`, `ready` or
+    /// `failed`; `unreached`, the environment's link variables the view gave no value of its own,
+    /// left out of it ([`unreached`]), by name.
     async fn view_answer(self: &Arc<Self>, service: &str, env: &str, row: &crate::store::ViewRow) -> Result<Value> {
         let d = self.deployment(service, env, &row.deployment).await?;
         let status = match d.status {
@@ -111,7 +145,13 @@ impl Apps {
             DeployStatus::Ready => "ready",
             _ => "failed",
         };
-        let mut v = json!({ "name": row.name, "deployment": row.source, "status": status, "url": d.url });
+        let (svc, envr) = self.service_env(service, env).await?;
+        let listed = self.listed_vars(&svc, &envr, &row.deployment).await?;
+        let dep = row.deployment.clone();
+        let own = self.db(move |s| s.deploy_overrides(&dep)).await?.unwrap_or_default();
+        let linked = self.view_linked(service, &listed.linked).await?;
+        let unreached: Vec<String> = unreached(&linked, &listed.sources, &listed.vars, &own).into_iter().collect();
+        let mut v = json!({ "name": row.name, "deployment": row.source, "status": status, "url": d.url, "unreached": unreached });
         if status == "failed" {
             v["error"] = json!(d.error.clone().unwrap_or_else(|| format!("its deployment is {}", d.status.as_str())));
         }

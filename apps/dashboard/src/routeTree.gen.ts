@@ -28,6 +28,7 @@ import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
+import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-image/$owner'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
@@ -88,6 +89,7 @@ import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/
 import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits/index'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
+import { Route as OwnerRepoReleasesSplatRouteImport } from './routes/$owner/$repo/releases/$'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
 import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/work/$number'
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
@@ -206,6 +208,11 @@ const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
 const OauthDeviceRoute = OauthDeviceRouteImport.update({
   id: '/oauth/device',
   path: '/oauth/device',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OpengraphImageOwnerRoute = OpengraphImageOwnerRouteImport.update({
+  id: '/opengraph-image/$owner',
+  path: '/opengraph-image/$owner',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsIndexRoute = ProductsIndexRouteImport.update({
@@ -513,6 +520,11 @@ const OwnerRepoInfoRefsRoute = OwnerRepoInfoRefsRouteImport.update({
   path: '/info/refs',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoReleasesSplatRoute = OwnerRepoReleasesSplatRouteImport.update({
+  id: '/releases/$',
+  path: '/releases/$',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoWorkIndexRoute = OwnerRepoWorkIndexRouteImport.update({
   id: '/work/',
   path: '/work/',
@@ -667,6 +679,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
+  '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -726,6 +739,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -771,6 +785,7 @@ export interface FileRoutesByTo {
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
+  '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -830,6 +845,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -877,6 +893,7 @@ export interface FileRoutesById {
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
+  '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -936,6 +953,7 @@ export interface FileRoutesById {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -984,6 +1002,7 @@ export interface FileRouteTypes {
     | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
+    | '/opengraph-image/$owner'
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
@@ -1043,6 +1062,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1088,6 +1108,7 @@ export interface FileRouteTypes {
     | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
+    | '/opengraph-image/$owner'
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
@@ -1147,6 +1168,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1193,6 +1215,7 @@ export interface FileRouteTypes {
     | '/dashboard/tasks'
     | '/oauth/authorize'
     | '/oauth/device'
+    | '/opengraph-image/$owner'
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
@@ -1252,6 +1275,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1299,6 +1323,7 @@ export interface RootRouteChildren {
   DashboardTasksRoute: typeof DashboardTasksRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
+  OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
   ProductsProductRoute: typeof ProductsProductRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
@@ -1494,6 +1519,13 @@ declare module '@tanstack/react-router' {
       path: '/oauth/device'
       fullPath: '/oauth/device'
       preLoaderRoute: typeof OauthDeviceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/opengraph-image/$owner': {
+      id: '/opengraph-image/$owner'
+      path: '/opengraph-image/$owner'
+      fullPath: '/opengraph-image/$owner'
+      preLoaderRoute: typeof OpengraphImageOwnerRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/': {
@@ -1916,6 +1948,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoInfoRefsRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/releases/$': {
+      id: '/$owner/$repo/releases/$'
+      path: '/releases/$'
+      fullPath: '/$owner/$repo/releases/$'
+      preLoaderRoute: typeof OwnerRepoReleasesSplatRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/work/': {
       id: '/$owner/$repo/work/'
       path: '/work'
@@ -2128,6 +2167,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoCiNumberRoute: typeof OwnerRepoCiNumberRoute
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
+  OwnerRepoReleasesSplatRoute: typeof OwnerRepoReleasesSplatRoute
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRouteWithChildren
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
@@ -2151,6 +2191,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCiNumberRoute: OwnerRepoCiNumberRoute,
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
+  OwnerRepoReleasesSplatRoute: OwnerRepoReleasesSplatRoute,
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRouteWithChildren,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
@@ -2199,6 +2240,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardTasksRoute: DashboardTasksRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
+  OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,
   ProductsProductRoute: ProductsProductRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,

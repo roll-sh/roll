@@ -350,7 +350,7 @@ fn rfc3339(ms: i64) -> String {
 
 fn token() -> String {
     let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).expect("system randomness");
+    roll_crypto::random(&mut raw);
     b64(&raw)
 }
 
@@ -382,7 +382,7 @@ impl Secrets {
         // One key for every node (any node checks a nonce another gave out). It only proves that
         // roll made a nonce; a used nonce is refused by its row, whoever made it.
         let mut fresh = [0u8; 32];
-        getrandom::fill(&mut fresh).expect("system randomness");
+        roll_crypto::random(&mut fresh);
         let stored: Vec<u8> = self.db.write(|c| {
             c.execute("INSERT INTO acme_keys (name, secret) VALUES ('nonce', ?) ON CONFLICT (name) DO NOTHING", params![fresh.to_vec()])?;
             Ok::<_, Error>(c.query_row("SELECT secret FROM acme_keys WHERE name = 'nonce'", (), |r| r.get(0))?)
