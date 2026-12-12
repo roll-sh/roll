@@ -81,6 +81,57 @@ fn same_inline(s: &mut Session, q: &str) {
     assert_eq!(serial, inline, "{q}");
 }
 
+/// Past the model, an index-only scan after VACUUM reads its entries without heap fetches,
+/// as PostgreSQL 18.6's visibility map has every page all-visible then (`Heap Fetches: 0`,
+/// idx_tup_fetch unchanged; 20,000 rows, the model's limit 5,000). A write since makes its
+/// entries heap fetches again (18.6: those on the pages written; here every one, the pages
+/// not being known).
+#[test]
+fn index_only_scan_after_vacuum_fetches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(5000, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE hk (id int PRIMARY KEY, v int, pad text) WITH (autovacuum_enabled = off);
+             INSERT INTO hk SELECT i, i, repeat('x', 80) FROM generate_series(1, 20000) i;
+             VACUUM hk;
+             SET enable_seqscan = off;
+             SET enable_bitmapscan = off",
+        );
+        let fetches = |s: &mut Session| -> (String, String) {
+            let plan = rows(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM hk WHERE id < 2000");
+            let line = plan.iter().find(|l| l.contains("Heap Fetches")).cloned().unwrap_or_default();
+            rows(s, "SELECT pg_stat_force_next_flush()");
+            let f = rows(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'hk'");
+            (line, f.concat())
+        };
+        let (line, before) = fetches(&mut s);
+        assert!(line.contains("Heap Fetches: 0"), "{line}");
+        let (_, again) = fetches(&mut s);
+        assert_eq!(again, before, "idx_tup_fetch after VACUUM");
+        // A parallel index-only scan's workers' rows count none either (`count_read`).
+        run(
+            &mut s,
+            "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
+             SET min_parallel_index_scan_size = 0; SET min_parallel_table_scan_size = 0",
+        );
+        let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM hk");
+        assert!(plan.iter().any(|l| l.contains("Parallel Index Only Scan")), "{plan:?}");
+        let started = pg_engine::exec::parscan::started();
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM hk"), ["[Int8(20000)]"]);
+        assert!(pg_engine::exec::parscan::started() > started, "a parallel scan");
+        rows(&mut s, "SELECT pg_stat_force_next_flush()");
+        let parallel = rows(&mut s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'hk'").concat();
+        assert_eq!(parallel, before, "idx_tup_fetch after a parallel index-only scan");
+        run(&mut s, "RESET max_parallel_workers_per_gather; RESET parallel_setup_cost; RESET parallel_tuple_cost; RESET min_parallel_index_scan_size; RESET min_parallel_table_scan_size");
+        run(&mut s, "UPDATE hk SET v = v + 1 WHERE id = 10");
+        let (line, _) = fetches(&mut s);
+        assert!(!line.contains("Heap Fetches: 0"), "after a write: {line}");
+    });
+}
+
 #[test]
 fn index_only_scans_from_entries() {
     let dir = tempfile::tempdir().unwrap();
@@ -1389,6 +1440,89 @@ SELECT ctid, id, pg_relation_size('rm') / 8192 FROM rm WHERE id IN (1, 3000) ORD
                 let (setup, q) = sql.rsplit_once(";\n").unwrap_or(("", sql));
                 run(&mut s, setup);
                 assert_eq!(rows(&mut s, q), want, "{q}, too big to model: {big}");
+            }
+        };
+        if big { with_max_versions(1000, go) } else { go() }
+    }
+}
+
+/// Rows inserted after an update's new versions went on the page being filled come after
+/// them, as PostgreSQL 18.6 puts them (its answers below): a table keyed by row ids and one
+/// with a primary key, modelled and past the model, each row its own ctid and the scan in
+/// heap order. (Past the model the inserted rows were counted on from the page's first rows,
+/// over the new versions: two rows with one ctid, and the scan interleaving them.)
+#[test]
+fn rows_inserted_after_new_versions_on_the_fill_page() {
+    let steps: [(&str, &[&str]); 2] = [
+        (
+            "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM {t} WHERE id IN (5, 3000, 3001, 3010)",
+            &["[Text(\"(13,63)=5 (13,62)=3000 (13,66)=3001 (13,75)=3010\")]"],
+        ),
+        (
+            "SELECT string_agg(id::text, ',') FROM (SELECT id FROM {t} OFFSET 2996) s",
+            &["[Text(\"3000,5,6,7,3001,3002,3003,3004,3005,3006,3007,3008,3009,3010\")]"],
+        ),
+    ];
+    for big in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let go = || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            for (t, key) in [("ri", ""), ("rp", " PRIMARY KEY")] {
+                run(&mut s, &format!("CREATE TABLE {t} (id int{key}, v int) WITH (autovacuum_enabled = off)"));
+                for step in [
+                    "INSERT INTO {t} SELECT g, g FROM generate_series(1, 3000) g",
+                    "UPDATE {t} SET v = v + 1 WHERE id IN (5, 6, 7)",
+                    "INSERT INTO {t} SELECT g, g FROM generate_series(3001, 3010) g",
+                ] {
+                    run(&mut s, &step.replace("{t}", t));
+                    let dup = format!("SELECT ctid, count(*) FROM {t} GROUP BY ctid HAVING count(*) > 1");
+                    assert_eq!(rows(&mut s, &dup), Vec::<String>::new(), "{step}: one ctid, two rows; too big to model: {big}");
+                }
+                for (q, want) in steps {
+                    let q = q.replace("{t}", t);
+                    assert_eq!(rows(&mut s, &q), want, "{q}, too big to model: {big}");
+                }
+            }
+        };
+        if big { with_max_versions(1000, go) } else { go() }
+    }
+}
+
+/// An update on a page a DELETE left a dead tuple on stays there, as PostgreSQL 18.6's
+/// heap_page_prune_opt makes the room (its answers below): a table keyed by row ids and one
+/// with a primary key, one row deleted alone and three in one statement, modelled and past the
+/// model. (Past the model the pages record didn't know a deleted tuple: the new versions went
+/// to the end.)
+#[test]
+fn an_update_stays_where_a_delete_left_room() {
+    let steps: [(&str, &[&str]); 2] = [
+        (
+            "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM {t} WHERE id IN (101, 501, 1501, 3000)",
+            &["[Text(\"(0,227)=101 (2,227)=501 (6,227)=1501 (13,62)=3000\")]"],
+        ),
+        ("SELECT string_agg(id::text, ',') FROM (SELECT id FROM {t} OFFSET 2990) s", &["[Text(\"2995,2996,2997,2998,2999,3000\")]"]),
+    ];
+    for big in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let go = || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            for (t, key) in [("di", ""), ("dp", " PRIMARY KEY")] {
+                run(
+                    &mut s,
+                    &format!(
+                        "CREATE TABLE {t} (id int{key}, v int) WITH (autovacuum_enabled = off);
+INSERT INTO {t} SELECT g, g FROM generate_series(1, 3000) g;
+DELETE FROM {t} WHERE id = 100;
+DELETE FROM {t} WHERE id % 1000 = 500;
+UPDATE {t} SET v = v + 1 WHERE id IN (101, 501, 1501)"
+                    ),
+                );
+                for (q, want) in steps {
+                    let q = q.replace("{t}", t);
+                    assert_eq!(rows(&mut s, &q), want, "{q}, too big to model: {big}");
+                }
             }
         };
         if big { with_max_versions(1000, go) } else { go() }

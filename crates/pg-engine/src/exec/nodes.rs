@@ -3350,6 +3350,23 @@ impl Node for GateNode {
 
 
 impl Node for ProjectNode {
+    /// count(*) over a projection of plain columns (or of none, a360-17's narrowed count): its
+    /// input's count, none of its rows made (`AggNode::run`). An expression that isn't a column
+    /// is evaluated for each row (an unread `nextval`), so a projection with one counts nothing
+    /// here. Not under EXPLAIN ANALYZE (each node's rows counted there), nor once it has started.
+    fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
+        if ctx.instrumented()
+            || self.tried
+            || self.computed.is_some()
+            || self.piped
+            || self.run.is_some()
+            || !self.exprs.iter().all(|e| matches!(e, Expr::Col(..)))
+        {
+            return Ok(None);
+        }
+        self.input.count_rest(ctx)
+    }
+
     /// (What the first row decided stays: the input rescanned is the same node, making the
     /// same columns; not when a parallel scan below computes its expressions.)
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
@@ -4681,7 +4698,23 @@ pub(super) fn sort_all(
     counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
-    sort_counted(input, keys, types, held, counted, ctx)
+    sort_counted(input, keys, types, held, None, counted, ctx)
+}
+
+/// `sort_all` of a sort whose tuple PostgreSQL's plan lists as `target` (expressions, each a
+/// column or one of `keys`: `ExtSort::layout`; over the input's row, and the same over a row
+/// of the `held` columns): what its tuplesort counts of a tuple, and so when it leaves
+/// work_mem, follow that list.
+pub(super) fn sort_all_as(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    held: Option<Vec<usize>>,
+    target: Option<&(Vec<Expr>, Vec<Expr>)>,
+    counted: Option<usize>,
+    ctx: &ExecCtx,
+) -> Result<BoxNode> {
+    sort_counted(input, keys, types, held, target, counted, ctx)
 }
 
 /// `sort_all`, its tuplesort's figures EXPLAIN ANALYZE's for instrumentation key `counted`.
@@ -4690,6 +4723,7 @@ fn sort_counted(
     keys: &[SortKey],
     types: Vec<crate::types::DataType>,
     held: Option<Vec<usize>>,
+    target: Option<&(Vec<Expr>, Vec<Expr>)>,
     counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
@@ -4733,13 +4767,18 @@ fn sort_counted(
             None => {
                 // (Rows of another width than the plan's types: held whole.)
                 fits = held.is_some() && (picked || r.len() == width);
-                sort.insert(match (fits, &held, &held_keys) {
+                let s = sort.insert(match (fits, &held, &held_keys) {
                     (true, Some(cols), Some(k)) => {
                         let t = cols.iter().map(|&c| types[c].clone()).collect();
                         super::extsort::ExtSort::new(k, t, None, None, false, ctx)
                     }
                     _ => super::extsort::ExtSort::new(keys, types.clone(), None, None, false, ctx),
-                })
+                });
+                // (The tuple as the plan's target list has it, over the rows as they are held.)
+                if let Some((whole, over_held)) = target {
+                    s.layout(if fits { over_held } else { whole });
+                }
+                s
             }
         };
         if fits && !picked && let Some(cols) = &held {
@@ -5983,7 +6022,7 @@ impl SortedSetOpNode {
         let instr = ctx.instr.borrow().clone();
         let key = Arc::as_ptr(plan) as usize + 1;
         ctx.statement(|| {
-            let sorted = sort_counted(open(plan, ctx)?, &self.keys, self.types.clone(), None, Some(key), ctx)?;
+            let sorted = sort_counted(open(plan, ctx)?, &self.keys, self.types.clone(), None, None, Some(key), ctx)?;
             Ok(match instr {
                 Some(instr) => super::InstrNode::wrap(sorted, key, instr),
                 None => sorted,
@@ -8104,6 +8143,8 @@ struct HashJoinNode {
     /// Whether its outer side was asked to leave out rows of keys the inner side lacks
     /// (`Node::restrict_keys`).
     restricted: bool,
+    /// `start` has run through: the build, the probes' stage and the restriction are done.
+    ready: bool,
     /// ExecHashJoin reads an outer row before building (`JoinMeta::outer_first`).
     outer_first: bool,
     /// An inner or semi merge join's end (ExecMergeJoin's MJ_ENDINNER): the merge order's
@@ -8326,6 +8367,7 @@ impl HashJoinNode {
             tried: false,
             shared_matched: None,
             restricted: false,
+            ready: false,
             kind,
             left,
             right_plan,
@@ -8388,6 +8430,15 @@ impl HashJoinNode {
         }
     }
 
+    /// `matched` for a table of `n` inner rows: a right or full join's NULL-extended rows are
+    /// the ones nothing matched; no other kind reads it, and `step` keeps it for those only.
+    fn matched_rows(kind: JoinKind, n: usize) -> Vec<bool> {
+        match kind {
+            JoinKind::Right | JoinKind::Full => vec![false; n],
+            _ => Vec::new(),
+        }
+    }
+
     fn build(&mut self, ctx: &ExecCtx) -> Result<()> {
         if self.table.is_some() {
             return Ok(());
@@ -8427,7 +8478,7 @@ impl HashJoinNode {
                 built.compact(&inner);
             }
         }
-        self.matched = vec![false; built.rows.len()];
+        self.matched = Self::matched_rows(self.kind, built.rows.len());
         self.table = Some(Arc::new(built));
         Ok(())
     }
@@ -8988,7 +9039,7 @@ impl HashJoinNode {
         } else if let Some(c) = &b.compact {
             built.compact(c);
         }
-        self.matched = vec![false; built.rows.len()];
+        self.matched = Self::matched_rows(self.kind, built.rows.len());
         self.table = Some(Arc::new(built));
         if let Some(instr) = ctx.instr.borrow().clone() {
             let s = b.hj.stats();
@@ -9174,16 +9225,24 @@ impl HashJoinNode {
         }))))
     }
 
-    /// The next row (with its level) or part.
-    fn step(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
+    /// `step`'s start: a merge right or full join's rows (all its steps); the outer side's first
+    /// row, the probes' stage and the build; an empty table's end; the outer side's restriction.
+    /// Once it has run through (`ready`) none of it does anything again: the table is never
+    /// dropped (a batch's is replaced), the probes' stage and the restriction are tried once,
+    /// and whether the inner side is empty is known at the build (its rows, or the batches'
+    /// `total_tuples`) and asked first at the first step. Break: what `step` returns.
+    #[cold]
+    #[inline(never)]
+    fn start(&mut self, ctx: &ExecCtx) -> Result<std::ops::ControlFlow<Option<super::pipe::Item>>> {
         use super::pipe::Item;
+        use std::ops::ControlFlow::{Break, Continue};
         if self.merge && matches!(self.kind, JoinKind::Right | JoinKind::Full) {
             if self.unmatched_right.is_none() {
                 let rows = self.merge_outer(ctx)?;
                 self.merged = rows.into_iter();
                 self.unmatched_right = Some(Vec::new().into_iter());
             }
-            return Ok(self.merged.next().map(|r| Item::Row(r, self.level)));
+            return Ok(Break(self.merged.next().map(|r| Item::Row(r, self.level))));
         }
         // ExecMergeJoin reads the outer side first: without rows, the inner side never
         // runs.
@@ -9192,7 +9251,7 @@ impl HashJoinNode {
                 self.msim = None;
             }
             let Some(l) = self.left.next(ctx)? else {
-                return Ok(None);
+                return Ok(Break(None));
             };
             self.first = Some(l);
         }
@@ -9201,7 +9260,7 @@ impl HashJoinNode {
         let outer_first = self.table.is_none() && self.reads_outer_first();
         if outer_first && self.first.is_none() && self.build_waits(ctx) {
             match self.left.next(ctx)? {
-                None => return Ok(None),
+                None => return Ok(Break(None)),
                 Some(l) => self.first = Some(l),
             }
         }
@@ -9209,7 +9268,7 @@ impl HashJoinNode {
         if !self.tried && self.table.is_none() {
             self.tried = true;
             let p = match self.probe_stage(ctx) {
-                Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx),
+                Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
                 p => p?,
             };
             if let Some(p) = p
@@ -9219,7 +9278,7 @@ impl HashJoinNode {
             }
         }
         match self.build(ctx) {
-            Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx),
+            Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
             r => r?,
         }
         // An empty hash table: no outer row can match, and one that needs no NULL-extended
@@ -9230,7 +9289,7 @@ impl HashJoinNode {
             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right)
             && self.inner_empty()
         {
-            return Ok(None);
+            return Ok(Break(None));
         }
         // An inner or semi join on one oid column: the outer side may leave out the rows of
         // keys the inner side lacks (a catalog scan reads the others through its hash).
@@ -9259,6 +9318,20 @@ impl HashJoinNode {
                     self.left.restrict_keys(k, &keys, ctx)?;
                 }
             }
+        }
+        self.ready = true;
+        Ok(Continue(()))
+    }
+
+    /// The next row (with its level) or part.
+    fn step(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
+        use super::pipe::Item;
+        // (Its start until that has run through, then one test a step: asking it at every step
+        // was 1.2% of agent 361's chain of twelve joins' count.)
+        if !self.ready
+            && let std::ops::ControlFlow::Break(out) = self.start(ctx)?
+        {
+            return Ok(out);
         }
         let level = self.level;
         loop {
@@ -9364,6 +9437,9 @@ impl HashJoinNode {
             // (Read once: the loop writes `self.matched`, so a field read in it is read again for
             // each candidate.)
             let none = self.none;
+            // (Only a right or full join reads which inner rows matched, for its NULL-extended
+            // ones: a store a candidate otherwise, 0.8% of agent 361's chain of twelve joins.)
+            let track = matches!(self.kind, JoinKind::Right | JoinKind::Full);
             while *i < span.1 {
                 let j = t.cand(*span, *i);
                 *i += 1;
@@ -9382,7 +9458,9 @@ impl HashJoinNode {
                     continue;
                 }
                 *matched = true;
-                self.matched[j] = true;
+                if track {
+                    self.matched[j] = true;
+                }
                 if let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut()) {
                     let (keep, cond) = (self.keep.as_deref(), self.cond.as_ref());
                     r.joined(&mut |j| cond.map_or(Ok(true), |c| eval_bool(c, &super::pipe::joined(&l[..], t.inner(j), keep, 0), ctx)), ctx)?;
@@ -9465,6 +9543,26 @@ impl Node for HashJoinNode {
             Some(super::pipe::Item::Row(r, _)) => Ok(Some(r)),
             Some(super::pipe::Item::Part(_)) => Err(crate::error::internal("parts from a join")),
         }
+    }
+
+    /// count(*) over the join: its rows counted as `step` makes them, so every join qual and
+    /// filter is applied for each candidate pair, an outer join's unmatched rows counted, and its
+    /// batches, scans and counters as for its rows; none of them is handed up through the nodes
+    /// above (`AggNode::run`: a chain of twelve joins' count spent 41% of its instructions on its
+    /// rows, the projection over them 7%). Not under EXPLAIN ANALYZE (each node's rows counted
+    /// there), nor once it has started.
+    fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
+        if ctx.instrumented() || self.tried || self.table.is_some() || self.cur.is_some() || self.first.is_some() {
+            return Ok(None);
+        }
+        let mut n = 0u64;
+        while let Some(it) = self.step(ctx)? {
+            match it {
+                super::pipe::Item::Row(..) => n += 1,
+                super::pipe::Item::Part(_) => return Err(crate::error::internal("parts from a join")),
+            }
+        }
+        Ok(Some(n))
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {

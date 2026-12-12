@@ -2059,10 +2059,12 @@ impl<'c> Reader<'c> {
     }
 
     /// Whether `next_count` may give the next runs: a fill read a batch at a time, all of it
-    /// taken, by no key and with no rows left unmade (of column blocks too: `Scan::
-    /// fill_count_cols`).
+    /// taken (no row of it left, unmade or not), by no key. Of column blocks too (`Scan::
+    /// fill_count_cols`), from a source that may count after its lazy fills (`FillRows::
+    /// counts_after_lazy`): the lazy rows still note the taken batch's runs until the next fill,
+    /// and `next_count` clears them.
     fn can_count(&self) -> bool {
-        matches!(self.src, Source::Fill(_)) && self.lazy.as_deref().is_none_or(|l| l.is_empty()) && self.want.is_none() && self.batch.remaining() == 0
+        matches!(&*self.src, Source::Fill(f) if self.lazy.is_none() || f.counts_after_lazy()) && self.want.is_none() && self.batch.remaining() == 0
     }
 
     /// `next_run` for a reader that reads nothing of the rows (`Pre::counts`): how many, none
@@ -2071,6 +2073,10 @@ impl<'c> Reader<'c> {
         let Source::Fill(f) = &mut *self.src else { return None };
         if self.left == 0 || self.done {
             return None;
+        }
+        // (The runs of the batch taken before the count began: none of its rows is left.)
+        if let Some(l) = self.lazy.as_deref_mut() {
+            l.clear();
         }
         let n = match f.fill_count(self.batch, self.left.min(COUNT_FILL)) {
             Ok(n) => n,

@@ -3058,6 +3058,10 @@ struct NarrowIn {
     kernels: Option<Box<[Option<super::kernel::K>]>>,
 }
 
+/// The tuple of the Sort PostgreSQL's plan has below a grouping (`AggNode::sort_tuple`), as
+/// expressions over the input's row and over a row of the columns the sort holds.
+pub(super) type SortTuple = (Vec<crate::sql::expr::Expr>, Vec<crate::sql::expr::Expr>);
+
 pub struct AggNode {
     input: Option<BoxNode>,
     groups: Vec<crate::sql::expr::Expr>,
@@ -3566,14 +3570,37 @@ impl AggNode {
 
     /// Whether the parts of a parallel scan's rows may hold any of its rows, coming in any
     /// order (`Spec::unordered`): every aggregate exact whatever the rows' order (counts,
-    /// integer and numeric sums and averages: no float, no min / max, which keep one of
-    /// equal values), the groups' keys of types whose equal values are identical (no
+    /// integer and numeric sums and averages, and with no groups a min / max over a type
+    /// whose equal values are identical: an integer, a date, a string in its bytes' order;
+    /// no float, no min / max that keeps one of equal values that differ, a numeric's, a
+    /// float's, a bpchar's), the groups' keys of types whose equal values are identical (no
     /// numeric, float or bpchar: the group would show its first row's), and the groups put
     /// out sorted on all their keys (a GroupAggregate's) or one group.
     fn parts_unordered(&self, aggs: &[(Option<super::kernel::K>, bool, super::partial::Partial)], ctx: &ExecCtx) -> bool {
         use super::partial::Partial as P;
         use crate::types::DataType as T;
-        if !aggs.iter().all(|(_, _, p)| matches!(p, P::Count(_) | P::SumInt(_) | P::AvgInt(..) | P::SumNum(_))) {
+        // (A min / max too, where no two equal values differ: which of them a part or
+        // another kept can't be seen. A serial scan of a table past the model's size whose
+        // rows an UPDATE put out of key order is refused its parts unless they may come in
+        // any order (`ScanNode::start_parallel`): its min / max went a row at a time through
+        // `next`, 683 ms where a count took 48 over the same million rows.)
+        // (Without groups only. A grouping sorted in memory is one of many groups: over
+        // 600,000 rows of 300,000 keys the parts cost 15.7% more than the rows through
+        // `next` (2.889 -> 3.343 G), and each worker of a parallel plan held `HELD_GROUPS`
+        // groups where it had sent a part every `PART_ROWS` rows, 552 -> 668 MB with two.)
+        let exact = |i: usize, p: &P| match p {
+            P::Count(_) | P::SumInt(_) | P::AvgInt(..) | P::SumNum(_) => true,
+            P::Best(b) => {
+                self.groups.is_empty()
+                    && !b.keep_old
+                    && !b.bpchar
+                    && self.aggs.get(i).and_then(|a| a.arg_types.first()).is_some_and(|t| {
+                        matches!(t, T::Int2 | T::Int4 | T::Int8 | T::Date | T::Timestamp(_) | T::Timestamptz(_) | T::Oid | T::Bool | T::Text | T::Varchar(_))
+                    })
+            }
+            _ => false,
+        };
+        if !aggs.iter().enumerate().all(|(i, (_, _, p))| exact(i, p)) {
             return false;
         }
         if self.groups.is_empty() {
@@ -3586,6 +3613,72 @@ impl AggNode {
         let e = super::pghash::agg_estimate(plan, ctx);
         let Some(sorted) = &e.sorted else { return false };
         (0..self.groups.len()).all(|i| sorted.iter().any(|(k, ..)| *k == i))
+    }
+
+    /// The input's rows fed to the states of the one group of an aggregation without GROUP
+    /// BY (`run`'s, where its rows aren't aggregated in parts): the states made when the first
+    /// row comes (None: no row; `run` makes the empty group's then), with no key, hash or
+    /// lookup a row. Nothing spills and nothing is modelled without groups: no hash table's
+    /// order, no memory of one. `narrow`: the input's rows are of the columns read alone
+    /// (`NarrowIn`), in flat batches when true.
+    ///
+    /// (Its own function, never inlined: as a branch of `run`'s loops it moved their code,
+    /// the 100,000 groups +0.87% for a path they don't take.)
+    #[inline(never)]
+    fn feed_one_group(
+        &self,
+        input: &mut BoxNode,
+        narrow: Option<&(std::rc::Rc<NarrowIn>, bool)>,
+        share: &[Option<usize>],
+        presorted_agg: Option<usize>,
+        ctx: &ExecCtx,
+    ) -> Result<Option<Vec<AggState>>> {
+        let begin = || -> Result<Vec<AggState>> {
+            let mut states = self.states(&[], ctx)?;
+            if let Some(p) = presorted_agg {
+                states[p].set_presorted();
+            }
+            Ok(states)
+        };
+        let fed = |aggs: &[AggCall], states: &mut [AggState], row: &[Value]| -> Result<()> {
+            ctx.check()?;
+            for ((a, st), sh) in aggs.iter().zip(states.iter_mut()).zip(share) {
+                if sh.is_none() {
+                    feed(a, st, row, ctx)?;
+                }
+            }
+            Ok(())
+        };
+        let mut states: Option<Vec<AggState>> = None;
+        match narrow {
+            // (A scan's batches of the columns read.)
+            Some((n, true)) => {
+                while let Some((fvals, fwidth)) = input.next_flat(ctx)? {
+                    flat_batch_fits(fvals.len(), fwidth, n.cols.len())?;
+                    if fvals.is_empty() {
+                        continue;
+                    }
+                    if states.is_none() {
+                        states = Some(begin()?);
+                    }
+                    let st = states.as_mut().expect("the group");
+                    for row in fvals.chunks_exact(fwidth) {
+                        fed(&n.aggs, st, row)?;
+                    }
+                }
+            }
+            other => {
+                let aggs: &[AggCall] = other.map_or(&self.aggs[..], |(n, _)| &n.aggs[..]);
+                if let Some(row) = input.next(ctx)? {
+                    let st = states.insert(begin()?);
+                    fed(aggs, st, &row)?;
+                    while let Some(row) = input.next(ctx)? {
+                        fed(aggs, st, &row)?;
+                    }
+                }
+            }
+        }
+        Ok(states)
     }
 
     /// A new group's aggregate states; direct arguments see the group's key.
@@ -3772,9 +3865,10 @@ impl AggNode {
                     }
                     ok.then_some(cols)
                 })();
+                let target = self.sort_tuple(0, keys, held.as_deref(), ctx);
                 let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
-                input = super::nodes::sort_all(input, keys, types, held, counted, ctx)?;
+                input = super::nodes::sort_all_as(input, keys, types, held, target.as_deref(), counted, ctx)?;
             } else if let Some(keys) = presort {
                 let mut rows = Vec::new();
                 while let Some(r) = input.next(ctx)? {
@@ -3969,7 +4063,14 @@ impl AggNode {
             // (The first pass over a scan's rows of the columns read alone, a batch at a
             // time where it has them, `fwidth` values a row: its own loop. In one loop with
             // the rows below, those paid 12 to 27 instructions each for the choice.)
-            if let Some((n, flat)) = narrow.as_ref().filter(|_| batch.is_none()) {
+            // (No GROUP BY: one group, each row feeding its states, in a function of its own:
+            // `feed_one_group`. Chosen here, once: in the rows' turns below each row made an
+            // empty key, hashed it and looked its group up.)
+            if self.groups.is_empty() && !parts && spill.is_none() && batch.is_none() {
+                if let Some(states) = self.feed_one_group(&mut input, narrow.as_ref(), &share, presorted_agg, ctx)? {
+                    groups.push((Vec::new(), states));
+                }
+            } else if let Some((n, flat)) = narrow.as_ref().filter(|_| batch.is_none()) {
                 let (mut fvals, mut fwidth, mut fat): (Vec<Value>, usize, usize) = (Vec::new(), 1, 0);
                 loop {
                     let owned: Row;
@@ -4878,7 +4979,9 @@ impl AggNode {
         let types = self.input_types(plan_in);
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
         let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
-        let input = super::nodes::sort_all(input, &keys, types, self.sort_held(), counted, ctx)?;
+        let held = self.sort_held();
+        let target = self.sort_tuple(1, &keys, held.as_deref(), ctx);
+        let input = super::nodes::sort_all_as(input, &keys, types, held, target.as_deref(), counted, ctx)?;
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)
         let open = if n == 0 { Some((Vec::new(), self.stream_states(&[], &presorted, ctx)?)) } else { None };
@@ -4949,6 +5052,77 @@ impl AggNode {
             keys
         });
         (presort, presorted_agg)
+    }
+
+    /// The tuple of the Sort PostgreSQL's plan has below this grouping, make_group_input_target's
+    /// list: the grouping keys as they are computed, then the columns the aggregates read
+    /// (and a presorted aggregate's computed sort key after those). A column only a computed
+    /// key reads is none of it, and a tuple of one column is sorted as a datum
+    /// (`ExtSort::layout`: what the tuplesort counts of a tuple, and so where it leaves
+    /// work_mem). `held`: the columns the sort holds (`sort_held`).
+    ///
+    /// Made once a statement for the pre-sort at `site` (0: `run`'s, 1: the streamed
+    /// grouping's; their keys aren't the same, and a node can sort through either) and kept
+    /// with the plan node's estimate, in both forms the sort may hold its rows in: a grouping
+    /// in a correlated sub-select runs once a row of the enclosing query, its node made anew
+    /// each time, and builds nothing again. None where every key is a column: the list is
+    /// then the held columns, which is what the sort counts without it.
+    fn sort_tuple(
+        &self,
+        site: usize,
+        keys: &[SortKey],
+        held: Option<&[usize]>,
+        ctx: &ExecCtx,
+    ) -> Option<std::rc::Rc<SortTuple>> {
+        use crate::sql::expr::Expr as E;
+        fn bare(mut e: &E) -> &E {
+            while let E::Collate(x, ..) | E::Relabel(x, _) = e {
+                e = x;
+            }
+            e
+        }
+        // (Asked first, and of the keys alone: the usual grouping needs no list, and no
+        // estimate looked up for one.)
+        if keys.iter().all(|k| matches!(bare(&k.expr), E::Col(..))) {
+            return None;
+        }
+        let est = super::pghash::agg_estimate(self.plan.as_ref()?, ctx);
+        est.sort_tuples[site]
+            .get_or_init(|| {
+                let held = held?;
+                // (The grouping keys lead the sort's; a presorted aggregate's follow them. A
+                // computed one of those is a junk entry after the columns, as
+                // prepare_sort_from_pathkeys adds it.)
+                let ngroups = self.groups.len().min(keys.len());
+                let mut t: Vec<E> = Vec::new();
+                for k in &keys[..ngroups] {
+                    if !t.iter().any(|x| x.same_as(&k.expr)) {
+                        t.push(k.expr.clone());
+                    }
+                }
+                for a in &self.aggs {
+                    for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
+                        e.walk(&mut |x| {
+                            if let E::Col(i, _) = x
+                                && !t.iter().any(|y| matches!(bare(y), E::Col(j, _) if j == i))
+                            {
+                                t.push(x.clone());
+                            }
+                        });
+                    }
+                }
+                for k in &keys[ngroups..] {
+                    if !t.iter().any(|x| bare(x).same_as(bare(&k.expr))) {
+                        t.push(k.expr.clone());
+                    }
+                }
+                // (And over the held rows, the form the sort usually has them in: each column
+                // by its place among `held`, as the sort remaps its keys.)
+                let place = |c: usize| held.iter().position(|h| *h == c).unwrap_or(usize::MAX);
+                let over_held = t.iter().map(|e| e.clone().remap_cols(&place)).collect();
+                Some(std::rc::Rc::new((t, over_held)))
+            })
+            .clone()
     }
 
     /// The columns a Sort below this grouping holds, as make_group_input_target lists them:

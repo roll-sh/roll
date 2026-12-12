@@ -474,6 +474,7 @@ fn stand_in_scan(table: Arc<Table>, filter: Option<Expr>) -> ScanPlan {
         table,
         index: None,
         filter,
+        pred_implied: None,
         with_key: false,
         reverse: false,
         mark: None,

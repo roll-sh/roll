@@ -118,6 +118,10 @@ pub struct Models {
     /// A bit per group of table oids, set (for good) once one of them, too big to model, may
     /// keep a row's lock (`estlocks`): writes past the model look no further for the others.
     locks_maybe: [std::sync::atomic::AtomicU64; 16],
+    /// A bit per group of table oids, set (for good) once a VACUUM of one of them, too big to
+    /// model, made its visibility map known (`EstHeap::vm`): deletes and index-only scans of
+    /// the others look no further.
+    vm_maybe: [std::sync::atomic::AtomicU64; 16],
     /// The pages updates past the model changed, for all tables (`estpages`). Taken under a
     /// shard's lock, never the other way round.
     pages: parking_lot::Mutex<estpages::Record>,
@@ -136,6 +140,7 @@ impl Default for Models {
             untracked_maybe: Default::default(),
             est_dirty: Default::default(),
             locks_maybe: Default::default(),
+            vm_maybe: Default::default(),
             pages: Default::default(),
         }
     }
@@ -169,6 +174,18 @@ impl Models {
     fn maybe_locks(&self, table: u32) -> bool {
         let (w, b) = Self::untracked_bit(table);
         self.locks_maybe[w].load(std::sync::atomic::Ordering::Acquire) & b != 0
+    }
+
+    /// Table `table`, too big to model, may have a visibility map known (`EstHeap::vm`).
+    fn maybe_vm(&self, table: u32) -> bool {
+        let (w, b) = Self::untracked_bit(table);
+        self.vm_maybe[w].load(std::sync::atomic::Ordering::Acquire) & b != 0
+    }
+
+    /// A VACUUM made table `table`'s map past the model known.
+    fn note_vm(&self, table: u32) {
+        let (w, b) = Self::untracked_bit(table);
+        self.vm_maybe[w].fetch_or(b, std::sync::atomic::Ordering::Release);
     }
 
     /// Table `table` keeps a row lock past the model (`estlocks`).
@@ -307,6 +324,10 @@ struct EstHeap {
     /// first one's key, the page, its line pointer). A row's place is the last run at or
     /// before its key, its offset counted from there in storage order.
     runs: Vec<(Vec<u8>, u32, u16)>,
+    /// Where the last run's next row goes: a row that goes in anywhere else begins a run of its
+    /// own (another version took the line pointers between, as an update's new version on the
+    /// page being filled does). None: not known (a restart), and the next row begins one.
+    run_next: Option<Tid>,
     /// The TIDs of versions put out of key order (an update's new version), by a hash of
     /// their rows' keys (`key_hash`), at most `moved_max`.
     moved: HashedMap<Tid>,
@@ -321,6 +342,11 @@ struct EstHeap {
     limit: u32,
     /// Rows whose latest version has a lock's xmax (`estlocks`), by their keys' hashes.
     locks: estlocks::Locks,
+    /// Every page is all-visible as the visibility map past the model has it: a lazy VACUUM
+    /// left them so (its relallvisible), and nothing wrote since (heap_insert, heap_update and
+    /// heap_delete clear a page's bit; which page isn't known here, so any write clears this).
+    /// False: an index-only scan's every entry is a heap fetch, as before. In memory only.
+    vm: bool,
 }
 
 /// A map keyed by hashes already mixed (`key_hash`): used as they are.
@@ -439,12 +465,14 @@ impl EstHeap {
             fill_key: None,
             tail: None,
             runs: Vec::new(),
+            run_next: None,
             moved: HashedMap::default(),
             dirty: false,
             log: estkeep::Log::default(),
             sent: None,
             limit: 0,
             locks: Default::default(),
+            vm: false,
         }
     }
 
@@ -460,6 +488,8 @@ impl EstHeap {
     /// the file as far as the bulk insert has extended it so far (RelationAddBlocks), the
     /// pages past the first fresh.
     fn add_in(&mut self, len: usize, fillfactor: usize, mut bulk: Option<BulkOf>, put: Put) -> Option<Tid> {
+        // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
+        self.vm = false;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
         if self.reusable >= need {
             self.reusable -= need;
@@ -548,6 +578,7 @@ impl EstHeap {
     /// True: a run began with a key not given (`key` None), for the caller to give it.
     fn placed(&mut self, key: Option<&[u8]>, tid: Option<Tid>, appended: bool) -> bool {
         self.writes += 1;
+        self.vm = false;
         let Some(tid) = tid else {
             self.unplace();
             return false;
@@ -555,9 +586,17 @@ impl EstHeap {
         if self.order == EstOrder::Unplaced {
             return false;
         }
-        // (A key past every other's at the end of the file: its page's run, counted on.)
+        // (A key past every other's at the end of the file: the run's next row, counted on,
+        // when it went in at the run's next line pointer.)
         if appended {
-            if self.runs.last().is_none_or(|r| r.1 != tid.0) {
+            let on = self.runs.last().is_some_and(|r| r.1 == tid.0) && self.run_next == Some(tid);
+            self.run_next = Some((tid.0, tid.1 + 1));
+            if !on {
+                // (As many as `moved` keeps at most: past them the rows come as stored.)
+                if self.runs.len() >= moved_max() {
+                    self.unplace();
+                    return false;
+                }
                 self.runs.push((key.map_or_else(Vec::new, <[u8]>::to_vec), tid.0, tid.1));
                 return key.is_none();
             }
@@ -582,6 +621,7 @@ impl EstHeap {
     fn unplace(&mut self) {
         self.order = EstOrder::Unplaced;
         self.runs = Vec::new();
+        self.run_next = None;
         self.moved = HashedMap::default();
         self.log = estkeep::Log { reset: true, ..Default::default() };
     }
@@ -622,6 +662,46 @@ impl EstHeap {
         let (first, page, off) = &self.runs[i];
         let o = i64::from(*off).checked_add(rowid(key)?.checked_sub(rowid(first)?)?)?;
         (1..=relsize::MAX_HEAP_TUPLES as i64).contains(&o).then_some((*page, o as u16))
+    }
+
+    /// `rowid_tid` of a row the caller found not in `moved`, its run looked for at `hint` and
+    /// the one after first (the previous row's: a bulk DELETE's rows come in key order), then
+    /// searched; `hint` is left at the row's run.
+    fn run_tid(&self, key: &[u8], hint: &mut usize) -> Option<Tid> {
+        use crate::storage::keys::rowid_of as rowid;
+        if self.order == EstOrder::Unplaced {
+            return None;
+        }
+        let holds = |i: usize| {
+            self.runs.get(i).is_some_and(|r| r.0.as_slice() <= key) && self.runs.get(i + 1).is_none_or(|n| key < n.0.as_slice())
+        };
+        let i = match (holds(*hint), holds(*hint + 1)) {
+            (true, _) => *hint,
+            (_, true) => *hint + 1,
+            _ => self.runs.partition_point(|r| r.0.as_slice() <= key).checked_sub(1)?,
+        };
+        *hint = i;
+        let (first, page, off) = &self.runs[i];
+        let o = i64::from(*off).checked_add(rowid(key)?.checked_sub(rowid(first)?)?)?;
+        (1..=relsize::MAX_HEAP_TUPLES as i64).contains(&o).then_some((*page, o as u16))
+    }
+}
+
+/// Whether every page of table `t`, too big to model, is all-visible as its visibility map
+/// past the model has it (`EstHeap::vm`): an index-only scan's entries are then no heap
+/// fetches. False: not known, every entry a fetch, as before.
+pub fn estimated_all_visible(t: u32, db: &Database) -> bool {
+    db.relfiles.maybe_vm(t) && db.relfiles.of(t).read().estimated.get(&t).is_some_and(|e| e.vm)
+}
+
+/// A delete of table `t`, too big to model, clears a page's all-visible bit (heap_delete),
+/// where a VACUUM left them all set.
+fn vm_deleted(t: u32, db: &Database) {
+    if !db.relfiles.maybe_vm(t) {
+        return;
+    }
+    if let Some(e) = db.relfiles.of(t).write().estimated.get_mut(&t) {
+        e.vm = false;
     }
 }
 
@@ -3724,12 +3804,44 @@ pub fn row_locked(t: &Table, key: &[u8], mode: RowLockMode, ctx: &ExecCtx) -> Re
     Ok(())
 }
 
+/// A heap tuple's length (t_len) for `row`, its values that go out of line taken out (`layout`).
+pub fn row_tuple_len(t: &Table, row: &[Value], ctx: &ExecCtx) -> usize {
+    layout_len(t, row, ctx, &HashSet::new(), None).0
+}
+
+/// heap_delete of rows of table `t`, too big to model (each key, its tuple's length, the TID
+/// it is stored with when known): each version stays on its page dead until a prune, which an
+/// update's read of the page runs (`estpages`), as the pages updates changed keep theirs. A
+/// row's page as an update finds it (`untracked_write`); a row placed nowhere is left out.
+fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Option<Tid>)>, ctx: &ExecCtx) {
+    let xid = ctx.txn.borrow_mut().cur_xid();
+    let fillfactor = heap_fillfactor(t);
+    let db = &ctx.sess.db;
+    let rf = db.relfiles.of(t.oid).read();
+    let Some(e) = rf.estimated.get(&t.oid) else { return };
+    let mut rec = db.relfiles.pages.lock();
+    // (The run and the record's page slot the previous row was in: the next is likely there.)
+    let (mut run, mut slot) = (0, 0);
+    for (key, len, stored) in rows {
+        let h = key_hash(key);
+        let page = rec.row(h).map(|r| r.0).or_else(|| e.moved.get(&h).map(|t| t.0)).or_else(|| stored.or_else(|| e.run_tid(key, &mut run)).map(|t| t.0));
+        if let Some(page) = page {
+            rec.deleted_on(t.oid, page, len, fillfactor, xid, &mut slot);
+        }
+        // (The row is gone: an entry for its key is no row's now.)
+        rec.row_moved(h, None, false);
+    }
+}
+
 /// A row is about to be deleted (heap_delete, and its out-of-line values).
 pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx: &ExecCtx) -> Result<()> {
     if !ensure(t, indexes, ctx)? {
         if t.toast != 0 && toast_gone(t, old, None, ctx) {
             lock_toast(t, ctx)?;
         }
+        vm_deleted(t.oid, &ctx.sess.db);
+        let len = layout_len(t, old, ctx, &HashSet::new(), None).0;
+        est_deleted(t, std::iter::once((key, len, scanned_tid(t.oid, key).flatten())), ctx);
         return estlocks::replaced(t, key, None, ctx);
     }
     let db = &ctx.sess.db;
@@ -3774,12 +3886,14 @@ pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx
 /// lock taken once: the table's model checked once, its rows' tuples deleted under one write
 /// lock (their kept xmax records after it). Past the model, `gone(i)` says whether row `i`'s
 /// values went out of line in its tuple (`toast_gone`), asked of each row until one has, as
-/// the TOAST relation is locked then.
+/// the TOAST relation is locked then; `sized(i)` gives row `i`'s tuple length and the TID it is
+/// stored with, when known, for the pages it leaves dead tuples on (`est_deleted`).
 pub fn deleted_rows(
     t: &Table,
     indexes: &[BoundIndex],
     keys: &[&[u8]],
     gone: &mut dyn FnMut(usize) -> Result<bool>,
+    sized: &mut dyn FnMut(usize) -> Result<(usize, Option<Tid>)>,
     ctx: &ExecCtx,
 ) -> Result<()> {
     if keys.is_empty() {
@@ -3794,6 +3908,13 @@ pub fn deleted_rows(
                 }
             }
         }
+        vm_deleted(t.oid, &ctx.sess.db);
+        let mut rows = Vec::with_capacity(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            let (len, tid) = sized(i)?;
+            rows.push((*k, len, tid));
+        }
+        est_deleted(t, rows.into_iter(), ctx);
         for key in keys {
             estlocks::replaced(t, key, None, ctx)?;
         }
@@ -6354,6 +6475,11 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
         ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon);
+        // (Every page it counts all-visible, as its relallvisible: the map known again.)
+        if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
+            ctx.sess.db.relfiles.note_vm(t.oid);
+            e.vm = true;
+        }
         return Ok(None);
     }
     let db = &ctx.sess.db;

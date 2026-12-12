@@ -2062,6 +2062,83 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## A DELETE's dead tuple past the model (2026-12-12, agent 351)
+
+HANDOFF "Tables past the model: a DELETE's dead tuple, and the update that prunes it and stays" has
+the change. Plain dist builds:
+- **b40**: origin `2096d744dc`.
+- **n80**: `b1fcd94721`, the change on b40 (the code handed in, replayed).
+- **n78 / n79**: the first build, before the cuts: n78 = `f30b21f0df` (cand/a351-44 on
+  `668449dcb8`), n79 = `68ccb0c9fd` on `2096d744dc`. n79 against n78 crossed an origin change
+  (cand/a362-33), so the first build's TPC-B pair isn't the change's.
+
+The bulk script, G instructions a step, B/N/N/B:
+
+| step | b40 | n80 | |
+|---|---|---|---|
+| delete_quarter | 3.622 / 3.622 | 3.823 / 3.823 | +5.55% |
+| update_half | 9.743 / 9.746 | 9.757 / 9.757 | +0.13% |
+| create_index | 2.228 / 2.225 | 2.216 / 2.210 | -0.61% |
+| the others | | | within +-0.4% (truncate and drop_table, under 0.01 G, aside) |
+
+The first build: delete_quarter 3.622 / 3.621 (n78) -> 3.912 / 3.912 (n79), +8.0%.
+
+`delete_quarter` deletes 250,000 rows past the model: +201 M is about 800 instructions a row (the
+first build: 1,160). Its profile (`instructions:upp`, period 100,003, roll's connection threads
+1.383 -> 1.584 G):
+
+| | M |
+|---|---:|
+| `est_deleted`, inlined in `delete_batch_rows` (the key's hash, the record's row entry, `moved`, the row's entry cleared) | +86.0 |
+| `storage::row::stored_tuple_len` (the row's tuple length from its stored bytes) | +68.4 |
+| `EstHeap::run_tid` (the first build's `rowid_tid`: +23 M) | +16.4 |
+| `Record::deleted_on` | +13.4 |
+| `scan::stored_tid` | +6.5 |
+
+TPC-B-like, 32 clients, 480,000 seeded, exact instructions a transaction on the connection threads,
+B/N/N/B: b40 270,247 / 271,115; n80 267,611 / 266,328 (level; TPC-B runs no DELETE).
+
+362's repro (420,000 rows past the model, its six steps; `~/.cache/a351/probes/ouprobe.sh`): with
+n80 every page holds as many tuples as 18.6's (pages 636, 1273, 1910, 2547: 141 / 141 / 142 / 141;
+page 2949: 134); the sum is still `1.200000002939596e+18` (18.6: `1.2000000029395932e+18`), the rows'
+order within pages (cand/a351-46).
+
+## An index-only scan past the model after a VACUUM (2026-12-09, agent 351)
+
+HANDOFF "Tables past the model: an index-only scan after a VACUUM fetches nothing" has the change.
+Plain dist builds:
+- **b39**: `e0c398a28c`.
+- **n76**: `7a01ebdeb2` on it (the flag, cleared through a wrapper around `add_in`).
+- **n77**: `91ba491fdc` (the flag cleared in `add_in` itself; the code handed in).
+
+TPC-B-like, 32 clients, 480,000 seeded, exact instructions a transaction on the connection threads
+(three B/N/N/B pairs):
+
+| | b39 | new | new | b39 |
+|---|---:|---:|---:|---:|
+| pair 1 (n76) | 263,534 | 265,430 | 267,086 (2 compactions) | 264,169 |
+| pair 2 (n76) | 266,080 | 266,154 | 267,939 | 263,776 |
+| pair 3 (n77) | 267,835 (2 compactions) | 263,123 | 260,456 | 262,913 |
+| its flush thread | 53,618 | 29,275 | 34,204 | 33,011 |
+
+The means are 264,718 (b39) and 265,031 (the flag), +0.12%. One pair reads anywhere from -3.6k to
++2.3k. n76's and n77's `add_in` are both 0x541 bytes (b39's 0x53a), and `placed` is 0x288 in all
+three. An LBR profile of each of b39 and n77 (cg32, period 4,000,003, about 9,500 and 10,000
+samples): `untracked_write` 95 -> 131 samples, of them `rowid_tid` 20 -> 33, `est_entries` 19 -> 29,
+`placed` 7 -> 15, `add_in` 4 -> 1. The first two are code this doesn't change, and functions
+nothing touched move by 20-35 samples in the same pair (`with_search_path` 87 -> 128,
+`TxnState::lock` 93 -> 122).
+
+The probe (`~/.cache/a351/probes/hfprobe.sh`: 20,000 rows, limit 5,000, a PK table and one with a
+plain index, VACUUM, `count(*) WHERE id < 2000` as an Index Only Scan, then one UPDATE and one
+DELETE of each, and the scan again):
+
+| | 18.6 | b39 | n77 |
+|---|---:|---:|---:|
+| Heap Fetches after VACUUM (each table) | 0 | 1,999 | 0 |
+| after the UPDATE and DELETE | 131 | 1,998 | 1,998 |
+| `idx_tup_fetch` (each table) | 131 | 3,999 | 2,000 |
+
 ## The pages updates past the model changed, kept across a clean restart (2026-12-09, agent 351)
 
 HANDOFF "Tables past the model: the pages updates changed kept across a clean restart; HOT by
@@ -3848,6 +3925,98 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## The walk for a system column: what looking at every node costs a statement (2026-12-12, agent 361)
+
+cand/a361-27 (HANDOFF "A system column anywhere in a statement"): `binder/mod.rs` `mentions_sys_column` runs
+once for each statement the binder binds, and is now a search of every node of the parse tree
+(`sql/nodewalk.rs` `any`, generated) where it walked with pg_query's `nodes()`.
+
+Builds: verify (the coordinator's call: no dist lane statement is bound again once templated), v15 = the
+candidate's tree with origin's `mentions_sys_column` and its call sites (the old walk), v16 = the candidate.
+Lane a (`bench/ptpipe-b.sh`: a server on a copy of the probe data, pgbench -M simple from the lane's client,
+perf stat of the server's cgroup around each rep), user instructions a statement, a group a server start:
+
+| statements | v15, the old walk | v16, the generated walk |
+|---|---|---|
+| point selects by primary key over 100,000 rows, the value in the text, 50 a Query message, 2,000 messages a rep (`pi-sel50.pgb`) | 342,804 345,071 342,388 342,929 / 342,977 343,268 342,401 347,559 | 341,950 342,548 346,636 341,417 / 341,929 342,445 346,309 341,794 |
+| TPC-B transactions (BEGIN, the five statements, END), values in the text, 8 transactions a message, 400 messages a rep (`pi-tpcb8.pgb`) | 217,916 217,734 217,701 / 218,066 217,584 217,643 | 217,503 217,143 217,004 / 217,466 217,016 217,275 |
+
+Level; the generated walk reads 0.2% under the old one. The candidate's first form (a hand-written child
+list and a stack, dropped for the generated walk) against the same old walk: point selects 343,550 348,513
+342,871 342,865 / 343,327 344,016 348,127 342,931 / 343,576 343,797 347,537 342,822 -> 342,874 343,028
+347,584 342,668 / 343,080 348,282 342,153 342,703; TPC-B 218,169 217,716 217,964 / 218,023 218,047 218,003
+-> 217,689 217,322 217,397 / 217,658 217,271 218,077.
+
+How the statements were chosen. The walk only runs where a statement is bound:
+
+- pgbench -M extended pipelines of the same point select (`bench/ptpipe-ext.sh`): 53,183 to 53,186 and 52,399
+  to 52,538 on two starts of the old walk's build, 52,534 to 52,535 and 52,816 to 52,819 on two of the
+  first form's. The same level to the instruction in both (52,534): the statement's text is the same each
+  time and it is not bound again.
+- One point select a message with the value in its text (-M simple, 20,000 a rep): 60,397 to 64,752 and
+  61,564 to 63,442 after the first rep; the spread is the round trips' (the server's wakeups). It goes
+  through the statement templates (`sql/literals.rs`) and isn't bound again either.
+- Several statements a message are each parsed, bound and planned: 345,228 to 346,050 a statement at 10 a
+  message, 342,153 to 343,080 at 50, 342,919 to 342,930 at 200. That is the cost the table above measures
+  the walk on; that such a message doesn't use the templates is in HANDOFF's Left, not looked into.
+
+## CREATE TABLE AS under a Gather: what starting its Gathers costs (2026-12-11, agent 361)
+
+HANDOFF "CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers" has the change:
+statistics and what other backends see, on DDL paths only. No dist pair (no query runs through those paths);
+the verify builds of one tree, **vb** with the three calls undone and **va** with them (cand/a361-26's code).
+`a361g_t`: 1,000,000 rows of `(id, k, t, f)`, `k` of 40 values. max_parallel_workers_per_gather 2,
+parallel_setup_cost 0, min_parallel_table_scan_size 0. M user instructions of the server a statement
+(`pinstr.sh`; each statement after a DROP TABLE IF EXISTS of its target), a figure a server start, the server
+left to settle before each.
+
+| | vb | va |
+|---|---|---|
+| `CREATE TABLE ... AS SELECT id, k FROM a361g_t WHERE k = 3` (Gather, 25,000 rows) | 646.3, 646.8 | 647.4, 646.9 |
+| `... AS SELECT k, count(*), sum(f) FROM a361g_t GROUP BY k` (Gather Merge) | 635.8, 635.5 | 635.9, 636.1 |
+| `... AS SELECT 1` (no Gather) | 19.70, 19.83 | 19.74, 19.77 |
+| `... AS SELECT id, k, f FROM a361g_t WHERE f >= 0` (Seq Scan, 1,000,000 rows) | 9,551, 9,493 | 9,384, 9,379 |
+
+The last row's table is flushed and compacted in and past its window (the cells measured right after it read
+1,100 to 3,700 M in either build: they are measured apart above); on another state of the data directory the
+same statement read 12,329 and 15,239 M on va. Not a figure to compare builds by.
+
+## The Sort below a GroupAggregate: its tuple as PostgreSQL lists it (2026-12-10, agent 361)
+
+HANDOFF "The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and
+where it leaves work_mem" has the change. Plain dist builds (`tools/dist.sh`): **b48** = origin `c89ab1e66b`,
+**n49** = `be953e8e19` (the list kept on the grouping's node: dropped), **n50** = `eaee426f4d` (the list kept
+with the plan node's estimate; cand/a361-25's code). M user instructions of the server a statement
+(`pinstr.sh`), one figure a server start.
+
+| | b48 | n49 | n50 |
+|---|---|---|---|
+| grouping of 1M rows by `k % 7`, sum(f), sorted in memory | 3,430.2, 3,430.3, 3,430.4, 3,430.1 | 3,386.3, 3,386.4 | 3,388.3, 3,389.1 (-1.2%) |
+| the same at work_mem 4MB (on tape) | 5,207.8 (four starts) | 4,238.0, 4,238.0 | 4,235.0, 4,235.1 (-18.7%) |
+| grouping of 1M rows by a plain column, sum(f) | 3,015.4, 3,005.8, 3,005.8, 3,015.3 | 3,006.8, 3,016.4 | 3,007.2, 3,007.5 |
+| correlated: count(DISTINCT v) GROUP BY t, 20,000 runs (362's corr_group) | 924.0, 929.1, 929.4, 924.0 | 924.5, 931.0 | 919.6, 929.1 |
+| correlated: string_agg(t, ',' ORDER BY t) GROUP BY v (362's corr_ordagg) | 1,000.1, 1,007.9, 1,008.2, 999.6 | 1,034.0, 1,040.5 (+3.3%) | 1,001.8, 1,009.4 |
+| the same GROUP BY v % 3 | 1,131.4, 1,134.6, 1,134.8, 1,131.4 | 1,200.3, 1,206.8 (+6.1%) | 1,139.9, 1,147.2 (+0.7 to +1.1%) |
+
+n49 built the list in a cell on the AggNode. In the two last rows the grouping sits below the sub-select's top
+aggregate and the list was built at each of the 20,000 runs (about 1,650 and 3,400 instructions): that node
+keeps nothing from one run to the next. n50 asks for no list where every sort key is a column and otherwise
+keeps it with the plan node's estimate for the statement; what the computed-key row still pays, 400 to 650
+instructions a run, is the estimate's lookup and `ExtSort::layout` at each sort.
+
+### Level checks, b48 / n50
+
+TPC-H SF1, the 22 (lane C; b48 four passes, n50 two; hashes equal in every pass; the 582 plan lines of EXPLAIN
+with costs all the same): 65.162 -> 65.155 G (-0.01%); the largest moves q02 -0.53%, q13 -0.50%, q11 -0.26%,
+q18 +0.15% (their pass-to-pass spread; b48 / n49 before: 65.149 -> 65.137, q13 -0.76%).
+
+Point select, pipelined (instructions a statement, five readings a start): prepared b48 25,873 to 25,884 and
+25,960 to 25,977 and 25,875 to 25,881 (three starts), n50 25,905 to 25,913 and 25,870 to 25,879 and 25,871 to
+25,879; planned each time b48 43,215 to 43,218, n50 43,212 to 43,216. Agent 362's join (M): no workers b48
+8,255.4, 8,298.2, 8,250.2 (three starts), n50 8,298.1, 8,298.3, 8,250.1, n49 8,298.3: two levels a binary,
+the same two in each; two workers, work_mem 4MB b48 6,972.3 to 6,974.8, n50 6,981.4 to 6,983.5; 1MB b48 7,136.1
+to 7,139.2, n50 7,134.5 to 7,139.7.
+
 ## A FROM subquery's Subquery Scan (order, Filter, quals' order, charge): level checks (2026-12-09, agent 361)
 
 HANDOFF "A FROM subquery's Subquery Scan: its grouping's order under the query's ORDER BY, its Filter and the
@@ -5022,6 +5191,129 @@ transaction's total: -0.75% (meas107's means, 324,491 -> 322,056) and -1.99% (me
 the lane's load over the session, 1,394 to 4,417 tps), so the totals' ranges overlap. The one-level
 variant: 327,528 / 324,653, its trims 5.4k / 6.4k against origin's 6.4k, no clear win.
 
+## A modelled table's serial index-only scan: the plain dist pair (2026-12-09, agent 352)
+
+HANDOFF "A modelled table's serial index-only scan makes its rows from the index entries" has what
+changed. Plain dist builds (`tools/dist.sh`): **b111** = origin `b210741bcb`, **n114** = this
+candidate's code on it (`8024ed7341`; replayed onto origin `0a5a5a91ed` with the same lines). User
+instructions a statement, counted exactly, lane A, B / N / N / B, no parallel workers.
+
+Agent 361's repro (t: id int, y text md5, k text of 1,000 values, m int of 1,000 values; 300,000 rows,
+an index on each, VACUUM ANALYZE), 10 executions a pass:
+
+| statement | PostgreSQL 18.6 | b111 | n114 |
+|---|---:|---:|---:|
+| `SELECT m, count(*) FROM t GROUP BY m`, Index Only Scan | 202 M | 2,050 / 2,028 M | 740 / 762 M (-63%) |
+| the same, Seq Scan | 342 M | 307 / 307 M | 307 / 307 M |
+| `SELECT DISTINCT m FROM t`, Index Only Scan | 166 M | 1,900 / 1,900 M | 788 / 802 M (-58%) |
+| the same, Seq Scan | 328 M | 916 / 766 M | 919 / 919 M |
+
+Agent 362's correlated cells (`scout4.sh`'s, rebuilt: kv 100,000 rows, a primary key, never
+vacuumed; an index-only outer side, a point index scan inside, 20,000 runs): corr_group 951.0 / 951.3
+-> 945.7 / 945.1 M (-0.6%), corr_ordagg 1,026.8 / 1,026.9 -> 1,016.0 / 1,015.9 M (-1.1%). (The first
+build, without `ios_location`, looked each row up in the model twice there: +1.5% / +1.0%.)
+
+TPC-H SF1, the 22 (lane C, b111 / n114 / n114 / b111, hashes equal): 65.168 -> 65.165 G; q13 3.530 /
+3.503 -> 3.503 / 3.507 G, inside b111's own spread. l0probe (on the first build, n112): every cell
+within ±0.1% but none/point_cold (-4.7%, its b111 passes spread 7.1%). TPC-B, 32 clients (n112):
+310,690 / 306,457 -> 310,050 / 305,281 user instructions a transaction.
+
+## The vendored skiplist through `NodeRef`: lsm-states and TPC-B (2026-12-10, agent 352)
+
+HANDOFF "The vendored skiplist reaches its nodes through `NodeRef`, as upstream's master does" has what
+changed. Plain dist builds (`tools/dist.sh`) on origin `5fc5e821c1`: **b118** = origin, **n118** = this
+candidate's code (`970c809988`; the quick-check line, which isn't built, came after). Lane A, B / N / N / B.
+
+lsm-states (oltp, scale 10, user instructions a statement; states a and b):
+
+| state | cell | b118 | n118 | |
+|---|---|---:|---:|---:|
+| a | point | 32,872 / 32,804 | 32,789 / 33,054 | +0.25% |
+| a | point_simple | 39,643 / 39,069 | 39,282 / 38,994 | -0.55% |
+| a | range100 | 265,286 / 264,591 | 264,921 / 265,074 | +0.02% |
+| a | range1k | 1,664,715 / 1,665,233 | 1,664,751 / 1,664,953 | -0.01% |
+| b | point | 33,032 / 33,338 | 33,000 / 33,376 | +0.01% |
+| b | point_simple | 39,384 / 39,104 | 39,325 / 39,632 | +0.60% |
+| b | range100 | 267,453 / 267,379 | 267,485 / 267,471 | +0.02% |
+| b | range1k | 1,668,491 / 1,668,394 | 1,668,368 / 1,669,016 | +0.01% |
+
+TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000 warmed + 480,000
+counted; user instructions a transaction counted exactly per thread, `commit_grouped`'s share from an LBR
+call graph of the same run, inclusive). Foreign load 5.3-5.8 cores:
+
+| run | a transaction | `commit_grouped` |
+|---|---:|---:|
+| b118 | 311,438 | 25,413 (8.16%) |
+| n118 | 303,767 | 26,519 (8.73%) |
+| n118 | 309,917 | 25,103 (8.10%) |
+| b118 | 315,530 | 26,000 (8.24%) |
+
+No regression. Both n118 runs lie below origin's (a transaction -2.1% on the means, each arm's two runs
+1.3-2.0% apart), and `commit_grouped`'s ranges overlap. This candidate is a soundness change: it changes
+how base.rs reaches nodes, not what the commit path does, so no win is claimed for it.
+
+## A partial index's implied quals left out: the plain dist pair (2026-12-12, agent 352)
+
+HANDOFF "A partial index's implied quals are left out at execution" has what changed. Plain dist builds
+(`tools/dist.sh`): **b120** = origin `2096d744dc`, **n120** = cand/a352-27's code (`c123310527`). Lane A, B / N / N / B,
+`~/.cache/a352/imp.sh`: a fresh server, p (200,000 rows; a = g % 1000, b = g % 300), `p_a ON p (a) WHERE b < 10`,
+`p_id ON p (id)`, o (20,000 rows of k = g % 1000); VACUUM ANALYZE. No parallel workers. User instructions an
+execution, the server's cgroup:
+
+| cell | b120 | n120 | |
+|---|---:|---:|---:|
+| nl: `SELECT count(*) FROM o JOIN p ON p.a = o.k WHERE p.b < 10`, nested loop, no Memoize (20,000 rescans of p_a's Index Only Scan) | 1,372.1 M / 1,372.6 M | 681.6 M / 681.3 M | -50.3% |
+| pt: `SELECT count(*) FROM p WHERE a = :x AND b < 10` (20,000) | 102,334 / 102,596 | 83,874 / 82,425 | -19.3% |
+| pp: `SELECT c FROM p WHERE id = :x`, the control (20,000) | 49,166 / 52,428 | 52,420 / 51,711 | level |
+
+The plans are the same on both arms. On b120 the index-only scan's filter `b < 10` reads b, which p_a doesn't
+hold, so each row was fetched. On n120 the filter is empty, and the rows come from the entries. The nl cell's
+n120 figure includes `pred_reduced`'s copy of the plan at every rescan.
+
+## A serial aggregation's index-only scan reads inline: the plain dist pair (2026-12-12, agent 352)
+
+HANDOFF "A serial aggregation's index-only scan reads its entries inline" has what changed. Plain dist builds
+(`tools/dist.sh`): **b121** = origin `34ed43e3f1`, **n121** = cand/a352-29's code (`30adc94e5e`). B / N / N / B.
+
+Agent 361's repro (`~/.cache/a352/ios.sh`, lane A): a fresh server, t (300,000 rows; k and m of 1,000 values, y an
+md5), an index on each column, VACUUM ANALYZE, CHECKPOINT. No parallel workers; idx is the default plan, seq has
+index scans off. User instructions a run (10 counted), and peak anon+shmem over them:
+
+| cell | b121 | n121 | |
+|---|---:|---:|---:|
+| gm idx: `SELECT m, count(*) FROM t GROUP BY m` (GroupAggregate over t_m's IOS, 1,000 groups) | 758.1 / 739.1 M | 411.5 / 411.5 M | -45.1% |
+| gm seq (control) | 304.3 / 304.3 M | 304.3 / 304.3 M | level |
+| gi idx: `SELECT id, count(*) FROM t GROUP BY id` (300,000 groups of one row) | 1,309.5 / 1,306.4 M | 1,124.4 / 1,124.4 M | -14.0% |
+| gi idx peak | 86.7 / 85.8 MB | 104.0 / 101.4 MB | +16 MB |
+| gi seq (HashAggregate, control) | 1,446.8 / 1,446.6 M | 1,446.9 / 1,446.8 M | level |
+| corr_group, agent 362's (2 runs) | 945.7 / 945.7 M | 945.7 / 945.7 M | level |
+| corr_ordagg, agent 362's (2 runs) | 1,017.0 / 1,017.1 M | 1,017.8 / 1,018.4 M | level |
+| dm idx: `SELECT DISTINCT m FROM t` | 805 / 787 M | 782 / 934 M | noisy |
+| dm seq | 778 / 768 M | 763 / 787 M | noisy |
+
+dm swings on both arms, under both plans, and isn't on the route (its Unique isn't a spec): nothing is claimed for
+it. gi's cycles aren't claimed: b121 520 / 774 M at 0.2 / 1.9 foreign cores, n121 892 / 686 M at 3.1 / 1.7.
+
+**Lever 1's many-groups bound** (`~/.cache/a352/gin.sh`, lane A): a fresh table g (id int, pad), one row per id,
+g_id, `SELECT id, count(*) FROM g GROUP BY id`, GroupAggregate over g_id's IOS, 5 counted runs. Below 200,000 rows
+the planner hashes over a sequential scan, so the 50,000 and 100,000 cells set `enable_seqscan` and `enable_hashagg`
+off (and `min_parallel_index_scan_size = 0`). The heap model holds 400,000 versions, and a bigger table doesn't take
+the route.
+
+| groups | b121 | n121 | | b121 peak | n121 peak | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 50,000 | 253.3 / 250.8 M | 221.9 / 221.9 M | -11.9% | 28.5 / 27.4 MB | 42.0 / 42.0 MB | +14.0 MB |
+| 100,000 | 502.0 / 501.9 M | 448.8 / 448.8 M | -10.6% | 41.0 / 41.8 MB | 58.1 / 59.4 MB | +17.4 MB |
+| 200,000 | 857.1 / 857.1 M | 748.5 / 748.5 M | -12.7% | 35.0 / 35.1 MB | 55.6 / 56.7 MB | +21.1 MB |
+| 300,000 | 1,285.9 / 1,286.0 M | 1,123.0 / 1,123.0 M | -12.7% | 44.9 / 44.4 MB | 61.6 / 64.4 MB | +18.4 MB |
+| 390,000 | 1,672.6 / 1,671.0 M | 1,462.0 / 1,462.1 M | -12.5% | 50.2 / 50.5 MB | 70.0 / 70.9 MB | +20.1 MB |
+
+The extra peak grows up to a part's 131,072 groups and stays at +18 to +21 MB past it, from 200,000 groups to 390,000.
+
+TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000 warmed and 480,000 counted, lane
+A): 304,630 / 309,764 -> 310,191 / 304,090 user instructions a transaction, level. TPC-H SF1's 22 (lane C, hashes
+equal): 65.144 / 65.122 G -> 65.121 / 65.124 G, level.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -6187,6 +6479,204 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (2026-12-12, agent 360)
+
+HANDOFF "Joins under count(*), stage 2C" has what it means.
+- **Plain dist builds:** **c31b** = origin `d99ce8510a` (`cand/a360-19` landed), **c31n** = + the two cuts in
+  `HashJoinNode::step` (`cand/a360-20`'s code).
+- **The probes:** agent 361's, through `bench/pi.sh` (round "Joins under count(*)" has the method).
+
+### Agent 361's join probes (M user instructions a statement; c31b / c31n / c31n / c31b; outputs hashed, one hash a probe)
+
+| probe | c31b runs | c31n runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 193.19 / 193.19 | 176.42 / 176.42 | -8.68% | 229 | 0.84x -> 0.77x |
+| chain of twelve (20) | 546.75 / 546.76 | 465.64 / 465.64 | -14.84% | 1206 | 0.45x -> 0.39x |
+| snowflake of seven (60) | 88.40 / 88.40 | 85.71 / 85.71 | -3.04% | 32.8 | 2.70x -> 2.61x |
+| star of eight (10) | 99.51 / 99.51 | 98.89 / 98.90 | -0.62% |  |  |
+| star of ten (3) | 760.29 / 760.28 | 759.60 / 759.59 | -0.09% |  |  |
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c31b -> c31n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9125 (-0.00%) | 2 / 2 |
+| q02 | 1.5340 -> 1.5328 (-0.08%) | 2 / 2 |
+| q03 | 3.2214 -> 3.2219 (+0.02%) | 2 / 2 |
+| q04 | 0.9190 -> 0.9192 (+0.02%) | 2 / 2 |
+| q05 | 1.7796 -> 1.7800 (+0.02%) | 2 / 2 |
+| q06 | 2.6920 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1700 -> 2.1701 (+0.00%) | 2 / 2 |
+| q08 | 0.9967 -> 0.9973 (+0.06%) | 2 / 2 |
+| q09 | 6.7789 -> 6.7864 (+0.11%) | 2 / 2 |
+| q10 | 4.2405 -> 4.2370 (-0.08%) | 2 / 2 |
+| q11 | 0.4805 -> 0.4797 (-0.17%) | 2 / 2 |
+| q12 | 5.7033 -> 5.7038 (+0.01%) | 2 / 2 |
+| q13 | 3.5009 -> 3.5078 (+0.20%) | 2 / 2 |
+| q14 | 0.9677 -> 0.9675 (-0.02%) | 2 / 2 |
+| q15 | 1.0557 -> 1.0567 (+0.09%) | 2 / 2 |
+| q16 | 1.9659 -> 1.9612 (-0.24%) | 2 / 2 |
+| q17 | 1.3190 -> 1.3187 (-0.03%) | 2 / 2 |
+| q18 | 13.8716 -> 13.8513 (-0.15%) | 2 / 2 |
+| q19 | 0.3597 -> 0.3595 (-0.05%) | 2 / 2 |
+| q20 | 0.5393 -> 0.5396 (+0.04%) | 2 / 2 |
+| q21 | 4.6678 -> 4.6678 (-0.00%) | 2 / 2 |
+| q22 | 0.4450 -> 0.4451 (+0.01%) | 2 / 2 |
+| sum | 65.121 -> 65.108 (-0.02%) | |
+
+q13 (+0.20%) is the largest increase, q09 (+0.11%) the next; q13's passes on one arm span 0.3% (stage 2A's six
+windows).
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c31b / c31n / c31n / c31b)
+
+| run | c31b | c31n | c31n | c31b |
+|---|---:|---:|---:|---:|
+| iu | 387204 | 387694 | 448058 | 459299 |
+| tps | 5119 | 6049 | 3455 | 3391 |
+
+The first pair is the plan mix's usual mode (387,694 against 387,204, +0.13%), the second its other (tps 3,391 and
+3,455: 448,058 against 459,299, -2.4%), each arm in it once (BENCH's TPC-B notes); TPC-B has no joins.
+
+## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (2026-12-10, agent 360)
+
+HANDOFF "Joins under count(*), stage 2A" has what it means.
+- **Plain dist builds on `c89ab1e66b`:** **c26b** = the base (origin, `cand/a360-18` landed), **c26n** = +
+  `HashJoinNode::count_rest` and `ProjectNode::count_rest` (`cand/a360-19`'s code); **c26pb** / **c26pn** = the same
+  with agent 361's held par_alt patch, local only.
+- **The probes:** agent 361's, through `bench/pi.sh` (round "Joins under count(*)" has the method).
+
+### Agent 361's join probes (M user instructions a statement; c26b / c26n / c26n / c26b; outputs hashed, one hash a probe)
+
+| probe | c26b runs | c26n runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 317.49 / 317.50 | 193.27 / 193.25 | -39.13% | 229 | 1.39x -> 0.84x |
+| chain of twelve (20) | 1359.74 / 1359.74 | 546.87 / 546.83 | -59.78% | 1206 | 1.13x -> 0.45x |
+| snowflake of seven (60) | 91.24 / 91.24 | 88.46 / 88.45 | -3.05% | 32.8 | 2.78x -> 2.70x |
+| star of eight (10) | 99.56 / 99.56 | 99.59 / 99.53 | +0.00% |  |  |
+| star of ten (3) | 760.34 / 760.28 | 760.48 / 760.25 | +0.01% |  |  |
+
+### TPC-H SF1, the 22, serial tree (lane C, alternated in both orders; hashes equal in every pass)
+
+| | c26b -> c26n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9126 (+0.00%) | 2 / 2 |
+| q02 | 1.5382 -> 1.5342 (-0.26%) | 2 / 2 |
+| q03 | 3.2227 -> 3.2222 (-0.02%) | 2 / 2 |
+| q04 | 0.9191 -> 0.9191 (+0.00%) | 2 / 2 |
+| q05 | 1.7802 -> 1.7800 (-0.01%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6919 (-0.00%) | 2 / 2 |
+| q07 | 2.1704 -> 2.1704 (+0.00%) | 2 / 2 |
+| q08 | 0.9969 -> 0.9968 (-0.02%) | 2 / 2 |
+| q09 | 6.7807 -> 6.7814 (+0.01%) | 2 / 2 |
+| q10 | 4.2424 -> 4.2406 (-0.04%) | 2 / 2 |
+| q11 | 0.4813 -> 0.4802 (-0.24%) | 2 / 2 |
+| q12 | 5.7055 -> 5.7050 (-0.01%) | 2 / 2 |
+| q13 | 3.5084 -> 3.5215 (+0.37%) | 2 / 2 |
+| q14 | 0.9685 -> 0.9686 (+0.02%) | 2 / 2 |
+| q15 | 1.0559 -> 1.0560 (+0.01%) | 2 / 2 |
+| q16 | 1.9596 -> 1.9588 (-0.04%) | 2 / 2 |
+| q17 | 1.3189 -> 1.3190 (+0.00%) | 2 / 2 |
+| q18 | 13.8707 -> 13.8733 (+0.02%) | 2 / 2 |
+| q19 | 0.3597 -> 0.3597 (-0.01%) | 2 / 2 |
+| q20 | 0.5391 -> 0.5394 (+0.04%) | 2 / 2 |
+| q21 | 4.6760 -> 4.6760 (-0.00%) | 2 / 2 |
+| q22 | 0.4450 -> 0.4450 (-0.01%) | 2 / 2 |
+| sum | 65.144 -> 65.152 (+0.01%) | |
+
+### TPC-H SF1, the 22, PostgreSQL's parallel tree (agent 361's held par_alt patch on both arms) (lane C, alternated in both orders; hashes equal in every pass)
+
+| | c26pb -> c26pn, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9126 (+0.00%) | 2 / 2 |
+| q02 | 1.5334 -> 1.5332 (-0.01%) | 2 / 2 |
+| q03 | 3.2221 -> 3.2223 (+0.01%) | 2 / 2 |
+| q04 | 0.9197 -> 0.9191 (-0.07%) | 2 / 2 |
+| q05 | 1.9996 -> 1.9995 (-0.01%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.01%) | 2 / 2 |
+| q07 | 2.1702 -> 2.1701 (-0.01%) | 2 / 2 |
+| q08 | 0.8516 -> 0.8517 (+0.01%) | 2 / 2 |
+| q09 | 6.7811 -> 6.7806 (-0.01%) | 2 / 2 |
+| q10 | 4.2392 -> 4.2383 (-0.02%) | 2 / 2 |
+| q11 | 0.4816 -> 0.4838 (+0.46%) | 2 / 2 |
+| q12 | 5.7056 -> 5.7057 (+0.00%) | 2 / 2 |
+| q13 | 3.5227 -> 3.5211 (-0.04%) | 2 / 2 |
+| q14 | 0.9691 -> 0.9681 (-0.10%) | 2 / 2 |
+| q15 | 1.0560 -> 1.0560 (+0.01%) | 2 / 2 |
+| q16 | 1.9593 -> 1.9598 (+0.02%) | 2 / 2 |
+| q17 | 1.3189 -> 1.3188 (-0.01%) | 2 / 2 |
+| q18 | 13.8774 -> 13.8744 (-0.02%) | 2 / 2 |
+| q19 | 0.3597 -> 0.3598 (+0.03%) | 2 / 2 |
+| q20 | 0.5392 -> 0.5394 (+0.03%) | 2 / 2 |
+| q21 | 4.6766 -> 4.6744 (-0.05%) | 2 / 2 |
+| q22 | 0.4449 -> 0.4449 (-0.01%) | 2 / 2 |
+| sum | 65.232 -> 65.226 (-0.01%) | |
+
+q13 serial (+0.37%) and q11 on the parallel tree (+0.46%, one c26pn pass at 485.9 M against its other 481.8 M) are
+the two cells over +0.2%; neither statement is an ungrouped count(*), so `count_rest` is never asked in them (a
+grouped aggregate's run doesn't ask it). q13's passes on one arm span 3,498-3,535 M; the two bases' (c26b, c26pb: one
+code for it) differ by 0.3%. Six more 5-run windows each, alternated (c26b / c26n / c26n / c26b, three times):
+
+| | c26b -> c26n, G user instructions | passes |
+|---|---|---|
+| q11 | 0.4839 -> 0.4839 (+0.01%) | 6 / 6 |
+| q13 | 3.4986 -> 3.5004 (+0.05%) | 6 / 6 |
+| sum | 3.982 -> 3.984 (+0.05%) | |
+
+### 5 runs a window, serial tree, both orders
+
+| | c26b -> c26n, G user instructions | passes |
+|---|---|---|
+| q04 | 0.9197 -> 0.9196 (-0.01%) | 2 / 2 |
+| q05 | 1.7792 -> 1.7792 (-0.00%) | 2 / 2 |
+| q07 | 2.1783 -> 2.1782 (-0.00%) | 2 / 2 |
+| q08 | 1.0091 -> 1.0098 (+0.07%) | 2 / 2 |
+| q10 | 4.2425 -> 4.2429 (+0.01%) | 2 / 2 |
+| q11 | 0.4802 -> 0.4801 (-0.03%) | 2 / 2 |
+| q13 | 3.5073 -> 3.5104 (+0.09%) | 2 / 2 |
+| q16 | 1.9600 -> 1.9588 (-0.06%) | 2 / 2 |
+| q21 | 4.6680 -> 4.6679 (-0.00%) | 2 / 2 |
+| q22 | 0.4446 -> 0.4445 (-0.02%) | 2 / 2 |
+| sum | 21.189 -> 21.191 (+0.01%) | |
+
+### 5 runs a window, parallel tree, both orders
+
+| | c26pb -> c26pn, G user instructions | passes |
+|---|---|---|
+| q04 | 0.9198 -> 0.9199 (+0.01%) | 2 / 2 |
+| q05 | 2.0003 -> 2.0003 (-0.00%) | 2 / 2 |
+| q07 | 2.1768 -> 2.1769 (+0.00%) | 2 / 2 |
+| q08 | 0.8644 -> 0.8642 (-0.03%) | 2 / 2 |
+| q10 | 4.2384 -> 4.2398 (+0.03%) | 2 / 2 |
+| q11 | 0.4802 -> 0.4804 (+0.04%) | 2 / 2 |
+| q13 | 3.5157 -> 3.5191 (+0.10%) | 2 / 2 |
+| q16 | 1.9600 -> 1.9597 (-0.02%) | 2 / 2 |
+| q21 | 4.6688 -> 4.6684 (-0.01%) | 2 / 2 |
+| q22 | 0.4446 -> 0.4446 (+0.01%) | 2 / 2 |
+| sum | 21.269 -> 21.273 (+0.02%) | |
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c26b / c26n / c26n / c26b)
+
+| run | c26b | c26n | c26n | c26b |
+|---|---:|---:|---:|---:|
+| iu | 387922 | 449889 | 387252 | 387450 |
+
+The first c26n run is the plan mix's other mode (BENCH's TPC-B notes: tps 2,756 against 5,243-6,620 in the others);
+the second pair is level (387,252 against 387,450 / 387,922, -0.1%).
+
+### What is left in the chains (c26n, `perf record -c 4000003`, by symbol, plain dist build)
+
+| | chain of nine | chain of twelve |
+|---|---:|---:|
+| `HashJoinNode::step` | 33.7% | 55.4% |
+| `HashJoinNode::count_rest` (the top join's loop, inlined) | 4.2% | 9.6% |
+| `HashJoinNode::build` | 2.3% | 6.8% |
+| `pipe::joined` | 6.5% | 3.2% |
+| `ScanNode::emit` + `next`, `decode_row_need_spare`, `scan_row_need` | 11.2% | 4.2% |
+| Value / Vec drops | 6.6% | 2.5% |
+
+`AggNode::run`, `agg::feed` and `ProjectNode::next` (41% and 7% of the chain of twelve before) are in neither profile's
+top 60 symbols.
 
 ## Joins under count(*), stage 1: a hash join whose rows nothing above reads makes them of no columns (2026-12-09, agent 360)
 
@@ -7512,6 +8002,131 @@ Level: each cell's pairs cross or follow the order (the second server of a hold 
 read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
+
+## Sorts and groupings, round 41: an aggregate without GROUP BY feeds its one group's states (2026-12-12, agent 362)
+
+HANDOFF "Sorts and groupings, round 41" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 6.5 foreign cores: **b49**
+origin `b41ad797f2` (with agent 360's count over a hash join, `cand/a360-19`), **n50** the
+change on it. Results equal in every cell. Workers off unless said; `bulk` is the 1M-row
+table, `kv` 100,000 rows.
+
+| statement | b49 | n50 | |
+|---|---|---|---|
+| `SELECT sum(a), count(*) FROM (SELECT a FROM bulk OFFSET 0) t` | 2.2921 | 2.1270 | -7.20% |
+| `SELECT sum(a * 2 + id), string_agg(b, '') FILTER (WHERE id < 0) FROM bulk` | 2.8416 | 2.6618 | -6.33% |
+| `SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON x.id = y.id` | 7.7369 | 7.5718 | -2.13% |
+| the same `WHERE x.c > 1`, workers on | 6.9494 | 6.7888 | -2.31% |
+| `SELECT sum(r) FROM (SELECT row_number() OVER (PARTITION BY a % 1000 ORDER BY c) AS r FROM bulk) t`, workers on | 7.3783 | 7.2108 | -2.27% |
+| 20,000 runs of `(SELECT sum(v) FROM kv i WHERE i.id = k.id)` | 0.5203 | 0.5050 | -2.94% |
+| 20,000 runs of a `count(*)` over a grouping with `count(DISTINCT v)` | 0.9223 | 0.9105 | -1.28% |
+| 20,000 runs of a `max(length(s))` over a grouping with `string_agg(t, ',' ORDER BY t)` | 0.9707 | 0.9584 | -1.27% |
+| `SELECT sum(a) FROM bulk`, workers on (in parts: not this path) | 0.3160 | 0.3161 | +0.02% |
+| `SELECT sum(a) FROM bulk` (in parts on this thread) | 0.3117 | 0.3116 | -0.02% |
+| `SELECT sum(a), count(b), avg(c) FROM bulk` (in parts) | 0.4412 | 0.4413 | +0.01% |
+| `SELECT sum(a), count(*) FROM bulk WHERE c > 0.5` (in parts) | 0.6390 | 0.6390 | +0.00% |
+| `SELECT count(DISTINCT a), sum(a) FROM bulk` (the pre-sorted stream) | 3.8554 | 3.8554 | +0.00% |
+| `SELECT max(b), min(b) FROM bulk`, workers on | 0.5328 | 0.5328 | +0.00% |
+| the wide scan | 0.3814 | 0.3814 | +0.01% |
+| the 100,000 groups | 1.4441 | 1.4114 | -2.27% |
+| groups by a text column | 0.8568 | 0.8566 | -0.03% |
+| `SELECT count(DISTINCT b) FROM bulk` | 5.2313 | 5.2313 | +0.00% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.2132 | 2.2131 | -0.00% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.6633 | 3.6633 | -0.00% |
+
+Agent 360's join-chain probes (M user instructions a statement, `count(*)` over joins of 9 and
+of 12 tables, workers off; each arm twice): chain9 193.19, 193.19 -> 193.19, 193.19; chain12
+546.76, 546.76 -> 546.75, 546.75; the outputs' hashes equal. They don't run this path: since
+`cand/a360-19` the join counts its own rows.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.115 -> 65.107 G (-0.01%),
+every result hash equal; q11 -1.83%, q20 -0.71%, q13 +0.26%, q15 -0.20%, q16 +0.19%, q10
+-0.11%, the rest within 0.06%.
+
+**The variant before it** (n49: the same rows' loops as a branch inside `AggNode::run`,
+the group made through `run`'s `new_group!`):
+
+| statement | b49 | n49 | |
+|---|---|---|---|
+| the sum over a subquery | 2.2920 | 2.1320 | -6.98% |
+| the sum beside a FILTER aggregate | 2.8416 | 2.6644 | -6.24% |
+| count and sum over a join | 7.7372 | 7.5879 | -1.93% |
+| 20,000 runs of the correlated sum | 0.5187 | 0.5139 | -0.93% |
+| the 100,000 groups | 1.4511 | 1.4638 | +0.87% |
+| the same, a second hold | 1.4440 | 1.4567 | +0.88% |
+
+and the 22 65.120 -> 65.118 G (-0.00%; q16 +0.34%, q11 -0.30%).
+
+## Sorts and groupings, round 40: a serial scan's min / max keeps its parts after an UPDATE (2026-12-09, agent 362)
+
+HANDOFF "Sorts and groupings, round 40" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 2.1 foreign cores: **b47**
+`cand/a362-32`'s tip (`bcac36f563`), **n48** the change on it (`parts_unordered` alone; the
+same file as on origin `c89ab1e66b`). Results equal in every cell. `bulku`: the 1M-row table
+with one row in 100,000 updated and four deleted since its load; `bulkg`: 600,000 rows of
+300,000 keys, updated likewise; `bulki`: the 1M rows loaded by four INSERTs, every other
+row's string 40 bytes longer, never updated. Workers off unless said.
+
+| statement | b47 | n48 | |
+|---|---|---|---|
+| `SELECT max(a), min(a) FROM bulku` (int) | 2.9202 | 0.3536 | -87.89% |
+| `SELECT max(b), min(b) FROM bulku` (text) | 3.1336 | 0.5327 | -83.00% |
+| `SELECT sum(a), count(c), max(b) FROM bulku` | 3.2323 | 0.5252 | -83.75% |
+| `max(b), min(a), count(*) FROM bulku WHERE c > 0.5 AND b LIKE 'value 1%'` | 2.7314 | 0.7717 | -71.75% |
+| `SELECT count(*), sum(a) FROM bulku` (in parts before too) | 0.3166 | 0.3166 | -0.02% |
+| `SELECT max(c), min(c) FROM bulku` (float: stays in the heap's order) | 2.9000 | 2.9002 | +0.01% |
+| `max(a), min(a), max(b) FROM bulku`, two workers (not refused before) | 0.5169 | 0.5162 | -0.14% |
+| `max(a), min(a) FROM bulki` | 0.3516 | 0.3516 | +0.00% |
+| `max(b), min(b), count(*) FROM bulki` | 0.5305 | 0.5305 | -0.01% |
+| `max(a), min(a) FROM bulk` (loaded once) | 0.3429 | 0.3429 | +0.00% |
+| `max(b), min(b) FROM bulk`, workers on | 0.5347 | 0.5340 | -0.12% |
+| the 100,000 groups | 1.4127 | 1.4128 | +0.01% |
+| `k, max(a), min(b) FROM bulkg GROUP BY k`, `enable_hashagg = off` (pre-sorted for the string's min) | 4.1989 | 4.1991 | +0.00% |
+| `k, max(a), min(a) FROM bulkg GROUP BY k`, `enable_hashagg = off`, `work_mem = '1GB'` | 2.8876 | 2.8874 | -0.01% |
+| the same, two workers | 3.3845 | 3.3853 | +0.03% |
+| `k, count(*), sum(a) FROM bulkg GROUP BY k`, the same plan | 2.2479 | 2.2473 | -0.03% |
+
+Peak memory of the server in the grouped cells (MB, both runs): the int min / max with workers
+off 535.8, 535.5 -> 538.6, 538.6; with two workers 557.2, 558.2 -> 551.4, 557.7; the counts
+491.6, 507.3 -> 498.0, 507.8.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.128 -> 65.151 G
+(+0.04%), every result hash equal; q13 +0.26%, q02 +0.20%, q10 -0.20%, q11 -0.18%, q18
++0.14%, the rest within 0.05%. (None of the 22 runs with workers off. The hold before it, the
+same base against the wider variant below, read 65.159 -> 65.116, -0.06%, with q13 -0.81%:
+q13 moves that much between holds of code it doesn't run.)
+
+**The variant before it** (n47: a grouped min / max exact too, as a grouped count is). The
+cells above within 0.1% of n48's, and:
+
+| statement | b47 | n47 | | peak MB b47 | n47 |
+|---|---|---|---|---|---|
+| `k, max(a), min(a) FROM bulkg GROUP BY k`, `enable_hashagg = off`, `work_mem = '1GB'`, workers off | 2.8895 | 3.3430 | +15.69% | 539.9, 542.8 | 546.1, 546.5 |
+| the same, two workers | 3.3860 | 3.3009 | -2.51% | 552.5, 551.8 | 670.7, 666.4 |
+| `a % 1000, max(id), min(a) FROM bulku GROUP BY 1`, `enable_hashagg = off` (work_mem 4 MB: the Sort is external, the grouping streamed) | 6.7891 | 6.7887 | -0.01% | 469.2 | 469.9 |
+| the same, hashed | 3.4490 | 3.4487 | -0.01% | 464.4 | 465.2 |
+
+**Left, wall time** (n47, 1.2M rows of 1,000 groups, `work_mem = '1GB'`, workers off, two
+runs; HANDOFF's Left has what they are):
+
+| statement | before one UPDATE | after |
+|---|---|---|
+| `k2, max(a), min(b) GROUP BY k2`, HashAggregate | 316, 318 ms | 793, 521 ms |
+| `k2, count(*), sum(a) GROUP BY k2`, HashAggregate | 138, 163 ms | 381, 370 ms |
+| `k2, max(a), min(b) GROUP BY k2`, `enable_hashagg = off` | 769, 1,052 ms | 1,331, 1,374 ms |
+| `k2, count(*), sum(a) GROUP BY k2`, `enable_hashagg = off` | 110, 115 ms | 108, 101 ms |
+
+**Left 1 in exact counts** (b47 and n48 equal within 0.08%; 1.2M rows of 1,000 groups hashed,
+`work_mem = '1GB'`; "updated": one row in 100,000; peak MB of the server, n48):
+
+| statement | loaded once | updated | | peak MB |
+|---|---|---|---|---|
+| `k2, count(*), sum(a)`, workers off | 1.3037 | 3.8464 | x2.95 | 564.7, 593.8 |
+| `k2, max(a), min(id)`, workers off | 1.6321 | 4.1133 | x2.52 | 565.1, 595.4 |
+| `k2, max(a), min(b)`, workers off | 2.0808 | 4.6755 | x2.25 | 565.1, 594.0 |
+| `k2, count(*), sum(a)`, workers on | 1.1337 | 1.1333 | -0.03% | 566.0, 566.2 |
+| `k2, max(a), min(id)`, workers on | 2.0037 | 2.0030 | -0.04% | 574.4, 571.7 |
+| `k2, max(a), min(b)`, workers on | 2.4729 | 2.4711 | -0.07% | 573.1, 573.1 |
 
 ## Sorts and groupings, round 39: min / max over a string in the batch path (2026-12-09, agent 362)
 
@@ -9714,6 +10329,40 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## Storage format 5, cand/a356-21: a bare count reads a column block's rows from its entries (2026-12-12, agent 356)
+
+HANDOFF "Storage format 5: a bare count reads a column block's rows from its entries". Plain dist on
+`7f4085a617`: **h29** that head, **r54** the candidate (`1e37b4d07c`). Earlier forms: r53 (`c575766030`,
+any lazy reader counted: format 5's `count(*) FROM wide` stopped its workers).
+
+**Cells** (`s344/bench/gq.sh`: `wide` is agent 362's scout table, 200,000 rows, and `bulk` 1M rows of
+mm_filter's shape, each loaded by 8 INSERTs so a compaction writes column blocks; each query 10 times in
+one message under perf stat, user instructions of the server's cgroup a query):
+
+| query | h29 format 4 | r54 format 4 | h29 format 5 | r54 format 5 |
+|---|---|---|---|---|
+| `SELECT sum(c37), count(c50), max(c2) FROM wide` | 387,703,660 | 387,649,578 | 319,351,935 | 319,289,096 |
+| `SELECT max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE 'v1%'` | 328,227,888 | 328,198,369 | 282,239,747 | 282,179,509 |
+| `SELECT max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE 'value 1%'` | 705,005,191 | 704,960,217 | 700,191,311 | 700,132,504 |
+| `SELECT sum(c37), count(c50) FROM wide` | 363,032,602 | 362,945,348 | 288,314,830 | 288,278,525 |
+| `SELECT sum(a) FROM bulk` | 315,210,932 | 315,172,783 | 309,736,534 | 309,731,454 |
+| `SELECT count(*), sum(id) FROM bulk WHERE a > 100` | 394,645,731 | 394,583,174 | 388,871,251 | 388,841,414 |
+| `SELECT count(*) FROM bulk` | 98,754,841 | 98,741,678 | 104,929,210 | 99,319,144 |
+| `SELECT count(*) FROM wide` | 56,180,508 | 56,133,884 | 60,730,979 | 60,691,958 |
+
+**gate2** (h29 against r54, two alternating pairs; g36 for the bulk script and the reads, g36b for TPC-H,
+whose client was `bench-h29` after g36's `bench-r2` was gone):
+- Switch off: the bulk script level (`create_index` -0.15 / -0.59%, `update_half` -0.25 / +0.03%); the
+  TPC-H-data reads level (range +0.16 / +0.09%, range1k +0.01 / +0.08%, point +0.30 / +0.86%);
+  the 22 level: every query within 0.2%, except q11 -1.03 / +0.38%, q13 +0.75 / -0.48% and q19
+  +0.06 / +0.46% (the pairs disagree).
+- Format 5: the bulk script level (`analyze` -1.03 / -0.00%, the count steps within 0.08%);
+  the 22 +0.06 / +0.05% (57.570 -> 57.605 G, 57.559 -> 57.589 G); q11 +1.26 / +0.58% and q13 +0.42 /
+  +0.44%, so counted exactly after (`tpch/cnt2.sh`, two runs each, h29 then r54): q11 1,325.6 / 1,323.4 M
+  against 1,323.6 / 1,330.8 M (+0.21%; r54's two runs 0.54% apart), q13 10,150.2 / 10,151.2 M against
+  10,203.6 / 10,176.9 M (+0.39%; r54's two runs 0.26% apart). Neither is a bare count (`Pre::counts`
+  takes no group keys): the change's path isn't taken. The rest within 0.17%.
 
 ## Storage format 5, cand/a356-20: an aggregating scan's row path reads a column block's row from its columns (2026-12-09, agent 356)
 

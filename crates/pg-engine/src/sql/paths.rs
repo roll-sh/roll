@@ -273,12 +273,7 @@ impl IndexInfo {
     /// (check_index_predicates' is_target_rel); nor for an index without amoptionalkey
     /// (hash), whose first key's clauses could all go.)
     fn implies(&self, q: &Expr) -> bool {
-        self.am != Am::Hash && self.implies_plan(q)
-    }
-
-    /// The same, as create_indexscan_plan leaves the implied quals out of the scan's filter.
-    fn implies_plan(&self, q: &Expr) -> bool {
-        !self.target && !self.pred.is_empty() && implied_by(std::slice::from_ref(q), &self.pred)
+        self.am != Am::Hash && !self.target && !self.pred.is_empty() && implied_by(std::slice::from_ref(q), &self.pred)
     }
 }
 
@@ -4465,6 +4460,7 @@ fn to_bitmap(rel: &Rel, b: &BPath) -> BitmapQual {
 fn apply(rel: &Rel, s: &mut ScanPlan, p: &Path) {
     s.params = crate::sql::plan::ScanParams(rel.params.clone());
     s.est = crate::sql::plan::ScanEst(Some((p.startup, p.total)), p.rows);
+    s.pred_implied = None;
     match &p.kind {
         PathKind::Seq => {
             s.index = None;
@@ -4494,6 +4490,12 @@ fn apply(rel: &Rel, s: &mut ScanPlan, p: &Path) {
                 ordered: false,
                 loops: rel.loop_count,
             };
+            // (The restriction clauses its predicate implies: `ScanPlan::pred_implied`. A plain
+            // index has none.)
+            if !ii.pred.is_empty() {
+                let implied: Vec<Expr> = rel.quals.iter().filter(|q| ii.implies(q)).cloned().collect();
+                s.pred_implied = (!implied.is_empty()).then(|| Arc::new((ii.ix.oid, implied)));
+            }
         }
         PathKind::Bitmap(b) => {
             s.index = None;
@@ -5041,7 +5043,7 @@ fn describe_need(ctx: &ExecCtx, s: &ScanPlan, par: Option<(usize, f64)>, needed:
                 .iter()
                 .filter(|q| {
                     !quals.iter().any(|x| !x.lossy && x.orig.same_as(q))
-                        && !ii.implies_plan(q)
+                        && !ii.implies(q)
                         && !(q.is_immutable() && implied_by(std::slice::from_ref(q), &conds))
                 })
                 .cloned()
@@ -7608,6 +7610,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         table,
         index: _,
         filter: _,
+        pred_implied: _,
         with_key,
         reverse,
         mark,
@@ -7638,6 +7641,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         table: table.clone(),
         index: None,
         filter,
+        pred_implied: None,
         with_key: *with_key,
         reverse: *reverse,
         mark: *mark,

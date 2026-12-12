@@ -740,6 +740,11 @@ pub struct AggEstimate {
     /// The node is right under a LIMIT (`note_limit_grouping`, `note_limit_distinct`): its
     /// input is read only as far as the rows the LIMIT takes need.
     pub under_limit: bool,
+    /// The tuple of the Sort PostgreSQL's plan has below this grouping (`AggNode::sort_tuple`),
+    /// for each of its node's two pre-sorts, made at the first sort and kept with the
+    /// estimate for the statement: a grouping inside a correlated sub-select is opened anew
+    /// for every row of the enclosing query, and its node keeps nothing from one to the next.
+    pub sort_tuples: [std::cell::OnceCell<Option<std::rc::Rc<super::agg::SortTuple>>>; 2],
 }
 
 /// `AggEstimate` of plan node `plan` (EXPLAIN's), kept for the statement.
@@ -920,6 +925,7 @@ pub fn note_limit_distinct(
         incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
         sorted: Some(sorted),
         under_limit: true,
+        sort_tuples: Default::default(),
     };
     ctx.agg_estimates.borrow_mut().insert(key, std::rc::Rc::new(made));
 }
@@ -947,6 +953,7 @@ fn agg_estimate_of(
         },
         incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
         under_limit: false,
+        sort_tuples: Default::default(),
     }
 }
 

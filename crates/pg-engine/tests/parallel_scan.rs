@@ -904,6 +904,82 @@ fn col_rows_aggregate_as_made_rows_inner() {
 }
 
 #[test]
+fn counts_over_column_blocks_match_serial() {
+    on_session_thread(counts_over_column_blocks_match_serial_inner);
+}
+
+/// A parallel bare `count(*)` over a table a compaction put in column blocks counts its rows
+/// from the blocks' entries (`Scan::fill_count_cols`, storage format 5): the serial scan's
+/// counts, after deletions and updates (older versions beside the newer ones), and in a snapshot
+/// taken before them, with and without the column batches. (A chunk over files of row blocks
+/// alone counts as format 4 does; the rows counted over column blocks are asserted.)
+fn counts_over_column_blocks_match_serial_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut w = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    // (Loaded by inserts of 25,000 rows, not one: one commit's run goes to the last level as it
+    // was written, in row blocks; these go through the memtable and its flushes, and the
+    // compaction writes the table as column blocks in a store writing them.)
+    s.query("CREATE TABLE cnt (id int, k int, t text)").unwrap();
+    for c in 0..12 {
+        s.query(&format!("INSERT INTO cnt SELECT i, i % 977, 't' || (i % 31) FROM generate_series({}, {}) i", c * 25_000 + 1, (c + 1) * 25_000)).unwrap();
+    }
+    last_level_only(&s);
+    s.query("ANALYZE cnt").unwrap();
+    const COUNTS: &[&str] = &["SELECT count(*) FROM cnt", "SELECT count(*), count(*) + 1 FROM cnt"];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { COUNTS.iter().map(|q| out(s, q)).collect() };
+    let both = |s: &mut Session, what: &str| {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial = run(s);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let parallel = run(s);
+        let rows = pg_engine::exec::parscan::without_vectors(|| run(s));
+        for (((q, a), b), c) in COUNTS.iter().zip(&serial).zip(&parallel).zip(&rows) {
+            assert_eq!(a, b, "{what}: {q}");
+            assert_eq!(a, c, "{what}: {q}, row by row");
+        }
+        serial[0][0].clone()
+    };
+    let (before, c0) = (pg_engine::exec::parscan::started(), pg_engine::storage::COUNT_COLS.load(Relaxed));
+    assert!(both(&mut s, "column blocks alone").contains("Int8(300000)"));
+    // (A snapshot from before the deletions and updates, held while another session writes.)
+    s.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    assert!(out(&mut s, COUNTS[0])[0].contains("Int8(300000)"));
+    w.query("DELETE FROM cnt WHERE id % 13 = 0; UPDATE cnt SET k = k + 1 WHERE id % 7 = 1").unwrap();
+    assert!(both(&mut s, "a snapshot before the writes").contains("Int8(300000)"));
+    s.query("COMMIT").unwrap();
+    let after = both(&mut s, "after the writes");
+    assert!(after.contains(&format!("Int8({})", 300000 - 300000 / 13)), "{after}");
+    last_level_only(&s);
+    assert_eq!(both(&mut s, "compacted again"), after);
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let c = pg_engine::storage::COUNT_COLS.load(Relaxed) - c0;
+        assert!(c > 300_000, "rows counted over column blocks: {c}");
+    }
+    // (A wide table loaded by inserts, as agent 362's scout's: its chunks read through the
+    // modelled heap's displaced rows (`DisplacedFill`), which counts as it fills, not after
+    // the lazy fills a count starts from; a worker panicked there, `FillRows::counts_after_lazy`.)
+    let cols: Vec<String> = (1..=24).map(|i| if i % 2 == 1 { format!("g % {} AS c{i}", i * 7 + 3) } else { format!("'v' || (g % {}) AS c{i}", i * 13 + 5) }).collect();
+    s.query(&format!("CREATE TABLE cw AS SELECT {} FROM generate_series(1, 0) g", cols.join(", "))).unwrap();
+    for c in 0..8 {
+        s.query(&format!("INSERT INTO cw SELECT {} FROM generate_series({}, {}) g", cols.join(", "), c * 25_000 + 1, (c + 1) * 25_000)).unwrap();
+    }
+    last_level_only(&s);
+    s.query("ANALYZE cw").unwrap();
+    for q in ["SELECT count(*) FROM cw", "SELECT count(*), count(*) + 1 FROM cw"] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial = out(&mut s, q);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        assert_eq!(out(&mut s, q), serial, "{q}");
+        assert_eq!(pg_engine::exec::parscan::without_vectors(|| out(&mut s, q)), serial, "{q}, row by row");
+        assert!(serial[0].contains("Int8(200000)"), "{serial:?}");
+    }
+}
+
+#[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
     let lo = vec![0, 0, 0, 7, 1, 2, 3];
@@ -1850,6 +1926,113 @@ fn text_min_max_in_batches_body() {
     assert_eq!(batched[0], out(&mut s, "SELECT (SELECT few FROM m ORDER BY few COLLATE \"C\" DESC LIMIT 1), (SELECT few FROM m ORDER BY few COLLATE \"C\" LIMIT 1)"));
 }
 
+/// A serial scan of a table past the model's size, rows of it updated and deleted since (its
+/// rows no longer in key order: `sizing::EstOrder::Placed`), keeps its parts for a min / max
+/// with no groups over a type whose equal values are identical (`AggNode::parts_unordered`),
+/// as for a count: whole batches. A float's or a numeric's min / max, which shows which of two equal values
+/// came later, is still read in the heap's order, a row at a time. Each gives what the
+/// serial path gives.
+#[test]
+fn min_max_keeps_its_parts_after_updates() {
+    on_session_thread(|| pg_engine::exec::sizing::with_max_versions(10_000, min_max_after_updates_body));
+}
+
+fn min_max_after_updates_body() {
+    use pg_engine::exec::parscan::{RUN_ROWS, without_vectors};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE u (id int, n int, big int8, d date, ts timestamp, ok bool, t text, v varchar(12), f float8, x numeric, c bpchar)").unwrap();
+    s.query(
+        "INSERT INTO u SELECT i, i % 1000, i::int8 * 1000003, date '2024-01-01' + i % 400, timestamp '2024-01-01' + (i % 5000) * interval '1 minute', \
+         i % 3 = 0, 'k' || (i * 7919 % 9973), 'v' || (i % 50), CASE WHEN i % 500 = 0 THEN float8 '-0' WHEN i % 499 = 0 THEN float8 '0' ELSE i / 7.0 END, \
+         CASE i % 4 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE (i % 90)::numeric END, CASE i % 3 WHEN 0 THEN 'ab' WHEN 1 THEN 'ab  ' ELSE 'zz' END \
+         FROM generate_series(1, 30000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("UPDATE u SET n = n + 5000, t = 'zzz' || id WHERE id % 3001 = 0").unwrap();
+    // (The last of the equal floats and numerics by the heap's order is an updated row's, an
+    // odd one's 0 and 1.000; by the keys' it is row 30,000's -0 and 1.0. And the first of the
+    // bpchars equal to 'ab' is row 3's once row 1 has moved.)
+    s.query("UPDATE u SET f = CASE WHEN id % 2 = 0 THEN float8 '-0' ELSE float8 '0' END, x = 1.000 WHERE id % 2003 = 0 AND id < 28000").unwrap();
+    s.query("UPDATE u SET n = n WHERE id = 1").unwrap();
+    s.query("DELETE FROM u WHERE id % 997 = 0").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    // (Identical-equal types: whole batches still.)
+    for q in [
+        "SELECT max(n), min(n) FROM u",
+        "SELECT max(t), min(t), max(v), min(v) FROM u",
+        "SELECT max(d), min(d), max(big), min(big) FROM u",
+        "SELECT sum(n), count(t), max(t), min(n) FROM u",
+        "SELECT max(n), min(t), count(*) FROM u WHERE n < 100",
+    ] {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let batched = out(&mut s, q);
+        assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(batched, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(batched, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (A timestamp's and a boolean's too, though no batch kernel takes them: in parts by the
+    // row path. And equal values that differ: in the heap's order, as before; with an
+    // identical-equal one beside it too, one such aggregate keeps the whole scan ordered.)
+    for q in [
+        "SELECT max(ts), min(ts), max(d), bool_and(ok), min(ok::int) FROM u",
+        "SELECT max(f), min(f) FROM u WHERE f BETWEEN -1 AND 1",
+        "SELECT min(x), max(x) FROM u WHERE x <= 1",
+        "SELECT max(c), min(c), octet_length(max(c)), octet_length(min(c)) FROM u",
+        "SELECT max(n), min(f) FROM u WHERE f BETWEEN -1 AND 1",
+        "SELECT ok, max(n), min(t), max(d) FROM u GROUP BY ok ORDER BY ok",
+        "SELECT v, max(n), min(t) FROM u GROUP BY v ORDER BY v",
+    ] {
+        let a = out(&mut s, q);
+        assert_eq!(a, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(a, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (With groups a min / max stays a row at a time, even under a plan that groups sorted in
+    // memory, where a count's parts may come in any order: such a plan is one of many groups,
+    // where the parts cost more than the rows and a worker held `HELD_GROUPS` groups. The
+    // counter is every test's: another's batches can only add to it, so one quiet run in
+    // fifty shows it.)
+    s.query("SET enable_hashagg = off").unwrap();
+    s.query("SET work_mem = '64MB'").unwrap();
+    let q = "SELECT n, count(*), sum(id) FROM u GROUP BY n ORDER BY n";
+    let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let counted = out(&mut s, q);
+    assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+    assert_eq!(counted, without_vectors(|| out(&mut s, q)), "{q}");
+    let q = "SELECT n, max(id), min(d) FROM u GROUP BY n ORDER BY n";
+    let rows = out(&mut s, q);
+    let quiet = (0..50).any(|_| {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(out(&mut s, q), rows, "{q}");
+        RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) == before
+    });
+    assert!(quiet, "{q}: a row at a time");
+    assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
+    assert_eq!(rows, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    s.query("RESET enable_hashagg").unwrap();
+    s.query("RESET work_mem").unwrap();
+    // (No UPDATE at all: rows of two widths loaded by four INSERTs, later ones put in earlier
+    // pages' free space, are out of key order too.)
+    s.query("CREATE TABLE w (id int, n int, t text, pad text)").unwrap();
+    for part in 0..4 {
+        s.query(&format!(
+            "INSERT INTO w SELECT i, i % 1000, 'k' || (i * 7919 % 9973), (ARRAY['zz', 'zz ', 'ab', 'ab  '])[1 + (i - 1) % 4] FROM generate_series({}, {}) i",
+            part * 10_000 + 1,
+            (part + 1) * 10_000
+        ))
+        .unwrap();
+    }
+    last_level_only(&s);
+    for q in ["SELECT max(n), min(n) FROM w", "SELECT max(t), min(t), count(*) FROM w", "SELECT max(pad), min(pad), sum(n) FROM w"] {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let batched = out(&mut s, q);
+        assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(batched, without_vectors(|| out(&mut s, q)), "{q}");
+    }
+}
+
 fn vector_batches_match_rows_inner() {
     pg_engine::exec::sizing::with_max_versions(10_000, vector_batches_body)
 }
@@ -2241,6 +2424,72 @@ fn modelled_index_only_counts_inner() {
     paused.expect("the scan stopped before its entries");
     assert_eq!(scan.join().unwrap(), ["[Int8(200000)]"]);
     assert_eq!(delta(a, ios_stats(&mut s)), [1, 200084, 4888, 4888]);
+}
+
+#[test]
+fn serial_index_only_aggregation_reads_inline() {
+    on_session_thread(serial_index_only_inline_inner);
+}
+
+/// With workers off, an aggregation's index-only scan of a modelled heap reads its entries on
+/// the executor's thread by the workers' code (`ParScan::start_inline`, one chunk in index
+/// order): the counts and statistics are the row-at-a-time path's (EXPLAIN ANALYZE's run),
+/// 18.6's after an UPDATE (`modelled_index_only_counts`' table), and the same under the transaction's own
+/// DELETE; a streamed grouping, whose output shows the rows' order, is the one over the same scan read a row
+/// at a time.
+fn serial_index_only_inline_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, pad text); \
+         INSERT INTO t SELECT g, g % 97, repeat('x', 100) FROM generate_series(1, 200000) g; \
+         CREATE TABLE u (id int, k int); \
+         INSERT INTO u SELECT g, (g * 7919) % 5000 FROM generate_series(1, 100000) g; CREATE INDEX u_k ON u (k)",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) t").unwrap();
+    s.query("VACUUM (ANALYZE) u").unwrap();
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0").unwrap();
+    let count = "SELECT count(*) FROM t";
+    let plan = out(&mut s, &format!("EXPLAIN {count}"));
+    assert!(plan.iter().any(|l| l.contains("Index Only Scan using t_pkey") && !l.contains("Parallel")), "{plan:?}");
+    let inline = || pg_engine::exec::parscan::inline_started();
+    let analyzed = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {count}");
+    // Every page all-visible.
+    let (a, i) = (ios_stats(&mut s), inline());
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 0, 0]);
+    assert!(inline() > i, "read inline");
+    // 200 rows updated: EXPLAIN ANALYZE's scan first, a row at a time, as in 18.6's run; then
+    // this one fetches the entries on pages still not all-visible, as 18.6's does.
+    s.query("UPDATE t SET v = v + 1 WHERE id % 1000 = 7").unwrap();
+    out(&mut s, &analyzed);
+    let a = ios_stats(&mut s);
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 11616, 11616]);
+    // The transaction's own DELETE: the same counts as the row-at-a-time scan's.
+    s.query("BEGIN; DELETE FROM t WHERE id % 1000 = 9").unwrap();
+    let a = ios_stats(&mut s);
+    out(&mut s, &analyzed);
+    let b = ios_stats(&mut s);
+    let i = inline();
+    assert_eq!(out(&mut s, count), ["[Int8(199800)]"]);
+    assert!(inline() > i, "read inline");
+    assert_eq!(delta(b, ios_stats(&mut s)), delta(a, b), "as the row-at-a-time scan counts");
+    s.query("ROLLBACK").unwrap();
+    // A grouping streamed over u_k: its groups come in the scan's order (5,000 of them, the rows
+    // inserted out of key order), read inline and a row at a time (below an OFFSET). (u_k's range
+    // is under 512 kB stored.)
+    s.query("SET min_parallel_index_scan_size = 0; SET enable_hashagg = off").unwrap();
+    let groups = "SELECT k, count(*) FROM u GROUP BY k";
+    let plan = out(&mut s, &format!("EXPLAIN {groups}"));
+    assert!(plan.iter().any(|l| l.contains("GroupAggregate")) && plan.iter().any(|l| l.contains("Index Only Scan using u_k")), "{plan:?}");
+    let i = inline();
+    let fast = out(&mut s, groups);
+    assert!(inline() > i, "read inline");
+    assert_eq!(fast.len(), 5000);
+    assert_eq!(fast, out(&mut s, "SELECT k, count(*) FROM (SELECT k FROM u ORDER BY k OFFSET 0) s GROUP BY k"));
 }
 
 #[test]

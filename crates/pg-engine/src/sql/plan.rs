@@ -159,6 +159,13 @@ pub struct ScanPlan {
     /// None: full scan of the primary data.
     pub index: Option<(Arc<Index>, IndexBounds)>,
     pub filter: Option<Expr>,
+    /// The conjuncts of `filter` a partial index's predicate implies, and that index (its oid):
+    /// set when planning chooses it for a scan that isn't an UPDATE's, DELETE's or row lock's
+    /// target (`paths::apply`, `IndexInfo::implies`). The filter keeps them (a plan chosen again
+    /// may read another index); the executor leaves them out while the scan reads that index
+    /// (`scan::pred_reduced`), as create_indexscan_plan leaves them out of PostgreSQL's plan.
+    /// (Shared: a plan's copies don't copy them.)
+    pub pred_implied: Option<Arc<(u32, Vec<Expr>)>>,
     /// Append the row's storage key as an extra trailing column (for UPDATE/DELETE/locking).
     pub with_key: bool,
     pub reverse: bool,

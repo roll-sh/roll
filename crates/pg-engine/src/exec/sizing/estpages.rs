@@ -112,6 +112,13 @@ impl Dead {
 }
 
 impl Page {
+    /// A page not kept (or put out by another): as loaded, with rows of `need` bytes and their
+    /// line pointers up to the fillfactor's `reserve`.
+    fn loaded(table: u32, page: u32, need: usize, reserve: usize) -> Page {
+        let n = ((heapsim::BLCKSZ - heapsim::PAGE_HEADER - reserve) / need).min(relsize::MAX_HEAP_TUPLES);
+        Page { table, page, free: (heapsim::BLCKSZ - heapsim::PAGE_HEADER - n * need) as u16, lps: n as u16, ..Default::default() }
+    }
+
     fn items(&self) -> u16 {
         self.lps & !FULL
     }
@@ -255,9 +262,7 @@ impl Record {
         let (i, kept) = self.page_slot(table, page);
         let p = &mut self.pages[i];
         if !kept {
-            // (Not kept, or put out by another page: as loaded.)
-            let n = ((heapsim::BLCKSZ - heapsim::PAGE_HEADER - reserve) / need).min(relsize::MAX_HEAP_TUPLES);
-            *p = Page { table, page, free: (heapsim::BLCKSZ - heapsim::PAGE_HEADER - n * need) as u16, lps: n as u16, ..Default::default() };
+            *p = Page::loaded(table, page, need, reserve);
         }
         let (mut free, mut lps) = if fill {
             (e.room, e.items)
@@ -317,6 +322,28 @@ impl Record {
         p.free = free.min(u16::MAX as usize) as u16;
         p.lps = lps | if full { FULL } else { 0 };
         (tid, reclaimed)
+    }
+
+    /// heap_delete of a version of `len` bytes of `table` on `page` (fillfactor `fillfactor`),
+    /// by transaction `xid`: dead there until a prune at a horizon past `xid` (which an update's
+    /// read of the page runs, `update_on`), its line pointer LP_DEAD then, as a version moved off
+    /// the page, its room the page's again.
+    /// `slot`: the previous deleted row's page slot, looked at first (the next row is likely on
+    /// the same page); left at this one's.
+    pub(super) fn deleted_on(&mut self, table: u32, page: u32, len: usize, fillfactor: usize, xid: u64, slot: &mut usize) {
+        self.alloc();
+        let size = heapsim::maxalign(len);
+        let reserve = heapsim::BLCKSZ * (100 - fillfactor.min(100)) / 100;
+        let (i, kept) = match self.pages.get(*slot) {
+            Some(p) if p.table == table && p.page == page => (*slot, true),
+            _ => self.page_slot(table, page),
+        };
+        *slot = i;
+        let p = &mut self.pages[i];
+        if !kept {
+            *p = Page::loaded(table, page, size + heapsim::ITEM_ID, reserve);
+        }
+        p.older.add(&Dead { dead: 1, bytes: size.min(u16::MAX as usize) as u16, newest: xid, ..Default::default() });
     }
 
     /// A page the free space map gives a new version of `len` bytes (fillfactor

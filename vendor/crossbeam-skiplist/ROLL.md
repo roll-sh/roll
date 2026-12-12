@@ -22,7 +22,7 @@ reached with `Entry::next` and marked (`Store::trim_after`), instead of a second
 head (about 1.5-2k instructions each, under the commit lock). A scan, or a search of a key after
 it, unlinks it.
 
-Two fixes from upstream's master, not in a release yet:
+Three fixes from upstream's master, not in a release yet:
 
 - `src/base.rs`: `RefRange::next` and `next_back` release the entry they replace, as upstream
   `e7ccb30d0adf` ("skiplist: Release RefRange in SkipList when dropping it", #1217) does (and as
@@ -32,14 +32,18 @@ Two fixes from upstream's master, not in a release yet:
   is never freed. pg-engine removes memtable versions (hot-chain trims, `Store::apply_hot`) that
   range scans passed, and those versions' values stayed allocated after the memtable dropped
   (`storage::tests::trimmed_versions_a_scan_passed_are_freed`).
+- `src/base.rs`: nodes are reached through `NodeRef` (a `NonNull` wrapper) and towers through
+  `TowerRef`, never through a `&Node` a node is later freed by, as upstream `b8c88aa57de3`
+  ("skiplist: Fix stacked borrows violations") does: its diff applied as it is, 50 of its 54 hunks
+  unchanged, the other 4 by hand (the drop, below; `RefRange::next`'s and `next_back`'s bounds
+  through `as_ref()`; `RefEntry::key` and `value` keep 0.1.3's signatures, returning `&K` / `&V`).
+  `mark_removed` and #1217's lines use `NodeRef`'s `mark_tower` and `decrement`.
 - `src/base.rs`: `SkipList`'s `Drop` walks every level and frees each node at its last
-  occurrence, as upstream `81ff7fe69e8c` ("skiplist: reclaim upper-level nodes when dropping a
-  list", #1344) does, ported to 0.1.3's types (`self.head[level]` and `(*node).tower[level]` for
-  master's `get_level`, raw pointers from `as_raw()` for master's `NodeRef`, so a node is freed
-  through the pointer that linked it and never through a reference made from it; upstream's
-  `tests/drop.rs` uses master's comparator API and isn't copied). 0.1.3's walked level 0 alone, so a removed node an
-  iteration had unlinked at level 0 but that stayed linked above was never freed; `mark_removed`
-  makes such nodes (pg-engine's `storage::tests::hot_trims_mark_in_place` caught it: 127 values).
+  occurrence: upstream `81ff7fe69e8c` ("skiplist: reclaim upper-level nodes when dropping a list",
+  #1344) as it is there (upstream's `tests/drop.rs` uses master's comparator API and isn't copied).
+  0.1.3's walked level 0 alone, so a removed node an iteration had unlinked at level 0 but that
+  stayed linked above was never freed; `mark_removed` makes such nodes (pg-engine's
+  `storage::tests::hot_trims_mark_in_place` caught it: 127 values).
   `IntoIter` (a list consumed by `into_iter`) keeps 0.1.3's level-0 walk: pg-engine never consumes
   a memtable's map that way, and nothing else in the workspace uses this crate.
 
@@ -51,18 +55,15 @@ upstream's `tests/drop.rs`). It fails with 0.1.3's `RefRange` (3,741 values neve
 0.1.3's drop (129). Smaller under miri. The crate's tests were run from a copy outside the
 workspace, with its own target dir.
 
-Miri (nightly 2026-12-08, every test alone, from a copy; 2026-12-09):
-- Stacked borrows stops every test inside crossbeam-epoch 0.9.18 (`internal.rs:549`, `&*local_ptr`
-  in `Local::pin`) before this crate runs: epoch's, not vendored here.
-- Tree borrows reports one kind of UB, at `src/base.rs:124` (`Node::dealloc`): a node freed through
-  a pointer made from a `&Node` (a Frozen tag). 0.1.3 unmodified, and this copy without `mark_removed`
-  and #1344, report it in 59 of upstream's 78 tests: 56 through 0.1.3's `SkipList::drop`, 3 through
-  `Node::decrement`'s / `decrement_with_pin`'s deferred `Self::finalize(self)`. With the drop's port
-  on raw pointers, the drop reports none; 7 tests (`tests/roll.rs` among them) report the
-  `decrement` path, 0.1.3's own, which upstream changed in `b8c88aa57de3` ("skiplist: Fix stacked
-  borrows violations", `NodeRef` throughout) and isn't ported here.
-- Every test that ends reports memory still pending in crossbeam-epoch's default (static, never
-  dropped) collector, in all three: epoch's design, not a leak of the list.
+Miri (nightly 2026-12-08, every test alone, from a copy, crossbeam-epoch 0.9.21 as the workspace
+locks it; 2026-12-09): tree borrows reports no UB in any of upstream's 78 tests or `tests/roll.rs`.
+(Before `b8c88aa57de3`: 7 tests, through 0.1.3's `Node::decrement`'s deferred `Self::finalize(self)`;
+0.1.3 unmodified reports 59, 56 of them through its drop.) Stacked borrows stops every test inside
+crossbeam-epoch (`internal.rs:567`, `&*local_ptr` in `Local::element_of`) before this crate runs:
+fixed in upstream's `02fb08a6c608` ("epoch: Fix stacked borrows violations"), not in a released
+epoch yet (0.9.21 doesn't have it), so it stays unreachable until one does. Every test that ends
+reports memory still pending in crossbeam-epoch's default (static, never dropped) collector: epoch's
+design, not a leak of the list.
 
 `Cargo.toml`'s `[lints.rust]` also allows two lints: built from a path, the crate's lints aren't
 capped as crates.io's are, and two of upstream's own lines would fail the build
@@ -70,5 +71,5 @@ capped as crates.io's are, and two of upstream's own lines would fail the build
 deprecated). No other upstream line is edited.
 
 To re-sync: replace this directory with a newer upstream release and add `mark_removed` again (it
-uses only `Node::mark_tower` and `hot_data.len`); a release with #1217 and #1344 needs no copy of
-those fixes. Drop this copy once upstream has an equivalent of `mark_removed`.
+uses only `NodeRef::mark_tower` and `hot_data.len`); a release with #1217, #1344 and b8c88aa57de3
+needs no copy of those fixes. Drop this copy once upstream has an equivalent of `mark_removed`.
