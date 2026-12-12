@@ -564,7 +564,15 @@ fn session_page_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow, p
     }
     v["turns"] = json!(turns);
     v["older"] = json!(older);
-    v["requests"] = json!(requests.iter().map(|r| super::requests::request_json(code, r)).collect::<Vec<_>>());
+    let outside = v["subject"]["outside"] == true;
+    // A bot's question in that session was written while it worked the outsider's task: marked too.
+    v["requests"] = json!(requests.iter().map(|r| {
+        let mut q = super::requests::request_json(code, r);
+        if outside {
+            q["outside"] = json!(true);
+        }
+        q
+    }).collect::<Vec<_>>());
     if s.subject_kind == "chat" {
         v["fresh"] = parse_json(&s.fresh, json!([]));
         v["read_at"] = json!(s.read_at);

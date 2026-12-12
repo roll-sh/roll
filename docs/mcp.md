@@ -598,7 +598,8 @@ How it works:
     outside origin, so roll code's review tools mark them too);
   - roll bots' sessions on an outside change or issue (`bot_session`, the bots inbox, the digest,
     a bot's activity): the subject (its title), and each turn and its report (what it was asked,
-    its `reply`, its report's `summary` and what it `left`), since it worked an outsider's task.
+    its `reply`, its report's `summary` and what it `left`), and in `bot_session` the bot's requests
+    (their `title` and `body`), since it worked an outsider's task.
 - In lockdown, every result has the `title`, `body`, `description`, `message`, `text`, `line`,
   `lines` (each line, so the list keeps its shape), `sample`, `name`, `note`, `selector`,
   `path`, `errors`, `headers` (each value, so names stay), `subject`, `from`, `to`, `table`,
