@@ -428,6 +428,7 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         author: None,
         opened_by: r.get(19)?,
         duplicate_of: r.get(20)?,
+        blocked: 0,
         assignee_id: r.get(15)?,
         delegate_id: r.get(16)?,
     })
@@ -1677,6 +1678,12 @@ impl Db {
         w.assignee = w.assignee_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.delegate = w.delegate_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.author = w.opened_by.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
+        // The issues it waits on that are still open: a list marks it blocked without reading each.
+        w.blocked = self.sql.query_row(
+            "SELECT COUNT(*) FROM work_blockers b JOIN work_items o ON o.id = b.blocked_by WHERE b.work_id = ? AND o.state NOT IN ('done', 'closed')",
+            [w.id.as_str()],
+            |r| r.get::<_, i64>(0),
+        )? as u32;
         Ok(w)
     }
 

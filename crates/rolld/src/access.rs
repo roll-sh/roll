@@ -448,7 +448,9 @@ pub fn mcp_gateway(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentK
         None => None,
     };
     let allow_private = std::env::var("ROLL_MCP_GATEWAY_ALLOW_PRIVATE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, secrets, locked, live_for: roll_mcp::gateway::LIVE_FOR, api_url, web_url, stdio }) {
+    // The dashboard's origins, beside `web_url`: pages an upstream may never send a person to.
+    let origins = std::env::var("ROLL_DASHBOARD_ORIGIN").unwrap_or_default().split(',').map(str::trim).filter(|o| !o.is_empty()).map(str::to_string).collect();
+    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, secrets, locked, live_for: roll_mcp::gateway::LIVE_FOR, api_url, web_url, origins, stdio }) {
         Ok(g) => Some(g),
         Err(e) => {
             tracing::warn!(error = %e, "the MCP gateway is off");
