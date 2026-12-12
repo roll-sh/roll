@@ -3089,6 +3089,17 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     w.a.req("POST", &format!("/v1/code/changes/{id}/close"), None, A).await;
     assert!(inbox("ana", "").await.1.as_array().unwrap().iter().all(|r| r["subject"]["id"] != id), "closed again isn't news");
 
+    // Your work across repos: the open pull requests ana opened (not her closed ones, nor one no
+    // person opened), and the open issue given to bo.
+    let (_, open) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "Open one", "message": "o", "files": { "o.txt": { "content": "o\n" } } }))).await;
+    let (s, mine) = w.as_person("ana", "GET", "/v1/code/me/changes", None).await;
+    assert_eq!(s, StatusCode::OK, "{mine}");
+    assert_eq!(mine.as_array().unwrap().iter().map(|c| c["id"].clone()).collect::<Vec<_>>(), vec![open["id"].clone()], "{mine}");
+    assert_eq!(mine[0]["repo"].as_str(), Some("acme/web"));
+    let (_, his) = w.as_person("bo", "GET", "/v1/code/me/work", None).await;
+    assert_eq!(his.as_array().unwrap().iter().map(|i| i["title"].as_str()).collect::<Vec<_>>(), vec![Some("flaky test")], "{his}");
+    assert_eq!(w.a.req("GET", "/v1/code/me/changes", None, A).await.1, json!([]));
+
     // An inbox is a person's: a token without one reads none and marks none.
     assert_eq!(w.a.req("GET", "/v1/code/inbox", None, A).await.1, json!([]));
     assert_eq!(w.a.req("POST", "/v1/code/inbox/read", Some(json!({})), A).await.0, StatusCode::FORBIDDEN);
