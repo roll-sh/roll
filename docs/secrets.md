@@ -1178,6 +1178,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     sandbox's env until its backend has it. `GET /v1/code`'s `reseal`, to the admin
     (docs/code/http-api.md).
 
+  - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
+    account key, made once and never written again, at start. Its node's log says `edge: reseal`
+    with `key`, `resealed` and `unopened`, a warning when no key there opens it (`deploy.sh
+    diagnose` shows warnings).
+
   Other products reseal only what they write again: the edge's certificates at renewal,
   roll-access's audit chain head at its next row, its digest and MCP Events keys at their
   scheduled rotation (90 days), and Fargate sandboxes' env at their next start; the rest (search
@@ -4342,7 +4347,10 @@ TLS certificates for services (mTLS between them), with no CA to run.
     cross-signed certificates), and a restore checks each as a renewal made it (its root of the
     same name on that key, each cross-signature by the next key) before it takes it, so restored
     leaves keep CRL and OCSP answers signed by the key that issued them. A data key rotation
-    re-encrypts the older key with the rest.
+    re-encrypts the older key with the rest. An older key that doesn't open (a damaged row) is left
+    out, said in the log with the CA and its generation: the CA still signs with its current key,
+    and only that key's leaves go without answers. Their CRL is a 503 naming the key, never one
+    signed by another key, which a client would refuse.
   - **If you pinned the old root** (a trust store, a mesh's CA bundle, a mobile app's pin):
     1. Renew with `--rekey` well before the old root ends.
     2. Add the new certificate (`roll secrets cas cert NAME`, or the answer) to every trust store
