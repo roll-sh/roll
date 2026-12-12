@@ -2072,7 +2072,8 @@ mod tests {
         // A fifth showing the first's photo again keeps what its shrinking made.
         let again = keep_recording(&app, &store, &id, photo(0)).await;
         kept_at(&store, &id, std::slice::from_ref(&again), "p0").await;
-        assert_eq!(shrinks.asked.lock().len(), 4, "{:?}", shrinks.asked.lock());
+        let asked = shrinks.asked.lock().clone();
+        assert_eq!(asked.len(), 4, "{asked:?}");
         assert_eq!(store.replay_asset(&id, &again, "p0").unwrap(), store.replay_asset(&id, &tokens[0], "p0").unwrap());
     }
 
@@ -2121,7 +2122,8 @@ mod tests {
         // A fourth naming the first's font again keeps what that fetch kept.
         let again = keep_recording(&app, &store, &id, fonts(&[0])).await;
         kept_at(&store, &id, std::slice::from_ref(&again), "f0").await;
-        assert_eq!(sites.asked.lock().len(), 12, "{:?}", sites.asked.lock());
+        let asked = sites.asked.lock().clone();
+        assert_eq!(asked.len(), 12, "{asked:?}");
         assert_eq!(store.replay_asset(&id, &again, "f0").unwrap(), store.replay_asset(&id, &tokens[0], "f0").unwrap());
     }
 
