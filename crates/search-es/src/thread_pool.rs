@@ -458,10 +458,14 @@ impl Held {
         f.live = f.live + n - 1;
     }
 
-    /// A branch of a fan-out ended: the others may all be waiting now.
-    fn branch_ended(&self) {
+    /// A branch of a fan-out ended (`ended`), and the others may all be waiting now; or it was
+    /// dropped with its fan-out (a cancel), which only lowers the count: the fan-out's other
+    /// branches are dropped right after it, and whoever drops it settles.
+    fn branch_ended(&self, ended: bool) {
         self.flows.lock().live -= 1;
-        self.release_if_idle();
+        if ended {
+            self.release_if_idle();
+        }
     }
 
 }
@@ -558,6 +562,11 @@ pub(crate) fn debug_assert_settled() {
 /// internal call runs on it rather than admitting on the pool again. Otherwise callers that hold
 /// every slot of a pool (SQL, EQL, MVT, whose internal `_search`es admit on the same `search`
 /// pool) would wait for each other's internal calls forever.
+///
+/// A riding call counts as no task of its own (the pool's `active`, `completed` and task time
+/// count its caller once): don't re-admit it to make `_cat/thread_pool` count it. Internal calls
+/// a request makes in parallel branches share its one slot, as a pool gates one request per slot;
+/// none of the pooled APIs fans out internal calls today.
 pub(crate) fn rides_caller(pool: &Arc<Pool>) -> bool {
     HELD.try_with(|h| {
         let mut up = h.outer.clone();
@@ -579,13 +588,14 @@ pub(crate) async fn join_branches<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     // Branches still running. The last one to end is the caller going on: its count stays and
     // nothing is given back for it (however the fan-out ends: dropping `futs` drops them all).
     let left = AtomicUsize::new(futs.len());
-    struct Branch<'a>(Option<&'a Held>, &'a AtomicUsize);
+    /// A branch's place in the count; `.2`: it ended (not dropped with its fan-out).
+    struct Branch<'a>(Option<&'a Held>, &'a AtomicUsize, bool);
     impl Drop for Branch<'_> {
         fn drop(&mut self) {
             if let Some(h) = self.0
                 && self.1.fetch_sub(1, Ordering::SeqCst) > 1
             {
-                h.branch_ended();
+                h.branch_ended(self.2);
             }
         }
     }
@@ -595,9 +605,10 @@ pub(crate) async fn join_branches<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut futs: Vec<Pin<Box<_>>> = futs
         .into_iter()
         .map(|f| {
-            let branch = Branch(held.as_deref(), &left);
+            let mut branch = Branch(held.as_deref(), &left, false);
             Box::pin(async move {
                 let out = f.await;
+                branch.2 = true;
                 drop(branch);
                 out
             })
@@ -983,6 +994,7 @@ mod tests {
     /// A fan-out inside a branch (a by-query slice's `semantic_text` embedding wave): when its
     /// last branch ends, the branch it ran in goes on holding the slots, whether the wave was
     /// answered at once or waited, while a sibling branch (another slice's throttle delay) waits.
+    /// Cancelled, nested fan-outs balance their counts and give nothing back while one ran.
     #[tokio::test]
     async fn a_nested_fan_out_ends_into_its_branch_holding_the_slots() {
         let node = gated(16);
@@ -1010,6 +1022,34 @@ mod tests {
                 ta.send(()).unwrap();
             };
             tokio::join!(join_branches(vec![a, b]), driver);
+            // The same fan-outs cancelled (a `select!` drops them): the counts come back; with a
+            // branch still running nothing is given back on the way out, and with every branch
+            // waiting the slots are owed until settled.
+            let flows = || HELD.with(|h| {
+                let f = h.flows.lock();
+                (f.live, f.waiting, f.out)
+            });
+            type B = Pin<Box<dyn Future<Output = ()> + Send>>;
+            let forever = || -> B { Box::pin(async { remote(std::future::pending::<()>()).await }) };
+            for running in [true, false] {
+                let inner: B = if running { Box::pin(std::future::pending()) } else { forever() };
+                let a: B = Box::pin(async move {
+                    join_branches(vec![forever(), inner]).await;
+                });
+                tokio::select! {
+                    biased;
+                    _ = join_branches(vec![a, forever()]) => {}
+                    _ = async {
+                        for _ in 0..5 {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+                assert_eq!(flows(), (1, 0, !running), "cancelled with a branch running: {running}");
+                assert_eq!(m.held.load(Ordering::SeqCst), running);
+                settle().await;
+                assert!(m.held.load(Ordering::SeqCst));
+            }
         })
         .await;
         assert!(node.held.load(Ordering::SeqCst));

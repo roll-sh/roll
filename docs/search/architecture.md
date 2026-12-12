@@ -153,7 +153,8 @@ server.
    request lease). The waits are every call to an inference endpoint (a `semantic_text`
    write's embeddings, up to `roll.inference.max_timeout`, 120 s; an `inference` or
    `text_embedding` ingest processor; a search's query embedding; `_inference` itself, the
-   rate limiter's wait included; a non-streamed chat answer's read of the model's stream), a
+   rate limiter's wait included; a non-streamed chat answer's whole read of the model's stream,
+   one wait for the answer, its chunks' small decode outside the slots as a streamed answer's), a
    `_reindex` from a remote cluster's pages, and a by-query run's throttle delay. A JWT realm's key fetch (and the wait for another request's fetch of
    the same keys) gives back the node's slots but keeps the request's pool slot, which is its
    cluster's own and taken before authentication. So tenants whose endpoints are slow hold no
@@ -179,7 +180,9 @@ server.
    toward `queue_size`), but it's never refused; the pool's task time counts only the spans a
    slot was held. An internal call (EQL's point in time and pages, SQL's and MVT's `_search`)
    whose caller holds a slot of the same pool runs on that slot instead of admitting again, so
-   callers holding every slot never wait on their own internal calls. The rule that keeps it free of deadlock: nothing held across such a wait (a
+   callers holding every slot never wait on their own internal calls. Such a call counts as no
+   task of its own (the pool's `active`, `completed` and task time count its caller once), and
+   internal calls a request makes in parallel branches share its one slot. The rule that keeps it free of deadlock: nothing held across such a wait (a
    lock, a turn) is what another request waits for while it holds slots, so a wait for another
    request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
    many of its requests wait at once.

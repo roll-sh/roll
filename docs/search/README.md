@@ -1983,6 +1983,16 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
+- **one slot holder per request** (#2338's third review): an internal call (`rest::handle` inside a
+  handler) is now a request of its own, counted as a waiting branch of its caller (`Held::outer`,
+  `in_outer`, `settle_chain`, `rides_caller`, `Held`'s drop), the part rounds 2 and 3 found their
+  problems in. Run it in its caller's `Held` instead: `holding` reuses the one it finds, `Held`'s
+  pool slot becomes a small stack (an internal call pushes its `Admission` only when no slot of its
+  pool is there, which replaces `rides_caller`; its guard pops it), `release_if_idle` gives back the
+  whole stack and `settle` takes it back outermost first, and the internal call's waits and
+  fan-outs count in the one `Flows` (nested `join_branches` already handles that). About 60 lines
+  go, and the debug check on unregistered fan-outs then covers internal calls too. The node's turn
+  mutex in `Slots::take` is redundant with `Held`'s `taking` and can go with it;
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
   - BP on the largest merges of a small node: BP's forward index is now built in two passes
     over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
