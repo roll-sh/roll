@@ -316,6 +316,11 @@ impl Edge {
             false => None,
         };
         load_certificates(e, &hosts, jobs.as_ref(), &store, singleton.clone(), apps_tls)?;
+        // After a deployment-key rotation, the ACME account key sealed again (certificates are at
+        // their renewal): only a node that seals with the new key does anything.
+        if let Some(account) = jobs.as_ref().and_then(|j| j.account.clone()) {
+            tokio::spawn(reseal_acme_account(account));
+        }
         // Under the supervisor the sockets are shared with the process this one takes over
         // from: it takes nothing until it has a certificate to serve.
         let opts = ListenOptions { proxy_protocol: e.proxy_protocol, until_serving: crate::listen::supervised(), ..Default::default() };
@@ -540,6 +545,24 @@ impl CertJobs {
             roll_edge::acme::AcmeAccount::new(cfg, objects.clone(), sealer.clone())
         });
         Ok(Self { objects, sealer, account })
+    }
+}
+
+/// The ACME account key sealed again under a rotated deployment key (docs/secrets.md, "Key
+/// rotation"), said in the node's log, where the edge's certificates are: `edge: reseal` with
+/// `key`, `resealed` and `unopened`, a warning (`deploy.sh diagnose` shows those) when no key here
+/// opens it. Tried again every 5 minutes while object storage fails.
+async fn reseal_acme_account(account: Arc<roll_edge::acme::AcmeAccount>) {
+    loop {
+        match account.reseal().await {
+            Ok(None) => return,
+            Ok(Some(r)) if r.unopened > 0 => {
+                return tracing::warn!(key = %r.key, resealed = r.resealed, unopened = r.unopened, "edge: reseal: no deployment key here opens the ACME account key");
+            }
+            Ok(Some(r)) => return tracing::info!(key = %r.key, resealed = r.resealed, unopened = r.unopened, "edge: reseal"),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "edge: reseal of the ACME account key failed; trying again in 5 minutes"),
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
     }
 }
 

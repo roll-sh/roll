@@ -157,6 +157,13 @@ export interface CodeInfo {
       orgs?: Record<string, { repos: "read" | "write" | "admin" | null; manages: boolean }>;
     };
   };
+  /** The admin's only: the reseal after a deployment-key rotation (docs/secrets.md, "Key rotation"). */
+  reseal?: {
+    key?: string;
+    resealed: "all" | number | null;
+    unopened?: number;
+    finished_at?: number | null;
+  };
 }
 
 export interface RepoStats extends CodeStats {
@@ -403,10 +410,23 @@ export interface Release {
   changeset: string | null;
   /** A draft's: the changeset its tag is made at when it's published (the tag doesn't exist yet). */
   target: string | null;
+  /** Its uploaded files, oldest first. */
+  assets: ReleaseAsset[];
   git: string | null;
   created_at: number;
   /** Null for a draft. */
   published_at: number | null;
+}
+
+/** A file uploaded to a release (GitHub's release assets). */
+export interface ReleaseAsset {
+  id: string;
+  name: string;
+  size: number;
+  content_type: string;
+  /** How many times it was downloaded. */
+  downloads: number;
+  created_at: number;
 }
 
 export interface NewRelease {
@@ -2240,6 +2260,8 @@ export function createCodeApi(
     inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
     inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    /** Rows back to unread (GitHub's Mark as unread). */
+    inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>
