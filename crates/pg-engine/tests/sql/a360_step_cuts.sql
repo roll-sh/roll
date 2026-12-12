@@ -47,13 +47,16 @@ SELECT s.relname, s.seq_tup_read - b.seq_tup_read AS seq_read
 FROM pg_stat_user_tables s JOIN a360_sc_before b USING (relname) ORDER BY s.relname;
 
 -- merge joins: a right or full one's rows made at its start, an inner or left one's outer side
--- read first
+-- read first (a merge full join takes merge-joinable conditions only: no qual beyond the keys)
 SET enable_hashjoin = off;
 SET enable_nestloop = off;
-EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k;
 SELECT count(*), count(a.id), count(b.id), sum(b.id) FILTER (WHERE a.id IS NULL), sum(a.id) FILTER (WHERE b.id IS NULL)
-FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k AND (a.v + b.w) % 5 <> 0;
-SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k AND a.v < b.w;
+FROM a360_sc_a a FULL JOIN a360_sc_b b ON a.k = b.k;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k;
+SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_b b LEFT JOIN a360_sc_a a ON a.k = b.k;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sc_a a RIGHT JOIN a360_sc_b b ON a.k = b.k AND a.v < b.w;
+SELECT count(*), count(a.id), sum(b.id) FILTER (WHERE a.id IS NULL) FROM a360_sc_a a RIGHT JOIN a360_sc_b b ON a.k = b.k AND a.v < b.w;
 SELECT count(*), sum(a.v + b.w) FROM a360_sc_a a JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w;
 SELECT count(*), count(b.id) FROM a360_sc_a a LEFT JOIN a360_sc_b b ON b.k = a.k AND a.v < b.w;
 SELECT count(*) FROM a360_sc_a a JOIN a360_sc_e e ON e.k = a.k;
