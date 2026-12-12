@@ -289,10 +289,10 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     match code.store.get_ref(&r.id, &format!("refs/tags/{tag}"))? {
         // A tag that exists stays where it is: a different target is a mistake, not a move.
         Some(at) => {
-            if let Some(t) = asked {
-                if at != code.resolve_rev(&r, t)? {
-                    return Err(Error::Coded(409, "tag_exists", format!("the tag {tag} exists and isn't at {t}")));
-                }
+            if let Some(t) = asked
+                && at != code.resolve_rev(&r, t)?
+            {
+                return Err(Error::Coded(409, "tag_exists", format!("the tag {tag} exists and isn't at {t}")));
             }
         }
         None => {
