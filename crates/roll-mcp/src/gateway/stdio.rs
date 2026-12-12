@@ -20,6 +20,13 @@
 //!   `mcp` environment that isn't the gateway's own (`apps_control::mcp_env`), and before each
 //!   message the gateway checks that what's live there is a deployment it made ([`Deployed`]):
 //!   one that isn't gets nothing (502), its tools are held, and the audit log says so.
+//! - **Its dependencies are frozen.** A package's first build resolves them and records its
+//!   lockfile in the image; once that deployment is live the gateway reads it from the bridge
+//!   ([`Packages`]) and keeps it on the upstream, and later builds install exactly it
+//!   (`apps_build::mcp_stdio::Install`) unless `stdio.refresh` (or a new package) resolves again.
+//!   Each listed tool is marked with the digest of what its deployment installed
+//!   (`roll_access::upstreams::PACKAGES_META`), which its pin hashes: a deployment that installed
+//!   anything else holds every tool until it's reviewed again, with what changed on the upstream.
 //! - **Its credential is an apps variable.** Sealed, under the name the operator gave, given to its
 //!   instances as an environment variable: never an argument, a log line or an answer. One
 //!   process holds one credential, so a stdio upstream is `shared`, never `oauth`.
@@ -31,7 +38,8 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use futures::StreamExt;
 use roll_access::Error;
-use roll_access::upstreams::{STDIO_SCHEME, Upstream};
+use apps_build::mcp_stdio::{Install, Run};
+use roll_access::upstreams::{PACKAGES_META, STDIO_SCHEME, Upstream};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
@@ -71,19 +79,23 @@ pub struct Live {
 /// this one was made, which answers until the new one takes over. Anything else live there was
 /// deployed past the gateway. `redeploying`: the gateway deployed it again on its own, for an
 /// upstream registered before it kept this, and nothing is sent until it's live.
+/// `fresh`: it resolved its dependencies again (no kept lockfile), so what it installed becomes
+/// the lockfile later builds install.
 #[derive(Clone, Debug)]
 struct Deployed {
     key: String,
     id: Option<String>,
     replacing: Option<String>,
     redeploying: bool,
+    fresh: bool,
 }
 
 impl Deployed {
     fn of(up: &Upstream) -> Option<Deployed> {
         let d = up.stdio.as_ref()?.get("deployed")?;
         let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_string);
-        Some(Deployed { key: text("key")?, id: text("id"), replacing: text("replacing"), redeploying: d.get("redeploying").and_then(Value::as_bool).unwrap_or(false) })
+        let flag = |k: &str| d.get(k).and_then(Value::as_bool).unwrap_or(false);
+        Some(Deployed { key: text("key")?, id: text("id"), replacing: text("replacing"), redeploying: flag("redeploying"), fresh: flag("fresh") })
     }
 
     fn ours(&self, live: &Live) -> bool {
@@ -95,13 +107,79 @@ impl Deployed {
         let mut b = [0u8; 16];
         getrandom::fill(&mut b).expect("system randomness");
         let replacing = live.filter(|l| up.and_then(Deployed::of).is_some_and(|d| d.ours(l))).map(|l| l.id);
-        Deployed { key: format!("mcp-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()), id: None, replacing, redeploying: false }
+        Deployed { key: format!("mcp-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()), id: None, replacing, redeploying: false, fresh: false }
     }
 
     /// `stdio` (what's kept on the upstream) with this deployment in it.
     fn kept_in(self, mut stdio: Value) -> Value {
-        stdio["deployed"] = json!({ "key": self.key, "id": self.id, "replacing": self.replacing, "redeploying": self.redeploying });
+        stdio["deployed"] = json!({ "key": self.key, "id": self.id, "replacing": self.replacing, "redeploying": self.redeploying, "fresh": self.fresh });
         stdio
+    }
+}
+
+/// What a package's deployment installed, kept in its `stdio` as `packages`: the deployment, the
+/// [`digest`] its tools are marked with, each package (`{name, version, provenance}`), those npm
+/// found no registry signature for, and `changes` (`{added, removed, changed}`) from what the
+/// deployment before it installed, when that differed. `error` instead of `digest` when the build's
+/// record couldn't be read: its tools are marked with nothing, so pins of a digest hold.
+struct Packages;
+
+impl Packages {
+    /// Whether `up`'s live deployment `live` is one whose record is still to be read.
+    fn due(up: &Upstream, live: &str) -> bool {
+        let Some(stdio) = up.stdio.as_ref() else { return false };
+        stdio["package"].is_string() && stdio["packages"]["deployment"].as_str() != Some(live)
+    }
+
+    /// `packages` for deployment `live` from its build's `record` (or why there's none), beside
+    /// `before` (what's kept now); and, for a deployment that resolved again, the lockfile to keep.
+    fn kept(run: &Run, live: &str, record: Result<Vec<u8>, String>, before: &Value, fresh: bool) -> (Value, Option<String>) {
+        match record.and_then(|r| apps_build::mcp_stdio::installed(run, &r)) {
+            Ok(got) => {
+                let digest = digest(&got.packages);
+                let changes = if before["digest"].as_str() == Some(digest.as_str()) {
+                    before["changes"].clone()
+                } else {
+                    match serde_json::from_value::<Vec<apps_build::mcp_stdio::Package>>(before["installed"].clone()) {
+                        Ok(was) => apps_build::mcp_stdio::changes(&was, &got.packages),
+                        Err(_) => Value::Null,
+                    }
+                };
+                let lock = fresh.then(|| json!({ "package": run.named(), "lock": got.lock }).to_string());
+                (json!({ "deployment": live, "digest": digest, "installed": got.packages, "missing_signatures": got.missing_signatures, "changes": changes }), lock)
+            }
+            Err(why) => (json!({ "deployment": live, "error": why }), None),
+        }
+    }
+}
+
+/// The digest of what a deployment installed: SHA-256 of each package's name, version and what pins its bytes.
+fn digest(packages: &[apps_build::mcp_stdio::Package]) -> String {
+    use roll_crypto::sha2::Digest;
+    let mut h = roll_crypto::sha2::Sha256::new();
+    for p in packages {
+        h.update(format!("{}@{} {}\n", p.name, p.version, p.pinned).as_bytes());
+    }
+    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A listed tool marked with the digest of what its deployment installed (`None`: unknown,
+/// unmarked), whatever the server put there itself.
+pub(super) fn mark_packages(tool: &mut Value, digest: Option<&str>) {
+    let Some(o) = tool.as_object_mut() else { return };
+    match digest {
+        Some(d) => {
+            let meta = o.entry("_meta").or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+            meta[PACKAGES_META] = json!(d);
+        }
+        None => {
+            if let Some(meta) = o.get_mut("_meta").and_then(Value::as_object_mut) {
+                meta.remove(PACKAGES_META);
+            }
+        }
     }
 }
 
@@ -153,24 +231,31 @@ pub(super) const WAKE: std::time::Duration = std::time::Duration::from_secs(75);
 /// A stdio server as registered: what runs, its arguments, the variable its credential is in, and
 /// the hosts it may reach.
 pub(super) struct Server {
-    run: apps_build::mcp_stdio::Run,
+    run: Run,
     args: Vec<String>,
     env: Option<String>,
     hosts: Vec<String>,
+    /// Resolve its dependencies again rather than install the kept lockfile. Not kept.
+    refresh: bool,
 }
 
 impl Server {
-    /// `{image | package, args?, env?, hosts?}`.
+    /// `{image | package, args?, env?, hosts?, refresh?}`.
     pub(super) fn parse(v: &Value) -> Result<Server, Error> {
         let bad = |m: String| Error::BadRequest(m);
-        let fields = v.as_object().ok_or_else(|| bad("stdio is an object: {image | package, args?, env?, hosts?}".into()))?;
-        if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "image" | "package" | "args" | "env" | "hosts")) {
-            return Err(bad(format!("unknown stdio field {k:?}: image or package, args, env and hosts")));
+        let fields = v.as_object().ok_or_else(|| bad("stdio is an object: {image | package, args?, env?, hosts?, refresh?}".into()))?;
+        if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "image" | "package" | "args" | "env" | "hosts" | "refresh")) {
+            return Err(bad(format!("unknown stdio field {k:?}: image or package, args, env, hosts and refresh")));
         }
+        let refresh = match fields.get("refresh") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("stdio.refresh is true to resolve its dependencies again".into())),
+        };
         let text = |k: &str| fields.get(k).and_then(Value::as_str);
         let run = match (text("image"), text("package")) {
-            (Some(i), None) => apps_build::mcp_stdio::Run::image(i),
-            (None, Some(p)) => apps_build::mcp_stdio::Run::package(p),
+            (Some(i), None) => Run::image(i),
+            (None, Some(p)) => Run::package(p),
             _ => Err("stdio names what runs: an image pinned by digest, or a package (npm:<name>@<version>, pypi:<name>==<version>)".into()),
         }
         .map_err(bad)?;
@@ -203,7 +288,7 @@ impl Server {
         if hosts.len() > HOSTS_MAX {
             return Err(bad(format!("stdio.hosts: at most {HOSTS_MAX}")));
         }
-        Ok(Server { run, args, env, hosts })
+        Ok(Server { run, args, env, hosts, refresh })
     }
 
     /// The variable its credential goes in.
@@ -215,17 +300,20 @@ impl Server {
     pub(super) fn view(&self, service: &str) -> Value {
         let mut v = json!({ "args": self.args, "env": self.env, "hosts": self.hosts, "service": service, "environment": ENV });
         match &self.run {
-            apps_build::mcp_stdio::Run::Image(i) => v["image"] = json!(i),
+            Run::Image(i) => v["image"] = json!(i),
             other => v["package"] = json!(other.named()),
         }
         v
     }
 
-    /// Its tree: roll's Dockerfile and the bridge's source.
-    fn bundle(&self) -> Result<Vec<u8>, String> {
+    /// Its tree: roll's Dockerfile, the bridge's source, and what installs a package as `install` says.
+    fn bundle(&self, install: Install) -> Result<Vec<u8>, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        std::fs::write(dir.path().join("Dockerfile"), apps_build::mcp_stdio::dockerfile(&self.run, &self.args)).map_err(|e| e.to_string())?;
+        std::fs::write(dir.path().join("Dockerfile"), apps_build::mcp_stdio::dockerfile(&self.run, &self.args, install)).map_err(|e| e.to_string())?;
         std::fs::write(dir.path().join(roll_mcp_bridge::FILE), roll_mcp_bridge::SOURCE).map_err(|e| e.to_string())?;
+        for (name, text) in apps_build::mcp_stdio::files(&self.run, install) {
+            std::fs::write(dir.path().join(name), text).map_err(|e| e.to_string())?;
+        }
         let mut out = Vec::new();
         roll_fetch::pack(&mut out, &Default::default(), Some(dir.path()), roll_fetch::Limits::default()).map_err(|e| e.to_string())?;
         Ok(out)
@@ -368,10 +456,16 @@ impl Gateway {
 
     /// A deploy of its tree under `deployed`'s key, kept on the upstream (at `url`) before it
     /// starts, beside `before` (what it runs until the deploy is made): the upstream with `after`
-    /// and the deployment's id.
+    /// and the deployment's id. A package installs `lock`, the lockfile kept, or with none
+    /// resolves its dependencies again (`deployed.fresh`).
     #[allow(clippy::too_many_arguments)]
-    async fn stdio_deploy(&self, up: &Upstream, url: &str, before: Value, after: Value, service: &str, server: &Server, mut deployed: Deployed) -> Result<Upstream, Error> {
-        let bundle = server.bundle().map_err(|e| Error::Internal(format!("its tree couldn't be packed: {e}")))?;
+    async fn stdio_deploy(&self, up: &Upstream, url: &str, before: Value, after: Value, service: &str, server: &Server, mut deployed: Deployed, lock: Option<&str>) -> Result<Upstream, Error> {
+        let install = match lock {
+            Some(l) => Install::Locked(l),
+            None => Install::Fresh { nonce: &deployed.key },
+        };
+        deployed.fresh = lock.is_none() && !matches!(server.run, Run::Image(_));
+        let bundle = server.bundle(install).map_err(|e| Error::Internal(format!("its tree couldn't be packed: {e}")))?;
         let keep = |stdio: Value| {
             let (a, id, url) = (self.access.clone(), up.id.clone(), url.to_string());
             super::blocking(move || a.set_upstream_stdio(&id, &url, &stdio))
@@ -407,14 +501,38 @@ impl Gateway {
         };
         let Some(live) = live else { return Err(Failure::Unreachable(NOT_DEPLOYED.into())) };
         if d.ours(&live) {
-            // Its new deployment took over: the one it replaced counts no more.
-            if (d.replacing.is_some() || d.redeploying)
-                && d.id.as_deref() == Some(live.id.as_str())
+            if d.id.as_deref() == Some(live.id.as_str())
                 && let Some(from) = read.stdio.clone()
             {
-                let to = Deployed { replacing: None, redeploying: false, ..d }.kept_in(from.clone());
-                let (a, id) = (self.access.clone(), up.id.clone());
-                let _ = tokio::task::spawn_blocking(move || a.swap_upstream_stdio(&id, &from, &to)).await;
+                let mut to = from.clone();
+                // Its new deployment took over: the one it replaced counts no more.
+                if d.replacing.is_some() || d.redeploying {
+                    to = Deployed { replacing: None, redeploying: false, ..d.clone() }.kept_in(to);
+                }
+                // What it installed, read once from its bridge: the lockfile kept when it resolved again.
+                let mut lock = None;
+                if Packages::due(read, &live.id)
+                    && let Some(run) = from["package"].as_str().and_then(|p| Run::package(p).ok())
+                {
+                    let record = self.stdio_record(up, apps, service, env).await;
+                    if let Err(why) = &record {
+                        tracing::warn!(upstream = %up.id, service = %service, deployment = %live.id, "what a stdio MCP server's build installed couldn't be read: {why}");
+                    }
+                    let (packages, kept) = Packages::kept(&run, &live.id, record, &from["packages"], d.fresh);
+                    to["packages"] = packages;
+                    lock = kept;
+                }
+                if to != from {
+                    let moved = to["packages"]["digest"] != from["packages"]["digest"];
+                    let (a, id) = (self.access.clone(), up.id.clone());
+                    // What this node believes it lists is read again with the new digest.
+                    if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || a.keep_stdio_packages(&id, &from, &to, lock.as_deref())).await
+                        && moved
+                    {
+                        let of = format!("{}\n", up.id);
+                        self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| *k != up.id && !k.starts_with(&of));
+                    }
+                }
             }
             return Ok(());
         }
@@ -428,6 +546,53 @@ impl Gateway {
             "its roll apps service runs {}, a deployment roll's MCP gateway didn't make: nothing was sent to it, and its tools are held until what it runs is changed through the gateway (PATCH /v1/mcp/upstreams/{} {{stdio}})",
             live.id, up.id
         )))
+    }
+
+    /// What its live deployment's build installed, as its bridge answers it (at most a lockfile's
+    /// worth), or why it couldn't be read.
+    async fn stdio_record(&self, up: &Upstream, apps: &dyn Apps, service: &str, env: &str) -> Result<Vec<u8>, String> {
+        let bearers = self.bridge_bearers(&up.id).await.map_err(|f| f.words())?;
+        for bearer in &bearers {
+            let mut auth = axum::http::HeaderValue::from_str(&format!("Bearer {}", bearer.0)).map_err(|_| "its bridge's token isn't a header value".to_string())?;
+            auth.set_sensitive(true);
+            let req = Request::builder().method("GET").uri(roll_mcp_bridge::PACKAGES_PATH).header("authorization", auth).body(Body::empty()).map_err(|e| e.to_string())?;
+            let resp = apps.serve(service.to_string(), env.to_string(), req).await;
+            match resp.status() {
+                StatusCode::UNAUTHORIZED => continue,
+                StatusCode::OK => {}
+                s => return Err(format!("its bridge answered HTTP {} (an image built before roll recorded its packages answers 404)", s.as_u16())),
+            }
+            let max = 2 * apps_build::mcp_stdio::LOCK_MAX + (64 << 10);
+            let read = http_body_util::BodyExt::collect(http_body_util::Limited::new(resp.into_body(), max));
+            return match tokio::time::timeout(WAKE, read).await {
+                Ok(Ok(b)) => Ok(b.to_bytes().to_vec()),
+                Ok(Err(_)) => Err(format!("its record is over {} MiB, or ended early", max >> 20)),
+                Err(_) => Err("it timed out".into()),
+            };
+        }
+        Err("its bridge refused roll's token".into())
+    }
+
+    /// The digest of what `up`'s live deployment installed ([`Packages`]), to mark its listed
+    /// tools with; `None` when it isn't known (an image, a record that couldn't be read).
+    pub(super) async fn stdio_digest(&self, up: &Upstream) -> Option<String> {
+        let (service, env) = service_of(&up.url)?;
+        let live = self.settings.stdio.as_deref()?.live(service.to_string(), env.to_string()).await.ok().flatten()?;
+        let (a, id) = (self.access.clone(), up.id.clone());
+        let kept = super::blocking(move || a.upstream(&id)).await.ok().flatten()?;
+        let p = &kept.stdio.as_ref()?["packages"];
+        if p["deployment"].as_str() != Some(live.id.as_str()) {
+            return None;
+        }
+        p["digest"].as_str().map(str::to_string)
+    }
+
+    /// The lockfile kept for `run`, unless it's another package's (a new version resolves again).
+    async fn kept_lock(&self, id: &str, run: &Run) -> Result<Option<String>, Error> {
+        let (a, id) = (self.access.clone(), id.to_string());
+        let kept = super::blocking(move || a.upstream_stdio_lock(&id)).await?;
+        let kept: Option<Value> = kept.and_then(|k| serde_json::from_str(&k).ok());
+        Ok(kept.filter(|k| k["package"].as_str() == Some(run.named().as_str())).and_then(|k| k["lock"].as_str().map(str::to_string)))
     }
 
     /// An upstream registered before the gateway kept its deployment, deployed again from the
@@ -500,7 +665,7 @@ impl Gateway {
         self.stdio_close(&up.id, &service, server).await?;
         self.stdio_variables(&up.id, &service, bridge, credential).await?;
         let view = server.view(&service);
-        self.stdio_deploy(&kept, &url, view.clone(), view, &service, server, Deployed::next(None, None)).await
+        self.stdio_deploy(&kept, &url, view.clone(), view, &service, server, Deployed::next(None, None), None).await
     }
 
     /// What a stdio upstream runs, changed: deployed again with a new bridge bearer (its
@@ -530,7 +695,13 @@ impl Gateway {
         let (a, id) = (self.access.clone(), up.id.clone());
         super::blocking(move || a.set_upstream_bridge(&id, &sealed)).await?;
         let before = up.stdio.clone().unwrap_or_else(|| server.view(&service));
-        let up = self.stdio_deploy(up, &up.url, before, server.view(&service), &service, &server, deployed).await?;
+        // What it installed stays until its new deployment's is read, so a change is shown against it.
+        let mut after = server.view(&service);
+        if let Some(p) = before.get("packages") {
+            after["packages"] = p.clone();
+        }
+        let lock = if server.refresh || matches!(server.run, Run::Image(_)) { None } else { self.kept_lock(&up.id, &server.run).await? };
+        let up = self.stdio_deploy(up, &up.url, before, after, &service, &server, deployed, lock.as_deref()).await?;
         self.forget(&up.id);
         Ok(up)
     }

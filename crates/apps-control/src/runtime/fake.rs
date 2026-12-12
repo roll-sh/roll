@@ -13,7 +13,10 @@
 //! has a file `FAIL_BUILD`, and takes as many milliseconds as a file `SLOW_BUILD` says. An
 //! instance of an image built from a stdio MCP server's tree (a Dockerfile with roll's bridge,
 //! `apps_build::mcp_stdio`) answers MCP on `/mcp` instead, as the bridge would: one tool, `echo`,
-//! and a 401 for a request without the instance's `ROLL_BRIDGE_TOKEN` as its bearer. One built
+//! and a 401 for a request without the instance's `ROLL_BRIDGE_TOKEN` as its bearer. An npm
+//! package's build records what it installed as roll's does (`/roll/packages`): the tree's
+//! `package-lock.json` when it has one (`npm ci`), else a lockfile of the named package and
+//! [`Fake::mcp_resolves`] (`npm install`), the named package with provenance. One built
 //! from a Dockerfile with the line `# fake: mcp-http` is a Streamable-HTTP MCP server of the
 //! tenant's own, the same on `/mcp` with its `MCP_TOKEN` variable as the bearer it takes.
 
@@ -162,6 +165,11 @@ pub struct Fake {
     mcp_images: Mutex<HashMap<String, &'static str>>,
     /// Whether each request to such an instance carried its bearer, in order.
     pub mcp_bearers: Arc<Mutex<Vec<bool>>>,
+    /// What an npm package's fresh resolve installs besides it, `(name, version)`: what the
+    /// registry would answer now.
+    pub mcp_resolves: Mutex<Vec<(String, String)>>,
+    /// What each such image's build recorded it installed, by tag.
+    mcp_records: Mutex<HashMap<String, String>>,
     /// Instances that answer 500 from now on (a running app that broke: [`Fake::sicken`]).
     sick: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Instances the kernel killed for their memory ([`Fake::oom`]).
@@ -199,6 +207,26 @@ pub struct Fake {
 impl Fake {
     pub fn new() -> Arc<Fake> {
         Arc::new(Fake::default())
+    }
+
+    /// What an npm package's build in `context` records it installed (roll's
+    /// `roll-mcp-packages.js`): the tree's lockfile, or a fresh resolve's.
+    fn npm_record(&self, context: &std::path::Path) -> Option<String> {
+        use serde_json::{Value, json};
+        let pkg: Value = serde_json::from_str(&std::fs::read_to_string(context.join("package.json")).ok()?).ok()?;
+        let (name, version) = pkg["dependencies"].as_object()?.iter().next().map(|(n, v)| (n.clone(), v.as_str().unwrap_or_default().to_string()))?;
+        let lock = match std::fs::read_to_string(context.join("package-lock.json")) {
+            Ok(kept) => kept,
+            Err(_) => {
+                let mut packages = serde_json::Map::new();
+                packages.insert(String::new(), json!({ "name": "roll-mcp-server", "dependencies": { &name: &version } }));
+                for (n, v) in std::iter::once((name.clone(), version.clone())).chain(self.mcp_resolves.lock().iter().cloned()) {
+                    packages.insert(format!("node_modules/{n}"), json!({ "version": v, "integrity": format!("sha512-fake-{n}-{v}") }));
+                }
+                json!({ "name": "roll-mcp-server", "lockfileVersion": 3, "requires": true, "packages": packages }).to_string()
+            }
+        };
+        Some(json!({ "manager": "npm", "lock": lock, "provenance": { format!("{name}@{version}"): true }, "missing_signatures": [] }).to_string())
     }
 
     /// URLs reached through `links` from now on, as the Docker runtime reaches them (sockets
@@ -503,11 +531,26 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
 }
 
 /// A stdio MCP server behind roll's bridge, as its instance answers: `initialize` opens a
-/// session, every other request carries it, and `tools/list` has `echo`.
-async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken, token: Option<String>, seen: Arc<Mutex<Vec<bool>>>) {
+/// session, every other request carries it, and `tools/list` has `echo`; `/roll/packages` is
+/// what its build recorded.
+async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken, token: Option<String>, record: Option<String>, seen: Arc<Mutex<Vec<bool>>>) {
     use axum::response::IntoResponse;
     use serde_json::{Value, json};
-    let app = axum::Router::new().route(
+    let bearer_ok = {
+        let token = token.clone();
+        move |headers: &axum::http::HeaderMap| {
+            let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            token.as_deref().is_some_and(|t| t.len() >= 32 && bearer == Some(t))
+        }
+    };
+    let packages = axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+        match (&record, bearer_ok(&headers)) {
+            (_, false) => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+            (Some(r), true) => ([("content-type", "application/json")], r.clone()).into_response(),
+            (None, true) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        }
+    });
+    let app = axum::Router::new().route("/roll/packages", packages).route(
         "/mcp",
         axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(msg): axum::Json<Value>| async move {
             let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
@@ -845,7 +888,8 @@ impl Runtime for Fake {
                 let server = match mcp {
                     Some(var) => {
                         let token = spec.vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone());
-                        tokio::spawn(serve_mcp(l, killed.clone(), token, self.mcp_bearers.clone()))
+                        let record = self.mcp_records.lock().get(&spec.image).cloned();
+                        tokio::spawn(serve_mcp(l, killed.clone(), token, record, self.mcp_bearers.clone()))
                     }
                     None => tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone())),
                 };
@@ -1283,6 +1327,9 @@ impl Builder for Fake {
         let dockerfile = std::fs::read_to_string(job.context.join(&job.dockerfile)).map_err(|_| anyhow::anyhow!("no Dockerfile in the context"))?;
         if dockerfile.contains("/usr/local/bin/roll-mcp-bridge") {
             self.mcp_images.lock().insert(job.tag.clone(), "ROLL_BRIDGE_TOKEN");
+            if let Some(record) = self.npm_record(&job.context) {
+                self.mcp_records.lock().insert(job.tag.clone(), record);
+            }
         } else if dockerfile.lines().any(|l| l.trim() == "# fake: mcp-http") {
             self.mcp_images.lock().insert(job.tag.clone(), "MCP_TOKEN");
         }

@@ -208,6 +208,9 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // before it while a new deployment takes over. Never in COLUMNS: never answered.
     db.add_column("mcp_upstreams", "bridge_sealed", "TEXT")?;
     db.add_column("mcp_upstreams", "bridge_prev_sealed", "TEXT")?;
+    // The lockfile a stdio server's later builds install (docs/mcp.md, "stdio servers"):
+    // `{package, lock}`. Never in COLUMNS: it's large, and the build's alone to read.
+    db.add_column("mcp_upstreams", "stdio_lock", "TEXT")?;
     // Enterprise-Managed Authorization ([`Ema`]): the enterprise sign-in connection people's
     // tokens come through, and the authorization server it was turned on for.
     db.add_column("mcp_upstreams", "ema_connection", "TEXT")?;
@@ -1057,9 +1060,14 @@ pub fn action_of(definition: &Value) -> Action {
 /// What of a tool's definition is pinned: everything a model or a client is shown or acts on.
 const HASHED: [&str; 6] = ["name", "title", "description", "inputSchema", "outputSchema", "annotations"];
 
+/// Where the gateway marks a stdio server's listed tool with the digest of the packages its
+/// deployment installed (`_meta`): hashed with it, so a tool of a server whose dependencies
+/// changed is held until it's reviewed again. Never offered to an agent.
+pub const PACKAGES_META: &str = "roll/packages";
+
 /// The hash of a tool's definition: SHA-256 of its name, title, description, input and output
 /// schemas and annotations, written with every object's keys in order (so the same definition
-/// hashes the same however the upstream orders it).
+/// hashes the same however the upstream orders it), and of [`PACKAGES_META`] when it's marked.
 pub fn definition_hash(definition: &Value) -> String {
     use roll_crypto::sha2::Digest;
     let mut text = String::new();
@@ -1067,6 +1075,12 @@ pub fn definition_hash(definition: &Value) -> String {
         text.push_str(k);
         text.push('\0');
         canonical(definition.get(k).unwrap_or(&Value::Null), &mut text);
+        text.push('\0');
+    }
+    if let Some(p) = definition.get("_meta").and_then(|m| m.get(PACKAGES_META)).and_then(Value::as_str) {
+        text.push_str(PACKAGES_META);
+        text.push('\0');
+        text.push_str(p);
         text.push('\0');
     }
     hex::encode(roll_crypto::sha2::Sha256::digest(text.as_bytes()))
@@ -1394,6 +1408,27 @@ impl Access {
     pub fn swap_upstream_stdio(&self, id: &str, from: &Value, to: &Value) -> Result<bool> {
         let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET stdio = ? WHERE id = ? AND stdio = ?", params![to.to_string(), id, from.to_string()])?))?;
         Ok(n > 0)
+    }
+
+    /// [`Self::swap_upstream_stdio`], and with it `lock` as the lockfile its later builds
+    /// install, when there's one: whether `stdio` was still `from`.
+    pub fn keep_stdio_packages(&self, id: &str, from: &Value, to: &Value, lock: Option<&str>) -> Result<bool> {
+        let n = self.store.db.write(|c| {
+            let n = c.execute("UPDATE mcp_upstreams SET stdio = ? WHERE id = ? AND stdio = ?", params![to.to_string(), id, from.to_string()])?;
+            if n > 0
+                && let Some(lock) = lock
+            {
+                c.execute("UPDATE mcp_upstreams SET stdio_lock = ? WHERE id = ?", params![lock, id])?;
+            }
+            Ok::<_, Error>(n)
+        })?;
+        Ok(n > 0)
+    }
+
+    /// The lockfile a stdio upstream's later builds install ([`Self::keep_stdio_packages`]).
+    pub fn upstream_stdio_lock(&self, id: &str) -> Result<Option<String>> {
+        let got: Option<Option<String>> = self.store.db.read(|c| c.query_row("SELECT stdio_lock FROM mcp_upstreams WHERE id = ?", [id], |r| r.get(0)).optional())?;
+        Ok(got.flatten())
     }
 
     /// A stdio upstream's bridge's new bearer, sealed; the one it replaces is kept as the previous

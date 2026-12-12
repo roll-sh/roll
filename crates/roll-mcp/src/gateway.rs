@@ -2637,6 +2637,14 @@ impl Gateway {
                 break;
             }
         }
+        // A stdio server's tools carry what its deployment installed, which their pins hash: a
+        // deployment that installed anything else holds them until they're reviewed again.
+        if stdio::service_of(&up.url).is_some() {
+            let digest = self.stdio_digest(up).await;
+            for t in &mut listed.tools {
+                stdio::mark_packages(t, digest.as_deref());
+            }
+        }
         // The session the tools were read in says what else it offers.
         let session = self.session(&lane.key);
         for (kind, method, field) in [(ItemKind::Prompt, "prompts/list", "prompts"), (ItemKind::Resource, "resources/list", "resources"), (ItemKind::Resource, "resources/templates/list", "resourceTemplates")] {
