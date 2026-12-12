@@ -676,18 +676,58 @@ fn rename(name: &str) -> String {
     }
 }
 
+/// The catalogue's actions a roll code route can be (`roll_access::catalog`): its row's, or, when
+/// its body decides (an agent command, a land), any action, since the tool's body isn't known
+/// here. A route with no row is the operator's and adds none.
+fn route_actions(method: &str, route: &str) -> Vec<roll_auth::scope::Action> {
+    use roll_access::catalog::Act;
+    use roll_auth::scope::Action;
+    let sample = route.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/");
+    let Some(found) = roll_access::catalog::find(method, route, &sample) else { return Vec::new() };
+    let row = found.row;
+    let mut actions = match row.act {
+        Act::Body(_) => Action::ALL.to_vec(),
+        Act::ProductionIf(_) => vec![Action::Write, Action::Deploy],
+        Act::Raw(_) => vec![Action::Write, Action::Delete],
+        _ => vec![row.action(method, &found.params.unwrap_or_default(), None)],
+    };
+    if (row.admin_if.is_some() || row.admin_if_field.is_some()) && !actions.contains(&Action::Admin) {
+        actions.push(Action::Admin);
+    }
+    actions
+}
+
+/// Every action a fronted roll code tool's routes can be (`code_control::mcp::ROUTES`), for
+/// `_meta["roll/actions"]`: search mode runs it with the run tool its strongest needs, as it does
+/// roll's own tools (docs/mcp.md, "Search mode").
+fn code_tool_actions(name: &str) -> Vec<roll_auth::scope::Action> {
+    let mut all = Vec::new();
+    for (_, method, route) in code_control::mcp::ROUTES.iter().filter(|r| r.0 == name) {
+        for a in route_actions(method, route) {
+            if !all.contains(&a) {
+                all.push(a);
+            }
+        }
+    }
+    all
+}
+
 impl roll_mcp::ToolSet for CodeTools {
     fn tools(&self) -> Vec<Value> {
         code_control::mcp::tools()
             .into_iter()
             .map(|mut t| {
+                use roll_auth::scope::Action;
                 let name = t["name"].as_str().unwrap_or_default().to_string();
                 let new = rename(&name);
                 let product = if new.starts_with("agents_") { "agents" } else { "code" };
                 t["name"] = Value::String(new);
-                t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}") });
-                // Landing ships to the default branch: the catalogue's `deploy`.
-                if matches!(name.as_str(), "land" | "publish_agent_thread") {
+                let actions = code_tool_actions(&name);
+                let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
+                t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}"), "roll/actions": names });
+                // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
+                // destructive for clients that read hints.
+                if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy)) {
                     t["annotations"]["destructiveHint"] = Value::Bool(true);
                 }
                 if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {
@@ -719,6 +759,52 @@ mod tests {
         assert_eq!(super::rename("land"), "code_land");
         assert_eq!(super::rename("list_agent_machines"), "agents_list_machines");
         assert_eq!(super::rename("respond_agent_request"), "agents_respond_request");
+    }
+
+    /// docs/mcp.md, "Search mode": every fronted roll code tool carries the catalogue's actions of
+    /// the routes it calls, so search mode runs a delete, deploy, admin or reveal one only with
+    /// roll_run_destructive, as it does roll's own; a route's own action is never missing, and
+    /// every route it calls has a row (or is the operator's alone).
+    #[test]
+    fn fronted_code_tools_carry_their_routes_actions() {
+        use roll_access::catalog;
+        use roll_mcp::{ToolSet, search::Risk};
+        let tools = super::CodeTools.tools();
+        assert_eq!(tools.len(), code_control::mcp::tools().len());
+        for t in &tools {
+            let name = t["_meta"]["roll/fronts"].as_str().unwrap().trim_start_matches("roll code's ");
+            let listed: Vec<&str> = t["_meta"]["roll/actions"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+            let routes: Vec<_> = code_control::mcp::ROUTES.iter().filter(|r| r.0 == name).collect();
+            assert!(!routes.is_empty(), "{name} calls no route in code_control::mcp::ROUTES");
+            let mut risky = false;
+            for (_, method, route) in routes {
+                let sample = route.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/");
+                let Some(found) = catalog::find(method, route, &sample) else {
+                    assert!(catalog::OPERATOR_ONLY.iter().any(|(r, _)| r == route), "{name}: {method} {route} has no catalogue row");
+                    continue;
+                };
+                let own = match found.row.act {
+                    catalog::Act::Body(_) => None,
+                    _ => Some(found.row.action(method, &[], None)),
+                };
+                risky |= own.is_none_or(|a| matches!(a.as_str(), "delete" | "deploy" | "admin" | "reveal"));
+                if let Some(a) = own {
+                    assert!(listed.contains(&a.as_str()), "{name}: {method} {route} is {} in the catalogue, the tool says {listed:?}", a.as_str());
+                }
+            }
+            if risky {
+                assert_eq!(Risk::of(t), Risk::Destructive, "{name} ({listed:?}) runs only with roll_run_destructive");
+            }
+            assert!(!(t["annotations"]["readOnlyHint"] == true && t["annotations"]["destructiveHint"] == true), "{name} is read-only and destructive");
+        }
+        // The review's cases (2026-12-12): admin and deploy tools never run with roll_run.
+        let run = |n: &str| Risk::of(tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("no {n}"))).run();
+        for n in ["code_set_bot_access", "code_make_bot", "code_enqueue_change", "code_land", "agents_publish_thread"] {
+            assert_eq!(run(n), roll_mcp::search::RUN_DESTRUCTIVE, "{n}");
+        }
+        assert_eq!(run("code_read_file"), roll_mcp::search::RUN_READ);
+        let land = tools.iter().find(|t| t["name"] == "code_land").unwrap();
+        assert_eq!(land["annotations"]["destructiveHint"], true, "landing ships to the default branch");
     }
 
     /// A metadata-only connection hides roll code's data tools by their fronted names: each is one
