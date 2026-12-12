@@ -180,8 +180,13 @@ server.
    toward `queue_size`), but it's never refused; the pool's task time counts only the spans a
    slot was held. An internal call (`rest::handle` inside a handler) runs inside its caller's
    slots: its waits and fan-outs are the caller's own, and a pool slot it takes is given back and
-   taken back with the caller's (the request's own pool slot, the node's, then its internal calls'
-   outermost first, the order they were taken in). An internal call (EQL's point in time and
+   taken back with the caller's. Every pool slot comes back first (in a fixed order: `search`,
+   `write`, `get`, `analyze`), then the node's, as the server admits a request; an internal call
+   that has to queue for its pool queues as a remote wait, holding none of its caller's slots. So
+   a request never holds a node-wide slot while it queues in its cluster's pools: before, a
+   `_search` taking back its `search` slot then the node's, and a chat answer or watch
+   `_execute` taking back the node's then its internal `_search`'s `search` slot, could each
+   hold what the other queued for and stall every running slot of the node. An internal call (EQL's point in time and
    pages, SQL's and MVT's `_search`) whose request holds a slot of the same pool already runs on
    that slot instead of admitting again, so
    callers holding every slot never wait on their own internal calls. Such a call counts as no
