@@ -81,7 +81,7 @@ describe("adding a project (one dialog)", () => {
     expect(within(list).queryAllByRole("button", { name: /^web/ })).toHaveLength(0);
     await userEvent.click(app);
     await userEvent.click(within(list).getByRole("button", { name: /^web/ }));
-    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "web" } }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", background: true, clone: { owner: "acme", repo: "web" } }));
   });
 
   it("lists a roll project holding an org's repo and the org's repos under its name, cloning them as the org's", async () => {
@@ -108,7 +108,7 @@ describe("adding a project (one dialog)", () => {
     await userEvent.clear(within(sheet()).getByRole("textbox", { name: "Find a repo" }));
     // The project comes first; with one repo, picking it clones that repo.
     await userEvent.click(within(list).getAllByRole("button", { name: /^roll/ })[0]);
-    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "roll", repo: "roll" } }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", background: true, clone: { owner: "roll", repo: "roll" } }));
   });
 
   it("clones one of the owner's repos with its steps shown, retrying with the same command id", async () => {
@@ -128,8 +128,8 @@ describe("adding a project (one dialog)", () => {
     expect(await within(sheet()).findByRole("status")).toHaveTextContent("acme/roll");
     const clones = h.command.mock.calls.filter(([, , c]) => c.type === "project.add");
     expect(clones.map(([, , c]) => c)).toEqual([
-      { type: "project.add", path: "", clone: { owner: "acme", repo: "roll" } },
-      { type: "project.add", path: "", clone: { owner: "acme", repo: "roll" } },
+      { type: "project.add", path: "", background: true, clone: { owner: "acme", repo: "roll" } },
+      { type: "project.add", path: "", background: true, clone: { owner: "acme", repo: "roll" } },
     ]);
     expect(clones[0][1]).toBe(clones[1][1]);
     // A fresh clone pulls merged changes unless asked not to.
@@ -150,7 +150,7 @@ describe("adding a project (one dialog)", () => {
     await userEvent.type(within(sheet()).getByRole("textbox", { name: "Description" }), "The site");
     await userEvent.click(within(sheet()).getByRole("switch", { name: "Private" }));
     await userEvent.click(create);
-    await waitFor(() => expect(createProject).toHaveBeenCalledWith("acme", "mch_1", { id: expect.stringMatching(/^cmd_/), repo: { name: "site", description: "The site", visibility: "public" } }));
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith("acme", "mch_1", { id: expect.stringMatching(/^cmd_/), background: true, repo: { name: "site", description: "The site", visibility: "public" } }));
   });
 
   it("imports one of the person's GitHub repos, then clones it; one already imported shows once", async () => {
@@ -180,7 +180,7 @@ describe("adding a project (one dialog)", () => {
     expect(within(list).getAllByRole("button", { name: /^roll|ada\/roll/ })).toHaveLength(1);
     expect(await within(sheet()).findByRole("status")).toHaveTextContent("acme/blog");
     expect(imported).toHaveBeenCalledWith("acme", expect.objectContaining({ full_name: "ada/blog", installation_id: 7 }), expect.any(Function));
-    expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "blog" } });
+    expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", background: true, clone: { owner: "acme", repo: "blog" } });
   });
 
   it("imports a repository from another of the owner's hosts through the dashboard's own picker, then clones it", async () => {
@@ -199,7 +199,7 @@ describe("adding a project (one dialog)", () => {
     await userEvent.click(await within(sheet()).findByRole("button", { name: /ada\/site/ }));
     expect(await within(sheet()).findByRole("status")).toHaveTextContent("acme/site");
     expect(make).toHaveBeenCalledWith("acme", expect.objectContaining({ type: "host", owner: "acme", connection: forgejo, repo: expect.objectContaining({ path: "ada/site" }) }), expect.any(Function));
-    expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "site" } });
+    expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", background: true, clone: { owner: "acme", repo: "site" } });
   });
 
   it("adds to a sandbox that's asleep (it wakes for it), and never to another machine than the one asked for", async () => {

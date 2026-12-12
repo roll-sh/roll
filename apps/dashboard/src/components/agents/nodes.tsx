@@ -1,7 +1,7 @@
 import { ArrowUpRight, CircleAlert, CornerDownRight, FolderGit2, FolderPlus, GitBranch, GitFork, GitPullRequest, LogIn, MoreHorizontal, Plus, RefreshCw, Settings2, SquareTerminal } from "lucide-react";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useToolsArmed } from "./card-tools";
-import { coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
+import { cloneLabel, coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import { hideAgents, setAgentsView } from "@/lib/agents-surface";
@@ -374,14 +374,14 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
         <ProjectIcon project={project} className="size-6" />
         <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{project.name}</span>
         <HoverActions>
-          {startNew && (
+          {startNew && !project.clone_status && (
             <Tool label={runnable ? "New agent here (or drag onto the canvas)" : (notReadyReason(machine) ?? "New agent here")} launch={`p:${project.id}`} disabled={!runnable} onClick={() => startNew(project.id)}>
               <Plus />
             </Tool>
           )}
           <Tool
             label="Open a terminal here"
-            disabled={!online || busy !== null}
+            disabled={!online || busy !== null || !!project.clone_status}
             onClick={() => run("term", () => client.run(machine!.id, { type: "terminal.open", project: project.id, cols: 100, rows: 26 }))}
           >
             <SquareTerminal />
@@ -421,7 +421,12 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
       )}
       {stats.threads > 0 && <StatsRows stats={stats} providers={providersFor(client.data, machine?.id)} />}
       {project.settings.auto_pull && project.pull && <PullLine pull={project.pull} className="mx-3 mb-3 -mt-1" />}
-      {!stats.threads && startNew && online && (
+      {project.clone_status && (
+        <p role="status" className={`px-3 pb-3 text-[12px] ${project.clone_status.status === "failed" ? "text-danger" : "text-accent"}`}>
+          {cloneLabel(project.clone_status)}
+        </p>
+      )}
+      {!project.clone_status && !stats.threads && startNew && online && (
         <div className="px-3 pb-3">
           {runnable ? (
             <button data-nodrag onClick={() => startNew(project.id)} className={`${primary} w-full justify-center`}>

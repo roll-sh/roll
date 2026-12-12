@@ -1,6 +1,10 @@
 [
   {
     "kind": "project",
+    "clone_status": {
+      "status": "cloning",
+      "progress": 42
+    },
     "id": "prj_1234567890abcdef",
     "name": "roll",
     "path": "/home/ada/roll",

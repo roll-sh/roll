@@ -2012,6 +2012,11 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        the command again with the same id": the sandbox keeps waking, and the same id is safe to send
        again. A sandbox being deleted (or failed) never wakes: machine_offline at once.
        `bot.start` (a bot's turn, Bots) is roll's own: this route answers it 403.
+       With `background: true`, a new `project.add` clone replies `created` after storing the
+       project. Its mirrored `clone_status` is {status: "cloning", progress: number | null}
+       (percent received), {status: "failed"} on failure, and absent once usable. Retry a
+       failure by adding the same path with a fresh command id. Without the flag, the
+       command waits for the checkout.
        Commands on a roll code repo (docs/code/agents.md, "Agents in roll code"): `project.add` with
        `clone: {owner, repo}` and `thread.publish` in a project that is a roll code repo carry a grant
        for that repo to the daemon. The repo is the machine's owner's, or another owner's the sender
@@ -2031,7 +2036,7 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        queue repo, the landing rules otherwise), and a blocked or conflicting land is still a 200.
 
 POST /v1/code/agents/{owner}/machines/{machine}/projects {id /* idempotency key */, repo: {name, description?,
-       visibility?, default_branch?}, path?, name?} → Reply (200, as for commands)
+       visibility?, default_branch?}, path?, name?, background?} → Reply (200, as for commands)
        Creates the repo (POST /v1/code/repos on the caller's behalf: its 403/422 pass through; a 409, the
        repo already existing, is a retry and goes on), lands a README as the first commit if the repo has
        no history, and clones it onto the machine as a project

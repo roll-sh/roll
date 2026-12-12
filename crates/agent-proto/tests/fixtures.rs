@@ -41,6 +41,7 @@ fn trm() -> TerminalId {
 
 fn project() -> Project {
     Project {
+        clone_status: Some(CloneStatus::Cloning { progress: Some(42) }),
         id: prj(),
         name: "roll".into(),
         path: "/home/ada/roll".into(),
@@ -405,7 +406,7 @@ fn covered_entity(e: &Entity) {
 
 fn commands() -> Vec<Command> {
     vec![
-        Command::ProjectAdd { path: "/home/ada/roll".into(), name: None, clone: Some(RepoRef { owner: "acme".into(), repo: "roll".into() }) },
+        Command::ProjectAdd { background: true, path: "/home/ada/roll".into(), name: None, clone: Some(RepoRef { owner: "acme".into(), repo: "roll".into() }) },
         Command::ProjectRemove { project: prj() },
         Command::ProjectUpdate {
             project: prj(),
