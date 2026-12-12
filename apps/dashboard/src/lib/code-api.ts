@@ -1856,6 +1856,8 @@ export interface WorkItem {
   author?: WorkPerson | null;
   /** The issue (its number, same repo) it was closed as a duplicate of. */
   duplicate_of?: number | null;
+  /** How many of the issues it waits on aren't done or closed (a list's "blocked" mark). */
+  blocked?: number;
   /** Change ids. */
   changes: string[];
   /** The same changes, named; absent from an API without bots. */

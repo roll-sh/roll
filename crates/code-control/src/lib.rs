@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod ai;
 pub mod api;
+pub mod archive;
 pub mod bots;
 pub mod broken;
 pub mod ci;
