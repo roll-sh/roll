@@ -1,6 +1,7 @@
 import { Resvg } from "@resvg/resvg-js";
 import { horizonSvg } from "@roll/brand/geometry";
 import { colors } from "@roll/brand/tokens";
+import { createHash } from "node:crypto";
 import satori from "satori";
 import geistTtf from "@/assets/Geist-Regular.ttf?inline";
 import { CARD } from "./head";
@@ -55,5 +56,29 @@ export async function ogCard(c: Card): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(new Resvg(svg, { fitTo: { mode: "width", value: CARD.width } }).render().asPng());
 }
 
-/** A card's response: revalidated on every use, so a repo made private goes generic at once. */
-export const cardResponse = (png: Uint8Array<ArrayBuffer>) => new Response(png, { headers: { "content-type": CARD.type, "cache-control": "public, max-age=0, must-revalidate" } });
+/** Cards drawn lately, by what's on them: a crawler asking again draws nothing. */
+const drawn = new Map<string, Uint8Array<ArrayBuffer>>();
+/** How many drawn cards are kept (about 40 KB each). */
+const KEEP = 64;
+
+/**
+ * A card's response. What's on it is read on every request (revalidated: a repo made private goes
+ * generic at once), but it's drawn only when it changed: a conditional request whose `ETag` still
+ * matches is a 304, and a card drawn lately comes from memory.
+ */
+export async function cardFor(request: Request, c: Card): Promise<Response> {
+  const key = JSON.stringify(c);
+  const etag = `"${createHash("sha256").update(key).digest("base64url").slice(0, 27)}"`;
+  const headers = { "content-type": CARD.type, "cache-control": "public, max-age=0, must-revalidate", etag };
+  if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+  let png = drawn.get(key);
+  if (png) {
+    // The newest at the end: the oldest goes first.
+    drawn.delete(key);
+  } else {
+    png = await ogCard(c);
+    if (drawn.size >= KEEP) drawn.delete(drawn.keys().next().value as string);
+  }
+  drawn.set(key, png);
+  return new Response(png, { headers });
+}

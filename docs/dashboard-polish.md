@@ -1500,14 +1500,18 @@ nothing for 30 s ends its download, so a slow reader never pins a blocking threa
 hears of comments on it, first among the people told (GitHub's and Linear's author subscription).
 The inbox pages on `(updated_at, id)` (`before_id`), so rows of one millisecond are never skipped.
 
+Link-preview cards were drawn from scratch on every request (satori and resvg on the server's loop,
+about 400 ms): what's on a card is still read on every request, so a repo made private goes
+generic at once, but a card drawn lately comes from memory (the last 64, by what's on them) and a
+conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.tsx`'s `cardFor`;
+13 ms either way against a stub API) (#CARD_CACHE).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Link-preview cards render on every request (satori and resvg on the SSR loop): memoize the
-     generic card, an LRU and an `ETag`.
    - A tag made from a release sends no `push` event; archives' entry names keep `\` and drive
      letters; a release's source links can't carry a token (private repos by token).
    - Completeness: release assets, generated notes, a tag picker; inbox mute, mark unread, filters,
