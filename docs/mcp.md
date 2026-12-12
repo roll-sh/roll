@@ -595,12 +595,15 @@ How it works:
     takes `anyone`'s issues hands their text to its agent by the owner's choice;
   - roll previews' notes and replies from a share link's guests (`by` `guest:…`, in
     `GET /v1/previews/{id}/notes`), and the reviews those notes are on the change (made with an
-    outside origin, so roll code's review tools mark them too).
+    outside origin, so roll code's review tools mark them too);
+  - roll bots' sessions on an outside change or issue (`bot_session`, the bots inbox, the digest,
+    a bot's activity): the subject (its title), and each turn and its report (what it was asked,
+    its `reply`, its report's `summary` and what it `left`), since it worked an outsider's task.
 - In lockdown, every result has the `title`, `body`, `description`, `message`, `text`, `line`,
   `lines` (each line, so the list keeps its shape), `sample`, `name`, `note`, `selector`,
   `path`, `errors`, `headers` (each value, so names stay), `subject`, `from`, `to`, `table`,
   `columns` and `rows` (each value, so a table keeps its shape), `content`, `patch`, `summary`,
-  `output`, `error` and `email` of those records replaced with a notice (an outside record's
+  `output`, `error`, `email`, `reply` and `left` of those records replaced with a notice (an outside record's
   `checks`, `author`, `committer` and `last_change` are its own too), wherever they sit in the answer: a fork's code
   chooses its log lines, error samples and route and span names as much as its title. A share
   link guest's name is theirs too: their `by` (`guest:<name>`) keeps only `guest:` and the notice. An

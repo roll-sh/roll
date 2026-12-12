@@ -402,21 +402,23 @@ pub(crate) fn public_bot_json(code: &Code, caller: &Caller, b: &BotRow) -> Resul
     }))
 }
 
-/// A subject's repo and its `Subject` (a change or an issue; `None` once it's gone).
+/// A subject's repo and its `Subject` (a change or an issue; `None` once it's gone), marked
+/// `outside` when someone who can't push wrote it (a fork's change, a stranger's GitHub issue):
+/// MCP's lockdown withholds its title, as goals' `WorkRef`.
 pub(crate) fn subject_of(code: &Code, kind: &str, id: &str) -> Result<Option<(RepoRow, Value)>> {
-    let (repo_id, number, title) = match kind {
+    let (repo_id, number, title, outside) = match kind {
         "change" => match code.db.change(id)? {
-            Some(c) => (c.repo_id, c.number, c.title),
+            Some(c) => (c.repo_id, c.number, c.title, !c.trusted),
             None => return Ok(None),
         },
         "work" => match code.db.work(id)? {
-            Some(w) => (w.repo_id, w.number, w.title),
+            Some(w) => (w.repo_id, w.number, w.title, w.outside),
             None => return Ok(None),
         },
         _ => return Ok(None),
     };
     let Some(r) = code.db.repo_by_id(&repo_id)? else { return Ok(None) };
-    let v = json!({ "kind": kind, "id": id, "repo": r.full_name(), "number": number, "title": title });
+    let v = json!({ "kind": kind, "id": id, "repo": r.full_name(), "number": number, "title": title, "outside": outside });
     Ok(Some((r, v)))
 }
 
@@ -549,6 +551,17 @@ fn session_page_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow, p
     } else {
         super::requests::of_session(code, &s.id)?
     };
+    // A session on an outside subject works an outsider's task: what its turns were asked and
+    // answered is marked too, so lockdown withholds it with the subject's title.
+    let mut turns = turns;
+    if v["subject"]["outside"] == true {
+        for t in &mut turns {
+            t["outside"] = json!(true);
+            if t["report"].is_object() {
+                t["report"]["outside"] = json!(true);
+            }
+        }
+    }
     v["turns"] = json!(turns);
     v["older"] = json!(older);
     v["requests"] = json!(requests.iter().map(|r| super::requests::request_json(code, r)).collect::<Vec<_>>());
