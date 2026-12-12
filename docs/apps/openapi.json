@@ -102,6 +102,25 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/health": {
+      "get": {
+        "description": "Answers `{ key, resealed, unopened, finished_at, views }`: `views: true` says this roll apps has [views](#views) (roll previews checks it before it asks; a node that predates it leaves it out); the reseal under the current deployment key (docs/secrets.md, \"Key rotation\"): `key` the current key's id (a hash, never the key), `resealed` `\"all\"` once a pass under it finished with every value opened (or no other key opens anything), else how many were sealed again so far; `unopened` values no key the node has opens; `finished_at` the pass's end (null while one runs).",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "`{ key, resealed, unopened, finished_at, views }`: `views: true` says this roll apps has [views](#views) (roll previews checks it before it asks; a node that predates it leaves it out); the reseal under the current deployment key (docs/secrets.md, \"Key rotation\"): `key` the current key's id (a hash, never the key), `resealed` `\"all\"` once a pass under it finished with every value opened (or no other key opens anything), else how many were sealed again so far; `unopened` values no key the node has opens; `finished_at` the pass's end (null while one runs)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get health",
+        "tags": [
+          "health"
+        ],
+        "x-roll-action": "operator only (whether the previous key can go is the operator's question)"
+      }
+    },
     "/v1/apps/hooks/{id}/{env}/{token}": {
       "post": {
         "description": "Answers 202 `Deployment` (actor `deploy hook`); for a Git URL service a push to the environment's branch deploys that commit (trigger `push`, the commit's subject as its message, keyed by the commit so a redelivery is the same deploy), and another branch, a deleted branch, a `[skip ci]` commit or GitHub's ping is 200 `{ ignored }`; `image`: another tag or digest of an image service's own repository, else 400; any token that isn't the live hook's is a 404. No API token: the URL is the secret (rolld's `RULES` let it through to the hook's own check; access lines log the route pattern, never the token). Each deploy is `audit.hook.deployed` in the activity, with the caller's address.",
@@ -2719,6 +2738,43 @@
           "services"
         ],
         "x-roll-action": "deploy"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/data/reset": {
+      "post": {
+        "description": "Answers `{ emptied: string[] /* the template services whose preview was emptied */, seed: \"due\" | null /* the environment's seed, due again for its next deploy that goes live (null: it has none) */, notes: string[] }`: roll previews' reset of a preview's data (README \"A preview's first-deploy command\"). Each template preview of the environment's (a linked template's ephemeral environment of its name) deleted, its instances then its volume, and made again as at its making: an empty volume, new sealed passwords, deployed. Safe twice; 200 with nothing emptied when it has none. 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 while its seed runs, or while a template preview on another node is emptied there (ask again).",
+        "operationId": "postServicesIdEnvironmentsEnvDataReset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ emptied: string[] /* the template services whose preview was emptied */, seed: \"due\" | null /* the environment's seed, due again for its next deploy that goes live (null: it has none) */, notes: string[] }`: roll previews' reset of a preview's data (README \"A preview's first-deploy command\"). Each template preview of the environment's (a linked template's ephemeral environment of its name) deleted, its instances then its volume, and made again as at its making: an empty volume, new sealed passwords, deployed. Safe twice; 200 with nothing emptied when it has none. 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 while its seed runs, or while a template preview on another node is emptied there (ask again)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Reset environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "write (a preview's data only)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/deploys": {
@@ -6529,6 +6585,147 @@
           "services"
         ],
         "x-roll-action": "reveal"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/views/{name}": {
+      "delete": {
+        "description": "Answers 204: gone, with its values and its instances; one that isn't there is a 204 too.",
+        "operationId": "deleteServicesIdEnvironmentsEnvViewsName",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "204: gone, with its values and its instances; one that isn't there is a 204 too"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete view",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "operator only"
+      },
+      "get": {
+        "description": "Answers `View`; 404 when there's none of that name. Asking keeps it from the prune.",
+        "operationId": "getServicesIdEnvironmentsEnvViewsName",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`View`; 404 when there's none of that name. Asking keeps it from the prune"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get view",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "operator only"
+      },
+      "put": {
+        "description": "Answers 201 `View` made, or 200 `View` when one of that name is there with the same deployment and values; a [view](#views) of `deployment` on other values, shut in. 400: not a `pv-` environment, a name outside `[a-z0-9-]{1,40}`, a name the environment doesn't have, a worker's or a volume's deployment; 409 `name_taken`: the name runs another deployment or other values (delete it first); 409 `limit_reached`: the environment has 8 views; 409 `image_gone`; 409 without a code: this node's runtime can't shut a view in.",
+        "operationId": "putServicesIdEnvironmentsEnvViewsName",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ deployment: string, variables: {NAME: value} }` (`deployment`: the environment's active one or any earlier one with its image; `variables`: 1–50 of the environment's own names, each ≤ 64 KiB, never `ROLL_PREVIEW_KEY`)"
+        },
+        "responses": {
+          "201": {
+            "description": "201 `View` made, or 200 `View` when one of that name is there with the same deployment and values; a [view](#views) of `deployment` on other values, shut in. 400: not a `pv-` environment, a name outside `[a-z0-9-]{1,40}`, a name the environment doesn't have, a worker's or a volume's deployment; 409 `name_taken`: the name runs another deployment or other values (delete it first); 409 `limit_reached`: the environment has 8 views; 409 `image_gone`; 409 without a code: this node's runtime can't shut a view in"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Set view",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "operator only"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/visit": {

@@ -6868,15 +6868,11 @@ name = "pg-proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "bytes",
  "getrandom 0.4.3",
- "postgres-protocol",
- "roll-crypto",
  "serde",
  "tokio",
  "tracing",
- "zeroize",
 ]
 
 [[package]]

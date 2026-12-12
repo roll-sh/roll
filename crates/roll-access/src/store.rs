@@ -1040,11 +1040,11 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
-/// A grant's columns, as `grant_row` reads them (41 of them: a query may add its own after).
+/// A grant's columns, as `grant_row` reads them (42 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
      c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented, \
      g.untrusted_at, g.untrusted_what, g.private_at, g.private_what, c.facts, g.client_facts, \
-     g.sponsor, g.suspended_at, g.suspended_why, g.suspended_by, g.suspended_note, g.reviewed_at";
+     g.sponsor, g.suspended_at, g.suspended_why, g.suspended_by, g.suspended_note, g.reviewed_at, g.private_from";
 const GRANT_FROM: &str = "grants g LEFT JOIN oauth_clients c ON c.id = g.client_id";
 
 /// A secret as a list may show it: its prefix and its last four characters (`rlt_…a1b2`). The last
@@ -1121,7 +1121,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         mcp_only: false,
         dpop_jkt: None,
         consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
-        taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)? },
+        taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)?, from: crate::flow::Sources::from_column(r.get::<_, Option<String>>(41)?.as_deref()) },
         client_changed,
         sponsor: r.get(35)?,
         suspended: match r.get::<_, Option<i64>>(36)? {
@@ -1498,7 +1498,8 @@ impl Store {
         db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_parent ON grants (parent) WHERE parent IS NOT NULL;")?;
         // The flow guard's marks (crate::flow): when the grant last read outside text and private
         // data, and what. On the grant's row, so the gate reads them in the lookup it does anyway.
-        for (col, ty) in [("untrusted_at", "INTEGER"), ("untrusted_what", "TEXT"), ("private_at", "INTEGER"), ("private_what", "TEXT")] {
+        // `private_from`: where the private data came from (flow::Sources, JSON).
+        for (col, ty) in [("untrusted_at", "INTEGER"), ("untrusted_what", "TEXT"), ("private_at", "INTEGER"), ("private_what", "TEXT"), ("private_from", "TEXT")] {
             if !db.has_column("grants", col)? {
                 db.add_column("grants", col, ty)?;
             }
@@ -1518,6 +1519,9 @@ impl Store {
         // ([`rules_stamp`]) and when.
         db.ensure_schema("CREATE TABLE IF NOT EXISTS checkup_findings (grant_id TEXT PRIMARY KEY, stamp TEXT NOT NULL, narrower INTEGER NOT NULL, computed_at INTEGER NOT NULL) WITHOUT ROWID;")?;
         db.ensure_schema("CREATE TABLE IF NOT EXISTS flow_passes (grant_id TEXT NOT NULL, target TEXT NOT NULL, until INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY (grant_id, target));")?;
+        // When each person was last cut off (`revoke_person`, kept a day): what products hold
+        // open of theirs on any node ends if it was opened before (`Store::cut_offs_since`).
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS person_cut_offs (user_id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         db.ensure_schema(crate::audit_chain::SCHEMA)?;
@@ -2461,17 +2465,14 @@ impl Store {
 
     // ── the flow guard (crate::flow) ──
 
-    /// Set a grant's mark: now, by `what`. The caller throttles ([`Store::touch_due`]).
+    /// Set a grant's mark: now, by `what`. The caller throttles ([`Store::touch_due`]). A private
+    /// mark adds its source to the grant's (`flow::Sources`), read and written in the one write.
     ///
     /// An exchanged token (store/exchange.rs) and the tokens of its family share their marks: a
     /// child is a sub-agent whose answers reach its parent's agent, and a parent the guard asked
     /// could otherwise send the data out through a fresh child. The family is the root's tree, at
     /// most [`MAX_EXCHANGE_DEPTH`] deep, all marked in the one write.
-    pub fn mark(&self, grant_id: &str, mark: crate::flow::Mark, what: &str) -> Result<()> {
-        let sql = match mark {
-            crate::flow::Mark::Untrusted => "UPDATE grants SET untrusted_at = ?, untrusted_what = ? WHERE id = ?",
-            crate::flow::Mark::Private => "UPDATE grants SET private_at = ?, private_what = ? WHERE id = ?",
-        };
+    pub fn mark(&self, grant_id: &str, mark: crate::flow::Mark<'_>, what: &str) -> Result<()> {
         let what: String = what.chars().take(200).collect();
         let now = code_sql::now_ms();
         self.db.write(|c| {
@@ -2492,7 +2493,15 @@ impl Store {
                 level = next;
             }
             for id in &family {
-                c.execute(sql, params![now, what, id])?;
+                match mark {
+                    crate::flow::Mark::Untrusted => c.execute("UPDATE grants SET untrusted_at = ?, untrusted_what = ? WHERE id = ?", params![now, what, id])?,
+                    crate::flow::Mark::Private(source) => {
+                        let had = c.query_row("SELECT private_from FROM grants WHERE id = ?", [id.as_str()], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+                        let mut from = crate::flow::Sources::from_column(had.as_deref());
+                        from.add(source, now);
+                        c.execute("UPDATE grants SET private_at = ?, private_what = ?, private_from = ? WHERE id = ?", params![now, what, from.to_column(), id])?
+                    }
+                };
             }
             Ok::<_, Error>(())
         })?;

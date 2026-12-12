@@ -351,7 +351,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */, kept_why? /* 'unchanged': nothing its run starts from changed; 'not_its_code': its service was rebuilt, but none of the files the push touches is one its run's flows ran on main (docs/previews.md, "Flows picked by what a change's code reaches") */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -737,9 +737,41 @@ POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "ol
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, or whoever started the thread
+POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comment?})[]} → {change: Change, threads: Thread[]}
+      writers; several threads' suggestions (each its `comment`'s, default its latest) as one revision, 1 to 50, every
+      thread resolved (GitHub's "Add suggestion to batch"). As one: 409 when a thread's lines changed since or two
+      threads change the same lines of a file, 422 without a suggestion or on the old side, 404 for a thread of
+      another change
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
+GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+      comment: string | null}]
+      a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
+      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; roll's own
+      comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
+      assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
+      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
+      the last row's `cursor` (the next page); `all=true` keeps done rows, `done=true` lists only them. A mention
+      reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
+      given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
+      own) nor comes twice (closing a closed one). Only rows in repos the caller
+      reads now; anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments: {[comment id]: Reaction[]}}    readers;
+      Reaction = {emoji, count, mine: bool, people: string[] /* the first 10 names */}, in the order below
+PUT|DELETE /v1/code/{changes|work}/{id}[/comments/{cid}]/reactions/{emoji} → 204    a signed-in person who reads the repo
+      (GitHub's reactions): emoji one of +1, -1, laugh, hooray, confused, heart, rocket, eyes; once per person per thing,
+      both ways idempotent; a comment of another conversation is a 404; anyone else (an agent's token) gets 403
+GET   /v1/code/me/changes → Change[]    a signed-in person's open pull requests (open, queued or conflicting) across the repos
+      they read now, the ones they opened (`opened_by`: through the API, or a push of theirs), most recently moved first,
+      100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
+      My issues)
+GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
+      without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
+      aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
@@ -960,6 +992,8 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null,
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
+            author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
+            duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
@@ -970,7 +1004,9 @@ POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, pare
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
 GET   /v1/code/repos/{owner}/{repo}/work/{number} → WorkItem
-GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?} → WorkItem
+GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?,
+      duplicate_of?: number | null} → WorkItem    `duplicate_of`: another issue of the repo (closes this one unless `state` is given;
+      reopening drops it).
       assignee: a person's name who can read the repo, or null (400 otherwise). delegate: a bot (its id,
       handle or owner/handle; 400 `not_a_bot`), or null. Delegating asks the bot as the caller (Bots): in the
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody
@@ -995,7 +1031,11 @@ that person could (docs/code/bots.md §4.4: "a bot's turn" below).
 
 ```
 Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
+            | {kind: "role", role, id /* the machine with it now, or null */, label /* "The Management machine (ada-mbp)" */}
 HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size? /* one of the server's sandbox sizes; none: its first */}
+            | {kind: "role", role /* a machine role (docs/code/agents.md, "Roles"): each turn runs on the machine with it then */}
+            A bot made with no home gets {kind: "role", role: "management"} when one of the owner's machines has that role;
+            GET …/bots/options lists that home first.
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
 BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
                goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
@@ -1698,18 +1738,25 @@ POST /v1/code/agents/{owner}/login/deny {user_code} → 204
 GET    /v1/code/agents/{owner}/machines → [Machine]   oldest first; owner's tokens (agents too), else 404
 POST   /v1/code/agents/{owner}/machines {name?} → 201 {machine: Machine, token /* rlm_…, shown once */}
        ("Add machine", sandboxes); 422 past 200 machines
-PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?} → Machine
-       renames it or changes how it shows (Machine.appearance): at least one key, each one there
-       changes that field; `color` is an IdentityColor (slate | violet | purple | pink | rose |
-       teal | cyan | green), `kind` a MachineKind (laptop | desktop | server | cloud | container),
-       `null` clears either (the dashboard then makes a colour from the id, a kind from the OS);
-       none of the three, an empty name or an unknown colour or kind → 400
+PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?, role?, tags?, temporary?} → Machine
+       renames it, changes how it shows (Machine.appearance) or marks it (docs/code/agents.md, "Roles"):
+       at least one key, each one there changes that field; `color` is a MachineColor (blue | sky |
+       teal | green | lime | yellow | red | pink | violet | slate; the old cyan, rose and purple read
+       as sky, red and violet), `kind` a MachineKind (laptop | desktop | server | cloud | container),
+       `role` management | gateway | development | checks | temporary or 1 to 32 characters of the
+       owner's own on one line, `tags` up to 16 of up to 32 characters (trimmed, each once in any
+       case), `temporary` a MachineLifetime ({idle_hours: 1…8784} | {at: ms in the future}); `null`
+       clears any (the dashboard then makes a colour from the id, a kind from the OS; `temporary:
+       null` is Keep). None of them, an empty name or an unknown colour, kind, role, tag or lifetime
+       → 400; changing the lifetime of a machine that already expired → 409
 DELETE /v1/code/agents/{owner}/machines/{machine} → 204: the token stops working, the live link closes now
        (close code 4401), the machine's mirrored records are dropped, and streams get machine_removed.
        POST, PATCH and DELETE need Code::manages: 401 anonymous, 403 agent tokens and other owners.
 
 Machine = {id, name, online: bool /* its link is up */, info?: MachineInfo /* from its last hello */,
-           sandbox?: SandboxInfo, created_at, last_seen?}
+           sandbox?: SandboxInfo, appearance: {color?, kind?, role?, tags?},
+           temporary?: {lifetime: MachineLifetime, expires_at /* ms */, waiting? /* why it hasn't gone: "it hosts
+           the model gateway", "a thread is running on it" */}, created_at, last_seen?}
            A name is trimmed, one line, 1–64 characters.
 
 GET /v1/code/agents/{owner}/state?threads=thr_a,thr_b → State {cursor, machines: [Machine], entities: [Mirrored]}
@@ -2039,7 +2086,8 @@ GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest fir
        Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
-       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
+       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */,
+       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
@@ -2443,6 +2491,10 @@ PUT    /v1/code/repos/{owner}/{repo}/remote {connection?} | {username?, token?} 
        gave access back), or, for a plain remote, with a new login. The host must show the repository (by its id) first; then the
        mirror, the hook and the reconcile start again. Who manages the owner; 400 GitHub's App repos or a connection to another
        host, 404 another owner's connection, 422 the host refused
+POST   /v1/code/repos/{owner}/{repo}/import → Repo   import a connected repo's history again after `import.state` "error" (GitHub's
+       App or another host): it goes on from what the last attempt stored, `import.state` "importing" at once. Who manages the
+       repo; 200 with nothing started while one is importing, 400 a repo not imported from a host, 409 one that's disconnected
+       or whose import is done
 POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
        goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
        200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);

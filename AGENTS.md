@@ -113,7 +113,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     build puts it on aws-lc's module (docs/secrets.md "A FIPS build" lists what's left). MD5 and
     SHA-1 only through `roll_crypto::legacy`, naming the use (a test fails on any other; a FIPS
     build refuses the uses that protect something).
-  - `crates/pg-proxy` is the Postgres wire proxy; its transaction pooling is roll apps' thread's to build (docs/postgres/pooled-url.md, "Decided"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
+  - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in

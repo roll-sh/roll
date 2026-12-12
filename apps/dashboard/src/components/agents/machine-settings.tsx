@@ -40,8 +40,9 @@ import { UsageLimitBars } from "./usage-limits";
 import { SandboxPanel } from "./sandbox";
 import { field, Note, SaveState, SettingRow, SettingsPage, SettingsSection, TextField, useSearching, useShown, type Setting, type SettingsElsewhere } from "./settings-ui";
 import { SignInPanel, startSignIn, useSignIn } from "./sign-in";
-import { ColorPicker, KindPicker, MachineIcon } from "./identity";
-import { machineColor, machineKind } from "@/lib/agents-identity";
+import { KindPicker, MachineIcon } from "./identity";
+import { MachineRoleRows } from "./machine-role-editor";
+import { machineColor, machineKind, machineTint } from "@/lib/agents-identity";
 import { cn, Segmented, Select, Switch } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
@@ -55,12 +56,27 @@ const HOME_VAR: Record<string, string> = { codex: "CODEX_HOME", claude: "CLAUDE_
 
 const S = {
   name: { id: "machine.name", title: "Name", section: "Machine", description: "How the machine is called on the canvas and in roll.", terms: ["rename"] },
+  role: {
+    id: "machine.role",
+    title: "Role and colour",
+    section: "Machine",
+    description: "What it's for, its colour, tags to filter by, and whether it's temporary. Management runs bots, Development takes new threads, Gateway hosts the model gateway.",
+    terms: ["role", "management", "development", "gateway", "checks", "previews", "temporary", "purpose", "group"],
+  },
   color: {
     id: "machine.color",
     title: "Colour",
     section: "Machine",
     description: "Its card, edges and icon carry it everywhere. Auto is made from the machine, the same on every device.",
     terms: ["color", "colour", "tint", "identity"],
+  },
+  tags: { id: "machine.tags", title: "Tags", section: "Machine", description: "Words to filter the canvas by.", terms: ["tag", "label", "filter"] },
+  temporary: {
+    id: "machine.temporary",
+    title: "Temporary",
+    section: "Machine",
+    description: "Deleted (a sandbox) or unlinked (your own machine) after a while unused or on a date; you're told an hour before.",
+    terms: ["temporary", "lifetime", "expire", "expires", "ttl", "delete", "keep"],
   },
   kind: { id: "machine.kind", title: "Kind", section: "Machine", description: "Its icon. Auto: a sandbox is cloud, a Mac a laptop, Windows a desktop, the rest servers.", terms: ["icon", "laptop", "desktop", "server", "cloud", "container", "identity"] },
   system: { id: "machine.system", title: "System", section: "Machine", terms: ["status", "online", "os", "version", "roll agent", "daemon", "config.toml"] },
@@ -147,7 +163,10 @@ export function machineSettingItems(config: MachineConfig | null, sandbox: boole
   const providers = config?.providers ?? [];
   return [
     S.name,
+    S.role,
     S.color,
+    S.tags,
+    S.temporary,
     S.kind,
     S.system,
     ...(sandbox ? [S.sandbox] : [S.remove]),
@@ -171,7 +190,7 @@ export function machineSettingItems(config: MachineConfig | null, sandbox: boole
 }
 
 /**
- * Its colour and kind: the relay keeps them with its name, so they change while it's offline or
+ * Its role, colour, tags, lifetime and kind: the relay keeps them with its name, so they change while it's offline or
  * asleep too, and every device shows them at once.
  */
 function AppearanceRows({ machine, onError }: { machine: Machine; onError: (e: string | null) => void }) {
@@ -184,14 +203,14 @@ function AppearanceRows({ machine, onError }: { machine: Machine; onError: (e: s
   const auto = { ...machine, appearance: {} };
   return (
     <>
-      <SettingRow s={S.color}>
+      <SettingRow s={S.role} shownFor={[S.color.id, S.tags.id, S.temporary.id]}>
         <div className="mt-2.5">
-          <ColorPicker value={machine.appearance.color} auto={machineColor(auto)} onChange={(c) => style({ color: c ?? null })} />
+          <MachineRoleRows machine={machine} auto={machineColor(auto)} style={style} />
         </div>
       </SettingRow>
       <SettingRow s={S.kind}>
         <div className="mt-2.5">
-          <KindPicker value={machine.appearance.kind} auto={machineKind(auto)} color={machineColor(machine)} onChange={(k) => style({ kind: k ?? null })} />
+          <KindPicker value={machine.appearance.kind} auto={machineKind(auto)} color={machineTint(machine)} onChange={(k) => style({ kind: k ?? null })} />
         </div>
       </SettingRow>
     </>

@@ -368,6 +368,26 @@ impl roll_previews::ports::Apps for RollApps {
         }
     }
 
+    /// Its template previews emptied and `preview_seed` due again (roll apps' `…/data/reset`, its
+    /// #2477): asked again a few times while roll apps answers 409 (its seed is running, or a
+    /// template preview on another node is still being emptied); an older roll apps (404) holds
+    /// nothing previews can reset.
+    async fn reset_data(&self, preview: &str, service: &str) -> anyhow::Result<Option<Vec<String>>> {
+        let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
+        let path = format!("{}/data/reset", Self::env_path(&id, &env));
+        for attempt in 0..6 {
+            match self.api.call(Method::POST, &path, Some(json!({}))).await {
+                Ok(v) => return Ok(Some(v["emptied"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())),
+                Err(e) => match e.downcast_ref::<super::Refused>().map(|r| r.status.as_u16()) {
+                    Some(404) => return Ok(None),
+                    Some(409) if attempt < 5 => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+                    _ => return Err(e),
+                },
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
     /// The `pv-` environment paused (Render's Suspend): a visit gets roll apps' "Paused" page and
     /// wakes nothing until it's resumed.
     async fn hold_down(&self, preview: &str, service: &str, down: bool) -> anyhow::Result<()> {
@@ -646,14 +666,14 @@ pub struct AppsShots {
 #[async_trait]
 impl super::fleet::Shoot for AppsShots {
     async fn shoot(&self, service: &str, env: &str, opts: &roll_previews::ports::ShotOptions) -> anyhow::Result<Option<roll_previews::ports::Shot>> {
-        let Some(at) = self.reach.reach(service, env).await? else { return Ok(None) };
+        let Some(at) = self.reach.reach(service, env, opts.view.as_deref()).await? else { return Ok(None) };
         let shot = self.runtime.screenshot_in(&at.container, at.port, opts).await;
         drop(at.hold);
         shot.map(Some)
     }
 
     async fn try_page(&self, service: &str, env: &str, path: &str, steps: &[roll_previews::settings::Step], login: Option<&roll_previews::ports::Login>) -> anyhow::Result<Option<roll_previews::ports::Tried>> {
-        let Some(at) = self.reach.reach(service, env).await? else { return Ok(None) };
+        let Some(at) = self.reach.reach(service, env, None).await? else { return Ok(None) };
         let tried = self.runtime.try_in(&at.container, at.port, path, steps, login).await;
         drop(at.hold);
         tried.map(Some)
@@ -662,10 +682,11 @@ impl super::fleet::Shoot for AppsShots {
 
 /// Where a roll apps instance can be screenshotted (roll apps' `Apps::reachable`): its container
 /// on this host and the port the app listens on inside it, the instance woken and kept awake
-/// while the answer lives. `None` where there's nothing to join (Fargate).
+/// while the answer lives. `None` where there's nothing to join (Fargate). With `view`, that view
+/// of the environment's instance instead (roll apps' `Apps::reachable_view`), never the live one.
 #[async_trait]
 pub trait Reach: Send + Sync {
-    async fn reach(&self, service: &str, env: &str) -> anyhow::Result<Option<Reached>>;
+    async fn reach(&self, service: &str, env: &str, view: Option<&str>) -> anyhow::Result<Option<Reached>>;
 }
 
 /// roll previews' notes for roll apps' feedback button, by the preview's environment name.
@@ -995,8 +1016,12 @@ pub struct AppsReach(pub Arc<apps_control::Apps>);
 
 #[async_trait]
 impl Reach for AppsReach {
-    async fn reach(&self, service: &str, env: &str) -> anyhow::Result<Option<Reached>> {
-        Ok(self.0.reachable(service, env).await?.map(|r| Reached { container: r.container.clone(), port: r.port, hold: Box::new(r) }))
+    async fn reach(&self, service: &str, env: &str, view: Option<&str>) -> anyhow::Result<Option<Reached>> {
+        let r = match view {
+            Some(v) => self.0.reachable_view(service, env, v).await?,
+            None => self.0.reachable(service, env).await?,
+        };
+        Ok(r.map(|r| Reached { container: r.container.clone(), port: r.port, hold: Box::new(r) }))
     }
 }
 
@@ -1051,6 +1076,10 @@ impl roll_previews::ports::Apps for Services {
 
     async fn hold_down(&self, preview: &str, service: &str, down: bool) -> anyhow::Result<()> {
         if self.local(preview, service) { Ok(()) } else { self.apps.hold_down(preview, service, down).await }
+    }
+
+    async fn reset_data(&self, preview: &str, service: &str) -> anyhow::Result<Option<Vec<String>>> {
+        if self.local(preview, service) { Ok(None) } else { self.apps.reset_data(preview, service).await }
     }
 
     async fn remove(&self, preview: &str, service: &str) -> anyhow::Result<()> {

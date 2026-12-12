@@ -248,45 +248,105 @@ pub enum Landed {
     /// roll runs no checks on it: no runner here, or the default branch declares none.
     None,
     Pending,
+    /// Not decided, and why: it has no post-merge run of its own (a batch's member under its
+    /// tip, or a landing a newer one replaced in the run's queue), and the checked head that
+    /// contains it failed. A later head that passes decides it.
+    Held(String),
     Passed,
+    /// Passed as part of a later checked head that contains it (the git commit named): its own tree
+    /// never ran its checks, so that head is what goes out.
+    Covered(String),
     /// The check that didn't pass.
     Failed(String),
 }
 
+/// How many of the newest post-merge records [`Code::landed_ci`] reads for a landing with none
+/// of its own.
+const COVERING_RUNS: i64 = 200;
+
 impl Code {
-    /// roll CI's verdict on `rev` (a commit or changeset of `r`) from its post-merge run's records.
-    /// Each check's newest record counts (a retry or a person's rerun replaces it). A head with no
-    /// record yet is pending (its run hasn't decided it), and so is a check roll itself couldn't
-    /// run (its run is tried again). Anything else that didn't pass fails it, as it counts against
-    /// the default branch.
+    /// roll CI's verdict on `rev` (a commit or changeset of `r`) from the post-merge run's records.
+    /// Each check's newest record counts (a retry or a person's rerun replaces it). A check roll
+    /// itself couldn't run is pending (its run is tried again). Anything else that didn't pass
+    /// fails it, as it counts against the default branch.
+    ///
+    /// Post-merge runs check the branch's head and coalesce, so a landing can have no run of its
+    /// own: a batch's member under its tip, or a landing a newer one replaced while a run was
+    /// going (or while roll retried a check it couldn't run). Such a landing is decided by the heads
+    /// checked after it that contain it, among the newest [`COVERING_RUNS`] records, each judged by
+    /// all of its own records: covered by the first that passed (that head is what deploys), held
+    /// while they failed, pending until one is decided.
     pub async fn landed_ci(&self, r: &RepoRow, rev: &str) -> crate::Result<Landed> {
         if self.runner.read().is_none() || self.settings(r).await.declared_checks.is_empty() {
             return Ok(Landed::None);
         }
         let cs = self.store.resolve(&r.id, rev.trim())?.ok_or_else(|| crate::Error::NotFound(format!("commit {rev}")))?;
-        let rows = self.db.ci_runs(&r.id, &RunFilter { stage: Some(Stage::Main.as_str().into()), changeset: Some(cs_id(&cs)), limit: 200, ..Default::default() })?;
-        let mut newest: BTreeMap<&str, &RunRow> = BTreeMap::new();
-        for row in &rows {
-            let kept = newest.entry(row.check.as_str()).or_insert(row);
-            if row.number > kept.number {
-                *kept = row;
+        let main = || RunFilter { stage: Some(Stage::Main.as_str().into()), limit: COVERING_RUNS, ..Default::default() };
+        let own = self.db.ci_runs(&r.id, &RunFilter { changeset: Some(cs_id(&cs)), ..main() })?;
+        if !own.is_empty() {
+            let verdict = main_verdict(&own);
+            // Pending with nothing queued or running: only checks roll couldn't run, whose retry a
+            // newer landing replaced. The heads after it decide, as for a landing with no records.
+            let going = own.iter().any(|row| matches!(row.status.as_str(), "queued" | "running"));
+            if verdict != Landed::Pending || going {
+                return Ok(verdict);
             }
         }
-        if newest.is_empty() {
-            return Ok(Landed::Pending);
-        }
-        let mut pending = false;
-        for (name, row) in newest {
-            match row.status.as_str() {
-                "queued" | "running" => pending = true,
-                "success" => {}
-                "skipped" if matches!(row.decision.as_str(), "skipped" | "removed") => {}
-                _ if row.whose.as_deref() == Some("roll") => pending = true,
-                _ => return Ok(Landed::Failed(name.to_string())),
+        // The heads checked since, oldest first, as far as the newest records reach.
+        let rows = self.db.ci_runs(&r.id, &main())?;
+        let mut heads: Vec<&str> = Vec::new();
+        for row in rows.iter().rev() {
+            if !heads.contains(&row.changeset.as_str()) {
+                heads.push(&row.changeset);
             }
         }
-        Ok(if pending { Landed::Pending } else { Landed::Passed })
+        let mut held = None;
+        for head in heads {
+            let Ok(id) = head.parse::<ChangesetId>() else { continue };
+            if !self.store.is_ancestor(&r.id, &cs, &id).unwrap_or(false) {
+                continue;
+            }
+            if id == cs {
+                continue;
+            }
+            // Judged by its own records, never the window's slice of them: the oldest head in
+            // the window can have some of its checks past its edge.
+            let of = self.db.ci_runs(&r.id, &RunFilter { changeset: Some(head.to_string()), ..main() })?;
+            match main_verdict(&of) {
+                Landed::Passed => return Ok(Landed::Covered(self.store.derive_git(&r.id, &id)?.0.hex())),
+                Landed::Failed(check) => {
+                    held = Some(format!("it has no post-merge run of its own, and the head checked with it ({}) failed {check}", &id.hex()[..12]));
+                }
+                _ => {}
+            }
+        }
+        Ok(held.map_or(Landed::Pending, Landed::Held))
     }
+}
+
+/// One head's verdict from its post-merge records (any order; each check's newest counts).
+fn main_verdict(rows: &[RunRow]) -> Landed {
+    let mut newest: BTreeMap<&str, &RunRow> = BTreeMap::new();
+    for row in rows {
+        let kept = newest.entry(row.check.as_str()).or_insert(row);
+        if row.number > kept.number {
+            *kept = row;
+        }
+    }
+    if newest.is_empty() {
+        return Landed::Pending;
+    }
+    let mut pending = false;
+    for (name, row) in newest {
+        match row.status.as_str() {
+            "queued" | "running" => pending = true,
+            "success" => {}
+            "skipped" if matches!(row.decision.as_str(), "skipped" | "removed") => {}
+            _ if row.whose.as_deref() == Some("roll") => pending = true,
+            _ => return Landed::Failed(name.to_string()),
+        }
+    }
+    if pending { Landed::Pending } else { Landed::Passed }
 }
 
 /// The keys of a check's table `about` covers; `None`: the whole table.

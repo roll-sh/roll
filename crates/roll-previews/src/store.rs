@@ -375,6 +375,21 @@ CREATE TABLE IF NOT EXISTS flow_log (
     version INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
+-- What a flow's page ran on main's preview, per revision of its service it ran at
+-- (docs/previews.md, Flows picked by what a change's code reaches): the files its scripts'
+-- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
+-- digest). The newest `coverage::HEADS_KEPT` revisions a flow, `coverage::PROJECT_BYTES` a project.
+CREATE TABLE IF NOT EXISTS flow_coverage (
+    project_id TEXT NOT NULL,
+    flow TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    service TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    json TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, flow, revision)
+);
 
 CREATE TABLE IF NOT EXISTS project_domains (
     project_id TEXT PRIMARY KEY,
@@ -2104,6 +2119,7 @@ impl Store {
             c.execute("DELETE FROM hooks WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flow_coverage WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM session_filters WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
@@ -3511,7 +3527,12 @@ impl Store {
             use crate::flows::FlowState;
             let kept = self.flows(&r.project_id)?;
             let first = self.services(&r.id)?.into_iter().next().map(|s| s.name);
+            // Kept because none of their code is in the push (Chromium's): said so.
+            let not_its_code = self.runtime_fact::<crate::FlowsKept>(&r.id, crate::FLOWS_KEPT)?.filter(|k| shot.as_deref() == Some(k.head.as_str())).map(|k| k.not_its_code).unwrap_or_default();
             for f in flows.iter_mut() {
+                if f.kept_from.is_some() && f.engine.is_none() && not_its_code.contains(&f.name) {
+                    f.kept_why = Some(crate::flows::KeptWhy::NotItsCode);
+                }
                 let flow = kept.iter().find(|k| k.name == f.name);
                 // Main's runs of its current steps in its engine, each engine's its own.
                 let main = flow.and_then(|k| k.last_run.as_ref().filter(|l| l.version == 0 || l.version == k.version)).map(|l| l.main_recent(f.engine.as_deref())).unwrap_or_default();
@@ -4198,10 +4219,14 @@ impl Store {
     // ── flows: a project's recorded sessions replayed as regression tests ──
 
     /// A new flow in `project`: 409 for a name it has, past [`crate::flows::MAX_FLOWS`], or past
-    /// [`crate::flows::MAX_FLOW_PAGES`] checkpoints in all.
+    /// [`crate::flows::MAX_FLOW_PAGES`] checkpoints in all. Its typed values (a flow made from a
+    /// Playwright test's, given as it's made) are sealed as an edit's are; what an edit is held to
+    /// (`recorded`) keeps none.
     pub fn create_flow(&self, project: &str, name: &str, page: &str, steps: &[crate::flows::FlowStep], from: &crate::flows::FlowFrom, by: &str) -> Result<crate::flows::Flow> {
+        use crate::flows::FlowStep;
         let (id, now) = (format!("pvf_{}", crate::new_id()), self.now_ms()?);
-        let (steps_json, source) = (json_of(&steps)?, json_of(from)?);
+        let recorded: Vec<FlowStep> = steps.iter().map(|s| if let FlowStep::Type(sel, _) = s { FlowStep::Type(sel.clone(), None) } else { s.clone() }).collect();
+        let (steps_json, recorded_json, source) = (json_of(&self.seal_flow_values(project, &id, steps)?)?, json_of(&recorded)?, json_of(from)?);
         self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM flows WHERE project_id = ?", [project], |r| r.get(0))?;
             if n as usize >= crate::flows::MAX_FLOWS {
@@ -4214,7 +4239,7 @@ impl Store {
             }
             c.execute(
                 "INSERT INTO flows (id, project_id, name, page, steps, recorded, source, by, at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                params![id, project, name, page, steps_json, steps_json, source, by, now],
+                params![id, project, name, page, steps_json, recorded_json, source, by, now],
             )?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'made', ?, ?, 1)", params![project, id, name, by, now])?;
             Ok(())
@@ -4235,14 +4260,15 @@ impl Store {
 
     /// A flow's typed values as kept: each sealed with the deployment key, bound to the project,
     /// the flow, the step and its field ([`SEALED_VALUE`] first). None is kept in the clear: with
-    /// no key, a value is refused (and there's no recording to make a flow from either).
+    /// no key, a value is refused (and there's no recording to make a flow from either). A `$NAME`
+    /// (a variable of the preview's, read at each run) is no value of its own and stays as it is.
     fn seal_flow_values(&self, project: &str, id: &str, steps: &[crate::flows::FlowStep]) -> Result<Vec<crate::flows::FlowStep>> {
         use crate::flows::FlowStep;
         steps
             .iter()
             .enumerate()
             .map(|(i, s)| match s {
-                FlowStep::Type(sel, Some(v)) => {
+                FlowStep::Type(sel, Some(v)) if crate::settings::var_ref(v).is_none() => {
                     let sealer = self.sealer.get().ok_or_else(|| Error::BadRequest("a flow's typed values are kept sealed, and roll has no deployment key here".into()))?;
                     Ok(FlowStep::Type(sel.clone(), Some(format!("{SEALED_VALUE}{}", sealer.seal(&flow_value_aad(project, id, i, sel), v)))))
                 }
@@ -4316,6 +4342,7 @@ impl Store {
                 return Err(Error::NotFound("no such flow".into()));
             };
             c.execute("DELETE FROM flows WHERE project_id = ? AND id = ?", [project, id])?;
+            c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ?", [project, &name])?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'deleted', ?, ?, ?)", params![project, id, name, by, now, version])?;
             Ok(())
         })
@@ -4372,6 +4399,48 @@ impl Store {
             let json = json_of(&run)?;
             Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
         })
+    }
+
+    /// What flow `flow`'s page ran on main's preview with service `service` at `revision`, of its
+    /// steps as replayed (`steps`, a digest): kept in place of what it ran there before, then only
+    /// the flow's newest [`crate::coverage::HEADS_KEPT`] revisions, and the project's newest within
+    /// [`crate::coverage::PROJECT_BYTES`] (one past it alone is not kept).
+    pub fn keep_flow_coverage(&self, project: &str, flow: &str, service: &str, revision: &str, steps: &str, covered: &crate::coverage::Covered) -> Result<()> {
+        use crate::coverage::{HEADS_KEPT, PROJECT_BYTES};
+        let json = json_of(covered)?;
+        if json.len() > PROJECT_BYTES {
+            return Ok(());
+        }
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            // Later than any of the project's, whatever the clock: the order they're dropped in.
+            let last: i64 = c.query_row("SELECT COALESCE(MAX(at), 0) FROM flow_coverage WHERE project_id = ?", [project], |r| r.get(0))?;
+            let at = now.max(last + 1);
+            c.execute(
+                "INSERT INTO flow_coverage (project_id, flow, revision, service, steps, json, bytes, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (project_id, flow, revision) DO UPDATE SET service = excluded.service, steps = excluded.steps, json = excluded.json, bytes = excluded.bytes, at = excluded.at",
+                params![project, flow, revision, service, steps, json, json.len() as i64, at],
+            )?;
+            let old: Vec<String> = c.query("SELECT revision FROM flow_coverage WHERE project_id = ? AND flow = ? ORDER BY at DESC, revision DESC", [project, flow], |r| r.get(0))?;
+            for rev in old.iter().skip(HEADS_KEPT) {
+                c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ? AND revision = ?", [project, flow, rev])?;
+            }
+            let rows: Vec<(String, String, i64)> = c.query("SELECT flow, revision, bytes FROM flow_coverage WHERE project_id = ? ORDER BY at DESC, flow, revision", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut total = 0;
+            for (f, rev, bytes) in rows {
+                total += bytes;
+                if total > PROJECT_BYTES as i64 {
+                    c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ? AND revision = ?", [project, &f, &rev])?;
+                }
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// What every flow on `service` ran on main's preview at `revision`: `(flow, steps, covered)`.
+    pub fn flow_coverage(&self, project: &str, service: &str, revision: &str) -> Result<Vec<(String, String, crate::coverage::Covered)>> {
+        let rows: Vec<(String, String, String)> = self.db.read(|c| c.query("SELECT flow, steps, json FROM flow_coverage WHERE project_id = ? AND service = ? AND revision = ? ORDER BY flow", [project, service, revision], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        Ok(rows.into_iter().filter_map(|(f, s, j)| Some((f, s, serde_json::from_str(&j).ok()?))).collect())
     }
 
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──
@@ -6708,4 +6777,26 @@ mod tests {
         assert_eq!(s.environment_of("postgres", "br_9").unwrap(), None);
     }
 
+    /// What a flow ran on main is kept for its newest revisions only, and a project's newest within
+    /// its bytes: the oldest go first.
+    #[test]
+    fn a_flows_coverage_keeps_its_newest_heads_within_the_projects_bytes() {
+        use crate::coverage::{Covered, HEADS_KEPT, PROJECT_BYTES};
+        let (_dir, s) = store();
+        let one = |n: usize| Covered { sources: vec![format!("src/{n}.ts")], unmapped: vec![] };
+        for n in 0..=HEADS_KEPT {
+            s.keep_flow_coverage("prj_1", "checkout", "web", &format!("cs_{n}"), "d", &one(n)).unwrap();
+        }
+        let at = |flow: &str, rev: &str| s.flow_coverage("prj_1", "web", rev).unwrap().into_iter().any(|(f, ..)| f == flow);
+        assert!(!at("checkout", "cs_0") && (1..=HEADS_KEPT).all(|n| at("checkout", &format!("cs_{n}"))), "the oldest head's went");
+        // Flows of about a MiB each at one head: past the project's bytes the oldest go.
+        let big = Covered { sources: (0..3500).map(|i| format!("src/{}/{i}.ts", "x".repeat(290))).collect(), unmapped: vec![] };
+        let n = PROJECT_BYTES / serde_json::to_string(&big).unwrap().len() + 2;
+        for f in 0..n {
+            s.keep_flow_coverage("prj_1", &format!("f{f}"), "web", "cs_big", "d", &big).unwrap();
+        }
+        assert!(!at("f0", "cs_big") && !at("checkout", "cs_5") && at(&format!("f{}", n - 1), "cs_big"), "the oldest went first");
+        let total: usize = s.flow_coverage("prj_1", "web", "cs_big").unwrap().iter().map(|(.., c)| serde_json::to_string(c).unwrap().len()).sum();
+        assert!(total <= PROJECT_BYTES, "{total}");
+    }
 }

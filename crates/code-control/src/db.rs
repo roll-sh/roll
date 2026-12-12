@@ -398,7 +398,7 @@ pub struct RepoQueue {
 }
 
 const WORK_COLS: &str =
-    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance";
+    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of";
 
 fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
     Ok(WorkItem {
@@ -425,6 +425,9 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         outside: r.get::<_, i64>(14)? != 0,
         assignee: None,
         delegate: None,
+        author: None,
+        opened_by: r.get(19)?,
+        duplicate_of: r.get(20)?,
         assignee_id: r.get(15)?,
         delegate_id: r.get(16)?,
     })
@@ -480,6 +483,9 @@ pub struct NewChange<'a> {
     pub branch: Option<&'a str>,
     pub trusted: bool,
     pub draft: bool,
+    /// The person who opened it (a user owner's id), told of how it ends (the inbox); none when a
+    /// push or a token without a person made it (a push sets it after, `set_opened_by`).
+    pub opened_by: Option<&'a str>,
 }
 
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
@@ -503,6 +509,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Databases from before drafts and approved runs.
     ("changes", "draft", "INTEGER NOT NULL DEFAULT 0"),
     ("changes", "run_approved_head", "TEXT"),
+    // Who opened a change, for the inbox's outcomes (#2469's next).
+    ("changes", "opened_by", "TEXT"),
+    // Who opened an issue (its author), and the issue it was closed as a duplicate of (its number).
+    ("work_items", "opened_by", "TEXT"),
+    ("work_items", "duplicate_of", "INTEGER"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.
@@ -557,6 +568,14 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_machines", "size", "INTEGER NOT NULL DEFAULT 0"),
     // Agents databases from before machines had a colour and a kind.
     ("agent_machines", "appearance", "TEXT"),
+    // Agents databases from before temporary machines (docs/code/agents.md, "Roles"): the
+    // lifetime (MachineLifetime JSON), when it was last used, the end its owner was warned of,
+    // why it waits past it, and when its expiry was claimed.
+    ("agent_machines", "lifetime", "TEXT"),
+    ("agent_machines", "used_at", "INTEGER"),
+    ("agent_machines", "expiry_warned", "INTEGER"),
+    ("agent_machines", "expiry_waiting", "TEXT"),
+    ("agent_machines", "expired_at", "INTEGER"),
     // Sandboxes from before they slept when idle.
     ("agent_sandboxes", "last_active_at", "INTEGER"),
     // Sandboxes from before they recorded who copied a secrets environment into them.
@@ -663,8 +682,11 @@ impl Db {
             crate::trackers::SCHEMA,
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
+            crate::inbox::SCHEMA,
+            crate::reactions::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
+            crate::bots::gateway::SCHEMA,
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,
@@ -677,6 +699,14 @@ impl Db {
         // A goal's children are read by their parent (bots.md §5.7); the column is newer than
         // the table.
         sql.migrate("work_items_parent_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS work_parent ON work_items (parent_id)"))?;
+        // A person's own pull requests and issues across repos (`mine.rs`); both columns are newer
+        // than their tables.
+        sql.migrate("your_work_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS changes_opened_by ON changes (opened_by, updated_at); \
+                 CREATE INDEX IF NOT EXISTS work_assignee ON work_items (assignee, updated_at)",
+            )
+        })?;
         // A token named `agent:<x>` is a bot's (docs/code/bots.md §4.1): ones from before bots
         // name no bot record and go (roll isn't public: no compatibility path).
         // A person has one chat with a bot (docs/code/bots.md §2.1): their earlier chat sessions
@@ -1148,6 +1178,8 @@ impl Db {
             c.execute("DELETE FROM repo_queue WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM owner_pins WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM stars WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM inbox WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM reactions WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM audit WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repos WHERE id = ?", [id])?;
@@ -1171,14 +1203,20 @@ impl Db {
             let t = now();
             c.execute(
                 "INSERT INTO changes (id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, \
-                 trusted, draft, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?, ?)",
-                params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.trusted, n.draft, t, t],
+                 trusted, draft, opened_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.trusted, n.draft, n.opened_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, repo_id, "change", id, None)?;
             Ok(p)
         })
+    }
+
+    /// The person who opened a change made without one (a pushed branch's pusher), once.
+    pub fn set_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
+        self.sql.execute("UPDATE changes SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
+        Ok(())
     }
 
     pub fn change(&self, id: &str) -> Result<Option<Change>> {
@@ -1302,10 +1340,12 @@ impl Db {
 
     /// [`Db::set_change_state`], promising the change's `change` event to the repo's webhooks in
     /// the same transaction (see [`crate::webhooks::Promises`]).
-    pub fn set_change_state_promised(&self, id: &str, state: ChangeState, landed_as: Option<&str>, conflict: Option<&ConflictInfo>) -> Result<crate::webhooks::Promises> {
+    /// `by`: the person who did it (closing, landing by hand), who isn't told of it in their inbox.
+    pub fn set_change_state_promised(&self, id: &str, state: ChangeState, landed_as: Option<&str>, conflict: Option<&ConflictInfo>, by: Option<&str>) -> Result<crate::webhooks::Promises> {
         let conflict = conflict.map(json);
         self.write(|c| {
             let mut p = crate::webhooks::Promises::default();
+            let was: Option<String> = c.query_row("SELECT state FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
             let repo: Option<String> = c
                 .query_row(
                     "UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ? WHERE id = ? RETURNING repo_id",
@@ -1315,6 +1355,14 @@ impl Db {
                 .optional()?;
             if let Some(repo) = repo {
                 p.promise(c, &repo, "change", id, None)?;
+                // Whoever opened it hears how it ended (the inbox), once: closing a closed change again
+                // isn't news.
+                match state {
+                    _ if was.as_deref() == Some(state.as_str()) => {}
+                    ChangeState::Landed => crate::inbox::outcome(c, id, &repo, "landed", by)?,
+                    ChangeState::Closed => crate::inbox::outcome(c, id, &repo, "closed", by)?,
+                    _ => {}
+                }
             }
             Ok(p)
         })
@@ -1504,6 +1552,9 @@ impl Db {
             // replaces its row's decision and drops its diagnosis.
             let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
             let table = if ch.source == "runner" { "checks" } else { "check_reports" };
+            // A check that turns to failure tells whoever opened the change, once per failure.
+            let was: Option<String> =
+                c.query_row(&format!("SELECT status FROM {table} WHERE change_id = ? AND source = ? AND name = ?"), params![change_id, ch.source, ch.name], |r| r.get(0)).optional()?;
             if ch.source == "runner" {
                 c.execute(
                     "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -1528,6 +1579,12 @@ impl Db {
                 )?;
             }
             let mut p = crate::webhooks::Promises::default();
+            if ch.status == CheckStatus::Failure
+                && was.as_deref() != Some(CheckStatus::Failure.as_str())
+                && let Some((_, repo, _)) = &current
+            {
+                crate::inbox::outcome(c, change_id, repo, "failed", None)?;
+            }
             if let Some((_, repo, _)) = &current {
                 let row = c.query_row(
                     &format!("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM {table} WHERE change_id = ? AND source = ? AND name = ?"),
@@ -1619,7 +1676,14 @@ impl Db {
         let owner: Option<String> = self.sql.query_row("SELECT owner_id FROM repos WHERE id = ?", [w.repo_id.as_str()], |r| r.get(0)).optional()?;
         w.assignee = w.assignee_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.delegate = w.delegate_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
+        w.author = w.opened_by.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         Ok(w)
+    }
+
+    /// The person who opened an issue made through the API (a person's call), once.
+    pub fn set_work_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
+        self.sql.execute("UPDATE work_items SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
+        Ok(())
     }
 
     pub fn work(&self, id: &str) -> Result<Option<WorkItem>> {
@@ -1760,8 +1824,8 @@ impl Db {
     pub fn update_work(&self, w: &WorkItem) -> Result<()> {
         self.sql.execute(
             "UPDATE work_items SET title = ?, body = ?, labels = ?, priority = ?, state = ?, claimed_by = ?, lease_until = ?, \
-             github_url = ?, outside = ?, updated_at = ? WHERE id = ?",
-            params![w.title, w.body, json(&w.labels), w.priority, w.state.as_str(), w.claimed_by, w.lease_until, w.github_url, w.outside as i64, now(), w.id],
+             github_url = ?, outside = ?, duplicate_of = ?, updated_at = ? WHERE id = ?",
+            params![w.title, w.body, json(&w.labels), w.priority, w.state.as_str(), w.claimed_by, w.lease_until, w.github_url, w.outside as i64, w.duplicate_of, now(), w.id],
         )?;
         Ok(())
     }

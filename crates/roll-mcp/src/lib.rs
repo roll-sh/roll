@@ -1513,7 +1513,7 @@ async fn complete(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, String> {
             if let Some(o) = ctx.upstream_items(ItemKind::Prompt).find(|o| o.name == prompt) {
                 let path = format!("/v1/mcp/upstreams/{}/prompts/{}/complete", segment(&o.upstream), segment(&o.item));
                 let body = json!({ "argument": { "name": arg, "value": typed }, "context": { "arguments": params["context"]["arguments"] } });
-                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true, false).await else { return empty };
+                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true, o).await else { return empty };
                 let (values, more) = gateway::completion_values(&envelope, ctx.lockdown);
                 return Ok(json!({ "completion": { "values": values, "hasMore": more } }));
             }
@@ -1635,7 +1635,8 @@ const LISTEN_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
 /// event type list changes) and says when the connection's tools change: an access request
 /// approved, a rule remembered, the token edited. The event types follow the tools (a feed is
 /// offered while its tool is), so they're told when they change with them (SEP-3415). The grant is looked up again every few seconds, never cached;
-/// once it stops working the stream ends. A connection with the operator's token never changes.
+/// once it stops working the stream ends. An upstream behind the gateway found unlike its review
+/// (a pin held, on any node: `Access::upstream_changes`) tells every listen, the operator's too.
 async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let asked = &msg["params"]["notifications"];
@@ -1660,7 +1661,7 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         Principal::Operator => None,
     };
     // A few open at once per token: each looks at its grant every few seconds.
-    let held = match ListenSlot::take(grant.as_deref().unwrap_or("operator"), LISTENS_PER_TOKEN) {
+    let slot = match ListenSlot::take(grant.as_deref().unwrap_or("operator"), LISTENS_PER_TOKEN) {
         Some(h) => h,
         None => return Json(rpc_error(id, -32000, format!("at most {LISTENS_PER_TOKEN} subscriptions open at once per token on this node: close one first"))).into_response(),
     };
@@ -1684,10 +1685,17 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         let types: Vec<String> = if event_types { events::list(&now)["events"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_string)).collect() } else { Vec::new() };
         Some((tool_names(&now), types))
     };
+    // How many times an upstream was found unlike its review, as it last looked.
+    let held_count = |access: Option<Arc<roll_access::Access>>| async move {
+        let a = access?;
+        tokio::task::spawn_blocking(move || a.upstream_changes().ok()).await.ok().flatten()
+    };
     struct State {
         ctx: Arc<Ctx>,
         /// The tools and event types it was offered when it last looked.
         last: Option<(Vec<String>, Vec<String>)>,
+        /// The upstreams' changes when it last looked ([`roll_access::Access::upstream_changes`]).
+        held: Option<i64>,
         queue: Vec<Value>,
         done: bool,
         /// Held while the stream lives: dropped with it, whoever ends it.
@@ -1698,7 +1706,7 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         Some(g) => now(ctx.clone(), g.clone(), access.clone()).await,
         None => Some((Vec::new(), Vec::new())),
     };
-    let start = State { ctx, last, queue: vec![ack], done: false, _slot: held };
+    let start = State { ctx, last, held: held_count(access.clone()).await, queue: vec![ack], done: false, _slot: slot };
     let stream = futures::stream::unfold(start, move |mut s| {
         let (id, grant, access) = (id.clone(), grant.clone(), access.clone());
         async move {
@@ -1722,7 +1730,12 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
                     Some(_) if over => {}
                     Some(names) => {
                         let meta = json!({ "io.modelcontextprotocol/subscriptionId": id });
-                        if s.last.as_ref().is_some_and(|l| l.0 != names.0) {
+                        let held = held_count(access.clone()).await;
+                        let upstream_held = held.is_some() && s.held.is_some() && held != s.held;
+                        if held.is_some() {
+                            s.held = held;
+                        }
+                        if upstream_held || s.last.as_ref().is_some_and(|l| l.0 != names.0) {
                             if tools {
                                 s.queue.push(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": { "_meta": meta } }));
                             }
@@ -2139,8 +2152,9 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// The flow guard's marks a call's answer sets on its grant (docs/mcp.md, "Flow guard"): text
 /// from outside roll (customer data, an outside record, a field anyone can write, anything an
 /// upstream answered, the last three unless lockdown keeps them from the model) and data that isn't public (a product's data, a
-/// revealed value, a read of an upstream that roll signs in to). A person's session is a person,
-/// and the operator holds no grant: neither is marked. Refusals mark nothing.
+/// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
+/// as), with where it came from (roll, or the upstream). A person's session is a person, and the
+/// operator holds no grant: neither is marked. Refusals mark nothing.
 async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
@@ -2157,7 +2171,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
             });
     let private = match from {
         AnswerFrom::Roll(t) => t.private(),
-        AnswerFrom::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
+        AnswerFrom::Upstream(o) => o.private,
         AnswerFrom::Fronted => tools::reads_data(name),
     };
     // An upstream's answer the gateway found sensitive data in is private data, whoever may call
@@ -2174,10 +2188,14 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
     }
+    let source = match from {
+        AnswerFrom::Upstream(o) => roll_access::flow::Mark::Private(&o.upstream),
+        _ => roll_access::flow::Mark::Private(roll_access::flow::ROLL),
+    };
     if let Some(what) = sensitive {
-        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
+        access.mark(&g.id, source, &what).await;
     } else if private {
-        access.mark(&g.id, roll_access::flow::Mark::Private, name).await;
+        access.mark(&g.id, source, name).await;
     }
 }
 
@@ -2564,7 +2582,7 @@ async fn get_upstream_prompt(ctx: &Arc<Ctx>, o: &gateway::OfferedItem, args: &Va
         return Err(json!({ "code": -32602, "message": format!("not sent: {} holds what looks like {}. A credential sent to another server leaks: keep it in roll secrets.", found.at, found.kind) }));
     }
     let path = format!("/v1/mcp/upstreams/{}/prompts/{}/get", segment(&o.upstream), segment(&o.item));
-    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false, false).await?;
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false, o).await?;
     Ok(gateway::prompt_result(envelope, &o.server, ctx.lockdown))
 }
 
@@ -2576,7 +2594,7 @@ async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Valu
     let (server, item, own) = gateway::upstream_uri(uri).ok_or_else(not_found)?;
     let o = ctx.upstream_items(ItemKind::Resource).find(|o| o.server == server && o.item == item).cloned().ok_or_else(not_found)?;
     let path = format!("/v1/mcp/upstreams/{}/resources/{}/read", segment(&o.upstream), segment(&o.item));
-    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false, o.private).await?;
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false, &o).await?;
     Ok(gateway::resource_result(envelope, uri, ctx.lockdown))
 }
 
@@ -2584,9 +2602,8 @@ async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Valu
 /// through the gated router as the caller (the gate decides it and writes its audit row, as for a
 /// call; the operator's is written here), audited as `label`. The route's envelope, or the
 /// JSON-RPC error that says why not (what the upstream said in it withheld under lockdown).
-/// What it answers marks the grant for the flow guard (`mark_upstream_read`); `private`: roll signs
-/// in to the upstream, and what's read is a resource.
-async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool, private: bool) -> Result<Value, Value> {
+/// What it answers marks the grant for the flow guard (`mark_upstream_read`) as `o`'s.
+async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool, o: &gateway::OfferedItem) -> Result<Value, Value> {
     let started = std::time::Instant::now();
     let fail = |e: String| json!({ "code": -32603, "message": e });
     let mut req = Request::builder().method("POST").uri(&path).header(header::CONTENT_TYPE, "application/json");
@@ -2622,14 +2639,14 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     // Sensitive data in what it read is private data, whoever may read the upstream (docs/mcp.md,
     // "Sensitive data in the gateway"). roll's count, taken out before the result is built.
     let sensitive = envelope.as_object_mut().and_then(|e| e.remove("sensitive"));
-    mark_upstream_read(ctx, label, private, sensitive.as_ref()).await;
+    mark_upstream_read(ctx, label, o, sensitive.as_ref()).await;
     Ok(envelope)
 }
 
 /// The flow guard's marks an upstream's prompt, resource or completion sets (docs/mcp.md, "Flow
-/// guard"): its words are from outside roll (unless lockdown withholds them), and a resource read
-/// from an upstream roll signs in to isn't public.
-async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool, sensitive: Option<&Value>) {
+/// guard"): its words are from outside roll (unless lockdown withholds them), and what an upstream
+/// roll signs in to answers isn't public, with the upstream as its source.
+async fn mark_upstream_read(ctx: &Ctx, label: &str, o: &gateway::OfferedItem, sensitive: Option<&Value>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session {
         return;
@@ -2637,10 +2654,11 @@ async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool, sensitive: Op
     if !ctx.lockdown {
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &format!("{label}, an upstream MCP server's answer")).await;
     }
+    let from = roll_access::flow::Mark::Private(&o.upstream);
     if let Some(what) = sensitive_read(label, sensitive) {
-        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
-    } else if private {
-        access.mark(&g.id, roll_access::flow::Mark::Private, label).await;
+        access.mark(&g.id, from, &what).await;
+    } else if o.private {
+        access.mark(&g.id, from, label).await;
     }
 }
 

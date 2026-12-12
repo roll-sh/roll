@@ -21,6 +21,7 @@ import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-l
 import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/client-errors'
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
+import { Route as DashboardInboxRouteImport } from './routes/dashboard/inbox'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
 import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
@@ -167,6 +168,11 @@ const DashboardDatabasesRoute = DashboardDatabasesRouteImport.update({
 const DashboardDeployRoute = DashboardDeployRouteImport.update({
   id: '/dashboard/deploy',
   path: '/dashboard/deploy',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardInboxRoute = DashboardInboxRouteImport.update({
+  id: '/dashboard/inbox',
+  path: '/dashboard/inbox',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardInvitesRoute = DashboardInvitesRouteImport.update({
@@ -634,6 +640,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
@@ -734,6 +741,7 @@ export interface FileRoutesByTo {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
@@ -836,6 +844,7 @@ export interface FileRoutesById {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
@@ -939,6 +948,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
     | '/dashboard/streams'
@@ -1039,6 +1049,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
     | '/dashboard/streams'
@@ -1140,6 +1151,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
     | '/dashboard/streams'
@@ -1242,6 +1254,7 @@ export interface RootRouteChildren {
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
+  DashboardInboxRoute: typeof DashboardInboxRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
   DashboardPeopleRoute: typeof DashboardPeopleRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
@@ -1394,6 +1407,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/deploy'
       fullPath: '/dashboard/deploy'
       preLoaderRoute: typeof DashboardDeployRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/inbox': {
+      id: '/dashboard/inbox'
+      path: '/dashboard/inbox'
+      fullPath: '/dashboard/inbox'
+      preLoaderRoute: typeof DashboardInboxRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/invites': {
@@ -2084,6 +2104,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
+  DashboardInboxRoute: DashboardInboxRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,
   DashboardPeopleRoute: DashboardPeopleRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,

@@ -3378,7 +3378,7 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
     assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
     // A grandchild's read marks the whole family: its answers reach its parents' agents.
     let grandchild_id = got["grant_id"].as_str().unwrap().to_string();
-    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private, "a query").await;
+    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "a query").await;
     let now = chrono::Utc::now().timestamp_millis();
     for id in [&parent_id, &child_id, &grandchild_id] {
         assert_eq!(d.access.store.get(id).unwrap().taint.both(now), Some(("an issue", "a query")), "{id}");
@@ -4466,6 +4466,10 @@ async fn revoking_a_person_ends_every_token_connection_and_session() {
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["ended"], json!({ "tokens": 1, "connections": 1, "machine_clients": 1, "approvals": 0, "sessions": 1 }), "{r}");
     assert!(r["revoked"].as_array().unwrap().iter().all(|g| g["revoked_why"] == "laptop stolen"), "{r}");
+    // When, in the same write, for every product's nodes (roll apps' on a node without apps
+    // here: its pass ends what she opened before it).
+    let cut: Vec<String> = d.access.store.cut_offs_since(0).unwrap().into_iter().map(|(u, _)| u).collect();
+    assert_eq!(cut, ["usr_alice"]);
     // Each on its next request.
     assert_eq!(d.call(&token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(d.call(&machine, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);

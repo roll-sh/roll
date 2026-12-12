@@ -129,7 +129,9 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     })))
 }
 
-/// `POST …/sandboxes {name?, size?, env?, secrets?, project?}`: a machine and its sandbox, created
+/// `POST …/sandboxes {name?, size?, env?, secrets?, project?, role?, color?, tags?, temporary?}`: a
+/// machine and its sandbox (with the machine's role, colour, tags and lifetime, as `PATCH
+/// …/machines/{machine}` takes them), created
 /// in the background (`status: creating` until the backend runs it). On roll's machines it bills
 /// its project's namespace (one of the owner's own), else the owner's: a 402 `spend_cap_reached`
 /// when that account's spend cap is reached.
@@ -146,6 +148,14 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))?
     .clone();
     let env = parse_env(b.get("env"))?;
+    // The machine's role, colour, tags and lifetime, checked before anything is made.
+    let mut look = serde_json::Map::new();
+    for k in ["role", "color", "tags", "temporary"] {
+        if let Some(v) = b.get(k).filter(|v| !v.is_null()) {
+            look.insert(k.into(), v.clone());
+        }
+    }
+    let look = if look.is_empty() { None } else { Some(crate::agents::api::machine_patch(&Value::Object(look))?) };
     let project = match b.get("project") {
         None | Some(Value::Null) => None,
         Some(Value::String(p)) if !p.is_empty() && p.len() <= 64 => Some(p.clone()),
@@ -220,14 +230,22 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
         secrets_from: secrets_from.as_ref(),
         project: project.as_deref(),
     };
-    let (s, m) = match store::create(code.db.sql(), &new)? {
+    let (s, mut m) = match store::create(code.db.sql(), &new)? {
         Created::Ok(s, m) => (s, m),
         Created::TooMany => return Err(Error::Unprocessable(format!("{owner} has {max} sandboxes; delete one first"))),
         Created::TooManyMachines => return Err(Error::Unprocessable(format!("{owner} has {} machines; remove one first", crate::agents::store::MAX_MACHINES))),
     };
+    if let Some(look) = &look
+        && let crate::agents::store::Updated::Machine(row) = crate::agents::store::update_machine(code.db.sql(), &o.id, &m.id, look)?
+    {
+        m = row;
+    }
     code.publish_machine(&m);
     drop(order);
     code.kick_sandboxes(&o.id);
+    if m.temporary.is_some() {
+        code.start_machine_expiry();
+    }
     Ok((StatusCode::CREATED, Json(json!({ "sandbox": sandbox_json(&s), "machine": code.machine_json(&m) }))))
 }
 

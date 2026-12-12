@@ -19,6 +19,12 @@ feature/roll-mcp. Change them together.
   consoles, sandboxes), and its visitors get a 402 page.
 - `{env}` is an environment name: 1–32 characters of `[a-z0-9-]`, not starting or ending with
   `-`. `production` is the one environment that `deploy` (not `write`) guards.
+- `mcp` is the environment of roll's MCP gateway (README, "The mcp environment"). Only `mcp-`
+  services run there, and they run nowhere else. Only the gateway, in process, writes to an
+  `mcp-` service or to the `mcp` environment, opens a shell, exec or tunnel into it, or reads
+  its files or its variables' values. Anyone else, the operator included, gets a 403 naming
+  `PATCH /v1/mcp/upstreams/{id}`. The same goes for making an `mcp-` service or renaming one to
+  `mcp-`.
 - Live streams are server-sent events (`text/event-stream`): each event is `data: <json>`; the
   stream starts with what is already there (`?tail=N` lines) and follows until the client goes.
 
@@ -64,6 +70,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | --- | --- | --- | --- |
 | `GET /v1/apps` | | `Overview` | read |
 | `POST /v1/apps/quote` | `{ run?: Run }` (as `NewService`'s, checked as it is) | `Quote`: what a service run so costs at most, before it's made | read |
+| `GET /v1/apps/health` | | `{ key, resealed, unopened, finished_at, views }`: `views: true` says this roll apps has [views](#views) (roll previews checks it before it asks; a node that predates it leaves it out); the reseal under the current deployment key (docs/secrets.md, "Key rotation"): `key` the current key's id (a hash, never the key), `resealed` `"all"` once a pass under it finished with every value opened (or no other key opens anything), else how many were sealed again so far; `unopened` values no key the node has opens; `finished_at` the pass's end (null while one runs) | operator only (whether the previous key can go is the operator's question) |
 | `GET /v1/apps/ssh` | | `{ listening, host, port, host_key, fingerprint, known_hosts }`: the SSH listener (`ROLL_APPS_SSH_LISTEN`; README "Plain SSH, scp and rsync"): where people reach it (`host`, `port`, `known_hosts`: null when it's off), its Ed25519 host key as an `authorized_keys`-style line and its `SHA256:` fingerprint, the same on every node | read (any grant: nothing in it is a secret) |
 | `POST /v1/apps/plan` | `PlanRequest` | `Plan`; with `roots: true` (a repo or a Git URL, no `root`): `{ roots: { root, provider, framework? }[] }`, the folders up to three levels down that build on their own (a start command, a framework or a Dockerfile: no library package, docs or dependencies), at most 20 | read |
 | `POST /v1/apps/projects/{project}/export` | `{ databases? }` (`{"postgres:<ref>": "db"}`: the names of the databases its services link, as the caller lists them; one not named is named after its ref) | `{ roll_toml, notes }`: its services (source, branch, the run settings that differ from a new service's), the postgres and redis databases they link, variables by name only in its header; read back with the parser `roll up --all` uses before it's answered; 409 for a project with no service | read |
@@ -159,6 +166,9 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/pin` | | `Deployment` with `pinned_at`: never pruned (its image and build log stay, so its rollback stays instant), nor counted toward the kept ones; 409 once pruned; audited | write |
 | `DELETE /v1/apps/services/{id}/environments/{env}/deploys/{dep}/pin` | | `Deployment`: pruned again as the kept ones are; audited | write |
 | `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollback` | `{ keep_variables? }` (default false: the variables come back as they were when it was live, each `roll://` reference with the maker it had then; one from a snapshot that kept none is bound to the caller as `PATCH …/variables` binds it, a 403 naming it when they may not reveal it; a template's variables its server holds (its users, passwords, database, vhost and node name) stay as they are, named in the entry's `kept`); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, while it's live or on its way there already, or while it waits for its leader's release); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited; or `{ data: true, dry_run?, keep_variables? }`: [a rollback with its data](#a-rollback-with-its-data) | 202 `Deployment` (a view's `url` is its own); with `data`, 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`) | deploy*; admin with `X-Roll-Override: 1`; with `data`, each database's restore route as the caller too |
+| `PUT /v1/apps/services/{id}/environments/{env}/views/{name}` | `{ deployment: string, variables: {NAME: value} }` (`deployment`: the environment's active one or any earlier one with its image; `variables`: 1–50 of the environment's own names, each ≤ 64 KiB, never `ROLL_PREVIEW_KEY`) | 201 `View` made, or 200 `View` when one of that name is there with the same deployment and values; a [view](#views) of `deployment` on other values, shut in. 400: not a `pv-` environment, a name outside `[a-z0-9-]{1,40}`, a name the environment doesn't have, a worker's or a volume's deployment; 409 `name_taken`: the name runs another deployment or other values (delete it first); 409 `limit_reached`: the environment has 8 views; 409 `image_gone`; 409 without a code: this node's runtime can't shut a view in | operator only |
+| `GET /v1/apps/services/{id}/environments/{env}/views/{name}` | | `View`; 404 when there's none of that name. Asking keeps it from the prune | operator only |
+| `DELETE /v1/apps/services/{id}/environments/{env}/views/{name}` | | 204: gone, with its values and its instances; one that isn't there is a 204 too | operator only |
 | `POST /v1/apps/services/{id}/environments/{env}/rollback` | `{ keep_variables?, from?: string /* the deployment the caller saw live */, data?: boolean, dry_run?: boolean }` | 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it). With `{ data: true, dry_run? }`: [a rollback with its data](#a-rollback-with-its-data), 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`) | deploy*; with `data`, each database's restore route as the caller too |
 | `GET /v1/apps/services/{id}/environments/{env}/data-rollback` | | `DataRollback`: the environment's newest rollback with its data; 404 when it has had none | read |
 | `GET /v1/apps/services/{id}/environments/{env}/push` | | `PushState[]`: the environment's `run.push` rules as they stand, read on the service's owner: each group's `lag` (records past its committed offset, on the partitions it has committed on: Kafka's rule, so 0 before its first delivery), `delivered`, `dead_lettered`, `last_delivered_at`, `failing_since` and `last_error` since that node began delivering, and `off` (why nothing is delivered) | read |
@@ -180,6 +190,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `POST /v1/apps/services/{id}/environments/{env}/cache/purge` | `{ paths?, tags? }` (1–100 absolute paths, any query, a trailing `*` a prefix; 1–100 tags its answers carried, any case; neither: everything) | `{ purged }`: how many kept answers went (on-demand revalidation, "Public traffic"); a Next app's shared cache too (everything emptied, or those tags and the paths' own expired) | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/instances/{name}/restart` | | `Environment` (a web service's: a fresh instance answers before this one drains; 404 for no such instance, 409 if the fresh one didn't start: this one keeps serving) | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/sleep` | | `Environment` | deploy* |
+| `POST /v1/apps/services/{id}/environments/{env}/data/reset` | | `{ emptied: string[] /* the template services whose preview was emptied */, seed: "due" \| null /* the environment's seed, due again for its next deploy that goes live (null: it has none) */, notes: string[] }`: roll previews' reset of a preview's data (README "A preview's first-deploy command"). Each template preview of the environment's (a linked template's ephemeral environment of its name) deleted, its instances then its volume, and made again as at its making: an empty volume, new sealed passwords, deployed. Safe twice; 200 with nothing emptied when it has none. 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 while its seed runs, or while a template preview on another node is emptied there (ask again) | write (a preview's data only) |
 | `POST /v1/apps/services/{id}/environments/{env}/wake` | | `Environment` | write (it starts compute someone pays for; a visitor's request wakes a public environment through the proxy, not this route) |
 | `GET /v1/apps/services/{id}/environments/{env}/variables` | | `Variables` (values masked) | read |
 | `GET /v1/apps/services/{id}/environments/{env}/advice` | | `{ days: 7, minutes, advice: { kind: "memory" \| "cpu" \| "max_instances" \| "min_instances", message, set: { run: Partial<Run> } /* the PUT …/environments/{env} body that acts on it */, saving_usd_month?: number }[] }`: what its last week of minutes says (memory past 85% of its limit, CPU past 90% in its busiest minutes, requests turned away at max_instances, warm instances idle 80% of the time); nothing before an hour of running | read |
@@ -412,6 +423,12 @@ type Run = {
   teardown?: string;        // once before a preview (ephemeral) environment is deleted, in a container of its
                             // live image with its variables (at most 2 minutes, once per deployment; a failure is a
                             // job.failed event, never holding the delete)
+  preview_seed?: string;    // once in a preview (`pv-`) environment after its first deploy goes live, as a job with its
+                            // variables (a seed), once its template previews take connections (5 minutes at most).
+                            // Read from the default branch's head (the service's settings, then roll.toml there),
+                            // never the change's; never in production or a lasting environment, never twice for one
+                            // environment as made (again after …/data/reset); a failure is said, never failing the
+                            // deploy. A service with a `volume` skips it: a job doesn't mount the volume
   pre_deploy?: string;      // once per deploy, in a container of the new image with its variables and
                             // the project network (no volume), before the switch: a migration. A
                             // non-zero exit fails the deploy; the old one keeps serving
@@ -795,6 +812,7 @@ type Environment = EnvironmentSummary & {
   volume_used?: { bytes: number; at: number }; // how full its volume was when last measured (hourly, on its owner), when it has one
   checks?: Check[];         // its uptime checks (as the PUT's)
   check_states?: { name: string; up: boolean | null /* null: not tried yet; false once down */; failures: number; last_at: number | null; status: number | null; ms: number | null; error: string | null; down_since: number | null; slow: boolean /* two passes in a row over its slow_ms, until one isn't */; failure_at?: number /* a browser check's last failure kept: …/checks/{name}/screenshot and /trace */; metrics?: { lcp_ms: number; cls: number; ttfb_ms: number; kb: number; requests: number } /* a browser check's lab metrics from its last run */; over_budget?: string /* its last pass was over its budgets, and how: never down */; deployment?: string /* a preview's: the deployment this result is of (production's browser checks run once on each of its heads; another or none: not run for the live one yet) */ }[]; // on its owner
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string /* its job (`…/jobs/{job}`, log `job:<id>`) */; error?: string /* why it failed, or was skipped (a service with a volume) */ }; // a preview's first-deploy command (`run.preview_seed`); absent: not a preview, or nothing to run
   heartbeats?: { name: string; every_s: number; grace_s: number; added_at: number }[]; // as the PUT's (never a token)
   heartbeat_states?: { name: string; last_ping_at: number | null; due_at: number /* before the grace */; missed: boolean }[];
   heartbeat_urls?: Record<string, string>; // only in the answer to the PUT that added them: each new heartbeat's ping URL, shown once (a credential: left out for a caller that may not reveal)
@@ -1198,6 +1216,46 @@ type Domain = {
 A custom domain that is still unverified 7 days after it was added is removed, so the hostname
 is free for whoever really owns it. Removing a domain, its environment or its service removes it
 from the certificate's provider too.
+
+## Views
+
+roll previews' flows runs on copies of a preview's data (README, "Views"). A view is named in a
+`pv-` environment and runs a deployment of it again, at its own URL, with some of the
+environment's variables given values of its own:
+
+```ts
+interface View {
+  name: string;          // [a-z0-9-]{1,40}
+  deployment: string;    // the deployment it runs (the body's), never its own
+  status: "starting" | "ready" | "failed";
+  url: string | null;    // its own URL (`<id>--<slug>.<domain>`); the environment's never serves it
+  error?: string;        // with failed: why (its deploy's error, or what ended it)
+}
+```
+
+- **Runs the image again, never a build.** A no-traffic deployment of the deployment's image
+  and settings (the active one is fine), with the given values over the environment's for those
+  names. Nothing switches to it: it's never the active deployment, takes none of the
+  environment's requests, and isn't something to put live (no `deploy.ready`).
+- **Shut in.** Whatever the environment's `egress`, a view's instances run on its closed network
+  (`roll` with no host listed: roll's databases through its links' relays, nothing outside roll),
+  with the environment's `untrusted`, and without `ROLL_PREVIEW_KEY`. A runtime that can't close
+  a network (Fargate) never runs one: the `PUT` is a 409 there.
+- **Idempotent by name.** The same name with the same `deployment` and `variables` answers the
+  view that's there; another body is a 409 `name_taken`. At most 8 an environment (409
+  `limit_reached`: roll previews runs six side by side).
+- **Sealed and dropped with it.** Its values are sealed as a rollback view's are, never listed or
+  logged, and go with it: on `DELETE`, with its environment or service, and a day after anyone
+  last asked for it (`GET`, its URL, a screenshot), which takes what a crashed caller left.
+- **Metered with its environment.** Its instances are the environment's own, billed and counted
+  with its usage, waking when asked and asleep a minute after the last request.
+- **Reached by roll previews' browser on the service's holder.** A screenshot run's
+  `ShotOptions.view` names the view: the browser joins that view's instance (once it's `ready`),
+  never the environment's live one, through the signed hop `/internal/previews/apps-shot-view`
+  (a holder that predates views answers 404 there, never the live instance).
+- Every `…/views/{name}` route runs on the service's owner, as every `/v1/apps/services/{id}/…`
+  route does, and is the operator's alone (roll previews in process): a grant, a token or a
+  signed-in person gets a 403.
 
 ## Public traffic
 

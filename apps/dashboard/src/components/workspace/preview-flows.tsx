@@ -1,5 +1,5 @@
-import { Download } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Download, Upload } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
 import { flowSignIn, flowSpec, specFileName } from "@/lib/flow-playwright";
 import { confirmAction } from "../confirm-dialog";
@@ -7,15 +7,15 @@ import { enterSubmits } from "../ui";
 import { FIND_FROM, found } from "@/lib/find";
 import { errorText, since } from "./previews-common";
 
-const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
-const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
-const NAME = /^[a-z0-9-]{1,40}$/;
+export const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
+export const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+export const NAME = /^[a-z0-9-]{1,40}$/;
 /** A project's flows take 200 checkpoints in all, 5 a flow (roll's `flows::MAX_FLOW_PAGES`: five
  * runs of 40, taken side by side). */
-const MAX_CHECKPOINTS = 200;
+export const MAX_CHECKPOINTS = 200;
 const FLOW_CHECKPOINTS = 5;
 /** The checkpoints `steps` takes, as roll counts them. */
-const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
+export const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
 
 /** A step as a person reads it: `click #pay`, `type #email: (give a value)`, `checkpoint`,
  * `check: text "Order placed" is visible`. */
@@ -123,6 +123,10 @@ export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
     .map(({ f }) => f);
 }
 
+/** "Import a Playwright test", loaded when it's opened: the change page shows this module's
+ * `FlowResults`, and the importer is weight only the previews settings need. */
+const ImportFlow = lazy(() => import("./preview-flow-import").then((m) => ({ default: m.ImportFlow })));
+
 /** The project's sign-ins, as its settings answer them: what an exported flow signs in with first. */
 type SignIns = Pick<PreviewSettings["github"], "login" | "logins">;
 
@@ -131,6 +135,7 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [find, setFind] = useState("");
+  const [importing, setImporting] = useState(false);
   useEffect(() => {
     let live = true;
     previewsApi.flows(projectId).then(
@@ -210,7 +215,7 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
           ))}
         </ul>
       ) : (
-        flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one.</span>
+        flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one, or import a Playwright test.</span>
       )}
       {ownData && (
         <span role="note" className="mt-1 block text-[11px] text-muted">
@@ -218,14 +223,32 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
         </span>
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      {importing ? (
+        <Suspense fallback={<span className="mt-1.5 block text-[11px] text-subtle">Opening the importer…</span>}>
+          <ImportFlow
+            projectId={projectId}
+            others={used}
+            onMade={(f) => {
+              setFlows((all) => [...(all ?? []), f].sort((a, b) => a.name.localeCompare(b.name)));
+              setImporting(false);
+            }}
+            onClose={() => setImporting(false)}
+          />
+        </Suspense>
+      ) : (
+        <button type="button" className={`${btn} mt-1.5 inline-flex items-center gap-1.5`} onClick={() => setImporting(true)}>
+          <Upload size={14} strokeWidth={1.5} aria-hidden />
+          Import a Playwright test
+        </button>
+      )}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 100, with 200 checkpoints in all.
+        Steps a team member took, from their session&apos;s replay or a Playwright test, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 100, with 200 checkpoints in all.
       </span>
     </div>
   );
 }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
@@ -455,6 +478,8 @@ export interface FlowResultLine {
   steady_on_main?: number | null;
   /** Not replayed at this head (nothing its run starts from changed since): the head whose result it keeps. */
   kept_from?: string | null;
+  /** Why: nothing its run starts from changed, or its code isn't in the change (none of the files the push touches is one its run's flows ran on main). */
+  kept_why?: "unchanged" | "not_its_code" | null;
 }
 
 /**
@@ -490,7 +515,12 @@ export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultL
                 : f.state === "stopped"
                   ? `stopped: ${f.why}`
                   : "passed"}
-          {f.kept_from && <span className="text-subtle"> at {f.kept_from.slice(0, 7)}, not replayed since: nothing its run starts from changed</span>}
+          {f.kept_from && (
+            <span className="text-subtle">
+              {" "}
+              at {f.kept_from.slice(0, 7)}, not replayed since: {f.kept_why === "not_its_code" ? `its code isn't in this change (none of the files it touches is one its flows ran on ${branch})` : "nothing its run starts from changed"}
+            </span>
+          )}
           {f.quarantined && (
             <span className="text-subtle">
               {" "}

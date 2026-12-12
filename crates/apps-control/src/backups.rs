@@ -218,8 +218,7 @@ impl Apps {
                     // In a preview: recorded before it's written (so it goes if the preview stops
                     // being the repo's own code), then trust read again (a drop meanwhile saw no
                     // record: this refuses instead), all under the lock a drop takes first.
-                    let lock = this.seed_lock(&service, &env);
-                    let _seeding = lock.lock().await;
+                    let _seeding = this.seed_lock(&service, &env).await;
                     let checked = match env.starts_with("pv-") {
                         true => match this.preview_seeded(&service, &env).await {
                             Ok(()) => this.refuse_untrusted_restore(&project, &env).await,
@@ -239,10 +238,15 @@ impl Apps {
                     // Still the environment it was asked for (not deleted, nor made again, while
                     // it wrote): else what it wrote goes.
                     let (sid, e) = (service.clone(), env.clone());
-                    let same = this.db(move |s| Ok(s.environment(&sid, &e).ok().map(|r| r.created_at))).await.ok().flatten() == Some(made);
+                    // A read that fails keeps what was written: only a row that's gone or made
+                    // again says so.
+                    let same = this.db(move |s| Ok(s.environment_if(&sid, &e)?.map(|r| r.created_at))).await.map(|at| at == Some(made));
                     let written = match (written, same) {
-                        (Ok(()), false) => {
-                            this.deps.runtime.remove_volume(&volume).await;
+                        (Ok(()), Err(e)) => Err(e),
+                        (Ok(()), Ok(false)) => {
+                            if let Err(err) = this.deps.runtime.remove_volume(&volume).await {
+                                tracing::warn!(service = %service, env = %env, error = %format!("{err:#}"), "apps: a restore's volume stays after its environment went");
+                            }
                             Err(Error::Conflict(format!("{env} went while its volume was restored: what was written is removed")))
                         }
                         (w, _) => w,

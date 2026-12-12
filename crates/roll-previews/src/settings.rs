@@ -604,6 +604,13 @@ pub struct GithubRule {
     /// none here. Up to [`MAX_LOGINS`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub logins: BTreeMap<String, LoginRule>,
+    /// The repo's paths only each service's browser runs, by the service's name (gitignore-style,
+    /// as `paths`): what a change's push may leave its flows' runs alone for when their coverage on
+    /// main didn't reach them (docs/previews.md, "Flows picked by what a change's code reaches").
+    /// Code its server runs too (rendered there, an API route) is never in it: coverage is the
+    /// browser's. None: every push replays the service's flows, as before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub browser_paths: BTreeMap<String, Vec<String>>,
 }
 
 /// The most services `github.logins` signs in on.
@@ -1343,7 +1350,7 @@ impl Default for SecretsRule {
 
 impl Default for GithubRule {
     fn default() -> Self {
-        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None, logins: BTreeMap::new() }
+        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None, logins: BTreeMap::new(), browser_paths: BTreeMap::new() }
     }
 }
 
@@ -1679,6 +1686,14 @@ impl Settings {
         }
         if self.github.logins.len() > MAX_LOGINS {
             return bad(format!("github.logins: at most {MAX_LOGINS} services"));
+        }
+        if self.github.browser_paths.len() > MAX_LOGINS {
+            return bad(format!("github.browser_paths: at most {MAX_LOGINS} services"));
+        }
+        for (svc, list) in &self.github.browser_paths {
+            if !service_name_ok(svc) || list.len() > MAX_BRANCH_GLOBS || list.iter().any(|p| p.len() > 200 || p.trim_start().starts_with('!') || code_control::review::pattern::Pattern::new(p).is_none()) {
+                return bad(format!("github.browser_paths.{svc}: a service's name (a-z, 0-9, - and _), and at most {MAX_BRANCH_GLOBS} patterns of 1–200 characters (gitignore-style, no negation) of what only its browser runs"));
+            }
         }
         for (svc, l) in &self.github.logins {
             let steps = l.steps.steps();

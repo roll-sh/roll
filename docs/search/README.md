@@ -1983,16 +1983,6 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
-- **writes that wait on remote I/O hold their slots** (#2239's reviews; next PR): a `semantic_text`
-  bulk waits on its cluster's inference endpoint (up to 120 s, `roll.inference.max_timeout`)
-  holding a write slot and a running slot, and so does a search's query embedding. A cluster
-  never takes the last write slot (#2239), but two tenants whose writes wait (slow endpoints of
-  their own) hold every write slot together, where before it took `cores` such tenants (the
-  same two on the fleet's 2-vCPU nodes, more from 4 cores up); every other tenant's writes then
-  wait up to 120 s each. No per-cluster
-  cap closes it: give the running and write slots back around the wait (a `ClusterConfig` hook
-  the node implements, as `item_charge` is) and take them again after, with a test of two slow
-  tenants and a third's write;
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
   - BP on the largest merges of a small node: BP's forward index is now built in two passes
     over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
@@ -2014,14 +2004,21 @@ on the watchdog's machine, are folded in):
     and 16-18), and four tenants writing stay within 0.6% of one another with probe latency no
     worse ([benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)).
     On the fleet's 2-vCPU nodes the share is 2 and a cluster's 1, as before: a tenant alone
-    there still writes one at a time. A request's CPU is metered; the merges, conversions and
-    refreshes it causes aren't (below). Left (besides the item above):
+    there still writes one at a time. Writes (and searches) that wait on a remote service (an
+    inference endpoint, up to 120 s) hold no slot while they wait, so tenants with slow
+    endpoints of their own hold none another tenant needs
+    ([architecture, "Waits on remote services hold no slot"](architecture.md)). A request's CPU
+    is metered; the merges, conversions and refreshes it causes aren't (below). Left:
     - report the indexing throttle in `_stats` (`indexing.is_throttled`,
       `throttle_time_in_millis`; both stay false and 0), and measure it on a flood whose merges
       starve (the benchmark's runs never reached it);
     - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
+- a `_bulk` isn't dropped when its client disconnects (found in #2338): it runs under
+  `block_in_place` on hyper's connection task (`rest::dispatch_off_reactor`), so hyper never sees
+  the client's EOF while it runs, and the bulk goes on to its end holding its slots.
+  `fairness.rs`'s dropped-client test passes either way, so it doesn't catch this;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

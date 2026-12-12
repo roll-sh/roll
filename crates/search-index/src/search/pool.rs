@@ -28,6 +28,14 @@
 //! only: a job of another kind that someone waits on could wait as long as searches keep every
 //! worker busy.
 //!
+//! A background thread (a merge's or a conversion's, at nice 10, or any thread it started:
+//! [`crate::cpu::is_background`]) starts no worker, which would inherit its priority, so its
+//! jobs wait for a running worker. It may use the pool only for fan-outs ([`for_each_index`],
+//! [`help_each_index`]: its own thread runs every index no helper started), never for
+//! [`execute`]/[`execute_held`] jobs whose result it waits on: below the cap it would wait on a
+//! busy worker that may wait for a lock it holds, and with no worker running, the job (the
+//! oldest urgent one, not necessarily its own) runs on its thread inside its locks.
+//!
 //! The order is by kind, process-wide: tenants share both queues in arrival order. Under one
 //! tenant's search load, another tenant's explicit refresh of several shards (`_refresh`,
 //! `refresh=true`, `wait_for`) can run its shards one after another on its own thread.
@@ -300,6 +308,7 @@ pub fn in_worker() -> bool {
 /// Runs an urgent `job` (a search's slice) on a worker: the most recently idle one, a new one
 /// while under one per core, else the next free one.
 pub fn execute(job: Job) {
+    debug_assert!(!crate::cpu::is_background(), "a background thread waits on a pool job (module docs)");
     pool().execute(Kind::Search, job, None, 0);
 }
 
@@ -310,6 +319,7 @@ pub fn execute(job: Job) {
 /// search wakes the same warm threads instead of whichever parked earlier (results arrive
 /// before a worker gets back).
 pub fn execute_held(job: Job, hold: Box<dyn Send + 'static>) {
+    debug_assert!(!crate::cpu::is_background(), "a background thread waits on a pool job (module docs)");
     pool().execute(Kind::Search, job, Some(hold), 0);
 }
 
@@ -528,9 +538,9 @@ impl Pool {
             return;
         }
         if st.threads < self.max {
-            // A background thread (a merge's, at nice 10) starts no worker: the worker would
-            // inherit its priority and serve requests at it. Its job waits for a running worker,
-            // or, with none, runs here. (No merge or conversion queues pool jobs today.)
+            // A background thread (a merge's, at nice 10, or one it started) starts no worker:
+            // the worker would inherit its priority and serve requests at it. Its job waits for a
+            // running worker, or, with none, runs here (module docs: fan-outs only).
             if crate::cpu::is_background() {
                 if st.threads == 0
                     && let Some(q) = self.pop(&mut st)

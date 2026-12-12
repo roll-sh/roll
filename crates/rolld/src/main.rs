@@ -98,9 +98,10 @@ struct Args {
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
     pg_compute_networks: pg_control::compute::NetworkPool,
-    /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port shares backends
-    /// between a role's clients a transaction at a time (docs/postgres/pooled-url.md). Off by
-    /// default: no connection string names it yet.
+    /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port goes to its
+    /// compute's pooler (PgBouncer in roll's compute image, sharing backends between a role's
+    /// clients a transaction at a time; docs/postgres/pooled-url.md, "Phase 2b"), and computes on
+    /// such an image run one. Off by default: no connection string names it yet.
     #[arg(long, env = "ROLL_PG_POOLER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     pg_pooler: bool,
     /// Redis (RESP) listen address.
@@ -865,6 +866,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // …and what they hold open in roll apps ends: shells, commands, tunnels and SSH connections,
     // here at once and on every other node within `cut_off::PASS_S`.
     if let Some(a) = &apps {
+        // Every node's pass reads when from roll-access, whichever node took the cut-off.
+        struct CutOffs(std::sync::Arc<roll_access::Access>);
+        #[async_trait::async_trait]
+        impl apps_control::integrations::CutOffs for CutOffs {
+            async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>> {
+                let a = self.0.clone();
+                tokio::task::spawn_blocking(move || a.store.cut_offs_since(since)).await?.map_err(|e| anyhow::anyhow!("{e}"))
+            }
+        }
+        a.apps.set_cut_offs(std::sync::Arc::new(CutOffs(access.clone())));
         let apps = a.apps.clone();
         access.on_person_revoked("apps_sessions", move |user, _by| {
             let apps = apps.clone();
@@ -1453,7 +1464,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
     if args.pg_pooler {
-        config.pooler = Some(pg_proxy::pool::Limits::default());
+        config.pooler = Some(pg_control::config::Pooler::default());
         info!("postgres: the pooled URL is on (<endpoint>-pooler)");
     }
     if !config.tenant_superuser {
@@ -1632,6 +1643,8 @@ async fn start_code(
         info!(backend = b, "roll code: sandboxes on");
     }
     code.start_sandboxes();
+    // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
+    code.start_machine_expiry();
     // Linear: roll's OAuth app (ROLL_LINEAR_CLIENT_ID, ROLL_LINEAR_CLIENT_SECRET,
     // ROLL_LINEAR_WEBHOOK_SECRET; docs/code/automations.md "Linear"). API keys work without it.
     let linear = code_control::agents::linear::LinearConfig::from_env();

@@ -458,8 +458,8 @@ async fn within_limits(gw: &Gateway, client: &ClientRef, model: &str, format: Wi
     let Some(budget) = client.limits.daily_tokens else { return Ok(None) };
     let (store, budgets, now) = (gw.inner.store.clone(), gw.inner.budgets.clone(), now_ms());
     let day = now - now % (24 * 3_600_000);
-    // A person's budget is held under their name, across every key they made.
-    let person = client.created_by.clone().filter(|_| client.limits.per_person);
+    // A person's budget is held under their name, across every key that counts in their day.
+    let person = client.limits.budget_person(client.created_by.as_deref()).map(str::to_string);
     let held = match &person {
         Some(p) => format!("person:{p}"),
         None => client.id.clone(),

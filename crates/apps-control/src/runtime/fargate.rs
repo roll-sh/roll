@@ -960,7 +960,9 @@ impl Runtime for Fargate {
     }
 
     /// Nothing: `create` refuses volumes on the fleet (EFS is later).
-    async fn remove_volume(&self, _name: &str) {}
+    async fn remove_volume(&self, _name: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 
     /// Data URLs are public names on the fleet (the edge's): reached as they are.
     fn reach(&self, url: &str) -> String {

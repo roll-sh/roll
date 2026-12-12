@@ -156,7 +156,14 @@ pub async fn post_stream(cluster: &Cluster, call: &Call<'_>) -> EsResult<Answer>
     exchange(cluster, call, MAX_ERROR_BODY, true).await
 }
 
+/// A remote wait (the endpoint is the tenant's, and may take up to [`max_timeout`]): the request
+/// holds none of its slots meanwhile ([`crate::thread_pool::remote`]); the rate limiter's wait
+/// is inside it too, as it waits for other requests' calls.
 async fn exchange(cluster: &Cluster, call: &Call<'_>, max: usize, stream: bool) -> EsResult<Answer> {
+    crate::thread_pool::remote(exchange_unslotted(cluster, call, max, stream)).await
+}
+
+async fn exchange_unslotted(cluster: &Cluster, call: &Call<'_>, max: usize, stream: bool) -> EsResult<Answer> {
     let egress = crate::egress::Egress::of_cluster(cluster, ALLOW_PRIVATE);
     let invalid = || EsError::status(400, format!("Invalid host [{}], please check that the URL is correct.", redact(&call.url)));
     let url = reqwest::Url::parse(&call.url).map_err(|_| invalid())?;

@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 const TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\n";
 
-/// Plans one check, `test`. A run fails when the tree's `status` file says `fail`, sleeps for the
+/// Plans one check, `test`, plus `lint` (as below) and as many `wide-<n>` as the tree's `wide` file
+/// says (each passing at once; roll.toml declares at most 32, the runner plans what it plans). A
+/// `test` run fails when the tree's `status` file says `fail`, sleeps for the
 /// milliseconds in `delay`, and records which change it ran for and the tree's `n` (and, in
 /// `untrusted`, the `n` of trees it was told aren't the repo's own).
 #[derive(Default)]
@@ -43,10 +45,13 @@ impl Runner for FakeRunner {
             return Ok(vec![Check { name: "roll.toml".into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary, started_at: None, finished_at: None, decision: None, diagnosis: None }]);
         }
         let queued = |name: &str| Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+        let toml = read(tree, "roll.toml").await;
         let mut plan = vec![queued("test")];
-        if read(tree, "roll.toml").await.contains("[checks.lint]") {
+        if toml.contains("[checks.lint]") {
             plan.push(queued("lint"));
         }
+        let wide = read(tree, "wide").await.parse::<usize>().unwrap_or(0);
+        plan.extend((0..wide).map(|i| queued(&format!("wide-{i:03}"))));
         Ok(plan)
     }
 
@@ -59,6 +64,9 @@ impl Runner for FakeRunner {
             if !read(tree, "lint-broken").await.is_empty() {
                 anyhow::bail!("couldn't pull lint's image");
             }
+            return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
+        }
+        if check.name.starts_with("wide-") {
             return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
         }
         // The registry says the check's image doesn't exist: the runner reports `Spec` about it.
@@ -288,19 +296,24 @@ async fn post_merge_opens_one_broken_main_item_and_closes_it_on_green() {
 
 /// roll CI's verdict on a landed head, which roll apps' `wait_for_ci` deploys on
 /// (docs/apps/README.md, "Wait for CI"): pending until its post-merge run decides it, then failed
-/// or passed. Asked by the head's git commit, as roll apps asks.
+/// or passed. Asked by the head's git commit, as roll apps asks. A landing whose run a newer one
+/// replaced (it landed while a run was going) is covered by the checked head that contains it,
+/// which is what then deploys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     use code_control::ci::Landed;
     let a = app(true, TOML).await;
     a.code.set_runner(a.runner.clone());
     until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
-    let verdict = |a: &App| {
+    let head = |a: &App| {
         let cs = a.code.head(&a.repo).unwrap().unwrap();
-        let sha = a.code.store.derive_git(&a.repo.id, &cs).unwrap().0.to_string();
+        a.code.store.derive_git(&a.repo.id, &cs).unwrap().0.to_string()
+    };
+    let of = |a: &App, sha: String| {
         let (code, repo) = (a.code.clone(), a.repo.clone());
         async move { code.landed_ci(&repo, &sha).await.unwrap() }
     };
+    let verdict = |a: &App| of(a, head(a));
     a.land(json!({ "status": { "content": "fail" }, "delay": { "content": "800" }, "n": { "content": "1" } })).await;
     assert_eq!(verdict(&a).await, Landed::Pending, "its run hasn't decided it yet");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -316,6 +329,56 @@ async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(verdict(&a).await, Landed::Passed);
+
+    // Three landings while a run goes: the second replaces the first in the run's queue, so the
+    // first never gets a run of its own, and the head checked after it, which contains it,
+    // decides it. (Had that head failed, the bisect back to the last green head would run it.)
+    let planned = *a.runner.plans.lock();
+    a.land(json!({ "delay": { "content": "1500" }, "n": { "content": "3" } })).await;
+    until("the slow run to start", 10, || (*a.runner.plans.lock() > planned).then_some(())).await;
+    a.land(json!({ "delay": { "content": "0" }, "n": { "content": "4" } })).await;
+    let skipped = head(&a);
+    a.land(json!({ "n": { "content": "5" } })).await;
+    let covering = head(&a);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while of(&a, skipped.clone()).await == Landed::Pending {
+        assert!(Instant::now() < deadline, "the covering head's verdict");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(of(&a, skipped.clone()).await, Landed::Covered(covering), "the head that ran the checks is what deploys");
+    assert!(!a.main_runs().contains(&"4".to_string()), "decided with no run of its own: {:?}", a.main_runs());
+
+    // A covering head is judged by all of its own records, never by the part of them inside the
+    // newest 200: the head that failed `test` has that record past the window's edge, under a
+    // newer head's 171, and its passing ones inside it. It still holds the landing, and the newer
+    // head, once it passes, is what deploys.
+    let planned = *a.runner.plans.lock();
+    a.land(json!({ "delay": { "content": "1500" }, "n": { "content": "6" } })).await;
+    until("the slow run to start", 10, || (*a.runner.plans.lock() > planned).then_some(())).await;
+    a.land(json!({ "delay": { "content": "0" }, "n": { "content": "7" } })).await;
+    let skipped = head(&a);
+    a.land(json!({ "status": { "content": "fail" }, "wide": { "content": "50" }, "n": { "content": "8" } })).await;
+    let failed = head(&a);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while of(&a, failed.clone()).await == Landed::Pending {
+        assert!(Instant::now() < deadline, "the failing head's verdict");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(of(&a, failed).await, Landed::Failed("test".into()));
+    assert!(matches!(of(&a, skipped.clone()).await, Landed::Held(_)), "held by the head that failed");
+    a.land(json!({ "status": { "content": "pass" }, "wide": { "content": "170" }, "n": { "content": "9" } })).await;
+    let covering = head(&a);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match of(&a, skipped.clone()).await {
+            Landed::Covered(by) => {
+                assert_eq!(by, covering, "the failed head's passing records alone never cover it");
+                break;
+            }
+            other => assert!(Instant::now() < deadline, "the newer head's verdict: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -354,7 +417,7 @@ async fn previews_follow_their_change() {
     let c2 = a.change(json!({ "x2": { "content": "1" } })).await;
     until("a second preview", 10, || (previews.created.lock().len() == 2).then_some(())).await;
     until("the preview on the change", 10, || a.get(&c2.id).preview).await;
-    a.code.close_change(&a.get(&c2.id)).unwrap();
+    a.code.close_change(&a.get(&c2.id), None).unwrap();
     until("the second preview to go", 10, || (previews.deleted.lock().len() == 2).then_some(())).await;
     a.land(json!({ "roll.toml": { "content": format!("{toml}auto = false\n") } })).await;
     let c3 = a.change(json!({ "x3": { "content": "1" } })).await;

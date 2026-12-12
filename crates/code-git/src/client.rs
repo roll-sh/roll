@@ -43,6 +43,26 @@ pub struct PushReport {
     pub messages: Vec<String>,
 }
 
+/// A response body over the bound the request allowed.
+#[derive(Debug, thiserror::Error)]
+#[error("response larger than {0} bytes")]
+pub struct ResponseTooLarge(pub u64);
+
+/// Whether a fetch failed only because what it brought was over [`Limits`] (the pack, its
+/// unpacked total, or the memory budget), so asking for less could succeed.
+pub fn too_large(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<ResponseTooLarge>().is_some()
+            || matches!(c.downcast_ref::<pktline::DemuxError>(), Some(pktline::DemuxError::TooLarge(_)))
+            || matches!(c.downcast_ref::<pack::PackError>(), Some(pack::PackError::PackTooLarge(_) | pack::PackError::UnpackedTooLarge(_) | pack::PackError::Memory(_)))
+    })
+}
+
+/// Whether the server's `fetch` takes `feature` (`shallow`, `filter`).
+pub(crate) fn fetch_supports(caps: &[String], feature: &str) -> bool {
+    caps.iter().find_map(|c| c.strip_prefix("fetch=")).unwrap_or("").split(' ').any(|c| c == feature)
+}
+
 impl PushReport {
     /// Every ref was accepted.
     pub fn ok(&self) -> bool {
@@ -86,7 +106,9 @@ impl Client {
         let mut resp = resp;
         let mut out = BytesMut::new();
         while let Some(chunk) = resp.chunk().await? {
-            ensure!((out.len() + chunk.len()) as u64 <= max, "response larger than {max} bytes");
+            if (out.len() + chunk.len()) as u64 > max {
+                return Err(ResponseTooLarge(max).into());
+            }
             out.extend_from_slice(&chunk);
         }
         Ok(out.freeze())
@@ -149,16 +171,11 @@ impl Client {
         parse_ls_refs(&body)
     }
 
-    /// Fetches objects (all branch and tag tips if `args.wants` is empty).
+    /// Fetches objects (all branch and tag tips if `args.wants` is empty) in one pack, bounded
+    /// by [`Limits`]. A whole history goes through [`Client::history`] instead, in steps.
     pub async fn fetch(&self, url: &str, auth: Option<&Credentials>, args: &FetchArgs) -> anyhow::Result<Fetched> {
         let caps = self.v2_caps(url, auth).await?;
-        let refs = {
-            let a: Vec<String> = ["symrefs", "peel", "unborn", "ref-prefix HEAD", "ref-prefix refs/heads/", "ref-prefix refs/tags/"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            parse_ls_refs(&self.v2_command(url, auth, "ls-refs", &a, 64 << 20).await?)?
-        };
+        let refs = self.refs(url, auth).await?;
         let mut wants = args.wants.clone();
         if wants.is_empty() {
             wants = refs.refs.iter().map(|r| r.oid).collect();
@@ -170,28 +187,63 @@ impl Client {
         if wants.is_empty() {
             return Ok(Fetched { refs, ..Default::default() });
         }
-        let fetch_caps = caps.iter().find_map(|c| c.strip_prefix("fetch=")).unwrap_or("");
+        let (objects, shallow) = self.fetch_pack(url, auth, &caps, &wants, &args.haves, args.depth, args.filter).await?;
+        Ok(Fetched { refs, objects, shallow })
+    }
+
+    /// The protocol v2 capabilities `url` advertises.
+    pub(crate) async fn caps(&self, url: &str, auth: Option<&Credentials>) -> anyhow::Result<Vec<String>> {
+        self.v2_caps(url, auth).await
+    }
+
+    /// Branches, tags and `HEAD`, after [`Client::caps`].
+    pub(crate) async fn refs(&self, url: &str, auth: Option<&Credentials>) -> anyhow::Result<RefList> {
+        let a: Vec<String> = ["symrefs", "peel", "unborn", "ref-prefix HEAD", "ref-prefix refs/heads/", "ref-prefix refs/tags/"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        parse_ls_refs(&self.v2_command(url, auth, "ls-refs", &a, 64 << 20).await?)
+    }
+
+    /// One `fetch` command: the objects (deltas resolved) and the shallow list. A response or
+    /// pack over [`Limits`] fails with an error [`too_large`] recognises.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_pack(
+        &self,
+        url: &str,
+        auth: Option<&Credentials>,
+        caps: &[String],
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        depth: Option<u32>,
+        filter: Option<Filter>,
+    ) -> anyhow::Result<(Vec<Object>, Vec<ObjectId>)> {
         let mut a: Vec<String> = vec!["ofs-delta".into(), "no-progress".into()];
         a.extend(wants.iter().map(|w| format!("want {w}")));
-        a.extend(args.haves.iter().map(|h| format!("have {h}")));
-        if let Some(d) = args.depth {
-            ensure!(fetch_caps.split(' ').any(|c| c == "shallow"), "server does not support shallow fetches");
+        a.extend(haves.iter().map(|h| format!("have {h}")));
+        if let Some(d) = depth {
+            ensure!(fetch_supports(caps, "shallow"), "server does not support shallow fetches");
             a.push(format!("deepen {d}"));
         }
-        if let Some(f) = args.filter {
-            ensure!(fetch_caps.split(' ').any(|c| c == "filter"), "server does not support filters");
+        if let Some(f) = filter {
+            ensure!(fetch_supports(caps, "filter"), "server does not support filters");
             a.push(format!("filter {}", f.spec()));
         }
         a.push("done".into());
         let body = self.v2_command(url, auth, "fetch", &a, self.limits.max_pack_bytes + (16 << 20)).await?;
         let (pack, shallow) = parse_fetch_response(&body, self.limits.max_pack_bytes)?;
+        drop(body);
         let limits = self.limits;
         let objects = if pack.is_empty() {
             Vec::new()
         } else {
             tokio::task::spawn_blocking(move || pack::read(&pack, &limits)).await?.context("reading fetched pack")?
         };
-        Ok(Fetched { refs, objects, shallow })
+        Ok((objects, shallow))
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Pushes ref updates with the objects they need. `objects` may be empty for deletes or

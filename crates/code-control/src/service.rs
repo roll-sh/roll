@@ -954,6 +954,7 @@ impl Code {
                 branch,
                 trusted,
                 draft,
+                opened_by: crate::inbox::person(self, caller)?.as_deref(),
             },
         )?;
         if let Some(mut wi) = work
@@ -1068,14 +1069,15 @@ impl Code {
         Ok(c)
     }
 
-    pub fn close_change(&self, c: &Change) -> Result<Change> {
+    /// `by`: the person closing it, if one is (an API call, a deleted branch's pusher).
+    pub fn close_change(&self, c: &Change, by: Option<&str>) -> Result<Change> {
         if c.state == ChangeState::Landed {
             return Err(Error::Conflict(format!("change {} already landed", c.number)));
         }
         if let Some(r) = self.db.repo_by_id(&c.repo_id)? {
             self.queued_change_moved(&r, c, false)?;
         }
-        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None)?;
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
@@ -1144,7 +1146,7 @@ impl Code {
         match self.land(r, None, head, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
-                self.mark_landed(c, &l)?;
+                self.mark_landed(c, &l, crate::inbox::person(self, caller)?.as_deref())?;
                 Ok(landed_json(&l))
             }
             Ok(LandOutcome::Conflict(k)) => {
@@ -1163,13 +1165,13 @@ impl Code {
         }
     }
 
-    pub(crate) fn mark_landed(&self, c: &Change, l: &Landed) -> Result<()> {
-        self.mark_landed_as(c, &cs_id(&l.changeset))
+    pub(crate) fn mark_landed(&self, c: &Change, l: &Landed, by: Option<&str>) -> Result<()> {
+        self.mark_landed_as(c, &cs_id(&l.changeset), by)
     }
 
     /// The change landed as changeset `landed_as`: its work item is done.
-    pub(crate) fn mark_landed_as(&self, c: &Change, landed_as: &str) -> Result<()> {
-        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Landed, Some(landed_as), None)?;
+    pub(crate) fn mark_landed_as(&self, c: &Change, landed_as: &str, by: Option<&str>) -> Result<()> {
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Landed, Some(landed_as), None, by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         if let Some(wid) = &c.work_item
@@ -1544,6 +1546,29 @@ impl Code {
             if w.state == WorkState::Open {
                 w.claimed_by = None;
             }
+        }
+        // A duplicate of another issue (its number, this repo): closes it unless a state was given
+        // (GitHub's "close as duplicate"); null takes the mark off, and reopening drops it.
+        match patch.get("duplicate_of") {
+            None => {}
+            Some(Value::Null) => w.duplicate_of = None,
+            Some(v) => {
+                let n = v.as_i64().filter(|n| *n > 0).ok_or_else(|| Error::Invalid("duplicate_of is an issue's number, or null".into()))?;
+                if n as u64 == w.number {
+                    return Err(Error::Invalid("an issue isn't a duplicate of itself".into()));
+                }
+                if self.db.work_by_number(&w.repo_id, n as u64)?.is_none() {
+                    return Err(Error::Invalid(format!("there's no issue #{n} in this repo")));
+                }
+                w.duplicate_of = Some(n);
+                if patch.get("state").is_none() {
+                    w.state = WorkState::Closed;
+                    w.lease_until = None;
+                }
+            }
+        }
+        if w.state == WorkState::Open && patch.get("duplicate_of").is_none() {
+            w.duplicate_of = None;
         }
         self.db.update_work(&w)?;
         let w = self.work_or_404(&w.id)?;

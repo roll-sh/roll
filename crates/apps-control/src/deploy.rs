@@ -120,7 +120,13 @@ impl Apps {
             }
         }
         let (sid, e) = (service.to_string(), env.to_string());
-        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e).ok()))).await?;
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment_if(&sid, &e)?))).await?;
+        crate::mcp_env::check_env(&svc.name, env)?;
+        // What runs in it is the gateway's upload ([`crate::mcp_env::guard`]), never a hook's,
+        // a push's or a watch's.
+        if env == crate::mcp_env::ENV && by.trigger != Trigger::Upload {
+            return Err(Error::Forbidden(format!("a deploy into the {env} environment is an upload of roll's MCP gateway")));
+        }
         let row = match row {
             Some(r) => r,
             // Deploying into an environment makes it; never a `pv-` one, which is roll previews' own
@@ -333,6 +339,7 @@ impl Apps {
     /// service's current settings (Railway's promotion: staging's tested image to production).
     pub async fn promote(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_mcp_env(service, env).await?;
         self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -518,6 +525,20 @@ impl Apps {
     /// counted toward what's kept, pruned a day after its URL was last visited; nothing switches
     /// and no one is told to put it live.
     pub async fn rollback_view(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, variables: std::collections::BTreeMap<String, String>) -> Result<Deployment> {
+        let d = self.view_deployment(service, env, dep, actor, &variables).await?;
+        let (sid, e) = (service.to_string(), env.to_string());
+        let made = self.db(move |s| s.create_deployment(&sid, &e, d, "", None)).await?;
+        // Kept before it runs, so its first instance has them.
+        let (did, v) = (made.id.clone(), variables);
+        self.db(move |s| s.set_deploy_overrides(&did, &v)).await?;
+        self.kick(service, env);
+        self.deployment(service, env, &made.id).await
+    }
+
+    /// What a view of `dep` with `variables` of its own deploys ([`Apps::rollback_view`], a named
+    /// view's too): `dep`'s image and settings again, refused unless it's a web service's
+    /// without a volume and every name is one of the environment's.
+    pub(crate) async fn view_deployment(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, variables: &std::collections::BTreeMap<String, String>) -> Result<NewDeployment> {
         self.refuse_capped(service)?;
         self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
@@ -542,7 +563,7 @@ impl Apps {
         if let Some((k, _)) = variables.iter().find(|(_, v)| v.len() > 64 << 10 || v.contains('\0')) {
             return Err(Error::BadRequest(format!("{k}'s value is at most 64 KiB, without NUL")));
         }
-        let d = NewDeployment {
+        Ok(NewDeployment {
             trigger: Trigger::Rollback,
             revision: old.revision.clone(),
             git: Some(GitOf::From(old.id.clone())),
@@ -556,14 +577,7 @@ impl Apps {
             actor,
             no_traffic: true,
             no_cache: false,
-        };
-        let (sid, e) = (service.to_string(), env.to_string());
-        let made = self.db(move |s| s.create_deployment(&sid, &e, d, "", None)).await?;
-        // Kept before it runs, so its first instance has them.
-        let (did, v) = (made.id.clone(), variables);
-        self.db(move |s| s.set_deploy_overrides(&did, &v)).await?;
-        self.kick(service, env);
-        self.deployment(service, env, &made.id).await
+        })
     }
 
     /// A person deployed (a deploy, a redeploy, a promotion): a hold after a rollback is lifted
@@ -1624,6 +1638,8 @@ impl Apps {
             None => live.set_share(100),
         }
         let (sid, e, from, to, vh, snap) = (svc.id.clone(), env.name.clone(), env.active.clone(), d.id.clone(), vars_hash.clone(), snapshot.clone());
+        // A preview's first deployment: its seed's record goes with the switch.
+        let seed = (crate::preview_seed::seeds(&env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
         let switched: anyhow::Result<()> = async {
             // Epochs only grow on a backend that outlives the process; the in-memory one starts
             // again at 1, and a fence kept in the store would then refuse every later switch.
@@ -1635,7 +1651,7 @@ impl Apps {
             };
             let ready = (!made.is_empty()).then_some(took.as_millis() as i64);
             let ok = self
-                .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap) }))
+                .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap), seed: seed.as_deref() }))
                 .await?;
             anyhow::ensure!(ok, "another deploy switched this environment meanwhile");
             // Its tree's edge settings are the environment's gate's now.
@@ -1679,6 +1695,12 @@ impl Apps {
         if matches!(svc.template.as_deref(), Some("mongodb" | "rabbitmq")) {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
             tokio::spawn(async move { this.template_app_user(&sid, &e).await });
+        }
+        // A preview's seed, now that a deployment serves: due after its first, or after a data
+        // reset ([`crate::preview_seed`]); the run claims it only while it's due.
+        if crate::preview_seed::seeds(&env) {
+            let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
+            tokio::spawn(async move { this.preview_seed(&sid, &e).await });
         }
         Ok(())
     }
@@ -2555,6 +2577,14 @@ impl Apps {
                 }
             }
         }
+        // A named view (a flows run on copies of a preview's data) is shut in whatever the
+        // environment's egress: `roll` with no host listed, and no preview key to call the
+        // preview's own services with, so what it writes stays in its copies.
+        let did = dep.id.clone();
+        let view = self.db(move |s| s.view_of(&did)).await?.is_some();
+        if view {
+            vars.retain(|(k, _)| k != crate::views::PREVIEW_KEY);
+        }
         if run.kind != RunType::Web {
             vars.retain(|(k, _)| k != "PORT");
         }
@@ -2573,14 +2603,14 @@ impl Apps {
         // With `egress` `roll`: a network with no route out, and the listed hosts through its
         // proxy (the variables every HTTP client reads; the app's own win). Nothing outside roll
         // is reached any other way, so a runtime that can't close it never runs it open.
-        let closed = env.egress.closed();
+        let closed = view || env.egress.closed();
         if closed && !self.deps.runtime.closes_egress() {
             return Err(Error::Conflict("its egress is \"roll\", and this node's runtime can't close an environment's network".into()));
         }
         let network = if closed { closed_network_name(&svc.project, &env.name) } else { network_name(&svc.project, &env.name) };
         self.deps.runtime.ensure_network(&network, &svc.id, closed).await.map_err(|e| Error::Internal(e.to_string()))?;
         let mut intercept_hosts = Vec::new();
-        if closed && !env.egress.hosts.is_empty() {
+        if closed && !view && !env.egress.hosts.is_empty() {
             let proxy = self.deps.runtime.egress_proxy(&network, &svc.id, &env.egress.hosts).await.map_err(|e| Error::Internal(e.to_string()))?;
             let sid = svc.project.clone();
             let names: Vec<String> = self.db(move |s| s.services(Some(&sid))).await?.into_iter().map(|s| s.name).collect();
@@ -2881,6 +2911,8 @@ impl Apps {
                 }
             }
         }
+        // A preview's seed a restart or the last owner left: due ones run, started ones end.
+        self.settle_preview_seeds(service).await;
         // Its environments that follow the project's secrets: watched here now.
         self.watch_secrets_of(service).await;
     }
@@ -3390,6 +3422,23 @@ impl Apps {
                 let this = self.clone();
                 tokio::spawn(async move { this.cut_offs_pass().await });
             }
+            // A rotated deployment key: what only the previous one opens, sealed again with the
+            // current one, a few pages a minute on whichever nodes run (`reseal.rs`).
+            if n.is_multiple_of(60) && self.store.sealer_rotating() {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    for _ in 0..8 {
+                        match this.db(|s| s.reseal_page()).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "apps: resealing under the current deployment key");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
             if n.is_multiple_of(60) {
                 self.sweep_uploads().await;
                 for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
@@ -3459,7 +3508,6 @@ impl Apps {
                 let _ = self.db(move |s| s.prune_deploy_keys(day_ago)).await;
                 let week_ago = code_sql::now_ms() - 7 * 24 * 3_600_000;
                 let _ = self.db(move |s| s.prune_events(week_ago)).await;
-                self.prune_cut_offs().await;
             }
         }
     }
@@ -3572,12 +3620,13 @@ impl Apps {
         if ephemeral { crate::config::preview_defaults(run, file.as_ref()).0 } else { run }
     }
 
-    /// What a commit's checks say: roll code's for a repo service, GitHub's (through roll's
-    /// GitHub App) for a Git URL service connected to it. Anything else has none to read.
-    pub(crate) async fn ci_of(self: &Arc<Self>, svc: &ServiceRow, sha: &str) -> anyhow::Result<crate::integrations::Ci> {
+    /// What a commit's checks say for an environment following `branch`: roll code's for a repo
+    /// service ([`repo_ci`]), GitHub's (through roll's GitHub App) for a Git URL service connected
+    /// to it. Anything else has none to read.
+    pub(crate) async fn ci_of(self: &Arc<Self>, svc: &ServiceRow, branch: Option<&str>, sha: &str) -> anyhow::Result<crate::integrations::Ci> {
         match &svc.source {
             Source::Repo { repo, .. } => match self.deps.sources.clone() {
-                Some(sources) => sources.ci(repo, sha).await,
+                Some(sources) => Ok(repo_ci(&*sources, repo, branch, sha).await?.0),
                 None => anyhow::bail!("roll code isn't on this node"),
             },
             Source::Git { url, .. } => {
@@ -3624,23 +3673,49 @@ impl Apps {
             let git = matches!(svc.source, Source::Git { .. });
             let log = self.logs.sink(format!("env:{}/{}", w.service, w.env), Stream::System);
             let sha = &w.sha[..w.sha.len().min(12)];
-            let done = match self.ci_of(&svc, &w.sha).await {
+            // The branch it follows says whose checks decide (gone: so is the wait).
+            let (sid, e) = (w.service.clone(), w.env.clone());
+            let branch = match self.db(move |s| s.environment(&sid, &e)).await {
+                Ok(row) => row.branch,
+                Err(Error::NotFound(_)) => {
+                    let (sid, e, l) = (w.service.clone(), w.env.clone(), w.landing);
+                    let _ = self.db(move |s| s.end_ci_wait(&sid, &e, l)).await;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let ci = self.ci_of(&svc, branch.as_deref(), &w.sha).await;
+            let done = match ci {
                 // GitHub's checks may not have started when the push came: a minute for them to.
                 Ok(crate::integrations::Ci::None) if git && now - since < 60_000 => false,
                 Ok(crate::integrations::Ci::Pending) if now - since > 3_600_000 => {
                     log.line(format!("push {sha} not deployed: its checks didn't finish within an hour"));
                     true
                 }
-                Ok(crate::integrations::Ci::Pending) | Err(_) => false,
+                Ok(crate::integrations::Ci::Held(why)) if now - since > 3_600_000 => {
+                    log.line(format!("push {sha} not deployed: {why}, and no later head passed within an hour"));
+                    true
+                }
+                Ok(crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_)) | Err(_) => false,
                 Ok(crate::integrations::Ci::Failed(which)) => {
                     log.line(format!("push {sha} not deployed: its check {which} failed"));
                     true
                 }
-                Ok(_) if self.refuse_paused(&w.service, &w.env).await.is_err() => {
+                Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed | crate::integrations::Ci::PassedAt(_)) if self.refuse_paused(&w.service, &w.env).await.is_err() => {
                     log.line(format!("push {sha} not deployed: its checks passed while the environment is paused"));
                     true
                 }
-                Ok(_) => {
+                Ok(ci @ (crate::integrations::Ci::None | crate::integrations::Ci::Passed | crate::integrations::Ci::PassedAt(_))) => {
+                    // Checked only as part of a later head that contains it: that head goes out,
+                    // the tree that ran the checks (nothing this service watches changed since, or
+                    // the wait would have moved to that push).
+                    let revision = match ci {
+                        crate::integrations::Ci::PassedAt(head) => {
+                            log.line(format!("push {sha} had no checks of its own: {} contains it and passed, so that commit deploys", &head[..head.len().min(12)]));
+                            head
+                        }
+                        _ => w.sha.clone(),
+                    };
                     let hold = self.hold_for(&w.service, &w.env).await;
                     if let Held::Skip(_, why) = &hold {
                         log.line(format!("push {sha} not deployed: its checks passed, and {why}"));
@@ -3649,7 +3724,7 @@ impl Apps {
                         continue;
                     }
                     log.line(format!("push {sha}'s checks passed: {}", if matches!(hold, Held::Ready) { "built and held for a person to put live" } else { "deploying" }));
-                    let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
+                    let body = hold.body(serde_json::json!({ "revision": revision, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
                     match self.deploy_as(&w.service, &w.env, body, by, None, Some(&key), !git).await {
@@ -3779,18 +3854,28 @@ impl Apps {
                 if e.wait_for_ci {
                     let Source::Repo { repo, .. } = &svc.source else { continue };
                     let sources = self.deps.sources.clone().ok_or_else(|| Error::Internal("roll code isn't on this node".into()))?;
-                    match sources.ci(repo, &l.revision.sha).await {
-                        Ok(crate::integrations::Ci::Pending) => {
+                    let log = self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System);
+                    let sha = &l.revision.sha[..l.revision.sha.len().min(12)];
+                    match repo_ci(&*sources, repo, e.branch.as_deref(), &l.revision.sha).await {
+                        // (Checked only as part of a later head: the wait's pass deploys that head.)
+                        Ok((crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_) | crate::integrations::Ci::PassedAt(_), outside)) => {
                             let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone(), pusher: None };
                             self.db(move |s| s.wait_for_ci(&w)).await?;
-                            self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} waits for its checks", &l.revision.sha[..l.revision.sha.len().min(12)]));
+                            log.line(match outside {
+                                Some(default) => format!("push {sha} waits for its commit statuses (roll CI checks only {default}'s landings: outside statuses decide here)"),
+                                None => format!("push {sha} waits for its checks"),
+                            });
                             continue;
                         }
-                        Ok(crate::integrations::Ci::Failed(which)) => {
-                            self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} not deployed: its check {which} failed", &l.revision.sha[..l.revision.sha.len().min(12)]));
+                        Ok((crate::integrations::Ci::Failed(which), _)) => {
+                            log.line(format!("push {sha} not deployed: its check {which} failed"));
                             continue;
                         }
-                        Ok(_) => {}
+                        Ok((crate::integrations::Ci::None | crate::integrations::Ci::Passed, outside)) => {
+                            if let Some(default) = outside {
+                                log.line(format!("push {sha}'s commit statuses pass or there are none (roll CI checks only {default}'s landings: outside statuses decide here)"));
+                            }
+                        }
                         Err(err) => {
                             failed.get_or_insert(Error::Internal(format!("reading {}'s checks: {err}", l.revision.sha)));
                             continue;
@@ -4508,6 +4593,20 @@ impl Held {
         }
         body
     }
+}
+
+/// What a landing's checks say for an environment following `branch` (none: the default), and
+/// the default branch when only the outside commit statuses decided. roll CI's post-merge run
+/// checks only the default branch's landings, so on another branch it has nothing to say: a
+/// landing there is decided by outside CI alone (none at all: it deploys at once).
+pub(crate) async fn repo_ci(sources: &dyn crate::integrations::Sources, repo: &str, branch: Option<&str>, sha: &str) -> anyhow::Result<(crate::integrations::Ci, Option<String>)> {
+    if let Some(b) = branch {
+        let default = sources.default_branch(repo).await?;
+        if default != b {
+            return Ok((sources.statuses(repo, sha).await?, Some(default)));
+        }
+    }
+    Ok((sources.ci(repo, sha).await?, None))
 }
 
 #[cfg(test)]

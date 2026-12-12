@@ -124,6 +124,7 @@ DELETE /v1/code/changes/{id}/preview
 POST /v1/code/changes/{id}/preview
 GET /v1/code/changes/{id}/review-requests
 POST /v1/code/changes/{id}/review-requests
+POST /v1/code/changes/{id}/suggestions/apply
 GET /v1/code/changes/{id}/review-status
 GET /v1/code/changes/{id}/reviews
 POST /v1/code/changes/{id}/reviews
@@ -339,3 +340,13 @@ GET /v1/code/work/{id}/comments
 POST /v1/code/work/{id}/comments
 DELETE /v1/code/work/{id}/comments/{cid}
 PATCH /v1/code/work/{id}/comments/{cid}
+GET /v1/code/changes/{id}/reactions
+PUT /v1/code/changes/{id}/reactions/{emoji}
+DELETE /v1/code/changes/{id}/reactions/{emoji}
+PUT /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}
+DELETE /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}
+GET /v1/code/work/{id}/reactions
+PUT /v1/code/work/{id}/reactions/{emoji}
+DELETE /v1/code/work/{id}/reactions/{emoji}
+PUT /v1/code/work/{id}/comments/{cid}/reactions/{emoji}
+DELETE /v1/code/work/{id}/comments/{cid}/reactions/{emoji}
