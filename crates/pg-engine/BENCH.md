@@ -5176,6 +5176,24 @@ No regression. Both n118 runs lie below origin's (a transaction -2.1% on the mea
 1.3-2.0% apart), and `commit_grouped`'s ranges overlap. This candidate is a soundness change: it changes
 how base.rs reaches nodes, not what the commit path does, so no win is claimed for it.
 
+## A partial index's implied quals left out: the plain dist pair (2026-12-12, agent 352)
+
+HANDOFF "A partial index's implied quals are left out at execution" has what changed. Plain dist builds
+(`tools/dist.sh`): **b120** = origin `2096d744dc`, **n120** = cand/a352-27's code (`c123310527`). Lane A, B / N / N / B,
+`~/.cache/a352/imp.sh`: a fresh server, p (200,000 rows; a = g % 1000, b = g % 300), `p_a ON p (a) WHERE b < 10`,
+`p_id ON p (id)`, o (20,000 rows of k = g % 1000); VACUUM ANALYZE. No parallel workers. User instructions an
+execution, the server's cgroup:
+
+| cell | b120 | n120 | |
+|---|---:|---:|---:|
+| nl: `SELECT count(*) FROM o JOIN p ON p.a = o.k WHERE p.b < 10`, nested loop, no Memoize (20,000 rescans of p_a's Index Only Scan) | 1,372.1 M / 1,372.6 M | 681.6 M / 681.3 M | -50.3% |
+| pt: `SELECT count(*) FROM p WHERE a = :x AND b < 10` (20,000) | 102,334 / 102,596 | 83,874 / 82,425 | -19.3% |
+| pp: `SELECT c FROM p WHERE id = :x`, the control (20,000) | 49,166 / 52,428 | 52,420 / 51,711 | level |
+
+The plans are the same on both arms. On b120 the index-only scan's filter `b < 10` reads b, which p_a doesn't
+hold, so each row was fetched. On n120 the filter is empty, and the rows come from the entries. The nl cell's
+n120 figure includes `pred_reduced`'s copy of the plan at every rescan.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

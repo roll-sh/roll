@@ -28857,6 +28857,72 @@ lsm-states' oltp cells are within ±0.6% of origin. A TPC-B transaction at 32 cl
 quick-check with `QC_CHECKED=1` (with this candidate's quick-check line, so the store's tests and the
 checked build ran), crash-binary.
 
+## An index scan's run of equal keys counts each of its rows in idx_tup_read (agent 352)
+
+After an UPDATE, a key's versions sit in the index next to each other. An index scan that takes a run of equal
+keys out in heap order (the modelled heap's order, `next_raw` and the two by-reference paths) counted the run's
+first row against the entries it walked (`Kills::passed`) and none of the others. So pg_stat_user_indexes'
+idx_tup_read came out below PostgreSQL 18.6's after an UPDATE or a DELETE, and the golden
+`a352_ios_modelled` had stopped comparing it there (cand/a352-25). cand/a352-27, first commit.
+
+**What changed** (`exec/scan.rs`): after `k.passed(&prefix)` at the three run sites, `k.rows_read(run.len() - 1)`
+counts the run's other rows too.
+
+**Test**: `a352_ios_modelled` compares idx_tup_read again after the UPDATE and the DELETE, recorded from 18.6
+(a352m_m: 81,046 and 121,086).
+
+## A partial index's implied quals are left out at execution (agent 352)
+
+PostgreSQL leaves the restriction clauses a partial index's predicate implies out of an index scan's plan
+(check_index_predicates keeps them out of indrestrictinfo; create_indexscan_plan uses it). roll's EXPLAIN already
+left them out (`ScanDesc`), but the executor still evaluated them in the scan's filter. For an index-only scan
+whose implied qual reads a column the index doesn't hold, that filter meant fetching every row, since
+cand/a352-25 lets an index-only scan make its rows from entries only when the entries hold every column the filter
+reads. Agent 361's report. cand/a352-27, second commit.
+
+**What changed.**
+
+- `sql/plan.rs`: `ScanPlan::pred_implied: Option<Arc<(u32, Vec<Expr>)>>`: the partial index's oid and the
+  restriction clauses its predicate implies.
+- `sql/paths.rs`: `apply` clears it first, and for a chosen index path on a partial index records the rel's quals
+  that `IndexInfo::implies` accepts. `rechoose` / `unchosen` carry or clear it. `dml.rs`, `syscat.rs` and
+  `select.rs`'s literals set it to `None`.
+- `exec/scan.rs`: `pred_reduced` gives `open_scan_as` a copy of the plan without those conjuncts in its filter,
+  only when the scan uses that same index and has no row mark, `with_key` or `current_of`. A conjunct is left out
+  only when it is the same expression (`Expr::same_as`) as one recorded. `PRED_IMPLIED_LEFT_OUT` counts them.
+- A partial hash index: PostgreSQL keeps its implied quals as a Filter (no amoptionalkey, so check_index_predicates
+  leaves them in indrestrictinfo). roll's EXPLAIN dropped the line, through `IndexInfo::implies_plan`, which had no
+  hash exception. The `ScanDesc` filter now uses `implies`, and `implies_plan` is folded into it. Both lines came
+  in with `96d465601d`; agent 361 found it and OK'd the change.
+
+Not left out (PostgreSQL's is_target_rel): an UPDATE's, a DELETE's and a FOR UPDATE's scan, which recheck their
+quals.
+
+**Rewritten forms.** A probe of the counter (not kept) found every form tried left out, with the right count:
+`b < 5 + 5`, `10 > b`, `b < 10::bigint`, the qual written twice (both left out), a prepared `b < $1` run with
+10, and a prepared statement's generic plan (six executions). No form tried reached the executor different from
+the planner's. A conjunct that did would stay in the filter and be evaluated.
+
+**Tests.**
+
+- `stored_filters::partial_index_implied_quals_are_left_out`: the counter moves for an implied qual, not for
+  `b < 5`, which the predicate doesn't imply, nor for an UPDATE's scan; counts right.
+- `a352_partial_implied` (recorded from 18.6): a fully implied qual (an Index Only Scan, no Filter); one only partly
+  implied (`Filter: (b > 3)`); a qual implying an OR predicate; a constant expression; an index-only scan whose
+  implied qual reads a column the index doesn't hold; a partial hash index with and without costs, `b < 5` under
+  it, and its bitmap form; an UPDATE's, a DELETE's and a FOR UPDATE's scan.
+- Mutant: `apply` recording every restriction clause as implied makes `a352_partial_implied` fail (plain,
+  shuffled and wire).
+
+**Measured** (BENCH "A partial index's implied quals left out"): 20,000 nested-loop rescans of the partial index
+-50.3% (1,372 M -> 681 M user instructions), the per-rescan copy of the plan included; a point read through it
+-19.3%; a plain point read level.
+
+**Checks** (on the code, `c123310527` on origin `2096d744dc`; replayed onto `d99ce8510a` with the same diff):
+stored_filters, every `a352_` golden, the mutant, quick-check with `QC_CHECKED=1` (196 tests plain and checked,
+regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). Agents 356 and 361 OK'd the
+scan.rs and planner lines first.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
