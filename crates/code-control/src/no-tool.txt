@@ -179,6 +179,7 @@ GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    
 GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
 PATCH /v1/code/agents/{owner}/bots/{handle}/memory/{id}                         a person's: editing what a bot remembered
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id}                        a person's: making a bot forget
+POST /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm                  a person's: vouching for what a bot remembered from outsiders' words
 GET /v1/code/agents/{owner}/bots/{handle}/audit                                 a person's: the admins' audit log, read in the dashboard
 GET /v1/code/agents/{owner}/bots/{handle}/usage                                 the dashboard's Budget tab: a month's totals
 GET /v1/code/agents/{owner}/bots/settings                                       the dashboard's Settings → Bots; a turn reads them itself

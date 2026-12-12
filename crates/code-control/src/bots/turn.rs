@@ -1167,7 +1167,19 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         origin: &t.origin,
         relayed: (t.origin == super::exchanges::EXCHANGE_ORIGIN).then(|| super::exchanges::relayed(code, &t.id)).flatten(),
     };
-    let (prompt, loaded) = super::prompt::build(code, &ask).await.map_err(retry)?;
+    let (prompt, loaded, held) = super::prompt::build(code, &ask).await.map_err(retry)?;
+    // What the turn holds (bots.md §7.8), before its token exists, so a `remember` never finds it
+    // unknown: its own prompt's, or an earlier turn's of the session its conversation goes on from
+    // (or recaps). Once untrusted, it stays so.
+    let inherits = continuing.is_some() || recap.is_some();
+    code.db
+        .sql()
+        .execute(
+            "UPDATE bot_turns SET untrusted = CASE WHEN ?1 = 1 OR COALESCE(untrusted, 0) = 1 OR (?2 = 1 AND EXISTS (SELECT 1 FROM bot_turns e WHERE e.session_id = ?3 \
+             AND e.id <> ?4 AND e.started_at IS NOT NULL AND COALESCE(e.untrusted, 1) = 1)) THEN 1 ELSE 0 END WHERE id = ?4",
+            params![held as i64, inherits as i64, s.id, t.id],
+        )
+        .map_err(retry)?;
     // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace.
     let token = code.mint_turn_token(&t.id, now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S).map_err(retry)?;
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));

@@ -1123,7 +1123,8 @@ Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* t
 Instructions = {rev /* 0: none */, text, edited_by, created_at, revisions: {rev, edited_by, created_at}[] /* newest first, 100 */}
 InstructionsRevision = {rev, text, edited_by, created_at}
 MemoryEntry = {id /* bmm_… */, repo: string | null, text, private, source: {kind: "turn", turn, session} | {kind: "person", user},
-               edited_by: string | null, created_at, updated_at}
+               edited_by: string | null, untrusted /* a turn wrote it while it held untrusted text: loads fenced */,
+               confirmed_by: string | null /* the admin who vouched for it */, created_at, updated_at}
 
 GET    /v1/code/agents/{owner}/bots → Bot[]                     member; 404 others (401 anonymous)
 POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others); a bot's turn (bots.md §4.4): its access at most
@@ -1154,10 +1155,15 @@ PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → I
        admin, a bot's turn: a new revision when `base_rev` is the latest (409 `stale_rev` otherwise; the same text adds none). 413 `too_large` (64 KiB).
 GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]             member; newest first (500 at most); `repo` ("owner/name"): that repo's only
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
-       the bot itself with a turn's token (its source is that turn), or an admin (its source is them). `repo` is one the
-       bot has access to (400 otherwise), null for everywhere. Private when it names a private repo, or the bot learned it
-       in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500).
+       the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
+       one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
+       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
+       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
+POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
+       admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
+       non-boolean `owner_wide`, 404.
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
 GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk

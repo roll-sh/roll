@@ -722,6 +722,9 @@ impl Db {
             c.execute("UPDATE bot_turns SET origin = 'carry_on' WHERE substr(key, 1, 9) = 'carry_on:' AND origin <> 'carry_on'", ())?;
             Ok(())
         })?;
+        // A turn's memory is its repo's, and fenced until an admin confirms it (bots.md §7.8):
+        // what turns wrote before that is untrusted.
+        sql.migrate("bot_memory_turns_fenced", crate::bots::memory::fence_old_turns)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

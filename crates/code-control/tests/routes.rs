@@ -455,6 +455,7 @@ async fn bot_routes_follow_the_auth_matrix() {
         ("POST", format!("{bots}/spare/memory")),
         ("PATCH", format!("{bots}/spare/memory/bmm_nope")),
         ("DELETE", format!("{bots}/spare/memory/bmm_nope")),
+        ("POST", format!("{bots}/spare/memory/bmm_nope/confirm")),
         ("PUT", format!("{bots}/settings")),
         ("PUT", format!("{bots}/me")),
         ("POST", format!("{bots}/requests/brq_nope/answer")),
