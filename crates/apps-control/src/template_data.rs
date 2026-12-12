@@ -253,10 +253,11 @@ impl Apps {
             return Err(Error::Conflict(format!("the query ran past {} s and was stopped", TIMEOUT.as_secs())));
         };
         let stderr = String::from_utf8_lossy(&o.stderr);
-        // The client's own exit, beside `head`'s (a client cut off by `head` ends on SIGPIPE).
+        // The client's own exit, beside `head`'s. One `head` cut off ends however it ends (mysql on
+        // SIGPIPE, mongosh on its EPIPE): the rows before the cut are the answer.
         let client = stderr.lines().rev().find_map(|l| l.strip_prefix("roll-exit ")).and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(code);
         let over = o.stdout.len() > MAX_BYTES;
-        if code != 0 || !(client == 0 || (client == 141 && over)) {
+        if code != 0 || !(client == 0 || over) {
             let why: String = stderr.lines().filter(|l| !l.starts_with("roll-exit ") && !l.contains("[Warning]")).collect::<Vec<_>>().join("\n").trim().chars().take(1000).collect();
             return Err(Error::BadRequest(if why.is_empty() { format!("the query failed (exit {client})") } else { why }));
         }
