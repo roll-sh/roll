@@ -9,6 +9,7 @@ pub mod client;
 pub mod history;
 pub mod object;
 pub mod pack;
+mod pack_cache;
 pub mod pktline;
 pub mod server;
 pub mod walk;

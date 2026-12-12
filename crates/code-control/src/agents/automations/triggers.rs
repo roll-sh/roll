@@ -134,6 +134,13 @@ fn code_event(kind: &str) -> EventInfo {
                 "turn": { "id": "btn_0123456789abcd", "seq": 1, "origin": "mention", "asked_by": "ada", "state": "done", "message": "@rev the retry test is flaky",
                     "report": { "status": "done", "summary": "Waited on the event instead of a timer.", "left": [] } } }),
         ),
+        // `releases::event`: published (or a draft saved), edited, deleted.
+        "release" => (
+            &["action", "release.tag", "release.prerelease"],
+            json!({ "action": "published", "release": { "id": "rel_0123456789abcd", "tag": "v1.4.0", "name": "1.4", "body": "Faster landings.", "draft": false,
+                "prerelease": false, "latest": true, "author": { "name": "ada", "display_name": "Ada" }, "changeset": "cs_0123456789abcd",
+                "git": "0123456789abcdef0123456789abcdef01234567", "created_at": 1_762_000_000, "published_at": 1_762_000_000 } }),
+        ),
         "bot_request" => (
             &["action", "bot.handle", "request.kind", "request.state", "request.for_user"],
             json!({ "action": "opened",

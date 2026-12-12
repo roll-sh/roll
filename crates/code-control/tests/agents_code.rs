@@ -45,6 +45,10 @@ struct World {
 /// served on a port; a daemon whose clone directory is a temp dir, connected as machine `box`,
 /// with an echoing `codex` and a `claude` whose turns the test ends.
 async fn world() -> World {
+    world_with_git(None).await
+}
+
+async fn world_with_git(gate: Option<Arc<tokio::sync::Semaphore>>) -> World {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let git_url = format!("{url}/git");
@@ -53,7 +57,15 @@ async fn world() -> World {
         c.admin_token = Some(ADMIN.to_string());
         c.git_url = gu;
     });
-    let router = a.router.clone();
+    let router = a.router.clone().layer(axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
+        let gate = gate.clone();
+        async move {
+            if req.uri().path().starts_with("/git/") && let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+            next.run(req).await
+        }
+    }));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     a.code.agents.set_follow_every(Duration::from_millis(50));
 
@@ -214,6 +226,32 @@ impl Threads {
             self.buf.push_str(&String::from_utf8_lossy(&chunk));
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_clone_is_mirrored_before_git_responds_then_fills_in_history() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let w = world_with_git(Some(gate.clone())).await;
+    w.req("PATCH", APP, Some(json!({"land_policy":"post_merge", "required_checks":[]}))).await;
+    let (status, body) = w.req("POST", &format!("{APP}/land"), Some(json!({"message":"second", "files":{"two":{"content":"two"}}}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let started = std::time::Instant::now();
+    let id = tokio::time::timeout(Duration::from_secs(5), w.created(json!({
+        "type":"project.add", "path":"", "background":true, "clone":{"owner":"acme","repo":"app"}
+    }))).await.expect("reply while git is blocked");
+    let p = w.project(&id).await;
+    eprintln!("project visible {:?}", started.elapsed());
+    assert!(matches!(p.clone_status, Some(agent_proto::CloneStatus::Cloning { .. })));
+    assert!(!Path::new(&p.path).exists());
+    gate.add_permits(1);
+    let p = w.project_until(&id, "checkout ready", |p| p.clone_status.is_none()).await;
+    let dir = Path::new(&p.path);
+    assert_eq!(std::fs::read_to_string(dir.join("two")).unwrap(), "two");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while dir.join(".git/shallow").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    }).await.expect("history deepened");
+    assert_eq!(git(dir, dir, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert!(!std::fs::read_to_string(dir.join(".git/config")).unwrap().contains("rlg_"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
