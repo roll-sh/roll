@@ -599,6 +599,67 @@ async fn bot_routes_follow_the_auth_matrix() {
     }
 }
 
+/// What a person decides for a bot or a goal (docs/code/bots.md §4.2) takes their signed-in session
+/// or the operator's token: approving a goal's plan, answering a bot's request and undoing a bot's
+/// action refuse an agent's token, the owner's own and a scoped grant (403, the dashboard page
+/// named), and a session gets past to the route's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_bot_calls_refuse_tokens() {
+    let w = world().await;
+    let a = &w.a;
+    let sql = a.code.db.sql();
+    let acme_id = a.code.db.owner("acme").unwrap().unwrap().id;
+    let repo = a.code.find_repo("acme", "pub").unwrap();
+    let bot: String = sql.query_row("SELECT id FROM bots WHERE owner_id = ? AND handle_lower = 'bot'", [acme_id.as_str()], |r| r.get(0)).unwrap();
+    let work = w.ids["pub.work"].clone();
+    // A request on the bot's session on the issue (any writer answers it), and an action it took.
+    let p = code_sql::params![bot, work, repo.id, acme_id];
+    sql.execute("INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES ('bss_t', ?, 'work', ?, ?, ?, 1, 1)", p).unwrap();
+    let q = json!({ "title": "Which file?", "options": [{ "id": "a", "label": "a.txt" }] }).to_string();
+    sql.execute("INSERT INTO bot_requests (id, session_id, kind, payload, key, created_at) VALUES ('brq_t', 'bss_t', 'question', ?, 'k', 1)", [q.as_str()]).unwrap();
+    let p = code_sql::params![acme_id, bot, acme_id];
+    sql.execute("INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, at) VALUES ('bac_t', ?, ?, 'btn_t', 1, 'btn_t', ?, 'x.done', 'x', 'Did x', 1)", p).unwrap();
+    // Each call gets past the session check only to the route's own answer: no plan yet, an
+    // option the request hasn't, an action that can't be undone.
+    let calls = [
+        (format!("/v1/code/work/{work}/plan/approve"), json!({ "rev": 1 }), "/dashboard/bots/inbox", StatusCode::NOT_FOUND),
+        ("/v1/code/agents/acme/bots/requests/brq_t/answer".to_string(), json!({ "option": "nope" }), "/dashboard/bots/inbox", StatusCode::BAD_REQUEST),
+        ("/v1/code/agents/acme/bots/bot/actions/bac_t/undo".to_string(), json!({}), "/dashboard/bots/acme/bot", StatusCode::CONFLICT),
+    ];
+    let scoped = roll_auth::Grant { id: "tok_t".into(), name: "t".into(), kind: roll_auth::GrantKind::Token, scope: Default::default(), user: None, ask_otherwise: false, consented: false };
+    let session = roll_auth::Grant { kind: roll_auth::GrantKind::Session, id: "ses_t".into(), ..scoped.clone() };
+    let send = |path: &str, body: &Value, token: Option<&str>, grant: Option<roll_auth::Grant>| {
+        let mut b = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let mut req = b.body(Body::from(body.to_string())).unwrap();
+        if let Some(g) = grant {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, session: "ses_t".into() });
+            req.extensions_mut().insert(g);
+        }
+        async move {
+            let r = a.send(req).await;
+            let s = r.status();
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or_default();
+            (s, v)
+        }
+    };
+    for (path, body, page, past) in &calls {
+        for (who, token, grant) in [("an agent's token", None, None), ("the owner's token", Some(w.acme.as_str()), None), ("a scoped grant", None, Some(scoped.clone()))] {
+            let token = if who == "an agent's token" { Some(w.agent.as_str()) } else { token };
+            let (s, v) = send(path, body, token, grant).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who}: {path}: {v}");
+            if who != "an agent's token" {
+                assert_eq!(v["code"].as_str(), Some("needs_session"), "{who}: {path}: {v}");
+                assert!(v["error"].as_str().unwrap().ends_with(page), "{who}: {path}: {v}");
+            }
+        }
+        assert_eq!(send(path, body, None, Some(session.clone())).await.0, *past, "a session: {path}");
+        assert_eq!(send(path, body, Some(ADMIN), None).await.0, *past, "the operator's token: {path}");
+    }
+}
+
 /// An org's pool (docs/code/bots.md §6.3): its members' to read and add their own accounts to,
 /// its admins' to set up, change and remove, never a bot's; another owner's is a 404. (A pool
 /// with a host and accounts is `bots.rs::pool_turns_hold_when_every_account_is_limited`.)

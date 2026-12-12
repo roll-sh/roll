@@ -79,6 +79,22 @@ impl Code {
         }
     }
 
+    /// `403 needs_session`: what a person decides for a bot or a goal (approving a goal's plan,
+    /// answering a bot's request, undoing a bot's action, their own plan for bots) is decided in
+    /// their signed-in session, or by the operator's own token: never with a token of any kind,
+    /// an agent's, an automation's, a review app's, an owner's or the person's own scoped one
+    /// (§4.2). Checked after the route found what it acts on, so who can't see it still gets its
+    /// 404. `what` and the dashboard `page` (a path) are for the refusal. rolld's gate refuses the
+    /// same rows first (roll-access's `session_only`).
+    pub(crate) fn person_decides(&self, caller: &Caller, via: crate::api::Via, what: &str, page: &str) -> Result<()> {
+        use crate::api::Via;
+        match (caller, via) {
+            (Caller::Anonymous, _) => Err(Error::Unauthorized),
+            (Caller::Owner { bot: None, .. } | Caller::Admin, Via::Session) | (Caller::Admin, Via::Bearer) => Ok(()),
+            _ => Err(Error::Coded(403, "needs_session", format!("{what} needs your signed-in session: {}{page}", self.config.web_url.trim_end_matches('/')))),
+        }
+    }
+
     /// `403 bot_resolve`: a bot resolves only the threads it started (§4.2). `started_by_it`:
     /// the thread's first comment is this caller's.
     pub(crate) fn refuse_bot_resolve(caller: &Caller, started_by_it: bool) -> Result<()> {
