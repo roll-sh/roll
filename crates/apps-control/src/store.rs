@@ -572,6 +572,18 @@ CREATE TABLE IF NOT EXISTS deploy_overrides (
     vars TEXT NOT NULL,
     seen_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- A preview environment's views by name (roll previews' flows runs on copies of its data): each
+-- runs `source`'s image again as a no-traffic deployment of its own (`deployment`, whose values
+-- are its `deploy_overrides`), shut in. Made with its deployment, dropped with it.
+CREATE TABLE IF NOT EXISTS env_views (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    deployment TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (service, env, name)
+) WITHOUT ROWID;
 -- A project's image signing keys (PEM) and whether its image services must meet them
 -- (`signing.rs`).
 CREATE TABLE IF NOT EXISTS project_signing (
@@ -1902,6 +1914,31 @@ fn run_row(r: &code_sql::Row<'_>) -> code_sql::Result<CronRun> {
     })
 }
 
+/// A preview environment's view by name ([`Store::create_view`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewRow {
+    pub name: String,
+    /// The deployment it runs the image of.
+    pub source: String,
+    /// Its own (no-traffic) deployment.
+    pub deployment: String,
+}
+
+fn view_row(r: &code_sql::Row<'_>) -> code_sql::Result<ViewRow> {
+    Ok(ViewRow { name: r.get(0)?, source: r.get(1)?, deployment: r.get(2)? })
+}
+
+/// The views whose deployments these are, gone in the caller's write: each deployment removed
+/// (never run again), its values and its record deleted.
+fn drop_views_in(c: &code_sql::Conn<'_>, deployments: &[String], now: i64) -> code_sql::Result<()> {
+    for d in deployments {
+        c.execute("UPDATE deployments SET status = 'removed', pruned_at = COALESCE(pruned_at, ?), finished_at = COALESCE(finished_at, ?) WHERE id = ?", params![now, now, d])?;
+        c.execute("DELETE FROM deploy_overrides WHERE deployment = ?", [d])?;
+        c.execute("DELETE FROM env_views WHERE deployment = ?", [d])?;
+    }
+    Ok(())
+}
+
 fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
     let status: String = r.get(3)?;
     let plan: Option<String> = r.get(8)?;
@@ -2835,6 +2872,9 @@ impl Store {
             // Its variables as each deployment went live with them, and a view's own values: a
             // rollback would bring back what its old owner removed before offering it. Without
             // them a rollback runs the old image with the variables as they are.
+            // Its views (a preview's flows runs) go: theirs are copies of its old project's data.
+            let views: Vec<String> = c.query("SELECT deployment FROM env_views WHERE service = ?", [service], |r| r.get(0))?;
+            drop_views_in(c, &views, now)?;
             for table in ["deploy_vars", "deploy_overrides"] {
                 c.execute(&format!("DELETE FROM {table} WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)"), [service])?;
             }
@@ -2942,7 +2982,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -3123,6 +3163,9 @@ impl Store {
             for k in [format!("%:{service}/{env}"), format!("%:{service}/{env}/%"), format!("%:{service}/{env}:%")] {
                 c.execute("DELETE FROM state WHERE key LIKE ?", [k])?;
             }
+            // Its views, their values with them.
+            let views: Vec<String> = c.query("SELECT deployment FROM env_views WHERE service = ? AND env = ?", [service, env], |r| r.get(0))?;
+            drop_views_in(c, &views, now)?;
             c.execute(
                 "UPDATE deployments SET status = 'removed', finished_at = COALESCE(finished_at, ?) WHERE service = ? AND env = ?",
                 params![now, service, env],
@@ -3860,100 +3903,106 @@ impl Store {
         self.write(|c| {
             // The deployment it answers (made, or one a key or a landing already made) takes the
             // entries of a change that waits for one (a hook's call, a view), naming it.
-            let out = (|| -> Result<(Deployment, bool)> {
-                // A rollback to one pruned meanwhile (its image may be gone): refused here, in the
-                // transaction that would make it.
-                if let Some(of) = &d.rollback_of
-                    && c.query_row("SELECT 1 FROM deployments WHERE id = ? AND pruned_at IS NOT NULL", [of], |_| Ok(())).optional()?.is_some()
-                {
-                    return Err(Error::Refused(Code::ImageGone, format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
-                }
-                if let Some(k) = key {
-                    let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
-                    if let Some(had) = had {
-                        return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
-                    }
-                }
-                // The key is kept for the one answered too: it says only that this landing was
-                // handled, so a landing read again after a crash (the follower's cursor is saved per
-                // page) answers it, never queueing this revision again over a newer one.
-                if follows && d.revision.is_some() {
-                    let newest = c
-                        .query_row(
-                            &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
-                            params![service, env],
-                            deploy_row,
-                        )
-                        .optional()?;
-                    if let Some(have) = newest.filter(|have| have.revision == d.revision) {
-                        if let Some(k) = key {
-                            c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
-                        }
-                        return Ok((have, false));
-                    }
-                }
-                // A rollback with its data going in the environment: nothing else deploys there until
-                // it's done or failed (a pre-deploy would migrate a half-rewound database, and a new
-                // deployment would replace the image it rolls back), whichever way it comes (a push, a
-                // landing, a person, the API). Only its own image's rollback is made then.
-                if let Some((going, body)) = c.query_row("SELECT id, body FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", params![service, env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
-                    let own = serde_json::from_str::<crate::model::DataRollback>(&body)
-                        .is_ok_and(|r| r.state == crate::model::DataRollbackState::Deploying && r.deployment.is_none() && d.trigger == Trigger::Rollback && d.rollback_of.as_deref() == Some(r.to.as_str()));
-                    if !own {
-                        return Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: nothing else deploys there until it's done or has failed (GET …/environments/{env}/data-rollback)")));
-                    }
-                }
-                if let Some(k) = key {
-                    c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
-                }
-                // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
-                // nor is replaced.
-                if !d.no_traffic {
-                    c.execute(
-                        "UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND id NOT IN (SELECT deployment FROM deploy_no_traffic)",
-                        params![now, service, env],
-                    )?;
-                }
-                c.execute(
-                    &format!("INSERT INTO deployments ({DEPLOY_COLS}, upload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, ?)"),
-                    params![
-                        id,
-                        service,
-                        env,
-                        d.status.as_str(),
-                        d.trigger.as_str(),
-                        d.revision,
-                        d.message,
-                        d.image,
-                        d.plan.as_ref().map(to_json),
-                        d.rollback_of,
-                        now,
-                        to_json(&d.run),
-                        vars_hash,
-                        d.actor,
-                        d.upload
-                    ],
-                )?;
-                if d.no_traffic {
-                    c.execute("INSERT INTO deploy_no_traffic (deployment) VALUES (?)", [&id])?;
-                }
-                // A promotion or a rollback runs its source's image: and its tree's edge settings.
-                if let Some(of) = &d.rollback_of {
-                    c.execute("INSERT INTO deploy_edge (deployment, file) SELECT ?, file FROM deploy_edge WHERE deployment = ? ON CONFLICT (deployment) DO NOTHING", params![id, of])?;
-                }
-                if d.no_cache {
-                    c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
-                }
-                match &d.git {
-                    Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
-                    Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
-                    None => 0,
-                };
-                Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
-            })()?;
+            let out = self.insert_deployment(c, &id, now, service, env, &d, vars_hash, key, follows)?;
             self.made(c, now, "deployment", &out.0.id)?;
             Ok(out)
         })
+    }
+
+    /// [`Self::queue_deployment`]'s write, in a transaction of the caller's (a view's is made
+    /// with its record: [`Self::create_view`]).
+    #[allow(clippy::too_many_arguments)]
+    fn insert_deployment(&self, c: &code_sql::Conn<'_>, id: &str, now: i64, service: &str, env: &str, d: &NewDeployment, vars_hash: &str, key: Option<&str>, follows: bool) -> Result<(Deployment, bool)> {
+        let id = id.to_string();
+        // A rollback to one pruned meanwhile (its image may be gone): refused here, in the
+        // transaction that would make it.
+        if let Some(of) = &d.rollback_of
+            && c.query_row("SELECT 1 FROM deployments WHERE id = ? AND pruned_at IS NOT NULL", [of], |_| Ok(())).optional()?.is_some()
+        {
+            return Err(Error::Refused(Code::ImageGone, format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
+        }
+        if let Some(k) = key {
+            let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
+            if let Some(had) = had {
+                return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
+            }
+        }
+        // The key is kept for the one answered too: it says only that this landing was
+        // handled, so a landing read again after a crash (the follower's cursor is saved per
+        // page) answers it, never queueing this revision again over a newer one.
+        if follows && d.revision.is_some() {
+            let newest = c
+                .query_row(
+                    &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                    params![service, env],
+                    deploy_row,
+                )
+                .optional()?;
+            if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                if let Some(k) = key {
+                    c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
+                }
+                return Ok((have, false));
+            }
+        }
+        // A rollback with its data going in the environment: nothing else deploys there until
+        // it's done or failed (a pre-deploy would migrate a half-rewound database, and a new
+        // deployment would replace the image it rolls back), whichever way it comes (a push, a
+        // landing, a person, the API). Only its own image's rollback is made then.
+        if let Some((going, body)) = c.query_row("SELECT id, body FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", params![service, env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+            let own = serde_json::from_str::<crate::model::DataRollback>(&body)
+                .is_ok_and(|r| r.state == crate::model::DataRollbackState::Deploying && r.deployment.is_none() && d.trigger == Trigger::Rollback && d.rollback_of.as_deref() == Some(r.to.as_str()));
+            if !own {
+                return Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: nothing else deploys there until it's done or has failed (GET …/environments/{env}/data-rollback)")));
+            }
+        }
+        if let Some(k) = key {
+            c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
+        }
+        // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
+        // nor is replaced.
+        if !d.no_traffic {
+            c.execute(
+                "UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND id NOT IN (SELECT deployment FROM deploy_no_traffic)",
+                params![now, service, env],
+            )?;
+        }
+        c.execute(
+            &format!("INSERT INTO deployments ({DEPLOY_COLS}, upload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, ?)"),
+            params![
+                id,
+                service,
+                env,
+                d.status.as_str(),
+                d.trigger.as_str(),
+                d.revision,
+                d.message,
+                d.image,
+                d.plan.as_ref().map(to_json),
+                d.rollback_of,
+                now,
+                to_json(&d.run),
+                vars_hash,
+                d.actor,
+                d.upload
+            ],
+        )?;
+        if d.no_traffic {
+            c.execute("INSERT INTO deploy_no_traffic (deployment) VALUES (?)", [&id])?;
+        }
+        // A promotion or a rollback runs its source's image: and its tree's edge settings.
+        if let Some(of) = &d.rollback_of {
+            c.execute("INSERT INTO deploy_edge (deployment, file) SELECT ?, file FROM deploy_edge WHERE deployment = ? ON CONFLICT (deployment) DO NOTHING", params![id, of])?;
+        }
+        if d.no_cache {
+            c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
+        }
+        match &d.git {
+            Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
+            Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
+            None => 0,
+        };
+        Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
     }
 
     pub fn deployment(&self, id: &str) -> Result<Deployment> {
@@ -4213,6 +4262,9 @@ impl Store {
                     }
                     c.execute("UPDATE deployments SET pruned_at = ?, status = 'removed' WHERE id = ?", params![now, id])?;
                     c.execute("DELETE FROM deploy_overrides WHERE deployment = ?", [&id])?;
+                    // A named view no one asked for in a day (its caller crashed before it
+                    // deleted it) goes with its record.
+                    c.execute("DELETE FROM env_views WHERE deployment = ?", [&id])?;
                     let source = c.query_row("SELECT source_key FROM deployments WHERE id = ?", [&id], |r| r.get::<_, Option<String>>(0))?;
                     out.push(Pruned { id, image, source });
                     continue;
@@ -7251,6 +7303,51 @@ impl Store {
     pub fn touch_deploy_overrides(&self, deployment: &str) -> Result<()> {
         self.execute("UPDATE deploy_overrides SET seen_at = ? WHERE deployment = ?", params![self.now()?, deployment])?;
         Ok(())
+    }
+
+    /// View `name` of `d.rollback_of` (`d` its no-traffic deployment) with values of its own,
+    /// sealed as a view's are: its record, its deployment and its values in one write, so nothing
+    /// runs the deployment before it's known as a view. None past `max` in the environment. One
+    /// of that name already there is answered as it is (false), whatever it runs.
+    pub fn create_view(&self, service: &str, env: &str, name: &str, d: NewDeployment, vars: &std::collections::BTreeMap<String, String>, max: usize) -> Result<(ViewRow, bool)> {
+        let id = new_id("dep");
+        let now = self.now()?;
+        let sealed = self.sealer.seal(&format!("deploy-overrides:{id}"), &serde_json::to_string(vars).map_err(|e| Error::Internal(e.to_string()))?);
+        let source = d.rollback_of.clone().ok_or_else(|| Error::Internal("a view names the deployment it runs".into()))?;
+        self.write(|c| {
+            if let Some(had) = c.query_row("SELECT name, source, deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], view_row).optional()? {
+                return Ok((had, false));
+            }
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM env_views WHERE service = ? AND env = ?", [service, env], |r| r.get(0))?;
+            if n as usize >= max {
+                return Err(Error::Refused(Code::LimitReached, format!("{env} has {max} views, the most it may: delete one first")));
+            }
+            let (made, _) = self.insert_deployment(c, &id, now, service, env, &d, "", None, false)?;
+            c.execute("INSERT INTO deploy_overrides (deployment, vars, seen_at) VALUES (?, ?, ?)", params![made.id, sealed, now])?;
+            c.execute("INSERT INTO env_views (service, env, name, source, deployment, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![service, env, name, source, made.id, now])?;
+            self.made(c, now, "deployment", &made.id)?;
+            Ok((ViewRow { name: name.to_string(), source: source.clone(), deployment: made.id }, true))
+        })
+    }
+
+    pub fn view(&self, service: &str, env: &str, name: &str) -> Result<Option<ViewRow>> {
+        Ok(self.db.query_row("SELECT name, source, deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], view_row).optional()?)
+    }
+
+    /// The view whose deployment `deployment` is, if it's one's.
+    pub fn view_of(&self, deployment: &str) -> Result<Option<ViewRow>> {
+        Ok(self.db.query_row("SELECT name, source, deployment FROM env_views WHERE deployment = ?", [deployment], view_row).optional()?)
+    }
+
+    /// View `name` dropped: its record and values, and its deployment removed (nothing runs it
+    /// again). The deployment it had, if there was one.
+    pub fn delete_view(&self, service: &str, env: &str, name: &str) -> Result<Option<String>> {
+        let now = self.now()?;
+        self.write(|c| {
+            let had: Vec<String> = c.query("SELECT deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], |r| r.get(0))?;
+            drop_views_in(c, &had, now)?;
+            Ok::<_, Error>(had.into_iter().next())
+        })
     }
 
     /// [`Store::set_ready`] without the `deploy.ready` event: a deployment with its own values is

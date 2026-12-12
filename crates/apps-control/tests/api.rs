@@ -7831,6 +7831,90 @@ async fn a_deployment_without_traffic_answers_on_its_own_url_until_put_live() {
     assert!(!call(&w.api, "GET", &format!("{base}/variables"), None).await.1.to_string().contains("postgres://copy"), "never listed");
 }
 
+/// A named view (roll previews' flows runs on a copy of a preview's data): the active deployment's
+/// image again on the given values, reached only at its own URL, shut in on an open environment
+/// and without the preview's key; the operator's alone; the same name and body answer it again,
+/// another body is a 409; gone after DELETE (a second DELETE too) and with its environment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/pv-abc");
+    let operator = |method: &str, path: &str, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let ready = |name: &'static str| {
+        let path = format!("{base}/views/{name}");
+        let get = operator;
+        async move {
+            for _ in 0..3000 {
+                let (_, v) = get("GET", &path, None).await;
+                if v["status"] != "starting" {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{name} never started")
+        }
+    };
+    let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let vars = json!({"set": {"DATABASE_URL": "postgres://preview", "ROLL_PREVIEW_KEY": "pk", "FAKE_ECHO": "DATABASE_URL,ROLL_PREVIEW_KEY"}});
+    assert!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(vars)).await.0.is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &id, "pv-abc", d["id"].as_str().unwrap()).await;
+    assert_eq!(d["status"], "active", "{d}");
+    let h = host(&call(&w.api, "GET", &base, None).await.1["url"]);
+    let view = format!("{base}/views/flows-1");
+    let body = json!({"deployment": d["id"], "variables": {"DATABASE_URL": "postgres://copy-1"}});
+    assert_eq!(call(&w.api, "PUT", &view, Some(body.clone())).await.0, StatusCode::FORBIDDEN, "the operator's alone");
+    assert_eq!(operator("PUT", &format!("/v1/apps/services/{id}/environments/production/views/flows-1"), Some(body.clone())).await.0, StatusCode::BAD_REQUEST, "a preview's only");
+    let (st, made) = operator("PUT", &view, Some(body.clone())).await;
+    assert_eq!((st, &made["name"], &made["deployment"]), (StatusCode::CREATED, &json!("flows-1"), &d["id"]), "{made}");
+    let v = ready("flows-1").await;
+    assert_eq!(v["status"], "ready", "{v}");
+    // Its own URL runs it on the copy's value, without the preview's key.
+    let (st, at) = visit(&w, &host(&v["url"]), "/").await;
+    assert_eq!((st, &at["vars"]["DATABASE_URL"], &at["vars"]["ROLL_PREVIEW_KEY"]), (StatusCode::OK, &json!("postgres://copy-1"), &Value::Null), "{at}");
+    let own = w.apps.store.view(&id, "pv-abc", "flows-1").unwrap().unwrap().deployment;
+    let (name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, s)| *dep == own && *s == FakeState::Running).expect("the view's instance");
+    let spec = w.fake.spec(&name).unwrap();
+    let closed = apps_control::closed_network_name(&w.project, "pv-abc");
+    assert_eq!((spec.closed, spec.network.as_deref()), (true, Some(closed.as_str())), "shut in, though the environment's egress is open");
+    assert!(!spec.vars.iter().any(|(k, _)| k == "ROLL_PREVIEW_KEY" || k == "HTTPS_PROXY"), "{:?}", spec.vars);
+    // No traffic: the environment still serves its own deployment on its own values.
+    let (_, live) = visit(&w, &h, "/").await;
+    assert_eq!((&live["deployment"], &live["vars"]["DATABASE_URL"]), (&d["id"], &json!("postgres://preview")), "{live}");
+    assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["id"], d["id"], "never switched to");
+    // The same body is the same view; another is a 409.
+    let (st, again) = operator("PUT", &view, Some(body.clone())).await;
+    assert_eq!((st, &again["status"], &again["url"]), (StatusCode::OK, &json!("ready"), &v["url"]), "{again}");
+    let other = json!({"deployment": d["id"], "variables": {"DATABASE_URL": "postgres://copy-2"}});
+    let (st, refused) = operator("PUT", &view, Some(other)).await;
+    assert_eq!((st, &refused["code"]), (StatusCode::CONFLICT, &json!("name_taken")), "{refused}");
+    // Deleted: its URL, its instance and its values go; a second DELETE is fine.
+    assert_eq!(operator("DELETE", &view, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(operator("GET", &view, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(visit(&w, &host(&v["url"]), "/").await.0, StatusCode::NOT_FOUND);
+    assert!(!w.fake.instances(&id).iter().any(|(_, dep, s)| *dep == own && *s == FakeState::Running), "its instance stopped");
+    assert_eq!(w.apps.store.deploy_overrides(&own).unwrap(), None, "its values went with it");
+    assert_eq!(operator("DELETE", &view, None).await.0, StatusCode::NO_CONTENT);
+    // And with its environment.
+    assert_eq!(operator("PUT", &format!("{base}/views/flows-2"), Some(body)).await.0, StatusCode::CREATED);
+    assert_eq!(ready("flows-2").await["status"], "ready");
+    let second = w.apps.store.view(&id, "pv-abc", "flows-2").unwrap().unwrap().deployment;
+    assert!(call(&w.api, "DELETE", &base, None).await.0.is_success());
+    assert_eq!((w.apps.store.view_of(&second).unwrap(), w.apps.store.deploy_overrides(&second).unwrap()), (None, None));
+}
+
 /// An h2c app (a gRPC server) is spoken HTTP/2 to, with `te: trailers`, and its trailers reach
 /// the client; an HTTP/1 app still gets HTTP/1.1. With `health_grpc` its health is gRPC's: a
 /// server whose grpc.health.v1 check answers SERVING goes live, one answering NOT_SERVING doesn't.
