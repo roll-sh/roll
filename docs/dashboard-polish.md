@@ -1504,7 +1504,7 @@ Link-preview cards were drawn from scratch on every request (satori and resvg on
 about 400 ms): what's on a card is still read on every request, so a repo made private goes
 generic at once, but a card drawn lately comes from memory (the last 64, by what's on them) and a
 conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.tsx`'s `cardFor`;
-13 ms either way against a stub API) (#CARD_CACHE).
+13 ms either way against a stub API) (#2552).
 
 ## Next
 
