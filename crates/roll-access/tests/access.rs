@@ -3378,7 +3378,7 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
     assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
     // A grandchild's read marks the whole family: its answers reach its parents' agents.
     let grandchild_id = got["grant_id"].as_str().unwrap().to_string();
-    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private, "a query").await;
+    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "a query").await;
     let now = chrono::Utc::now().timestamp_millis();
     for id in [&parent_id, &child_id, &grandchild_id] {
         assert_eq!(d.access.store.get(id).unwrap().taint.both(now), Some(("an issue", "a query")), "{id}");

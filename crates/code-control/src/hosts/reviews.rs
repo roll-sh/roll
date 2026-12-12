@@ -380,7 +380,7 @@ fn open_thread(code: &Code, r: &RepoRow, c: &Change, source: &str, by: &Reviewer
         source,
         external_id: Some(key),
     })?;
-    code.db.insert_comment(&new_id("cm"), &id, &r.id, by, body, source, Some(comment), outside)?;
+    code.db.insert_comment(&new_id("cm"), &id, &r.id, by, body, source, Some(comment), outside, None)?;
     code.db.thread(&id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))
 }
 

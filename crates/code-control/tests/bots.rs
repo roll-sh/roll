@@ -3040,6 +3040,8 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     w.reach.by_user.lock().unwrap().remove("usr_bo");
     assert_eq!(inbox("bo", "?all=true").await.1, json!([]));
     assert_eq!(unread("bo").await, Some(0));
+    // A mention while bo can't read the repo writes him no row: none to fill his inbox unseen.
+    let (_, unseen) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@bo when you're back" }))).await;
 
     // How a pull request ana opened ends reaches her: a check turning to failure (once, however
     // often it's reported), then its closing; a change no person opened tells nobody.
@@ -3062,6 +3064,41 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     let (_, other) = w.a.req("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "x", "message": "x", "files": { "x.txt": { "content": "x\n" } } })), A).await;
     w.a.req("POST", &format!("/v1/code/changes/{}/close", other["id"].as_str().unwrap()), None, A).await;
     assert!(inbox("ana", "?all=true").await.1.as_array().unwrap().iter().all(|r| r["subject"]["id"] != other["id"]));
+
+    // A comment on the diff of a pull request ana opened reaches her; her answer in the thread,
+    // naming bo, reaches him.
+    w.set("bo", RepoPermission::Read);
+    // (He'd commented there: the row is a reply to the conversation he's in, never the mention.)
+    assert!(inbox("bo", "?all=true").await.1.as_array().unwrap().iter().all(|r| r["comment"] != unseen["id"] || r["reason"] != "mention"), "a mention from before he could read it");
+    let (_, docs) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "Docs", "message": "docs", "files": { "d.txt": { "content": "d\n" } } }))).await;
+    let docs = docs["id"].as_str().unwrap().to_string();
+    let (s, th) = w.as_person("bo", "POST", &format!("/v1/code/changes/{docs}/threads"), Some(json!({ "path": "d.txt", "line": 1, "body": "Why d?" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{th}");
+    let mine = inbox("ana", "").await.1;
+    assert_eq!((mine[0]["reason"].as_str(), mine[0]["subject"]["id"].as_str(), mine[0]["actor"]["user"].as_str()), (Some("reply"), Some(docs.as_str()), Some("bo")), "{mine}");
+    let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/threads/{}/comments", th["id"].as_str().unwrap()), Some(json!({ "body": "@bo for the readme" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let his = inbox("bo", "").await.1;
+    assert_eq!((his[0]["reason"].as_str(), his[0]["subject"]["id"].as_str()), (Some("mention"), Some(docs.as_str())), "{his}");
+    // Closing her own pull request isn't news to her, nor closing a closed one again.
+    let (s, _) = w.as_person("ana", "POST", &format!("/v1/code/changes/{docs}/close"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(inbox("ana", "?all=true").await.1.as_array().unwrap().iter().all(|r| r["reason"] != "closed" || r["subject"]["id"] != docs.as_str()));
+    let retry = inbox("ana", "").await.1.as_array().unwrap().iter().find(|r| r["subject"]["id"] == id).map(|r| r["id"].as_str().unwrap().to_string()).unwrap();
+    w.as_person("ana", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [retry] }))).await;
+    w.a.req("POST", &format!("/v1/code/changes/{id}/close"), None, A).await;
+    assert!(inbox("ana", "").await.1.as_array().unwrap().iter().all(|r| r["subject"]["id"] != id), "closed again isn't news");
+
+    // Your work across repos: the open pull requests ana opened (not her closed ones, nor one no
+    // person opened), and the open issue given to bo.
+    let (_, open) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "Open one", "message": "o", "files": { "o.txt": { "content": "o\n" } } }))).await;
+    let (s, mine) = w.as_person("ana", "GET", "/v1/code/me/changes", None).await;
+    assert_eq!(s, StatusCode::OK, "{mine}");
+    assert_eq!(mine.as_array().unwrap().iter().map(|c| c["id"].clone()).collect::<Vec<_>>(), vec![open["id"].clone()], "{mine}");
+    assert_eq!(mine[0]["repo"].as_str(), Some("acme/web"));
+    let (_, his) = w.as_person("bo", "GET", "/v1/code/me/work", None).await;
+    assert_eq!(his.as_array().unwrap().iter().map(|i| i["title"].as_str()).collect::<Vec<_>>(), vec![Some("flaky test")], "{his}");
+    assert_eq!(w.a.req("GET", "/v1/code/me/changes", None, A).await.1, json!([]));
 
     // An inbox is a person's: a token without one reads none and marks none.
     assert_eq!(w.a.req("GET", "/v1/code/inbox", None, A).await.1, json!([]));

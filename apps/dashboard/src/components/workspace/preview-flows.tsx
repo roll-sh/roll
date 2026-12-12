@@ -455,6 +455,8 @@ export interface FlowResultLine {
   steady_on_main?: number | null;
   /** Not replayed at this head (nothing its run starts from changed since): the head whose result it keeps. */
   kept_from?: string | null;
+  /** Why: nothing its run starts from changed, or its code isn't in the change (none of the files the push touches is one its run's flows ran on main). */
+  kept_why?: "unchanged" | "not_its_code" | null;
 }
 
 /**
@@ -490,7 +492,12 @@ export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultL
                 : f.state === "stopped"
                   ? `stopped: ${f.why}`
                   : "passed"}
-          {f.kept_from && <span className="text-subtle"> at {f.kept_from.slice(0, 7)}, not replayed since: nothing its run starts from changed</span>}
+          {f.kept_from && (
+            <span className="text-subtle">
+              {" "}
+              at {f.kept_from.slice(0, 7)}, not replayed since: {f.kept_why === "not_its_code" ? `its code isn't in this change (none of the files it touches is one its flows ran on ${branch})` : "nothing its run starts from changed"}
+            </span>
+          )}
           {f.quarantined && (
             <span className="text-subtle">
               {" "}

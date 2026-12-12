@@ -442,7 +442,8 @@ impl GitAdapter {
         if u.is_delete() {
             store.update_ref(&r.id, &u.name, expect, None).await.map_err(|e| e.to_string())?;
             if let Ok(Some(c)) = self.code.db.change_by_branch(&r.id, &branch) {
-                let _ = self.code.close_change(&c);
+                let by = credit.filter(|c| !c.agent).map(|c| c.owner_id.as_str());
+                let _ = self.code.close_change(&c, by);
             }
             return Ok(());
         }

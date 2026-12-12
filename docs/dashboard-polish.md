@@ -1366,15 +1366,31 @@ failed by timing in runs and passed alone on the same head (`RUST_TEST_THREADS=2
 steady under load). `roll-previews`' `saved_session_filters_are_their_projects` orders two filters
 saved in the same millisecond by time alone: a tie, the previews thread's.
 
+## The inbox finished, and reviewed (#2485, #2490, #2494)
+
+A pull request landing, closing or failing a check reaches whoever opened it (#2485: a change keeps
+`opened_by`, the person through the API or a push's pusher), and a comment on its diff reaches the
+people it mentions, the thread's people and its opener (#2494; roll's own comments, not a host's
+synced ones). An independent review of the merged inbox found six problems, fixed in #2494: anyone
+could fill a person's inbox with mentions from a repo they can't read (rows they could neither see
+nor clear, which emptied their list); a mention now reaches only people who read the repo, and the
+list reads on past rows it can't show. Done listed done rows in the browser and could page forever
+(the server lists them now); closing your own pull request, or a closed one again, was news; an
+automation's token counted as its person; Mark all read marked rows that came after the page; a
+reply hid an unread mention. A deleted repo's rows go with it.
+
+Main was red from #2479 on: `webhooks.rs::a_comments_life_reaches_webhooks` took the first edit it
+saw for the person's, and the bot's own edit of its tracking comment now comes first. #2490 makes
+each wait name its event.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The inbox's pull request outcomes.** A pull request failing, landing or closing reaches its
-   author, which needs who opened it (`opened_by` on a change: `author` is free text), and code
-   review threads on a diff write rows too (server). With it, **your work across repos**: "my open
-   pull requests" and "issues assigned to me" need a route that reads across the repos a person
-   reads (server). An issue list's "blocked" mark needs `blocked_by` on `WorkItem` (server).
+1. **Your work across repos** (GitHub's Pull requests and Issues pages, Linear's My issues): "my
+   open pull requests" (by `opened_by`, #2485) and "issues assigned to me", across the repos a person
+   reads, as views of the inbox (server and dashboard). An issue list's "blocked" mark needs
+   `blocked_by` on `WorkItem` (server).
 2. **Suggestions in one revision** (GitHub's "Add suggestion to batch"): each Apply makes its own
    revision (`POST …/threads/{id}/apply`); several at once needs a route that takes many (server).
 3. **Why an issue closed, and reactions** (GitHub's completed / not planned / duplicate of #n; 👍 on

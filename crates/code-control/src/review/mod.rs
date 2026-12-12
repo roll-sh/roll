@@ -903,7 +903,9 @@ impl Code {
             source: origin.source,
             external_id: origin.external_id,
         })?;
-        self.db.insert_comment(&new_id("cm"), &id, &r.id, author, &t.body, origin.source, None, origin.outside)?;
+        let mentioned = crate::inbox::mentioned(self, r, &t.body)?;
+        let notify = (origin.source == "roll").then_some(mentioned.as_slice());
+        self.db.insert_comment(&new_id("cm"), &id, &r.id, author, &t.body, origin.source, None, origin.outside, notify)?;
         self.db.thread(&id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))
     }
 
@@ -941,7 +943,9 @@ impl Code {
             return Err(Error::Invalid(format!("a comment is longer than {} KiB", MAX_BODY >> 10)));
         }
         let cid = new_id("cm");
-        self.db.insert_comment(&cid, &th.id, &r.id, author, body, origin.source, origin.external_id, origin.outside)?;
+        let mentioned = crate::inbox::mentioned(self, r, body)?;
+        let notify = (origin.source == "roll").then_some(mentioned.as_slice());
+        self.db.insert_comment(&cid, &th.id, &r.id, author, body, origin.source, origin.external_id, origin.outside, notify)?;
         let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
         self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
         if let Some(cm) = th.comments.iter().find(|x| x.id == cid) {
