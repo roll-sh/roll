@@ -1118,7 +1118,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!((got["action"].as_str(), &got["release"], &got["release"]["latest"]), (Some("published"), &rel, &json!(true)));
     assert_eq!(
         keys(&got["release"]),
-        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "created_at", "published_at"])
+        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "assets", "created_at", "published_at"])
     );
     let draft = a.ok("POST", &format!("{P}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true }))).await;
     assert_eq!((ev.next("release").await["action"].as_str(), draft["latest"].as_bool()), (Some("created"), Some(false)));

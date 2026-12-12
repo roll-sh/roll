@@ -326,12 +326,21 @@ PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers);
        it (`published_at`) and makes its tag at its `target` when the tag still doesn't exist; making
        one a draft again undates it. Read and written in one transaction: 404 for a release deleted
        meanwhile
-DELETE /releases/{id} → 204 (writers): the release, never its tag
+DELETE /releases/{id} → 204 (writers): the release and its files, never its tag
+POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
+       (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
+       application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
+       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB; 422 `too_many_assets` past 100
+GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
+       each one served counts in `downloads`
+DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
 
+Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}
 Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
            prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
            changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
            git: sha | null, target: string | null /* a draft's: where its tag is made when published */,
+           assets: Asset[] /* oldest first */,
            created_at, published_at: number | null /* null for a draft */}
 ```
 
