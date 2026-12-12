@@ -71,7 +71,7 @@ GET /v1/previews/projects/{project}/bypass                                     a
 POST /v1/previews/projects/{project}/bypass                                    answers or sets a credential
 POST /v1/previews/projects/{project}/hooks                                     answers or sets a credential (a deploy hook's secret)
 GET /v1/previews/projects/{project}/flows/{flow}                               a person's call (a flow's typed values, for its editor in the dashboard; previews_list_flows lists it without them)
-POST /v1/previews/projects/{project}/flows                                     a person's call (a flow from a replay they watched, in the dashboard)
+POST /v1/previews/projects/{project}/flows                                     a person's call (a flow from a replay they watched, or a Playwright test they read, in the dashboard)
 PUT /v1/previews/projects/{project}/flows/{flow}                               a person's call (a flow's steps, edited in the dashboard)
 DELETE /v1/previews/projects/{project}/flows/{flow}                            a person's call (a flow, deleted in the dashboard)
 GET /v1/previews/projects/{project}/session-filters                            the dashboard's (its sessions list's saved filters; previews_project_sessions takes their fields)

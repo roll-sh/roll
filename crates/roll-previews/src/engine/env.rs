@@ -237,7 +237,7 @@ impl Engine {
 
     /// What a sign-in's `$NAME`s are read from: the preview's own environment, as a start of
     /// its would get it.
-    async fn login_vars(&self, r: &Row) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    pub(super) async fn login_vars(&self, r: &Row) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let s = self.store.settings(&r.project_id)?;
         let untrusted = !(s.secrets.allow_production && r.trusted);
         let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, "login").await?;
