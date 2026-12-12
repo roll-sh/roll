@@ -1,9 +1,9 @@
-import { Cpu, KeyRound, Users, UserRound } from "lucide-react";
+import { Cpu, KeyRound, Network, Users, UserRound } from "lucide-react";
 import type { ReactNode } from "react";
 import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import type { BotCredential, BotOptions, CredentialMode, OwnerBotSettings, Pool, Teammates } from "@/lib/bots-api";
-import { decideCredential, decisionLine, effectiveDefault, type BotForCredential, type CredentialContext } from "@/lib/bot-credential";
+import { decideCredential, decisionLine, effectiveDefault, gatewayOf, type BotForCredential, type CredentialContext } from "@/lib/bot-credential";
 import { providerName } from "@/lib/bot-state";
 import { ChoiceList, Tag, type ChoiceOption } from "./app-ui";
 
@@ -23,16 +23,31 @@ export const MEANS = {
     </>
   ),
   pool: "Runs on the accounts your members added to the pool.",
+  gateway: "Runs on the accounts connected to the model gateway.",
   asker_plan: "Runs on the plan of whoever asked, on their own computer or sandbox. Askers set this up once.",
   endpoint: "Pick an endpoint. API keys only for Anthropic and OpenAI.",
   credits:
     "Some plans include monthly API credits. Anthropic's help centre (updated Oct 7 2026, articles 15036540 and 17154008; read 2026-12-06) says Max, Ultra and Team plans include API credits used with an API key from the Console org linked to the plan. Make a key there and add it here like any key.",
 };
 
-export const MODE_ICON: Record<CredentialMode, typeof Users> = { pool: Users, owner_plan: Cpu, asker_plan: UserRound, endpoint: KeyRound };
+export const MODE_ICON: Record<CredentialMode, typeof Users> = { pool: Users, owner_plan: Cpu, asker_plan: UserRound, endpoint: KeyRound, gateway: Network };
 
-const defaultText = (d: CredentialMode, org: boolean, endpoint: string | null) =>
-  d === "pool" ? "the org's pool" : d === "asker_plan" ? "each asker's own plan" : d === "owner_plan" ? (org ? "its person's plan" : "your own plan") : `key '${endpoint ?? "none chosen"}'`;
+/** What a default comes to, in words: "the model gateway", "each asker's own plan". */
+export const defaultText = (d: CredentialMode, org: boolean, endpoint: string | null) =>
+  d === "pool"
+    ? "the org's pool"
+    : d === "gateway"
+      ? "the model gateway"
+      : d === "asker_plan"
+        ? "each asker's own plan"
+        : d === "owner_plan"
+          ? org
+            ? "its person's plan"
+            : "your own plan"
+          : `key '${endpoint ?? "none chosen"}'`;
+
+/** Why "Model gateway" can't be picked: the owner runs none (unknown behind a pool: allowed). */
+export const NO_GATEWAY = "No model gateway runs here yet. Set up model access in Agents first.";
 
 export interface PickerContext {
   org: boolean;
@@ -51,6 +66,7 @@ export function credentialContext(ctx: Pick<PickerContext, "org" | "settings" | 
     settings: ctx.settings,
     pool: ctx.pool,
     endpoints: Object.fromEntries((ctx.options?.endpoints ?? []).map((e) => [e.id, e.name])),
+    gateway: gatewayOf(ctx.settings),
   };
 }
 
@@ -91,17 +107,19 @@ export function BotCredentialPicker({
   onChange: (v: { credential: BotCredential; endpoint_id: string | null; teammates: Teammates }) => void;
   ctx: PickerContext;
 }) {
-  const eff = effectiveDefault(ctx);
+  const cc = credentialContext(ctx);
+  const eff = effectiveDefault(cc);
   const person = bot.owner_user;
   const set = (p: Partial<typeof value>) => onChange({ ...value, ...p });
   const opts: ChoiceOption<BotCredential>[] = [
     {
       value: "inherit",
-      label: ctx.org ? "The org's default" : "Your default",
+      // What it comes to now, in the label itself: "Auto: the model gateway".
+      label: `Auto: ${defaultText(eff, ctx.org, ctx.settings.default_endpoint ? (ctx.options?.endpoints.find((e) => e.id === ctx.settings.default_endpoint)?.name ?? null) : null)}`,
       badge: <Tag>Recommended</Tag>,
       means: (
         <>
-          {ctx.org ? "The org's default" : "Your default"}: {defaultText(eff, ctx.org, ctx.settings.default_endpoint ? (ctx.options?.endpoints.find((e) => e.id === ctx.settings.default_endpoint)?.name ?? null) : null)}.{" "}
+          {ctx.org ? "The org's default" : "Your default"}, as it is when a turn starts.{" "}
           <Link href={ctx.settingsHref} className="text-fg/80 underline decoration-line-3 underline-offset-2 hover:decoration-fg/60">
             Change it
           </Link>
@@ -122,6 +140,7 @@ export function BotCredentialPicker({
       disabled: !ctx.org || !ctx.pool,
       why: !ctx.org ? "Only an org has a pool." : "This org has no pool. An admin can make one in Settings → Bots → Pool.",
     },
+    { value: "gateway", label: "Model gateway", means: MEANS.gateway, disabled: cc.gateway === false, why: NO_GATEWAY },
     { value: "asker_plan", label: "Each asker's plan", means: MEANS.asker_plan, disabled: !ctx.org, why: "A person's bot is only ever asked by its person." },
     {
       value: "endpoint",
@@ -184,4 +203,4 @@ export function Preview({ bot, ctx }: { bot: BotForCredential; ctx: PickerContex
 }
 
 export const modeLabel = (m: CredentialMode, provider = "claude") =>
-  m === "pool" ? "The org's pool" : m === "owner_plan" ? "Its person's plan" : m === "asker_plan" ? `Each asker's ${providerName(provider)} plan` : "A key or endpoint";
+  m === "pool" ? "The org's pool" : m === "gateway" ? "Model gateway" : m === "owner_plan" ? "Its person's plan" : m === "asker_plan" ? `Each asker's ${providerName(provider)} plan` : "A key or endpoint";

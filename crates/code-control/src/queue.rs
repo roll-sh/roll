@@ -456,7 +456,7 @@ impl Code {
             return Err(Error::Blocked(blockers));
         }
         let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by, credit.map(Credit::stored).as_deref())?;
-        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Queued, None, None)?;
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Queued, None, None, None)?;
         let change = self.change_or_404(&c.id)?;
         self.emit_kept(&mut promised, &r.id, "change", serde_json::to_value(&change).unwrap_or_default());
         self.emit_queue(r);
@@ -697,7 +697,7 @@ impl Code {
                         let tip = e.landed_as.clone().unwrap_or_default();
                         self.db.finish_entry(&e.id, EntryState::Landed, None, Some(&tip))?;
                         if let Some(c) = self.db.change(&e.change_id)? {
-                            self.mark_landed_as(&c, &tip)?;
+                            self.mark_landed_as(&c, &tip, None)?;
                         }
                         self.queue_landed(&e);
                         info!(repo = %r.full_name(), change = %e.change_id, "a batch that was landing when roll stopped did land");
@@ -887,7 +887,7 @@ impl Code {
                 Ok(l) if l.already => {
                     // Already on the default branch (it landed some other way).
                     self.db.finish_entry(&e.id, EntryState::Landed, None, Some(&cs_id(&cs)))?;
-                    self.mark_landed_as(&c, &cs_id(&cs))?;
+                    self.mark_landed_as(&c, &cs_id(&cs), None)?;
                 }
                 Ok(l) => members.push(Member { entry: e, change: c, tip: l.changeset }),
                 Err(LandError::Conflict(k)) => self.eject_conflict(&r, &e, &c, &k)?,
@@ -1235,7 +1235,7 @@ impl Code {
             let tip = cs_id(&m.tip);
             self.db.finish_entry(&m.entry.id, EntryState::Landed, None, Some(&tip))?;
             if let Some(c) = self.db.change(&m.change.id)? {
-                self.mark_landed_as(&c, &tip)?;
+                self.mark_landed_as(&c, &tip, None)?;
             }
             self.queue_landed(&m.entry);
         }
@@ -1267,8 +1267,8 @@ impl Code {
         let mut promised = webhooks::Promises::default();
         if c.state == ChangeState::Queued {
             promised = match &conflict {
-                Some(info) => self.db.set_change_state_promised(&c.id, ChangeState::Conflict, None, Some(info))?,
-                None => self.db.set_change_state_promised(&c.id, ChangeState::Open, None, None)?,
+                Some(info) => self.db.set_change_state_promised(&c.id, ChangeState::Conflict, None, Some(info), None)?,
+                None => self.db.set_change_state_promised(&c.id, ChangeState::Open, None, None, None)?,
             };
         }
         if let Ok(c) = self.change_or_404(&c.id) {

@@ -712,7 +712,8 @@ async fn a_keys_daily_tokens_hold_in_parallel_and_for_streams_left_early() {
 }
 
 /// A daily budget that's a person's (a member's keys) counts every key they made: a key revoked
-/// and made again doesn't start a fresh day, while a key of their own budget does.
+/// and made again doesn't start a fresh day, nor does a bot's key for their turns, while a key of
+/// their own budget does.
 #[tokio::test]
 async fn a_persons_daily_tokens_outlive_their_revoked_key() {
     let mock = Mock::start(|_| json(200, messages_answer("claude-x", 900, 0))).await;
@@ -729,6 +730,11 @@ async fn a_persons_daily_tokens_outlive_their_revoked_key() {
 
     let (_, again, _) = g.gw.issue_client_with(&new(&theirs)).unwrap();
     assert_eq!(send(again.expose().to_string()).await.unwrap().status(), 429, "900 of the person's 1,000 are used");
+    // A bot's key for the turns Ada asks it (docs/code/bots.md §6.1) counts in her day too.
+    let for_ada = agent_proto::KeyLimits { person: Some("own_ada".into()), ..theirs.clone() };
+    let bots = model_gateway::store::NewClient { name: "@rev".into(), limits: for_ada, created_by: Some("bot_rev".into()), ..Default::default() };
+    let (_, bot, _) = g.gw.issue_client_with(&bots).unwrap();
+    assert_eq!(send(bot.expose().to_string()).await.unwrap().status(), 429, "the bot's key for Ada counts in her day");
     let own = agent_proto::KeyLimits { per_person: false, ..theirs };
     let (_, other, _) = g.gw.issue_client_with(&new(&own)).unwrap();
     assert_eq!(send(other.expose().to_string()).await.unwrap().status(), 200, "a key's own budget is its own");

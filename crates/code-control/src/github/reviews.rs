@@ -214,7 +214,7 @@ async fn open_thread(code: &Code, r: &RepoRow, c: &Change, author: &Reviewer, cm
         // Outdated on GitHub already.
         code.db.move_thread(&id, None, revision, at.as_deref().unwrap_or(&c.head))?;
     }
-    code.db.insert_comment(&new_id("cm"), &id, &r.id, author, &cm.body, SOURCE, Some(&ext), !can_push(cm.author_association.as_deref()))?;
+    code.db.insert_comment(&new_id("cm"), &id, &r.id, author, &cm.body, SOURCE, Some(&ext), !can_push(cm.author_association.as_deref()), None)?;
     code.db.thread(&id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))
 }
 

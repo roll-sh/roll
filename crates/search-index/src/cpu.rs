@@ -114,16 +114,34 @@ impl<F: Future> Future for Charged<F> {
 /// The nice value of threads that only do background work: merges and buffer conversions.
 pub const BACKGROUND_NICE: i32 = 10;
 
-thread_local! {
-    /// [`background_priority`] ran on this thread.
-    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+/// Whether this thread runs at a lower priority than the process started at: a background
+/// thread ([`background_priority`]) or any thread one started, since threads inherit their
+/// creator's nice. Such a thread must start no thread that serves requests (`search::pool`
+/// queues its jobs instead of starting a worker for them). One `getpriority` call; always false
+/// off Linux, where [`background_priority`] changes nothing.
+pub fn is_background() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // The main thread's nice: nothing in roll lowers it, so it's the process's.
+        static START: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(|| nice_of(std::process::id() as libc::id_t));
+        // SAFETY: gettid takes no pointers.
+        let mine = nice_of(unsafe { libc::gettid() } as libc::id_t);
+        matches!((start, mine), (Some(s), Some(m)) if m > s)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
-/// Whether this thread runs at background priority ([`background_priority`]): it must start no
-/// thread that serves requests, since a thread inherits its creator's priority
-/// (`search::pool` queues such a thread's jobs instead of starting a worker for them).
-pub fn is_background() -> bool {
-    BACKGROUND.with(Cell::get)
+/// A thread's nice (`None` when it can't be read).
+#[cfg(target_os = "linux")]
+fn nice_of(tid: libc::id_t) -> Option<i32> {
+    // SAFETY: getpriority takes no pointers; errno is the calling thread's (-1 is a valid nice).
+    unsafe {
+        *libc::__errno_location() = 0;
+        let n = libc::getpriority(libc::PRIO_PROCESS, tid);
+        (*libc::__errno_location() == 0).then_some(n)
+    }
 }
 
 /// Lowers the calling thread's CPU priority to [`BACKGROUND_NICE`] for good, so request threads
@@ -133,7 +151,6 @@ pub fn is_background() -> bool {
 /// can raise its own nice but never lower it again. A thread already at that nice or more is
 /// left alone; a failure is logged and the thread runs on as it was.
 pub fn background_priority() {
-    BACKGROUND.with(|b| b.set(true));
     #[cfg(target_os = "linux")]
     {
         // SAFETY: gettid, getpriority and setpriority take no pointers; errno is the calling
@@ -190,22 +207,25 @@ mod tests {
         assert!(sink.load(Ordering::Relaxed) >= 5_000_000);
     }
 
-    /// A background thread runs at nice 10 or lower priority, and the threads it starts too; the
-    /// caller's thread keeps its own.
+    /// A background thread runs at nice 10 or lower priority, and the threads it starts too, so
+    /// both count as background; the caller's thread keeps its own.
     #[cfg(target_os = "linux")]
     #[test]
     fn background_threads_run_at_lower_priority() {
         let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
         let mine = nice();
-        let (bg, child, flagged) = std::thread::spawn(move || {
+        let (bg, flagged, (child, child_flagged)) = std::thread::spawn(move || {
             background_priority();
-            (nice(), std::thread::spawn(nice).join().unwrap(), is_background())
+            (nice(), is_background(), std::thread::spawn(move || (nice(), is_background())).join().unwrap())
         })
         .join()
         .unwrap();
         assert!(bg >= BACKGROUND_NICE && bg >= mine, "background nice {bg}");
-        assert!(flagged && !is_background(), "only the background thread is flagged");
         assert_eq!(child, bg, "a thread it starts inherits it");
+        if bg > mine {
+            assert!(flagged && child_flagged, "the background thread and its child are background");
+        }
+        assert!(!is_background(), "the caller's thread isn't");
         assert_eq!(nice(), mine, "the caller's thread kept its priority");
     }
 }

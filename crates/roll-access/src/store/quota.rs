@@ -27,9 +27,9 @@ pub fn resets_at(now: i64) -> i64 {
 /// (a read-only secret's narrowed rules count with the token's), and changing what it reaches
 /// starts again.
 pub fn rule_key(r: &Rule) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let r = Rule { quota: None, actions: Default::default(), ..r.clone() };
-    let mut h = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&r).unwrap_or_default()));
+    let mut h = hex::encode(roll_crypto::sha2::Sha256::digest(serde_json::to_vec(&r).unwrap_or_default()));
     h.truncate(16);
     h
 }

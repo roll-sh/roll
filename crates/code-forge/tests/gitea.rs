@@ -15,10 +15,10 @@ use code_forge::forge::{CommitState, CommitStatus, Forge, HookSpec, NewChange, P
 use code_forge::gitea::{self, Client};
 use code_forge::{ChangeState, DraftState, Event, ForgeError, Headers, MAX_BODY, MAX_PAGE};
 use code_forge::event::RepositoryChange;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use code_forge::body::Body as B;
 use serde_json::{Value, json};
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

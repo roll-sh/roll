@@ -530,7 +530,18 @@
         },
         "appearance": {
           "color": "violet",
-          "kind": "cloud"
+          "kind": "cloud",
+          "role": "management",
+          "tags": [
+            "eu"
+          ]
+        },
+        "temporary": {
+          "lifetime": {
+            "idle_hours": 24
+          },
+          "expires_at": 1762086400000,
+          "waiting": "it hosts the gateway"
         },
         "created_at": 1762000000000,
         "last_seen": 1762000000000
@@ -1064,7 +1075,18 @@
         },
         "appearance": {
           "color": "violet",
-          "kind": "cloud"
+          "kind": "cloud",
+          "role": "management",
+          "tags": [
+            "eu"
+          ]
+        },
+        "temporary": {
+          "lifetime": {
+            "idle_hours": 24
+          },
+          "expires_at": 1762086400000,
+          "waiting": "it hosts the gateway"
         },
         "created_at": 1762000000000,
         "last_seen": 1762000000000
@@ -1597,8 +1619,13 @@
           "stopped_reason": "owner"
         },
         "appearance": {
-          "color": "violet",
-          "kind": "cloud"
+          "role": "eval box"
+        },
+        "temporary": {
+          "lifetime": {
+            "at": 1762003600000
+          },
+          "expires_at": 1762003600000
         },
         "created_at": 1762000000000,
         "last_seen": 1762000000000
@@ -2132,7 +2159,18 @@
         },
         "appearance": {
           "color": "violet",
-          "kind": "cloud"
+          "kind": "cloud",
+          "role": "management",
+          "tags": [
+            "eu"
+          ]
+        },
+        "temporary": {
+          "lifetime": {
+            "idle_hours": 24
+          },
+          "expires_at": 1762086400000,
+          "waiting": "it hosts the gateway"
         },
         "created_at": 1762000000000,
         "last_seen": 1762000000000
@@ -2665,7 +2703,18 @@
         },
         "appearance": {
           "color": "violet",
-          "kind": "cloud"
+          "kind": "cloud",
+          "role": "management",
+          "tags": [
+            "eu"
+          ]
+        },
+        "temporary": {
+          "lifetime": {
+            "idle_hours": 24
+          },
+          "expires_at": 1762086400000,
+          "waiting": "it hosts the gateway"
         },
         "created_at": 1762000000000,
         "last_seen": 1762000000000

@@ -666,14 +666,14 @@ pub struct AppsShots {
 #[async_trait]
 impl super::fleet::Shoot for AppsShots {
     async fn shoot(&self, service: &str, env: &str, opts: &roll_previews::ports::ShotOptions) -> anyhow::Result<Option<roll_previews::ports::Shot>> {
-        let Some(at) = self.reach.reach(service, env).await? else { return Ok(None) };
+        let Some(at) = self.reach.reach(service, env, opts.view.as_deref()).await? else { return Ok(None) };
         let shot = self.runtime.screenshot_in(&at.container, at.port, opts).await;
         drop(at.hold);
         shot.map(Some)
     }
 
     async fn try_page(&self, service: &str, env: &str, path: &str, steps: &[roll_previews::settings::Step], login: Option<&roll_previews::ports::Login>) -> anyhow::Result<Option<roll_previews::ports::Tried>> {
-        let Some(at) = self.reach.reach(service, env).await? else { return Ok(None) };
+        let Some(at) = self.reach.reach(service, env, None).await? else { return Ok(None) };
         let tried = self.runtime.try_in(&at.container, at.port, path, steps, login).await;
         drop(at.hold);
         tried.map(Some)
@@ -682,10 +682,11 @@ impl super::fleet::Shoot for AppsShots {
 
 /// Where a roll apps instance can be screenshotted (roll apps' `Apps::reachable`): its container
 /// on this host and the port the app listens on inside it, the instance woken and kept awake
-/// while the answer lives. `None` where there's nothing to join (Fargate).
+/// while the answer lives. `None` where there's nothing to join (Fargate). With `view`, that view
+/// of the environment's instance instead (roll apps' `Apps::reachable_view`), never the live one.
 #[async_trait]
 pub trait Reach: Send + Sync {
-    async fn reach(&self, service: &str, env: &str) -> anyhow::Result<Option<Reached>>;
+    async fn reach(&self, service: &str, env: &str, view: Option<&str>) -> anyhow::Result<Option<Reached>>;
 }
 
 /// roll previews' notes for roll apps' feedback button, by the preview's environment name.
@@ -1015,8 +1016,12 @@ pub struct AppsReach(pub Arc<apps_control::Apps>);
 
 #[async_trait]
 impl Reach for AppsReach {
-    async fn reach(&self, service: &str, env: &str) -> anyhow::Result<Option<Reached>> {
-        Ok(self.0.reachable(service, env).await?.map(|r| Reached { container: r.container.clone(), port: r.port, hold: Box::new(r) }))
+    async fn reach(&self, service: &str, env: &str, view: Option<&str>) -> anyhow::Result<Option<Reached>> {
+        let r = match view {
+            Some(v) => self.0.reachable_view(service, env, v).await?,
+            None => self.0.reachable(service, env).await?,
+        };
+        Ok(r.map(|r| Reached { container: r.container.clone(), port: r.port, hold: Box::new(r) }))
     }
 }
 

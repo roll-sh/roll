@@ -594,6 +594,36 @@ async fn sigterm_parks_a_waiting_run_and_the_answer_resumes_it_after_a_restart()
     assert!(status.success(), "{status:?}");
 }
 
+/// `roll agent machine set` gives a machine (by name) a role, a colour, tags and a lifetime, and
+/// `--keep` takes the lifetime off; `list` shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_set_marks_a_machine() {
+    let e = env().await;
+    let (s, v) = e.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "scratch" }))).await;
+    assert!(s.is_success(), "{v}");
+    let m = |args: &[&str]| {
+        let mut v = vec!["--json", "agent", "machine", "--owner", "acme"];
+        v.extend_from_slice(args);
+        v.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    let run = |args: Vec<String>| {
+        let e = &e;
+        async move {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = e.run(&refs).await;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        }
+    };
+    let v = run(m(&["set", "scratch", "--role", "development", "--color", "teal", "--tag", "eu", "--tag", "gpu", "--expires", "24h"])).await;
+    assert_eq!(v["appearance"], json!({ "color": "teal", "role": "development", "tags": ["eu", "gpu"] }));
+    assert_eq!(v["temporary"]["lifetime"], json!({ "idle_hours": 24 }));
+    let v = run(m(&["set", "scratch", "--keep"])).await;
+    assert_eq!(v.get("temporary"), None, "{v}");
+    let listed = run(m(&["list"])).await;
+    assert_eq!(listed[0]["appearance"]["role"], "development");
+}
+
 /// `roll agent automation …` drives the automation routes: create from a file, list, get,
 /// disable and enable, run (waiting for the run, exit 1 unless it succeeded), runs, show,
 /// test, catalog, delete; an unknown automation name fails with exit 1.

@@ -3,10 +3,10 @@
 //! resource side's checks are roll-access's (`roll_access::dpop`).
 
 use base64::Engine as _;
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+use roll_crypto::ring::rand::SystemRandom;
+use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use serde_json::{Value, json};
-use sha2::Digest as _;
+use roll_crypto::sha2::Digest as _;
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -14,7 +14,7 @@ fn b64(bytes: &[u8]) -> String {
 
 /// `ath`: the access token's SHA-256, base64url (RFC 9449 4.2).
 pub fn ath(token: &str) -> String {
-    b64(&sha2::Sha256::digest(token.as_bytes()))
+    b64(&roll_crypto::sha2::Sha256::digest(token.as_bytes()))
 }
 
 /// What a proof's `htu` is for a request to `url`: without its query and fragment, a WebSocket's
@@ -48,7 +48,7 @@ impl Key {
     }
 
     fn from_der(der: &[u8]) -> Result<Key, String> {
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &SystemRandom::new()).map_err(|_| "not a P-256 DPoP key".to_string())?;
+        let pair = roll_crypto::ring::ecdsa_from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der).map_err(|_| "not a P-256 DPoP key".to_string())?;
         Ok(Key { pair, pkcs8: der.to_vec() })
     }
 
@@ -69,7 +69,7 @@ impl Key {
         let j = self.jwk();
         // The required members, in lexical order, no whitespace.
         let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#, j["x"].as_str().unwrap_or_default(), j["y"].as_str().unwrap_or_default());
-        b64(&sha2::Sha256::digest(canonical.as_bytes()))
+        b64(&roll_crypto::sha2::Sha256::digest(canonical.as_bytes()))
     }
 
     /// A proof for one request: `htm` its method, `url` where it goes ([`htu`] is taken of it), and

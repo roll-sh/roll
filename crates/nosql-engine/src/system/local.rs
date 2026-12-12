@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use md5::{Digest, Md5};
 use nosql_types::Dialect;
 
 use super::{Registry, TableDef, VRow, VirtualContext, VirtualTable, c, def, val};
@@ -210,7 +209,7 @@ pub fn register(r: &mut Registry, d: Dialect) {
 pub fn tokens(host_id: &[u8; 16], n: u32) -> Vec<i64> {
     let mut out: Vec<i64> = (0..n)
         .map(|i| {
-            let mut h = Md5::new();
+            let mut h = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::Cql);
             h.update(host_id);
             h.update(i.to_be_bytes());
             let d = h.finalize();

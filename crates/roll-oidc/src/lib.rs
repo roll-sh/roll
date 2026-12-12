@@ -242,7 +242,7 @@ impl Key {
     }
 
     fn verify(&self, alg: Alg, msg: &[u8], sig: &[u8]) -> bool {
-        use ring::signature;
+        use roll_crypto::ring::signature;
         if !self.fits(alg) {
             return false;
         }
@@ -480,7 +480,7 @@ pub fn check(jwt: &Jwt<'_>, keys: Keyring<'_>, policy: &Policy<'_>, now_s: i64) 
 }
 
 fn hmac_ok(alg: Alg, secret: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    use ring::hmac;
+    use roll_crypto::ring::hmac;
     let algorithm = match alg {
         Alg::Hs256 => hmac::HMAC_SHA256,
         Alg::Hs384 => hmac::HMAC_SHA384,
@@ -996,8 +996,8 @@ mod tests {
     fn a_policy_holds_algorithms_keys_and_times() {
         use super::{Alg, KeySet, Keyring, Policy, check};
         use base64::Engine;
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-        let rng = ring::rand::SystemRandom::new();
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
         let point = pair.public_key().as_ref();
@@ -1007,7 +1007,7 @@ mod tests {
         let now = 1_800_000_000;
         let claims = json!({ "iss": "https://idp.example", "aud": ["a", "b"], "exp": now + 600, "iat": now - 5, "sub": "s" });
         let es = |c: &Json, kid: &str| signed(json!({ "alg": "ES256", "kid": kid }), c.clone(), |m| pair.sign(&rng, m).unwrap().as_ref().to_vec());
-        let hs = |c: &Json, key: &[u8]| signed(json!({ "alg": "HS256" }), c.clone(), |m| ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), m).as_ref().to_vec());
+        let hs = |c: &Json, key: &[u8]| signed(json!({ "alg": "HS256" }), c.clone(), |m| roll_crypto::ring::hmac::sign(&roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA256, key), m).as_ref().to_vec());
         let policy = Policy { issuer: "https://idp.example/", exact_issuer: false, audiences: &["b"], algs: &[Alg::Es256, Alg::Hs256], leeway_s: 60, max_lifetime_s: None, require_iat: true, audience_claim: "aud" };
         let ok = |t: &str, keys: Keyring| check(&Jwt::parse(t).unwrap(), keys, &policy, now);
         let secret = [7u8; 32];

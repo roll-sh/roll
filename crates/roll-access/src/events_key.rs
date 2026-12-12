@@ -46,7 +46,7 @@ pub const RETIRE_AFTER_MS: i64 = 86_400_000;
 /// What sealing the signing keys needs of the deployment key: the current one's seals, the
 /// previous and next ones' open too, while a rotation runs. Never printed.
 #[derive(Clone)]
-pub struct EventsKey(Arc<roll_keyring::Ring<ring::aead::LessSafeKey>>);
+pub struct EventsKey(Arc<roll_keyring::Ring<roll_crypto::ring::aead::LessSafeKey>>);
 
 impl std::fmt::Debug for EventsKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,23 +69,23 @@ impl EventsKey {
         Some(EventsKey(Arc::new(keys.ring(|k| EventsKey::derive(k).ok_or(())).ok()?)))
     }
 
-    fn derive(secret: &str) -> Option<ring::aead::LessSafeKey> {
+    fn derive(secret: &str) -> Option<roll_crypto::ring::aead::LessSafeKey> {
         let secret = secret.trim();
         if secret.len() < 32 {
             return None;
         }
-        let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-        let seal = ring::hmac::sign(&root, b"roll-access:mcp-events-key:v1");
-        Some(ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, seal.as_ref()).ok()?))
+        let root = roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let seal = roll_crypto::ring::hmac::sign(&root, b"roll-access:mcp-events-key:v1");
+        Some(roll_crypto::ring::aead::LessSafeKey::new(roll_crypto::ring::aead::UnboundKey::new(&roll_crypto::ring::aead::AES_256_GCM, seal.as_ref()).ok()?))
     }
 
     fn seal(&self, aad: &str, plain: &[u8]) -> Result<String> {
-        use ring::rand::SecureRandom as _;
+        use roll_crypto::ring::rand::SecureRandom as _;
         let failed = || Error::Internal("sealing the MCP Events signing key failed".into());
         let mut nonce = [0u8; 12];
-        ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| failed())?;
+        roll_crypto::ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| failed())?;
         let mut buf = plain.to_vec();
-        self.0.sealing().seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad.as_bytes()), &mut buf).map_err(|_| failed())?;
+        self.0.sealing().seal_in_place_append_tag(roll_crypto::ring::aead::Nonce::assume_unique_for_key(nonce), roll_crypto::ring::aead::Aad::from(aad.as_bytes()), &mut buf).map_err(|_| failed())?;
         Ok(format!("v1:{}", b64(&[&nonce[..], &buf].concat())))
     }
 
@@ -97,7 +97,7 @@ impl EventsKey {
         let (nonce, ct) = raw.split_at(12);
         self.0.open(|k| {
             let mut buf = ct.to_vec();
-            k.open_in_place(ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?, ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok().map(|p| p.to_vec())
+            k.open_in_place(roll_crypto::ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?, roll_crypto::ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok().map(|p| p.to_vec())
         })
     }
 }
@@ -106,7 +106,7 @@ impl EventsKey {
 #[derive(Clone)]
 pub struct Signer {
     pub kid: String,
-    pair: Arc<ring::signature::Ed25519KeyPair>,
+    pair: Arc<roll_crypto::ring::signature::Ed25519KeyPair>,
 }
 
 impl std::fmt::Debug for Signer {
@@ -143,14 +143,14 @@ fn live_rows(c: &Conn<'_>) -> code_sql::Result<Vec<KeyRow>> {
 
 /// The row's pair when the row is roll's: it opens with the deployment key, bound to its kid and
 /// public half, and is the private half of `x`.
-fn open_row(key: &EventsKey, r: &KeyRow) -> Option<ring::signature::Ed25519KeyPair> {
-    use ring::signature::KeyPair as _;
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&key.open(&aad(&r.kid, &r.x), &r.sealed)?).ok()?;
+fn open_row(key: &EventsKey, r: &KeyRow) -> Option<roll_crypto::ring::signature::Ed25519KeyPair> {
+    use roll_crypto::ring::signature::KeyPair as _;
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(&key.open(&aad(&r.kid, &r.x), &r.sealed)?).ok()?;
     (b64(pair.public_key().as_ref()) == r.x).then_some(pair)
 }
 
 /// roll's live rows; one that isn't roll's is left out with a warning naming its kid.
-fn rolls(key: &EventsKey, rows: Vec<KeyRow>) -> Vec<(KeyRow, ring::signature::Ed25519KeyPair)> {
+fn rolls(key: &EventsKey, rows: Vec<KeyRow>) -> Vec<(KeyRow, roll_crypto::ring::signature::Ed25519KeyPair)> {
     rows.into_iter()
         .filter_map(|r| match open_row(key, &r) {
             Some(p) => Some((r, p)),
@@ -163,10 +163,10 @@ fn rolls(key: &EventsKey, rows: Vec<KeyRow>) -> Vec<(KeyRow, ring::signature::Ed
 }
 
 fn new_row(key: &EventsKey, signs_from: i64) -> Result<KeyRow> {
-    use ring::signature::KeyPair as _;
+    use roll_crypto::ring::signature::KeyPair as _;
     let failed = || Error::Internal("making the MCP Events signing key failed".into());
-    let der = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_| failed())?;
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| failed())?;
+    let der = roll_crypto::ring::signature::Ed25519KeyPair::generate_pkcs8(&roll_crypto::ring::rand::SystemRandom::new()).map_err(|_| failed())?;
+    let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| failed())?;
     let (kid, x) = (crate::new_id("mek"), b64(pair.public_key().as_ref()));
     Ok(KeyRow { sealed: key.seal(&aad(&kid, &x), der.as_ref())?, kid, x, signs_from })
 }

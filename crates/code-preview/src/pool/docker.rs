@@ -128,9 +128,9 @@ pub struct DockerBackend {
 impl DockerBackend {
     /// The backend of this roll home (its names carry a digest of the home's path).
     pub fn new(engine: Engine) -> Arc<DockerBackend> {
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let home = home_dir().map(|h| h.display().to_string()).unwrap_or_default();
-        let digest = hex::encode(&sha2::Sha256::digest(home.as_bytes())[..4]);
+        let digest = hex::encode(&roll_crypto::sha2::Sha256::digest(home.as_bytes())[..4]);
         Self::with_prefix(engine, &format!("roll-ci-{digest}"))
     }
 

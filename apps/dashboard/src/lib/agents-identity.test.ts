@@ -119,7 +119,7 @@ describe("canvas edges", () => {
     const tint = (to: string) => g.edges.find((e) => e.to === to)?.tint;
     expect(tint("p:prj_1")).toBe("--id-teal");
     expect(tint("t:thr_1")).toBe("--id-teal");
-    expect(g.nodes.get("m:mch_1")?.tint).toBe("--id-violet");
+    expect(g.nodes.get("m:mch_1")?.tint).toBe("--bot-violet");
   });
 });
 

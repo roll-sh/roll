@@ -583,7 +583,8 @@ pub async fn infer_documents(cluster: &crate::cluster::Cluster, docs: &[(&Mappin
                 req.input_type = Some("internal_ingest".into());
                 Some(service.infer(cluster, ep, &req).await)
             });
-            let answers = futures::future::join_all(calls).await;
+            // Branches of the request: its slots go back only while every call of the wave waits.
+            let answers = crate::thread_pool::join_branches(calls.collect()).await;
             for (live, answer) in lives.iter().zip(answers) {
                 let Some(answer) = answer else { continue };
                 match answer {

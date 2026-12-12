@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 /// The internal route a screenshot of a roll apps instance comes in on, from another node.
 pub const SHOT: &str = "/internal/previews/apps-shot";
+/// [`SHOT`] in a view of the environment (`ShotOptions::view`): a route of its own, so a holder
+/// that predates views refuses it (404) rather than shoot the environment's live instance.
+pub const SHOT_VIEW: &str = "/internal/previews/apps-shot-view";
 /// The internal route an agent's run on a roll apps instance's page comes in on.
 pub const TRY: &str = "/internal/previews/apps-try";
 
@@ -66,6 +69,7 @@ struct Holder {
 pub fn internal_router(local: Arc<dyn Shoot>, report: Arc<dyn Report>, cluster: Arc<Cluster>) -> axum::Router {
     axum::Router::new()
         .route(SHOT, axum::routing::post(shot))
+        .route(SHOT_VIEW, axum::routing::post(shot))
         .route(TRY, axum::routing::post(tried))
         .route(REPORT, axum::routing::post(reported))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
@@ -122,7 +126,8 @@ pub async fn shoot(cluster: Option<&Arc<Cluster>>, local: &dyn Shoot, service: &
     if let Some(c) = cluster
         && let Some(holder) = elsewhere(c, service).await
     {
-        return on(c, &holder, SHOT, serde_json::json!({ "service": service, "env": env, "opts": opts })).await;
+        let route = if opts.view.is_some() { SHOT_VIEW } else { SHOT };
+        return on(c, &holder, route, serde_json::json!({ "service": service, "env": env, "opts": opts })).await;
     }
     local.shoot(service, env, opts).await
 }
@@ -171,7 +176,7 @@ mod tests {
     impl Shoot for Here {
         async fn shoot(&self, service: &str, env: &str, opts: &ShotOptions) -> anyhow::Result<Option<Shot>> {
             let text = format!("{} took {service} {env} {}", self.0, opts.pages.join(","));
-            Ok(Some(Shot { png: vec![137, 80, 78, 71], speed: None, health: None, a11y: None, phone: Some(vec![1, 2]), pages: Vec::new(), text: Some(text), links: None, api: None, crops: vec![("n1".into(), vec![3])] , bodies: Vec::new(), login: None, skipped: Default::default(), container_ms: 0 }))
+            Ok(Some(Shot { png: vec![137, 80, 78, 71], speed: None, health: None, a11y: None, phone: Some(vec![1, 2]), pages: Vec::new(), text: Some(text), links: None, api: None, crops: vec![("n1".into(), vec![3])] , bodies: Vec::new(), login: None, skipped: Default::default(), coverage: Vec::new(), container_ms: 0 }))
         }
         async fn try_page(&self, service: &str, env: &str, path: &str, steps: &[Step], login: Option<&roll_previews::ports::Login>) -> anyhow::Result<Option<Tried>> {
             let text = format!("{} tried {service} {env} {path} {}", self.0, steps.len());

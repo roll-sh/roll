@@ -26,7 +26,7 @@ use crate::xpack::inference::results::{Ranked, Results};
 use crate::xpack::inference::stream::{Decode, Streaming};
 use crate::xpack::inference::settings::{Reader, validation};
 use crate::xpack::inference::{Endpoint, Request, TaskType};
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -244,7 +244,7 @@ fn credentials_error(msg: impl Into<String>) -> EsError {
 /// The access token of an endpoint's service account, from the cache or a new one.
 async fn access_token(cluster: &Cluster, ep: &Endpoint, timeout: Duration) -> EsResult<String> {
     let sa = ep.secret(cluster, "service_account_json")?.unwrap_or_default();
-    let key = format!("{}\u{0}{}\u{0}{}", cluster.config.name, ep.id, hex(&sha2::Sha256::digest(sa.as_bytes())));
+    let key = format!("{}\u{0}{}\u{0}{}", cluster.config.name, ep.id, hex(&roll_crypto::sha2::Sha256::digest(sa.as_bytes())));
     let now = Instant::now();
     if let Some(t) = TOKENS.lock().get(&key).filter(|t| t.expires > now + REFRESH_MARGIN) {
         return Ok(t.value.clone());
@@ -269,10 +269,10 @@ async fn access_token(cluster: &Cluster, ep: &Endpoint, timeout: Duration) -> Es
         "iss": email,
         "scope": "https://www.googleapis.com/auth/cloud-platform",
     });
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    let mut header = roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::RS256);
     header.kid = field("private_key_id");
-    let signing = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|_| credentials_error("Invalid PKCS#8 data."))?;
-    let jwt = jsonwebtoken::encode(&header, &claims, &signing).map_err(|_| credentials_error("Failed to sign the service account's token request"))?;
+    let signing = roll_crypto::jwt::EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|_| credentials_error("Invalid PKCS#8 data."))?;
+    let jwt = roll_crypto::jwt::encode(&header, &claims, &signing).map_err(|_| credentials_error("Failed to sign the service account's token request"))?;
     let body = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}");
     let headers = vec![("Content-Type".to_string(), "application/x-www-form-urlencoded; charset=UTF-8".to_string()), ("Accept".to_string(), "*/*".to_string())];
     let call = Call { inference_id: &ep.id, url: token_url, headers, body: body.into_bytes(), timeout, retry: http::retry_server_errors, per_minute: None };

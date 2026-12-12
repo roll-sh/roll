@@ -835,6 +835,7 @@ fn every_tool() -> Vec<Value> {
                 "delegate": json!({ "type": ["string", "null"], "description": "The bot that does it (its handle, owner/handle or id), or null to take it back" }),
                 "parent_id": json!({ "type": ["string", "null"], "description": "The goal it's part of (its id or #number), or null for none" }),
                 "acceptance": acceptance.clone(),
+                "duplicate_of": json!({ "type": ["integer", "null"], "description": "Close it as a duplicate of another issue of the repo (its number), or null to take the mark off" }),
             }),
             &["work"],
             false,

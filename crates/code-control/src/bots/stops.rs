@@ -89,8 +89,13 @@ async fn bot_estop(State(code): S, caller: Caller, Path((owner, handle)): Path<(
         }
         let open = c.query("SELECT id FROM bot_sessions WHERE bot_id = ? AND open = 1", [bot.id.as_str()], |r| r.get(0))?;
         let sessions = stop_all(c, &mut promised, &mut kept, open, &by)?;
+        // Its keys on the model gateway end with it (§6.1).
+        super::gateway::revoke_on(c, super::gateway::Keys::Bot(&bot.id))?;
         Ok((sessions, kept, promised))
     })?;
+    if on {
+        code.send_gateway_revokes(&o.id);
+    }
     emit_comments(&code, &mut promised, kept);
     code.after_stops(&[o.id.as_str()], &sessions);
     if !on {
@@ -131,8 +136,13 @@ async fn owner_estop(State(code): S, caller: Caller, Path(owner): Path<String>, 
             |r| r.get(0),
         )?;
         let sessions = stop_all(c, &mut promised, &mut kept, open, &by)?;
+        // Its bots' keys on its model gateway end with them (§6.1).
+        super::gateway::revoke_on(c, super::gateway::Keys::Owner(&o.id))?;
         Ok((sessions, owners, kept, promised))
     })?;
+    if on {
+        code.send_gateway_revokes(&o.id);
+    }
     emit_comments(&code, &mut promised, kept);
     let owners: Vec<&str> = owners.iter().map(String::as_str).collect();
     code.after_stops(&owners, &sessions);
@@ -163,8 +173,12 @@ async fn set_state(code: Arc<Code>, caller: Caller, owner: String, handle: Strin
             let (mut promised, mut kept) = (Promises::default(), Vec::new());
             c.execute("UPDATE bots SET state = ?, updated_at = ? WHERE id = ?", params![state, now(), bot.id])?;
             audit(c, &o.id, Some(&bot.id), &actor, if state == "paused" { "paused" } else { "resumed" }, &json!({}))?;
-            // A pause stops what the bot's turns set other bots doing (§5.10).
+            // A pause stops what the bot's turns set other bots doing (§5.10), and ends its keys on
+            // the model gateway (§6.1).
             let moved = if state == "paused" { super::exchanges::cascade_from_bot(c, &mut promised, &mut kept, &bot.id, &by)? } else { vec![] };
+            if state != "active" {
+                super::gateway::revoke_on(c, super::gateway::Keys::Bot(&bot.id))?;
+            }
             if let Some(a) = &acting {
                 let (kind, verb) = if state == "paused" { ("bot.paused", "Paused") } else { ("bot.resumed", "Resumed") };
                 let who = if a.bot.id == bot.id { "itself".to_string() } else { format!("@{}", bot.handle) };
@@ -176,6 +190,8 @@ async fn set_state(code: Arc<Code>, caller: Caller, owner: String, handle: Strin
         super::exchanges::after(&code, moved);
         if state == "active" {
             code.wake_held(&o.id)?;
+        } else {
+            code.send_gateway_revokes(&o.id);
         }
     }
     Ok(Json(bot_json(&code, &reload(&code, &bot)?)?))

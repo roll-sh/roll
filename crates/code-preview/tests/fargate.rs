@@ -595,7 +595,7 @@ async fn a_preview_is_a_task_the_node_proxies_to_and_stops() {
     assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
 
     // Closing the change stops its task.
-    code.close_change(&code.change_or_404(&c.id).unwrap()).unwrap();
+    code.close_change(&code.change_or_404(&c.id).unwrap(), None).unwrap();
     until("the preview's task to stop", 30, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
 }
 

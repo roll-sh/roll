@@ -17,8 +17,8 @@
 //! `Signature not yet current` and `login=false` fragments; the remaining texts follow DynamoDB.
 
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::http::HttpRequest;

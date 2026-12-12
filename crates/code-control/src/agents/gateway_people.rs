@@ -145,7 +145,7 @@ pub(crate) fn maker_in(code: &Code, owner_id: &str, maker: Option<&str>) -> bool
 }
 
 /// `person`'s place in the owner now: `None` when they're out of it.
-fn role_now(code: &Code, owner_id: &str, person: &str) -> Result<Option<GatewayRole>> {
+pub(crate) fn role_now(code: &Code, owner_id: &str, person: &str) -> Result<Option<GatewayRole>> {
     if person == owner_id {
         return Ok(Some(GatewayRole::Owner));
     }
@@ -169,6 +169,8 @@ pub(crate) async fn apply_member_limits(code: &Code, owner_id: &str, host: &Mach
     if p.host.0 != host.id {
         return;
     }
+    // The bots' keys too: the members' models, and a member's day for the turns they ask.
+    crate::bots::gateway::sync_limits(code, owner_id, host).await;
     let wanted = p.member_limits.for_member();
     let clients = host.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_deref()).map(|g| g.clients.clone()).unwrap_or_default();
     for c in clients.into_iter().filter(|c| c.public && c.limits != wanted) {
@@ -277,6 +279,8 @@ impl Code {
                 params![now(), org, person],
             )?;
             c.execute("DELETE FROM agent_gateway_holds WHERE owner_id = ? AND person_id = ?", params![org, person])?;
+            // The org's bots' keys for the turns they asked.
+            crate::bots::gateway::revoke_on(c, crate::bots::gateway::Keys::Person { owner: org, person })?;
             Ok(())
         })?;
         if let Ok(rt) = tokio::runtime::Handle::try_current() {

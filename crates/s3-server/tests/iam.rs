@@ -179,8 +179,8 @@ fn base32_decode(s: &str) -> Vec<u8> {
 }
 
 fn totp(seed: &[u8], unix_s: i64) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, seed);
-    let h = ring::hmac::sign(&key, &((unix_s / 30) as u64).to_be_bytes());
+    let key = roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, seed);
+    let h = roll_crypto::ring::hmac::sign(&key, &((unix_s / 30) as u64).to_be_bytes());
     let h = h.as_ref();
     let o = (h[19] & 0x0f) as usize;
     let n = u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]) % 1_000_000;

@@ -341,7 +341,8 @@ fn gateway_allowed(code: &Code, opener: &MachineRow) -> Result<MachineRow, Strin
     if host.id == opener.id {
         return Err("the gateway's own machine reaches it on loopback".into());
     }
-    if !p.member(&agent_proto::MachineId(opener.id.clone())).is_some_and(|m| m.client.is_some() && m.relay) {
+    // A member through roll, or a bot's home holding its key on the gateway (docs/code/bots.md §6.1).
+    if !p.member(&agent_proto::MachineId(opener.id.clone())).is_some_and(|m| m.client.is_some() && m.relay) && !crate::bots::gateway::holds_key(db, &opener.owner_id, &opener.id).map_err(&internal)? {
         return Err(format!("{} doesn't use the gateway through roll: join it to the gateway first", opener.name));
     }
     Ok(host)

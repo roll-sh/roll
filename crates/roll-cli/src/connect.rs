@@ -328,8 +328,8 @@ fn save(here: &Here, record: &Record) -> anyhow::Result<()> {
 
 /// The SHA-256 of what `roll connect` wrote somewhere, hex.
 fn fingerprint(text: &str) -> String {
-    use sha2::Digest as _;
-    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    use roll_crypto::sha2::Digest as _;
+    roll_crypto::sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn value_fingerprint(v: &Value) -> String {

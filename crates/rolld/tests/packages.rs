@@ -11,7 +11,7 @@
 mod common;
 
 use serde_json::{Value, json};
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -76,7 +76,7 @@ async fn start_with(env: &[(&str, &str)]) -> Rolld {
 }
 
 fn digest(b: &[u8]) -> String {
-    format!("sha256:{:x}", sha2::Sha256::digest(b))
+    format!("sha256:{:x}", roll_crypto::sha2::Sha256::digest(b))
 }
 
 impl Rolld {

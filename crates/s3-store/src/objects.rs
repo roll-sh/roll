@@ -9,7 +9,6 @@ use crate::rows::{self, Entry, Merger, Row};
 use crate::store::{Store, find_bucket};
 use crate::validate::{self, bare_etag};
 use crate::versioning;
-use md5::{Digest, Md5};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,7 +99,7 @@ const PART_COLS: &str = "part_number, size, etag, checksum, backend_etag, create
 
 /// MD5 hex of a string (for ETags of parts copied server-side, whose bytes we don't see).
 fn md5_hex(data: &[u8]) -> String {
-    Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    roll_crypto::legacy::md5(roll_crypto::legacy::Use::S3Md5, data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// S3's multipart ETag: MD5 of the parts' binary MD5s, then `-<count>`.
@@ -112,7 +111,7 @@ fn multipart_etag(parts: &[Part]) -> String {
 /// `md5(md5s)-<parts>`.
 pub fn multipart_etag_of<'a>(etags: impl ExactSizeIterator<Item = &'a str>) -> String {
     let n = etags.len();
-    let mut h = Md5::new();
+    let mut h = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::S3Md5);
     for etag in etags {
         let bytes: Vec<u8> = (0..etag.len() / 2).filter_map(|i| u8::from_str_radix(etag.get(2 * i..2 * i + 2)?, 16).ok()).collect();
         if bytes.len() == 16 {
@@ -997,8 +996,8 @@ mod tests {
     fn multipart_etags() {
         let part = |etag: &str| Part { part_number: 1, size: 1, etag: etag.into(), checksum: None, backend_etag: String::new(), created_at: 0 };
         let a = md5_hex(b"a");
-        let mut h = Md5::new();
-        h.update(Md5::digest(b"a"));
+        let mut h = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::S3Md5);
+        h.update(roll_crypto::legacy::md5(roll_crypto::legacy::Use::S3Md5, b"a"));
         let want: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(multipart_etag(&[part(&a)]), format!("{want}-1"));
         // Non-MD5 ETags (copied parts) still give a stable, distinct result.

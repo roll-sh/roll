@@ -532,7 +532,7 @@ async fn moving_passes_the_sealed_box_from_machine_to_machine() {
 /// gateway still moves, its settings by `gateway.configure`, nothing sealed. The answer names each
 /// key that stayed behind; members join again and the old machine forgets it, as in any move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
+async fn moving_from_a_roll_too_old_to_export_names_what_stayed_and_the_role_follows() {
     let w = Arc::new(world().await);
     let base = "/v1/code/agents/acme/gateway";
     let (old, old_token) = w.machine("model-access").await;
@@ -542,6 +542,12 @@ async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
     let mut n = connect(&w.url, &new_token, hello(2)).await;
     let mut m = connect(&w.url, &member_token, hello(3)).await;
     assert_eq!(w.req("PUT", base, Some(plan(&old, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    // The gateway's role is its host's (docs/code/agents.md, "Roles"), and follows it below.
+    let role = |w: Arc<World>, id: String| async move {
+        let (_, v) = w.req("GET", "/v1/code/agents/acme/machines", None, &w.owner).await;
+        v.as_array().unwrap().iter().find(|m| m["id"] == id.as_str()).unwrap()["appearance"]["role"].clone()
+    };
+    assert_eq!(role(w.clone(), old.clone()).await, "gateway");
     let pending = {
         let w = w.clone();
         let body = json!({ "machine": member });
@@ -588,6 +594,7 @@ async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
     assert_eq!((v["plan"]["host"].as_str(), v["wiped"].as_bool()), (Some(new.as_str()), Some(true)), "{v}");
     assert_eq!(v["plan"]["members"][0]["client"], "gwc_0000000000000002");
     assert_eq!(v["left"], json!([{ "what": "Anthropic's key", "why": agent_proto::gateway::MOVE_OLD_KEY }]), "the sealed key stayed, and says so");
+    assert_eq!((role(w.clone(), new.clone()).await, role(w.clone(), old.clone()).await), (json!("gateway"), Value::Null), "the role moved with it");
 }
 
 /// A public key's request as the host's gateway would get it: the whole request (head and body)
@@ -647,7 +654,7 @@ async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoke
         let Command::GatewayClientIssue { name, machine, seal_key: to, public, limits, by } = c else { panic!("not gateway.client.issue: {c:?}") };
         assert_eq!((machine, to, public, limits.daily_tokens, by.is_some()), (None, seal_key(9), true, Some(1000), true));
         let key = roll_auth::credentials::new_secret("rgk_");
-        let hash = { use sha2::Digest; hex::encode(sha2::Sha256::digest(key.as_bytes())) };
+        let hash = { use roll_crypto::sha2::Digest; hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())) };
         let client = GatewayClient { id: format!("gwc_{id_suffix}"), name, public: true, last4: Some(key[key.len() - 4..].into()), ..Default::default() };
         h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box(tag), key_hash: Some(hash) }) }).await;
         key
@@ -1018,7 +1025,7 @@ async fn a_members_page_shows_others_only_as_totals() {
 /// relay. The key.
 async fn answer_issue(h: &mut Daemon, id: String, n: usize) -> String {
     let key = roll_auth::credentials::new_secret("rgk_");
-    let hash = { use sha2::Digest; hex::encode(sha2::Sha256::digest(key.as_bytes())) };
+    let hash = { use roll_crypto::sha2::Digest; hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())) };
     let client = GatewayClient { id: format!("gwc_{n:016x}"), name: format!("key {n}"), public: true, ..Default::default() };
     h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box("K"), key_hash: Some(hash) }) }).await;
     key

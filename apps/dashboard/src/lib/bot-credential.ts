@@ -5,7 +5,7 @@
  * The server decides for real on every turn; this only ever predicts.
  */
 
-import type { Bot, CredentialMode, DecidedBy, OwnerBotSettings, Pool, TurnCredential } from "./bots-api";
+import type { Bot, BotBudget, CredentialMode, DecidedBy, OwnerBotSettings, Pool, TurnCredential } from "./bots-api";
 import { providerName } from "./bot-state";
 
 export interface CredentialContext {
@@ -16,6 +16,8 @@ export interface CredentialContext {
   pool: Pick<Pool, "state" | "when_limited" | "fallback_endpoint"> | null;
   /** Endpoint ids to their names, for the labels ("key 'acme-anthropic'"). */
   endpoints?: Record<string, string>;
+  /** The owner runs a model gateway now; unset when the settings don't say (an org with a pool: `auto` is the pool). */
+  gateway?: boolean;
 }
 
 export interface TurnAsk {
@@ -29,7 +31,10 @@ export interface TurnAsk {
   poolLimited?: boolean;
 }
 
-export type BotForCredential = Pick<Bot, "handle" | "state" | "personal" | "owner_user" | "credential" | "endpoint_id" | "teammates" | "provider" | "estop">;
+export type BotForCredential = Pick<Bot, "handle" | "state" | "personal" | "owner_user" | "credential" | "endpoint_id" | "teammates" | "provider" | "estop"> & {
+  /** Its monthly budget: an org's bot does unattended work on `auto`'s gateway only with one. */
+  budget?: Pick<BotBudget, "monthly_usd">;
+};
 
 export type Decision =
   | { kind: "run"; credential: TurnCredential }
@@ -42,6 +47,8 @@ const label = (mode: CredentialMode, ctx: CredentialContext, provider: string, p
   switch (mode) {
     case "pool":
       return "the org's pool";
+    case "gateway":
+      return "the model gateway";
     case "owner_plan":
     case "asker_plan":
       return `${plan_of ? `@${plan_of}'s` : "a"} ${providerName(provider)} plan`;
@@ -80,11 +87,19 @@ export function decideCredential(bot: BotForCredential, ctx: CredentialContext, 
       if (!poolReady) return { kind: "hold", reason: "no_unattended", text: `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`, decided_by: decided };
       return resolve(bot, ctx, ask, "pool", decided, null, null);
     }
+    // The owner's model gateway: its accounts are the owner's, never an asker's. On `auto`, an
+    // org's bot takes it only with a monthly budget of its own: never unattended and unbounded.
+    const bounded = !ctx.org || (bot.budget?.monthly_usd ?? 0) > 0;
+    if (u === "gateway" || (u === "auto" && ctx.gateway && bounded)) return resolve(bot, ctx, ask, "gateway", decided, null, null);
     const key = u === "endpoint" ? (ctx.settings.unattended_endpoint ?? ctx.settings.default_endpoint) : ctx.settings.default_endpoint;
     if (key) return resolve(bot, ctx, ask, "endpoint", decided, null, key);
     // A person's own bot may do their unattended work on their own plan (paced at 80%, §5.8).
     if (u === "auto" && bot.personal && bot.owner_user) return resolve(bot, ctx, ask, "owner_plan", decided, bot.owner_user, null);
-    return { kind: "hold", reason: "no_unattended", text: `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`, decided_by: decided };
+    const text =
+      u === "auto" && ctx.gateway
+        ? `@${bot.handle} has no monthly budget for work no one is waiting for on the model gateway. ${canSet(ctx)} set one in @${bot.handle} → Budget, or choose the gateway for unattended work in Settings → Bots.`
+        : `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`;
+    return { kind: "hold", reason: "no_unattended", text, decided_by: decided };
   }
 
   // 4. Someone other than its person asks a personal bot.
@@ -106,13 +121,20 @@ export function decideCredential(bot: BotForCredential, ctx: CredentialContext, 
   return resolve(bot, ctx, ask, effectiveDefault(ctx), "owner.default_credential", null, ctx.settings.default_endpoint);
 }
 
-/** What the owner's default means now: `auto` is the pool when the org has one, else each asker's plan; a person's own plan for a person. */
-export function effectiveDefault(ctx: Pick<CredentialContext, "org" | "settings" | "pool">): CredentialMode {
+/**
+ * What the owner's default means now: `auto` is the pool when the org has one, else the owner's
+ * model gateway when it runs one, else each asker's plan (an org) or the person's own (a person).
+ */
+export function effectiveDefault(ctx: Pick<CredentialContext, "org" | "settings" | "pool" | "gateway">): CredentialMode {
   const d = ctx.settings.default_credential;
   if (d !== "auto") return d;
-  if (!ctx.org) return "owner_plan";
-  return ctx.pool && ctx.pool.state !== "removing" ? "pool" : "asker_plan";
+  if (ctx.org && ctx.pool && ctx.pool.state !== "removing") return "pool";
+  if (ctx.gateway) return "gateway";
+  return ctx.org ? "asker_plan" : "owner_plan";
 }
+
+/** Whether the owner runs a model gateway, as its settings' `effective_default` says (unknown behind a pool). */
+export const gatewayOf = (s: Pick<OwnerBotSettings, "effective_default">): boolean | undefined => (s.effective_default === "gateway" ? true : s.effective_default === "pool" ? undefined : false);
 
 function resolve(bot: BotForCredential, ctx: CredentialContext, ask: TurnAsk, mode: CredentialMode, decided_by: DecidedBy, plan_of: string | null, endpoint: string | null): Decision {
   const run = (m: CredentialMode, d: DecidedBy, of: string | null, ep: string | null): Decision => ({
@@ -145,6 +167,9 @@ function resolve(bot: BotForCredential, ctx: CredentialContext, ask: TurnAsk, mo
     }
     case "owner_plan":
       return run("owner_plan", decided_by, plan_of ?? bot.owner_user, null);
+    case "gateway":
+      if (ctx.gateway === false) return { kind: "hold", reason: "no_gateway", text: `No model gateway is running here. ${canSet(ctx)} set up model access in Agents.`, decided_by };
+      return run("gateway", decided_by, null, null);
     case "endpoint": {
       const ep = endpoint ?? ctx.settings.default_endpoint;
       if (!ep) return { kind: "refuse", reason: "no_endpoint", text: "No key or endpoint is chosen for this." };

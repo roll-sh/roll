@@ -1363,8 +1363,30 @@ impl Runtime for Docker {
         }
     }
 
-    async fn remove_volume(&self, name: &str) {
-        let _ = docker(&["volume", "rm", "-f", name]).await;
+    async fn remove_volume(&self, name: &str) -> anyhow::Result<bool> {
+        if !volume_exists(name).await? {
+            return Ok(false);
+        }
+        // `-f` leaves a volume in use. Only roll apps' own helpers that mount it go first (the
+        // hourly `du`, a backup's, an export's or a restore's), by their exact role labels; anything
+        // else that mounts it, an instance of the environment's own included, keeps it (an error,
+        // a 409), never removed here.
+        let holds = format!("volume={name}");
+        for role in HELPER_ROLES {
+            let helper = format!("label={LABEL}={role}");
+            for id in docker(&["ps", "-aq", "--filter", &holds, "--filter", &helper]).await?.split_whitespace() {
+                docker(&["rm", "-fv", id]).await?;
+            }
+        }
+        let others = docker(&["ps", "-aq", "--filter", &holds]).await?;
+        if !others.trim().is_empty() {
+            bail!("volume {name} is in use by {} container(s) that aren't roll apps' helpers", others.split_whitespace().count());
+        }
+        let removed = docker(&["volume", "rm", name]).await;
+        if volume_exists(name).await? {
+            bail!("volume {name} is still there: {}", removed.err().map_or_else(|| "in use".to_string(), |e| format!("{e:#}")));
+        }
+        Ok(true)
     }
 
     async fn ensure_peer(&self, spec: &super::PeerSpec) -> anyhow::Result<()> {
@@ -2112,6 +2134,22 @@ fn waker_config(spec: &InstanceSpec, sandbox: &str) -> serde_json::Value {
 /// with it, [`Runtime::remove`]), so nothing mistakes one for an instance of its own.
 const LISTED: &str = "{{.Names}} {{.Label \"sh.roll.apps.role\"}}";
 
+/// The role labels (`sh.roll.apps=<role>`) of roll apps' short-lived helpers that mount a volume:
+/// the only containers [`Runtime::remove_volume`] removes.
+const HELPER_ROLES: [&str; 4] = ["usage", "backup", "export", "restore"];
+
+/// Whether volume `name` exists: only an answer that lists none says no. Docker failing to answer
+/// (restarting, a timeout) is an error, never "not there".
+async fn volume_exists(name: &str) -> anyhow::Result<bool> {
+    let only = format!("name=^{}$", regex_escape(name));
+    let out = docker(&["volume", "ls", "-q", "--filter", &only]).await?;
+    Ok(out.lines().any(|l| l.trim() == name))
+}
+
+fn regex_escape(s: &str) -> String {
+    s.chars().flat_map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { vec![c] } else { vec!['\\', c] }).collect()
+}
+
 fn listed(out: anyhow::Result<String>) -> Vec<String> {
     out.map(|s| s.lines().filter_map(|l| l.split_once(' ').map_or(Some(l), |(n, role)| (!matches!(role.trim(), "sidecar" | "flows")).then_some(n))).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default()
 }
@@ -2306,7 +2344,7 @@ pub fn open_builder_name(project: &str) -> String {
 /// socket is (this home's): two rollds on one host (a test's, a developer's) never take each
 /// other's relay.
 fn open_build_key(scratch: &std::path::Path) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let home = Sha256::digest(scratch.with_file_name("egress").to_string_lossy().as_bytes());
     format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
 }

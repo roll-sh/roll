@@ -146,7 +146,7 @@ impl Code {
                     && c.title.starts_with("Revert: ")
                     && matches!(c.state, ChangeState::Open | ChangeState::Queued | ChangeState::Conflict)
                 {
-                    self.close_change(&c)?;
+                    self.close_change(&c, None)?;
                 }
             }
             let body = format!("{}\n\nChecks pass again at `{id}`.", w.body.trim_end());

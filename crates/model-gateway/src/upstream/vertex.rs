@@ -49,11 +49,11 @@ struct Claims<'a> {
 
 /// The signed assertion for `token_uri`, issued at `now` (seconds).
 pub fn assertion(sa: &ServiceAccount, token_uri: &str, now: u64) -> Result<String, String> {
-    let key = jsonwebtoken::EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|_| "the service account's private_key isn't an RSA key".to_string())?;
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    let key = roll_crypto::jwt::EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|_| "the service account's private_key isn't an RSA key".to_string())?;
+    let mut header = roll_crypto::jwt::Header::new(roll_crypto::jwt::Algorithm::RS256);
     header.kid = sa.private_key_id.clone();
     let claims = Claims { iss: &sa.client_email, scope: SCOPE, aud: token_uri, iat: now, exp: now + 3600 };
-    jsonwebtoken::encode(&header, &claims, &key).map_err(|e| format!("signing the Vertex token request: {e}"))
+    roll_crypto::jwt::encode(&header, &claims, &key).map_err(|e| format!("signing the Vertex token request: {e}"))
 }
 
 #[derive(Deserialize)]

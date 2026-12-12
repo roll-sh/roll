@@ -5,7 +5,7 @@ use crate::ids::{ChangesetId, Oid};
 use crate::path::RepoPath;
 use bytes::Bytes;
 use serde::Serialize;
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::collections::BTreeMap;
 
 /// File mode, as git knows it.
@@ -156,7 +156,7 @@ pub struct Changeset {
 
 impl Changeset {
     pub fn id(&self) -> ChangesetId {
-        ChangesetId(sha2::Sha256::digest(self.encode()).into())
+        ChangesetId(roll_crypto::sha2::Sha256::digest(self.encode()).into())
     }
 
     /// First line of the message.

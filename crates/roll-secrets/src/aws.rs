@@ -166,8 +166,8 @@ fn moved_away(old: &AwsRole, to: &str, why: &str) -> Error {
 /// such as `x-amz-target` and a session's `x-amz-security-token`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sigv4(host: &str, region: &str, service: &str, content_type: &str, extra: &[(&str, &str)], body: &[u8], key_id: &str, secret: &str, now: time::OffsetDateTime) -> (Value, String) {
-    use hmac::{Hmac, Mac};
-    use sha2::{Digest, Sha256};
+    use roll_crypto::hmac::{Hmac, Mac};
+    use roll_crypto::sha2::{Digest, Sha256};
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     // Each key of the chain (`kDate`, `kRegion`, `kService`, `kSigning`) is zeroed as it's dropped.
     let hmac = |k: &[u8], m: &str| {

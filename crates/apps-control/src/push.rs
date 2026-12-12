@@ -210,8 +210,8 @@ impl Apps {
                     let host = url::Url::parse(&aud).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
                     // A changed rule, address or secret starts the loop again with it.
                     let digest = {
-                        use sha2::Digest;
-                        hex::encode(sha2::Sha256::digest(format!("{}|{host}|{}", serde_json::to_string(rule).unwrap_or_default(), secret.as_deref().unwrap_or_default())))
+                        use roll_crypto::sha2::Digest;
+                        hex::encode(roll_crypto::sha2::Sha256::digest(format!("{}|{host}|{}", serde_json::to_string(rule).unwrap_or_default(), secret.as_deref().unwrap_or_default())))
                     };
                     // A consumer a loop: the broker gives each a fair share of the partitions, so a
                     // record that's refused holds only its own partition's.

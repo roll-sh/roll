@@ -12,7 +12,7 @@
 
 use regex::Regex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 

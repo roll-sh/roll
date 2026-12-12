@@ -29,6 +29,7 @@ import { btn, input, primary } from "../ui";
 import { SandboxCheckout, SandboxSizePicker } from "./sandbox-size";
 import { SandboxesProblem } from "./sandbox";
 import { MachineIcon } from "./identity";
+import { groupByRole, roleMachine } from "@/lib/machine-roles";
 import { RenameMachineDialog } from "./machine-actions";
 import { useCanvasProjects, type CanvasProjects } from "./machine-projects";
 import { AddProjectDialog, reopenAfterGithub } from "./project-new";
@@ -166,7 +167,10 @@ function useOnline(machine: string | undefined): boolean {
 function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
   const { client, owner, services, sandboxes, startNew } = useAgents();
   const list = sandboxes?.list ?? null;
-  const machines = [...client.data.machines.values()].map((r) => r.value).filter((m) => reachable(m)).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  // The Development machine first (docs/code/agents.md, "Roles"), then by role; a pick still chooses.
+  const dev = roleMachine(client.data, "development");
+  const machines = [...client.data.machines.values()].map((r) => r.value).filter((m) => reachable(m)).sort((a, b) => Number(b.id === dev?.id) - Number(a.id === dev?.id) || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  const groups = groupByRole(machines);
   const [size, setSize] = useState<string | null>(null);
   const [sbName, setSbName] = useState(`${name}-sandbox`);
   // Nothing to pick from: straight to renting one.
@@ -246,8 +250,10 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
     return page(
       "choose",
       <div className="space-y-3">
-        <ul className="space-y-1" aria-label="Your machines">
-          {machines.map((m) => {
+        {groups.map((g) => (
+        <ul key={g.label || "all"} className="space-y-1" aria-label={g.label || "Your machines"}>
+          {g.label && <li aria-hidden className="px-2 pt-1 text-[11.5px] font-medium text-subtle">{g.label}</li>}
+          {g.machines.map((m) => {
             const has = !!projectWith(client.data, m.id, repo);
             const st = machineState(m);
             return (
@@ -264,6 +270,7 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
             );
           })}
         </ul>
+        ))}
         {services && (
           <button type="button" onClick={() => setPhase({ at: "rent" })} className={choice} disabled={!list?.enabled}>
             <span className="grid size-7 shrink-0 place-items-center rounded-lg border border-dashed border-line-2 text-muted">

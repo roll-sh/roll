@@ -11,7 +11,7 @@ use base64::Engine;
 use common::*;
 use model_gateway::{Gateway, Secret};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

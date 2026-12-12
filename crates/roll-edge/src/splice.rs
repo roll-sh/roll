@@ -17,7 +17,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use hyper_util::rt::TokioIo;
-use ring::hmac;
+use roll_crypto::ring::hmac;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;

@@ -7,6 +7,13 @@
     "id": "thr_a1b2c3d4e5f60718"
   },
   {
+    "type": "bot_started",
+    "id": "thr_a1b2c3d4e5f60718",
+    "dropped": [
+      "gwc_0123456789abcdef"
+    ]
+  },
+  {
     "type": "diff",
     "stat": {
       "files": 1,
@@ -179,7 +186,8 @@
           "claude-*"
         ],
         "daily_tokens": 2000000,
-        "per_person": true
+        "per_person": true,
+        "person": "own_ana"
       },
       "last4": "k3qa",
       "created_by": "ada",
@@ -538,5 +546,10 @@
     "type": "error",
     "code": "machine_offline",
     "message": "the machine isn't connected"
+  },
+  {
+    "type": "error",
+    "code": "key_gone",
+    "message": "the model gateway's key gwc_0123456789abcdef isn't kept on this machine"
   }
 ]

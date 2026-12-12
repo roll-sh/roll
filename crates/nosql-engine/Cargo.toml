@@ -7,11 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 anyhow.workspace = true
 bcrypt.workspace = true
 bytes.workspace = true
 futures.workspace = true
-md-5.workspace = true
 nosql-types.workspace = true
 nosql-cql.workspace = true
 nosql-storage.workspace = true
@@ -21,8 +21,6 @@ parking_lot.workspace = true
 rand.workspace = true
 regex.workspace = true
 nosql-lua.workspace = true
-sha1.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 wasmi.workspace = true

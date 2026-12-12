@@ -69,7 +69,7 @@ const asPublic = (b: BotRow): PublicBot => ({
   made_by: b.created_by,
   provider: b.provider,
   model: b.model,
-  home: { kind: b.home.kind, label: b.home.label },
+  home: { kind: b.home.kind === "role" ? "machine" : b.home.kind, label: b.home.label },
   display: b.display,
   stats: { sessions: 0, done: 0, changes: 0, last_at: null },
   created_at: b.created_at,

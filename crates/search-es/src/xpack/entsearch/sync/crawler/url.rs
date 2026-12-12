@@ -3,7 +3,6 @@
 //! document id, the hex SHA-1 of that text (`URL#normalized_hash`).
 
 use reqwest::Url;
-use sha1::Digest;
 
 /// A URL the crawler can fetch: `http` or `https`, a host, no user info, no fragment, and
 /// percent-encoding normalised.
@@ -79,7 +78,7 @@ impl Link {
     }
 
     pub fn digest(&self) -> [u8; 20] {
-        sha1::Sha1::digest(self.0.as_str().as_bytes()).into()
+        roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, self.0.as_str().as_bytes())
     }
 
     /// The 64 bits of [`Link::digest`] the visited set keeps.

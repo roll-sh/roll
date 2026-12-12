@@ -7,7 +7,7 @@ import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { viewerBots, type BotOptions, type MemberSetup, type OwnerBotSettings, type Pool, type Seat } from "@/lib/bots-api";
-import { effectiveDefault, type BotForCredential } from "@/lib/bot-credential";
+import { effectiveDefault, gatewayOf, type BotForCredential } from "@/lib/bot-credential";
 import { providerName } from "@/lib/bot-state";
 import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
@@ -15,7 +15,7 @@ import { ChoiceList, errorText, Failed, field, FirstRun, H1, LEAD, NoBotsHere, R
 import { AuditLog, Group } from "./bot-settings";
 import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
-import { EndpointSelect, MEANS, Preview } from "./credential-picker";
+import { defaultText, EndpointSelect, MEANS, NO_GATEWAY, Preview } from "./credential-picker";
 import { readOwnerContext } from "./owner-context";
 import { CreatePool, PoolView } from "./pool";
 import { POOL_TERMS } from "./pool-rent";
@@ -120,18 +120,21 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
   const now = useNow(false, Math.floor(Date.now() / 1000));
   const dirty = PAY_KEYS.some((k) => v[k] !== saved[k]);
   const draft: OwnerBotSettings = { ...saved, ...v };
-  const auto = effectiveDefault({ org, settings: { ...draft, default_credential: "auto" }, pool });
-  const autoText = auto === "pool" ? "the org's pool" : auto === "asker_plan" ? "each asker's own plan" : "your own plan";
+  const gateway = gatewayOf(saved);
+  const auto = effectiveDefault({ org, settings: { ...draft, default_credential: "auto" }, pool, gateway });
+  const autoText = defaultText(auto, org, null);
   const set = (p: Partial<PayFields>) => setV((x) => ({ ...x, ...p }));
 
   const defaults: ChoiceOption<OwnerBotSettings["default_credential"]>[] = [
-    { value: "auto", label: "Automatic", badge: <Tag>Recommended</Tag>, means: org ? `The pool when the org has one, else each asker's own plan. Now: ${autoText}.` : "Your own plan, on your computer or sandbox." },
-    ...(org
-      ? [
-          { value: "pool" as const, label: "The org's pool", means: MEANS.pool, disabled: !pool, why: "This org has no pool yet. Make one in Pool." },
-          { value: "asker_plan" as const, label: "Each asker's plan", means: MEANS.asker_plan },
-        ]
-      : [{ value: "owner_plan" as const, label: "Your plan", means: MEANS.owner_plan(null) }]),
+    {
+      value: "auto",
+      label: `Auto: ${autoText}`,
+      badge: <Tag>Recommended</Tag>,
+      means: org ? "The pool when the org has one, else the model gateway when there is one, else each asker's own plan." : "The model gateway when you have one, else your own plan.",
+    },
+    ...(org ? [{ value: "pool" as const, label: "The org's pool", means: MEANS.pool, disabled: !pool, why: "This org has no pool yet. Make one in Pool." }] : []),
+    { value: "gateway" as const, label: "Model gateway", means: MEANS.gateway, disabled: gateway === false, why: NO_GATEWAY },
+    ...(org ? [{ value: "asker_plan" as const, label: "Each asker's plan", means: MEANS.asker_plan }] : [{ value: "owner_plan" as const, label: "Your plan", means: MEANS.owner_plan(null) }]),
     {
       value: "endpoint",
       label: "A key or endpoint",
@@ -146,8 +149,14 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
   ];
 
   const unattended: ChoiceOption<OwnerBotSettings["unattended"]>[] = [
-    { value: "auto", label: "Automatic", badge: <Tag>Recommended</Tag>, means: org ? "The pool when the org has one, else the default key, else it waits until someone asks." : "The default key if there is one, else it waits until you ask." },
+    {
+      value: "auto",
+      label: "Automatic",
+      badge: <Tag>Recommended</Tag>,
+      means: org ? "The pool when the org has one, else the model gateway, else the default key, else it waits until someone asks." : "The model gateway when you have one, else the default key, else it waits until you ask.",
+    },
     ...(org ? [{ value: "pool" as const, label: "The org's pool", means: "Runs on the pool. When every account is limited, the pool's own rule decides.", disabled: !pool, why: "This org has no pool yet." }] : []),
+    { value: "gateway" as const, label: "Model gateway", means: MEANS.gateway, disabled: gateway === false, why: NO_GATEWAY },
     { value: "endpoint", label: "A key or endpoint", means: "Every unattended turn costs money on the key.", more: <EndpointSelect value={v.unattended_endpoint} onChange={(id) => set({ unattended_endpoint: id })} options={options} /> },
   ];
   const [open, setOpen] = useState<string | null>(null);
@@ -177,7 +186,7 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
         }
       }}
     >
-      {org && !pool && !options?.endpoints.length && (
+      {org && !pool && !gateway && !options?.endpoints.length && (
         <FirstRun
           face={{ owner, handle: "pay", avatar: { kind: "generated", seed: `${owner}-pay` } }}
           size={64}

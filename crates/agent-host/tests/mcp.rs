@@ -911,11 +911,12 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
         isolated: true,
         pool: None,
+        gateway: None,
         lead,
         agents: 2,
         private_to: Some("own_ana".into()),
     };
-    let Reply::Created { id } = w.run(start(false)).await else { panic!("the bot's turn didn't start") };
+    let Reply::BotStarted { id, .. } = w.run(start(false)).await else { panic!("the bot's turn didn't start") };
     let bot = ThreadId(id);
     let t = w.wait_thread(&bot, |t| t.status == ThreadStatus::Running).await;
     assert_eq!(t.private_to.as_deref(), Some("own_ana"));
@@ -942,7 +943,7 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
     assert!(s.runs(&child).iter().all(|r| r.status == RunStatus::Interrupted), "{:?}", s.runs(&child));
     assert_eq!(s.thread(&bot).map(|t| (t.run_count, t.queued.len())), Some((1, 0)), "no wake");
     // A lead's turn starts none.
-    let Reply::Created { id } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
+    let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
     w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Running).await;
     let lead = claude.sessions().into_iter().last().unwrap();
     assert_eq!(lead.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll"]);

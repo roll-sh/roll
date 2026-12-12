@@ -47,7 +47,7 @@ use crate::json::Value;
 use crate::obj;
 use crate::rest::Ctx;
 use privileges::{Permission, Scope};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 /// Narrows a request the node authenticated as the owner to these index names and patterns
@@ -2310,7 +2310,7 @@ pub fn hash_password(password: &str) -> String {
     use base64::Engine;
     let salt: [u8; 32] = rand::random();
     let mut out = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(password.as_bytes(), &salt, PBKDF2_ROUNDS, &mut out);
+    roll_crypto::kdf::pbkdf2(roll_crypto::kdf::Prf::Sha512, password.as_bytes(), &salt, PBKDF2_ROUNDS, &mut out);
     let b64 = base64::engine::general_purpose::STANDARD;
     format!("{{PBKDF2}}{PBKDF2_ROUNDS}${}${}", b64.encode(salt), b64.encode(out))
 }
@@ -2321,7 +2321,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     // `{PBKDF2_STRETCH}`: PBKDF2 over the hex SHA-512 of the password (Elasticsearch's
     // `Hasher.PBKDF2_STRETCH`, the format `elasticsearch-service-tokens` writes).
     if let Some(rest) = stored.strip_prefix("{PBKDF2_STRETCH}") {
-        let stretched: String = sha2::Sha512::digest(password.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let stretched: String = roll_crypto::sha2::Sha512::digest(password.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         return verify_password(&stretched, &format!("{{PBKDF2}}{rest}"));
     }
     let Some(rest) = stored.strip_prefix("{PBKDF2}") else { return false };
@@ -2333,7 +2333,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
         return false;
     }
     let mut out = vec![0u8; hash.len()];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(password.as_bytes(), &salt, rounds, &mut out);
+    roll_crypto::kdf::pbkdf2(roll_crypto::kdf::Prf::Sha512, password.as_bytes(), &salt, rounds, &mut out);
     ct_eq(&out, &hash)
 }
 

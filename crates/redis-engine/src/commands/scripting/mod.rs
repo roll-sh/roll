@@ -93,8 +93,7 @@ pub(crate) fn valid_name(name: &[u8]) -> bool {
 }
 
 pub fn sha1_hex(b: &[u8]) -> String {
-    use sha1::Digest;
-    let d = sha1::Sha1::digest(b);
+    let d = roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Redis, b);
     let mut s = String::with_capacity(40);
     for byte in d {
         s.push_str(&format!("{byte:02x}"));

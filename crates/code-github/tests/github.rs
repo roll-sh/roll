@@ -11,7 +11,7 @@ use code_github::model::{CheckConclusion, CheckOutput, CheckRunRequest, CheckSta
 use code_github::webhook::{CommentAction, InstallationAction, IssueAction, PullRequestAction, RepositoriesAction};
 use code_forge::{ChangeState, DraftState};
 use code_github::{AppConfig, ClientOptions, Error, Event, GitHub};
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use roll_crypto::jwt::{Algorithm, DecodingKey, Validation};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -67,7 +67,7 @@ fn check_jwt(token: &str) -> Result<Claims, StatusCode> {
     let key = DecodingKey::from_rsa_pem(test_key().1.as_bytes()).unwrap();
     let mut v = Validation::new(Algorithm::RS256);
     v.set_required_spec_claims(&["exp", "iat", "iss"]);
-    let claims = jsonwebtoken::decode::<Claims>(token, &key, &v)
+    let claims = roll_crypto::jwt::decode::<Claims>(token, &key, &v)
         .map_err(|_| StatusCode::UNAUTHORIZED)?
         .claims;
     if claims.iss != APP_ID.to_string() || claims.exp - claims.iat > 600 || claims.iat > unix_now()

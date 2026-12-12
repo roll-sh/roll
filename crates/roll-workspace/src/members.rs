@@ -18,7 +18,7 @@ use roll_auth::roles::{self, Role};
 use roll_auth::scope::Scope as Rules;
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub(crate) const SCHEMA: &str = "

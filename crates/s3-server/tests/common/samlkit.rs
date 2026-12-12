@@ -8,7 +8,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::sync::OnceLock;
 
 pub const SAMLP: &str = "urn:oasis:names:tc:SAML:2.0:protocol";
@@ -70,7 +70,7 @@ impl Idp {
 
     pub fn sign(&self, data: &[u8], sha1: bool) -> String {
         use rsa::signature::{SignatureEncoding, Signer};
-        let sig = if sha1 { rsa::pkcs1v15::SigningKey::<sha1::Sha1>::new(self.key.clone()).sign(data).to_vec() } else { rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(self.key.clone()).sign(data).to_vec() };
+        let sig = if sha1 { rsa::pkcs1v15::SigningKey::<sha1::Sha1>::new(self.key.clone()).sign(data).to_vec() } else { rsa::pkcs1v15::SigningKey::<roll_crypto::sha2::Sha256>::new(self.key.clone()).sign(data).to_vec() };
         STANDARD.encode(sig)
     }
 }
@@ -148,7 +148,7 @@ impl A {
 /// A signature over `canonical` (the referenced element's canonical form) for `#id`, as it
 /// appears in the document.
 pub fn signature(by: &Idp, id: &str, canonical: &str, sha1: bool) -> String {
-    let digest = STANDARD.encode(sha2::Sha256::digest(canonical.as_bytes()));
+    let digest = STANDARD.encode(roll_crypto::sha2::Sha256::digest(canonical.as_bytes()));
     let method = if sha1 { RSA_SHA1 } else { RSA_SHA256 };
     let inner = format!(
         "<ds:CanonicalizationMethod Algorithm=\"{EXC}\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"{method}\"></ds:SignatureMethod><ds:Reference URI=\"#{id}\"><ds:Transforms><ds:Transform Algorithm=\"{ENVELOPED}\"></ds:Transform><ds:Transform Algorithm=\"{EXC}\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"></ds:DigestMethod><ds:DigestValue>{digest}</ds:DigestValue></ds:Reference>"

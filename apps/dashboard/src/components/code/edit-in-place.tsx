@@ -165,16 +165,67 @@ export function EditableBody({
   );
 }
 
-/** Close or reopen, for its writers: a closed issue or pull request comes back. */
-export function OpenClose({ open, onSet }: { open: boolean; onSet: (open: boolean) => Promise<unknown> }) {
+/**
+ * Closing an issue the way it ended (GitHub's close reasons): completed (`done`), not planned
+ * (`closed`), or a duplicate of another (`duplicate_of`, which closes it). A finished one reopens.
+ */
+export function IssueClose({
+  open,
+  onState,
+  onDuplicate,
+}: {
+  open: boolean;
+  onState: (state: "open" | "done" | "closed") => Promise<unknown>;
+  onDuplicate: (number: number) => Promise<unknown>;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dup, setDup] = useState<string | null>(null);
+  const run = (fn: () => Promise<unknown>) => void attempt(fn, setBusy, setError);
+  const note = error && <span className="text-[12px] text-danger">{error}</span>;
+  if (!open)
+    return (
+      <span className="inline-flex items-center gap-2">
+        <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("open"))}>
+          {busy ? "…" : "Reopen"}
+        </button>
+        {note}
+      </span>
+    );
+  if (dup !== null) {
+    const n = Number(dup.replace(/^#/, ""));
+    const ok = Number.isSafeInteger(n) && n > 0;
+    return (
+      <form
+        className="inline-flex flex-wrap items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (ok) run(async () => (await onDuplicate(n), setDup(null)));
+        }}
+      >
+        <input autoFocus value={dup} onChange={(e) => setDup(e.target.value)} placeholder="#12" aria-label="Duplicate of issue number" inputMode="numeric" className="h-7 w-20 rounded-md border border-line-2 bg-bg px-2 font-mono text-[12.5px] outline-none focus:border-accent/60" />
+        <button type="submit" disabled={busy || !ok} className={btn}>
+          {busy ? "…" : "Close as duplicate"}
+        </button>
+        <button type="button" onClick={() => setDup(null)} className={btn}>
+          Cancel
+        </button>
+        {note}
+      </form>
+    );
+  }
   return (
-    <span className="inline-flex items-center gap-2">
-      <button type="button" disabled={busy} className={btn} onClick={() => void attempt(() => onSet(!open), setBusy, setError)}>
-        {busy ? "…" : open ? "Close" : "Reopen"}
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("done"))}>
+        {busy ? "…" : "Close as completed"}
       </button>
-      {error && <span className="text-[12px] text-danger">{error}</span>}
+      <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("closed"))}>
+        Not planned
+      </button>
+      <button type="button" disabled={busy} className={btn} onClick={() => setDup("")}>
+        Duplicate…
+      </button>
+      {note}
     </span>
   );
 }

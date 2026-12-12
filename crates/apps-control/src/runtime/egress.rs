@@ -39,7 +39,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// A closed network's proxy for a list of hosts, named (SHA-256 of both): one proxy, its
 /// refusals and its relay belong to one network, never shared with another environment's.
 pub fn digest(network: &str, hosts: &[String]) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let mut sorted: Vec<&str> = hosts.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     sorted.dedup();

@@ -57,8 +57,8 @@ fn checked(jwks: &serde_json::Value, token: &str) -> (String, bool) {
     let parts: Vec<&str> = token.split('.').collect();
     let header: serde_json::Value = serde_json::from_slice(&b64(parts[0])).unwrap();
     let signed = jwks["keys"].as_array().unwrap().iter().filter(|k| k["kid"] == header["kid"]).any(|k| {
-        let public = ring::signature::RsaPublicKeyComponents { n: b64(k["n"].as_str().unwrap()), e: b64(k["e"].as_str().unwrap()) };
-        public.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64(parts[2])).is_ok()
+        let public = roll_crypto::ring::signature::RsaPublicKeyComponents { n: b64(k["n"].as_str().unwrap()), e: b64(k["e"].as_str().unwrap()) };
+        public.verify(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64(parts[2])).is_ok()
     });
     (header["kid"].as_str().unwrap().to_string(), signed)
 }

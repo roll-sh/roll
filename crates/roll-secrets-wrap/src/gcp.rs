@@ -519,8 +519,8 @@ fn aws_keys(body: &[u8]) -> Result<AwsKeys, String> {
 #[allow(clippy::too_many_arguments)]
 fn sigv4(k: &AwsKeys, region: &str, service: &str, method: &str, path: &str, query: &str, headers: &[(&str, &str)], payload: &[u8], amz_date: &str) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let sha = |b: &[u8]| hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref());
-    let mac = |key: &[u8], msg: &str| ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), msg.as_bytes()).as_ref().to_vec();
+    let sha = |b: &[u8]| hex(roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA256, b).as_ref());
+    let mac = |key: &[u8], msg: &str| roll_crypto::ring::hmac::sign(&roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA256, key), msg.as_bytes()).as_ref().to_vec();
     let canonical: String = headers.iter().map(|(n, v)| format!("{n}:{}\n", v.trim())).collect();
     let signed = headers.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(";");
     let request = format!("{method}\n{path}\n{query}\n{canonical}\n{signed}\n{}", sha(payload));
@@ -569,18 +569,18 @@ fn service_account_key(v: &Json) -> Result<Credentials, String> {
     let email = v["client_email"].as_str().filter(|e| !e.is_empty()).ok_or("the service account's key has no client_email")?.to_string();
     let pem = Zeroizing::new(v["private_key"].as_str().unwrap_or_default().lines().filter(|l| !l.starts_with("-----")).collect::<String>());
     let der = Zeroizing::new(STANDARD.decode(pem.trim()).map_err(|_| "the service account's private_key isn't PEM".to_string())?);
-    ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|_| "the service account's private_key isn't an RSA PKCS#8 key".to_string())?;
+    roll_crypto::ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|_| "the service account's private_key isn't an RSA PKCS#8 key".to_string())?;
     Ok(Credentials::ServiceAccount { email, der })
 }
 
 /// The service account's RS256 assertion for `audience` (the token endpoint).
 fn assertion(email: &str, der: &[u8], audience: &str) -> Result<String, String> {
-    let pair = ring::signature::RsaKeyPair::from_pkcs8(der).map_err(|_| "the service account's private_key isn't an RSA PKCS#8 key".to_string())?;
+    let pair = roll_crypto::ring::signature::RsaKeyPair::from_pkcs8(der).map_err(|_| "the service account's private_key isn't an RSA PKCS#8 key".to_string())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the clock is before 1970".to_string())?.as_secs();
     let claims = json!({ "iss": email, "scope": SCOPE, "aud": audience, "iat": now, "exp": now + 3600 });
     let signing = format!("{}.{}", URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(claims.to_string()));
-    let mut sig = vec![0; pair.public().modulus_len()];
-    pair.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| "signing the token request failed".to_string())?;
+    let mut sig = vec![0; roll_crypto::ring::rsa_modulus_len(&pair)];
+    pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| "signing the token request failed".to_string())?;
     Ok(format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig)))
 }
 

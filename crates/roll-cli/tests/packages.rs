@@ -7,7 +7,7 @@
 use packages_control::fake::{FakeCredentials, FakeOwners};
 use packages_control::{Caller, Config, Packages, Subject};
 use serde_json::{Value, json};
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::sync::Arc;
 
 struct Server {
@@ -38,7 +38,7 @@ fn server() -> Server {
 }
 
 fn digest(b: &[u8]) -> String {
-    format!("sha256:{:x}", sha2::Sha256::digest(b))
+    format!("sha256:{:x}", roll_crypto::sha2::Sha256::digest(b))
 }
 
 impl Server {

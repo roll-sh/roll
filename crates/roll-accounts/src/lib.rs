@@ -4,7 +4,7 @@
 //! - Every piece of state is a row in one `code_sql` database (SQLite under `--home`, or the
 //!   system database's `accounts` schema shared by every node), and every read-then-write is one
 //!   [`Db::write`] closure: nodes need no leases, and nothing that matters lives on a node.
-//! - Tokens and codes are stored only as hashes (email codes as argon2id, since six digits are
+//! - Tokens and codes are stored only as hashes (email codes as password hashes, since six digits are
 //!   easy to guess offline); TOTP seeds are sealed with `ROLL_SECRET_KEY`. None is ever logged.
 //! - [`api::router`] serves `/v1/accounts`. [`Accounts::sessions`] is what rolld's gate
 //!   (`roll_auth::check`) resolves session cookies with.
@@ -36,7 +36,7 @@ mod twofactor;
 
 use code_sql::{Db, OptionalExtension, Target, params};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub use api::router;

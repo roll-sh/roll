@@ -12,7 +12,7 @@
 
 use super::index::command_path;
 use anyhow::{Context, bail};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

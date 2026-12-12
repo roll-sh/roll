@@ -1525,12 +1525,13 @@ async fn a_leads_turn_gets_no_checkout() {
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
         isolated: true,
         pool: None,
+        gateway: None,
         lead,
         agents: 0,
         private_to: None,
     };
     assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
-    let Reply::Created { id } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
+    let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
     let t = w.wait_thread(&ThreadId(id), |_| true).await;
     assert!(t.worktree.is_none(), "{t:?}");
     let cwd = Path::new(&t.cwd);

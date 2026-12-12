@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(code.change_or_404(&c.id).unwrap().preview.unwrap().state, PreviewState::Sleeping);
 
         // A landed change's preview is gone.
-        code.close_change(&code.change_or_404(&c.id).unwrap()).unwrap();
+        code.close_change(&code.change_or_404(&c.id).unwrap(), None).unwrap();
         let r = raw(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
         assert!(r.starts_with("HTTP/1.1 404"), "{r}");
     }

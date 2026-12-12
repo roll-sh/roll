@@ -23,8 +23,7 @@
 //! Values are opened only where they are used (a request sent, a secret read back through its
 //! own API); everything that prints them redacts them as before.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use std::sync::Arc;
@@ -87,11 +86,10 @@ impl Sealer {
         if secret.trim().len() < 32 {
             return None;
         }
-        let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, secret.as_bytes());
-        let (mut key, mut site_key) = ([0u8; 32], [0u8; 32]);
-        hk.expand(b"roll search: sealed cluster secrets v1", &mut key).ok()?;
-        hk.expand(b"roll search: crawler site verification tokens v1", &mut site_key).ok()?;
-        Some((Aes256Gcm::new(&key.into()), site_key))
+        let (mut key, mut site_key) = (zeroize::Zeroizing::new([0u8; 32]), [0u8; 32]);
+        roll_crypto::kdf::hkdf_sha256(None, secret.as_bytes(), b"roll search: sealed cluster secrets v1", key.as_mut());
+        roll_crypto::kdf::hkdf_sha256(None, secret.as_bytes(), b"roll search: crawler site verification tokens v1", &mut site_key);
+        Some((Aes256Gcm::new(&key), site_key))
     }
 
     /// The token `identity` publishes to verify `site` for the web crawler: HMAC-SHA256 of the
@@ -101,8 +99,8 @@ impl Sealer {
     /// for as long as the secret stays, so a published record outlives every row that named it; a
     /// new secret gives new tokens.
     pub fn site_token(&self, identity: &str, site: &str) -> String {
-        use hmac::Mac;
-        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&self.site_key).expect("HMAC takes any key length");
+        use roll_crypto::hmac::Mac;
+        let mut mac = <roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256> as roll_crypto::hmac::Mac>::new_from_slice(&self.site_key).expect("HMAC takes any key length");
         // Length-prefixed, so no identity and site run into another pair's.
         mac.update(&(identity.len() as u64).to_be_bytes());
         mac.update(identity.as_bytes());
@@ -113,10 +111,7 @@ impl Sealer {
     }
 
     fn seal(&self, kind: &str, plain: &str) -> String {
-        let nonce: [u8; 12] = rand::random();
-        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: kind.as_bytes() }).expect("AES-GCM sealing doesn't fail");
-        let mut out = nonce.to_vec();
-        out.extend_from_slice(&ct);
+        let out = self.ciphers.sealing().seal(kind.as_bytes(), plain.as_bytes());
         format!("{PREFIX}{}", STANDARD.encode(out))
     }
 
@@ -133,12 +128,8 @@ impl Sealer {
 
     fn open(&self, kind: &str, sealed: &str) -> Option<String> {
         let raw = STANDARD.decode(sealed).ok()?;
-        if raw.len() < 12 {
-            return None;
-        }
-        let (nonce, ct) = raw.split_at(12);
-        let plain = self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: kind.as_bytes() }).ok())?;
-        String::from_utf8(plain).ok()
+        let plain = self.ciphers.open(|c| c.open(kind.as_bytes(), &raw))?;
+        String::from_utf8(plain.to_vec()).ok()
     }
 }
 

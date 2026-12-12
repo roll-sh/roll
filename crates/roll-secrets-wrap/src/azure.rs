@@ -333,27 +333,27 @@ fn certificate(tenant: String, client: String, pem: &str) -> Result<Credentials,
     Ok(Credentials::Certificate { tenant, client, cert, key, pkcs8 })
 }
 
-fn rsa_pair(key: &[u8], pkcs8: bool) -> Result<ring::signature::RsaKeyPair, String> {
-    let pair = if pkcs8 { ring::signature::RsaKeyPair::from_pkcs8(key) } else { ring::signature::RsaKeyPair::from_der(key) };
+fn rsa_pair(key: &[u8], pkcs8: bool) -> Result<roll_crypto::ring::signature::RsaKeyPair, String> {
+    let pair = if pkcs8 { roll_crypto::ring::signature::RsaKeyPair::from_pkcs8(key) } else { roll_crypto::ring::signature::RsaKeyPair::from_der(key) };
     pair.map_err(|_| "the certificate's private key isn't an RSA key".to_string())
 }
 
 /// A certificate's client assertion for `audience` (the token endpoint): RS256, naming the
 /// certificate by its thumbprints.
 fn client_assertion(client: &str, cert: &[u8], key: &[u8], pkcs8: bool, audience: &str) -> Result<String, String> {
-    use ring::rand::SecureRandom as _;
+    use roll_crypto::ring::rand::SecureRandom as _;
     let pair = rsa_pair(key, pkcs8)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the clock is before 1970".to_string())?.as_secs();
-    let rng = ring::rand::SystemRandom::new();
+    let rng = roll_crypto::ring::rand::SystemRandom::new();
     let mut jti = [0u8; 16];
     rng.fill(&mut jti).map_err(|_| "no randomness".to_string())?;
-    let sha1 = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, cert);
-    let sha256 = ring::digest::digest(&ring::digest::SHA256, cert);
+    let sha1 = roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Fingerprint, cert);
+    let sha256 = roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA256, cert);
     let header = json!({ "alg": "RS256", "typ": "JWT", "x5t": B64.encode(sha1), "x5t#S256": B64.encode(sha256) });
     let claims = json!({ "aud": audience, "iss": client, "sub": client, "jti": B64.encode(jti), "nbf": now, "iat": now, "exp": now + 600 });
     let signing = format!("{}.{}", B64.encode(header.to_string()), B64.encode(claims.to_string()));
-    let mut sig = vec![0; pair.public().modulus_len()];
-    pair.sign(&ring::signature::RSA_PKCS1_SHA256, &rng, signing.as_bytes(), &mut sig).map_err(|_| "signing the token request failed".to_string())?;
+    let mut sig = vec![0; roll_crypto::ring::rsa_modulus_len(&pair)];
+    pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &rng, signing.as_bytes(), &mut sig).map_err(|_| "signing the token request failed".to_string())?;
     Ok(format!("{signing}.{}", B64.encode(sig)))
 }
 

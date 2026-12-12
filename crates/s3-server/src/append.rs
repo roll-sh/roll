@@ -23,7 +23,6 @@ use crate::response::{self, Reply, set};
 use crate::sse;
 use axum::body::Body;
 use axum::http::StatusCode;
-use md5::{Digest, Md5};
 use s3_proto::checksum::{Algorithm, b64, b64_decode, combine_crc, crc_bytes, crc_from_bytes};
 use s3_proto::http::quote_etag;
 use s3_proto::{Code, S3Error};
@@ -97,7 +96,7 @@ pub(crate) async fn append(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply 
     let (etag, checksum) = match &base.meta {
         None => (sse::etag(base.encryption.as_ref(), new_md5), finished.checksum.map(|(a, v)| Checksum { algorithm: a.as_str().into(), kind: "FULL_OBJECT".into(), value: v })),
         Some(old) => {
-            let mut h = Md5::new();
+            let mut h = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::S3Md5);
             h.update(format!("roll append\0{}\0{new_md5}\0{len}", old.etag).as_bytes());
             let etag = hex::encode(h.finalize());
             let combined = match (old_crc, &finished.checksum) {

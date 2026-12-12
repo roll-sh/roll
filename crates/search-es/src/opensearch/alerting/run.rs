@@ -1136,7 +1136,10 @@ pub async fn execute(ctx: &Ctx<'_>) -> EsResult<Reply> {
 /// An `_execute` run held to a scheduled run's ceiling ([`crate::xpack::watcher::RUN_MAX`]).
 async fn bounded<T>(run: impl std::future::Future<Output = EsResult<T>>) -> EsResult<T> {
     let max = crate::xpack::watcher::RUN_MAX;
-    tokio::time::timeout(max, run).await.unwrap_or_else(|_| Err(EsError::new(504, "timeout_exception", format!("the monitor's run took longer than {} s", max.as_secs()))))
+    let r = tokio::time::timeout(max, run).await;
+    // A run stopped in a remote wait (a query's embedding) left the request's slots out.
+    crate::thread_pool::settle().await;
+    r.unwrap_or_else(|_| Err(EsError::new(504, "timeout_exception", format!("the monitor's run took longer than {} s", max.as_secs()))))
 }
 
 /// A scheduled run of monitor `id` (its next run already set): its alerts kept, and how it ended

@@ -236,8 +236,8 @@ mod mock {
         let refused = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": why }))).into_response();
         match get("grant_type").as_str() {
             "authorization_code" => {
-                use sha2::Digest;
-                let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(get("code_verifier").as_bytes()));
+                use roll_crypto::sha2::Digest;
+                let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(get("code_verifier").as_bytes()));
                 if get("code") != "good-code" || st.challenge.as_deref() != Some(challenge.as_str()) {
                     return refused("bad code or verifier");
                 }

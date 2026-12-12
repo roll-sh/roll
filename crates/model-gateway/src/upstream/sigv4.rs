@@ -3,8 +3,8 @@
 //! path segment encoded twice: a model id's `:` is `%3A` in the request and `%253A` in what's
 //! signed).
 
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// An access key pair (and a session token for temporary credentials).
 pub struct Credentials {

@@ -6,7 +6,7 @@ import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { EditableBody, EditableTitle, LabelsField, OpenClose, PriorityField } from "@/components/code/edit-in-place";
+import { EditableBody, EditableTitle, IssueClose, LabelsField, PriorityField } from "@/components/code/edit-in-place";
 import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
@@ -83,16 +83,38 @@ function IssuePage() {
         <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted">
           <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-2 px-2.5 text-[12px] text-fg/85">
             <Icon className="size-3.5" />
-            {label}
+            {w.state === "closed" && w.duplicate_of ? (
+              <>
+                Closed as duplicate of{" "}
+                <Link href={`/${repo.full_name}/work/${w.duplicate_of}`} className="hover:underline">
+                  #{w.duplicate_of}
+                </Link>
+              </>
+            ) : (
+              label
+            )}
           </span>
           <span>
-            opened {ago(w.created_at, now)}
+            {w.author ? (
+              <>
+                <Link href={`/${w.author.name}`} className="font-medium text-fg/85 hover:underline">
+                  {w.author.display_name || w.author.name}
+                </Link>{" "}
+                opened it {ago(w.created_at, now)}
+              </>
+            ) : (
+              <>opened {ago(w.created_at, now)}</>
+            )}
             {w.updated_at - w.created_at > 60 && <> · updated {ago(w.updated_at, now)}</>}
           </span>
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
           {writer && (
             <span className="ml-auto">
-              <OpenClose open={open} onSet={(o) => update({ state: o ? "open" : "closed" })} />
+              <IssueClose
+                open={open}
+                onState={(state) => update({ state })}
+                onDuplicate={(n) => update({ duplicate_of: n })}
+              />
             </span>
           )}
         </div>

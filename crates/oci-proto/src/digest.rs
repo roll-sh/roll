@@ -1,7 +1,7 @@
 //! Digests (`sha256:<64 lowercase hex>`; other algorithms are refused in v1) and the hasher
 //! that computes one over bytes as they stream.
 
-use sha2::Digest as _;
+use roll_crypto::sha2::Digest as _;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest(String);
@@ -35,7 +35,7 @@ impl Digest {
 
     /// The digest of `bytes`.
     pub fn of(bytes: &[u8]) -> Digest {
-        Digest(format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes))))
+        Digest(format!("sha256:{}", hex::encode(roll_crypto::sha2::Sha256::digest(bytes))))
     }
 
     pub fn as_str(&self) -> &str {
@@ -62,7 +62,7 @@ impl std::fmt::Display for Digest {
 /// SHA-256 over bytes as they arrive, and how many there were.
 #[derive(Clone, Default)]
 pub struct Hasher {
-    h: sha2::Sha256,
+    h: roll_crypto::sha2::Sha256,
     len: u64,
 }
 

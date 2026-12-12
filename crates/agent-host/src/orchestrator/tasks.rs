@@ -474,7 +474,7 @@ impl Host {
         let parent = prt.thread.clone();
         // A roll bot's turn (docs/code/bots.md, "Agents a bot starts"): as many at once as roll
         // allows the turn, on the bot's own provider, its plan and its isolation.
-        let bot = prt.private.bot.as_ref().map(|b| (b.agents, BotChild { isolated: b.isolated, pool: b.pool.clone() }));
+        let bot = prt.private.bot.as_ref().map(|b| (b.agents, BotChild { isolated: b.isolated, pool: b.pool.clone(), gateway: b.gateway.clone() }));
         if prt.private.bot_child.is_some() {
             return Err(TaskError::new("no_agents", "an agent a bot started starts none of its own"));
         }

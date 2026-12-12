@@ -36,14 +36,13 @@ use crate::ids;
 use crate::model::{AccessKey, Permission};
 use crate::rows;
 use crate::store::Store;
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroize;
@@ -732,9 +731,11 @@ pub(crate) fn seal(kid: u32, master: &[u8; 32], claims: &[u8]) -> String {
     header[1..5].copy_from_slice(&kid.to_be_bytes());
     getrandom::fill(&mut header[5..]).expect("os randomness");
     let mut k = subkey(master, &header[5..21]);
-    let cipher = Aes256Gcm::new_from_slice(&k).expect("32-byte key");
+    let cipher = Aes256Gcm::new(&k);
     k.zeroize();
-    let ct = cipher.encrypt(Nonce::from_slice(&header[21..33]), Payload { msg: claims, aad: &header }).expect("AES-GCM encryption doesn't fail");
+    // The nonce is in the header, which is the associated data: chosen before sealing
+    // (roll_crypto::aead, `seal_with_nonce`).
+    let ct = cipher.seal_with_nonce(header[21..33].try_into().expect("12 bytes"), &header, claims);
     let mut out = Vec::with_capacity(HEADER + ct.len());
     out.extend_from_slice(&header);
     out.extend_from_slice(&ct);
@@ -753,9 +754,9 @@ pub(crate) fn open(keys: &[(u32, [u8; 32])], token: &str) -> Option<Vec<u8>> {
     let kid = u32::from_be_bytes(raw[1..5].try_into().ok()?);
     let (_, master) = keys.iter().find(|(id, _)| *id == kid)?;
     let mut k = subkey(master, &raw[5..21]);
-    let cipher = Aes256Gcm::new_from_slice(&k).ok()?;
+    let cipher = Aes256Gcm::new(&k);
     k.zeroize();
-    cipher.decrypt(Nonce::from_slice(&raw[21..33]), Payload { msg: &raw[HEADER..], aad: &raw[..HEADER] }).ok()
+    cipher.open_with_nonce(raw[21..33].try_into().ok()?, &raw[..HEADER], &raw[HEADER..]).map(|p| p.to_vec())
 }
 
 /// IAM role names are unique per account regardless of case.

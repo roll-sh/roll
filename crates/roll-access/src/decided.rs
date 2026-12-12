@@ -187,8 +187,8 @@ pub fn with_unmet(decided: Option<Decided>, unmet: &[Unmet]) -> Option<Decided> 
 /// A short hash of a grant's rules (the first 12 hex digits of the SHA-256 of their JSON, as
 /// they're stored), so a row names which version of them decided.
 pub fn rules_hash(rules: &Scope) -> String {
-    use sha2::Digest;
-    let mut h = hex::encode(sha2::Sha256::digest(serde_json::to_vec(rules).unwrap_or_default()));
+    use roll_crypto::sha2::Digest;
+    let mut h = hex::encode(roll_crypto::sha2::Sha256::digest(serde_json::to_vec(rules).unwrap_or_default()));
     h.truncate(12);
     h
 }

@@ -13,8 +13,8 @@ use crate::forge::Secret;
 use crate::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Check a delivery against the connection's secret, in constant time.
 pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {

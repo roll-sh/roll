@@ -26,7 +26,6 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use futures::StreamExt;
-use md5::{Digest, Md5};
 use s3_store::{ApiUpload, ApiUploadInfo, Class, NewApiUpload, ObjectHeaders, StoreError, WriteCondition};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -436,7 +435,7 @@ async fn flush(api: &Api, up: &ApiUpload, n: u32) -> ApiResult<()> {
     let path = buffer_path(api, &up.id, n);
     let io = |_| ApiError::internal();
     let mut f = tokio::fs::File::open(&path).await.map_err(io)?;
-    let mut md5 = Md5::new();
+    let mut md5 = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::S3Md5);
     let mut buf = vec![0u8; 64 << 10];
     let mut len = 0u64;
     loop {

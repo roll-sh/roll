@@ -2,7 +2,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use md5::{Digest, Md5};
 
 /// A parsed `destination` header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +149,7 @@ pub fn subscription_queue_name(routing_key: &str, durable_id: Option<&str>, x_qu
             let mut term = vec![131, 104, 2];
             put_erlang_string(&mut term, routing_key.as_bytes());
             put_erlang_string(&mut term, id.as_bytes());
-            Md5::digest(&term).into()
+            roll_crypto::legacy::md5(roll_crypto::legacy::Use::Stomp, &term)
         }
         None => random16(),
     };

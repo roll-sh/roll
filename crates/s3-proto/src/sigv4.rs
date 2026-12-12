@@ -8,8 +8,8 @@
 use crate::error::{Code, S3Error};
 use crate::http::{percent_decode, uri_encode, uri_encode_bytes};
 use crate::time;
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 
 pub const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";

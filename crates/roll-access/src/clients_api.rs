@@ -96,8 +96,8 @@ pub(crate) fn check_jwk(jwk: &Value) -> Result<String, Error> {
     if !ok {
         return Err(bad("an Ed25519 (OKP), P-256 (EC) or RSA (2048 bits or more) public key"));
     }
-    let parsed: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk.clone()).map_err(|e| bad(&e.to_string()))?;
-    jsonwebtoken::DecodingKey::from_jwk(&parsed).map_err(|e| bad(&e.to_string()))?;
+    let parsed: roll_crypto::jwt::jwk::Jwk = serde_json::from_value(jwk.clone()).map_err(|e| bad(&e.to_string()))?;
+    roll_crypto::jwt::DecodingKey::from_jwk(&parsed).map_err(|e| bad(&e.to_string()))?;
     Ok(jwk.to_string())
 }
 

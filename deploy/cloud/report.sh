@@ -15,7 +15,20 @@ commit=${TAG:-$GITHUB_SHA}
 
 # The oldest open one, from the REST list: `gh issue list --label` goes through GitHub's search
 # index, which can lag minutes, and a second failure then opened a second issue (#1673, #1674).
-open_issue() { gh api "repos/$GITHUB_REPOSITORY/issues?labels=$LABEL&state=open&sort=created&direction=asc&per_page=1" --jq '.[0].number // empty'; }
+open_issue() { retry gh api "repos/$GITHUB_REPOSITORY/issues?labels=$LABEL&state=open&sort=created&direction=asc&per_page=1" --jq '.[0].number // empty'; }
+
+# GitHub's API fails now and then ("GraphQL: Something went wrong while executing your query"):
+# a call gets four tries, 5, 10 and 15 s apart. ec062e0a2's green deploy failed on one (2026-12-11).
+RETRY_PAUSE=${RETRY_PAUSE:-5}
+retry() {
+  local n
+  for n in 1 2 3; do
+    "$@" && return 0
+    echo "report.sh: GitHub said no (try $n of 4): $1 $2; again in $(( n * RETRY_PAUSE ))s" >&2
+    sleep $(( n * RETRY_PAUSE ))
+  done
+  "$@"
+}
 
 case "${1:-}" in
   failed)
@@ -40,30 +53,40 @@ case "${1:-}" in
     gh label create "$LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 --description "Production deploys are failing (opened by the deploy workflow)" >/dev/null 2>&1 || true
     n=$(open_issue)
     if [ -n "$n" ]; then
-      gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+      retry gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body-file "$body"
     else
-      gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label "$LABEL" --body-file "$body"
+      # A create that failed may have made the issue all the same: look before trying again.
+      create_issue() { gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label "$LABEL" --body-file "$body"; }
+      create_issue || { sleep "$RETRY_PAUSE"; [ -n "$(open_issue)" ] || retry create_issue; }
     fi
     ;;
   deployed)
+    # A deploy that went out is green whatever GitHub says: a report that still fails after its
+    # retries leaves the issue open for the next green deploy to close, and says so. Run as its own
+    # process so `set -e` holds inside (it's off in anything whose status is tested).
+    if ! "$0" deployed-strict; then
+      echo "::warning::couldn't close the deploy-failure issue (GitHub's API); the next green deploy closes it"
+    fi
+    ;;
+  deployed-strict)
     n=$(open_issue)
     [ -n "$n" ] || exit 0
     # Builds and deploys are separate jobs, so an older commit's deploy can finish after a newer
     # one failed. Close only when what went out contains every commit the issue says failed.
     # shellcheck disable=SC2016 # a jq program, backticks included
-    failed=$(gh issue view "$n" --repo "$GITHUB_REPOSITORY" --json body,comments \
+    failed=$(retry gh issue view "$n" --repo "$GITHUB_REPOSITORY" --json body,comments \
       --jq '[.body, .comments[].body] | .[] | capture("The deploy of `(?<c>[0-9a-f]{40})` failed"; "g") | .c' | sort -u)
     missing=()
     for c in $failed; do
-      status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$c...$commit" --jq .status 2>/dev/null || echo unknown)
+      status=$(retry gh api "repos/$GITHUB_REPOSITORY/compare/$c...$commit" --jq .status 2>/dev/null || echo unknown)
       case "$status" in ahead | identical) ;; *) missing+=("$c") ;; esac
     done
     if (( ${#missing[@]} > 0 )); then
       list=""
       for c in "${missing[@]}"; do list+="\`$c\` "; done
-      gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body "Deployed \`$commit\` ($run), but it doesn't contain ${list}which failed: this issue stays open until a deploy that does."
+      retry gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body "Deployed \`$commit\` ($run), but it doesn't contain ${list}which failed: this issue stays open until a deploy that does."
     else
-      gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Deployed \`$commit\`, which contains every commit that failed here: $run"
+      retry gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Deployed \`$commit\`, which contains every commit that failed here: $run"
     fi
     ;;
   *)

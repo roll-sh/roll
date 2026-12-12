@@ -479,7 +479,7 @@ impl Rsa {
     fn jwt(&self, kid: &str, claims: serde_json::Value) -> String {
         use rsa::signature::{SignatureEncoding, Signer};
         let msg = format!("{}.{}", b64u(json!({ "alg": "RS256", "typ": "JWT", "kid": kid }).to_string().as_bytes()), b64u(claims.to_string().as_bytes()));
-        let sk = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(self.key.clone());
+        let sk = rsa::pkcs1v15::SigningKey::<roll_crypto::sha2::Sha256>::new(self.key.clone());
         format!("{msg}.{}", b64u(&sk.sign(msg.as_bytes()).to_bytes()))
     }
 }

@@ -4,10 +4,9 @@
 //! base64(nonce ‖ ciphertext). Sealed with the current deployment key; opened with the previous and
 //! next ones too, while a rotation runs (docs/secrets.md, "Key rotation").
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use base64::Engine as _;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 #[derive(Clone)]
 pub struct Sealer {
@@ -44,7 +43,7 @@ impl Sealer {
             return Err(SecretError::WeakKey);
         }
         let key = Sha256::digest(format!("roll-review-keys:{}", secret.trim()).as_bytes());
-        Ok(Aes256Gcm::new_from_slice(&key).expect("32-byte key"))
+        Ok(Aes256Gcm::new(&key.into()))
     }
 
     pub fn seal(&self, owner_id: &str, plaintext: &str) -> String {
@@ -57,22 +56,14 @@ impl Sealer {
 
     /// Bytes sealed as text is: `v1:` + base64(nonce ‖ ciphertext).
     pub fn seal_bytes(&self, owner_id: &str, plain: &[u8]) -> String {
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: owner_id.as_bytes() }).expect("encrypt");
-        let mut out = nonce.to_vec();
-        out.extend(ct);
+        let out = self.ciphers.sealing().seal(owner_id.as_bytes(), plain);
         format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
     }
 
     pub fn open_bytes(&self, owner_id: &str, sealed: &str) -> Result<Vec<u8>, SecretError> {
         let raw = sealed.strip_prefix("v1:").ok_or(SecretError::Open)?;
         let raw = base64::engine::general_purpose::STANDARD.decode(raw).map_err(|_| SecretError::Open)?;
-        if raw.len() < 12 + 16 {
-            return Err(SecretError::Open);
-        }
-        let (nonce, ct) = raw.split_at(12);
-        self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: owner_id.as_bytes() }).ok()).ok_or(SecretError::Open)
+        self.ciphers.open(|c| c.open(owner_id.as_bytes(), &raw).map(|p| p.to_vec())).ok_or(SecretError::Open)
     }
 }
 

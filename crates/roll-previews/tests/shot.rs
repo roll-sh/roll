@@ -453,3 +453,41 @@ async fn a_flow_that_fails_at_a_sign_in_says_so() {
     let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("f.pages.json")).unwrap()).unwrap();
     assert!(signin(&said, "flow:admin.1@firefox") && !signin(&said, "flow:missing.1@firefox"), "{said:?}");
 }
+
+/// A page whose `/app.js` names its sources in a source map it serves, and whose "More" button
+/// imports `/lazy.js` (its map inline, as a data: URL), which imports `/plain.js` (no map at all).
+const MAPPED: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Mapped</title></head><body>
+<button id="more">More</button><script src="/app.js"></script></body></html>"#;
+
+/// What main's flows' run says each flow's page ran (`$COVERAGE`, docs/previews.md, "Flows picked
+/// by what a change's code reaches"): the files each script's source map names, a flow's own (one
+/// that never asked for `/lazy.js` doesn't name it), with a bundler's runtime and `node_modules`
+/// left out, and a script with no map said by its path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
+    use base64::Engine as _;
+    if !browser_or_skip() {
+        return;
+    }
+    let map = |sources: &[&str]| json!({ "version": 3, "sources": sources, "names": [], "mappings": "AAAA" }).to_string();
+    let lazy_map = base64::engine::general_purpose::STANDARD.encode(map(&["webpack://shop/./src/lazy.ts"]));
+    let lazy = format!("import(\"/plain.js\").then(() => {{ const p = document.createElement(\"p\"); p.id = \"lazy\"; document.body.append(p); }});\n//# sourceMappingURL=data:application/json;base64,{lazy_map}\n");
+    let app_map = map(&["webpack://shop/./src/main.ts", "webpack://shop/webpack/runtime/define property getters", "webpack://shop/../node_modules/react/index.js"]);
+    let js = |body: String| ([(axum::http::header::CONTENT_TYPE, "text/javascript")], body);
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { axum::response::Html(MAPPED) }))
+        .route("/app.js", axum::routing::get(move || async move { js("document.getElementById(\"more\").onclick = () => import(\"/lazy.js\");\n//# sourceMappingURL=app.js.map\n".into()) }))
+        .route("/app.js.map", axum::routing::get(move || async move { app_map }))
+        .route("/lazy.js", axum::routing::get(move || async move { js(lazy) }))
+        .route("/plain.js", axum::routing::get(move || async move { js("export const plain = 1;\n".into()) }));
+    let runs = vec![roll_previews::flows::FlowRun::of("home", "/", &[Shot]), roll_previews::flows::FlowRun::of("more", "/", &[Click("#more".into()), Present("#lazy".into()), Shot])];
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages()).collect();
+    let out = shot(app, &[("PAGES_ONLY", "1".to_string()), ("COVERAGE", "1".to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs))]).await;
+    let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap()).unwrap();
+    assert!(said.iter().all(|p| p.get("step").is_none()), "both flows passed: {said:?}");
+    let ran = roll_previews::coverage::from_browser(&std::fs::read_to_string(out.path().join("s.png.coverage.json")).unwrap());
+    let of = |flow: &str| ran.iter().find(|r| r.flow == flow).cloned().unwrap_or_else(|| panic!("{flow}: {ran:?}"));
+    assert!(of("home").whole && of("more").whole, "{ran:?}");
+    assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], unmapped: vec![] });
+    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()] });
+}

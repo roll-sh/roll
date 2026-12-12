@@ -24,6 +24,7 @@ mod link;
 mod policy;
 mod pull;
 pub mod sandbox;
+pub mod roles;
 pub mod share;
 pub mod store;
 pub mod tunnel;
@@ -86,6 +87,10 @@ pub struct Agents {
     pulling: std::sync::atomic::AtomicBool,
     /// How often it looks, in ms (0: [`pull::PULL_EVERY`]).
     pull_ms: AtomicU64,
+    /// The temporary machines' expiry sweep runs on this node (`roles.rs`).
+    expiring: std::sync::atomic::AtomicBool,
+    /// How often it looks, in ms (0: [`roles::EXPIRY_EVERY`]).
+    expiry_ms: AtomicU64,
     /// The head each project was last asked to pull to, and when, by (machine, project).
     pulls: Mutex<HashMap<(String, String), (String, std::time::Instant)>>,
     /// Integration lookups served lately and sources cooling off a rate limit (`lookup.rs`).
@@ -468,7 +473,8 @@ impl Code {
             online: self.agents.online(&m.id),
             info: m.info.clone(),
             sandbox: m.sandbox.clone(),
-            appearance: m.appearance,
+            appearance: m.appearance.clone(),
+            temporary: m.temporary.as_ref().map(|t| agent_proto::Temporary { lifetime: t.lifetime, expires_at: t.ends().max(0) as u64, waiting: t.waiting.clone() }),
             created_at: m.created_at.max(0) as u64,
             last_seen: m.last_seen.map(|t| t.max(0) as u64),
         }
@@ -477,7 +483,7 @@ impl Code {
     /// Publish a machine's change. Callers hold the owner's order lock across the write that
     /// took its cursor and this.
     pub(crate) fn publish_machine(&self, m: &store::MachineRow) {
-        let ev = StreamEvent::Machine { cursor: m.cursor, machine: self.machine_json(m) };
+        let ev = StreamEvent::Machine { cursor: m.cursor, machine: Box::new(self.machine_json(m)) };
         let _ = self.agents.hub(&m.owner_id).events.send(Arc::new(ev));
     }
 }

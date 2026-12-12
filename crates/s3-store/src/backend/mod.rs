@@ -55,8 +55,7 @@ impl CustomerKey {
     /// Base64 MD5 of the key (what S3 echoes and the metadata keeps to recognise it).
     pub fn md5_b64(&self) -> String {
         use base64::Engine;
-        use md5::Digest;
-        base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(*self.0))
+        base64::engine::general_purpose::STANDARD.encode(roll_crypto::legacy::md5(roll_crypto::legacy::Use::S3Md5, *self.0))
     }
 }
 

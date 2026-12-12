@@ -107,7 +107,26 @@ export interface SelectOption<V extends string = string> {
   /** Before the label in the list (a project's or machine's identity). */
   icon?: ReactNode;
   disabled?: boolean;
+  /** A heading it's listed under (a machine's role); runs of one group share it. */
+  group?: string;
 }
+
+/** Consecutive options of one group, in order. */
+function runs<V extends string>(options: readonly SelectOption<V>[]): { group?: string; options: SelectOption<V>[] }[] {
+  const out: { group?: string; options: SelectOption<V>[] }[] = [];
+  for (const o of options) {
+    const last = out[out.length - 1];
+    if (last && last.group === o.group) last.options.push(o);
+    else out.push({ group: o.group, options: [o] });
+  }
+  return out;
+}
+
+const item = <V extends string>(o: SelectOption<V>) => (
+  <SelectItem key={o.value} value={o.value} disabled={o.disabled} hint={o.hint} icon={o.icon}>
+    {o.label}
+  </SelectItem>
+);
 
 /**
  * A select in one line: `<Select label="Machine" value={id} onChange={setId} options={[…]} />`.
@@ -151,11 +170,16 @@ export function Select<V extends string>({
         <SelectValue placeholder={placeholder ?? label} />
       </SelectTrigger>
       <SelectPopup className={popupClassName} side={side}>
-        {options.map((o) => (
-          <SelectItem key={o.value} value={o.value} disabled={o.disabled} hint={o.hint} icon={o.icon}>
-            {o.label}
-          </SelectItem>
-        ))}
+        {runs(options).map((run, i) =>
+          run.group ? (
+            <SelectPrimitive.Group key={`${run.group}:${i}`}>
+              <SelectGroupLabel>{run.group}</SelectGroupLabel>
+              {run.options.map(item)}
+            </SelectPrimitive.Group>
+          ) : (
+            run.options.map(item)
+          ),
+        )}
       </SelectPopup>
     </SelectPrimitive.Root>
   );

@@ -1200,7 +1200,18 @@ export class DemoOwner implements AgentsTransport {
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
           const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
           owner.sandboxes.set(sid, s);
-          owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
+          const t = req.temporary;
+          owner.machines.set(mid, {
+            id: mid,
+            name,
+            online: false,
+            info: null,
+            sandbox: null,
+            appearance: { color: req.color, role: req.role, tags: req.tags },
+            ...(t && { temporary: { lifetime: t, expires_at: "at" in t ? t.at : now() + t.idle_hours * 3_600_000 } }),
+            created_at: now(),
+            last_seen: null,
+          });
           owner.sandboxMachine(s, {});
           const keys = new Set(Object.keys(req.env ?? {}));
           // It boots for a few seconds, then connects like any machine (and, with the gateway's
@@ -1317,7 +1328,11 @@ export class DemoOwner implements AgentsTransport {
           const appearance = { ...m.appearance };
           if (style.color !== undefined) appearance.color = style.color ?? undefined;
           if (style.kind !== undefined) appearance.kind = style.kind ?? undefined;
-          const next = { ...m, appearance };
+          if (style.role !== undefined) appearance.role = style.role ?? undefined;
+          if (style.tags !== undefined) appearance.tags = style.tags;
+          const next: Machine = { ...m, appearance };
+          // As the relay keeps a lifetime: idle hours count from now (the demo's last use).
+          if (style.temporary !== undefined) next.temporary = style.temporary ? { lifetime: style.temporary, expires_at: "at" in style.temporary ? style.temporary.at : now() + style.temporary.idle_hours * 3_600_000 } : undefined;
           owner.machines.set(mid, next);
           owner.emit({ type: "machine", cursor: ++owner.cursor, machine: next });
           return next;
@@ -1405,7 +1420,7 @@ export class DemoOwner implements AgentsTransport {
       info: { hostname: "ada-mbp", os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", seal_key: DEMO_SEAL_KEY, ...this.catalog(MBP, "/Users/ada", [claude(), codex(), opencode, pi, antigravity, gemini, grok], { claude: ["ANTHROPIC_API_KEY"] }) },
       sandbox: null,
       // Picked in its settings (the rest of the demo shows colours made from the record).
-      appearance: { color: "slate" },
+      appearance: { color: "slate", role: "development", tags: ["laptop"] },
       created_at: t0,
       last_seen: now(),
     });
@@ -1417,7 +1432,9 @@ export class DemoOwner implements AgentsTransport {
       online: true,
       info: { hostname: "build-box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(BOX, "/home/roll", [codex(), claude("missing"), muse]) },
       sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
-      appearance: {},
+      appearance: { role: "checks", color: "violet" },
+      // A temporary one: the card's quiet countdown and Keep.
+      temporary: { lifetime: { idle_hours: 24 }, expires_at: t0 + 5 * 3_600_000 },
       created_at: t0,
       last_seen: now(),
     });
@@ -1446,7 +1463,7 @@ export class DemoOwner implements AgentsTransport {
       online: true,
       info: { hostname: "ai-server", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/ada", seal_key: DEMO_SEAL_KEY, ...this.catalog(SRV, "/home/ada", [claude(), codex()]) },
       sandbox: null,
-      appearance: { color: "teal", kind: "server" },
+      appearance: { color: "teal", kind: "server", role: "management", tags: ["eu"] },
       created_at: t0,
       last_seen: now(),
     });

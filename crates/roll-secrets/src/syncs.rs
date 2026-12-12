@@ -126,7 +126,7 @@ pub const SYNC_MARK: &str = "roll-sync";
 /// its kind, environment and folder), fit for a Kubernetes or Google label. A sync made again at
 /// the same place, or one edited back to it, has the same mark, as it adopts the same tombstone.
 pub fn sync_mark(project: &str, place: &str) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let h = Sha256::digest(format!("roll-secrets:sync-mark\0{project}\0{place}"));
     h[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -765,7 +765,7 @@ fn take_urls(target: &mut Json) -> BTreeMap<String, String> {
 
 /// What a name was when it was pushed: the secret, its version, fingerprint and link (no value).
 fn stamp(e: &crate::read::Entry) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let h = Sha256::digest(format!("{}\0{}\0{}\0{}\0{}", e.env, e.row.id, e.row.version, e.row.fp, e.row.link.as_ref().map(json).unwrap_or_default()));
     h[..8].iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -12,8 +12,8 @@
 //! up to 64 KiB). Nothing it returns or logs carries a credential.
 
 use bytes::Bytes;
-use hkdf::hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::time::Duration;
 
 /// Read at most this much of an error response.

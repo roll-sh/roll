@@ -249,8 +249,8 @@ impl Default for Rules {
 }
 
 pub fn hash_password(p: &[u8]) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(p);
+    use roll_crypto::sha2::Digest;
+    let digest = roll_crypto::sha2::Sha256::digest(p);
     let mut out = String::with_capacity(64);
     for b in digest.iter() {
         out.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));

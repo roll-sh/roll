@@ -1147,9 +1147,9 @@ pub const BODY_MAX: usize = ARCHIVE_MAX / 3 * 4 + (1 << 20);
 
 /// A SHA-256 of what's compared: never answered, and the serialization is wiped.
 fn fingerprint(v: &impl Serialize) -> [u8; 32] {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(v).expect("JSON"));
-    sha2::Sha256::digest(&*bytes).into()
+    roll_crypto::sha2::Sha256::digest(&*bytes).into()
 }
 
 /// `archive` against `live`, by name; with `names` false, counts only.

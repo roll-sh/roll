@@ -7211,19 +7211,15 @@ fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::N
 /// A value encrypted for a share: (base64url(nonce ‖ ciphertext), base64url(key)). AES-256-GCM
 /// with `roll-share-v1` as associated data, the dashboard's share page's format.
 fn share_seal(value: &str) -> (String, String) {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
-    getrandom::fill(&mut key).expect("system randomness");
-    getrandom::fill(&mut nonce).expect("system randomness");
-    let ct = aes_gcm::Aes256Gcm::new_from_slice(&key).expect("32 bytes").encrypt(&nonce.into(), Payload { msg: value.as_bytes(), aad: b"roll-share-v1" }).expect("encrypt");
-    (B64.encode([&nonce[..], &ct].concat()), B64.encode(key))
+    let key = zeroize::Zeroizing::new(roll_crypto::random_array::<32>());
+    let sealed = roll_crypto::aead::Aes256Gcm::new(&key).seal(b"roll-share-v1", value.as_bytes());
+    (B64.encode(sealed), B64.encode(key.as_ref()))
 }
 
 /// `roll secrets open <link>`: one of the share's opens, decrypted here.
 async fn open_share(api: &Api, link: &str) -> anyhow::Result<()> {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     let (head, key) = link.trim().rsplit_once('#').context("a share's link ends with #<key>")?;
@@ -7232,10 +7228,10 @@ async fn open_share(api: &Api, link: &str) -> anyhow::Result<()> {
     let v = api.call(Method::POST, &format!("/v1/secrets/shares/{}/open", enc(id)), None).await?;
     let raw = B64.decode(s(&v["ciphertext"])).context("the share isn't base64url")?;
     anyhow::ensure!(raw.len() > 12, "the share is too short");
-    let plain = aes_gcm::Aes256Gcm::new_from_slice(&key)
+    let plain = roll_crypto::aead::Aes256Gcm::new_from_slice(&key)
         .expect("32 bytes")
-        .decrypt(raw[..12].into(), Payload { msg: &raw[12..], aad: b"roll-share-v1" })
-        .map_err(|_| anyhow::anyhow!("the link's key doesn't open this share"))?;
+        .open(b"roll-share-v1", &raw)
+        .ok_or_else(|| anyhow::anyhow!("the link's key doesn't open this share"))?;
     print!("{}", String::from_utf8_lossy(&plain));
     if !plain.ends_with(b"\n") {
         println!();

@@ -1,45 +1,38 @@
-//! IAM users' console passwords: hashing (argon2id) and the account's password policy.
+//! IAM users' console passwords: hashing and the account's password policy.
 //!
-//! - A password is only ever kept as an argon2id PHC string (19 MiB, 2 passes, 1 lane: OWASP's
-//!   recommendation) with a random 16-byte salt. Passwords and hashes are never logged, and no
-//!   error echoes one.
+//! - A password is only ever kept as a PHC string with a random 16-byte salt
+//!   (`roll_crypto::password`): argon2id (19 MiB, 2 passes, 1 lane: OWASP's recommendation), or
+//!   PBKDF2-HMAC-SHA256 in a FIPS build, which moves an argon2id hash to PBKDF2 at its user's next
+//!   sign-in. Passwords and hashes are never logged, and no error echoes one.
 //! - Hashing runs on the blocking pool, so a sign-in doesn't stall the request threads.
 //! - The policy is IAM's: `UpdateAccountPasswordPolicy`'s rules when the account has one, else
 //!   AWS's default policy (at least 8 characters, three of uppercase, lowercase, numbers and
 //!   symbols, not the account's name or email address). Passwords are printable ASCII, at most
 //!   128 characters.
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
 use s3_store::iam::PasswordPolicy;
 
 pub(crate) const MAX_LEN: usize = 128;
 /// IAM's symbols.
 const SYMBOLS: &str = "!@#$%^&*()_+-=[]{}|'";
 
-fn hasher() -> Argon2<'static> {
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19_456, 2, 1, None).expect("valid argon2 parameters"))
-}
-
 /// Hash a password (on the blocking pool).
 pub(crate) async fn hash(password: &str) -> Result<String, String> {
     let pw = zeroize::Zeroizing::new(password.to_string());
-    tokio::task::spawn_blocking(move || {
-        let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(|e| format!("randomness: {e}"))?;
-        let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
-        hasher().hash_password(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || roll_crypto::password::hash(pw.as_bytes())).await.map_err(|e| e.to_string())?
 }
 
-/// Whether `password` is the one `hash` was made from (on the blocking pool). A hash that
-/// doesn't parse matches nothing.
-pub(crate) async fn verify(password: &str, hash: &str) -> bool {
+/// Whether `password` is the one `hash` was made from, and whether to store a new hash (on the
+/// blocking pool). A hash that doesn't parse matches nothing.
+pub(crate) async fn verified(password: &str, hash: &str) -> roll_crypto::password::Check {
     let pw = zeroize::Zeroizing::new(password.to_string());
     let hash = hash.to_string();
-    tokio::task::spawn_blocking(move || PasswordHash::new(&hash).is_ok_and(|h| hasher().verify_password(pw.as_bytes(), &h).is_ok())).await.unwrap_or(false)
+    tokio::task::spawn_blocking(move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await.unwrap_or(roll_crypto::password::Check { matches: false, rehash: false })
+}
+
+/// Whether `password` is the one `hash` was made from ([`verified`]).
+pub(crate) async fn verify(password: &str, hash: &str) -> bool {
+    verified(password, hash).await.matches
 }
 
 /// Whether `password` is any of `hashes` (`PasswordReusePrevention`).
@@ -111,7 +104,7 @@ mod tests {
     #[tokio::test]
     async fn hashes_verify_and_are_salted() {
         let h = hash("correct horse Battery 9").await.unwrap();
-        assert!(h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{h}");
+        assert!(h.starts_with(if roll_crypto::FIPS { "$pbkdf2-sha256$" } else { "$argon2id$v=19$m=19456,t=2,p=1$" }), "{h}");
         assert!(!h.contains("correct"));
         assert!(verify("correct horse Battery 9", &h).await);
         assert!(!verify("correct horse battery 9", &h).await);

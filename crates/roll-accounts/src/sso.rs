@@ -26,7 +26,7 @@ use crate::{Accounts, Error, NewUser, Result, normalize_email, random, sha256_he
 use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

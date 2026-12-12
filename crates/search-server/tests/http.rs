@@ -617,11 +617,11 @@ async fn idle_connections_close_at_the_idle_bound() {
 #[tokio::test]
 async fn a_jwt_realm_signs_services_in_by_their_identity_providers_tokens() {
     use base64::Engine;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-    let rng = ring::rand::SystemRandom::new();
-    let pair = |rng: &ring::rand::SystemRandom| {
+    let rng = roll_crypto::ring::rand::SystemRandom::new();
+    let pair = |rng: &roll_crypto::ring::rand::SystemRandom| {
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap()
     };
@@ -649,7 +649,7 @@ async fn a_jwt_realm_signs_services_in_by_their_identity_providers_tokens() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let sign = |key: &EcdsaKeyPair, kid: &str, claims: serde_json::Value| {
         let si = format!("{}.{}", b64(serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": kid }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let sig = key.sign(&ring::rand::SystemRandom::new(), si.as_bytes()).unwrap();
+        let sig = key.sign(&roll_crypto::ring::rand::SystemRandom::new(), si.as_bytes()).unwrap();
         format!("{si}.{}", b64(sig.as_ref()))
     };
     let claims = |aud: &str, exp: i64| serde_json::json!({ "iss": "https://idp.test", "aud": aud, "sub": "svc-indexer", "groups": ["readers"], "iat": now - 10, "exp": exp });

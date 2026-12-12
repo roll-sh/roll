@@ -124,8 +124,8 @@ impl Store {
             // parent's, as its lookup read them.
             let (u, pr) = (&parent.taint.untrusted, &parent.taint.private);
             c.execute(
-                "UPDATE grants SET untrusted_at = ?, untrusted_what = ?, private_at = ?, private_what = ? WHERE id = ?",
-                params![u.as_ref().map(|m| m.0), u.as_ref().map(|m| m.1.clone()), pr.as_ref().map(|m| m.0), pr.as_ref().map(|m| m.1.clone()), id],
+                "UPDATE grants SET untrusted_at = ?, untrusted_what = ?, private_at = ?, private_what = ?, private_from = ? WHERE id = ?",
+                params![u.as_ref().map(|m| m.0), u.as_ref().map(|m| m.1.clone()), pr.as_ref().map(|m| m.0), pr.as_ref().map(|m| m.1.clone()), pr.as_ref().map(|_| parent.taint.from.to_column()), id],
             )?;
             name_rules(c, &id)?;
             // No end on the secret itself: an ended `token` secret is a rotation's grace

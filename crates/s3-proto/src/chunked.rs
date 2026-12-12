@@ -16,7 +16,7 @@
 use crate::error::{Code, S3Error};
 use crate::sigv4::{self, ChunkKey, StreamSigning};
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Longest chunk header or trailer line.
 pub const MAX_LINE: usize = 4096;

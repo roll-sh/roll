@@ -1,5 +1,5 @@
 //! Cutting a person off at once (docs/permissions.md, "Cutting a person off"): everything of
-//! theirs roll-access holds, revoked in one write. Their sessions and their sign-ins to the
+//! theirs roll-access holds, revoked in one write, and when, for products' other nodes. Their sessions and their sign-ins to the
 //! gateway's upstreams are other products' and end after it (`Access::revoke_person`).
 
 use super::*;
@@ -15,7 +15,15 @@ pub struct PersonRevoked {
     pub approvals: usize,
 }
 
+/// How long a cut-off's time is kept: nothing a product holds open of a person's lasts longer.
+pub const CUT_OFF_KEPT_MS: i64 = 24 * 3_600_000;
+
 impl Store {
+    /// The people cut off at `since` (unix ms) or later, and when, as any node recorded it.
+    pub fn cut_offs_since(&self, since: i64) -> Result<Vec<(String, i64)>> {
+        Ok(self.db.query("SELECT user_id, at FROM person_cut_offs WHERE at >= ?", [since], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
     /// Every live token, OAuth connection and machine client `user` owns, revoked in one write with
     /// `why` (their secrets gone, and every token exchanged from them), and every pending approval
     /// of any grant of theirs closed ([`ENDED_CUT_OFF`]). Not workload tokens: they end on their
@@ -25,6 +33,10 @@ impl Store {
         let now = code_sql::now_ms();
         let (ids, mut out) = self.db.write(|c| {
             let mut out = PersonRevoked::default();
+            // When, for every node of every product that holds something of theirs open (roll
+            // apps' shells, commands and tunnels): whichever node takes this call.
+            c.execute("DELETE FROM person_cut_offs WHERE at < ?", [now - CUT_OFF_KEPT_MS])?;
+            c.execute("INSERT INTO person_cut_offs (user_id, at) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET at = excluded.at WHERE excluded.at > person_cut_offs.at", params![user, now])?;
             // Approvals first, so each card says why: the person was cut off, not one token revoked.
             let all: Vec<String> = c.query("SELECT id FROM grants WHERE user_id = ?", [user], |r| r.get(0))?;
             for id in &all {

@@ -7,7 +7,7 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Select } from "@/components/agents/ui/select";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
-import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
+import { sameHome, viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
 import { botColor, faceSeeds, type BotColor } from "@/lib/bot-color";
 import { KEY_MONTHLY_USD, modelLabel, providerName, runsOn } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
@@ -259,7 +259,7 @@ function ModelForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext | n
   const homes = useMemo(() => ctx?.options?.homes ?? [], [ctx]);
   const s = useSave();
   if (!ctx) return <Rows n={2} />;
-  const at = homes.findIndex((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const at = homes.findIndex((h) => sameHome(h.home, b.home));
   const home = homes[at] ?? null;
   const providers = home?.providers.length ? home.providers : [{ id: b.provider, name: providerName(b.provider), auth: "unknown" as const, models: [] }];
   const prov = providers.find((p) => p.id === b.provider) ?? providers[0];
@@ -626,7 +626,7 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
         {usage.status === "ready" && (
           <p className="mt-0.5 text-[12px] text-subtle">
             {usage.data.turns} turns · {usage.data.minutes} min
-            {usage.data.by_credential.length > 0 && ` · ${usage.data.by_credential.map((c) => `${c.turns} on ${c.mode === "pool" ? "the pool" : c.mode === "endpoint" ? "keys" : "plans"}`).join(", ")}`}
+            {usage.data.by_credential.length > 0 && ` · ${usage.data.by_credential.map((c) => `${c.turns} on ${c.mode === "pool" ? "the pool" : c.mode === "gateway" ? "the model gateway" : c.mode === "endpoint" ? "keys" : "plans"}`).join(", ")}`}
           </p>
         )}
         <div className="relative mt-3 h-1.5 overflow-hidden rounded-full bg-line" role="meter" aria-valuemin={0} aria-valuemax={cap} aria-valuenow={spent} aria-label="Spent this month">
@@ -873,7 +873,7 @@ function auditWords(a: AuditEntry): string {
       return d.set ? "said which plan pays for their asks" : "stopped paying for their asks with their plan";
     case "turn.credential": {
       const mode = s("mode");
-      return `ran a turn on ${mode === "pool" ? "the pool" : mode === "endpoint" ? "a key" : mode === "owner_plan" || mode === "asker_plan" ? "a plan" : (mode.replaceAll("_", " ") || "nothing")}`;
+      return `ran a turn on ${mode === "pool" ? "the pool" : mode === "gateway" ? "the model gateway" : mode === "endpoint" ? "a key" : mode === "owner_plan" || mode === "asker_plan" ? "a plan" : (mode.replaceAll("_", " ") || "nothing")}`;
     }
     case "turn.refused":
       return `didn't run a turn: ${REFUSED[s("reason")] ?? s("reason").replaceAll("_", " ")}`;

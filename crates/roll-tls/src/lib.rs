@@ -44,6 +44,8 @@ pub fn require_fips() -> Result<(), String> {
             Some(p) if p.fips() => {}
             _ => return Err("this is a FIPS build, but the process's TLS provider isn't FIPS: not starting".into()),
         }
+        // Everything outside TLS (roll-crypto) is on the module too, jsonwebtoken included.
+        roll_crypto::require_fips()?;
     }
     Ok(())
 }
@@ -61,6 +63,18 @@ mod tests {
             install(rustls::crypto::ring::default_provider);
             assert!(CryptoProvider::get_default().unwrap().fips());
         }
+    }
+
+    /// The AWS SDK makes its own TLS config: rustls' aws-lc provider, cut to its own list of
+    /// cipher suites. In a FIPS build that provider is rustls' FIPS one (its suites and key
+    /// exchanges are only the module's approved ones), so the SDK's subset is FIPS too.
+    #[cfg(feature = "fips")]
+    #[test]
+    fn the_aws_sdks_provider_is_fips_in_a_fips_build() {
+        require_fips().unwrap();
+        let p = rustls::crypto::aws_lc_rs::default_provider();
+        assert!(p.fips());
+        assert!(p.cipher_suites.iter().all(|s| s.fips()) && p.kx_groups.iter().all(|k| k.fips()));
     }
 
     /// A TLS config whose provider is made right there (`ring::default_provider()`) would stay on

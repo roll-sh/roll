@@ -487,6 +487,27 @@ async fn agent_steps_clone_message_publish_and_settle() {
     assert_eq!(fake.sent("thread.archive").len(), 1);
 }
 
+/// "Any connected machine" starts on the Development machine (docs/code/agents.md, "Roles"),
+/// read when the step runs: with two machines that both have the project, the one with the role,
+/// though it was connected second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_online_starts_on_the_development_machine() {
+    let w = world().await;
+    let first = Fake::start(&w, "box").await;
+    let dev = Fake::start(&w, "dev").await;
+    w.ok("PATCH", &format!("/v1/code/agents/acme/machines/{}", dev.machine), Some(json!({ "role": "development" }))).await;
+    let a = w
+        .create(json!({
+            "name": "Go",
+            "trigger": { "type": "manual" },
+            "steps": [{ "id": "start", "kind": "agent.start", "config": { "target": { "type": "any_online" }, "project": { "type": "id", "id": "prj_app" }, "provider": "codex", "prompt": "go" } }],
+        }))
+        .await;
+    let rid = w.run(a["automation"]["id"].as_str().unwrap(), json!({})).await["id"].as_str().unwrap().to_string();
+    w.finished(&rid).await;
+    assert_eq!((first.sent("thread.create").len(), dev.sent("thread.create").len()), (0, 1));
+}
+
 /// Outgoing webhooks: retried with backoff on a 5xx, signed with the automation's secret, with
 /// secrets in headers; the secret's value is never returned, nor in the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -553,8 +574,8 @@ async fn inbound_webhooks_are_signed_and_idempotent() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["event"]["source"], "webhook");
     // GitHub's signature, keyed by its delivery id.
-    use hmac::{Hmac, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    use roll_crypto::hmac::{Hmac, Mac};
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     let gh = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
     let r = http.post(&hook).header("x-hub-signature-256", gh).header("x-github-delivery", "g-1").body(body).send().await.unwrap();
@@ -687,9 +708,9 @@ async fn a_notes_jira_issue_done_resolves_it() {
     let http = reqwest::Client::new();
     let (hook, http, secret) = (&hook, &http, secret.as_str());
     let send = |body: Value, key: &str, identifier: &'static str| {
-        use hmac::{Hmac, Mac};
+        use roll_crypto::hmac::{Hmac, Mac};
         let body = body.to_string();
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
         mac.update(body.as_bytes());
         let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         async move { http.post(hook).header("x-hub-signature", sig).header("x-atlassian-webhook-identifier", identifier).body(body).send().await.unwrap().status().as_u16() }

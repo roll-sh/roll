@@ -1229,8 +1229,8 @@ pub struct PromoteRow {
 
 /// A promote's source stamp: 16 bytes of SHA-256, hex.
 fn stamp(seen: &Json) -> String {
-    use sha2::Digest as _;
-    crate::pki::hex(&sha2::Sha256::digest(seen.to_string().as_bytes())[..16])
+    use roll_crypto::sha2::Digest as _;
+    crate::pki::hex(&roll_crypto::sha2::Sha256::digest(seen.to_string().as_bytes())[..16])
 }
 
 /// Name endings that say a value is where something is: each environment points at its own.

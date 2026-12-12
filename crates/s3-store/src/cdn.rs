@@ -16,7 +16,7 @@ use crate::store::{BucketRow, Store};
 use crate::targets::Secret;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// The `bucket_config` kind of a bucket's CDN setting.
 pub const KIND: &str = "cdn";

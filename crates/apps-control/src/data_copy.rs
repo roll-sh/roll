@@ -503,6 +503,11 @@ impl Apps {
         if row.ephemeral {
             return Err(Error::BadRequest(format!("{env} is a preview: its data is a branch roll previews makes, never a copy's target")));
         }
+        // A preview's environment a person kept is still the preview's: the restore's rule, by the
+        // `pv-` name and the preview's trust, not by `ephemeral` ("Templates in previews").
+        if env.starts_with("pv-") && self.preview_untrusted(&svc.project, env).await? {
+            return Err(Error::Forbidden(format!("{env} may run code from outside the repo: nothing is copied into it (its code would read the data)")));
+        }
         // Its network has no route out, and the tools' image isn't the environment's.
         if row.egress.closed() {
             return Err(Error::BadRequest(format!("{env} is closed (egress roll): nothing in it reaches a database outside roll")));

@@ -30,6 +30,12 @@ const MAX_RETRIES: u64 = 5;
 
 impl Apps {
     pub async fn start_job(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Job> {
+        self.start_job_watched(service, env, body).await.map(|(job, _)| job)
+    }
+
+    /// [`Apps::start_job`], and its task, which ends with the job's status and exit code (a
+    /// preview's seed waits on it: [`crate::preview_seed`]).
+    pub(crate) async fn start_job_watched(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<(Job, tokio::task::JoinHandle<(RunStatus, Option<i32>)>)> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["command", "timeout_s", "tasks", "retries", "parallelism", "cpu", "memory_mb"])?;
         let command = o.get("command").and_then(Value::as_str).map(str::trim).unwrap_or("");
@@ -98,7 +104,7 @@ impl Apps {
         self.cancels.lock().insert(job.id.clone(), cancel.clone());
         let (this, id, cmd, job_deployment) = (self.clone(), job.id.clone(), command.to_string(), job.deployment.clone());
         let sid = service.to_string();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             // Its tasks, `parallelism` at once, each told which it is and which try; a failed or
             // timed-out task tried again up to `retries` times, never after a cancel.
             let outcomes: Vec<(RunStatus, Option<i32>)> = futures::stream::iter(0..tasks)
@@ -164,8 +170,9 @@ impl Apps {
             this.changed(&sid);
             this.logs.flush().await;
             this.logs.retire(&format!("job:{id}"));
+            (status, code)
         });
-        Ok(job)
+        Ok((job, task))
     }
 
     /// Cancel the jobs running in an environment on this node (it's deleted, or another node

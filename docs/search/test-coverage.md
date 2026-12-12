@@ -384,6 +384,24 @@ data first:
 - Console, Playground's search side, Analyze, Relevance (synonyms, query rules, evaluate),
   Pipelines, Analytics, Audit log, Data streams, Templates, Crawl site.
 
+## The shared node's slots
+
+One exception to the layers not mapped above: how a tenant's requests share a node's slots
+(docs/search/architecture.md, "Thread pools on a shared node" and "Waits on remote services hold
+no slot") is behaviour every tenant relies on, so its flows are listed here. Paths are under
+`crates/`.
+
+| Flow | Tests |
+| --- | --- |
+| A quiet tenant is served while a noisy one saturates the node | `search-server/tests/fairness.rs::a_quiet_tenant_is_served_while_a_noisy_one_saturates_the_node` |
+| Searches never wait behind the node's writes | `fairness.rs::searches_never_wait_behind_the_nodes_writes` |
+| A tenant alone writes on all but one write slot | `fairness.rs::a_tenant_alone_writes_on_all_but_one_write_slot` |
+| Writes waiting on their endpoints hold no slot; a third tenant's writes go through | `fairness.rs::writes_waiting_on_endpoints_hold_no_slot` |
+| A client gone mid-wait leaves nothing held | `fairness.rs::a_write_dropped_while_it_waits_gives_everything_back` |
+| A request's branches (slices, embedding waves, nested) give slots back only while all wait, and take them back once | `search-es/src/thread_pool.rs::branches_give_slots_back_only_while_all_wait_and_take_them_back_once`, `::a_nested_fan_out_ends_into_its_branch_holding_the_slots` |
+| A dropped wait's slots come back before the request goes on | `search-es/tests/reindex_remote.rs::a_reindex_cancelled_mid_page_takes_its_slots_back_before_it_goes_on`, `thread_pool.rs::a_caller_that_drops_a_waiting_internal_call_settles_its_slots` |
+| An internal call runs on its caller's slot of the same pool | `thread_pool.rs::an_internal_call_runs_on_its_callers_slot_of_the_same_pool` |
+
 ## Gaps
 
 The routes, tools and commands above with no test of their own:

@@ -350,8 +350,9 @@ start = "celery -A app worker"
 type = "worker"
 ```
 
-Not carried over, and said in a note: any other add-on (set its variables yourself),
-and `scripts.postdeploy`. When `app.json` names `buildpacks`, a note names them and roll
+`scripts.postdeploy` (a review app's seed) becomes the web service's `run.preview_seed`: it
+runs once in each preview after its first deploy. Not carried over, and said in a note: any
+other add-on (set its variables yourself). When `app.json` names `buildpacks`, a note names them and roll
 detects the build. If it can't, set `build.builder = "buildpacks"` to build with Cloud Native
 Buildpacks (Heroku's own builder). A classic buildpack that the builder doesn't have isn't run.
 

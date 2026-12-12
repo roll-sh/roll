@@ -4,7 +4,7 @@
 //! cache.
 
 use crate::ImageError;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Bumped whenever the same input and plan could produce different bytes (an encoder upgrade,
 /// a changed default), so cached images made by an older engine are never served as this one's.

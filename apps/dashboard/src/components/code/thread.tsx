@@ -24,6 +24,8 @@ export interface ThreadActions {
   reply: (thread: string, body: string) => Promise<unknown>;
   setResolved: (thread: string, resolved: boolean) => Promise<unknown>;
   apply: (thread: string, comment: string) => Promise<unknown>;
+  /** Suggestions picked to apply together (thread → comment), and picking one or putting it back. */
+  batch?: { picked: Record<string, string>; toggle: (thread: string, comment: string) => void };
   /** The thread whose reply box should open (the `r` key). */
   replying?: string | null;
   onReplyDone?: () => void;
@@ -144,6 +146,17 @@ function CommentView({
                 {state.can && (
                   <button onClick={() => actions.apply(thread.id, comment.id)} disabled={actions.busy !== null} className={btn}>
                     {actions.busy === key ? <span className="shimmer">Applying…</span> : "Apply suggestion"}
+                  </button>
+                )}
+                {state.can && actions.batch && (
+                  <button
+                    type="button"
+                    aria-pressed={actions.batch.picked[thread.id] === comment.id}
+                    onClick={() => actions.batch!.toggle(thread.id, comment.id)}
+                    disabled={actions.busy !== null}
+                    className={btn}
+                  >
+                    {actions.batch.picked[thread.id] === comment.id ? "In batch" : "Add to batch"}
                   </button>
                 )}
                 {state.reason && <span className="text-[11px] text-subtle">{state.reason}</span>}

@@ -900,11 +900,13 @@ use any running slot.
 
 - The node's writes may hold `cores / 2` of its `2 × cores` running slots (two at least where
   half the slots allow it), granted round-robin by cluster. A cluster's `write` pool runs all but
-  one of them (`ClusterConfig::write_processors`, 3 here), so one tenant's writes that wait (on
-  its own inference endpoint, up to 120 s) never hold the last one, and another tenant's write
-  still finds it. On the fleet's 2-vCPU nodes that is a share of 2 and a cluster's 1, as on
-  `main`: the gain starts at 6 cores. Two tenants whose writes wait can still hold every write
-  slot together (README, `## Next`).
+  one of them (`ClusterConfig::write_processors`, 3 here), so from 2 vCPU no cluster holds the
+  last one. On the fleet's 2-vCPU nodes that is a share of 2 and a cluster's 1, as on `main`:
+  the gain starts at 6 cores.
+- A write that waits on something outside the node (its tenant's inference endpoint, up to
+  120 s) gives its pool slot, its write slot and its running slot back for the wait, and queues
+  for them again after (below, "Waits on remote services"; this harness calls no endpoint, so
+  its numbers don't move).
 - Every pool reports the sizes Elasticsearch gives the cluster's one processor (`write`: size 1,
   queue 10,000; `active` at most that), so `_cat/thread_pool` and `_nodes` show nothing of the
   host.
@@ -931,8 +933,8 @@ server: other sessions' unpinned builds. A phase with more than about 0.7 foreig
 sixth run (after, pair 5) was stopped by the 60 GB disk guard.
 
 Probe columns are pooled: t1's 90 probes in the flood (its p50 and the slowest, which is also
-its p99 at 90 samples), the three others' 270, and all four tenants' 720 in the all-tenants
-phase.
+its p99 at 90 samples), the three others' about 270 (270-271), and all four tenants' about 720
+(723-731) in the all-tenants phase.
 
 | run | flood: t1 docs/s | threads busy | foreign | t1's top-10 p50 / max ms | t1's segments (end) | t1's p50 after | others' p50 / p99 / max ms | all: each (spread) | all: total | all: p50 / p99 / max ms | all: foreign | load |
 | --- | ---: | ---: | ---: | --- | --- | ---: | --- | --- | ---: | --- | ---: | --- |
@@ -967,8 +969,8 @@ throttle or nice either), 2026-12-09:
   before (the share and a cluster's part of it are the same there as on `main`).
 - **The flooding tenant's own searches** take 10.7-14.7 ms at p50, against 5.7-7.0 before and
   12.0-35.4 in the first version; its slowest of 90 was 37-61 ms (one run's was 410 ms, 406 of
-  it in the server: a search that met its shard's refresh or a merge's install), against 16-22
-  before and 40-224 in the first version. Its segments stayed at 31-107 (11-64 before, up to 529
+  it in the server: a search that met its shard's refresh or a merge's install), against 16-20
+  in the quiet befores (before 1 and one write, a and b) and 40-224 in the first version. Its segments stayed at 31-107 (11-64 before, up to 529
   in the first version), and its searches are back to 7.9-13.6 ms at p50 10 s after the flood
   (3.8-5.6 before, up to 45.8 in the first version).
 - **A neighbour's searches while another floods** take 7.1-10.3 ms at p50 (1.4-2 times the
@@ -993,7 +995,31 @@ throttle or nice either), 2026-12-09:
   but one of the write slots; another tenant's write is served while they wait, on 4 running
   slots (a 2-vCPU node: 1 of 2) and on 16 (3 of 4). With the first version's 4 slots for one
   cluster, that write waited for the endpoint (3 s in review 1's probe); with a share of one on
-  4 running slots (review 2), it would wait on every 2-vCPU node.
+  4 running slots (review 2), it would wait on every 2-vCPU node. Superseded by the waits below.
+
+**Waits on remote services (2026-12-10).** Review 2's M1: a cluster never took the last write
+slot, but two tenants whose writes waited on slow endpoints of their own held every write slot
+together, on any node (before this branch it took `cores` such tenants), and every other
+tenant's write then waited up to 120 s. No cap per cluster closes that, so the waits hold no
+slot now: `search_es::thread_pool::remote` gives the request's pool slot and the node's slots
+back around every call to an inference endpoint (and a remote `_reindex`'s pages, a by-query
+throttle delay; a JWT realm's key fetch gives back only the node's), once every branch of the
+request waits, and takes them again in admission order through the same queues, one take-back
+at a time per request (docs/search/architecture.md, "Waits on remote services hold no slot").
+`fairness.rs`'s `writes_waiting_on_endpoints_hold_no_slot`: two tenants send as many
+`semantic_text` bulks each as the node has write slots, all held at their own endpoints; every
+one of them reaches its endpoint (so none waits in its own pool), none holds a write slot or a
+running slot, and a third tenant's writes are served meanwhile. On 4 running slots and on 16; with
+`864cc1e50d`'s code the third tenant's write timed out after 10 s on 4 (the first case: the test
+stops there). Review 1 of #2338 found that a request's concurrent branches (a by-query run's
+slices, an embedding wave) could queue for the same slots twice, and on a 2-vCPU node two such
+requests could hold both write slots waiting for more; and that a remote `_reindex` cancelled
+mid-page went on with its slots out. Its probes are `thread_pool.rs`'s
+`branches_give_slots_back_only_while_all_wait_and_take_them_back_once` and
+`reindex_remote.rs`'s `a_reindex_cancelled_mid_page_takes_its_slots_back_before_it_goes_on`.
+Not measured for throughput: a bulk's embeddings pay a queue's turn after a wait that didn't
+end at its first poll, which on a node with free slots is one uncontended acquire each (pool,
+share, running), and the flood harness above calls no endpoint.
 
 **Why a quarter of the slots, not half.** A version before the first gave writes `cores` slots
 (8 here), and a lone tenant used all 8. On the same harness, with 8 writes a tenant alone indexed

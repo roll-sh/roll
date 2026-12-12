@@ -166,20 +166,24 @@ pub fn parse(v: &str) -> std::result::Result<Totp, &'static str> {
     if t.secret.len() < MIN_SECRET || t.secret.len() > MAX_SECRET {
         return Err("a TOTP secret is 16–205 base32 characters (80–1024 bits)");
     }
+    if t.algorithm == Algorithm::Sha1 && roll_crypto::legacy::hmac_sha1(roll_crypto::legacy::Protects::Totp, b"", b"").is_err() {
+        return Err("a FIPS build doesn't do TOTP over HMAC-SHA1 (algorithm=SHA1, the default): only SHA256 or SHA512");
+    }
     Ok(t)
 }
 
 impl Totp {
     /// The code for the step holding `unix` seconds (RFC 6238, T0 = 0).
     pub fn code_at(&self, unix: u64) -> Zeroizing<String> {
-        let alg = match self.algorithm {
-            Algorithm::Sha1 => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-            Algorithm::Sha256 => ring::hmac::HMAC_SHA256,
-            Algorithm::Sha512 => ring::hmac::HMAC_SHA512,
+        let step = (unix / self.period).to_be_bytes();
+        let sign = |alg| roll_crypto::ring::hmac::sign(&roll_crypto::ring::hmac::Key::new(alg, &self.secret), &step).as_ref().to_vec();
+        let tag = match self.algorithm {
+            // `parse` refuses SHA-1 in a FIPS build (docs/secrets.md, "A FIPS build").
+            Algorithm::Sha1 => roll_crypto::legacy::hmac_sha1(roll_crypto::legacy::Protects::Totp, &self.secret, &step).expect("parse refuses SHA-1 TOTP in a FIPS build").to_vec(),
+            Algorithm::Sha256 => sign(roll_crypto::ring::hmac::HMAC_SHA256),
+            Algorithm::Sha512 => sign(roll_crypto::ring::hmac::HMAC_SHA512),
         };
-        let key = ring::hmac::Key::new(alg, &self.secret);
-        let tag = ring::hmac::sign(&key, &(unix / self.period).to_be_bytes());
-        let h = tag.as_ref();
+        let h = tag.as_slice();
         let o = usize::from(h[h.len() - 1] & 0x0f);
         let n = u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]) % 10u32.pow(self.digits);
         Zeroizing::new(format!("{n:0width$}", width = self.digits as usize))

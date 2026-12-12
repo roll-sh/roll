@@ -2472,8 +2472,8 @@ fn service_digest(secrets: &Secrets, project: &str, env: &str, service: &str) ->
         return Ok(Some((r, None)));
     }
     let f = secrets.digest(project, env, &folder, &caller)?;
-    use sha2::Digest;
-    let both = format!("svc:{:x}", sha2::Sha256::digest(format!("{r}|{f}")));
+    use roll_crypto::sha2::Digest;
+    let both = format!("svc:{:x}", roll_crypto::sha2::Sha256::digest(format!("{r}|{f}")));
     Ok(Some((both, Some((r, f)))))
 }
 

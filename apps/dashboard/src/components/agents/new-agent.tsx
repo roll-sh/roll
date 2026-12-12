@@ -12,6 +12,8 @@ import { MachineIcon, ProjectIcon } from "./identity";
 import { Select } from "./ui";
 import { DialogSheet, DialogTitle } from "./ui/dialog";
 import { defaultProject, lastProject, rememberProject, usableIn, useStartThread } from "./new-thread";
+import { roleMachine } from "@/lib/machine-roles";
+import { machineOptions } from "./machine-options";
 import { useAgents } from "./use-agents";
 
 const ADD = "+";
@@ -88,11 +90,18 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
   const projects = useMemo(() => [...data.projects.values()].map((r) => ({ ...r.value, machine: r.machine })), [data.projects]);
   const threads = useMemo(() => [...data.threads.values()].map((r) => r.value), [data.threads]);
 
-  const [machineId, setMachineId] = useState<string | null>(() => wantedMachine ?? null);
+  // A machine asked for wins; else, with no project asked for, the Development machine when it has
+  // a project (docs/code/agents.md, "Roles"), read as the launcher opens.
+  const [machineId, setMachineId] = useState<string | null>(() => {
+    if (wantedMachine || wanted) return wantedMachine ?? null;
+    const dev = roleMachine(data, "development");
+    return dev && projects.some((p) => p.machine === dev.id) ? dev.id : null;
+  });
   const [picked, setPicked] = useState<string | null>(() => {
-    // On a machine asked for, only its projects count.
-    const pool = wantedMachine ? projects.filter((p) => p.machine === wantedMachine) : projects;
-    const ts = wantedMachine ? threads.filter((t) => pool.some((p) => p.id === t.project)) : threads;
+    // On a machine asked for (or the Development one), only its projects count.
+    const on = machineId;
+    const pool = on ? projects.filter((p) => p.machine === on) : projects;
+    const ts = on ? threads.filter((t) => pool.some((p) => p.id === t.project)) : threads;
     return defaultProject(pool, ts, wanted, lastProject(), usableIn(new Map(machines.map((m) => [m.id, m]))))?.id ?? null;
   });
   const project = projects.find((p) => p.id === picked);
@@ -124,7 +133,7 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
                   const first = projects.find((p) => p.machine === id);
                   if (first) choose(first);
                 }}
-                options={machines.map((m) => ({ value: m.id, label: m.name, hint: m.online ? "online" : m.sandbox ? "asleep" : "offline", icon: <MachineIcon machine={m} className="size-3.5" /> }))}
+                options={machineOptions(machines, (m) => ({ hint: m.online ? "online" : m.sandbox ? "asleep" : "offline" }))}
               />
               <span aria-hidden className="text-faint">/</span>
               <Select

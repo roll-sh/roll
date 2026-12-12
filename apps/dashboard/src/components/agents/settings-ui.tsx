@@ -9,7 +9,7 @@
  */
 
 import { Check, ChevronRight, RotateCcw, Search, X } from "lucide-react";
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { setAgentsView } from "@/lib/agents-surface";
 import { searchSettings, type SettingItem } from "@/lib/settings-search";
 import { IconButton } from "./session";
@@ -241,6 +241,7 @@ export function SettingRow({
   note,
   children,
   className,
+  style,
   shownFor,
 }: {
   s: Setting;
@@ -251,12 +252,14 @@ export function SettingRow({
   note?: ReactNode;
   children?: ReactNode;
   className?: string;
+  /** Its own custom properties (a machine's `--tint`). */
+  style?: CSSProperties;
   /** Other settings a search for which shows this row (it stands in for them: the gateway's rows before there's one). */
   shownFor?: readonly string[];
 }) {
   if (!useShown(shownFor ? [s.id, ...shownFor] : [s.id])) return null;
   return (
-    <div className={cn("px-3.5 py-3 text-[13px]", className)} data-setting={s.id}>
+    <div className={cn("px-3.5 py-3 text-[13px]", className)} style={style} data-setting={s.id}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-48 flex-1">
           <div className="flex items-center gap-1.5">

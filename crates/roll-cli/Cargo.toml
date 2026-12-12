@@ -13,20 +13,18 @@ path = "src/main.rs"
 [features]
 # `tests/cqlsh_roll.rs`: the golden corpus against an in-process roll server.
 roll-server-tests = ["dep:nosql-engine", "dep:nosql-server", "dep:nosql-storage"]
-# A FIPS build (docs/secrets.md, "A FIPS build"): TLS on aws-lc's FIPS 140-3 module, checked when
-# roll starts, and sealed boxes only with P-256 (roll-seal). Building it needs CMake and Go.
+# A FIPS build (docs/secrets.md, "A FIPS build"): TLS and roll-crypto on aws-lc's FIPS 140-3 module,
+# checked when roll starts, and sealed boxes only with P-256 (roll-seal). Building it needs CMake and
+# Go.
 fips = ["roll-tls/fips", "roll-seal/fips"]
 
 [dependencies]
+roll-crypto.workspace = true
 # The TLS provider: the process's default, the FIPS one in a FIPS build.
 roll-tls.workspace = true
-aes-gcm.workspace = true
-hkdf.workspace = true
 # `keygen` and backups' boxes (seal.rs).
 roll-seal.workspace = true
 # An AWS identity's login: Signature Version 4 by hand (aws_login.rs).
-hmac.workspace = true
-sha2.workspace = true
 # `roll secrets audit verify --file`: the audit chain's walk, without the server.
 roll-secrets-chain.workspace = true
 # `roll secrets import --from doppler|infisical`: roll's own key, folder and slug rules.
@@ -150,7 +148,6 @@ s3-store.workspace = true
 # `tests/secrets.rs`: roll secrets in process.
 roll-secrets.workspace = true
 # `tests/secrets.rs`: a fake Google's identity tokens.
-ring.workspace = true
 # `tests/search.rs` runs the `roll` binary against an in-process search control plane.
 search-control.workspace = true
 search-server.workspace = true

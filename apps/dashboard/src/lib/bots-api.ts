@@ -18,7 +18,7 @@ import { ROLL_API } from "./roll-api";
 
 // ── §10.6 ──
 
-export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
+export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint" | "gateway";
 export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
 /** `stopped`: its last turn was stopped. */
@@ -27,9 +27,18 @@ export type SubjectKind = "change" | "work" | "chat";
 export type Home =
   | { kind: "machine"; id: string; label: string }
   /** `size`: one of the server's sandbox sizes (`GET …/sandboxes`). */
-  | { kind: "sandbox"; id: string | null; size: string; label: string };
+  | { kind: "sandbox"; id: string | null; size: string; label: string }
+  /** Whichever machine has `role` at each turn (docs/code/agents.md, "Roles"); `id`: the one it is now, if any. */
+  | { kind: "role"; role: string; id: string | null; label: string };
 /** A sandbox with no size takes the server's first. */
-export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
+export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string } | { kind: "role"; role: string };
+
+/** Whether an option of `…/bots/options` is the home a bot has. */
+export function sameHome(option: HomeInput, home: Home | HomeInput): boolean {
+  if (home.kind === "machine") return option.kind === "machine" && option.id === home.id;
+  if (home.kind === "role") return option.kind === "role" && option.role === home.role;
+  return option.kind === "sandbox";
+}
 /** The colours a bot's head may have (§10.1): the server keeps the name, `globals.css` the tokens. No orange. */
 export const BOT_COLORS = ["blue", "sky", "teal", "green", "lime", "yellow", "red", "pink", "violet", "slate"] as const;
 export type BotColor = (typeof BOT_COLORS)[number];
@@ -314,7 +323,7 @@ export interface TurnCredential {
   /** null: nothing is set for work no one waits for (the turn holds `no_unattended`). */
   mode: CredentialMode | null;
   decided_by: DecidedBy;
-  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool". */
+  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool", "the model gateway". */
   label: string;
   provider: string;
   endpoint_id: string | null;
@@ -443,7 +452,7 @@ export interface RequestAnswer {
 export interface OwnerBotSettings {
   default_credential: "auto" | CredentialMode;
   default_endpoint: string | null;
-  unattended: "auto" | "pool" | "endpoint";
+  unattended: "auto" | "pool" | "gateway" | "endpoint";
   unattended_endpoint: string | null;
   asker_fallback: string | null;
   personal_bots: boolean;

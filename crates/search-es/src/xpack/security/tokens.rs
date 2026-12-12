@@ -446,8 +446,8 @@ pub fn get_service_credentials(ctx: &Ctx) -> EsResult<Reply> {
 /// the first differentiator (`_0`…`_9`) that is free or already the user's of that realm.
 fn profile_uid(st: &crate::meta::ClusterState, username: &str, realm: &str) -> EsResult<String> {
     use base64::Engine;
-    use sha2::Digest;
-    let d = sha2::Sha256::digest(username.as_bytes());
+    use roll_crypto::sha2::Digest;
+    let d = roll_crypto::sha2::Sha256::digest(username.as_bytes());
     let base = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d);
     for n in 0..10 {
         let uid = format!("u_{base}_{n}");

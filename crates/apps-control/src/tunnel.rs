@@ -48,6 +48,24 @@ impl Apps {
         Ok(Some(Reachable { container, port, _lease: lease }))
     }
 
+    /// [`Apps::reachable`] for view `name` of the environment ([`crate::views`]): its own
+    /// instance, shut in as it always runs, once it's ready. roll previews' flows runs reach
+    /// it this way, never the environment's live one.
+    pub async fn reachable_view(self: &Arc<Self>, service: &str, env: &str, name: &str) -> Result<Option<Reachable>> {
+        let (sid, e, n) = (service.to_string(), env.to_string(), name.to_string());
+        let row = self.db(move |s| s.view(&sid, &e, &n)).await?.ok_or_else(|| Error::NotFound(format!("{env} has no view {name}")))?;
+        let d = self.deployment(service, env, &row.deployment).await?;
+        if d.status != crate::model::DeployStatus::Ready {
+            return Err(Error::Conflict(format!("view {name} isn't ready (its deployment is {})", d.status.as_str())));
+        }
+        let tpl = self.deployment_template(service, env, &row.deployment).await?;
+        let port = tpl.run.port.unwrap_or(8080);
+        let live = self.load_live(service, env).await?;
+        let lease = live.acquire_deployment(tpl).await.map_err(|e| Error::wake(&e, format!("view {name} didn't wake: {e}")))?;
+        let Some(container) = self.deps.runtime.network_container(&lease.inst.name).await else { return Ok(None) };
+        Ok(Some(Reachable { container, port, _lease: lease }))
+    }
+
     pub fn tunnel_slot(&self, service: &str, env: &str) -> Result<TunnelSlot> {
         let count = self.tunnels.lock().entry(crate::env_key(service, env)).or_default().clone();
         let slot = TunnelSlot(count.clone());

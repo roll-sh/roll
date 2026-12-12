@@ -20,8 +20,7 @@
 use crate::error::{Code, S3Error};
 use crate::sigv4::{MAX_SKEW_S, Payload, Request, Verified, constant_time_eq};
 use crate::time;
-use hmac::{Hmac, Mac};
-use sha1::Sha1;
+use roll_crypto::legacy::{self, Protects};
 
 /// Subresources that are signed, as botocore (and so AWS) has them.
 pub const SUBRESOURCES: &[&str] = &[
@@ -274,15 +273,20 @@ pub fn candidates(req: &Request, s: &SignedV2, vhost_bucket: Option<&str>) -> Ve
     out
 }
 
-/// Base64 HMAC-SHA1 of `data` with the secret.
+/// Base64 HMAC-SHA1 of `data` with the secret (empty in a FIPS build, which refuses SigV2:
+/// [`refused`]).
 pub fn sign(secret: &str, data: &str) -> String {
-    let mut m = Hmac::<Sha1>::new_from_slice(secret.as_bytes()).expect("hmac takes any key length");
-    m.update(data.as_bytes());
-    crate::checksum::b64(&m.finalize().into_bytes())
+    legacy::hmac_sha1(Protects::SigV2, secret.as_bytes(), data.as_bytes()).map(|t| crate::checksum::b64(&t)).unwrap_or_default()
+}
+
+/// A FIPS build's refusal of SigV2 (its MAC is HMAC-SHA1: docs/secrets.md, "A FIPS build").
+fn refused() -> Result<(), S3Error> {
+    legacy::hmac_sha1(Protects::SigV2, b"", b"").map(|_| ()).map_err(|r| S3Error::msg(Code::InvalidRequest, r.to_string()))
 }
 
 /// Check the signature against each variant of the string to sign.
 pub fn verify(req: &Request, s: &SignedV2, secret: &str, vhost_bucket: Option<&str>) -> Result<Verified, S3Error> {
+    refused()?;
     let all = candidates(req, s, vhost_bucket);
     if !all.iter().any(|sts| constant_time_eq(&sign(secret, sts), &s.signature)) {
         return Err(S3Error::new(Code::SignatureDoesNotMatch)
@@ -328,6 +332,7 @@ pub fn parse_post_auth(fields: &[(String, String)]) -> Result<Option<(String, St
 
 /// Check a SigV2 POST form's signature (base64 HMAC-SHA1 of the base64 policy).
 pub fn verify_post_signature(access_key: &str, policy: &str, signature: &str, secret: &str) -> Result<(), S3Error> {
+    refused()?;
     if constant_time_eq(&sign(secret, policy), signature.trim()) {
         Ok(())
     } else {

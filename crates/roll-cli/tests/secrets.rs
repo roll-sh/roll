@@ -1410,23 +1410,23 @@ async fn fake_gce(key: Arc<Signer>) -> (String, Arc<std::sync::Mutex<Vec<String>
 }
 
 /// An ES256 key, as an issuer's.
-struct Signer(ring::signature::EcdsaKeyPair);
+struct Signer(roll_crypto::ring::signature::EcdsaKeyPair);
 
 impl Signer {
     fn new() -> Signer {
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-        let rng = ring::rand::SystemRandom::new();
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         Signer(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap())
     }
     fn jwks(&self) -> String {
-        use ring::signature::KeyPair;
+        use roll_crypto::ring::signature::KeyPair;
         let p = self.0.public_key().as_ref();
         serde_json::json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "x": b64(&p[1..33]), "y": b64(&p[33..65]) }] }).to_string()
     }
     fn sign(&self, claims: serde_json::Value) -> String {
         let signed = format!("{}.{}", b64(serde_json::json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let sig = self.0.sign(&ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
+        let sig = self.0.sign(&roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
         format!("{signed}.{}", b64(sig.as_ref()))
     }
 }

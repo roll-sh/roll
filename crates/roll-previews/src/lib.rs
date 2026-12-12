@@ -23,6 +23,7 @@ pub fn canvas_resource(repo: &str) -> (roll_workspace::Kind, &str) {
 pub mod api;
 pub mod code;
 pub mod cost;
+pub mod coverage;
 pub mod engine;
 pub mod flows;
 /// The intercepting egress step (`roll-intercept`), as previews names it.
@@ -1485,6 +1486,17 @@ pub struct FlowsMissed {
 
 /// [`FlowsMissed`]'s name among a preview's runtime facts.
 pub const FLOWS_MISSED: &str = "flows_missed";
+
+/// The runtime fact a change's screenshot run leaves: the flows it didn't replay at its head
+/// because none of their code is in the push ([`crate::flows::KeptWhy::NotItsCode`]; Chromium's).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct FlowsKept {
+    pub head: String,
+    pub not_its_code: Vec<String>,
+}
+
+/// [`FlowsKept`]'s name among a preview's runtime facts.
+pub const FLOWS_KEPT: &str = "flows_kept";
 
 /// What a masked base's branch is named after (`pvbase-<rules>-<when>`): no preview's name starts so.
 pub const MASK_BASE_PREFIX: &str = "pvbase-";

@@ -2,7 +2,7 @@
 //! round-robin across clusters, and each tenant's own budgets (in flight, rate, bytes) turn its
 //! excess away with 429. Writes hold at most a quarter of the slots (two of four on a small
 //! node), so searches never queue behind the node's bulk work, and one tenant alone may hold all
-//! of those but one.
+//! of those but one. Writes that wait on a remote service hold none.
 
 // Spawned tasks hold the node's request futures, which hold reqwest's HTTP/2 client state (h2,
 // on in builds with crates that enable it); their `Send` proof nests past the default 128.
@@ -173,36 +173,46 @@ async fn a_tenant_alone_writes_on_all_but_one_write_slot() {
     assert_eq!(most, writes.capacity() - 1, "a lone tenant's bulks ran at most {most} at once");
 }
 
-/// A write holds its slot while it waits: here on its own cluster's inference endpoint. One
-/// tenant's slow `semantic_text` bulks never hold the node's last write slot, so another tenant's
-/// write is served meanwhile: on the fleet's 2-vCPU nodes (4 running slots, 2 for writes, as on
-/// main) and on 8 threads (16, 4).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot() {
-    for max_running in [4, 16] {
-        writes_waiting_on_an_endpoint_leave_a_slot(max_running).await;
-    }
+/// An embeddings endpoint whose calls after the first (the endpoint's validation) are answered
+/// only once `release` is set (one unit vector, base64 floats, as OpenAI answers).
+struct Endpoint {
+    url: String,
+    /// Calls it held.
+    held: Arc<AtomicU64>,
+    /// Held calls whose caller closed the connection before `release`.
+    closed: Arc<AtomicU64>,
+    release: tokio::sync::watch::Sender<bool>,
 }
 
-async fn writes_waiting_on_an_endpoint_leave_a_slot(max_running: usize) {
+async fn held_endpoint() -> Endpoint {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // An embeddings endpoint: the validation call is answered at once, every later one only once
-    // `release` is set (one unit vector, base64 floats, as OpenAI answers).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let m = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
     let (release, released) = tokio::sync::watch::channel(false);
+    let (held, closed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (counted, gone) = (held.clone(), closed.clone());
     tokio::spawn(async move {
         let mut calls = 0u64;
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { return };
             calls += 1;
-            let mut released = released.clone();
+            let (mut released, held, gone) = (released.clone(), counted.clone(), gone.clone());
             let hold = calls > 1;
             tokio::spawn(async move {
                 let mut buf = [0u8; 65536];
                 let _ = sock.read(&mut buf).await;
                 if hold {
-                    let _ = released.wait_for(|r| *r).await;
+                    held.fetch_add(1, Ordering::SeqCst);
+                    tokio::select! {
+                        _ = released.wait_for(|r| *r) => {}
+                        // The caller went away (its request was dropped).
+                        n = sock.read(&mut buf) => {
+                            if matches!(n, Ok(0) | Err(_)) {
+                                gone.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                    }
                 }
                 // [1.0, 0.0, 0.0] as little-endian f32s.
                 let body = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":"AACAPwAAAAAAAAAA"}],"model":"m"}"#;
@@ -210,6 +220,24 @@ async fn writes_waiting_on_an_endpoint_leave_a_slot(max_running: usize) {
             });
         }
     });
+    Endpoint { url, held, closed, release }
+}
+
+/// Writes that wait on a remote service hold no slot: two tenants' `semantic_text` bulks wait on
+/// their own endpoints, as many each as the node has write slots, and a third tenant's writes are
+/// served meanwhile. Every bulk reaches its endpoint (none waits in its cluster's pool) and none
+/// holds a write or running slot while it waits; they all finish once the endpoints answer. On the
+/// fleet's 2-vCPU nodes (4 running slots, 2 for writes) and on 8 threads (16, 4). Before, the two
+/// tenants together held every write slot (docs/search/architecture.md, "Waits on remote
+/// services hold no slot").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_waiting_on_endpoints_hold_no_slot() {
+    for max_running in [4, 16] {
+        writes_waiting_on_endpoints_hold_no_slot_on(max_running).await;
+    }
+}
+
+async fn writes_waiting_on_endpoints_hold_no_slot_on(max_running: usize) {
     let cfg = NodeConfig {
         max_running,
         unsealed_secrets: true,
@@ -217,38 +245,129 @@ async fn writes_waiting_on_an_endpoint_leave_a_slot(max_running: usize) {
         ..NodeConfig::default()
     };
     let t = start(cfg, ListenOptions::default()).await;
-    let (a1, a2) = (basic("c1", "pw1"), basic("c2", "pw2"));
+    t.catalog.insert(search_server::ClusterSpec::new("c3").with_password("pw3"));
+    let (slow, third) = ([basic("c1", "pw1"), basic("c2", "pw2")], basic("c3", "pw3"));
     let json = ("Content-Type", "application/json");
-    let put = format!(r#"{{"service":"openai","service_settings":{{"api_key":"sk","model_id":"emb","url":"{m}/v1/embeddings"}}}}"#);
+    let mut endpoints = Vec::new();
+    for a in &slow {
+        let e = held_endpoint().await;
+        let put = format!(r#"{{"service":"openai","service_settings":{{"api_key":"sk","model_id":"emb","url":"{}"}}}}"#, e.url);
+        let r = send(t.addr, "PUT", "/_inference/text_embedding/emb", &[("Authorization", a), json], put.as_bytes()).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let r = send(t.addr, "PUT", "/docs", &[("Authorization", a), json], br#"{"mappings":{"properties":{"body":{"type":"semantic_text","inference_id":"emb"}}}}"#).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        endpoints.push((e.held, e.release));
+    }
+    let r = send(t.addr, "PUT", "/other/_doc/0", &[("Authorization", &third), json], b"{}").await;
+    assert_eq!(r.status, 201, "{}", r.text());
+
+    let writes = t.node.write_scheduler().unwrap().clone();
+    let running = t.node.scheduler().unwrap().clone();
+    let mut bulks = Vec::new();
+    for a in &slow {
+        for _ in 0..writes.capacity() {
+            let (a, addr) = (a.clone(), t.addr);
+            bulks.push(tokio::spawn(async move {
+                send(addr, "POST", "/docs/_bulk", &[("Authorization", &a), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"waits on its endpoint\"}\n").await
+            }));
+        }
+    }
+    let held = || endpoints.iter().map(|(h, _)| h.load(Ordering::SeqCst) as usize).sum::<usize>();
+    // As many waits as write slots: before, that was every write slot.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held() < writes.capacity() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(held() >= writes.capacity(), "{max_running} running slots: {} bulks reached their endpoints", held());
+    let served = async {
+        let r = send(t.addr, "PUT", "/other/_doc/1", &[("Authorization", &third), json], b"{}").await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        let r = send(t.addr, "POST", "/other/_bulk", &[("Authorization", &third), ("Content-Type", "application/x-ndjson")], &bulk(10, 1)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(r.text().contains("\"errors\":false"), "{}", r.text());
+    };
+    tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .unwrap_or_else(|_| panic!("{max_running} running slots: c3's writes waited behind c1's and c2's, which wait on their endpoints"));
+    // Every bulk waits at its endpoint, none in its pool, and they hold no slot meanwhile.
+    let all = 2 * writes.capacity();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held() < all && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(held(), all, "{max_running} running slots: every bulk reaches its endpoint");
+    assert_eq!((writes.running(), running.running()), (0, 0), "{max_running} running slots: waits hold no write or running slot");
+    for (_, release) in &endpoints {
+        release.send(true).unwrap();
+    }
+    for b in bulks {
+        let r = b.await.unwrap();
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(r.text().contains("\"errors\":false"), "{}", r.text());
+    }
+    // Taken again and given back once answered: nothing held, nothing queued.
+    assert_eq!((writes.running(), writes.waiting(), running.running(), running.waiting()), (0, 0, 0, 0));
+}
+
+/// A client that goes away while its write waits on its endpoint: the node drops the write (its
+/// call to the endpoint closes unanswered), nothing it held or queued for stays held (the node's
+/// running and write slots, its cluster's write pool), and the tenant's next write goes through.
+/// The write is a single document: a `_bulk` runs on its worker taken out of the reactor
+/// (`block_in_place`), where its connection isn't polled, so it runs to its end whoever waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_dropped_while_it_waits_gives_everything_back() {
+    let cfg = NodeConfig {
+        max_running: 4,
+        unsealed_secrets: true,
+        node_settings: vec![("roll.inference.allow_private_hosts".into(), "true".into())],
+        ..NodeConfig::default()
+    };
+    let t = start(cfg, ListenOptions::default()).await;
+    let a1 = basic("c1", "pw1");
+    let json = ("Content-Type", "application/json");
+    let Endpoint { url, held, closed, release } = held_endpoint().await;
+    let put = format!(r#"{{"service":"openai","service_settings":{{"api_key":"sk","model_id":"emb","url":"{url}"}}}}"#);
     let r = send(t.addr, "PUT", "/_inference/text_embedding/emb", &[("Authorization", &a1), json], put.as_bytes()).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let r = send(t.addr, "PUT", "/docs", &[("Authorization", &a1), json], br#"{"mappings":{"properties":{"body":{"type":"semantic_text","inference_id":"emb"}}}}"#).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    let r = send(t.addr, "PUT", "/other/_doc/0", &[("Authorization", &a2), json], b"{}").await;
-    assert_eq!(r.status, 201, "{}", r.text());
-
-    // As many slow bulks as the node has write slots: c1 holds all it may, the rest queue.
-    let writes = t.node.write_scheduler().unwrap().clone();
-    let mut slow = Vec::new();
-    for _ in 0..writes.capacity() {
-        let (a1, addr) = (a1.clone(), t.addr);
-        slow.push(tokio::spawn(async move {
-            send(addr, "POST", "/docs/_bulk", &[("Authorization", &a1), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"waits on its endpoint\"}\n").await
-        }));
-    }
+    let (a, addr) = (a1.clone(), t.addr);
+    let gone = tokio::spawn(async move { send(addr, "POST", "/docs/_doc", &[("Authorization", &a), ("Content-Type", "application/json")], br#"{"body":"its client goes away"}"#).await });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while writes.running() < writes.capacity() - 1 && Instant::now() < deadline {
+    while held.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(writes.capacity() >= 2, "{max_running} running slots: a write share of {}", writes.capacity());
-    assert_eq!(writes.running(), writes.capacity() - 1, "c1's bulks hold all but one write slot");
-    let r = tokio::time::timeout(Duration::from_secs(10), send(t.addr, "PUT", "/other/_doc/1", &[("Authorization", &a2), json], b"{}")).await;
-    let r = r.unwrap_or_else(|_| panic!("{max_running} running slots: c2's write waited behind c1's, which wait on c1's endpoint"));
-    assert_eq!(r.status, 201, "{}", r.text());
-    release.send(true).unwrap();
-    for s in slow {
-        assert_eq!(s.await.unwrap().status, 200);
+    assert_eq!(held.load(Ordering::SeqCst), 1, "the write reached its endpoint");
+    gone.abort();
+    let _ = gone.await;
+    // The server dropped the write with its client: its call to the endpoint closed, unanswered.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while closed.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(closed.load(Ordering::SeqCst), 1, "the write's server side outlived its client: its endpoint call never closed");
+    release.send(true).unwrap();
+    let (writes, running) = (t.node.write_scheduler().unwrap().clone(), t.node.scheduler().unwrap().clone());
+    // Wait for the node's slots and its cluster's write pool to come back (the dropped request's
+    // guards run as its future is dropped), which a leak never does.
+    let node = || (writes.running(), writes.waiting(), running.running(), running.waiting());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut pool;
+    loop {
+        // The node's slots first: the `_cat` request takes a running slot of its own.
+        let quiet = node() == (0, 0, 0, 0);
+        pool = send(t.addr, "GET", "/_cat/thread_pool/write?h=active,queue", &[("Authorization", &a1)], b"").await.text();
+        if quiet && pool.split_whitespace().eq(["0", "0"]) || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(node(), (0, 0, 0, 0), "the node's write and running slots (held, waiting) after the client went");
+    assert_eq!(pool.split_whitespace().collect::<Vec<_>>(), ["0", "0"], "the write pool's slot (active, queue) after the client went");
+    let r = tokio::time::timeout(Duration::from_secs(10), send(t.addr, "POST", "/docs/_bulk", &[("Authorization", &a1), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"the next write\"}\n")).await;
+    let r = r.expect("the tenant's next write waited");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.text().contains("\"errors\":false"), "{}", r.text());
 }
 
 /// One tenant's bulks run at once on one shard: every one `create`s the same ids, and each id is

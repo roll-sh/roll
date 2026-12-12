@@ -449,8 +449,10 @@ pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
     if due.is_empty() {
         return;
     }
-    // Boxed: the common case (keys at hand) adds nothing to every request's future.
-    Box::pin(async move {
+    // Boxed: the common case (keys at hand) adds nothing to every request's future. A remote
+    // wait, the wait for another request's fetch of the same realm's keys included: that
+    // request waits without its slots and needs them back after (`thread_pool::remote`).
+    Box::pin(crate::thread_pool::remote(async move {
         for (name, url) in due {
             let lock = cache.fetching.lock().entry(name.clone()).or_default().clone();
             let _one = lock.lock().await;
@@ -463,7 +465,7 @@ pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
                 cache.fetched(&name, &url, keys);
             }
         }
-    })
+    }))
     .await;
 }
 
@@ -560,7 +562,7 @@ fn refused(m: impl Into<String>) -> Refused {
 
 /// Equal in constant time (by their SHA-256s, so the lengths don't show either).
 fn same_secret(a: &str, b: &str) -> bool {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let (x, y) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
     x.iter().zip(y.iter()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
 }
@@ -728,10 +730,10 @@ mod tests {
 
     fn hs256(claims: serde_json::Value) -> String {
         use base64::Engine;
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let si = format!("{}.{}", b64(br#"{"alg":"HS256","typ":"JWT"}"#), b64(claims.to_string().as_bytes()));
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
         mac.update(si.as_bytes());
         format!("{si}.{}", b64(&mac.finalize().into_bytes()))
     }

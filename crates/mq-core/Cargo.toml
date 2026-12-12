@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
 anyhow.workspace = true
@@ -15,14 +16,12 @@ base64.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 getrandom.workspace = true
-hmac.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 rustls-native-certs.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

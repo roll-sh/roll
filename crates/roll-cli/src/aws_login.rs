@@ -7,9 +7,9 @@
 //! then the instance's metadata service (IMDSv2). Signing is Signature Version 4 by hand.
 
 use anyhow::{Context, bail};
-use hmac::Mac as _;
+use roll_crypto::hmac::Mac as _;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
+use roll_crypto::sha2::{Digest as _, Sha256};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -31,7 +31,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn hmac(key: &[u8], msg: &str) -> Vec<u8> {
-    let mut m = hmac::Hmac::<Sha256>::new_from_slice(key).expect("any key length");
+    let mut m = roll_crypto::hmac::Hmac::<Sha256>::new_from_slice(key).expect("any key length");
     m.update(msg.as_bytes());
     m.finalize().into_bytes().to_vec()
 }

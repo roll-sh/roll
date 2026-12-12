@@ -9,7 +9,7 @@
 //! and lengths by the bytes present, never by what the server claims.
 
 use super::{TIMEOUT, Via, tls_config};
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -209,7 +209,7 @@ pub(super) async fn run<T>(u: Url, ca: Option<String>, via: Via, work: impl Asyn
 
 /// `#<sha256 hex>`: the password as Redis keeps it, so it never crosses the wire.
 fn hashed(password: &str) -> Vec<u8> {
-    let h = sha2::Sha256::digest(password.as_bytes());
+    let h = roll_crypto::sha2::Sha256::digest(password.as_bytes());
     format!("#{}", h.iter().map(|b| format!("{b:02x}")).collect::<String>()).into_bytes()
 }
 

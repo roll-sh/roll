@@ -18,8 +18,8 @@
 //! network (or one with TLS between nodes), as `docs/code/cluster.md` says.
 
 use axum::http::{HeaderMap, HeaderValue, Method};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::Sha256;
 use std::time::Duration;
 
 pub const NODE_HEADER: &str = "x-roll-code-node";

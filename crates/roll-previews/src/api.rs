@@ -2280,15 +2280,42 @@ async fn flow(AxState(e): S, Path((project, flow)): Path<(String, String)>) -> c
 #[serde(deny_unknown_fields)]
 struct NewFlow {
     name: String,
-    preview: String,
+    preview: Option<String>,
     session: Option<String>,
     note: Option<String>,
+    repo: Option<String>,
+    service: Option<String>,
+    page: Option<String>,
+    steps: Option<Vec<crate::flows::FlowStep>>,
+    #[serde(default)]
+    given: std::collections::BTreeMap<String, String>,
+    spec: Option<String>,
 }
 
-/// `{name, preview, session | note}` → 201 `{flow, said}`: a flow derived from that recording.
+/// `{name, preview, session | note}` → 201 `{flow, said}`: a flow derived from that recording;
+/// `{name, service, page, steps, given?, repo?, spec?}` → 201 `{flow, said: []}`: one made from
+/// those steps (a Playwright test the dashboard read).
 async fn make_flow(AxState(e): S, Path(project): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Response> {
-    let b: NewFlow = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name, preview, session or note}}: {err}")))?;
-    check_id(&b.preview)?;
+    let b: NewFlow = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name, preview, session or note}} or {{name, service, page, steps, given?}}: {err}")))?;
+    if let Some(steps) = b.steps {
+        let (Some(service), Some(page), None, None, None) = (b.service, b.page, &b.preview, &b.session, &b.note) else {
+            return Err(Error::BadRequest("a flow made from steps has a service and a page, and no preview, session or note".into()));
+        };
+        if service.is_empty() || service.len() > 63 || b.repo.as_deref().is_some_and(|r| r.is_empty() || r.len() > 255) {
+            return Err(Error::BadRequest("service: one of the project's previews' services (repo: one of its repos)".into()));
+        }
+        let (_, by) = maker_of(who, grant);
+        let p = project.clone();
+        blocking(e.clone(), move |e| e.workspace_project(&p).map(drop)).await?;
+        let f = crate::engine::flows::Imported { name: b.name, repo: b.repo, service, page, steps, given: b.given, spec: b.spec };
+        let flow = e.import_flow(&project, f, &by).await?;
+        return Ok((StatusCode::CREATED, Json(json!({ "flow": flow, "said": [] }))).into_response());
+    }
+    if b.service.is_some() || b.page.is_some() || b.repo.is_some() || !b.given.is_empty() || b.spec.is_some() {
+        return Err(Error::BadRequest("service, page, given, repo and spec go with steps".into()));
+    }
+    let Some(preview) = b.preview else { return Err(Error::BadRequest("preview: the preview the recording is on".into())) };
+    check_id(&preview)?;
     let source = match (b.session, b.note) {
         (Some(s), None) if session_id_ok(&s) => crate::engine::flows::FlowSource::Session(s),
         (None, Some(n)) if !n.is_empty() && n.len() <= 64 => crate::engine::flows::FlowSource::Note(n),
@@ -2297,7 +2324,7 @@ async fn make_flow(AxState(e): S, Path(project): Path<String>, who: Option<axum:
     let (_, by) = maker_of(who, grant);
     let p = project.clone();
     blocking(e.clone(), move |e| e.workspace_project(&p).map(drop)).await?;
-    let (flow, said) = e.make_flow(&project, &b.preview, &b.name, source, &by).await?;
+    let (flow, said) = e.make_flow(&project, &preview, &b.name, source, &by).await?;
     Ok((StatusCode::CREATED, Json(json!({ "flow": flow, "said": said }))).into_response())
 }
 

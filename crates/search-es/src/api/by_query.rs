@@ -583,7 +583,12 @@ impl Throttle {
     /// Waits out the delay the last batch earned before the next one is fetched
     /// (`AbstractAsyncBulkByScrollAction.startNextScroll`): even the fetch that finds nothing waits,
     /// so a throttled run stays running for its whole delay. `false` when the task was cancelled.
+    /// The delay holds none of the request's slots ([`crate::thread_pool::remote`]).
     async fn wait(&mut self) -> bool {
+        crate::thread_pool::remote(self.wait_unslotted()).await
+    }
+
+    async fn wait_unslotted(&mut self) -> bool {
         if self.live.is_cancelled() {
             return false;
         }
@@ -753,25 +758,11 @@ fn background(cluster: Arc<crate::Cluster>, req: crate::rest::EsRequest, id: u64
     }))
 }
 
-/// Polls futures to completion together (the slices of a request), in order.
+/// Polls futures to completion together (the slices of a request), in order, as branches of
+/// the request: its slots go back for remote waits only while every slice waits
+/// ([`crate::thread_pool::join_branches`]).
 pub(crate) async fn join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
-    let mut futs: Vec<std::pin::Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
-    let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut pending = false;
-        for (i, f) in futs.iter_mut().enumerate() {
-            if out[i].is_some() {
-                continue;
-            }
-            match f.as_mut().poll(cx) {
-                std::task::Poll::Ready(v) => out[i] = Some(v),
-                std::task::Poll::Pending => pending = true,
-            }
-        }
-        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
-    })
-    .await;
-    out.into_iter().map(|o| o.expect("polled to completion")).collect()
+    crate::thread_pool::join_branches(futs).await
 }
 
 /// The most slice failures an over-sliced request lists as `suppressed`.
@@ -1037,22 +1028,28 @@ impl Stop {
 /// Runs `f` until it ends, or stops once the task is cancelled (checked when woken by
 /// [`Live::wake`], and every 250ms besides) or `deadline` passes: a remote that's slow to answer
 /// doesn't hold a cancelled task, nor any task forever.
+/// A stopped `f` (a remote wait) is dropped before this returns, and the request's slots are
+/// taken back ([`crate::thread_pool::settle`]).
 async fn until_stopped<F: std::future::Future>(live: &Live, deadline: tokio::time::Instant, f: F) -> Result<F::Output, Stop> {
-    tokio::pin!(f);
-    loop {
-        if live.is_cancelled() {
-            return Err(Stop::Cancelled);
+    let stopped = {
+        tokio::pin!(f);
+        loop {
+            if live.is_cancelled() {
+                break Stop::Cancelled;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break Stop::Deadline;
+            }
+            let woken = live.changed.notified();
+            tokio::select! {
+                r = &mut f => return Ok(r),
+                _ = woken => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Stop::Deadline);
-        }
-        let woken = live.changed.notified();
-        tokio::select! {
-            r = &mut f => return Ok(r),
-            _ = woken => {}
-            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-        }
-    }
+    };
+    crate::thread_pool::settle().await;
+    Err(stopped)
 }
 
 /// A reindex whose source is a remote cluster ([`super::remote`]): one page at a time, each
@@ -1082,7 +1079,11 @@ async fn reindex_remote(ctx: &Ctx<'_>, plan: &ReindexPlan, req: &super::by_query
             let waited = match tokio::time::timeout_at(deadline, throttle.wait()).await {
                 Ok(true) => None,
                 Ok(false) => Some(Stop::Cancelled),
-                Err(_) => Some(Stop::Deadline),
+                Err(_) => {
+                    // The delay was dropped at the deadline: its slots come back first.
+                    crate::thread_pool::settle().await;
+                    Some(Stop::Deadline)
+                }
             };
             let page = match waited {
                 None => until_stopped(live, deadline, src.next()).await,
@@ -1138,6 +1139,8 @@ async fn reindex_remote(ctx: &Ctx<'_>, plan: &ReindexPlan, req: &super::by_query
     .await;
     // Best effort and brief: a remote that doesn't answer keeps its context until it expires.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(30), src.close()).await;
+    // A close the timeout dropped left the request's slots out.
+    crate::thread_pool::settle().await;
     run?;
     s.throttled_millis = throttle.millis();
     Ok((s, touched))

@@ -176,6 +176,8 @@ pub struct Fake {
     memory: Mutex<HashMap<String, u64>>,
     /// Volumes' contents (what a backup reads and a restore writes).
     volumes: Mutex<HashMap<String, Vec<u8>>>,
+    /// Volumes something else holds: removing them fails ([`Fake::hold_volume`]).
+    held_volumes: Mutex<std::collections::HashSet<String>>,
     /// What a tag points at in its registry ([`Fake::move_tag`]); zeros when unset.
     tags: Mutex<HashMap<String, String>>,
     /// Connections each instance's network accepted, and how many are open from other services
@@ -291,6 +293,16 @@ impl Fake {
         }
         let digest = self.tags.lock().get(image).cloned().unwrap_or_else(|| format!("sha256:{}", "0".repeat(64)));
         format!("{image}@{digest}")
+    }
+
+    /// Something outside roll apps mounts volume `name` (`on`), so removing it fails; or not.
+    pub fn hold_volume(&self, name: &str, on: bool) {
+        let mut held = self.held_volumes.lock();
+        if on {
+            held.insert(name.to_string());
+        } else {
+            held.remove(name);
+        }
     }
 
     /// What a volume holds, as the app wrote it.
@@ -610,7 +622,7 @@ impl Runtime for Fake {
 
     /// A digest of its name: the same image, the same digest.
     async fn image_id(&self, image: &str) -> Option<String> {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         Some(format!("sha256:{}", hex::encode(Sha256::digest(image.as_bytes()))))
     }
 
@@ -1125,8 +1137,9 @@ impl Runtime for Fake {
         self.closed.lock().retain(|x| x != name);
     }
 
-    async fn remove_volume(&self, name: &str) {
-        self.volumes.lock().remove(name);
+    async fn remove_volume(&self, name: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.held_volumes.lock().contains(name), "volume {name} is in use");
+        Ok(self.volumes.lock().remove(name).is_some())
     }
 
     fn reach(&self, url: &str) -> String {

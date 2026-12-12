@@ -77,8 +77,8 @@ enum Phase {
 /// it, the same for the same name on every node (a digest of it), so an environment's instances,
 /// started together, go one after another rather than all at once.
 pub fn restart_jitter(name: &str, every: i64) -> i64 {
-    use sha2::Digest;
-    let d = sha2::Sha256::digest(name.as_bytes());
+    use roll_crypto::sha2::Digest;
+    let d = roll_crypto::sha2::Sha256::digest(name.as_bytes());
     let n = u64::from_be_bytes(d[..8].try_into().expect("8 bytes"));
     (n % (every / 10).max(1) as u64) as i64
 }
@@ -2548,6 +2548,17 @@ impl EnvLive {
         }
         let (used, cap) = s.iter().fold((0.0, 0.0), |(u, c), (_, du, dc)| (u + du, c + dc));
         (cap > 0.0).then(|| used / cap * 100.0)
+    }
+
+    /// A deleted view's deployment: forgotten, and its instances stopped now, in use or not.
+    pub async fn drop_viewed(&self, deployment: &str) {
+        self.viewed.lock().remove(deployment);
+        let gone: Vec<Arc<Inst>> = self.instances().into_iter().filter(|i| i.deployment == deployment).collect();
+        for i in &gone {
+            let _ = self.runtime.stop(&i.name, Duration::from_secs(5)).await;
+            self.runtime.remove(&i.name).await;
+            self.insts.lock().retain(|x| !Arc::ptr_eq(x, i));
+        }
     }
 
     /// Instances of deployments asked for by their own URL go a minute after their last

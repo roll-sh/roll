@@ -47,6 +47,8 @@ pub enum Agent {
     Service(Service),
     /// The owner's automations: triggers, filters and steps that run agents (docs/code/automations.md).
     Automation(crate::automation::Automation),
+    /// The owner's machines: their roles, colours, tags and lifetimes (`list`, `set`).
+    Machine(crate::agent_machines::Machines),
 }
 
 /// `roll agent service …`.
@@ -76,6 +78,7 @@ pub use machine::run;
 pub async fn run(api: &str, json_out: bool, cmd: Agent) -> anyhow::Result<()> {
     match cmd {
         Agent::Automation(a) => crate::automation::run(api, json_out, a).await,
+        Agent::Machine(m) => crate::agent_machines::run(api, json_out, m).await,
         _ => anyhow::bail!("roll agent's daemon runs on Linux and macOS (or in WSL on Windows): run `roll agent login` and `roll agent up` there, or `roll agent service install` to keep it running"),
     }
 }

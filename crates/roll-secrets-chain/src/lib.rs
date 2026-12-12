@@ -29,7 +29,7 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use roll_crypto::sha2::{Digest as _, Sha256};
 
 pub mod access;
 
@@ -461,7 +461,7 @@ fn signing_input(alg: &str, kid: &str, d: &Digest) -> String {
 }
 
 /// A digest as a JWS (EdDSA, compact) signed with roll's digest key `kid`.
-pub fn sign(kid: &str, key: &ring::signature::Ed25519KeyPair, d: &Digest) -> String {
+pub fn sign(kid: &str, key: &roll_crypto::ring::signature::Ed25519KeyPair, d: &Digest) -> String {
     let signed = signing_input("EdDSA", kid, d);
     let sig = key.sign(signed.as_bytes());
     format!("{signed}.{}", b64(sig.as_ref()))
@@ -469,10 +469,10 @@ pub fn sign(kid: &str, key: &ring::signature::Ed25519KeyPair, d: &Digest) -> Str
 
 /// A digest as a JWS (RS256, compact) signed with an issuer key, as roll signed digests before the
 /// digest key (tests of the legacy path).
-pub fn sign_rs256(kid: &str, key: &ring::signature::RsaKeyPair, d: &Digest) -> Result<String, ring::error::Unspecified> {
+pub fn sign_rs256(kid: &str, key: &roll_crypto::ring::signature::RsaKeyPair, d: &Digest) -> Result<String, roll_crypto::ring::error::Unspecified> {
     let signed = signing_input("RS256", kid, d);
-    let mut sig = vec![0u8; key.public().modulus_len()];
-    key.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig)?;
+    let mut sig = vec![0u8; roll_crypto::ring::rsa_modulus_len(key)];
+    key.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig)?;
     Ok(format!("{signed}.{}", b64(&sig)))
 }
 
@@ -501,8 +501,8 @@ pub fn open(jws: &str, key: &PublicKey) -> Option<Digest> {
     let msg = format!("{h}.{p}");
     let sig = d(s)?;
     match key {
-        PublicKey::Ed25519(x) if header["alg"] == "EdDSA" => ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, x).verify(msg.as_bytes(), &sig).ok()?,
-        PublicKey::Rsa { n, e } if header["alg"] == "RS256" => ring::signature::RsaPublicKeyComponents { n, e }.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, msg.as_bytes(), &sig).ok()?,
+        PublicKey::Ed25519(x) if header["alg"] == "EdDSA" => roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ED25519, x).verify(msg.as_bytes(), &sig).ok()?,
+        PublicKey::Rsa { n, e } if header["alg"] == "RS256" => roll_crypto::ring::signature::RsaPublicKeyComponents { n, e }.verify(&roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256, msg.as_bytes(), &sig).ok()?,
         _ => return None,
     }
     serde_json::from_slice(&d(p)?).ok()

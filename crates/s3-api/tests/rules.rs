@@ -170,8 +170,8 @@ async fn other_accounts_get_nothing() {
 mod oidc {
     use super::*;
     use base64::Engine;
-    use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use roll_crypto::ring::rand::SystemRandom;
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use std::sync::Arc;
 
     struct Jwks(Vec<u8>);

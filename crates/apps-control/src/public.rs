@@ -1000,7 +1000,7 @@ pub(crate) fn escape(s: &str) -> String {
 /// The stored form of an environment's access token: its SHA-256, hex. The token itself is only
 /// ever in the visitor's cookie.
 pub fn token_hash(token: &str) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 

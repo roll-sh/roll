@@ -25,7 +25,7 @@ fn b64(b: &[u8]) -> String {
 
 /// A key's id: the start of its public key's SHA-256.
 fn kid(public_pem: &str) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     Sha256::digest(public_pem.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -39,14 +39,11 @@ pub fn jwk(public_pem: &str) -> Option<Value> {
 
 /// `claims` as an ES256 JWT, signed with `key` (PKCS#8 DER).
 pub fn sign(key: &[u8], public_pem: &str, claims: &Value) -> Option<String> {
-    use p256::ecdsa::signature::Signer;
-    use p256::pkcs8::DecodePrivateKey;
-    let signing = p256::ecdsa::SigningKey::from_pkcs8_der(key).ok()?;
     let head = b64(json!({ "alg": "ES256", "typ": "JWT", "kid": kid(public_pem) }).to_string().as_bytes());
     let body = b64(claims.to_string().as_bytes());
     let input = format!("{head}.{body}");
-    let sig: p256::ecdsa::Signature = signing.sign(input.as_bytes());
-    Some(format!("{input}.{}", b64(&sig.to_bytes())))
+    let sig = roll_crypto::ecdsa::sign(key, input.as_bytes(), roll_crypto::ecdsa::Format::Fixed)?;
+    Some(format!("{input}.{}", b64(&sig)))
 }
 
 impl Apps {

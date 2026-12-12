@@ -5,6 +5,7 @@
  * `display` and what the page shows between two reads can't disagree.
  */
 
+import { sameHome } from "./bots-api";
 import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, HomeOption, LiveStep, PlanItem, SessionLive, SessionSummary, SessionView, StepKind, Subject, Turn, TurnCredential, WorkLog } from "./bots-api";
 
 // ── the seven states ──
@@ -135,7 +136,7 @@ export function modelName(id: string | null, provider: string): string {
  * provider's default, that default's name.
  */
 export function modelLabel(b: { model: string | null; provider: string; home: Home }, homes?: readonly HomeOption[] | null): string {
-  const own = homes?.find((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const own = homes?.find((h) => sameHome(h.home, b.home));
   const providers = [own, ...(homes ?? [])].flatMap((h) => h?.providers.filter((p) => p.id === b.provider) ?? []);
   for (const p of providers) {
     const m = b.model ? p.models.find((x) => x.id === b.model) : (p.models.find((x) => x.default) ?? null);
@@ -162,6 +163,8 @@ export function runsOn(credential: TurnCredential | null, home: Home | null): st
       return "nothing set for unattended work";
     case "pool":
       return "runs on the org's pool";
+    case "gateway":
+      return `runs on the model gateway${where ? ` · ${where}` : ""}`;
     case "owner_plan":
     case "asker_plan": {
       const plan = `${credential.plan_of ? `@${credential.plan_of}'s` : article(providerName(credential.provider))} ${providerName(credential.provider)} plan`;

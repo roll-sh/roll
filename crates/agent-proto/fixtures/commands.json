@@ -128,6 +128,16 @@
       "headers": {}
     },
     "isolated": true,
+    "gateway": {
+      "base_url": "http://127.0.0.1:41234",
+      "client": "gwc_rev",
+      "sealed": {
+        "v": 1,
+        "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+        "nonce": "AAECAwQFBgcICQoL",
+        "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+      }
+    },
     "lead": true
   },
   {

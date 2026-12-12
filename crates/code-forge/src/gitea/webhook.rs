@@ -15,9 +15,9 @@ use crate::error::ForgeError;
 use crate::event::{CommentDraft, Event, Headers, RepositoryChange, ReviewDraft};
 use crate::forge::{Thread, Verdict};
 use crate::Result;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 
 /// Signature headers and the prefix their hex digest carries.
 const SIGNATURES: [(&str, &str); 3] = [("X-Forgejo-Signature", ""), ("X-Gitea-Signature", ""), ("X-Hub-Signature-256", "sha256=")];

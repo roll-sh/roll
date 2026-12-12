@@ -26,7 +26,7 @@ use crate::agents::automations::registry::{listens, wake_run};
 use crate::agents::automations::{NewEvent, record_event};
 use crate::{Code, Error, Result};
 use code_sql::Conn;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -40,14 +40,14 @@ const TEXT: usize = 16 << 10;
 /// Whether `signature` (hex) is the HMAC-SHA256 of `body` under `secret`.
 pub fn verify(secret: &str, body: &[u8], signature: &str) -> bool {
     let Ok(sig) = hex::decode(signature.trim()) else { return false };
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(body);
     mac.verify_slice(&sig).is_ok()
 }
 
 /// The signature Linear would send (tests and the mock server).
 pub fn sign(secret: &str, body: &[u8]) -> String {
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }

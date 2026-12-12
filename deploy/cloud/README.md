@@ -68,6 +68,28 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Two deploys into a failing node, and a red green one** (2026-12-11, issue #2486). 237c95e3e's
+  swap saw `handoff-failures` (21:08, 21:09) and swapped back (one more at 21:11). From 21:17 one
+  node (task 9fecb1bb, up since 17:09) answered in about 8 s, then failed its health checks; ECS
+  replaced it (21:19) and killed it (21:24, rolld exit 137). Its instance had 46 MiB free at
+  21:19, so e0efe7dee's swap couldn't start, and its canary (21:19) baked into `latency`, already
+  breaching though not yet in ALARM when it began: CloudWatch trails a node going bad by minutes.
+  `diagnose` couldn't say why at first: it dropped every JSON line, and the nodes log nothing else
+  (#2491, then #2492 and #2493: a crashed node's warnings and errors over the window). They said:
+  at 21:08:25 `handoff timed out waiting for requests in flight` on one repo, whose GitHub import
+  (a large repository, failing on its pack since 19:18) ran under `while_owner`, which holds a
+  handoff for the whole `handoff_timeout` (30 s), then counts it failed and cuts the work anyway:
+  that's the handoff failure that failed 237c95e3e. At 21:18:16 the node's pools waited 30 s for
+  a system-database connection: the 8 s answers and failed health checks (what held them isn't in
+  its log; the healthy-node wait keeps a deploy from starting beside such a node). Imports (GitHub's and
+  other hosts') now run under `while_owner_yielding`, which stops them as soon as their repo starts
+  being handed off; the next owner imports again (#2495). Then ec062e0a2 swapped
+  cleanly (21:56) but its "Close the failure issue" step failed on a GitHub GraphQL error
+  ("Something went wrong"), turning a deploy that went out red. Now `diagnose` prints a crashed
+  node's log events (not its access lines or metrics), a deploy waits until ECS counts every node
+  HEALTHY (read now, not through an alarm), and `report.sh` retries GitHub four times; closing
+  the issue never fails a deploy that went out (a warning, and the next green deploy closes it),
+  and a create that errored is retried only if no issue appeared (#2491).
 - **A build that hung after its push** (2026-12-10, ea4ccfec4, issue #2340). Its "Build and push"
   step pushed the fetch image at 18:04 UTC, then logged nothing until the step's 75-minute limit
   (19:17): the next call, making the build's release for swaps (`ensure_release`: export the

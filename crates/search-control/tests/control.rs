@@ -8149,7 +8149,7 @@ async fn the_embedding_pool_takes_turns_caps_queues_and_meters_cpu() {
 /// refused, a webhook at one is refused when made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn health_alerts_fire_and_recover_once_each() {
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     use reqwest::Method;
     use std::sync::Mutex;
     type Seen = Arc<Mutex<Vec<(axum::http::HeaderMap, String)>>>;
@@ -8236,7 +8236,7 @@ async fn health_alerts_fire_and_recover_once_each() {
     assert_eq!(events, [("search.alert.firing".to_string(), 1), ("search.alert.resolved".to_string(), 2)]);
     for (h, body) in &got {
         let ts = h["x-roll-timestamp"].to_str().unwrap();
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(format!("{ts}.{body}").as_bytes());
         assert_eq!(h["x-roll-signature-256"].to_str().unwrap(), format!("sha256={}", hex::encode(mac.finalize().into_bytes())));
         let v: Value = serde_json::from_str(body).unwrap();

@@ -136,7 +136,7 @@ pub(crate) async fn serve(apps: Arc<Apps>, service: String, env: String, req: Re
     let (sid, e) = (service.clone(), env.clone());
     let live = apps.db(move |s| s.environment(&sid, &e)).await.ok().and_then(|r| r.active).unwrap_or_default();
     let key = {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(format!("{service}\n{env}\n{live}\n{url}\n{}", plan.key()).as_bytes()))
     };
     if let Some(k) = apps.images.get(&key) {

@@ -15,7 +15,7 @@ use anyhow::{Context, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Digest as _;
+use roll_crypto::sha2::Digest as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -595,7 +595,7 @@ async fn browser_flow(http: &reqwest::Client, server: &Server, scope: &str, no_b
     let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let redirect = format!("{base}/callback");
     let verifier = random(32);
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(verifier.as_bytes()));
     let state = random(16);
     let client_id = register(http, server, Some(&redirect)).await?;
     let mut url = url::Url::parse(&server.authorize).context("the authorization endpoint isn't a URL")?;

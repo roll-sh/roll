@@ -3,7 +3,7 @@
 //! (everything else). Tokens last an hour, so they're cached and refreshed ahead of expiry.
 
 use crate::{AppConfig, Error, Result};
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use roll_crypto::jwt::{Algorithm, EncodingKey, Header};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,7 +72,7 @@ impl AppAuth {
             exp: now + JWT_LIFETIME_S,
             iss: self.app_id.to_string(),
         };
-        jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &self.key)
+        roll_crypto::jwt::encode(&Header::new(Algorithm::RS256), &claims, &self.key)
             .map_err(|e| Error::Auth(e.to_string()))
     }
 

@@ -5,7 +5,7 @@
 use crate::event::{Event, Headers};
 use crate::forge::{Features, Forge, HostKind, Login};
 use crate::{ForgeError, Result};
-use sha2::Digest;
+use roll_crypto::sha2::Digest;
 use std::sync::Arc;
 
 impl HostKind {
@@ -196,7 +196,7 @@ pub fn delivery_id(kind: HostKind, headers: &Headers<'_>, body: &[u8]) -> String
     id.map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty() && v.len() <= 200)
         .map(|v| format!("{kind}:{v}"))
-        .unwrap_or_else(|| format!("sha256:{}", hex::encode(sha2::Sha256::digest(body))))
+        .unwrap_or_else(|| format!("sha256:{}", hex::encode(roll_crypto::sha2::Sha256::digest(body))))
 }
 
 #[cfg(test)]

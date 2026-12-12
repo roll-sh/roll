@@ -118,11 +118,11 @@ async fn purge_cache(State(cf): State<Cf>, Path(_zone): Path<String>, Json(body)
 
 fn hs256(claims: &Value) -> String {
     use base64::Engine;
-    use hmac::Mac;
+    use roll_crypto::hmac::Mac;
     let b = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
     let head = b(br#"{"alg":"HS256","typ":"JWT"}"#);
     let body = b(claims.to_string().as_bytes());
-    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(JWT_SECRET.as_bytes()).unwrap();
+    let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(JWT_SECRET.as_bytes()).unwrap();
     m.update(format!("{head}.{body}").as_bytes());
     format!("{head}.{body}.{}", b(&m.finalize().into_bytes()))
 }

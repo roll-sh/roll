@@ -18,7 +18,6 @@ use crate::notify::event_key;
 use crate::replication::arn_bucket;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use md5::{Digest, Md5};
 use s3_proto::time::{civil_from_days, iso8601_ms};
 use s3_proto::xml::{self, Node};
 use s3_store::config::kind;
@@ -121,7 +120,7 @@ impl Report<'_> {
     async fn flush(&mut self, gz: GzEncoder<Vec<u8>>) -> Result<(), String> {
         let bytes = gz.finish().map_err(|e| e.to_string())?;
         let key = format!("{}/data/{}.csv.gz", self.base, uuid());
-        let md5 = hex::encode(Md5::digest(&bytes));
+        let md5 = hex::encode(roll_crypto::legacy::md5(roll_crypto::legacy::Use::S3Md5, &bytes));
         let size = bytes.len() as u64;
         self.put(&key, bytes, "application/x-gzip").await?;
         self.files.push(DataFile { key, size, md5 });
@@ -203,7 +202,7 @@ async fn report(server: &Server, source: &Bucket, id: &str, cfg: &Node) -> Resul
         "files": rep.files.iter().map(|f| serde_json::json!({ "key": f.key, "size": f.size, "MD5checksum": f.md5 })).collect::<Vec<_>>(),
     });
     let manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    let checksum = hex::encode(Md5::digest(&manifest));
+    let checksum = hex::encode(roll_crypto::legacy::md5(roll_crypto::legacy::Use::S3Md5, &manifest));
     let symlinks: String = rep.files.iter().map(|f| format!("s3://{dest_name}/{}\n", f.key)).collect();
     rep.put(&format!("{base}/hive/dt={hive}/symlink.txt"), symlinks.into_bytes(), "text/plain").await?;
     // The manifest last: once it's there, the report is complete.

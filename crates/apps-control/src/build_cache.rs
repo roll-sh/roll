@@ -40,7 +40,7 @@ pub struct Artifact {
 /// URL; an image or upload service its own), so a service built from someone else's repository
 /// never writes what the team's monorepo builds read, and a preview never writes production's.
 pub fn scope(source: &crate::model::Source, service: &str, env: &str) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let of = match source {
         crate::model::Source::Repo { repo, .. } => format!("repo:{repo}"),
         crate::model::Source::Git { url, .. } => format!("git:{url}"),

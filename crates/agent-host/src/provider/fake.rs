@@ -157,14 +157,14 @@ pub async fn gateway_probe(env: &[(String, String)]) -> String {
 
 /// [`ENV_PROBE`]'s answer for a process environment.
 pub fn env_report(env: &[(String, String)]) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let mut lines: Vec<String> = env
         .iter()
         .filter_map(|(k, v)| {
             if k.ends_with("_BASE_URL") {
                 Some(format!("{k}={v}"))
             } else if k.ends_with("_KEY") || k.ends_with("_TOKEN") {
-                Some(format!("{k}=sha256:{}", hex::encode(sha2::Sha256::digest(v.as_bytes()))))
+                Some(format!("{k}=sha256:{}", hex::encode(roll_crypto::sha2::Sha256::digest(v.as_bytes()))))
             } else {
                 None
             }

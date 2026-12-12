@@ -330,13 +330,15 @@ impl<'a> Ctx<'a> {
 
 /// Handles one request.
 pub async fn handle(cluster: &Cluster, req: EsRequest) -> EsResponse {
-    handle_admitted(cluster, req, None).await
+    handle_admitted(cluster, req, None, None).await
 }
 
 /// Handles one request whose thread pool slot the caller already took (or was refused,
 /// [`crate::thread_pool::pool_for`]): the server queues for the pool before it takes a
 /// node-wide running slot, so a queued request holds none. `None`: the slot is taken here.
-pub async fn handle_admitted(cluster: &Cluster, mut req: EsRequest, admitted: Option<Admitted>) -> EsResponse {
+/// `node`: the node's slots the request holds besides, given back with the pool's while it
+/// waits on a remote service ([`crate::thread_pool::remote`]).
+pub async fn handle_admitted(cluster: &Cluster, mut req: EsRequest, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
     // An API key sent as Bearer on chat's OpenAI routes is the `ApiKey` it is from here on, so
     // the internal calls its handler makes as the client carry it too (the node rewrites it
     // before admission already: `search-server/src/http.rs`).
@@ -348,13 +350,18 @@ pub async fn handle_admitted(cluster: &Cluster, mut req: EsRequest, admitted: Op
             *v = a;
         }
     }
-    let handled = async {
-        match cluster.dialect {
-            Dialect::Elasticsearch => handle_inner(cluster, &req, admitted).await,
-            // Parsers whose grammar differs between the dialects read `opensearch::active()`.
-            Dialect::OpenSearch => crate::opensearch::Scoped::new(handle_inner(cluster, &req, admitted)).await,
-        }
-    };
+    // Boxed: `holding` moves it into the request's slot scope, and a debug build copies a moved
+    // future on the stack in each frame it passes, once more for every internal call.
+    let handled = crate::thread_pool::holding(
+        node,
+        Box::pin(async {
+            match cluster.dialect {
+                Dialect::Elasticsearch => handle_inner(cluster, &req, admitted).await,
+                // Parsers whose grammar differs between the dialects read `opensearch::active()`.
+                Dialect::OpenSearch => crate::opensearch::Scoped::new(handle_inner(cluster, &req, admitted)).await,
+            }
+        }),
+    );
     // A branch's write that may leave a field unembedded (roll previews' masking).
     let mut resp = crate::xpack::inference::semantic::honour_unembedded(cluster, &req, handled).await;
     finish_headers(&mut resp, &req, cluster.dialect);
@@ -751,6 +758,8 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
                 };
                 match admission {
                     Ok(admission) => {
+                        // Where a remote wait can give it back (`thread_pool::remote`).
+                        let admission = crate::thread_pool::hold(admission);
                         // Not boxed: the handler's future is (`crate::api::dispatch`). Its internal
                         // calls run in its workflow and as its API for a browser key's allowlist.
                         let r = crate::xpack::security::in_workflow(&ctx, crate::xpack::security::browser::in_request(&ctx, dispatch_off_reactor(&ctx))).await;
@@ -972,15 +981,16 @@ pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
 /// (`RestCancellableNodeClient`). Its scripts and collectors poll the flag, so a script that
 /// loops forever stops instead of burning a core.
 pub async fn handle_shared(cluster: &std::sync::Arc<Cluster>, req: EsRequest) -> EsResponse {
-    handle_shared_admitted(cluster, req, None).await
+    handle_shared_admitted(cluster, req, None, None).await
 }
 
-/// [`handle_shared`] for a request whose pool slot the caller took ([`handle_admitted`]).
-pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, admitted: Option<Admitted>) -> EsResponse {
+/// [`handle_shared`] for a request whose pool slot the caller took, holding `node`'s slots too
+/// ([`handle_admitted`]).
+pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
     // A client's request: its audit context covers the calls it makes to the cluster too.
     let audit = crate::xpack::security::audit::scope(cluster, &req);
     if !searches(cluster.dialect, &req.method, &req.uri) || !can_block_in_place() {
-        return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted)).await;
+        return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted, node)).await;
     }
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut guard = CancelOnDrop(Some(flag.clone()));
@@ -991,7 +1001,7 @@ pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRe
     let task = tokio::task::spawn_blocking(move || {
         let ctl = search_index::search::SearchControl { cancelled: Some(flag), ..Default::default() };
         let _ambient = search_index::search::set_ambient_control(Some(ctl));
-        search_index::cpu::charge(sink, || rt.block_on(crate::xpack::security::audit::run(audit, handle_admitted(&cluster, req, admitted))))
+        search_index::cpu::charge(sink, || rt.block_on(crate::xpack::security::audit::run(audit, handle_admitted(&cluster, req, admitted, node))))
     });
     let r = task.await;
     guard.disarm();

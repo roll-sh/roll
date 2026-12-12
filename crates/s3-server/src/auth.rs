@@ -6,7 +6,7 @@ use s3_proto::auth::Context;
 use s3_proto::sigv4::{self, Verified};
 use s3_proto::{Code, S3Error, sigv4a};
 use s3_store::{AccessKey, Bucket};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 

@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use roll_accounts::{Accounts, Config, MailConfig, OAuthApp, Owners, Provider, ProviderConfig, Secret};
 use roll_auth::{Access, AdminToken, Gate, Origins, Rule};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -717,7 +717,7 @@ struct Idp {
 impl Idp {
     /// An ID token for `claims` (its issuer and roll's client added), signed with its key.
     fn sign(&self, mut claims: Value) -> String {
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let mut all = json!({ "iss": self.base.lock().unwrap().clone(), "aud": "roll-sso", "exp": now + 300, "iat": now, "email_verified": true });
         for (k, v) in claims.as_object_mut().map(std::mem::take).unwrap_or_default() {
@@ -725,15 +725,15 @@ impl Idp {
         }
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let input = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" }).to_string().as_bytes()), b64(all.to_string().as_bytes()));
-        let rng = ring::rand::SystemRandom::new();
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.key, &rng).unwrap();
         format!("{input}.{}", b64(key.sign(&rng, input.as_bytes()).unwrap().as_ref()))
     }
 }
 
 async fn fake_idp() -> Idp {
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-    let rng = ring::rand::SystemRandom::new();
+    use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let rng = roll_crypto::ring::rand::SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let idp = Idp { key: Arc::new(pkcs8.as_ref().to_vec()), ..Idp::default() };
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
@@ -741,7 +741,7 @@ async fn fake_idp() -> Idp {
     let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] });
     async fn token(State(idp): State<Idp>, Form(f): Form<HashMap<String, String>>) -> axum::response::Response {
         use axum::response::IntoResponse;
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
         let roll = f.get("client_secret").map(String::as_str) == Some("s3cret") && f.get("client_id").map(String::as_str) == Some("roll-sso");
         let refused = |code: &str| (axum::http::StatusCode::BAD_REQUEST, Json(json!({ "error": code, "error_description": "rt-never-echoed" }))).into_response();
         match f.get("grant_type").map(String::as_str) {
@@ -779,7 +779,7 @@ async fn fake_idp() -> Idp {
         }
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let input = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let rng = ring::rand::SystemRandom::new();
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &idp.key, &rng).unwrap();
         let sig = key.sign(&rng, input.as_bytes()).unwrap();
         let mut answer = json!({ "access_token": "at", "token_type": "Bearer", "id_token": format!("{input}.{}", b64(sig.as_ref())) });
@@ -898,12 +898,12 @@ async fn an_ema_connections_sign_in_gets_id_jags_until_it_ends() {
 
     // Her provider signs her out (back-channel logout): what her session kept goes with it.
     let logout = {
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let claims = json!({ "iss": issuer, "aud": "roll-sso", "iat": now, "exp": now + 120, "jti": format!("j-{}", rand_hex()), "sub": "00u-ada", "events": { "http://schemas.openid.net/event/backchannel-logout": {} } });
         let input = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "logout+jwt" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &idp.key, &ring::rand::SystemRandom::new()).unwrap();
-        format!("{input}.{}", b64(k.sign(&ring::rand::SystemRandom::new(), input.as_bytes()).unwrap().as_ref()))
+        let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &idp.key, &roll_crypto::ring::rand::SystemRandom::new()).unwrap();
+        format!("{input}.{}", b64(k.sign(&roll_crypto::ring::rand::SystemRandom::new(), input.as_bytes()).unwrap().as_ref()))
     };
     let req = Request::builder().method(Method::POST).uri(format!("/v1/accounts/sso/{id}/backchannel-logout")).header("content-type", "application/x-www-form-urlencoded");
     assert_eq!(env.send(req.body(Body::from(format!("logout_token={logout}"))).unwrap()).await.status, StatusCode::OK);
@@ -1404,7 +1404,7 @@ async fn account_events_are_audited() {
 
 /// A passkey on a device, in software: a P-256 key, attestation `none`, its own sign count.
 struct Authenticator {
-    key: ring::signature::EcdsaKeyPair,
+    key: roll_crypto::ring::signature::EcdsaKeyPair,
     credential: Vec<u8>,
     count: u32,
     /// Flags besides user presence: `UV` (0x04), `BS` (0x10, synced).
@@ -1415,8 +1415,8 @@ struct Authenticator {
 
 impl Authenticator {
     fn new(flags: u8) -> Authenticator {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
-        let rng = ring::rand::SystemRandom::new();
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        let rng = roll_crypto::ring::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
         Authenticator { key, credential: (0..32).map(|i| i as u8 ^ 0x5a).collect(), count: 0, flags, aaguid: [0; 16] }
@@ -1426,7 +1426,7 @@ impl Authenticator {
     }
     /// Its public key as COSE: {1: 2, 3: -7, -1: 1, -2: x, -3: y}.
     fn cose(&self) -> Vec<u8> {
-        use ring::signature::KeyPair;
+        use roll_crypto::ring::signature::KeyPair;
         let p = self.key.public_key().as_ref();
         let mut c = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
         c.extend_from_slice(&p[1..33]);
@@ -1464,13 +1464,13 @@ impl Authenticator {
     }
     /// `navigator.credentials.create` with a `packed` attestation signed by `signer`, whose
     /// certificate is `cert` (a hardware key proving its model).
-    fn create_packed(&mut self, options: &Value, signer: &ring::signature::EcdsaKeyPair, cert: &[u8]) -> Value {
+    fn create_packed(&mut self, options: &Value, signer: &roll_crypto::ring::signature::EcdsaKeyPair, cert: &[u8]) -> Value {
         let rp = options["publicKey"]["rp"]["id"].as_str().unwrap().to_string();
         let data = self.auth_data(&rp, true);
         let client = Self::client("webauthn.create", options, WEB);
         let mut msg = data.clone();
         msg.extend_from_slice(&Sha256::digest(&client));
-        let sig = signer.sign(&ring::rand::SystemRandom::new(), &msg).unwrap();
+        let sig = signer.sign(&roll_crypto::ring::rand::SystemRandom::new(), &msg).unwrap();
         let bytes = |b: &[u8]| {
             let mut v = if b.len() < 24 { vec![0x40 | b.len() as u8] } else if b.len() < 256 { vec![0x58, b.len() as u8] } else { let mut h = vec![0x59]; h.extend_from_slice(&(b.len() as u16).to_be_bytes()); h };
             v.extend_from_slice(b);
@@ -1506,7 +1506,7 @@ impl Authenticator {
         let client = Self::client("webauthn.get", options, origin);
         let mut msg = data.clone();
         msg.extend_from_slice(&Sha256::digest(&client));
-        let sig = self.key.sign(&ring::rand::SystemRandom::new(), &msg).unwrap();
+        let sig = self.key.sign(&roll_crypto::ring::rand::SystemRandom::new(), &msg).unwrap();
         let id = Self::b64(&self.credential);
         json!({ "id": id, "rawId": id, "type": "public-key", "response": { "clientDataJSON": Self::b64(&client), "authenticatorData": Self::b64(&data), "signature": Self::b64(sig.as_ref()) } })
     }
@@ -1812,21 +1812,21 @@ async fn a_person_exports_their_own_data() {
 /// An Ed25519 SSH key made in-process (a security key's, `sk-ssh-ed25519@openssh.com`, when its
 /// third field is set): its `.pub` line, its fingerprint, and the armored signature
 /// `ssh-keygen -Y sign -n roll-ssh-key` would make with it.
-struct SshKeyPair(ring::signature::Ed25519KeyPair, Vec<u8>, bool);
+struct SshKeyPair(roll_crypto::ring::signature::Ed25519KeyPair, Vec<u8>, bool);
 
 const SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
 
 impl SshKeyPair {
     fn new(seed: u8) -> SshKeyPair {
-        use ring::signature::KeyPair as _;
-        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        use roll_crypto::ring::signature::KeyPair as _;
+        let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
         let blob = ssh_strings(&[b"ssh-ed25519", pair.public_key().as_ref()]);
         SshKeyPair(pair, blob, false)
     }
 
     fn security_key(seed: u8) -> SshKeyPair {
-        use ring::signature::KeyPair as _;
-        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        use roll_crypto::ring::signature::KeyPair as _;
+        let pair = roll_crypto::ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
         let blob = ssh_strings(&[SK_ED25519.as_bytes(), pair.public_key().as_ref(), b"ssh:"]);
         SshKeyPair(pair, blob, true)
     }
@@ -1846,7 +1846,7 @@ impl SshKeyPair {
     /// A security key signs `SHA-256("ssh:") ‖ flags ‖ counter ‖ SHA-256(data)` (PROTOCOL.u2f),
     /// its flags saying whether it was `touched`.
     fn sign_touched(&self, message: &str, touched: bool) -> String {
-        let digest = sha2::Sha512::digest(message.as_bytes());
+        let digest = roll_crypto::sha2::Sha512::digest(message.as_bytes());
         let signed = [&b"SSHSIG"[..], &ssh_strings(&[b"roll-ssh-key", b"", b"sha512", &digest])].concat();
         let signature = if self.2 {
             let trailer = [u8::from(touched), 0, 0, 0, 1];
@@ -1968,7 +1968,7 @@ async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
 /// A maker's root and an attestation certificate it signed for model `aaguid` (OU "Authenticator
 /// Attestation", FIDO's AAGUID extension), with the certificate's signing key: the root's PEM, the
 /// certificate's DER, the key.
-fn attestation_chain(maker: &str, aaguid: [u8; 16]) -> (String, Vec<u8>, ring::signature::EcdsaKeyPair) {
+fn attestation_chain(maker: &str, aaguid: [u8; 16]) -> (String, Vec<u8>, roll_crypto::ring::signature::EcdsaKeyPair) {
     use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
     let root_key = KeyPair::generate().unwrap();
     let mut root = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1986,7 +1986,7 @@ fn attestation_chain(maker: &str, aaguid: [u8; 16]) -> (String, Vec<u8>, ring::s
     ext.extend_from_slice(&aaguid);
     leaf.custom_extensions.push(CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4], ext));
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
-    let signer = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &leaf_key.serialize_der(), &ring::rand::SystemRandom::new()).unwrap();
+    let signer = roll_crypto::ring::signature::EcdsaKeyPair::from_pkcs8(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &leaf_key.serialize_der(), &roll_crypto::ring::rand::SystemRandom::new()).unwrap();
     (root_cert.pem(), leaf_cert.der().to_vec(), signer)
 }
 
@@ -2117,11 +2117,11 @@ async fn an_sso_providers_logout_ends_its_sessions() {
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let sign = |claims: Value, key: &[u8]| {
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        use roll_crypto::ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let input = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "logout+jwt" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key, &ring::rand::SystemRandom::new()).unwrap();
-        format!("{input}.{}", b64(k.sign(&ring::rand::SystemRandom::new(), input.as_bytes()).unwrap().as_ref()))
+        let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key, &roll_crypto::ring::rand::SystemRandom::new()).unwrap();
+        format!("{input}.{}", b64(k.sign(&roll_crypto::ring::rand::SystemRandom::new(), input.as_bytes()).unwrap().as_ref()))
     };
     let token = |extra: Value| {
         let mut c = json!({ "iss": issuer, "aud": "roll-sso", "iat": now, "exp": now + 120, "jti": format!("j-{}", rand_hex()), "events": { "http://schemas.openid.net/event/backchannel-logout": {} } });
@@ -2156,7 +2156,7 @@ async fn an_sso_providers_logout_ends_its_sessions() {
     assert_eq!(post(first).await.status, StatusCode::BAD_REQUEST, "used once");
     assert_eq!(post(sign(token(json!({ "sub": "00u-ada", "nonce": "n" })), &idp.key)).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(post(sign(token(json!({ "sub": "00u-ada", "events": null })), &idp.key)).await.status, StatusCode::BAD_REQUEST);
-    let other = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING, &ring::rand::SystemRandom::new()).unwrap();
+    let other = roll_crypto::ring::signature::EcdsaKeyPair::generate_pkcs8(&roll_crypto::ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING, &roll_crypto::ring::rand::SystemRandom::new()).unwrap();
     assert_eq!(post(sign(token(json!({ "sub": "00u-ada" })), other.as_ref())).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(status(&phone).await, "signed_in");
     // The person, by sub: every session this connection signed in for them ends; the code's stays.

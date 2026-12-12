@@ -243,7 +243,14 @@ impl StartAgent {
                     }
                     None => false,
                 };
-                match online.iter().find(|m| has(m)) {
+                // The Development machine first (the least busy awake one, read now), when it
+                // has the project or can clone it (docs/code/agents.md, "Roles").
+                let dev = match crate::agents::roles::pick(&ctx.code, &ctx.owner().id, &agent_proto::MachineRole::Development) {
+                    Ok(d) => d.and_then(|d| online.iter().find(|m| m.id.as_str() == d.id).copied()),
+                    Err(e) => return Err(StepOutcome::Retry(e.to_string())),
+                };
+                let dev = dev.filter(|d| has(d) || matches!(project, Some(ProjectRef::Repo { .. })));
+                match dev.or_else(|| online.iter().find(|m| has(m)).copied()) {
                     Some(m) => m.id.0.clone(),
                     // A repo project goes onto any connected machine (cloned there).
                     None => match (project, online.iter().find(|m| m.sandbox.is_none()).or(online.first())) {

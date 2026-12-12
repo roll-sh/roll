@@ -654,8 +654,8 @@ impl Secrets {
         }
         let Ok(mac) = self.keys() else { return Ok((0, 0)) };
         enum Signer {
-            Digest(String, ring::signature::Ed25519KeyPair),
-            Issuer(String, ring::signature::RsaKeyPair),
+            Digest(String, roll_crypto::ring::signature::Ed25519KeyPair),
+            Issuer(String, roll_crypto::ring::signature::RsaKeyPair),
         }
         let signer = if issuer_key {
             let (kid, key) = crate::issuer::signer(&self.db, mac)?;

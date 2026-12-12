@@ -440,8 +440,11 @@ pub trait Runtime: Send + Sync {
     /// A private network's peer and forwarders gone (`name` is [`PeerSpec::name`]; they're
     /// found by the environment's labels, never by a name another environment's could hold).
     async fn remove_peer(&self, _name: &str, _service: &str, _env: &str) {}
-    /// Remove a volume (an environment's teardown).
-    async fn remove_volume(&self, name: &str);
+    /// Remove a volume (an environment's teardown), and roll apps' own helpers still mounting it
+    /// first (the usage helper's `du`). `Ok(true)`: one was there and is gone; `Ok(false)`: none
+    /// was there. An error: it's still there, and an environment of its name mustn't be made
+    /// over it.
+    async fn remove_volume(&self, name: &str) -> anyhow::Result<bool>;
     /// The files under `dir` in `image`, as a tar stream (a static site's, to serve without an
     /// instance).
     async fn export_files(&self, _image: &str, _dir: &str) -> anyhow::Result<VolumeStream> {
@@ -632,8 +635,8 @@ pub struct PeerSpec {
 impl PeerSpec {
     /// What it runs, as a digest (the config's too): one that changed is made again.
     pub fn digest(&self) -> String {
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
+        use roll_crypto::sha2::Digest;
+        let mut h = roll_crypto::sha2::Sha256::new();
         for part in [&format!("{:?} {:?}", self.kind, self.login_server), &self.network, &format!("{:?}", self.out_network), &self.config, &self.addresses.join(","), &self.routes.join(","), &format!("{:?}", self.mtu), &format!("{:?}", self.forwards)] {
             h.update(part.as_bytes());
             h.update([0]);

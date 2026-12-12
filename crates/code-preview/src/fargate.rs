@@ -32,7 +32,7 @@ use object_store::path::Path as ObjPath;
 use object_store::signer::{Method, Signer};
 use object_store::{ObjectStoreExt, PutPayload, WriteMultipart};
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};

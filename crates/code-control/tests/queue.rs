@@ -1180,7 +1180,7 @@ async fn a_revert_restores_the_parent_and_keeps_later_work() {
     // As a suggestion, the item keeps its state (it never passes through review).
     let suggested = a.code.revert(&r, &cs, Some(&w.id), "It broke ci.", true).await.unwrap();
     assert_eq!(a.code.work_or_404(&w.id).unwrap().state.as_str(), "open");
-    a.code.close_change(&suggested).unwrap();
+    a.code.close_change(&suggested, None).unwrap();
     let revert = a.code.revert(&r, &cs, Some(&w.id), "It broke ci.", false).await.unwrap();
     assert_eq!(a.code.work_or_404(&w.id).unwrap().state.as_str(), "review", "a revert that will land starts the work");
     assert_eq!(revert.title, "Revert: the culprit");

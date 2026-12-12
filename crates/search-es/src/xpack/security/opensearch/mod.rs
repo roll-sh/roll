@@ -552,11 +552,11 @@ pub fn mask(rule: &str, salt: &[u8; 16], value: &str) -> String {
             hex(&out[..32])
         }
         2 => {
-            use sha2::Digest;
+            use roll_crypto::sha2::Digest;
             match parts[1].to_ascii_uppercase().as_str() {
-                "SHA-512" => hex(&sha2::Sha512::digest(value.as_bytes())),
-                "SHA-384" => hex(&sha2::Sha384::digest(value.as_bytes())),
-                _ => hex(&sha2::Sha256::digest(value.as_bytes())),
+                "SHA-512" => hex(&roll_crypto::sha2::Sha512::digest(value.as_bytes())),
+                "SHA-384" => hex(&roll_crypto::sha2::Sha384::digest(value.as_bytes())),
+                _ => hex(&roll_crypto::sha2::Sha256::digest(value.as_bytes())),
             }
         }
         _ => {

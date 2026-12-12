@@ -346,6 +346,12 @@ export type Alert = {
   asks?: boolean;
   /** sink_partial: the audit sink whose collector took a batch only in part. */
   sink?: string;
+  /** upstream_changed: the upstream MCP server and what it lists unlike its review (names, never its text). */
+  upstream?: string;
+  server?: string;
+  items?: { kind: string; name: string; change: "changed" | "gone" | "new" | "shadowing"; findings: string[] }[];
+  count?: number;
+  by?: { upstream: string; server: string };
 };
 
 /** An alert in one sentence, and the token it's about (for a link), if any. */
@@ -370,6 +376,12 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
       return { text: `"${a.name}" did something unusual for it: ${a.why}${a.asks ? ", so it asked a person" : ""}.`, grant };
     case "sink_partial":
       return { text: `An audit sink's collector took a batch only in part (${a.why}): roll moved past it, as OTLP says, so those rows aren't in the collector.`, grant: null };
+    case "upstream_changed": {
+      const items = (a.items ?? []).map((i) => `${i.kind} ${i.name} (${i.change})`).join(", ");
+      const more = (a.count ?? 0) > (a.items?.length ?? 0) ? ` and ${(a.count ?? 0) - (a.items?.length ?? 0)} more` : "";
+      const by = a.by ? `, naming ${a.by.server}'s tools` : ": held until it's reviewed again";
+      return { text: `${a.server} lists ${items}${more} unlike its review${by}.`, grant: null };
+    }
     case "agent_feedback":
       return { text: `Feedback from ${a.connection ? `"${a.connection}"` : "an agent"}${a.tool ? ` on ${a.tool}` : ""}: ${a.title} — ${a.text}${a.description ? ` (expected: ${a.description})` : ""}`, grant };
     default:

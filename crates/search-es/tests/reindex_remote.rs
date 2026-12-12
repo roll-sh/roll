@@ -343,6 +343,83 @@ async fn a_third_concurrent_task_is_refused() {
     assert_eq!(c.remote.tasks.held(&c.name), 0);
 }
 
+/// The node's slots of a request, as a log: `give` and `take` in the order the request moved
+/// them.
+struct LoggedSlots(Arc<Mutex<Vec<String>>>);
+
+impl search_es::thread_pool::NodeSlots for LoggedSlots {
+    fn give_back(&self) {
+        self.0.lock().unwrap().push("give".into());
+    }
+
+    fn take_back(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.0.lock().unwrap().push("take".into()) })
+    }
+}
+
+/// A foreground reindex cancelled while it waits for a remote's page (which never comes):
+/// the page's wait gave the request's slots back, and they're taken back as soon as the run
+/// stops, before it goes on (closing the remote's point in time, storing the result), not left
+/// out until some later wait.
+#[tokio::test]
+async fn a_reindex_cancelled_mid_page_takes_its_slots_back_before_it_goes_on() {
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = format!("http://{}", listener.local_addr().unwrap());
+    let seen = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or_default().to_string(), parts.next().unwrap_or_default().to_string());
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let body = match (method.as_str(), path.as_str()) {
+                    ("GET", "/") => root(),
+                    (_, p) if p.contains("_pit") => r#"{"id":"p","succeeded":true}"#.into(),
+                    // A page that never comes.
+                    _ => return std::future::pending::<()>().await,
+                };
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    let c = cluster(LOCAL).await;
+    let slots: Arc<dyn search_es::thread_pool::NodeSlots> = Arc::new(LoggedSlots(log.clone()));
+    let (c2, body) = (c.clone(), reindex(&remote, ""));
+    let run = tokio::spawn(async move { search_es::rest::handle_admitted(&c2, EsRequest::json("POST", "/_reindex", body), None, Some(slots)).await });
+    let page = || log.lock().unwrap().iter().position(|e| e.contains("_search"));
+    let out = || {
+        let l = log.lock().unwrap();
+        l.iter().filter(|e| *e == "give").count() > l.iter().filter(|e| *e == "take").count()
+    };
+    for _ in 0..1000 {
+        if page().is_some() && out() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(page().is_some() && out(), "the page's wait never gave the slots back: {:?}", log.lock().unwrap());
+    let asked = page().unwrap();
+    let (s, _, text) = call(&c, "POST", "/_tasks/_cancel?actions=*reindex", "").await;
+    assert_eq!(s, 200, "{text}");
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(10), run).await.expect("the cancelled reindex answers").unwrap();
+    let text = String::from_utf8_lossy(&resp.body).into_owned();
+    let v = parse(text.as_bytes()).ok().flatten().unwrap_or(Value::Null);
+    assert_eq!((resp.status, at(&v, "canceled").as_str()), (200, Some("by user request")), "{text}");
+    let log = log.lock().unwrap().clone();
+    let after_page = &log[asked..];
+    let take = after_page.iter().position(|e| e == "take").unwrap_or_else(|| panic!("never taken back: {log:?}"));
+    let close = after_page.iter().position(|e| e.starts_with("DELETE") && e.contains("_pit")).unwrap_or(usize::MAX);
+    assert!(take < close, "the run went on to close the remote's point in time holding no slot: {log:?}");
+    assert_eq!(log.iter().filter(|e| *e == "give").count(), log.iter().filter(|e| *e == "take").count(), "{log:?}");
+}
+
 // --- a real Elasticsearch 9.5.5 over HTTPS -----------------------------------------------------
 
 struct Es {

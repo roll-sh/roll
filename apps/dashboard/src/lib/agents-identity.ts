@@ -8,7 +8,13 @@
  * orange, amber and yellow, which roll never uses, and blue, which on roll means busy).
  */
 
-import { IDENTITY_COLORS, type IdentityColor, type Machine, type MachineKind, type Project, type ProjectIcon } from "./agents-api";
+import { IDENTITY_COLORS, MACHINE_COLORS, type IdentityColor, type Machine, type MachineColor, type MachineKind, type Project, type ProjectIcon } from "./agents-api";
+
+/**
+ * A card's or icon's colour: a project's (`--id-<name>`) or a machine's (`bot:<name>`, the bots'
+ * `--bot-<name>` tokens, a tint and a fill only, never text).
+ */
+export type Tint = IdentityColor | `bot:${MachineColor}`;
 
 export const COLOR_LABEL: Record<IdentityColor, string> = {
   slate: "Slate",
@@ -22,14 +28,14 @@ export const COLOR_LABEL: Record<IdentityColor, string> = {
   green: "Stone",
 };
 
-/** The colour as CSS (the `--id-<name>` token: light and dark). */
-export function colorVar(c: IdentityColor): string {
-  return `var(--id-${c})`;
+/** The colour as CSS (the `--id-<name>` or `--bot-<name>` token: light and dark). */
+export function colorVar(c: Tint): string {
+  return `var(${colorToken(c)})`;
 }
 
 /** The token's name, for the canvas engine (which resolves custom properties itself). */
-export function colorToken(c: IdentityColor): string {
-  return `--id-${c}`;
+export function colorToken(c: Tint): string {
+  return c.startsWith("bot:") ? `--bot-${c.slice(4)}` : `--id-${c}`;
 }
 
 /** T3's hash (`projectColor`): the same seed is the same colour on every device. */
@@ -57,8 +63,16 @@ export function projectColor(p: Pick<Project, "name" | "repo" | "settings">): Id
 }
 
 /** A machine's colour: the one its owner picked, else one made from its id (it keeps it through a rename). */
-export function machineColor(m: Pick<Machine, "id" | "appearance">): IdentityColor {
-  return m.appearance.color ?? seedColor(m.id);
+export function machineColor(m: Pick<Machine, "id" | "appearance">): MachineColor {
+  if (m.appearance.color) return m.appearance.color;
+  let i = 0;
+  for (const g of m.id) i = (i * 31 + (g.codePointAt(0) ?? 0)) % MACHINE_COLORS.length;
+  return MACHINE_COLORS[i] ?? "slate";
+}
+
+/** A machine's colour as a tint (cards, rows, dots). */
+export function machineTint(m: Pick<Machine, "id" | "appearance">): Tint {
+  return `bot:${machineColor(m)}`;
 }
 
 export const KIND_LABEL: Record<MachineKind, string> = {

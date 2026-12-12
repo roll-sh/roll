@@ -167,13 +167,13 @@ pub(crate) fn verify_packed(stmt: &Cbor, auth_data: &[u8], client_hash: &[u8; 32
     let mut msg = auth_data.to_vec();
     msg.extend_from_slice(client_hash);
     let spki = leaf.public_key().subject_public_key.data.to_vec();
-    let algo: &dyn ring::signature::VerificationAlgorithm = match alg as i64 {
-        crate::passkeys::ES256 => &ring::signature::ECDSA_P256_SHA256_ASN1,
-        crate::passkeys::RS256 => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-        crate::passkeys::EDDSA => &ring::signature::ED25519,
+    let algo: &dyn roll_crypto::ring::signature::VerificationAlgorithm = match alg as i64 {
+        crate::passkeys::ES256 => &roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1,
+        crate::passkeys::RS256 => &roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        crate::passkeys::EDDSA => &roll_crypto::ring::signature::ED25519,
         _ => return Err(Refused("an attestation algorithm roll doesn't take")),
     };
-    ring::signature::UnparsedPublicKey::new(algo, &spki).verify(&msg, &sig).map_err(|_| Refused("the attestation's signature is wrong"))?;
+    roll_crypto::ring::signature::UnparsedPublicKey::new(algo, &spki).verify(&msg, &sig).map_err(|_| Refused("the attestation's signature is wrong"))?;
     // The chain, to one of the model's roots.
     let roots: Vec<Vec<u8>> = model.roots.iter().map(|p| pem_certs(p)).collect::<R<Vec<_>>>()?.into_iter().flatten().collect();
     let roots_der: Vec<rustls_pki_types::CertificateDer<'_>> = roots.iter().map(|d| rustls_pki_types::CertificateDer::from(d.as_slice())).collect();
@@ -182,7 +182,10 @@ pub(crate) fn verify_packed(stmt: &Cbor, auth_data: &[u8], client_hash: &[u8; 32
     let intermediates: Vec<rustls_pki_types::CertificateDer<'_>> = chain[1..].iter().map(|d| rustls_pki_types::CertificateDer::from(d.as_slice())).collect();
     let ee = webpki::EndEntityCert::try_from(&leaf_der).map_err(|_| Refused("the attestation certificate isn't one webpki reads"))?;
     let now = rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_s));
-    ee.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &anchors, &intermediates, now, AnyUsage, None, None)
+    // A FIPS build checks the chain with the FIPS provider's algorithms only (the module's), not
+    // webpki's ring ones beside them.
+    let algs = if roll_tls::FIPS { roll_tls::provider(roll_tls::rustls::crypto::ring::default_provider).signature_verification_algorithms.all } else { webpki::ALL_VERIFICATION_ALGS };
+    ee.verify_for_usage(algs, &anchors, &intermediates, now, AnyUsage, None, None)
         .map_err(|_| Refused("the attestation certificate isn't from this model's maker (its chain doesn't reach the roots your company listed)"))?;
     Ok(())
 }

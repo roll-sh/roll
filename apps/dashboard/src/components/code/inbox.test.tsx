@@ -43,10 +43,21 @@ it("lists what needs you and marks it done or read", async () => {
   expect(screen.getByText("Ana mentioned you").closest("a")?.getAttribute("href")).toBe("/acme/web/changes/12#cmt_1");
 
   fireEvent.click(screen.getByRole("button", { name: "Done: acme/web#12" }));
-  expect(api.inboxDone).toHaveBeenCalledWith(["ibx_1"]);
+  expect(api.inboxDone).toHaveBeenCalledWith({ ids: ["ibx_1"] });
   expect(screen.queryByText("Ana mentioned you")).toBeNull();
 
   fireEvent.click(screen.getByRole("button", { name: "Mark all read" }));
-  expect(api.inboxRead).toHaveBeenCalledWith(undefined);
+  expect(api.inboxRead).toHaveBeenCalledWith({ upto: 100_000 });
   expect(screen.queryByRole("button", { name: "Mark all read" })).toBeNull();
+});
+
+/** Your own open pull requests across repos, a view of the inbox (GitHub's Pull requests page). */
+it("lists your open pull requests across repos", async () => {
+  api.inbox.mockResolvedValue([]);
+  api.myChanges.mockResolvedValue([{ id: "chg_9", repo: "acme/api", number: 9, title: "Paginate", state: "open", draft: true, updated_at: 100 } as never]);
+  render(<CodeInbox />);
+  fireEvent.click(screen.getByRole("button", { name: "Pull requests" }));
+  const row = await screen.findByText("Paginate");
+  expect(row.closest("a")?.getAttribute("href")).toBe("/acme/api/changes/9");
+  expect(row.closest("a")?.textContent).toContain("draft");
 });

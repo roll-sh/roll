@@ -56,14 +56,14 @@ fn push_len(out: &mut Vec<u8>, n: usize) {
 }
 
 fn digest(alg: &ObjectIdentifier, data: &[u8]) -> Option<Vec<u8>> {
-    let algorithm = if *alg == SHA1 {
-        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY
+    if *alg == SHA1 {
+        // A CertID names a certificate (RFC 6960): an id, not a signature.
+        Some(roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Fingerprint, data).to_vec())
     } else if *alg == SHA256 {
-        &ring::digest::SHA256
+        Some(roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA256, data).as_ref().to_vec())
     } else {
-        return None;
-    };
-    Some(ring::digest::digest(algorithm, data).as_ref().to_vec())
+        None
+    }
 }
 
 fn time(ms: i64) -> Result<OcspGeneralizedTime> {
@@ -86,7 +86,7 @@ impl Secrets {
         // Kept by what's asked (the certificates), not the request's bytes: extensions or a nonce
         // don't make a new answer.
         let asked = req.tbs_request.request_list.to_der().map_err(|e| Error::Internal(e.to_string()))?;
-        let key = (id.to_string(), ring::digest::digest(&ring::digest::SHA256, &asked).as_ref().to_vec());
+        let key = (id.to_string(), roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA256, &asked).as_ref().to_vec());
         let now = self.db.now_ms()?;
         let generation = {
             let cache = self.crls.lock().expect("crls");

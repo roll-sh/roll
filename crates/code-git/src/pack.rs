@@ -15,7 +15,6 @@
 use crate::object::{Kind, Object, ObjectId};
 use bytes::Bytes;
 use flate2::{Compression, Decompress, FlushDecompress, write::ZlibEncoder};
-use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -167,7 +166,7 @@ pub fn parse(data: &[u8], limits: &Limits) -> Result<Pack, PackError> {
         return Err(PackError::Truncated);
     }
     let end = data.len() - TRAILER;
-    if Sha1::digest(&data[..end])[..] != data[end..] {
+    if roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Git, &data[..end])[..] != data[end..] {
         return Err(PackError::Checksum);
     }
     let mut p = Parser::new(*limits, Box::new(()));
@@ -201,7 +200,7 @@ pub struct Parser {
     limits: Limits,
     meter: Box<dyn Meter>,
     verify: bool,
-    hasher: Sha1,
+    hasher: roll_crypto::legacy::Sha1,
     /// Input not consumed yet.
     pending: Vec<u8>,
     /// Pack offset of the next input byte to consume.
@@ -225,7 +224,7 @@ impl Parser {
             limits,
             meter,
             verify: true,
-            hasher: Sha1::new(),
+            hasher: roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Git),
             pending: Vec::new(),
             offset: 0,
             total: 0,
@@ -760,7 +759,7 @@ pub fn entry_bound(len: usize) -> usize {
 
 /// Writes a pack entry by entry, so it can be streamed.
 pub struct Writer {
-    hasher: Sha1,
+    hasher: roll_crypto::legacy::Sha1,
     level: Compression,
 }
 
@@ -771,7 +770,7 @@ impl Writer {
         header.extend_from_slice(b"PACK");
         header.extend_from_slice(&2u32.to_be_bytes());
         header.extend_from_slice(&count.to_be_bytes());
-        let mut hasher = Sha1::new();
+        let mut hasher = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Git);
         hasher.update(&header);
         (Writer { hasher, level: Compression::fast() }, header)
     }
@@ -797,7 +796,7 @@ impl Writer {
 
     /// The trailing checksum.
     pub fn finish(self) -> [u8; 20] {
-        self.hasher.finalize().into()
+        self.hasher.finalize()
     }
 }
 

@@ -1,0 +1,256 @@
+//! Machines' roles and temporary machines (docs/code/agents.md, "Roles").
+//!
+//! A role is a label the owner sets on a machine with its name (`PATCH …/machines/{machine}`).
+//! Three drive defaults, read here every time they're used, never cached: `management` (a bot's
+//! home when it follows the role), `development` (an automation's "any connected machine") and
+//! `gateway` (it follows the gateway: `gateway.rs` moves it). With several machines in a role,
+//! [`pick`] takes the least busy awake one.
+//!
+//! A temporary machine has a lifetime. The expiry sweep runs on every node and acts where the
+//! `machine-expiry` singleton is; each owner's machines are handled on the node holding the owner's
+//! agents (`agents:<owner id>`), under [`Code::while_owner`], and a node that doesn't hold it asks
+//! the one that does (`kick_owner`, whose `resume_repo` runs [`Code::expire_machines`]). Every
+//! step is claimed in one write before it acts (`store::claim_expiry`): a warning an hour before,
+//! once per end; a wait (it hosts the gateway, or threads are running on it), once per reason;
+//! the expiry, once, and handed out again until the machine is gone, so a restart between the
+//! claim and the act repeats the act. Expiring is revoking the machine: a sandbox's reconciler
+//! then deletes the sandbox (as Remove does), and a computer is only unlinked, its disk untouched.
+
+use super::store::{self, Claim, MachineRow};
+use crate::Code;
+use agent_proto::automation::{Notice, NoticeLevel};
+use agent_proto::{Entity, GatewayPlan, MachineLifetime, MachineRole, StreamEvent};
+use code_sql::{Conn, OptionalExtension};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// How long before its end a temporary machine's owner is told.
+pub(crate) const WARN_MS: i64 = 3_600_000;
+/// How often the sweep looks.
+pub(crate) const EXPIRY_EVERY: Duration = Duration::from_secs(60);
+/// The cluster-wide worker that finds owners with machines to expire.
+const SWEEP: &str = "machine-expiry";
+
+/// Threads busy (starting, running or waiting on a person) on each of an owner's machines, from
+/// the mirror.
+fn busy_threads_on(c: &Conn<'_>, owner_id: &str, machine: Option<&str>) -> code_sql::Result<HashMap<String, usize>> {
+    let busy = ["starting", "running", "waiting"];
+    let like: Vec<String> = busy.iter().map(|s| format!("%\"status\":\"{s}\"%")).collect();
+    let rows: Vec<(String, String)> = c.query(
+        "SELECT machine_id, json FROM agent_entities WHERE owner_id = ? AND kind = 'thread' AND (? IS NULL OR machine_id = ?) AND (json LIKE ? OR json LIKE ? OR json LIKE ?)",
+        code_sql::params![owner_id, machine, machine, like[0], like[1], like[2]],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut n = HashMap::new();
+    for (m, json) in rows {
+        if let Ok(Entity::Thread(t)) = serde_json::from_str::<Entity>(&json)
+            && t.status.is_busy()
+        {
+            *n.entry(m).or_insert(0) += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The machine `role` stands for now, read fresh: of the owner's live machines with it, the
+/// least busy awake one (fewest busy threads, then the oldest); else one asleep (a sandbox wakes
+/// for a command); else any (offline: work waits for it). `None` when no machine has the role.
+pub(crate) fn pick(code: &Code, owner_id: &str, role: &MachineRole) -> code_sql::Result<Option<MachineRow>> {
+    let db = code.db.sql();
+    let with: Vec<MachineRow> = store::machines(db, owner_id)?.into_iter().filter(|m| m.appearance.role.as_ref() == Some(role)).collect();
+    if with.len() <= 1 {
+        return Ok(with.into_iter().next());
+    }
+    let busy = db.read(|c| busy_threads_on(c, owner_id, None))?;
+    let awake = with.iter().filter(|m| code.agents.online(&m.id)).min_by_key(|m| busy.get(&m.id).copied().unwrap_or(0));
+    Ok(awake.or_else(|| with.iter().find(|m| m.sandbox.is_some())).or_else(|| with.first()).cloned())
+}
+
+const HOSTS_GATEWAY: &str = "it hosts the model gateway";
+
+/// Why a temporary machine past its end waits instead of going (read inside the claim's write).
+fn blocked(c: &Conn<'_>, m: &MachineRow) -> code_sql::Result<Option<String>> {
+    let hosts = c
+        .query_row("SELECT json FROM agent_gateway_plans WHERE owner_id = ?", [&m.owner_id], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|p| serde_json::from_str::<GatewayPlan>(&p).ok())
+        .is_some_and(|p| p.host.0 == m.id);
+    if hosts {
+        return Ok(Some(HOSTS_GATEWAY.into()));
+    }
+    let n = busy_threads_on(c, &m.owner_id, Some(&m.id))?.get(&m.id).copied().unwrap_or(0);
+    Ok((n > 0).then(|| if n == 1 { "a thread is running on it".to_string() } else { format!("{n} threads are running on it") }))
+}
+
+/// A lifetime in words: "24 hours after it was last used", "on 2026-12-24 at 18:00 UTC".
+pub(crate) fn lifetime_words(l: MachineLifetime) -> String {
+    match l {
+        MachineLifetime::IdleHours(1) => "an hour after it was last used".into(),
+        MachineLifetime::IdleHours(h) => format!("{h} hours after it was last used"),
+        MachineLifetime::At(at) => {
+            let t = chrono::DateTime::from_timestamp_millis(at.min(i64::MAX as u64) as i64).unwrap_or_default();
+            format!("on {}", t.format("%Y-%m-%d at %H:%M UTC"))
+        }
+    }
+}
+
+impl Code {
+    /// The gateway's role follows the gateway: `host` has it now, and any other machine of the
+    /// owner that had it doesn't (a set-up gateway's host, a moved one's new machine).
+    pub(crate) async fn follow_gateway(&self, owner_id: &str, host: &str) {
+        let hub = self.agents.hub(owner_id);
+        let _order = hub.order.lock().await;
+        match store::move_role(self.db.sql(), owner_id, &MachineRole::Gateway, host) {
+            Ok(changed) => changed.iter().for_each(|m| self.publish_machine(m)),
+            Err(e) => tracing::warn!(machine = %host, error = %e, "moving the gateway's role"),
+        }
+    }
+
+    /// How often temporary machines are looked at (tests shorten it), starting the sweep.
+    pub fn set_expiry_every(&self, d: Duration) {
+        self.agents.expiry_ms.store(d.as_millis().max(1) as u64, Ordering::Relaxed);
+        self.start_machine_expiry();
+    }
+
+    fn expiry_every(&self) -> Duration {
+        match self.agents.expiry_ms.load(Ordering::Relaxed) {
+            0 => EXPIRY_EVERY,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// Start the expiry sweep on this node (idempotent; it acts only where the `machine-expiry`
+    /// singleton is). rolld starts it at boot, so lifetimes run across restarts.
+    pub fn start_machine_expiry(&self) {
+        let (Some(me), Ok(rt)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else { return };
+        if self.agents.expiring.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(&me);
+        drop(me);
+        rt.spawn(async move {
+            loop {
+                let Some(code) = weak.upgrade() else { return };
+                let every = code.expiry_every();
+                let c = code.clone();
+                if tokio::task::spawn_blocking(move || c.singleton(SWEEP)).await.unwrap_or(false) {
+                    match store::owners_with_lifetimes(code.db.sql()) {
+                        Ok(owners) => {
+                            for owner in owners {
+                                let key = format!("{}{owner}", crate::cluster::AGENTS_KEY);
+                                if code.owns_repo(&key) {
+                                    code.expire_machines(&owner).await;
+                                } else {
+                                    code.kick_owner(&key);
+                                }
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "machine expiry: reading owners"),
+                    }
+                }
+                drop(code);
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
+    /// One look at the owner's temporary machines, on the node holding its agents.
+    pub(crate) async fn expire_machines(&self, owner_id: &str) {
+        let key = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
+        let _ = self.while_owner(&key, self.expire_owner(owner_id)).await;
+    }
+
+    async fn expire_owner(&self, owner_id: &str) {
+        let machines = match store::temporary_machines(self.db.sql(), owner_id) {
+            Ok(m) => m,
+            Err(e) => return tracing::warn!(owner = %owner_id, error = %e, "machine expiry: reading machines"),
+        };
+        for m in machines {
+            let now = code_sql::now_ms();
+            let claim = match store::claim_expiry(self.db.sql(), &m.id, now, WARN_MS, &blocked) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(machine = %m.id, error = %e, "machine expiry: claiming");
+                    continue;
+                }
+            };
+            match claim {
+                Claim::Nothing => {}
+                Claim::Warn(m) => self.expiry_notice(&m, "warn"),
+                Claim::Wait(m) => {
+                    // The notice first: a stream shows why it waits no later than the record does.
+                    self.expiry_notice(&m, "wait");
+                    self.publish_locked(&m).await;
+                }
+                Claim::Expire(m) => match super::api::revoke(self, owner_id, &m.id).await {
+                    Ok(true) => {
+                        tracing::info!(machine = %m.id, sandbox = m.sandbox.is_some(), "a temporary machine's lifetime ended");
+                        self.expiry_notice(&m, "gone");
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(machine = %m.id, error = %e, "machine expiry: removing"),
+                },
+            }
+        }
+    }
+
+    async fn publish_locked(&self, m: &MachineRow) {
+        let hub = self.agents.hub(&m.owner_id);
+        let _order = hub.order.lock().await;
+        self.publish_machine(m);
+    }
+
+    /// The owner's notice for a step of a machine's expiry (kept, and on the stream). Its id is
+    /// the step's, so a repeated step never tells twice.
+    fn expiry_notice(&self, m: &MachineRow, step: &str) {
+        let Some(t) = &m.temporary else { return };
+        let ends = t.ends();
+        let sandbox = m.sandbox.is_some();
+        let what = if sandbox { "deleted, and billing for it stops" } else { "unlinked from roll (nothing on the computer is touched)" };
+        let (title, body, level) = match step {
+            "warn" => (
+                format!("{} goes in an hour", m.name),
+                format!(
+                    "It's temporary: it's {what} {}.{} Keep it from its card or its settings.",
+                    lifetime_words(t.lifetime),
+                    if sandbox { " Work in it that isn't committed and pushed goes with it." } else { "" }
+                ),
+                NoticeLevel::Warning,
+            ),
+            "wait" => (
+                format!("{} is past its lifetime", m.name),
+                format!(
+                    "It wasn't {}: {}. It waits until that's over. Keep it, or remove it from its settings.",
+                    if sandbox { "deleted" } else { "unlinked" },
+                    t.waiting.as_deref().unwrap_or("it's in use")
+                ),
+                NoticeLevel::Warning,
+            ),
+            _ => (format!("{} was {}", m.name, if sandbox { "deleted" } else { "unlinked" }), format!("Its lifetime ended ({}).", lifetime_words(t.lifetime)), NoticeLevel::Info),
+        };
+        let owner = store::owner_name(self.db.sql(), &m.owner_id).ok().flatten().unwrap_or_default();
+        let link = (step != "gone").then(|| format!("/dashboard/agents?owner={owner}&focus=m:{}", m.id));
+        let id = match step {
+            "wait" => format!("ntc_exp_{}_{ends}_wait_{}", m.id, if t.waiting.as_deref() == Some(HOSTS_GATEWAY) { "gateway" } else { "threads" }),
+            s => format!("ntc_exp_{}_{ends}_{s}", m.id),
+        };
+        let notice = Notice { id, title, body, level, link, automation: None, run: None, about: None, at: code_sql::now_ms().max(0) as u64 };
+        if let Err(e) = super::automations::store::keep_notice(self.db.sql(), &m.owner_id, &notice) {
+            tracing::warn!(machine = %m.id, error = %e, "machine expiry: keeping the notice");
+        }
+        let _ = self.agents.hub(&m.owner_id).events.send(Arc::new(StreamEvent::Notice { notice }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifetimes_in_words() {
+        assert_eq!(lifetime_words(MachineLifetime::IdleHours(24)), "24 hours after it was last used");
+        assert_eq!(lifetime_words(MachineLifetime::At(1_798_135_200_000)), "on 2026-12-24 at 18:00 UTC");
+    }
+}

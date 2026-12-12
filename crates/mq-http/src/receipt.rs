@@ -4,10 +4,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use mq_core::meta::MetaStore;
 use serde_json::json;
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 
 const VERSION: u8 = 1;
 const TAG_LEN: usize = 16;

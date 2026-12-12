@@ -514,6 +514,143 @@ const FLOWS = (() => {
     return {};
   }
 })();
+// What each flow's pages ran ($COVERAGE, main's flows' run; docs/previews.md, "Flows picked by
+// what a change's code reaches"): V8's precise coverage, taken since the flow began at each of its
+// checkpoints, of the scripts from the preview's own origin that ran, each counted whole by the
+// files its source map names. A map is fetched only from that origin (or read from a data: URL),
+// bounded, and read as JSON for its `sources` alone: never run, its contents never kept. A script
+// with no map it can read is said by its path (`unmapped`). Written to $OUT.coverage.json as
+// {<flow>: {sources, unmapped, whole}}; `whole` is false where any of it couldn't be read.
+const COVERAGE = process.env.COVERAGE === "1" && PAGES_ONLY;
+const COV_URLS = 500;
+const COV_SOURCES = 4000;
+const MAP_BYTES = 16 << 20;
+const scriptMaps = new Map();
+const covered = Object.create(null);
+let covering = false;
+listeners.add((m) => {
+  if (m.method !== "Debugger.scriptParsed" || !covering) return;
+  const p = m.params || {};
+  if (typeof p.url === "string" && p.url && scriptMaps.size < 5000 && !scriptMaps.has(p.url)) scriptMaps.set(p.url, typeof p.sourceMapURL === "string" ? p.sourceMapURL : "");
+});
+// The scripts that ran since the last take (the flow's when `flow` names one), added to its own.
+const takeCoverage = async (sessionId, flow) => {
+  if (!covering) return;
+  const c = flow ? covered[flow] : null;
+  const r = await Promise.race([send("Profiler.takePreciseCoverage", {}, sessionId).catch(() => null), sleep(5000).then(() => null)]);
+  if (!c) return;
+  if (!r || !Array.isArray(r.result)) return void (c.whole = false);
+  for (const s of r.result) {
+    if (typeof s.url !== "string" || !Array.isArray(s.functions) || !s.functions.some((f) => f?.ranges?.[0]?.count > 0)) continue;
+    let u;
+    try {
+      u = new URL(s.url);
+    } catch {
+      continue;
+    }
+    if (u.origin !== ORIGIN || u.pathname.startsWith("/__roll/")) continue;
+    if (c.urls.size >= COV_URLS && !c.urls.has(s.url)) c.whole = false;
+    else c.urls.add(s.url);
+  }
+};
+// A source map's `sources` (with its `sourceRoot`, an index map's sections' too), or null.
+const mapSources = (text) => {
+  const out = [];
+  const add = (m) => {
+    if (!m || typeof m !== "object" || !Array.isArray(m.sources)) return false;
+    const root = typeof m.sourceRoot === "string" ? m.sourceRoot.replace(/\/?$/, m.sourceRoot ? "/" : "") : "";
+    for (const s of m.sources) if (typeof s === "string") out.push(root + s);
+    return true;
+  };
+  let map;
+  try {
+    map = JSON.parse(text.replace(/^\)\]\}'[^\n]*\n/, ""));
+  } catch {
+    return null;
+  }
+  if (Array.isArray(map?.sections)) {
+    if (!map.sections.every((s) => add(s?.map))) return null;
+  } else if (!add(map)) return null;
+  return out;
+};
+const readMap = async (href) => {
+  if (href.startsWith("data:")) {
+    const at = href.indexOf(",");
+    if (at < 0 || href.length > MAP_BYTES * 2) return null;
+    const body = href.slice(at + 1);
+    try {
+      return mapSources(/;base64$/i.test(href.slice(0, at)) ? Buffer.from(body, "base64").toString("utf8") : decodeURIComponent(body));
+    } catch {
+      return null;
+    }
+  }
+  let u;
+  try {
+    u = new URL(href);
+  } catch {
+    return null;
+  }
+  if (u.origin !== ORIGIN) return null;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const r = await fetch(u.href, { redirect: "error", signal: ctl.signal });
+    if (!r.ok || Number(r.headers.get("content-length") || 0) > MAP_BYTES) return null;
+    const reader = r.body.getReader();
+    const parts = [];
+    let n = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.length;
+      if (n > MAP_BYTES) {
+        ctl.abort();
+        return null;
+      }
+      parts.push(value);
+    }
+    return mapSources(Buffer.concat(parts).toString("utf8"));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+// Every flow's scripts mapped (20 s for all their maps, 8 at once), to $OUT.coverage.json.
+const writeCoverage = async () => {
+  if (!covering) return;
+  const urls = [...new Set(Object.values(covered).flatMap((c) => [...c.urls]))];
+  const sources = new Map();
+  const until = Date.now() + 20000;
+  const queue = [...urls];
+  const worker = async () => {
+    while (queue.length && Date.now() < until) {
+      const url = queue.shift();
+      const ref = scriptMaps.get(url) || "";
+      let href = null;
+      try {
+        href = ref ? new URL(ref, url).href : /\.[cm]?js$/.test(new URL(url).pathname) ? url.replace(/[?#].*$/, "") + ".map" : null;
+      } catch {}
+      sources.set(url, href ? await Promise.race([readMap(href), sleep(Math.max(0, until - Date.now())).then(() => undefined)]) : null);
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  const out = {};
+  for (const [flow, c] of Object.entries(covered)) {
+    const files = new Set();
+    const unmapped = new Set();
+    let whole = c.whole;
+    for (const url of c.urls) {
+      const s = sources.get(url);
+      if (s === undefined) whole = false;
+      else if (s === null) unmapped.add(new URL(url).pathname.slice(0, 200));
+      else for (const f of s) files.add(f.slice(0, 601));
+    }
+    if (files.size > COV_SOURCES) whole = false;
+    out[flow] = whole ? { sources: [...files], unmapped: [...unmapped].slice(0, 20), whole } : { sources: [], unmapped: [], whole };
+  }
+  fs.writeFileSync(process.env.OUT + ".coverage.json", JSON.stringify(out));
+};
 // The project's modes ($MODES: name → {color_scheme, locale, timezone}; Chromatic's Modes): the
 // first page taken again in each (`mode:<name>`), the emulation undone after.
 const MODES = (() => {
@@ -1012,6 +1149,18 @@ const tryIt = async (sessionId) => {
         .catch(() => {});
     }
   });
+  if (COVERAGE) {
+    // A `debugger` statement never pauses the page: coverage only reads what ran.
+    covering = true;
+    try {
+      await send("Debugger.enable", {}, sessionId);
+      await send("Debugger.setSkipAllPauses", { skip: true }, sessionId);
+      await send("Profiler.enable", {}, sessionId);
+      await send("Profiler.startPreciseCoverage", { callCount: true, detailed: false }, sessionId);
+    } catch {
+      covering = false;
+    }
+  }
   mainFrame = (await send("Page.getFrameTree", {}, sessionId)).frameTree.frame.id;
   // In the checks' world, made with each document before its first script.
   await send("Page.addScriptToEvaluateOnNewDocument", { source: VITALS, worldName: WORLD }, sessionId).catch(() => null);
@@ -1119,6 +1268,9 @@ const tryIt = async (sessionId) => {
     if (flow && !goesOn) {
       live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
       authAsked = false;
+      // What ran before it isn't its.
+      await takeCoverage(sessionId, null);
+      if (covering) covered[flowAt[1]] = { urls: new Set(), whole: true };
     }
     const from = state || flow;
     const at = from && typeof from.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(from.page) ? from.page : null;
@@ -1172,6 +1324,7 @@ const tryIt = async (sessionId) => {
       stepFailed = live?.failed?.why ?? "the page left the preview's origin";
       stepAt = live?.failed?.at ?? null;
     }
+    if (flow) await takeCoverage(sessionId, flowAt[1]);
     const page = { path, errors: errors.length + failed.length - before, unstable: await moves(sessionId, shot) };
     if (mode) {
       await send("Emulation.setEmulatedMedia", { features: [] }, sessionId).catch(() => null);
@@ -1214,6 +1367,7 @@ const tryIt = async (sessionId) => {
       // later ones are taken where it stopped), with a picture, blank where the page gives none.
       const why = `the page broke while it was taken: ${String(e?.message || e).replace(/[\x00-\x1f]/g, " ").slice(0, 150)}`;
       const page = { path: String(path), errors: 0, step: why };
+      if (flowAt && covered[flowAt[1]]) covered[flowAt[1]].whole = false;
       if (flowAt && elsewhere.size) page.sent_elsewhere = [...elsewhere];
       const bounded = (p) => Promise.race([p.catch(() => null), sleep(5000).then(() => null)]);
       await bounded(send("Runtime.terminateExecution", {}, sessionId));
@@ -1242,6 +1396,7 @@ const tryIt = async (sessionId) => {
     }
   }
   fs.writeFileSync(process.env.OUT + ".pages.json", JSON.stringify(pages));
+  await writeCoverage().catch(() => null);
   // The open notes' elements ($CROPS: [{note, path, selector, width?, height?, steps?}], checked
   // by roll), each found by its selector in roll's world on its page, scrolled into view and
   // cropped with a margin, to $OUT.crop.<n>.png; which note each is to $OUT.crops.json. As its

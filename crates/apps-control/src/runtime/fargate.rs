@@ -43,7 +43,7 @@ use aws_sdk_ecs::types::{
     PortMapping, RuntimePlatform, Secret, Tag, Task, TaskDefinitionFamilyStatus, TaskDefinitionStatus, TaskField, TaskOverride, TransportProtocol,
 };
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
@@ -960,7 +960,9 @@ impl Runtime for Fargate {
     }
 
     /// Nothing: `create` refuses volumes on the fleet (EFS is later).
-    async fn remove_volume(&self, _name: &str) {}
+    async fn remove_volume(&self, _name: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 
     /// Data URLs are public names on the fleet (the edge's): reached as they are.
     fn reach(&self, url: &str) -> String {

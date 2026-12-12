@@ -718,11 +718,11 @@ pub async fn fetch_metadata(id: &str, allow_private: bool) -> Result<crate::stor
 /// PKCE: BASE64URL(SHA256(verifier)) == challenge.
 pub fn pkce_ok(verifier: &str, challenge: &str) -> bool {
     use base64::Engine;
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     if !(43..=128).contains(&verifier.len()) {
         return false;
     }
-    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(verifier.as_bytes()));
     roll_auth::constant_eq(digest.as_bytes(), challenge.as_bytes())
 }
 

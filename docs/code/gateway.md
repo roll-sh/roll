@@ -303,6 +303,11 @@ the gateway has exactly those:
   limits. Limits set on one member's key by hand are put back to the members' at the next one.
 - **None set** (the default): members' keys have no limits of their own, like a manager's; the
   gateway's routes and the 16-key cap still hold. A manager sets them to tighten that.
+- **Bots they ask.** A turn a member asks an org's bot runs on a key of the bot's for that member,
+  with exactly the members' limits, its tokens counted in the member's day with their own keys
+  (`KeyLimits.person`, kept in `client_people`), its usage the bot's. The bot's own key takes the
+  members' models. Both change with the members' limits, like a member's keys (docs/code/bots.md
+  §6.1).
 
 A manager's own keys keep the limits they choose.
 
@@ -314,7 +319,7 @@ What a person made acts only at their rights now:
   every request with no cache (`gateway_people::maker_in`): out of it, a key is answered as an
   unknown one. Leaving also revokes them (`revoke_pending`, sent to the host now or with its next
   `hello`), so the host's own addresses refuse them too. A key from before makers were recorded is
-  the owner's admins'.
+  the owner's admins'. The org's bots' keys for the turns they asked are revoked in the same write.
 - **Their accounts** are paused on the host (`gateway.account.pause`), not removed: the
   subscription is the person's, so it stays theirs to remove. rolld calls
   `Code::gateway_person_left` on `org.lost`, `org.remove` and `org.leave`; roll code asks whether
@@ -396,6 +401,30 @@ A member machine has an ordinary endpoint (agents.md, "Endpoints"):
   machine whose every provider stays where it is doesn't join. The daemon remembers which endpoint each provider
   came from (`Stored.taken`): leaving (or removing the gateway) puts it back there, if that endpoint
   is still on the machine and nothing else took the provider since.
+
+### Bots on it
+
+The owner's bots run on the gateway by default once it runs (docs/code/bots.md §3.1 and §6.1,
+credential `gateway`; an org's pool still comes first). A bot doesn't join as a machine. Each
+turn's `bot.start` gives its agents the gateway as their endpoint for that turn only:
+- **Its keys.** They're the bot's own, one per home and per member who asks it, made by the bot
+  (`created_by: bot_…`), named `@<handle>` (`@<handle> for @<member>`), for no machine, and sealed
+  by the host to the home. The home keeps the box, and the relay keeps only the client's id
+  (`bot_gateway_clients`) and the key's hash (`agent_gateway_keys`).
+- **Their limits.** A member's turns run under the members' limits in the member's day; the bot's
+  own key takes the members' models and daily tokens from the bot's monthly budget ("Members'
+  limits"). A turn's money is reserved against the bot's budget before anything is issued, its
+  month counted from the gateway's usage by the bot's keys too.
+- **Their end.** They're revoked like members' keys (`revoke_pending`, sent now or at the host's
+  next `hello`): when the bot is deleted, paused or e-stopped, its credential or home changes, the
+  member who asked leaves, or the home lost the key or dropped it (`key_gone`, `bot_started`'s
+  `dropped`).
+- **Its address.** On the gateway's own computer it's loopback. A member home uses its member
+  URL. Otherwise it's a plan URL, or a port the relay forwards, which the relay lets through for
+  a home holding a bot's key.
+- **Usage.** The popup's usage by key shows the bot as itself, with its face and the "bot" chip.
+- **No account.** When the gateway has no account for the bot's provider, its turn holds
+  (`gateway_no_account`), and the bot says "Connect Claude to the gateway", which opens Accounts.
 
 ## Reachability
 
