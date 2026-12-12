@@ -9,7 +9,7 @@ use super::comments::{Kept, emit_comments};
 use super::ways::{Queue, queue_turn};
 use super::{bot_by_id, parse_json};
 use crate::agents::automations::registry::wake_run;
-use crate::api::Body;
+use crate::api::{Body, Via};
 use crate::db::now;
 use crate::webhooks::Promises;
 use crate::{Caller, Code, Error, Result, new_id};
@@ -468,8 +468,9 @@ struct Answered {
     expired: bool,
 }
 
-/// `POST /v1/code/agents/{owner}/bots/requests/{id}/answer` (§8.1): `{option, text}`.
-async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+/// `POST /v1/code/agents/{owner}/bots/requests/{id}/answer` (§8.1): `{option, text}`, by a person
+/// in their signed-in session (never a token: an agent picks no plan to pay, nor approves one).
+async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((owner, id)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
     match &caller {
         Caller::Anonymous => return Err(Error::Unauthorized),
         c if c.bot().is_some() => return Err(Error::Forbidden("a bot answers no request: a person does".into())),
@@ -490,6 +491,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
             _ => not_found(),
         });
     }
+    code.person_decides(&caller, via, "Answering a bot's request", "/dashboard/bots/inbox")?;
     let option = b.get("option").and_then(Value::as_str).map(str::to_string);
     let text = b.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {

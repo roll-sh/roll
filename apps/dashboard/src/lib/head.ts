@@ -27,6 +27,9 @@ export interface PageMeta {
   twitter?: { card: "summary" | "summary_large_image"; title?: string; description?: string };
 }
 
+/** A link preview's large card (GitHub's and every chat's): drawn by `og-card.tsx`. */
+export const CARD = { width: 1200, height: 630, type: "image/png" } as const;
+
 export const titled = (title: string) => `${title} · roll`;
 
 export function pageHead(m: PageMeta): { meta: MetaTag[]; links?: { rel: string; href: string }[] } {

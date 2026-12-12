@@ -100,6 +100,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `set_commit_status` | a commit status on a revision (GitHub's statuses) | `POST /repos/{r}/statuses/{rev}` |
 | `get_commit_statuses` | a revision's combined state and each context's latest status | `GET /repos/{r}/statuses/{rev}` |
 | `list_refs` | the repo's branches and tags | `GET /repos/{r}/refs` |
+| `list_releases`, `create_release` | the repo's releases; a release of a tag (made at a target when new) | `GET`/`POST /repos/{r}/releases` |
 | `create_repo` | a new, empty repository under an owner you manage | `POST /repos` |
 | `request_ai_review` | ask roll's reviewer for a review | `POST /changes/{id}/ai-review` |
 | `list_ai_reviews` | roll's review jobs for a change, oldest first (state, stage, progress, the review made) | `GET /changes/{id}/ai-jobs` |

@@ -95,7 +95,7 @@ async fn call(c: &Conn, method: Method, segments: &[&str], body: Option<Json>) -
 fn password_hash(password: &str) -> String {
     use base64::Engine as _;
     let mut salt = [0u8; 4];
-    getrandom::fill(&mut salt).expect("system randomness");
+    roll_crypto::random(&mut salt);
     let mut h = Sha256::new();
     h.update(salt);
     h.update(password.as_bytes());

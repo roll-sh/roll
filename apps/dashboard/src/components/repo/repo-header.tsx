@@ -1,8 +1,9 @@
-import { Bot, ChevronDown, GitPullRequestCreate } from "lucide-react";
+import { Bot, ChevronDown, Download, GitPullRequestCreate } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
+import { ROLL_API } from "@/lib/roll-api";
 import type { Repo } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -126,7 +127,11 @@ export function ImportNote({ repo }: { repo: Repo }) {
   );
 }
 
-/** Cloning (with roll, or plain git) and landing without a checkout, behind one button. */
+/** The default branch's files as one download: each part of a branch name encoded (it may hold `/`). */
+const archiveUrl = (repo: Repo, ext: "zip" | "tar.gz") =>
+  `${ROLL_API}/v1/code/repos/${repo.full_name}/archive/${repo.default_branch.split("/").map(encodeURIComponent).join("/")}.${ext}`;
+
+/** Cloning (with roll, or plain git), downloading the files, and landing without a checkout, behind one button. */
 function Clone({ repo }: { repo: Repo }) {
   return (
     <Dropdown
@@ -143,6 +148,15 @@ function Clone({ repo }: { repo: Repo }) {
       <p className="mt-2 text-[12px] text-subtle">
         <span className="font-mono">roll push</span> on <span className="font-mono">{repo.default_branch}</span> lands, even from a stale base. On any other branch it
         opens a pull request. Plain <span className="font-mono">git push</span> does the same.
+      </p>
+      <p className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px]">
+        {/* GitHub's Download ZIP: the default branch's files, without git (…/archive/{rev}.zip). */}
+        <a href={archiveUrl(repo, "zip")} download className="inline-flex items-center gap-1.5 text-accent hover:underline">
+          <Download className="size-3.5" strokeWidth={1.5} /> Download ZIP
+        </a>
+        <a href={archiveUrl(repo, "tar.gz")} download className="text-muted hover:text-fg hover:underline">
+          tar.gz
+        </a>
       </p>
       <p className="mt-4 text-[13px] font-semibold tracking-[-0.015em]">Land without a checkout</p>
       <div className="mt-2">

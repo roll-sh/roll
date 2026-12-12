@@ -118,9 +118,16 @@ pub struct Recording {
     /// [`session_log`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<String>,
-    /// The fonts its `@font-face` rules load from the preview's own hosts (its page's origin and
-    /// its other services'), listed and served as its pictures are
-    /// (`GET …/notes/{note}/recording/fonts/{n}`), [`assets::MAX_FONTS`] at most.
+    /// The largest size each of its `pictures` was shown at, in CSS pixels (`[w, h]`, by place):
+    /// an `<img>`'s box as the recorder measured it (`data-roll-box`), else the largest viewport
+    /// it has (a CSS background's, a `<source>`'s), each way within [`assets::SHOWN_MAX`]. roll's
+    /// own, made with the list: what a photo past [`assets::PICTURE_MAX`] is shrunk to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shown: Vec<[u32; 2]>,
+    /// The fonts its `@font-face` rules load by URL: from the preview's own hosts (its page's
+    /// origin and its other services'), and another site's by `https:` (one past the recorder's
+    /// `data:` budget, or one the visitor's browser couldn't read), listed and served as its
+    /// pictures are (`GET …/notes/{note}/recording/fonts/{n}`), [`assets::MAX_FONTS`] at most.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fonts: Vec<String>,
 }
@@ -161,6 +168,8 @@ pub struct Assets {
     #[serde(default)]
     pub pictures: Vec<String>,
     #[serde(default)]
+    pub shown: Vec<[u32; 2]>,
+    #[serde(default)]
     pub fonts: Vec<String>,
 }
 
@@ -172,6 +181,12 @@ impl Assets {
             assets::Kind::Font => self.fonts.get(n),
         }
         .map(String::as_str)
+    }
+
+    /// The largest CSS size the `n`th picture was shown at (`None`: a recording kept before roll
+    /// said), within [`assets::SHOWN_MAX`] each way whatever the recording says.
+    pub fn shown(&self, n: usize) -> Option<(u32, u32)> {
+        self.shown.get(n).map(|[w, h]| ((*w).clamp(1, assets::SHOWN_MAX), (*h).clamp(1, assets::SHOWN_MAX)))
     }
 }
 
@@ -511,7 +526,13 @@ struct Listed {
     origin: String,
     base: Option<url::Url>,
     list: Vec<String>,
-    /// The preview's origins (the page's first): where a font is listed from.
+    /// The largest box each of `list` was shown in (an `<img>`'s), by place: `None` until one
+    /// was measured.
+    boxes: Vec<Option<(u32, u32)>>,
+    /// The largest viewport the recording had: the size of a picture with no box of its own.
+    viewport: (u32, u32),
+    /// The preview's origins (the page's first): where a font is listed from by any URL (another
+    /// site's only by `https:`).
     hosts: Vec<String>,
     fonts: Vec<String>,
 }
@@ -527,28 +548,46 @@ impl Listed {
                 hosts.push(h.clone());
             }
         }
-        Listed { origin, base, list: Vec::new(), hosts, fonts: Vec::new() }
+        Listed { origin, base, list: Vec::new(), boxes: Vec::new(), viewport: (0, 0), hosts, fonts: Vec::new() }
     }
 
-    /// A font a kept `@font-face` loads (made whole already, on one of the preview's hosts).
+    /// A font a kept `@font-face` loads (made whole already): on one of the preview's hosts, or
+    /// another site's by `https:`.
     fn font(&mut self, url: &str) {
-        let on_host = url::Url::parse(url).is_ok_and(|u| self.hosts.contains(&u.origin().ascii_serialization()));
-        if on_host && self.fonts.len() < assets::MAX_FONTS && !self.fonts.iter().any(|f| f == url) {
+        let kept = url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" || self.hosts.contains(&u.origin().ascii_serialization()));
+        if kept && self.fonts.len() < assets::MAX_FONTS && !self.fonts.iter().any(|f| f == url) {
             self.fonts.push(url.to_string());
         }
     }
 
-    fn add(&mut self, raw: &str) {
+    /// A picture shown, in a box of `shown` CSS pixels when the recorder measured one.
+    fn add(&mut self, raw: &str, shown: Option<(u32, u32)>) {
         let Some(base) = &self.base else { return };
         let Ok(mut u) = base.join(raw.trim()) else { return };
         u.set_fragment(None);
-        if self.list.len() >= MAX_PICTURES || !matches!(u.scheme(), "http" | "https") || u.origin().ascii_serialization() != self.origin || !picture_path_ok(&u[url::Position::BeforePath..]) {
+        if !matches!(u.scheme(), "http" | "https") || u.origin().ascii_serialization() != self.origin || !picture_path_ok(&u[url::Position::BeforePath..]) {
             return;
         }
         let u = String::from(u);
-        if u.len() <= PICTURE_URL_MAX && !self.list.contains(&u) {
-            self.list.push(u);
+        let at = match self.list.iter().position(|l| *l == u) {
+            Some(at) => at,
+            None if u.len() <= PICTURE_URL_MAX && self.list.len() < MAX_PICTURES => {
+                self.list.push(u);
+                self.boxes.push(None);
+                self.list.len() - 1
+            }
+            None => return,
+        };
+        if let Some((w, h)) = shown {
+            let b = self.boxes[at].get_or_insert((0, 0));
+            *b = (b.0.max(w.min(assets::SHOWN_MAX)), b.1.max(h.min(assets::SHOWN_MAX)));
         }
+    }
+
+    /// The largest size each listed picture was shown at: its own box, else the viewport's.
+    fn shown(&self) -> Vec<[u32; 2]> {
+        let v = (self.viewport.0.clamp(1, assets::SHOWN_MAX), self.viewport.1.clamp(1, assets::SHOWN_MAX));
+        self.boxes.iter().map(|b| b.map_or([v.0, v.1], |(w, h)| [w.max(1), h.max(1)])).collect()
     }
 
     /// An element's attributes as kept: the one picture it shows (`srcset`'s candidate nearest
@@ -561,12 +600,16 @@ impl Listed {
         if !of.picture {
             return;
         }
-        let width = a.get("data-roll-box").and_then(|b| b.split('x').next()?.parse::<u32>().ok());
+        let shown = a.get("data-roll-box").and_then(|b| {
+            let (w, h) = b.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        });
+        let width = shown.map(|(w, _)| w);
         let set = a.get("srcset").map(|s| candidates(s)).unwrap_or_default();
         let sized = width.and_then(|w| set.iter().filter_map(|(u, d)| Some((*u, d.strip_suffix('w')?.parse::<u32>().ok()?))).filter(|(_, d)| *d >= w).min_by_key(|(_, d)| *d).map(|(u, _)| u));
         let src = a.get("src").or_else(|| a.get("href")).or_else(|| a.get("xlink:href")).map(String::as_str);
         if let Some(u) = sized.or(src).or(set.last().map(|(u, _)| *u)) {
-            self.add(u);
+            self.add(u, shown);
         }
     }
 
@@ -574,10 +617,10 @@ impl Listed {
     fn changed(&mut self, of: &Known, name: &str, value: &str) {
         match name.to_ascii_lowercase().as_str() {
             "style" => self.css(value),
-            "src" | "href" | "xlink:href" if of.picture => self.add(value),
+            "src" | "href" | "xlink:href" if of.picture => self.add(value, None),
             "srcset" if of.picture => {
                 if let Some((u, _)) = candidates(value).last() {
-                    self.add(u);
+                    self.add(u, None);
                 }
             }
             _ => {}
@@ -591,7 +634,7 @@ impl Listed {
             if u.contains(['"', '\\']) {
                 continue;
             }
-            if font { self.font(&u) } else { self.add(&u) }
+            if font { self.font(&u) } else { self.add(&u, None) }
         }
     }
 }
@@ -647,7 +690,8 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
     let mut keep = vec![true; rec.events.len()];
     for (e, keep) in rec.events.iter_mut().zip(keep.iter_mut()) {
         match e {
-            Event::Snap { nodes, .. } => {
+            Event::Snap { nodes, w, h, .. } => {
+                listed.viewport = (listed.viewport.0.max(*w), listed.viewport.1.max(*h));
                 count(nodes.len())?;
                 known.clear();
                 kept = Kept::default();
@@ -744,7 +788,8 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
             Event::Nav { path, .. } => *path = page_path(path),
             // Only roll says what its proxy answered.
             Event::Req { .. } => *keep = false,
-            Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
+            Event::Size { w, h, .. } => listed.viewport = (listed.viewport.0.max(*w), listed.viewport.1.max(*h)),
+            Event::Scroll { .. } | Event::Move { .. } => {}
         }
     }
     // The last so many of each kind of line: the earliest go.
@@ -753,6 +798,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
     keep_last(&rec.events, &mut keep, LOG_NAVS, |e| matches!(e, Event::Nav { .. }));
     let mut keep = keep.into_iter();
     rec.events.retain(|_| keep.next().unwrap_or(false));
+    rec.shown = listed.shown();
     rec.pictures = listed.list;
     rec.fonts = listed.fonts;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
@@ -1123,15 +1169,17 @@ pub fn unpack(packed: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts and `https:`
-    /// images, and nothing that loads another stylesheet, a font from anywhere, or runs; however
+    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts, `https:`
+    /// images and other sites' `https:` fonts (the player loads neither: roll serves what it
+    /// kept), and nothing that loads another stylesheet, an `http:` font, or runs; however
     /// it's spelled, in the snapshot, a mutation and a `style=` attribute.
     #[test]
     fn inlined_css_keeps_data_fonts_and_https_images_and_nothing_else() {
         let sheet = concat!(
             r#"@import url("https://evil.example/a.css"); @\69mport "/b.css"; @IM/**/PORT "/c.css";"#,
             r#"@font-face{font-family:Own;src:url("data:font/woff2;base64,d09GMgABAAAAAA") format("woff2")}"#,
-            r#"@font-face{font-family:Far;src:url(https://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Far;src:url(http://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Wide;src:url(https://fonts.example/wide.woff2) format("woff2")}"#,
             r#"@font-face{font-family:Odd;src:url(data:application/x-evil;base64,AAAA)}"#,
             r#".hero{background:url("https://cdn.example/hero.png") no-repeat}.dot{background:url(data:image/png;base64,iVBORw0KGgo=)}"#,
             r#".bad{background:u\72l(javascript:alert(1));width:EXPRESSION(alert(1));-moz-BINDING:url(https://cdn.example/x.xml#x);cursor:url(http://evil.example/c.cur),auto}"#,
@@ -1150,25 +1198,27 @@ mod tests {
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
-        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
+        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "url(\\\"https://fonts.example/wide.woff2\\\")", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
     }
 
     /// A replay's fonts from the preview's own hosts (its page's origin and its other services')
-    /// are kept by URL and listed for roll to keep; another host's is left out (`none`: its text
-    /// plays in a fallback font), as is one at roll's own path, and a page's own list is never
+    /// and from other sites by `https:` are kept by URL and listed for roll to keep; another
+    /// site's by `http:` is left out (`none`: its text plays in a fallback font), as is one at
+    /// roll's own path, and a page's own list is never
     /// what's kept. The lists survive what keeping does next (a note's masking, a session's
     /// timeline), which masks the lines too: until 2026-12-09 a recording that listed a picture
     /// didn't read back there (`pictures` was a field it refused), so its lines went unmasked.
     #[test]
-    fn a_replays_fonts_are_kept_only_from_the_previews_own_hosts() {
+    fn a_replays_fonts_are_listed_from_its_own_hosts_and_other_sites_by_https() {
         let (own, api) = ("http://web.pv.test", "http://api.pv.test");
         let css = format!(
             "@font-face{{font-family:A;src:url(\"{own}/a.woff2\") format(\"woff2\")}}@font-face{{font-family:B;src:url({api}/fonts/b.woff2),local(B)}}\
-             @font-face{{font-family:C;src:url(\"https://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}"
+             @font-face{{font-family:C;src:url(\"http://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}\
+             @font-face{{font-family:E;src:url(\"https://fonts.example/e.woff2\")}}"
         );
-        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/c.woff2"], "events": [
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/z.woff2"], "events": [
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
                 { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": css },
                 { "i": 5, "p": 1, "n": "body" }, { "i": 6, "p": 5, "n": "img", "a": { "src": "/hero.png" } },
@@ -1178,9 +1228,9 @@ mod tests {
         ] });
         let out = super::clean(rec.to_string().as_bytes(), Some(own), &[api.to_string()], false).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2")]), "{out}");
+        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2"), "https://fonts.example/e.woff2"]), "{out}");
         let style = v["events"][0]["nodes"][3]["x"].as_str().unwrap();
-        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("fonts.example") && !style.contains("__roll"), "{style}");
+        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("http://fonts.example") && !style.contains("__roll"), "{style}");
         let masks = ["sk_live_123".to_string()];
         let note: serde_json::Value = serde_json::from_str(&super::for_note(&out, Some(&masks))).unwrap();
         let session: serde_json::Value = serde_json::from_str(&super::session_log(&out, Some(&masks), &[], 0)).unwrap();

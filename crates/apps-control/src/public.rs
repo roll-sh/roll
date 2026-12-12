@@ -2465,7 +2465,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     let fresh = deployment.is_none() && bucket.is_none() && (live.canary().is_some() || split.is_some());
     if fresh {
         let mut b = [0u8; 1];
-        getrandom::fill(&mut b).expect("system randomness");
+        roll_crypto::random(&mut b);
         bucket = Some(b[0] % 100);
     }
     // Mirroring (Envoy's): a copy of a bodiless request to another environment, its answer
@@ -2478,7 +2478,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         && !is_upgrade(req.headers())
         && {
             let mut b = [0u8; 1];
-            getrandom::fill(&mut b).expect("system randomness");
+            roll_crypto::random(&mut b);
             (b[0] % 100) < m.percent
         }
     {
@@ -3054,7 +3054,7 @@ fn parse_traceparent(v: &str) -> Option<(String, String)> {
 /// A random id of `bytes` bytes, in hex.
 fn hex_id(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).expect("the OS's random numbers");
+    roll_crypto::random(&mut b);
     hex::encode(b)
 }
 

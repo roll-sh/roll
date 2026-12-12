@@ -3036,6 +3036,26 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!((list[0]["reason"].as_str(), list[0]["subject"]["kind"].as_str(), list[0]["subject"]["title"].as_str()), (Some("assigned"), Some("work"), Some("flaky test")), "{list}");
     assert_eq!(unread("bo").await, Some(2));
 
+    // An issue ana opened: a comment on it reaches her, though she never commented (its body isn't one).
+    let (s, own) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "docs are stale" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{own}");
+    let (s, _) = w.as_person("bo", "POST", &format!("/v1/code/work/{}/comments", own["id"].as_str().unwrap()), Some(json!({ "body": "which page?" }))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let mine = inbox("ana", "").await.1;
+    assert_eq!((mine[0]["reason"].as_str(), mine[0]["subject"]["title"].as_str()), (Some("reply"), Some("docs are stale")), "{mine}");
+
+    // A page at a time (`before` and `before_id`, the last row's): every row once, none skipped.
+    let all = inbox("bo", "?all=true").await.1;
+    let mut seen = Vec::new();
+    let mut q = String::from("?all=true&limit=1");
+    loop {
+        let page = w.as_person("bo", "GET", &format!("/v1/code/inbox{q}"), None).await.1;
+        let Some(row) = page.as_array().and_then(|p| p.first()) else { break };
+        seen.push(row["id"].clone());
+        q = format!("?all=true&limit=1&before={}&before_id={}", row["cursor"], row["id"].as_str().unwrap());
+    }
+    assert_eq!(seen, all.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>());
+
     // bo loses the org's repos: nothing of acme/web is shown or counted.
     w.reach.by_user.lock().unwrap().remove("usr_bo");
     assert_eq!(inbox("bo", "?all=true").await.1, json!([]));
@@ -3171,4 +3191,21 @@ async fn an_issue_names_who_opened_it_and_its_duplicate() {
     assert_eq!((dup["state"].as_str(), dup["duplicate_of"].as_i64()), (Some("closed"), Some(n)), "{dup}");
     let (_, back) = patch(json!({ "state": "open" })).await;
     assert_eq!((back["state"].as_str(), back["duplicate_of"].clone()), (Some("open"), Value::Null), "{back}");
+}
+
+/// An issue list marks the issues that wait on others still open (Linear's "blocked"), so it needn't
+/// read each issue's blockers; finishing the blocker clears it.
+#[tokio::test]
+async fn the_issue_list_marks_blocked_issues() {
+    let w = world().await;
+    let (_, first) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "Schema" }))).await;
+    let (_, second) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "Migration" }))).await;
+    let (s, v) = w.as_person("ana", "PUT", &format!("/v1/code/work/{}/blockers", second["id"].as_str().unwrap()), Some(json!({ "blocked_by": [first["number"]] }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let blocked = |list: Value, title: &str| list.as_array().unwrap().iter().find(|i| i["title"] == title).map(|i| i["blocked"].as_i64()).unwrap();
+    let list = w.as_person("ana", "GET", "/v1/code/repos/acme/web/work", None).await.1;
+    assert_eq!((blocked(list.clone(), "Migration"), blocked(list, "Schema")), (Some(1), Some(0)));
+    w.as_person("ana", "PATCH", &format!("/v1/code/work/{}", first["id"].as_str().unwrap()), Some(json!({ "state": "done" }))).await;
+    let list = w.as_person("ana", "GET", "/v1/code/repos/acme/web/work", None).await.1;
+    assert_eq!(blocked(list, "Migration"), Some(0), "a done blocker doesn't block");
 }

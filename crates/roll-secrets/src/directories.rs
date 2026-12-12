@@ -264,7 +264,7 @@ pub(crate) fn password(flavor: Flavor) -> String {
         let mut out = String::with_capacity(32);
         while out.len() < 32 {
             let mut b = [0u8; 64];
-            getrandom::fill(&mut b).expect("system randomness");
+            roll_crypto::random(&mut b);
             out.extend(b.iter().filter(|x| **x < limit).map(|x| alphabet[*x as usize % n] as char).take(32 - out.len()));
         }
         let symbol = flavor == Flavor::Openldap || out.bytes().any(|b| SYMBOLS.contains(&b));

@@ -263,7 +263,7 @@ fn password() -> String {
         let mut out = String::with_capacity(40);
         while out.len() < 40 {
             let mut b = [0u8; 64];
-            getrandom::fill(&mut b).expect("system randomness");
+            roll_crypto::random(&mut b);
             // 248 = 4 × 62: no bias toward the first letters.
             out.extend(b.iter().filter(|x| **x < 248).map(|x| ALPHABET[(*x % 62) as usize] as char).take(40 - out.len()));
         }

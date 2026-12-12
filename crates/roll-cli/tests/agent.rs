@@ -300,6 +300,7 @@ async fn up_takes_a_sandbox_token_from_the_environment() {
     assert!(!e.login.exists());
     let mut up = e
         .cmd(&["agent", "up"])
+        .env("IS_SANDBOX", "1")
         .env("ROLL_AGENT_TOKEN", &token)
         .env("ROLL_AGENT_MACHINE", &machine)
         .env("ROLL_AGENT_OWNER", "acme")
@@ -316,6 +317,24 @@ async fn up_takes_a_sandbox_token_from_the_environment() {
     // Not in the daemon's own environment either (`/proc/<pid>/environ` keeps what a process
     // started with, and the user's other processes can read it).
     assert_environ_clean(up.id(), &token);
+
+    // A checkpoint can restore the old socket with no more frames coming. Pause
+    // this daemon between relay pings and require a new hello before the next ping.
+    let connected = || {
+        while let Ok(line) = log.recv_timeout(Duration::from_secs(8)) {
+            if line.contains("connected to roll as") {
+                return;
+            }
+        }
+        panic!("no welcome from the relay");
+    };
+    connected();
+    // SAFETY: stop and resume only the child this test started.
+    unsafe { libc::kill(up.id() as i32, libc::SIGSTOP) };
+    std::thread::sleep(Duration::from_millis(3300));
+    // SAFETY: the same child as above.
+    unsafe { libc::kill(up.id() as i32, libc::SIGCONT) };
+    connected();
 
     // A terminal on the machine doesn't see the token.
     let open = json!({ "id": "t1", "command": { "type": "terminal.open", "command": "echo \"token=[$ROLL_AGENT_TOKEN] machine=[$ROLL_AGENT_MACHINE]\"; sleep 5", "cols": 80, "rows": 24 } });

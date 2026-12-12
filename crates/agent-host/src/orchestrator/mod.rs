@@ -415,6 +415,13 @@ impl Host {
     fn recover(&self) -> anyhow::Result<()> {
         let at = now();
         let mut changed = Vec::new();
+        for entity in self.store.list(EntityKind::Project)? {
+            if let Entity::Project(mut p) = entity && matches!(p.clone_status, Some(CloneStatus::Cloning { .. })) {
+                p.clone_status = Some(CloneStatus::Failed);
+                p.updated_at = at;
+                changed.push(Entity::Project(p));
+            }
+        }
         let requests: Vec<Request> =
             self.store.list(EntityKind::Request)?.into_iter().filter_map(|e| if let Entity::Request(r) = e { Some(r) } else { None }).collect();
         let pending = |run: &RunId| requests.iter().filter(|r| &r.run == run && r.status == RequestStatus::Pending).count() as u32;
@@ -549,6 +556,15 @@ impl Host {
     }
 
     pub(crate) fn project(&self, id: &ProjectId) -> Res<Project> {
+        let p = self.project_record(id)?;
+        match p.clone_status {
+            Some(CloneStatus::Cloning { .. }) => Err(Fail::Conflict("the project is still cloning".into())),
+            Some(CloneStatus::Failed) => Err(Fail::Conflict("the clone failed. Add the project again to retry".into())),
+            None => Ok(p),
+        }
+    }
+
+    fn project_record(&self, id: &ProjectId) -> Res<Project> {
         match self.store.get(EntityKind::Project, id.as_str())? {
             Some(Entity::Project(p)) => Ok(p),
             _ => Err(Fail::NotFound(format!("no project {id}"))),
@@ -641,7 +657,8 @@ impl Host {
 
     async fn execute(&self, by: &str, command: Command, grant: Option<CodeGrant>) -> Res<Reply> {
         match command {
-            Command::ProjectAdd { path, name, clone } => self.project_add(path, name, clone, grant).await,
+            Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
+            Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
             Command::ProjectRemove { project } => self.project_remove(&project).await,
             Command::ProjectUpdate { project, name, settings } => self.project_update(&project, name, settings, grant).await,
             Command::ProjectPull { project } => self.project_pull(&project, grant).await,
@@ -807,12 +824,16 @@ impl Host {
         if !path.is_absolute() {
             return Err(Fail::Invalid("the path must be absolute".into()));
         }
-        // Held across the clone too, so two adds of one directory can't race.
+        // A synchronous caller (a bot or automation) needs the checkout before its next command.
         let _guard = self.projects.lock().await;
         if let Some(repo) = &clone {
             let grant = grant
                 .filter(|g| &g.repo == repo)
                 .ok_or_else(|| Fail::Invalid(format!("cloning {}/{} needs access granted by the relay", repo.owner, repo.repo)))?;
+            if self.store.list(EntityKind::Project)?.iter().any(|e| matches!(e, Entity::Project(p)
+                if Path::new(&p.path) == path && matches!(p.clone_status, Some(CloneStatus::Cloning { .. })))) {
+                return Err(Fail::Conflict("the project is still cloning".into()));
+            }
             crate::git::clone_into(&grant, &path).await.map_err(Fail::git)?;
         }
         let path = tokio::fs::canonicalize(&path)
@@ -827,7 +848,8 @@ impl Host {
                 && p.path == path_str
             {
                 // Cloned again where a plain project already was: it is that repo now.
-                if clone.is_some() && p.repo != clone {
+                if clone.is_some() && (p.repo != clone || p.clone_status.is_some()) {
+                    p.clone_status = None;
                     p.repo = clone;
                     p.git = crate::git::info(&path).await;
                     p.logo = self.find_logo(&p.path, &p.settings.icon).await;
@@ -847,6 +869,7 @@ impl Host {
             .unwrap_or_else(|| path_str.clone());
         let logo = self.find_logo(&path_str, &ProjectIcon::Auto).await;
         let project = Project {
+            clone_status: None,
             id: ProjectId::from_suffix(&suffix()),
             name,
             path: path_str,
@@ -886,7 +909,10 @@ impl Host {
 
     async fn project_remove(&self, id: &ProjectId) -> Res<Reply> {
         let _guard = self.projects.lock().await;
-        let project = self.project(id)?;
+        let project = self.project_record(id)?;
+        if matches!(project.clone_status, Some(CloneStatus::Cloning { .. })) {
+            return Err(Fail::Conflict("the project is still cloning".into()));
+        }
         for entity in self.store.list(EntityKind::Thread)? {
             if let Entity::Thread(t) = entity
                 && t.project == project.id

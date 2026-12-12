@@ -7,7 +7,7 @@ use super::api::{admin_owner, bot_or_404, member_owner};
 use super::credential::{OwnerSettings, SETTINGS_COLS, effective_default, endpoint_name, has_pool, member_home, owner_settings};
 use super::{audit, parse_json};
 use crate::agents::automations::registry::wake_run;
-use crate::api::{Body, Q};
+use crate::api::{Body, Q, Via};
 use crate::db::now;
 use crate::model::{Owner, OwnerKind};
 use crate::{Caller, Code, Error, Result};
@@ -229,11 +229,13 @@ async fn me(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result
     }
 }
 
-/// `PUT …/bots/me`: `{home, providers}`, the member's own. `home` is one of their own machines
-/// (`null` takes the plan away); a private sandbox for it isn't built yet.
-async fn set_me(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+/// `PUT …/bots/me`: `{home, providers}`, the member's own, set in their signed-in session (never
+/// a token). `home` is one of their own machines (`null` takes the plan away); a private sandbox
+/// for it isn't built yet.
+async fn set_me(State(code): S, caller: Caller, via: Via, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
     let o = member_owner(&code, &caller, &owner)?;
     let who = person_of(&code, &caller)?;
+    code.person_decides(&caller, via, "Setting your own plan for bots", &format!("/dashboard/bots/settings?owner={}&tab=you", o.name))?;
     let not_yours = |m: String| Error::Coded(400, "not_your_home", m);
     let home = match b.get("home") {
         None | Some(Value::Null) => None,

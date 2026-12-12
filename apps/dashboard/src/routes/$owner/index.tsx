@@ -7,7 +7,7 @@ import { Portrait } from "@/components/repo/avatar";
 import { PAGE, PublicShell } from "@/components/repo/public-header";
 import { Connecting } from "@/components/loading";
 import { canonicalOn } from "@/lib/code-meta";
-import { pageHead } from "@/lib/head";
+import { CARD, pageHead } from "@/lib/head";
 import { ownerTabs, pickTab, readFilter } from "@/lib/owner-page";
 import { readPackagesFilter } from "@/lib/packages-api";
 import { canManageOwner, isOwnerMember, useOwnerOrg } from "@/lib/orgs-seam";
@@ -41,7 +41,10 @@ export const Route = createFileRoute("/$owner/")({
     const title = o.display_name && o.display_name !== o.name ? `${o.display_name} (${o.name})` : o.name;
     const description = o.bio ?? `${o.name} on roll — ${o.repos_count} repositor${o.repos_count === 1 ? "y" : "ies"}.`;
     const url = o.repos[0] ? canonicalOn(o.repos[0].web_url, match.pathname) : undefined;
-    return pageHead({ title, description, canonical: url, og: { title, description, url, type: "profile" } });
+    // Its card, on the site its repos live at (an owner with no public repo has no such site to name).
+    const src = o.repos[0] ? canonicalOn(o.repos[0].web_url, `/opengraph-image/${encodeURIComponent(o.name)}`) : undefined;
+    const image = src ? { url: src, ...CARD, alt: title } : undefined;
+    return pageHead({ title, description, canonical: url, og: { title, description, url, type: "profile", image } });
   },
   component: OwnerPage,
   pendingComponent: OwnerSkeleton,
