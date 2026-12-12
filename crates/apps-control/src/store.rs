@@ -3122,9 +3122,9 @@ impl Store {
 
     /// What a data reset does with template preview `env` of `service` ([`crate::Apps::reset_plan`]),
     /// read and decided in one write: None, it has no ephemeral one of that name; `Some(true)`, the
-    /// one a reset made that no deployment of the project's other services in `env` was made
-    /// since ([`crate::template_previews::kept_by_reset`]), kept; `Some(false)`, deleted, so its
-    /// reset's mark goes now.
+    /// one a reset made ([`crate::template_previews::RESET_MADE`]) that nothing used since (no
+    /// deployment of the project's other services in `env` was made after it: only one made since
+    /// has its new passwords), kept; `Some(false)`, deleted, so its reset's mark goes now.
     pub fn reset_plan_one(&self, service: &str, env: &str) -> Result<Option<bool>> {
         let k = format!("{}{service}/{env}", crate::template_previews::RESET_MADE);
         self.write(|c| {
@@ -7417,16 +7417,6 @@ impl Store {
 
     pub fn view(&self, service: &str, env: &str, name: &str) -> Result<Option<ViewRow>> {
         Ok(self.db.query_row("SELECT name, source, deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], view_row).optional()?)
-    }
-
-    /// Whether a deployment of one of `project`'s services that isn't a template was made in
-    /// environment `env` at or after `since` ([`crate::template_previews::kept_by_reset`]).
-    pub fn deployed_since(&self, project: &str, env: &str, since: i64) -> Result<bool> {
-        Ok(self
-            .db
-            .query_row("SELECT 1 FROM deployments d JOIN services s ON s.id = d.service WHERE s.project = ? AND s.template IS NULL AND d.env = ? AND d.created_at >= ? LIMIT 1", params![project, env, since], |r| r.get::<_, i64>(0))
-            .optional()?
-            .is_some())
     }
 
     /// The deployments of the service's views (of `env`'s only, with one): their networks go

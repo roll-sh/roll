@@ -2598,7 +2598,8 @@ impl Apps {
         let did = dep.id.clone();
         let view = self.db(move |s| s.view_of(&did)).await?.is_some();
         if view {
-            let unreached = crate::views::unreached(&resolved.linked, &resolved.sources, &vars, &own.unwrap_or_default());
+            let linked = self.view_linked(&svc.id, &resolved.linked).await?;
+            let unreached = crate::views::unreached(&linked, &resolved.sources, &vars, &own.unwrap_or_default());
             vars.retain(|(k, _)| k != crate::views::PREVIEW_KEY && !unreached.contains(k));
         }
         if run.kind != RunType::Web {

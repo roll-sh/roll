@@ -41,7 +41,7 @@ const RESET: &str = "preview_reset:";
 /// `preview_reset_made:<service>/<env>`: a template preview a data reset made again, its
 /// `created_at` the value; gone with the environment. Until a deployment of the project's other
 /// services in that environment takes its new passwords, nothing has written into it: a reset
-/// keeps it ([`kept_by_reset`]).
+/// keeps it ([`crate::store::Store::reset_plan_one`]).
 pub(crate) const RESET_MADE: &str = "preview_reset_made:";
 
 /// The audit's why for a template preview a data reset deleted.
@@ -99,18 +99,6 @@ pub(crate) fn never_backed_up(s: &crate::store::Store, svc: &ServiceRow, row: &E
     Ok((row.ephemeral && svc.template.is_some()) || (row.name.starts_with("pv-") && s.get_state(&format!("{SEEDED}{}/{}", svc.id, row.name))?.is_some()))
 }
 
-/// Whether template preview `row` is the one a data reset made and nothing used since: no
-/// deployment of another of its project's services in its environment was made after it (its
-/// passwords are new, and only a deployment made since has them). Another reset keeps it, and a
-/// seed due from that reset counts it as the one to wait on.
-pub(crate) fn kept_by_reset(s: &crate::store::Store, row: &EnvRow) -> Result<bool> {
-    if !reset_made(s, row)? {
-        return Ok(false);
-    }
-    let project = s.service(&row.service)?.project;
-    Ok(!s.deployed_since(&project, &row.name, row.created_at)?)
-}
-
 /// Whether template preview `row` is the incarnation a data reset made (or kept): a reset takes
 /// the mark off one it's about to delete before it sets the seed due, so a seed due from it never
 /// counts the one it deletes.
@@ -129,7 +117,7 @@ pub(crate) struct ResetPlan {
 
 impl Apps {
     /// Which template previews a data reset of `env` empties: each ephemeral one of its name that
-    /// `svc` links, but one [`kept_by_reset`]. Those it will delete stop counting as a reset's
+    /// `svc` links, but one a reset just made that nothing used ([`crate::store::Store::reset_plan_one`]). Those it will delete stop counting as a reset's
     /// (their mark goes) before the seed is set due.
     pub(crate) async fn reset_plan(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<ResetPlan> {
         let mut plan = ResetPlan { drop: Vec::new(), kept: Vec::new() };

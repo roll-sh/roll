@@ -21,9 +21,11 @@ pub const MAX_PER_ENV: usize = 8;
 pub const PREVIEW_KEY: &str = "ROLL_PREVIEW_KEY";
 
 /// The variables a view leaves out of what the environment has (`vars`, after its own values
-/// went over them): each a link gave that it gives no value of its own (`own`), and any other that
-/// names a link's relay (`roll-link-<port>:`) but roll's own. Fail closed: what's left out makes
-/// no relay on its network, so nothing of the preview's own data is reached through it.
+/// went over them): each a link gave that it gives no value of its own (`own`; `linked`: what
+/// resolved as a link's, and every name the service's links give, which roll previews writes into
+/// a preview's environment as its own variables), and any other that names a link's relay
+/// (`roll-link-<port>:`) but roll's own. Fail closed: what's left out makes no relay on its
+/// network, so nothing of the preview's own data is reached through it.
 pub(crate) fn unreached(linked: &BTreeSet<String>, sources: &HashMap<String, &'static str>, vars: &[(String, String)], own: &BTreeMap<String, String>) -> BTreeSet<String> {
     vars.iter()
         .filter(|(k, v)| !own.contains_key(k) && (linked.contains(k) || (sources.get(k) != Some(&"roll") && !crate::runtime::links::ports(&[(k.clone(), v.clone())]).is_empty())))
@@ -43,6 +45,14 @@ fn check(env: &str, name: &str) -> Result<()> {
 }
 
 impl Apps {
+    /// The names a view of `service` treats as a link's ([`unreached`]): what resolved as one, and
+    /// every variable its links give.
+    pub(crate) async fn view_linked(self: &Arc<Self>, service: &str, resolved: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut linked = resolved.clone();
+        linked.extend(self.links(service).await?.into_iter().flat_map(|l| l.vars));
+        Ok(linked)
+    }
+
     /// `PUT …/environments/{env}/views/{name}` `{deployment, variables}`: the view, made (true)
     /// or already there with the same body (false). The same name with another body is a 409.
     pub async fn put_view(self: &Arc<Self>, service: &str, env: &str, name: &str, body: Value, actor: Option<String>) -> Result<(Value, bool)> {
@@ -139,7 +149,8 @@ impl Apps {
         let listed = self.listed_vars(&svc, &envr, &row.deployment).await?;
         let dep = row.deployment.clone();
         let own = self.db(move |s| s.deploy_overrides(&dep)).await?.unwrap_or_default();
-        let unreached: Vec<String> = unreached(&listed.linked, &listed.sources, &listed.vars, &own).into_iter().collect();
+        let linked = self.view_linked(service, &listed.linked).await?;
+        let unreached: Vec<String> = unreached(&linked, &listed.sources, &listed.vars, &own).into_iter().collect();
         let mut v = json!({ "name": row.name, "deployment": row.source, "status": status, "url": d.url, "unreached": unreached });
         if status == "failed" {
             v["error"] = json!(d.error.clone().unwrap_or_else(|| format!("its deployment is {}", d.status.as_str())));
