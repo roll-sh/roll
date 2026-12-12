@@ -481,20 +481,29 @@ impl roll_previews::ports::Apps for RollApps {
         *self.has_views.get_or_init(|| views)
     }
 
-    /// roll apps' `PUT …/views/{name}` of the `pv-` environment's active deployment, with the
-    /// copies' variables over the environment's own ([`copy_variables`]: every link to a branched
-    /// parent read, or nothing is asked: a link left as the environment has it would be the
-    /// preview's own branch).
-    async fn view(&self, preview: &str, service: &str, name: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
+    /// The `pv-` environment's active deployment, which a view is made of.
+    async fn active_deployment(&self, preview: &str, service: &str) -> anyhow::Result<Option<String>> {
+        let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
+        Ok(s(&self.api.get(&Self::env_path(&id, &env)).await?["active"]["id"]))
+    }
+
+    /// roll apps' `PUT …/views/{name}` of `deployment` (the `pv-` environment's, read once a
+    /// view), with the copies' variables over the environment's own ([`copy_variables`]: every
+    /// link to a branched parent read, or nothing is asked: a link left as the environment has it
+    /// would be the preview's own branch). Its 409 (one of that name of another deployment) is
+    /// [`roll_previews::ports::ViewTaken`].
+    async fn view(&self, preview: &str, service: &str, name: &str, deployment: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
         let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
         let path = Self::env_path(&id, &env);
-        let deployment = s(&self.api.get(&path).await?["active"]["id"]).ok_or_else(|| anyhow::anyhow!("{service} has no live deployment in its preview"))?;
         let links = self.api.get(&format!("/v1/apps/services/{}/links", seg(&id))).await?;
         let names = self.api.get(&format!("{path}/variables")).await?;
         let has: std::collections::HashSet<&str> = names["vars"].as_array().into_iter().flatten().filter_map(|v| v["name"].as_str()).collect();
         let set = copy_variables(plain, branches, &links, |k| has.contains(k));
         anyhow::ensure!(!set.is_empty(), "its environment has none of the copies' variables");
-        let v = self.api.call(Method::PUT, &format!("{path}/views/{}", seg(name)), Some(json!({ "deployment": deployment, "variables": set }))).await?;
+        let v = match self.api.call(Method::PUT, &format!("{path}/views/{}", seg(name)), Some(json!({ "deployment": deployment, "variables": set }))).await {
+            Err(e) if status_of(&e) == Some(StatusCode::CONFLICT) => return Err(roll_previews::ports::ViewTaken(name.to_string()).into()),
+            v => v?,
+        };
         Ok(Some(match v["status"].as_str() {
             Some("ready") => roll_previews::ports::ViewStatus::Ready(v["unreached"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).take(40).collect()),
             Some("failed") => roll_previews::ports::ViewStatus::Failed(s(&v["error"]).unwrap_or_else(|| "no reason given".into())),
@@ -1198,8 +1207,12 @@ impl roll_previews::ports::Apps for Services {
         self.shots.is_some() && self.apps.views().await
     }
 
-    async fn view(&self, preview: &str, service: &str, name: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
-        self.apps.view(preview, service, name, plain, branches).await
+    async fn active_deployment(&self, preview: &str, service: &str) -> anyhow::Result<Option<String>> {
+        self.apps.active_deployment(preview, service).await
+    }
+
+    async fn view(&self, preview: &str, service: &str, name: &str, deployment: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
+        self.apps.view(preview, service, name, deployment, plain, branches).await
     }
 
     async fn delete_view(&self, preview: &str, service: &str, name: &str) -> anyhow::Result<()> {
