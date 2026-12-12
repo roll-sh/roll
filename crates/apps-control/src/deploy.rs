@@ -783,6 +783,9 @@ impl Apps {
             let sid = svc.id.clone();
             let Ok(pruned) = self.db(move |s| s.prune_deployments(&sid, keep, day_ago)).await else { continue };
             for p in pruned {
+                if p.view {
+                    self.drop_view_networks(&[p.id.clone()]).await;
+                }
                 // Its row keeps the key until the object is gone (a failed delete is tried again).
                 if let Some(k) = &p.source
                     && self.delete_upload(k).await
@@ -2571,8 +2574,9 @@ impl Apps {
             }
         }
         // A named view (a flows run on copies of a preview's data) is shut in whatever the
-        // environment's egress: `roll` with no host listed, and no preview key to call the
-        // preview's own services with, so what it writes stays in its copies.
+        // environment's egress: `roll` with no host listed, on a network of its own, and no
+        // preview key to call the preview's own services with, so what it writes stays in its
+        // copies.
         let did = dep.id.clone();
         let view = self.db(move |s| s.view_of(&did)).await?.is_some();
         if view {
@@ -2600,7 +2604,15 @@ impl Apps {
         if closed && !self.deps.runtime.closes_egress() {
             return Err(Error::Conflict("its egress is \"roll\", and this node's runtime can't close an environment's network".into()));
         }
-        let network = if closed { closed_network_name(&svc.project, &env.name) } else { network_name(&svc.project, &env.name) };
+        // A view on a network of its own: none of the preview's services is there to call, and
+        // it answers to none of their names.
+        let network = if view {
+            crate::view_network_name(&dep.id)
+        } else if closed {
+            closed_network_name(&svc.project, &env.name)
+        } else {
+            network_name(&svc.project, &env.name)
+        };
         self.deps.runtime.ensure_network(&network, &svc.id, closed).await.map_err(|e| Error::Internal(e.to_string()))?;
         let mut intercept_hosts = Vec::new();
         if closed && !view && !env.egress.hosts.is_empty() {
@@ -2704,7 +2716,9 @@ impl Apps {
             memory_mb: run.memory_mb,
             network: Some(network),
             closed,
-            aliases: vec![svc.name.clone(), format!("{}.{}.internal", svc.name, env.name)],
+            // A view takes none of the service's names: it's reached only through
+            // `Apps::reachable_view` (its own container) and its own URL.
+            aliases: if view { Vec::new() } else { vec![svc.name.clone(), format!("{}.{}.internal", svc.name, env.name)] },
             volume: run.volume.as_ref().map(|v| (volume_name(&svc.id, &env.name), v.mount.clone())),
             // A web service that scales to zero sleeps after `sleep_after`: an instance idle well
             // past that (its node gone) may end itself.

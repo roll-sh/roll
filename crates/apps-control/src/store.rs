@@ -1576,6 +1576,8 @@ pub struct Pruned {
     pub image: Option<String>,
     /// Its kept source (a folder upload's bundle), to delete with it.
     pub source: Option<String>,
+    /// A named view's (its network goes with it).
+    pub view: bool,
 }
 
 const DEPLOY_COLS: &str = "id, service, env, status, cause, revision, message, image, plan, rollback_of, error, created_at, started_at, finished_at, ready_ms, run, vars_hash, actor, pruned_at, error_detail, image_bytes, pinned_at";
@@ -4264,9 +4266,9 @@ impl Store {
                     c.execute("DELETE FROM deploy_overrides WHERE deployment = ?", [&id])?;
                     // A named view no one asked for in a day (its caller crashed before it
                     // deleted it) goes with its record.
-                    c.execute("DELETE FROM env_views WHERE deployment = ?", [&id])?;
+                    let view = c.execute("DELETE FROM env_views WHERE deployment = ?", [&id])? > 0;
                     let source = c.query_row("SELECT source_key FROM deployments WHERE id = ?", [&id], |r| r.get::<_, Option<String>>(0))?;
-                    out.push(Pruned { id, image, source });
+                    out.push(Pruned { id, image, source, view });
                     continue;
                 }
                 let removed = status == "removed";
@@ -4286,7 +4288,7 @@ impl Store {
                 // History keeps its counts; its findings went with its image.
                 c.execute("UPDATE deploy_scans SET items = '[]', sbom = NULL WHERE deployment = ?", [&id])?;
                 let source = c.query_row("SELECT source_key FROM deployments WHERE id = ?", [&id], |r| r.get::<_, Option<String>>(0))?;
-                out.push(Pruned { id, image, source });
+                out.push(Pruned { id, image, source, view: false });
             }
             for p in &mut out {
                 if let Some(img) = &p.image
@@ -7332,6 +7334,15 @@ impl Store {
 
     pub fn view(&self, service: &str, env: &str, name: &str) -> Result<Option<ViewRow>> {
         Ok(self.db.query_row("SELECT name, source, deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], view_row).optional()?)
+    }
+
+    /// The deployments of the service's views (of `env`'s only, with one): their networks go
+    /// with them ([`crate::view_network_name`]).
+    pub fn view_deployments(&self, service: &str, env: Option<&str>) -> Result<Vec<String>> {
+        Ok(match env {
+            Some(e) => self.db.query("SELECT deployment FROM env_views WHERE service = ? AND env = ?", [service, e], |r| r.get(0))?,
+            None => self.db.query("SELECT deployment FROM env_views WHERE service = ?", [service], |r| r.get(0))?,
+        })
     }
 
     /// The view whose deployment `deployment` is, if it's one's.

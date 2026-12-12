@@ -3853,11 +3853,18 @@ asks for a view of each copy (`PUT …/environments/{pv-…}/views/{name}`, docs
 they were, with the environment's variables that point at the data given the copy's values.
 Nothing is built.
 
-- **Shut in.** A view runs on the environment's closed network with no host listed, whatever the
-  environment's own `egress`: roll's databases (the copies) through its links' relays, nothing
-  outside roll. It keeps the environment's `untrusted` and never gets `ROLL_PREVIEW_KEY`, so it
-  can't call the preview's other services into writing their data. A runtime that can't close a
-  network (Fargate) refuses one.
+- **Shut in.** A view runs on a closed network of its own (`roll-apps-view-<deployment>`, made with
+  it and removed with it), whatever the environment's own `egress`: roll's databases (the copies)
+  through its links' relays, and nothing else, outside roll or in the preview. It answers to none
+  of the service's names (`web`, `web.<env>.internal`), so no live service of the preview reaches
+  it by them, and none of the preview's services is reachable from it. It keeps the environment's
+  `untrusted` and never gets `ROLL_PREVIEW_KEY`. A runtime that can't close a network (Fargate)
+  refuses one. What a crashed process left goes with the runtime's sweep of networks nothing is
+  on, at its next start.
+- **One service.** A flows run on copies covers one service: its calls to the preview's other
+  services get no answer (they aren't on its network, and their data isn't on the copy). roll
+  previews runs a flow that needs them on the preview's own data (docs/previews.md, "What the run
+  on the copy reaches"), as roll's own runtime does.
 - **Never live.** It's a no-traffic deployment of its own: reached at its own URL and by roll
   previews' browser on the service's holder (`Apps::reachable_view`, the screenshot run's `view`),
   never by the environment's hosts. `Store::switch_active` never sees it; no one is told to put it
