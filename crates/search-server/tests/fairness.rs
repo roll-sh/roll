@@ -312,6 +312,8 @@ async fn writes_waiting_on_endpoints_hold_no_slot_on(max_running: usize) {
 /// A client that goes away while its write waits on its endpoint: the node drops the write (its
 /// call to the endpoint closes unanswered), nothing it held or queued for stays held (the node's
 /// running and write slots, its cluster's write pool), and the tenant's next write goes through.
+/// The write is a single document: a `_bulk` runs on its worker taken out of the reactor
+/// (`block_in_place`), where its connection isn't polled, so it runs to its end whoever waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_dropped_while_it_waits_gives_everything_back() {
     let cfg = NodeConfig {
@@ -330,20 +332,20 @@ async fn a_write_dropped_while_it_waits_gives_everything_back() {
     let r = send(t.addr, "PUT", "/docs", &[("Authorization", &a1), json], br#"{"mappings":{"properties":{"body":{"type":"semantic_text","inference_id":"emb"}}}}"#).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let (a, addr) = (a1.clone(), t.addr);
-    let gone = tokio::spawn(async move { send(addr, "POST", "/docs/_bulk", &[("Authorization", &a), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"its client goes away\"}\n").await });
+    let gone = tokio::spawn(async move { send(addr, "POST", "/docs/_doc", &[("Authorization", &a), ("Content-Type", "application/json")], br#"{"body":"its client goes away"}"#).await });
     let deadline = Instant::now() + Duration::from_secs(10);
     while held.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(held.load(Ordering::SeqCst), 1, "the bulk reached its endpoint");
+    assert_eq!(held.load(Ordering::SeqCst), 1, "the write reached its endpoint");
     gone.abort();
     let _ = gone.await;
-    // The server dropped the bulk with its client: its call to the endpoint closed, unanswered.
+    // The server dropped the write with its client: its call to the endpoint closed, unanswered.
     let deadline = Instant::now() + Duration::from_secs(10);
     while closed.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(closed.load(Ordering::SeqCst), 1, "the bulk's server side outlived its client: its endpoint call never closed");
+    assert_eq!(closed.load(Ordering::SeqCst), 1, "the write's server side outlived its client: its endpoint call never closed");
     release.send(true).unwrap();
     let (writes, running) = (t.node.write_scheduler().unwrap().clone(), t.node.scheduler().unwrap().clone());
     // Wait for the node's slots and its cluster's write pool to come back (the dropped request's
