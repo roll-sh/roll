@@ -2323,11 +2323,13 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
 /// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
 /// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
 /// many values were moved onto the current one so far. `views: true`: what this roll apps can do,
-/// for a client that checks before it asks (roll previews' flows).
+/// for a client that checks before it asks (roll previews' flows). `template_previews`: how many
+/// preview databases are open and this node's cap on them (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`).
 async fn health(State(apps): S) -> R {
     let r = apps.db(|s| s.resealed()).await?;
     let resealed = if r.all { json!("all") } else { json!(r.resealed) };
-    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true }))
+    let template_previews = apps.template_previews_health().await?;
+    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true, "template_previews": template_previews }))
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's

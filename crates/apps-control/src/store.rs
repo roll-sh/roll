@@ -1401,12 +1401,17 @@ pub struct ServiceRow {
 }
 
 const TEMPLATE_PREVIEWS_OPEN: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.project = ? AND s.template IS NOT NULL AND s.deleted_at IS NULL AND e.ephemeral <> 0";
+/// The deployment's: every project's ([`AppsConfig::template_previews_node`](crate::AppsConfig)).
+const TEMPLATE_PREVIEWS_OPEN_ALL: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.template IS NOT NULL AND s.deleted_at IS NULL AND e.ephemeral <> 0";
 
 /// A template preview's cap, checked in the write that makes it ([`Store::put_environment_capped`]).
 pub struct PreviewCap {
     pub project: String,
     /// 0: none runs, so none is counted or refused (each is a plain environment).
     pub cap: usize,
+    /// The deployment's cap on this node (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`), every project's
+    /// counted; 0 refuses every new one (when `cap` lets any run).
+    pub node: usize,
     /// Made for the previews that link it: marked so the pass deletes it once none does.
     pub mark: bool,
 }
@@ -3084,9 +3089,15 @@ impl Store {
         Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN, [project], |r| r.get::<_, i64>(0))? as usize)
     }
 
+    /// The template previews open in every project.
+    pub fn template_previews_open_all(&self) -> Result<usize> {
+        Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize)
+    }
+
     /// [`Store::put_environment`]; with `cap`, a new one is a template preview: counted against
-    /// the project's cap in the same write (refused past it), and marked made for the previews
-    /// that link it when `cap.mark` ([`crate::template_previews::MADE`], its `created_at`).
+    /// the project's cap and the node's (every project's) in the same write (refused past
+    /// either), and marked made for the previews that link it when `cap.mark`
+    /// ([`crate::template_previews::MADE`], its `created_at`).
     #[allow(clippy::too_many_arguments)]
     pub fn put_environment_capped(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>, cap: Option<&PreviewCap>) -> Result<EnvRow> {
         let now = self.now()?;
@@ -3095,9 +3106,15 @@ impl Store {
             if existing.is_none()
                 && let Some(cap) = cap
             {
-                let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
-                if cap.cap > 0 && open >= cap.cap {
-                    return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
+                if cap.cap > 0 {
+                    let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
+                    if open >= cap.cap {
+                        return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
+                    }
+                    let all = c.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize;
+                    if all >= cap.node {
+                        return Err(crate::template_previews::node_cap_refusal(all, cap.node));
+                    }
                 }
                 if cap.mark {
                     c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [format!("{}{service}/{env}", crate::template_previews::MADE), now.to_string()])?;

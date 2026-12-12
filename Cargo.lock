@@ -2147,6 +2147,7 @@ dependencies = [
  "comrak",
  "croner",
  "diffy",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",
@@ -2172,6 +2173,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2183,6 +2185,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
