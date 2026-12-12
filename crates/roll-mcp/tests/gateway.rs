@@ -1797,7 +1797,11 @@ async fn an_upstream_that_needs_more_scope_waits_for_its_person_to_approve_more(
     assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), hers["wanted_scopes"].as_str()), (Some("step_up"), Some("issues"), Some("issues write")), "{hers}");
     assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice", "what she approved still works");
     assert_eq!(d.http(&alice, Method::POST, &create, Some(json!({}))).await.1["code"], "step_up");
-    assert_eq!((idp.lock().unwrap().refreshes, idp.lock().unwrap().issued), (0, 1), "nothing asked of the authorization server on its own");
+    let asked = {
+        let idp = idp.lock().unwrap();
+        (idp.refreshes, idp.issued)
+    };
+    assert_eq!(asked, (0, 1), "nothing asked of the authorization server on its own");
 
     // She connects again in her browser: roll asks for the union, and the call goes through.
     idp.lock().unwrap().expect_scope = Some("issues write".into());

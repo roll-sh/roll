@@ -1653,11 +1653,11 @@ impl Access {
     /// `None` when there's no connection that's still usable, or the union is too many to ask for.
     pub fn step_up(&self, upstream: &str, user: &str, asked: &str, base: Option<&str>) -> Result<Option<(String, bool)>> {
         self.store.db.write(|c| {
-            let row: Option<(String, Option<String>, Option<String>, Option<String>)> = c
-                .query_row("SELECT state, scopes, wanted_scopes, sealed FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?", params![upstream, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            let row: Option<(String, Option<String>, Option<String>, i64)> = c
+                .query_row("SELECT state, scopes, wanted_scopes, CASE WHEN sealed IS NULL THEN 0 ELSE 1 END FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?", params![upstream, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?;
-            let Some((state, scopes, wanted, Some(_))) = row else { return Ok(None) };
-            if !matches!(state.as_str(), "connected" | "step_up") {
+            let Some((state, scopes, wanted, sealed)) = row else { return Ok(None) };
+            if sealed != 1 || !matches!(state.as_str(), "connected" | "step_up") {
                 return Ok(None);
             }
             let Some(union) = scope_union(wanted.as_deref().or(scopes.as_deref()).or(base), asked) else { return Ok(None) };

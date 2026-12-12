@@ -2487,6 +2487,8 @@ impl Gateway {
             return match p.answer.as_mut() {
                 // Its 429 is about roll's requests, whatever body came with it.
                 _ if p.status == 429 => Err(Failure::Busy(p.retry_after)),
+                // Its token doesn't reach far enough (RFC 6750), whatever body came with it.
+                _ if p.scope.is_some() => Err(Failure::Scope(p.scope.take().unwrap_or_default())),
                 // A page to open first: asked in the stream, as 2025-11-25's error, or as
                 // 2026-07-28's input request.
                 Some(a) if a["method"] == "elicitation/create" => Err(elicitations(std::iter::once(&a["params"])).map_or_else(Failure::Asks, Failure::Elicit)),
@@ -2499,7 +2501,6 @@ impl Gateway {
                 Some(a) if (200..300).contains(&p.status) && a["result"].is_object() => Ok(a["result"].take()),
                 Some(a) if a["error"].is_object() => Err(Failure::Rpc { code: a["error"]["code"].as_i64().unwrap_or(0), message: clip(a["error"]["message"].as_str().unwrap_or(""), 2000) }),
                 _ if p.status == 401 => Err(Failure::Refused),
-                _ if p.scope.is_some() => Err(Failure::Scope(p.scope.take().unwrap_or_default())),
                 _ if p.status == 403 => Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into())),
                 _ => Err(Failure::Unreachable(format!("it answered HTTP {} without a JSON-RPC answer", p.status))),
             };
