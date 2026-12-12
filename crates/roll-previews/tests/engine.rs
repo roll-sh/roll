@@ -4101,8 +4101,11 @@ async fn a_deploy_while_a_flows_view_starts_never_runs_its_flows_on_the_previews
     let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert!(run.on_copy && run.own_data.is_none(), "{run:?}");
     assert_eq!(*found.lock(), vec![vec!["seed".to_string()]], "it ran in the view, on the copy");
-    // roll apps has the view of another deployment: the run fails and is tried again.
+    // roll apps has the view of another deployment: the run (a new flow's, so the flows run
+    // again) fails and is tried again.
     e.apps.views_taken.store(true, Ordering::SeqCst);
+    let session = keep_checkout_session(&e, &id);
+    e.engine.make_flow(&e.project, &id, "checkout-again", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
     e.code.edit("chg_dv", |c| c.head = "cs_dv3".into());
     let said = || e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect::<Vec<String>>();
     passes_until(&e, "the view refused", || said().iter().any(|m| m.contains("of another deployment"))).await;
