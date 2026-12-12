@@ -5,9 +5,9 @@
 //!
 //! Nothing goes on a command line: the server's password is the instance's own environment's
 //! (`MYSQL_PWD="$MYSQL_ROOT_PASSWORD"`, mongosh signing in from `process.env`), and the query is
-//! in the exec's environment (a 0600 env file, [`crate::runtime::Runtime::exec_output_env`]),
-//! base64 so it's one line, and reaches the client on its stdin (MySQL) or in its script's
-//! environment (mongosh). Reads only: MySQL takes one statement that reads, in a session that is
+//! in the exec's environment (a 0600 env file, [`crate::runtime::Runtime::exec_output_env`]), on
+//! one line, and reaches the client on its stdin (MySQL's, through the shell's own `printf`) or
+//! in its script's environment (mongosh's). Reads only: MySQL takes one statement that reads, in a session that is
 //! `READ ONLY`; MongoDB a `find` or an `aggregate` with no `$out` or `$merge`. An answer holds
 //! at most [`MAX_ROWS`] rows and [`MAX_BYTES`] of the client's output, and says what was cut; the
 //! output is cut in the instance (`head -c`), so a big table stops streaming there, and parsed
@@ -15,7 +15,6 @@
 
 use crate::template::Template;
 use crate::{Apps, Error, Result};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -28,8 +27,8 @@ pub const DEFAULT_ROWS: usize = 100;
 pub const MAX_BYTES: usize = 1 << 20;
 /// A query is stopped (killed in the instance) after this.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
-/// The longest query taken.
-pub const MAX_QUERY: usize = 64 << 10;
+/// The longest query taken (escaped, it stays under Linux's 128 KiB for one variable).
+pub const MAX_QUERY: usize = 16 << 10;
 /// The most tables (collections, queues) listed.
 pub const MAX_TABLES: usize = 1000;
 
@@ -91,7 +90,7 @@ pub struct Table {
 const MYSQL: &str = concat!(
     "r() { MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
     "--init-command='SET SESSION TRANSACTION READ ONLY' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
-    "{ printf '%s' \"$ROLL_QUERY\" | base64 -d | r; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
+    "{ printf '%b' \"$ROLL_QUERY\" | r; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
 );
 
 /// mongosh as root, signed in from its script (the instance's own `MONGO_INITDB_ROOT_*`), the
@@ -100,7 +99,7 @@ const MONGO_QUERY: &str = concat!(
     "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
 db.getSiblingDB(\"admin\").auth(e.MONGO_INITDB_ROOT_USERNAME, e.MONGO_INITDB_ROOT_PASSWORD);
-const q = EJSON.parse(Buffer.from(e.ROLL_QUERY, \"base64\").toString(\"utf8\"));
+const q = EJSON.parse(e.ROLL_QUERY);
 const n = Number(e.ROLL_LIMIT) + 1;
 const d = db.getSiblingDB(q.database || e.MONGO_INITDB_DATABASE || \"app\");
 let c;
@@ -152,7 +151,7 @@ impl Apps {
         let t = self.template_of(service).await?;
         let target = self.data_target(service, env).await?;
         let (command, query) = match t {
-            Template::Mysql => (MYSQL, MYSQL_TABLES.to_string()),
+            Template::Mysql => (MYSQL, one_line(MYSQL_TABLES)),
             Template::Mongodb => (MONGO_TABLES, String::new()),
             Template::Rabbitmq => (RABBITMQ_TABLES, String::new()),
         };
@@ -206,7 +205,7 @@ impl Apps {
         let t = self.template_of(service).await?;
         // Checked before anything wakes.
         let query = match t {
-            Template::Mysql => mysql_statement(&ask.query)?,
+            Template::Mysql => one_line(&mysql_statement(&ask.query)?),
             Template::Mongodb => mongo_query(&ask.query)?,
             Template::Rabbitmq => return Err(Error::BadRequest("RabbitMQ holds messages, not rows: …/template/tables lists its queues, and `roll apps proxy` reaches its management UI".into())),
         };
@@ -243,13 +242,12 @@ impl Apps {
         self.shell_target(service, env, None).await
     }
 
-    /// `command` in `instance` with the query (base64) and the limits in its environment, killed
-    /// at [`TIMEOUT`]. The client's own error (the query's: a syntax error, a write refused) is a
-    /// 400 with its words.
+    /// `command` in `instance` with the query (one line) and the limits in its environment,
+    /// killed at [`TIMEOUT`]. The client's own error (the query's: a syntax error, a
+    /// write refused) is a 400 with its words.
     async fn run_data(self: &Arc<Self>, instance: &str, command: &str, query: &str, limit: usize) -> Result<Ran> {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(query);
         let (limit, max) = (limit.to_string(), (MAX_BYTES + 1).to_string());
-        let env = [("ROLL_QUERY", encoded.as_str()), ("ROLL_LIMIT", limit.as_str()), ("ROLL_MAX", max.as_str())];
+        let env = [("ROLL_QUERY", query), ("ROLL_LIMIT", limit.as_str()), ("ROLL_MAX", max.as_str())];
         let o = self.deps.runtime.exec_output_env(instance, command, &env, TIMEOUT, MAX_BYTES + 1).await.map_err(|e| Error::Conflict(format!("the query didn't run: {e:#}")))?;
         let Some(code) = o.code else {
             return Err(Error::Conflict(format!("the query ran past {} s and was stopped", TIMEOUT.as_secs())));
@@ -266,6 +264,13 @@ impl Apps {
         out.truncate(MAX_BYTES);
         Ok(Ran { out, over })
     }
+}
+
+/// `q` as `printf '%b'` gives it back, on one line: `\`, a line feed and a carriage return as
+/// octal escapes (`\0134`, `\012`, `\015`), which bash's and dash's `printf` both take. (MongoDB's
+/// compact JSON has none of the last two, and its script reads it as it is.)
+fn one_line(q: &str) -> String {
+    q.replace('\\', "\\0134").replace('\n', "\\012").replace('\r', "\\015")
 }
 
 /// Its whole lines (a line cut at [`MAX_BYTES`] left out).

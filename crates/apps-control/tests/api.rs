@@ -3193,7 +3193,6 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
 /// a write refused before anything runs; rows cut at the limit, and the answer says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit() {
-    use base64::Engine;
     let w = world().await;
     let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
     assert_eq!(st, StatusCode::CREATED, "{db}");
@@ -3224,8 +3223,8 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert_eq!(st, StatusCode::OK, "{q}");
     assert_eq!((&q["columns"], &q["rows"], &q["cut"]), (&json!(["id", "note"]), &json!([["1", null], ["2", "NULL"]]), &json!("rows")), "{q}");
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
-    let sent = env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| base64::engine::general_purpose::STANDARD.decode(v).unwrap()).unwrap();
-    assert_eq!(String::from_utf8(sent).unwrap(), "SELECT * FROM users WHERE note <> 'hunter2'\n");
+    let sent = env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone());
+    assert_eq!(sent.as_deref(), Some("SELECT * FROM users WHERE note <> 'hunter2'\\012"), "on one line, for printf '%b'");
     assert!(command.contains("READ ONLY") && !command.contains("hunter2"), "{command}");
     // A write never reaches the server.
     let before = w.fake.commands_env.lock().len();
