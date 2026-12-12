@@ -87,7 +87,7 @@ impl Binder<'_, '_> {
             && self.cat.policies.values().any(|p| {
                 p.table == t.oid
                     && p.qual.iter().chain(p.with_check.iter()).any(|q| {
-                        ast::parse_expr(q).is_ok_and(|n| super::mentions_sys_column(&n))
+                        ast::parse_expr(q).is_ok_and(|n| super::mentions_sys_column(&n, Some(q.len())))
                     })
             })
     }

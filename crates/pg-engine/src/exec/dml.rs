@@ -5083,16 +5083,9 @@ impl InsertNode {
                 let existing_t = l.map_or_else(|| existing.clone(), |l| from_leaf(l, &existing));
                 let mut combined = existing_t.clone();
                 combined.extend(excluded);
-                if let Some(f) = filter
-                    && !eval_bool(f, &combined, ctx)?
-                {
-                    return Ok(None);
-                }
-                check_rls(rls_existing, &existing_t, ctx)?;
-                let mut new_t = existing_t.clone();
-                let mut old_t = existing_t;
-                // RETURNING old's system columns: the version this replaces.
-                if self.plan.sys {
+                // The existing row's system columns: after EXCLUDED's columns for the action's
+                // expressions, and RETURNING old's below (the version this replaces).
+                let sys = if self.plan.sys {
                     let xid = ctx.txn.borrow_mut().cur_xid();
                     let mut sys = super::scan::sys_values(
                         &c.existing,
@@ -5103,6 +5096,20 @@ impl InsertNode {
                     if let Some((b, o)) = super::scan::stored_tid(&bytes) {
                         sys[0] = Value::Tid(b, o);
                     }
+                    combined.extend(sys.iter().cloned());
+                    Some(sys)
+                } else {
+                    None
+                };
+                if let Some(f) = filter
+                    && !eval_bool(f, &combined, ctx)?
+                {
+                    return Ok(None);
+                }
+                check_rls(rls_existing, &existing_t, ctx)?;
+                let mut new_t = existing_t.clone();
+                let mut old_t = existing_t;
+                if let Some(sys) = sys {
                     old_t.extend(sys);
                 }
                 assign(&mut new_t, sets, &combined, ctx)?;
