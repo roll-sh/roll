@@ -3056,6 +3056,33 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     }
     assert_eq!(seen, all.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>());
 
+    // Muted (GitHub's Unsubscribe): a reply no longer brings the pull request back, a mention does.
+    let mute = format!("/v1/code/changes/{change}/mute");
+    assert_eq!(w.as_person("bo", "PUT", &mute, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.as_person("bo", "GET", &mute, None).await.1["muted"], true);
+    let row_of = |list: &Value| list.as_array().unwrap().iter().find(|r| r["subject"]["id"] == change.as_str()).cloned();
+    let was = row_of(&inbox("bo", "?all=true").await.1).unwrap();
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [was["id"]] }))).await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "one more thing" }))).await;
+    assert!(row_of(&inbox("bo", "").await.1).is_none(), "muted: a reply doesn't bring it back");
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@bo this one's yours" }))).await;
+    let back = row_of(&inbox("bo", "").await.1).unwrap();
+    assert_eq!((back["reason"].as_str(), back["muted"].as_bool()), (Some("mention"), Some(true)), "{back}");
+    assert_eq!(w.as_person("bo", "DELETE", &mute, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.as_person("bo", "GET", &mute, None).await.1["muted"], false);
+
+    // Filters: by reason, unread, and one repo; an unknown reason is the caller's mistake.
+    let only = |q: &'static str| {
+        let w = &w;
+        async move { w.as_person("bo", "GET", &format!("/v1/code/inbox{q}"), None).await.1 }
+    };
+    let reasons = |v: &Value| v.as_array().unwrap().iter().map(|r| r["reason"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(reasons(&only("?all=true&reason=assigned").await).iter().all(|r| r == "assigned"));
+    assert!(!reasons(&only("?all=true&reason=mention,assigned").await).is_empty());
+    assert!(only("?unread=true").await.as_array().unwrap().iter().all(|r| r["read"] == false));
+    assert_eq!(only("?all=true&repo=acme/web").await, only("?all=true").await);
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox?reason=bogus", None).await.0, StatusCode::BAD_REQUEST);
+
     // bo loses the org's repos: nothing of acme/web is shown or counted.
     w.reach.by_user.lock().unwrap().remove("usr_bo");
     assert_eq!(inbox("bo", "?all=true").await.1, json!([]));

@@ -1140,7 +1140,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         let jwt = apps.visitor_jwt(service, env, &format!("{}://{host}", apps.cfg.scheme), &user, &who).await;
         if user.starts_with("usr_") {
             req.extensions_mut().insert(TeamVisit(format!("person:{user}")));
-            req.extensions_mut().insert(RollPerson);
+            req.extensions_mut().insert(RollPerson(user.clone()));
         }
         req.extensions_mut().insert(VisitorIs(who, jwt));
         return None;
@@ -1500,9 +1500,10 @@ struct ShareGuest {
 struct VisitorIs(String, Option<String>);
 
 /// A roll person let in by signing in to roll (`access.signed_in`; a `usr_…` visitor, never a
-/// provider's): on a preview's environment, one of its team, who gets roll previews' button.
+/// provider's): on a preview's environment, one of its team, who gets roll previews' button, and
+/// whose sessions previews may keep without a note ([`crate::feedback::session`]). Their user id.
 #[derive(Clone)]
-struct RollPerson;
+struct RollPerson(String);
 
 /// A preview's team visitor as its gate let them in, not as a cookie's name says: through the
 /// access link (its cookie checked) or a roll person's session. Who sends a note's session
@@ -2350,11 +2351,26 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     if env.starts_with("pv-") && req.uri().path() == crate::feedback::RECORDING {
         return crate::feedback::recording(apps.feedback_notes(), service, env, recorder.as_deref(), req).await;
     }
+    // A session kept without a note: a roll person's only (previews' proxy keeps a live team
+    // session's, never a link visitor's or a guest's), never the app's to answer, a 404 for anyone
+    // else.
+    let person = match (&recorder, req.extensions().get::<RollPerson>()) {
+        (Some(visit), Some(RollPerson(user))) => Some((user.clone(), visit.clone())),
+        _ => None,
+    };
+    if env.starts_with("pv-") && req.uri().path() == crate::feedback::SESSION {
+        return crate::feedback::session(apps.feedback_notes(), service, env, person.as_ref().map(|(u, v)| (u.as_str(), v.as_str())), req).await;
+    }
     if let Some(t) = &target
         && req.uri().path() == crate::feedback::PATH
     {
-        let record = recorder.is_some() && apps.feedback_notes().is_some_and(|n| n.keeps_recordings());
-        return crate::feedback::script(t, guest.is_some(), record);
+        let notes = apps.feedback_notes();
+        let record = recorder.is_some() && notes.as_ref().is_some_and(|n| n.keeps_recordings());
+        let sessions = match (&notes, &person) {
+            (Some(n), Some(_)) if record => n.session_days(service, env).await.unwrap_or(0),
+            _ => 0,
+        };
+        return crate::feedback::script(t, guest.is_some(), record, sessions);
     }
     if target.is_some() && req.uri().path() == crate::feedback::NOTES {
         return match &guest {
