@@ -36,7 +36,7 @@ export const loadRelease = createServerFn({ method: "GET" })
 
 export const loadBranches = createServerFn({ method: "GET" })
   .validator((d: { repo: string }) => d)
-  .handler(({ data: { repo } }) => readBranches(serverCode(), repo));
+  .handler(({ data: { repo } }) => readBranches(serverCode(), createReleasesApi(serverApi()), repo));
 
 export const loadChangeset = createServerFn({ method: "GET" })
   .validator((d: { repo: string; id: string }) => d)
