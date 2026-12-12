@@ -859,6 +859,51 @@ whole. The environment's log
   goes; a
   non-zero exit or a timeout is said in the log and as `job.failed` (`command: teardown`), and
   the delete goes on either way. Never for a lasting environment. `api.rs`'s pre-deploy test.
+- **A preview's first-deploy command** (`run.preview_seed`, roll.toml `[app.run] preview_seed`;
+  Heroku review apps' `scripts.postdeploy`, Render's `initialDeployHook`, Railway's seed
+  command): the app's own command, once in a preview (`pv-`, ephemeral) environment after its
+  first deploy goes live, as a job (its row in the environment's jobs, its log `job:<id>`) in
+  the app's image with the preview's own variables and links: its template previews (MySQL,
+  MongoDB, RabbitMQ, "Templates in previews"), whose passwords nothing outside apps holds,
+  filled without production's rows. It waits until those template previews take connections
+  (a deployment live past its health check, none on the way; 5 minutes at most, then it fails
+  saying which).
+  - **Two seeds, one job each.** roll previews' project-level `seed`
+    ([docs/previews.md, "Seeds"](../previews.md#seeds)) fills roll's branched data (Postgres
+    branches) before anything serves it; `run.preview_seed` is the app's own first-deploy
+    command. In order: previews' `seed` on the fresh branches, then the deploy, then
+    `preview_seed`. On a previews reset: the data branched again, then apps' data reset (below),
+    then previews' `seed`, then the redeploy, then `preview_seed` again.
+  - **A data reset** (`POST …/environments/{env}/data/reset`, roll previews' reset; `pv-` only):
+    each template preview of the environment's is emptied, deleted (its instances, then its
+    volume, as any environment's delete) and made again as at its making (an empty volume, new
+    sealed passwords, deployed), and the seed is set `due` again, for the next deploy that goes
+    live (the one that carries the new passwords). Safe twice; with no template previews nothing
+    is emptied. A seed that failed (or was interrupted) runs again this way: a reset, then a
+    deploy. A seed still under way is a 409.
+  - Never in production, a lasting environment or a person's own ephemeral one, and never twice
+    for one environment as made, short of a reset: the switch that puts its first deployment
+    live writes the record (`due`) in the same transaction, and only the service's owner moves
+    it on, each move a compare-and-set from what it read, with ownership checked again before
+    the job starts and before its end is written. A restart or a takeover runs a `due` one and
+    calls one a lost node had started interrupted; the old node never writes over that. A new
+    environment of the same name is a new record.
+  - The command is always the repo's: the service's settings with `roll.toml` at the default
+    branch's head on top, never the change's (the landing rules' "read from the default
+    branch's head"). What it runs is the preview's build: a fork's preview runs the repo's
+    command in the fork's image (its `db/seeds.rb`), against its own empty template previews
+    only, as its web process runs with the same variables and egress. So an author can't try a
+    new seed command in their own preview (Heroku and Render read the change's file); that's
+    the price of a fork never choosing it.
+  - A service whose data is its own volume (`run.volume`) doesn't run it: a job doesn't mount
+    the volume, so the seed would fill the job's own filesystem and vanish. It's `skipped`, and
+    the environment says why ("a job doesn't mount the volume: a seed fills linked databases
+    only").
+  - Where it is shows on the environment (`preview_seed`: `due`, `running`, `succeeded`,
+    `failed` or `skipped` with why); a failure is said in the environment's log and as
+    `job.failed`, and the deployment stays live. The importer carries app.json's
+    `scripts.postdeploy` into it. `api.rs::a_previews_seed_runs_once_after_its_first_deploy`,
+    `api.rs::a_previews_data_reset_empties_its_template_previews`.
 - **Deploy another revision once** (Render's, Railway's and Vercel's manual deploys; Deploy's
   options, `roll deploy --revision`): `revision` is a commit, or a branch or tag by name. A
   repo service takes a full or short sha or a branch; a Git URL service a full commit, or a
@@ -8111,62 +8156,57 @@ scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prome
    - Previews' flows on a copy (#2068, #2110) skip any preview whose service runs on roll apps (`roll-previews/src/engine/flows.rs:402`). On the main hosting path a flow's writes stay in the preview, and its next run starts from different data.
    - Have previews set `data: "branch"` and let apps own the branch's lifecycle. A flow's copy is then one more branch apps makes and drops.
    - One path also gives the `no-inherit` rule, and the `pv-` trust rule that restores follow (#2176), one place to guard.
-4. **A preview's first-deploy command** (Heroku review apps' `scripts.postdeploy`, Render's `initialDeployHook`, Railway's seed command).
-   - A preview's new database (#2176) starts empty. The only way to fill it is a hand restore of production's backup, which needs reveal on production and puts production's rows in a preview.
-   - Add `run.preview_seed` (roll.toml `[app.run] preview_seed`). It's a command run once in a `pv-` environment after its first deploy goes live: a job, as `run.teardown` is at the end (README "A preview's teardown command"), with the preview's own variables and its template previews' links. It runs again only when the environment is made again.
-   - A fork's preview runs it too. It's the repo's own command from the default branch's `roll.toml`, never the change's: the landing rules' "read from the default branch's head".
-   - The importer carries app.json's `scripts.postdeploy` over into it (`apps-build/src/imports.rs:567-568` says today that it isn't).
-5. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
+4. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
    - busybox `nc -l` takes only one caller, so a burst of private calls to a stopped service loses all but the first. That's a correctness bug, not a feature.
    - Build roll-fetch's `wake` mode: a static binary mounted read-only that accepts each caller, holds them, and hands them over once the app listens.
-6. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
+5. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
    - Use `roll_auth::SignedIn` scoped through `Workspace::trusts`, with others' services answering 404. Today a project's developer can open a service's preview but gets a 403 on the service itself.
    - Letting non-admins run code on a node's Docker is the user's call first. The sandbox it needs exists (`ROLL_APPS_DOCKER_RUNTIME=runsc`, #1526), so their services would run only on runsc nodes with a runsc BuildKit worker (builds' `RUN` steps are still runc).
    - Transfers are ready for it: a person's accept deletes the old project's link keys as the offerer (#2097).
    - Meanwhile the dashboard shows a non-admin member's services as "Admins only", never missing (#2172).
-7. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
+6. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
    - Set up the roles, project, security group and settings listed in "Not done yet", do a first run against AWS with its cold starts measured, and meter Fargate by allocation.
    - Proposed: run the Docker runtime on EC2 fleet nodes pulling from ECR, with the standby owner pre-pulling each new image, and use Fargate for overflow only. That brings the measured 155 ms cold starts and 13 ms resumes into production. Fargate can't suspend and takes tens of seconds to wake. It also unblocks GPUs.
-8. **Custom domains' TLS on the fleet for real** (Vercel's, Render's automatic certificates). Set the zone in "Not done yet" and turn on authenticated origin pulls for custom hostnames. Then issue a first domain through Let's Encrypt and Cloudflare.
-9. **EFS volumes, Cloud Map private DNS and TCP on the fleet** (Railway's volumes and private networking, Render's disks). Today the fleet refuses a service with a volume, so none of the MySQL, MongoDB and RabbitMQ templates runs there.
-10. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
+7. **Custom domains' TLS on the fleet for real** (Vercel's, Render's automatic certificates). Set the zone in "Not done yet" and turn on authenticated origin pulls for custom hostnames. Then issue a first domain through Let's Encrypt and Cloudflare.
+8. **EFS volumes, Cloud Map private DNS and TCP on the fleet** (Railway's volumes and private networking, Render's disks). Today the fleet refuses a service with a volume, so none of the MySQL, MongoDB and RabbitMQ templates runs there.
+9. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
     - `crates/roll-edge/src/saas.rs:116` hard-codes `ssl.method: "http"`, and ACME orders only for active domains, so moving a live production domain serves TLS errors until the certificate arrives.
     - Show TXT validation and ownership records before the domain is pointed. This shares plumbing with **Wildcard certificates**.
-11. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
+10. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
     - Build a NAT gateway with Elastic IPs on the fleet's subnets, listed in Settings, without stopping services from sleeping.
     - A roll-hosted app linked to a search cluster with an IP allowlist (search #243) needs them on the list. Until then such a cluster stays open.
-12. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
-13. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
-14. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
+11. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
+12. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
+13. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
     - Give each closed environment's tasks a security group with no outbound rule but the egress proxy's, with the proxy as a task or on the node.
     - Until then Fargate refuses `egress: roll` (409). EC2 Docker hosts (**The fleet for real**) would make this the same code as on one node.
-15. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
-16. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
+14. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
+15. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
     - Today only the owner's proxy keeps them.
     - Serving from another node needs the owner's word that the environment has no gate on each answer, a generation per environment for purges, and hits metered and logged where the owner reads them. The storage CDN's purge outbox could carry the purges.
-17. *Waiting on **Signed-in people, not just admins**.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
+16. *Waiting on **Signed-in people, not just admins**.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
     - Signed images and approvals are set per project or per environment. There's no owner-wide "production needs approval", "no public TCP", largest instance size or default spend cap.
     - It matters once people other than admins deploy.
-18. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
-19. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
+17. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
+18. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
     - A Git URL, GitHub App or upload service has no roll code owner to ask. The operator's provider under a per-project cap would do, and so would a crash loop after going live (`…/crashes/explain`).
     - Also open: a service may name any repo, so its failures are explained on that repo owner's bill.
-20. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
-21. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
-22. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
-23. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
+19. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
+20. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
+21. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
+22. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
     - `POST /subscribe` on the page's host, double opt-in through roll-accounts' outbox, limits per address and client, an unsubscribe link in every mail, and updates from a promised outbox.
     - Reuse #1728's signed unsubscribe (#1772 made its page work signed in).
-24. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
-25. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
-26. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
-27. **A registry to `docker push` to** (Fly's registry.fly.io, Heroku's container registry).
+23. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
+24. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
+25. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
+26. **A registry to `docker push` to** (Fly's registry.fly.io, Heroku's container registry).
     - Today a local image goes up as a whole `docker save` tar on every deploy (README "An image built on your machine"), with no layer reuse. `registry.rs` only pulls.
     - Low priority: GHCR plus an image service already works.
     - The loopback registry of "Images into the daemon" is a start on the serving side.
-28. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
+27. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
     - Its base digests are BuildKit's own since #2067.
-29. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
-30. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
+28. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
+29. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
     - Done: the network in a sandbox (258 → 175 ms).
     - Next: snapshot restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or Firecracker. Low value while Docker already starts in 155 ms and the fleet doesn't run it (**The fleet for real**).
