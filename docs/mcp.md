@@ -760,7 +760,7 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
 
 **The policy** (`PUT /v1/access/policy`, the access page's policy, Terraform's
 `roll_access_policy`): `flow_guard` is `ask` (the default), `refuse` (the call is refused, `403
-{"code": "flow_guard", "flow": …}`) or `off`. Calls of the API itself are never guarded: a
+{"code": "flow_guard", "flow": …}`) or `off`, and `flow_guard_acts` is what else it holds (below). Calls of the API itself are never guarded: a
 script's flow is the code a person wrote, and CI doesn't read strangers' text to decide what to
 send. An MCP client is a model that does. The default asks for MCP calls because a person can say
 yes in seconds, and refusing would break the common case (reading an issue, then commenting) for
@@ -774,6 +774,26 @@ that read from more places is treated as one whose data could be anyone's. Any a
 upstream roll signs in to marks private whatever its tool was pinned as, since the pin's action
 is only what the server claimed with `readOnlyHint`. roll's own tools that reach outside roll
 count whatever the sources.
+
+**Acting on outside text** (decided 2026-12-10; Invariant's and Snyk's sequence guardrails,
+OWASP's agent goal hijack and tool misuse). The trifecta needs private data, but an issue that says
+"delete project prj_x" needs none: an agent that reads it can call `postgres_delete_project` on its
+token's rules alone. So the policy's `flow_guard_acts` (a list of actions, `["delete"]` when left
+out) holds more: while a token's `untrusted` mark is live, an agent's call the rules allow that
+needs one of those actions is held as an egress call is, private mark or not. It goes through the
+same guard: the same approval (its `flow` says "this token read outside text (…) in the last hour,
+and this call needs delete (`postgres_delete_project` on …), one of the policy's
+flow_guard_acts"), the same hour's pass for that tool and resource, the same audit decision (`ask
+(flow guard)`), and `flow_guard` decides it the same way (`refuse` refuses it, `off` turns both
+halves off). A call that is egress with both marks says so instead.
+- `delete` by default: an agent rarely needs it, and a delete is the hardest call to undo, so
+  asking costs little and catches the worst. `deploy` and `admin` are an admin's to add: agents that
+  ship deploy all day, and asking every time would teach people to click yes. `write` and `reveal`
+  are taken too, for a strict deployment; `read` and `scan` aren't (a read after reading is the
+  trifecta's other half).
+- `[]` holds nothing more: only the trifecta asks, as before.
+- It's the agent's, as the rest of the guard is: calls of the API itself and people's sessions are
+  never held, and nor is a hop's owner (decided for already).
 
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 

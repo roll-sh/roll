@@ -124,6 +124,11 @@ row. The same reason comes with an approval when the policy asks (the default) r
 refuses. Start a new
 agent session, or have a person do it. Rules: [mcp.md, "Flow guard"](../mcp.md#flow-guard).
 
+> refused by roll's flow guard: this token read outside text (<…>) in the last hour, and this call needs delete (<…>), one of the policy's flow_guard_acts. roll's policy refuses such calls (flow_guard: refuse)
+
+An agent that read text from outside roll tried a delete (or another action the policy's
+`flow_guard_acts` lists), which outside text could have told it to do. Same remedies.
+
 ### `needs_session`
 
 > <what> needs your signed-in session

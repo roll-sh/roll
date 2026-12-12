@@ -36,6 +36,26 @@ impl FlowGuard {
     }
 }
 
+/// The policy's `flow_guard_acts`: the actions an agent's call asks about once its token read
+/// outside text, private data or not (an issue that says "delete project prj_x" needs no private
+/// data to do harm). `delete` by default: rare for an agent, and hard to undo. `deploy` and `admin`
+/// are an admin's to add (an agent that ships is one that deploys often).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Acts(pub crate::Actions);
+
+impl Default for Acts {
+    fn default() -> Self {
+        Acts(crate::Actions::of(&[roll_auth::scope::Action::Delete]))
+    }
+}
+
+impl Acts {
+    pub fn is_default(&self) -> bool {
+        *self == Acts::default()
+    }
+}
+
 /// What a read marks its grant with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark<'a> {
@@ -119,19 +139,31 @@ pub struct Taint {
     pub from: Sources,
 }
 
+fn live(m: &Option<(i64, String)>, now: i64) -> Option<&str> {
+    m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(_, what)| what.as_str())
+}
+
 impl Taint {
     /// Both marks, each within the window: what read the outside text and what read private data.
     pub fn both(&self, now: i64) -> Option<(&str, &str)> {
-        fn live(m: &Option<(i64, String)>, now: i64) -> Option<&str> {
-            m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(_, what)| what.as_str())
-        }
         Some((live(&self.untrusted, now)?, live(&self.private, now)?))
+    }
+
+    /// The untrusted mark within the window: what read the outside text.
+    pub fn untrusted(&self, now: i64) -> Option<&str> {
+        live(&self.untrusted, now)
     }
 }
 
 /// Why a call asks (or is refused): what the token read, and that the call sends data out.
 pub fn why(untrusted: &str, private: &str, call: &str) -> String {
     format!("this token read outside text ({untrusted}) and private data ({private}) in the last hour; this call sends data out ({call})")
+}
+
+/// Why a call at one of the policy's `flow_guard_acts` asks (or is refused): what the token read,
+/// and what the call does.
+pub fn why_acts(untrusted: &str, call: &str) -> String {
+    format!("this token read outside text ({untrusted}) in the last hour, and this call {call}, one of the policy's flow_guard_acts")
 }
 
 /// The error code of a call the guard refused.

@@ -1574,7 +1574,9 @@ type Approval = {
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
-  data out, from a token that read outside text and private data in the last hour. Its approval
+  data out, from a token that read outside text and private data in the last hour, or that needs
+  one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
+  in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
   `ask (flow guard)`. Approving lets that destination through for the hour; it can't be
   remembered as a rule (the rules allow it already).
@@ -2429,7 +2431,13 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   no consent, no token and no use of a connection it has, which isn't revoked: allowing it again
   brings it back. `flow_guard` (`ask`, the default; `refuse`; `off`) is what an agent's call that
   sends data out does once its token read outside text and private data in the last hour
-  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded. `unusual` (`alert`, the
+  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded. `flow_guard_acts` (a list
+  of actions, `["delete"]` when left out; `[]` for none; `read` and `scan` refused, `400`) holds
+  more: an agent's call needing one of them asks (or is refused, by `flow_guard`) once its token
+  read outside text in the last hour, private data or not, so an issue saying "delete project
+  prj_x" can't drive the delete on the token's rules alone. `delete` alone by default (rare for an
+  agent, hard to undo); `deploy` and `admin` opt in (docs/mcp.md, "Flow guard", "Acting on outside
+  text"). `unusual` (`alert`, the
   default; `ask`) is what a token's unusual request does besides its alert ("Unusual behaviour").
 - The secret is shown once, at creation. The store keeps its SHA-256, and a scoped token's `hint`
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
@@ -3516,7 +3524,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, max_rate_per_minute, max_tokens_per_person, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, max_rate_per_minute, max_tokens_per_person, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, flow_guard_acts, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

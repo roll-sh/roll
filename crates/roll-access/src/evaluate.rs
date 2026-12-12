@@ -1431,7 +1431,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         return crate::guardrails::refusal(index, n, outside.as_ref());
     }
     // The flow guard (docs/mcp.md, "Flow guard"): an agent whose token read outside text and
-    // private data in the last hour asks before a call that sends data out. It only ever turns an
+    // private data in the last hour asks before a call that sends data out, and one whose token
+    // read outside text asks before a call at the policy's `flow_guard_acts`. It only ever turns an
     // allow into an ask or a refusal, so a guardrail's refusal above always wins; a hop's owner was
     // decided for already.
     let mut flow: Option<(String, String)> = None;
@@ -1441,10 +1442,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some((untrusted, private)) = ctx.grant.taint.both(code_sql::now_ms())
-        && let Some(call) = egress(&access, m, row, pin.as_ref(), &target, action, &ctx.grant.taint.from).await
+        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, action, &needs, &ctx.grant.taint, policy.flow_guard_acts).await
     {
-        let why = crate::flow::why(untrusted, private, &call);
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
         match blocking(move || a.store.flow_pass(&g, &k)).await {
@@ -2421,6 +2420,23 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         "used" => Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_used", format!("{} was already used: send the request again to ask again", decided.id), json!({ "approval": decided.id })))),
         other => Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_expired", format!("the approval is {other}: send the request again to ask again"), json!({ "approval": decided.id })))),
     }
+}
+
+/// Why the flow guard holds an agent's call, when it does (docs/mcp.md, "Flow guard"): the call
+/// sends data out once the token read outside text and private data in the last hour (`egress`),
+/// or it's at one of the policy's `flow_guard_acts` once the token read outside text.
+#[allow(clippy::too_many_arguments)]
+async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, needs: &[Action], taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
+    let now = code_sql::now_ms();
+    if let Some((untrusted, private)) = taint.both(now)
+        && let Some(call) = egress(access, m, row, pin, target, action, &taint.from).await
+    {
+        return Some(crate::flow::why(untrusted, private, &call));
+    }
+    let untrusted = taint.untrusted(now)?;
+    let act = needs.iter().find(|a| acts.0.has(**a))?;
+    let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
+    Some(crate::flow::why_acts(untrusted, &format!("needs {act} ({}{on})", m.tool)))
 }
 
 /// What an agent's call sends out, in words, when it does (docs/mcp.md, "Flow guard"): a tool

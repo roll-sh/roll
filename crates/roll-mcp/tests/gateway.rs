@@ -1899,9 +1899,10 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
 /// outside roll) and private data (any answer of an upstream roll signs in to, whatever its tool
 /// was pinned as) asks a person before an agent's call that sends data out: an upstream tool that
 /// isn't pinned `read`, or one that is when the private data came from anywhere but that upstream
-/// (its arguments go there), or from more places than the mark keeps. Outside text alone doesn't; a
-/// person's yes lets that destination through for the hour; the policy refuses such calls instead,
-/// or turns the guard off.
+/// (its arguments go there), or from more places than the mark keeps. Outside text alone doesn't,
+/// except before a call at the policy's `flow_guard_acts` (a delete by default); a person's yes
+/// lets that destination through for the hour; the policy refuses such calls instead, or turns the
+/// guard off.
 #[tokio::test]
 async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     let fake: Fake = Default::default();
@@ -1972,6 +1973,23 @@ async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     let (t, _) = fresh().await;
     assert!(!asks(t.clone(), "tracker__create_issue").await);
     assert!(asks(t.clone(), "public__search").await, "the write's answer marked the token private");
+    // Outside text alone holds a delete (`flow_guard_acts`, `["delete"]` by default): an issue can
+    // say what to destroy. `public`'s create_issue held at delete; its answer is outside text.
+    let curation = "/v1/mcp/upstreams/public/tools/create_issue/curation";
+    assert_eq!(d.http(OPERATOR, Method::PUT, curation, Some(json!({ "action": "delete" }))).await.0, StatusCode::OK);
+    let deleter = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }])).await;
+    let deletes = |approval: Option<String>| d.rpc(&deleter, "/v1/mcp", "tools/call", json!({ "name": "public__create_issue", "arguments": approval.map_or(json!({}), |a| json!({ "approval": a })) }));
+    assert_eq!(deletes(None).await["isError"], false, "no mark yet");
+    let asked = deletes(None).await;
+    assert_eq!(asked["structuredContent"]["status"], "approval_pending", "marked by the first one's answer: {asked}");
+    let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
+    assert!(why.contains("public__create_issue") && why.contains("needs delete") && !why.contains("private data"), "{asked}");
+    assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard_acts": [] }))).await.0, StatusCode::OK);
+    assert_eq!(deletes(None).await["isError"], false, "flow_guard_acts: [] holds nothing more");
+    assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard_acts": ["read"] }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, curation, Some(json!({ "action": null }))).await.0, StatusCode::OK);
+
     // Past the sources a mark keeps, every upstream call asks, the last one's own reads too.
     let mut names = vec!["tracker".to_string()];
     for i in 1..=roll_access::flow::MAX_SOURCES {
