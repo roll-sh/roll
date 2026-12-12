@@ -357,7 +357,6 @@ dependencies = [
  "croner",
  "flate2",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body-util",
  "hyper 1.12.0",

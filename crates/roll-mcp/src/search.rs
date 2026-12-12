@@ -91,7 +91,8 @@ fn is_read_only(t: &Value) -> bool {
 }
 
 /// Which run tool a tool needs (docs/mcp.md, "Search mode"), from its annotations and its
-/// catalogue actions (`_meta["roll/actions"]`; a fronted set's tool has none, so its hints decide).
+/// catalogue actions (`_meta["roll/actions"]`: roll's own tools and roll code's fronted ones carry
+/// them; an upstream's tool may have none, so its hints decide).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Risk {
     /// Read-only, and reveals nothing: [`RUN_READ`].

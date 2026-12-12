@@ -4568,7 +4568,7 @@ pub fn new_id(prefix: &str) -> String {
 pub fn random(n: usize) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = vec![0u8; n];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect()
 }
 

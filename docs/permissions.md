@@ -939,7 +939,25 @@ have webhook secrets. Such rows name their credential fields, and unless the gra
 that resource, the gate replaces them in the answer before it leaves: a URL keeps everything but its
 password (`postgres://roll:redacted@host/main`), anything else becomes `"[redacted]"`. A token that
 may create a database without `reveal` gets the new database, not its password. `ask` for `reveal`
-counts as not allowed here: an answer is never held for a person.
+counts as not allowed here: an answer is never held for a person. A call that makes a credential
+shown only once (roll code's owner tokens, review apps and their rotation, agent machines and
+install codes) needs `reveal` itself, before it runs: asked, it waits for a person before anything
+is made; refused, nothing is. Decided 2026-12-12 (review 12): redacting a credential shown once
+would leave it live and unusable, a token nobody can see but that still works until revoked.
+
+A credential roll makes and answers once (an `rl?_…` token, code or secret) is one too, whatever
+action its route is: adding an agents machine (`token`, `rlm_…`) or an install code (`code`,
+`rli_…`, one exchange makes a machine and its token), an owner token (`rlc_…`), a review app's
+token and secret (made or rotated), a repo webhook's generated secret, an automation's webhook
+secret when it's saved, and an apps deploy hook's `path` (`rlk_…`). Without `reveal` an `admin`
+grant does the work and gets the credential as `"[redacted]"`. Decided 2026-12-12, after a grant
+with agents `admin` and `reveal` denied got an install code in the clear. roll-access's
+`every_credential_answered_is_revealed` holds every such route (`CREDENTIAL_ANSWERS`) to it, or
+to a reason it needn't: a token made with a token is within its maker's rules, an invite link
+joins only the invited person signed in, a value request's token only puts a value in. A contract
+line under `docs/` that names an `rl?_…` credential for a `/v1/` route fails the test until the
+route is listed. A person's own session isn't redacted here (code, agents and apps aren't member
+products), so the dashboard still shows each once.
 
 A list is judged item by item: a token with `reveal` on one database and `read` on every one lists
 them all, and sees only that one's credentials (the others' are replaced). A preview's links
@@ -1541,7 +1559,10 @@ type Approval = {
   `access`.
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
   secrets' change-request review, an environment's protection and approvers, a folder's policy) is
-  decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
+  decided only from a person's signed-in session. So is a person's own membership: leaving a
+  project or an org, and showing an org on their profile (`…/members/me`), are `read` rows (any
+  member, whatever their role) and `session_only`, because a `read` row alone let a token narrowed
+  to reading (CI's, a read-only MCP connection) take its person out (decided 2026-12-12). roll secrets asks the same of applying or rolling
   back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
   sets protection, folder policies or break-glass, a break-glass list, an environment's rename,
   a protected folder's imports and sharing a protected folder with another project (the routes'
@@ -1578,7 +1599,9 @@ type Approval = {
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
-  data out, from a token that read outside text and private data in the last hour. Its approval
+  data out, from a token that read outside text and private data in the last hour, or that needs
+  one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
+  in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
   `ask (flow guard)`. Approving lets that destination through for the hour; it can't be
   remembered as a rule (the rules allow it already).
@@ -2433,7 +2456,13 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   no consent, no token and no use of a connection it has, which isn't revoked: allowing it again
   brings it back. `flow_guard` (`ask`, the default; `refuse`; `off`) is what an agent's call that
   sends data out does once its token read outside text and private data in the last hour
-  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded. `unusual` (`alert`, the
+  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded. `flow_guard_acts` (a list
+  of actions, `["delete"]` when left out; `[]` for none; `read` and `scan` refused, `400`) holds
+  more: an agent's call needing one of them asks (or is refused, by `flow_guard`) once its token
+  read outside text in the last hour, private data or not, so an issue saying "delete project
+  prj_x" can't drive the delete on the token's rules alone. `delete` alone by default (rare for an
+  agent, hard to undo); `deploy` and `admin` opt in (docs/mcp.md, "Flow guard", "Acting on outside
+  text"). `unusual` (`alert`, the
   default; `ask`) is what a token's unusual request does besides its alert ("Unusual behaviour").
 - The secret is shown once, at creation. The store keeps its SHA-256, and a scoped token's `hint`
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
@@ -3520,7 +3549,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, max_rate_per_minute, max_tokens_per_person, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, max_rate_per_minute, max_tokens_per_person, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, flow_guard_acts, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

@@ -399,8 +399,10 @@ export interface Release {
   /** The newest published release that isn't a prerelease. */
   latest: boolean;
   author: { name: string; display_name: string } | null;
-  /** Its tag's changeset now; null once the tag is gone. */
+  /** Its tag's changeset now; null once the tag is gone, or for a draft whose tag isn't made yet. */
   changeset: string | null;
+  /** A draft's: the changeset its tag is made at when it's published (the tag doesn't exist yet). */
+  target: string | null;
   git: string | null;
   created_at: number;
   /** Null for a draft. */
@@ -2212,9 +2214,9 @@ export function createCodeApi(
     /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
     applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
       call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),
-    /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
-    inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
-      call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** The caller's inbox, newest first; `all`: done rows too; `before` and `before_id`: the last row's `cursor` and `id` (the next page). */
+    inbox: (q: { all?: boolean; done?: boolean; before?: number; before_id?: string; limit?: number } = {}) =>
+      call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, before_id: q.before_id, limit: q.limit })}`),
     /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */
     reactions: (kind: "change" | "work", id: string) =>
       call<{ subject: Reaction[]; comments: Record<string, Reaction[]> }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/reactions`),

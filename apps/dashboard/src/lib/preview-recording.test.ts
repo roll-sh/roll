@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it } from "vitest";
-import { type RecordedNode, type Recording, Stage, fontsNotShown, policy, shell } from "./preview-recording";
+import { type RecordedNode, type Recording, Stage, fontsNotShown, phaseBars, policy, shell, timeline } from "./preview-recording";
 
 const ORIGIN = "https://web-pr7-shop.preview.roll.site";
 const FONT = "data:font/woff2;base64,d09GMgABAAAAAA";
@@ -427,4 +427,43 @@ it("draws each canvas's latest picture at each moment, and nothing else", () => 
   expect(doc.querySelector("body > div:not([data-roll-gone]) img")).toBeNull();
   stage.seek(200);
   expect(drawn()).toBe(first);
+});
+
+/** The network tab's waterfall: a request the browser timed is split into its phases where they
+ * were (its DNS, connect, TLS, wait and download, each at its own offset), roll's line of one keeps
+ * the browser's phases, and another host's that gave none (no `Timing-Allow-Origin`) is one plain
+ * bar over the whole of it, with its host apart from its path. */
+it("lays a request's bar out in its phases, and one with none as one plain bar", () => {
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 2000,
+    events: [
+      { k: "snap", t: 1000, w: 1280, h: 800, x: 0, y: 0, nodes: [] },
+      { k: "res", t: 0, ms: 400, u: "/", i: "navigation", s: 200, p: [[0, 0], [10, 20], [30, 20], [50, 20], [100, 200], [300, 100]] },
+      { k: "req", t: 1100, method: "POST", path: "/api/pay", status: 502, ms: 200, i: "fetch", p: [[0, 0], [0, 0], [0, 0], [0, 0], [0, 150], [150, 50]] },
+      { k: "res", t: 1500, ms: 500, u: "https://cdn.example.com/app.js", i: "script" },
+    ],
+  };
+  const rows = timeline(recording, 1000).filter((l) => l.kind === "request");
+  expect(rows.map((r) => [r.t, r.host, r.path])).toEqual([
+    [0, null, "/"],
+    [1100, null, "/api/pay"],
+    [1500, "https://cdn.example.com", "/app.js"],
+  ]);
+  const [load, pay, cdn] = rows.map((r) => phaseBars(r, 0, 2000));
+  // 2,000 ms of waterfall: each phase at its start's offset, its width its own ms; none for a
+  // phase that took no time (no redirect here).
+  expect(load).toEqual([
+    { phase: "dns", left: 0.5, width: 1 },
+    { phase: "connect", left: 1.5, width: 1 },
+    { phase: "tls", left: 2.5, width: 1 },
+    { phase: "wait", left: 5, width: 10 },
+    { phase: "download", left: 15, width: 5 },
+  ]);
+  expect(pay).toEqual([
+    { phase: "wait", left: 55, width: 7.5 },
+    { phase: "download", left: 62.5, width: 2.5 },
+  ]);
+  expect(cdn).toEqual([{ phase: null, left: 75, width: 25 }]);
 });

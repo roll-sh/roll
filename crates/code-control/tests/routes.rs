@@ -704,7 +704,8 @@ async fn pool_routes_follow_the_auth_matrix() {
 
 /// What only people do (docs/code/bots.md §4.2), refused to a bot that may write the repo: landing,
 /// enqueueing, the lane and bypass are `bot_land`; approving (a review or a fork's run) is
-/// `bot_approve`; resolving a thread it didn't start is `bot_resolve`. Its own thread it resolves.
+/// `bot_approve`; resolving a thread it didn't start is `bot_resolve`; a release (it tags and
+/// announces) is `bot_release`. Its own thread it resolves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bot_is_refused_what_only_people_do() {
     let w = world().await;
@@ -720,6 +721,9 @@ async fn a_bot_is_refused_what_only_people_do() {
         ("PATCH", format!("{change}/enqueue"), json!({ "lane": "urgent" }), "bot_land"),
         ("POST", format!("{change}/approve-run"), json!({}), "bot_approve"),
         ("POST", format!("{change}/reviews"), json!({ "verdict": "approve" }), "bot_approve"),
+        ("POST", w.path("pub", &format!("{R}/releases")), json!({ "tag": "v9.9.9" }), "bot_release"),
+        ("PATCH", w.path("pub", &format!("{R}/releases/rel_x")), json!({ "draft": false }), "bot_release"),
+        ("DELETE", w.path("pub", &format!("{R}/releases/rel_x")), json!({}), "bot_release"),
     ] {
         let (s, v) = a.req(method, &path, Some(body), agent).await;
         assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(code)), "{method} {path}: {v}");

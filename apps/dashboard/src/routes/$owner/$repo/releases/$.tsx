@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import { Tag } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ReleaseCard, ReleaseForm } from "@/components/code/releases";
 import { Link } from "@/components/link";
 import { branchesHref, newReleaseHref, releaseHref, releasesHref } from "@/components/repo/paths";
@@ -43,6 +43,14 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
   const writer = canChange(useViewer(), repo);
   const full = repo.full_name;
   const last = releases.at(-1);
+  // A public repo's page is served as read by no one, without its drafts: for a writer, the list
+  // is read again as them once the browser knows them (`repo-data`'s releases read as the viewer).
+  const reread = useRef(false);
+  useEffect(() => {
+    if (!writer || reread.current) return;
+    reread.current = true;
+    void router.invalidate();
+  }, [writer, router]);
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div className="flex flex-wrap items-center gap-3">
@@ -62,7 +70,7 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
           <p className="mt-1.5 text-[13px] text-muted">A release is a tag with notes and its source code to download.{writer ? "" : " Its writers publish them."}</p>
         </div>
       ) : (
-        releases.map((r) => <ReleaseCard key={r.id} repo={full} release={r} now={now} writer={writer} linked onChanged={() => void router.invalidate()} />)
+        releases.map((r) => <ReleaseCard key={r.id} repo={full} open={repo.visibility === "public"} release={r} now={now} writer={writer} linked onChanged={() => void router.invalidate()} />)
       )}
       {(before || (releases.length === RELEASES_PAGE && last)) && (
         <nav className="flex justify-center gap-3 text-[13px]" aria-label="Pages">
@@ -95,6 +103,7 @@ function One({ release, now }: { release: Release; now: number }) {
       </Link>
       <ReleaseCard
         repo={full}
+        open={repo.visibility === "public"}
         release={release}
         now={now}
         writer={writer}

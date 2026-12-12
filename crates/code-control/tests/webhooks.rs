@@ -926,6 +926,31 @@ fn sorted(mut k: Vec<&str>) -> Vec<&str> {
     k
 }
 
+/// A draft release is its writers' until it's published: a reader's stream of a public repo never
+/// carries its events (saved, edited or deleted), only the published one's, and the `push` of the
+/// tag it made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readers_stream_never_carries_a_draft_release() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "open", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/open";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } })), root).await;
+    // Anonymous: a reader of the public repo.
+    let mut ev = Sse::open(&a, &format!("{p}/events")).await;
+    let (_, draft) = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "body": "the fix for …", "draft": true })), root).await;
+    let id = draft["id"].as_str().unwrap();
+    a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "body": "still secret" })), root).await;
+    a.req("DELETE", &format!("{p}/releases/{id}"), None, root).await;
+    a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.0" })), root).await;
+    let got = ev.next("release").await;
+    assert_eq!((got["action"].as_str(), got["release"]["tag"].as_str()), (Some("published"), Some("v1.0.0")), "{got}");
+    // The published release made its tag, said as a git push of it is; the draft made none.
+    let push = ev.next("push").await;
+    assert_eq!((push["ref"].as_str(), push["before"].is_null(), push["after"].is_string(), push["accepted"].as_bool()), (Some("refs/tags/v1.0.0"), true, true, Some(true)), "{push}");
+}
+
 /// Every event kind on `GET …/events`, with the shape docs/code/http-api.md gives it, and the
 /// same data in a `"*"` webhook's deliveries (`{event, delivery, webhook, repo, data}`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1035,7 +1060,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!((got["action"].as_str(), &got["release"], &got["release"]["latest"]), (Some("published"), &rel, &json!(true)));
     assert_eq!(
         keys(&got["release"]),
-        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "created_at", "published_at"])
+        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "created_at", "published_at"])
     );
     let draft = a.ok("POST", &format!("{P}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true }))).await;
     assert_eq!((ev.next("release").await["action"].as_str(), draft["latest"].as_bool()), (Some("created"), Some(false)));
@@ -1045,6 +1070,10 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!((got["action"].as_str(), &got["release"], published["latest"].as_bool()), (Some("published"), &published, Some(true)));
     a.ok("PATCH", &format!("{P}/releases/{rid}"), Some(json!({ "body": "two" }))).await;
     assert_eq!(ev.next("release").await["action"], "edited");
+    // Each published release made its tag, as a git push of it would: v1.0.0, then v2.0.0 on publishing.
+    for tag in ["refs/tags/v1.0.0", "refs/tags/v2.0.0"] {
+        assert_eq!(ev.next("push").await["ref"].as_str(), Some(tag));
+    }
     assert_eq!(a.req("DELETE", &format!("{P}/releases/{rid}"), None, None).await.0, StatusCode::NO_CONTENT);
     let got = ev.next("release").await;
     assert_eq!((got["action"].as_str(), got["release"]["id"].as_str(), got["release"]["body"].as_str()), (Some("deleted"), Some(rid.as_str()), Some("two")));

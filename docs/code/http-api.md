@@ -262,7 +262,9 @@ GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the fil
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
-     is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one
+     is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
+     429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
+     event stream does); a client that takes nothing for 30 s ends its download
 GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
@@ -296,8 +298,10 @@ FileDiff = {path, old_path: string | null, change: "added" | "modified" | "delet
 
 Paths under `/v1/code/repos/{owner}/{repo}`. A release (GitHub's) is a tag with a title and notes;
 its downloads are the archives of its tag (`/archive/{tag}.zip`, `.tar.gz`). Anyone who reads the
-repo reads published releases; its writers also read drafts, and make, change and delete releases.
-Deleting a release keeps its tag. MCP: `list_releases`, `create_release`.
+repo reads published releases; its writers also read drafts, and make, change and delete releases
+(a bot never does: `403 bot_release`, as it pushes no tag). Deleting a release keeps its tag. A
+draft makes no tag: it remembers where (`target`) and makes it when it's published, so a draft
+announces nothing. A tag a release makes (or takes back) is a `push` event, as a git push of it is. MCP: `list_releases`, `create_release`.
 
 ```
 GET    /releases?before=&limit= → Release[] newest first (made); drafts for writers only; `before` the
@@ -306,16 +310,20 @@ GET    /releases/latest → Release: the newest published that isn't a prereleas
 GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
-       (404 for a target that isn't one); one that does stays where it is (409 `tag_exists` for a
-       `target` elsewhere). 400 for a name git refuses (`git check-ref-format`, at most 200), a
+       (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
+       (409 `tag_exists` for a `target` elsewhere). A tag this request made goes again when its
+       release isn't stored (another release of the tag won). 400 for a name git refuses (`git check-ref-format`, at most 200), a
        title past 200 or notes past 125,000 characters; 409 `release_exists` for a tag with one
 PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers); publishing a draft dates
-       it (`published_at`), making one a draft again undates it
+       it (`published_at`) and makes its tag at its `target` when the tag still doesn't exist; making
+       one a draft again undates it. Read and written in one transaction: 404 for a release deleted
+       meanwhile
 DELETE /releases/{id} → 204 (writers): the release, never its tag
 
 Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
            prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
-           changeset: string | null /* its tag's now; null once the tag is gone */, git: sha | null,
+           changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
+           git: sha | null, target: string | null /* a draft's: where its tag is made when published */,
            created_at, published_at: number | null /* null for a draft */}
 ```
 
@@ -775,15 +783,16 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
-      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; roll's own
+      (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
+      issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
       assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
-      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
-      the last row's `cursor` (the next page); `all=true` keeps done rows, `done=true` lists only them. A mention
+      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
+      the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
       given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
@@ -1625,7 +1634,9 @@ state that change made. A chat's words aren't in them: the turn's `message`, `re
 are empty, and a request's `body` and answer `text` too. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
 A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
 A `release` event is `{action: "published" | "created" /* a draft saved */ | "edited" | "deleted", release: Release}` (Releases),
-promised in the write that made it; a deleted release is as it was, its tag kept.
+promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
+(saved, edited, deleted) go to webhooks and automations and to its writers' streams, never to a
+reader's.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,

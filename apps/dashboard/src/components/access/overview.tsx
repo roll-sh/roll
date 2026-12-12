@@ -25,6 +25,8 @@ import {
   productName,
   withToolsets,
   APPROVABLE,
+  FLOW_ACTABLE,
+  FLOW_GUARD_ACTS,
   ACTIONS,
   describeApprovalRule,
   describeAskRule,
@@ -1122,6 +1124,13 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
             <option value="refuse">refuse</option>
             <option value="off">let it through</option>
           </select>
+        </PolicyRow>
+        <PolicyRow title="Acting after reading outside text" note="An agent's token read outside text (an issue, an upstream's answer) in the last hour, then calls something that does one of these: asked about (or refused) as sending data out is.">
+          {FLOW_ACTABLE.map((act) => {
+            const acts = p.flow_guard_acts ?? FLOW_GUARD_ACTS;
+            const on = acts.includes(act);
+            return <span key={act}>{box(on, () => void save({ ...p, flow_guard_acts: on ? acts.filter((x) => x !== act) : [...acts, act] }), act)}</span>;
+          })}
         </PolicyRow>
         <PolicyRow title="Unusual behaviour" note="A token's first use in 30 days of a product, an action or an upstream tool, or a spike against its own month (after its first week). Always an alert.">
           <select value={p.unusual ?? "alert"} onChange={(e) => void save({ ...p, unusual: e.target.value as Unusual })} aria-label="Unusual behaviour" className={input}>
