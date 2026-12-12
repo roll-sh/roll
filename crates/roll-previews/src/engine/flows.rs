@@ -870,7 +870,15 @@ impl Engine {
                 match self.apps.view(&r.id, &svc.name, name, plain, branches).await {
                     Err(e) => return couldnt(e),
                     Ok(None) => return Ok(Err(format!("{} runs on roll apps, which here takes no run on a copy of the data", svc.name))),
-                    Ok(Some(crate::ports::ViewStatus::Ready)) => return Ok(Ok(())),
+                    Ok(Some(crate::ports::ViewStatus::Ready(unreached))) => {
+                        // Links with no copy roll apps shuts out of the view (fail-closed), as roll's
+                        // runtime reaches nothing it wasn't given copies of: said, so a flow that
+                        // failed calling one says why.
+                        if !unreached.is_empty() {
+                            self.store.log(&r.id, &format!("{}'s view on the copies reaches none of {} (no copy of theirs), so a page's call through them failed there, as on main's", svc.name, unreached.join(", ")))?;
+                        }
+                        return Ok(Ok(()));
+                    }
                     Ok(Some(crate::ports::ViewStatus::Failed(why))) => return Ok(Err(format!("{}'s view on a copy of the data failed: {why}", svc.name))),
                     Ok(Some(crate::ports::ViewStatus::Starting)) => {}
                 }
