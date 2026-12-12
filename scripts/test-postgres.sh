@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PATHS=(crates/pg-proxy crates/pg-storage crates/pg-control crates/rolld crates/roll-cli
+PATHS=(crates/pg-proxy crates/pg-storage crates/pg-control crates/rolld crates/roll-cli deploy/postgres
        Cargo.toml Cargo.lock scripts/test-postgres.sh .github/workflows/postgres.yml)
 STAMP=target/.test-postgres.hash
 
@@ -36,7 +36,8 @@ if [[ $unit_only == 0 ]]; then
     echo "postgres: Docker is not running; start it or pass --unit" >&2
     exit 1
   fi
-  # The compute images, pinned in pg-control's config, and the computes' fronts.
+  # The compute images, pinned in pg-control's config, and the computes' fronts. (The pooled URL's
+  # tests build roll's compute image, deploy/postgres, on them.)
   for image in $(grep -o 'postgres:[0-9.]*-alpine@sha256:[0-9a-f]*' crates/pg-control/src/config.rs) \
                $(grep -o 'alpine/socat:[0-9.]*@sha256:[0-9a-f]*' crates/pg-control/src/compute.rs); do
     docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image"

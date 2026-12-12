@@ -449,8 +449,10 @@ pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
     if due.is_empty() {
         return;
     }
-    // Boxed: the common case (keys at hand) adds nothing to every request's future.
-    Box::pin(async move {
+    // Boxed: the common case (keys at hand) adds nothing to every request's future. A remote
+    // wait, the wait for another request's fetch of the same realm's keys included: that
+    // request waits without its slots and needs them back after (`thread_pool::remote`).
+    Box::pin(crate::thread_pool::remote(async move {
         for (name, url) in due {
             let lock = cache.fetching.lock().entry(name.clone()).or_default().clone();
             let _one = lock.lock().await;
@@ -463,7 +465,7 @@ pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
                 cache.fetched(&name, &url, keys);
             }
         }
-    })
+    }))
     .await;
 }
 

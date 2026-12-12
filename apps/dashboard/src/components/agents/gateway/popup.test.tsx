@@ -7,14 +7,16 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useMemo } from "react";
-import { PUBLIC_KEY_CONTEXT, type Command, type GatewayInfo, type GatewayPlan, type Reply } from "@/lib/agents-api";
+import { PUBLIC_KEY_CONTEXT, type Command, type GatewayInfo, type GatewayMe, type GatewayPlan, type Reply } from "@/lib/agents-api";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { sealTo } from "@/lib/agents-seal";
 import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
 import { AccessNode, AccessProvider, useAccess } from "../access";
 import { useAgents, useAgentsSnapshot } from "../use-agents";
+import { GatewayMeHost } from "./me-host";
 import { closeGatewayPopup, GatewayPopupHost } from "./popup";
+import { closeGatewayMe } from "./popup-state";
 
 const KEY = `rgk_${"a7".repeat(29)}`;
 const DAY = 86_400_000;
@@ -32,7 +34,7 @@ const HOST = machine({ id: "mch_gw", name: "model-access", info: { ...machine().
 const PLAN: GatewayPlan = { host: HOST.id, members: [], acknowledged_at: 1, updated_at: 1, public: { slug: "acme-x7k2", on: true, url: "https://acme-x7k2.gateway.roll.sh" } };
 
 function Canvas() {
-  const { client } = useAgents();
+  const { client, services } = useAgents();
   const data = useAgentsSnapshot(client)!.data;
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
   const a = useAccess(machines);
@@ -46,13 +48,14 @@ function Canvas() {
           </div>
         ))}
         <GatewayPopupHost />
+        <GatewayMeHost api={services?.gateway} agentsOwner={client.owner} load={() => import("./me")} />
       </div>
     </AccessProvider>
   );
 }
 
 function setup(over: Partial<GatewayApi> = {}) {
-  const api: GatewayApi = { get: vi.fn(async () => PLAN), save: vi.fn(), remove: vi.fn(), join: vi.fn(), leave: vi.fn(), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn(async () => {}), ...over };
+  const api: GatewayApi = { get: vi.fn(async () => PLAN), save: vi.fn(), remove: vi.fn(), join: vi.fn(), leave: vi.fn(), move: vi.fn(), setPublic: vi.fn(), newKey: vi.fn(), revokeKey: vi.fn(async () => {}), me: vi.fn(async () => null), signinStart: vi.fn(), signinStatus: vi.fn(), signinFinish: vi.fn(), signinCancel: vi.fn(), pauseAccount: vi.fn(), removeAccount: vi.fn(), ...over };
   const reply = (c: Command): Reply => {
     if (c.type === "gateway.status") return { type: "gateway_status", run: info.run, upstreams: [], clients_seen: [], models: [], accounts: info.accounts! };
     if (c.type === "gateway.usage") return { type: "gateway_usage", by: c.by ?? "model", bucket: c.bucket ?? "day", from: c.from, to: c.to, rows: [{ at: c.to - DAY, key: c.by === "account" ? "gwa_1" : "", requests: 40, errors: 1, input_tokens: 1000, output_tokens: 500, cache_read_tokens: 3000, cache_write_tokens: 0, cost_micros: 1_000_000 }] };
@@ -71,8 +74,26 @@ async function open(tab?: string) {
   return dialog;
 }
 
+/** "Your model access" as the relay answers it: `manages` decides the switch. */
+const me = (manages: boolean): GatewayMe => ({
+  owner: "acme",
+  person: manages ? "usr_matthew" : "usr_lin",
+  name: manages ? "Matthew" : "Lin",
+  role: manages ? "admin" : "member",
+  manages,
+  host: "model-access",
+  signins: ["claude"],
+  live: true,
+  url: PLAN.public!.url!,
+  accounts: manages ? info.accounts! : [],
+  others: manages ? [] : [{ provider: "claude", state: "ready" }],
+  keys: [],
+  keys_seen: [],
+});
+
 afterEach(() => {
   closeGatewayPopup();
+  closeGatewayMe();
   vi.restoreAllMocks();
 });
 
@@ -129,5 +150,31 @@ describe("the gateway's popup", () => {
     confirm.mockReturnValue(true);
     await revoke();
     await waitFor(() => expect(api.revokeKey).toHaveBeenCalledWith("acme", "gwc_ci"));
+  });
+});
+
+describe("your model access", () => {
+  it("switches a manager between You and Whole gateway; a member sees only You", async () => {
+    const { api } = setup({ me: vi.fn(async () => me(true)) });
+    await userEvent.click(await screen.findByRole("button", { name: "Your model access" }));
+    let mine = await screen.findByRole("dialog", { name: "Your model access" });
+    await waitFor(() => expect(mine).toHaveTextContent("Claude · matthew@example.com"));
+    expect(api.me).toHaveBeenCalledWith("acme");
+    await userEvent.click(within(mine).getByRole("button", { name: "Whole gateway" }));
+    const whole = await screen.findByRole("dialog", { name: "Model gateway" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Your model access" })).toBeNull());
+    // And back: the gateway's header has You.
+    await userEvent.click(within(whole).getByRole("button", { name: "You" }));
+    mine = await screen.findByRole("dialog", { name: "Your model access" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Model gateway" })).toBeNull());
+
+    closeGatewayMe();
+    vi.mocked(api.me).mockImplementation(async () => me(false));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Your model access" })).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Your model access" }));
+    mine = await screen.findByRole("dialog", { name: "Your model access" });
+    await waitFor(() => expect(mine).toHaveTextContent("And 1 account others connected"));
+    expect(mine).not.toHaveTextContent("matthew@");
+    expect(within(mine).queryByRole("button", { name: "Whole gateway" })).toBeNull();
   });
 });

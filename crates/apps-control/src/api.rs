@@ -132,6 +132,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/source"), get(deploy_source))
         .route(&format!("{env}/deploys/{{dep}}/output"), get(deploy_output))
         .route(&format!("{env}/deploys/{{dep}}/rollback"), post(rollback))
+        .route(&format!("{env}/views/{{name}}"), get(get_view).put(put_view).delete(delete_view))
         .route(&format!("{env}/deploys/{{dep}}/rollout"), post(rollout_action))
         .route(&format!("{env}/rollback"), post(rollback_previous))
         .route(&format!("{env}/data-rollback"), get(data_rollback))
@@ -149,6 +150,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/instances/{{name}}/restart"), post(restart_instance))
         .route(&format!("{env}/files"), get(read_files).put(write_files).layer(DefaultBodyLimit::max(crate::shell::FILES_MAX)))
         .route(&format!("{env}/sleep"), post(sleep))
+        .route(&format!("{env}/data/reset"), post(reset_data))
         .route(&format!("{env}/wake"), post(wake))
         .route(&format!("{env}/variables"), get(variables).patch(change_variables))
         .route(&format!("{env}/diff"), get(env_diff))
@@ -214,6 +216,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
         .route("/v1/apps/ssh", get(ssh_info))
+        .route("/v1/apps/health", get(health))
         .route("/v1/apps/import", post(import))
         // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
         // token the only credential.
@@ -1885,6 +1888,34 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
+/// Views are roll previews' plumbing for its flows runs (in process, as the operator): no grant
+/// or token makes one, and of people only an admin, who acts as the operator.
+fn only_operator(apps: &Apps, ext: &Extensions) -> Result<(), Error> {
+    let person_ok = ext.get::<roll_auth::SignedIn>().is_none_or(|s| s.admin);
+    let operator = roll_auth::Grant::on(ext).is_none() && person_ok && (roll_auth::Operator::on(ext) || apps.cfg.open);
+    if !operator {
+        return Err(Error::Forbidden("views are roll previews' (the operator's), for its flows runs".into()));
+    }
+    Ok(())
+}
+
+async fn put_view(State(apps): S, Path((id, env, name)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    only_operator(&apps, &ext)?;
+    let (v, made) = apps.put_view(&id, &env, &name, body(&b)?, actor(&ext)).await?;
+    Ok((if made { StatusCode::CREATED } else { StatusCode::OK }, Json(v)).into_response())
+}
+
+async fn get_view(State(apps): S, Path((id, env, name)): Path<(String, String, String)>, ext: Extensions) -> R {
+    only_operator(&apps, &ext)?;
+    ok(apps.get_view(&id, &env, &name).await?)
+}
+
+async fn delete_view(State(apps): S, Path((id, env, name)): Path<(String, String, String)>, ext: Extensions) -> R {
+    only_operator(&apps, &ext)?;
+    apps.delete_view(&id, &env, &name).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[derive(Deserialize)]
 struct RolloutBody {
     action: crate::model::RolloutAction,
@@ -1986,6 +2017,12 @@ async fn restart_instance(State(apps): S, Path((id, env, name)): Path<(String, S
 
 async fn sleep(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.sleep(&id, &env).await?)
+}
+
+/// `POST …/data/reset`: a preview's template previews emptied and its seed due again (roll
+/// previews' reset; [`Apps::reset_preview_data`]).
+async fn reset_data(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.reset_preview_data(&id, &env).await?)
 }
 
 async fn wake(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
@@ -2275,6 +2312,16 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
             drop(hold);
         })
         .into_response())
+}
+
+/// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
+/// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
+/// many values were moved onto the current one so far. `views: true`: what this roll apps can do,
+/// for a client that checks before it asks (roll previews' flows).
+async fn health(State(apps): S) -> R {
+    let r = apps.db(|s| s.resealed()).await?;
+    let resealed = if r.all { json!("all") } else { json!(r.resealed) };
+    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true }))
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's

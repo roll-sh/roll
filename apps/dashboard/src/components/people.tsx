@@ -7,6 +7,7 @@ import { AppShell } from "./app-shell";
 import { Link } from "./link";
 import { LoadFailed } from "./loading";
 import { PersonCredentials } from "./person-credentials";
+import { SignInAsYourself } from "./sign-in-yourself";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -32,8 +33,9 @@ function Section({ title, lead, children }: { title: string; lead?: ReactNode; c
 const parseDomains = (text: string) => [...new Set(text.split(/[\s,]+/).map((d) => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean))];
 
 /** `/dashboard/people` (admins, or the operator's token): whose addresses sign in, the people
- *  added, and everyone with an account. The operator's token invites the first person here. */
-export function PeoplePage() {
+ *  added, and everyone with an account. The operator's token invites the first person here, and
+ *  (`yourself`, from "Sign in as yourself") becomes the person who holds its owner. */
+export function PeoplePage({ yourself = false }: { yourself?: boolean }) {
   const session = useSession();
   const operator = useOperatorToken();
   const [users, setUsers] = useState<User[] | null>(null);
@@ -72,6 +74,7 @@ export function PeoplePage() {
           <LoadFailed what="People" error={failed ?? ""} onRetry={() => void load()} />
         ) : (
           <div className="space-y-10">
+            {yourself && operator && session.status !== "signed_in" && <SignInAsYourself users={users} />}
             <WhoCanSignIn policy={policy} users={users} mine={session.status === "signed_in" ? session.user.email : ""} onSaved={setPolicy} />
             <PeopleList users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
           </div>

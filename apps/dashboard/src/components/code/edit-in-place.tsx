@@ -1,5 +1,5 @@
 import { Pencil, Plus } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { Markdown } from "./markdown";
 
 /** A failed save says why and keeps what was typed (it never closes the editor). */
@@ -77,17 +77,56 @@ export function EditableTitle({ value, canEdit, onSave, children }: { value: str
 }
 
 /** A description in Markdown, with an Edit for its writers: the text as typed while editing. */
-export function EditableBody({ value, canEdit, onSave, className = "" }: { value: string; canEdit: boolean; onSave: (body: string) => Promise<unknown>; className?: string }) {
+export function EditableBody({
+  value,
+  canEdit,
+  onSave,
+  template,
+  className = "",
+  repo,
+}: {
+  value: string;
+  canEdit: boolean;
+  onSave: (body: string) => Promise<unknown>;
+  /** What an empty description starts from when it's edited (a pull request's: the repo's template), null for nothing. */
+  template?: () => Promise<string | null>;
+  className?: string;
+  /** Links `#N` in it to the repo's issue or pull request. */
+  repo?: string;
+}) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(value);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [templated, setTemplated] = useState(false);
+  // Which Edit this is, and whether anything was typed in it: a template fills only the session
+  // that asked for it, before its first keys (a slow read can't land on a later one, or a save).
+  const session = useRef({ n: 0, typed: false, open: false });
+  const edit = () => {
+    setText(value);
+    setError(null);
+    setTemplated(false);
+    setEditing(true);
+    const mine = (session.current = { n: session.current.n + 1, typed: false, open: true });
+    if (value.trim() || !template) return;
+    void template()
+      .catch(() => null)
+      .then((t) => {
+        if (!t?.trim() || session.current !== mine || mine.typed || !mine.open) return;
+        setText(t);
+        setTemplated(true);
+      });
+  };
+  const close = () => {
+    session.current.open = false;
+    setEditing(false);
+  };
   if (!editing)
     return (
       <div className="group/body relative">
-        {value.trim() ? <Markdown source={value} className={className} /> : <p className="text-[13px] text-subtle">No description.</p>}
+        {value.trim() ? <Markdown source={value} className={className} repo={repo} /> : <p className="text-[13px] text-subtle">No description.</p>}
         {canEdit && (
-          <button type="button" aria-label="Edit the description" title="Edit the description" className={`${editBtn} absolute -top-1 -right-2`} onClick={() => (setText(value), setError(null), setEditing(true))}>
+          <button type="button" aria-label="Edit the description" title="Edit the description" className={`${editBtn} absolute -top-1 -right-2`} onClick={edit}>
             <Pencil className="size-3.5" strokeWidth={1.5} />
           </button>
         )}
@@ -98,7 +137,7 @@ export function EditableBody({ value, canEdit, onSave, className = "" }: { value
       className="space-y-2"
       onSubmit={(e) => {
         e.preventDefault();
-        void attempt(() => onSave(text), setBusy, setError).then((ok) => ok && setEditing(false));
+        void attempt(() => onSave(text), setBusy, setError).then((ok) => ok && close());
       }}
     >
       <textarea
@@ -106,33 +145,88 @@ export function EditableBody({ value, canEdit, onSave, className = "" }: { value
         value={text}
         aria-label="Description"
         rows={Math.min(20, Math.max(6, text.split("\n").length + 1))}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => {
+          session.current.typed = true;
+          setText(e.target.value);
+        }}
         className="w-full resize-y rounded-lg border border-line-2 bg-bg px-3 py-2 font-mono text-[12.5px] leading-relaxed text-fg outline-none focus:border-accent/60"
       />
       <div className="flex items-center gap-2">
         <button type="submit" disabled={busy || text === value} className={primary}>
           {busy ? "Saving…" : "Save"}
         </button>
-        <button type="button" onClick={() => setEditing(false)} className={btn}>
+        <button type="button" onClick={close} className={btn}>
           Cancel
         </button>
-        <span className="text-[11.5px] text-subtle">Markdown</span>
+        <span className="text-[11.5px] text-subtle">{templated ? "Markdown · from the repo's template" : "Markdown"}</span>
         {error && <span className="text-[12px] text-danger">{error}</span>}
       </div>
     </form>
   );
 }
 
-/** Close or reopen, for its writers: a closed issue or pull request comes back. */
-export function OpenClose({ open, onSet }: { open: boolean; onSet: (open: boolean) => Promise<unknown> }) {
+/**
+ * Closing an issue the way it ended (GitHub's close reasons): completed (`done`), not planned
+ * (`closed`), or a duplicate of another (`closed`, with a comment that says which, its `#N` a link).
+ * A finished one reopens.
+ */
+export function IssueClose({
+  open,
+  onState,
+  onDuplicate,
+}: {
+  open: boolean;
+  onState: (state: "open" | "done" | "closed") => Promise<unknown>;
+  onDuplicate: (number: number) => Promise<unknown>;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dup, setDup] = useState<string | null>(null);
+  const run = (fn: () => Promise<unknown>) => void attempt(fn, setBusy, setError);
+  const note = error && <span className="text-[12px] text-danger">{error}</span>;
+  if (!open)
+    return (
+      <span className="inline-flex items-center gap-2">
+        <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("open"))}>
+          {busy ? "…" : "Reopen"}
+        </button>
+        {note}
+      </span>
+    );
+  if (dup !== null) {
+    const n = Number(dup.replace(/^#/, ""));
+    const ok = Number.isSafeInteger(n) && n > 0;
+    return (
+      <form
+        className="inline-flex flex-wrap items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (ok) run(async () => (await onDuplicate(n), setDup(null)));
+        }}
+      >
+        <input autoFocus value={dup} onChange={(e) => setDup(e.target.value)} placeholder="#12" aria-label="Duplicate of issue number" inputMode="numeric" className="h-7 w-20 rounded-md border border-line-2 bg-bg px-2 font-mono text-[12.5px] outline-none focus:border-accent/60" />
+        <button type="submit" disabled={busy || !ok} className={btn}>
+          {busy ? "…" : "Close as duplicate"}
+        </button>
+        <button type="button" onClick={() => setDup(null)} className={btn}>
+          Cancel
+        </button>
+        {note}
+      </form>
+    );
+  }
   return (
-    <span className="inline-flex items-center gap-2">
-      <button type="button" disabled={busy} className={btn} onClick={() => void attempt(() => onSet(!open), setBusy, setError)}>
-        {busy ? "…" : open ? "Close" : "Reopen"}
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("done"))}>
+        {busy ? "…" : "Close as completed"}
       </button>
-      {error && <span className="text-[12px] text-danger">{error}</span>}
+      <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("closed"))}>
+        Not planned
+      </button>
+      <button type="button" disabled={busy} className={btn} onClick={() => setDup("")}>
+        Duplicate…
+      </button>
+      {note}
     </span>
   );
 }

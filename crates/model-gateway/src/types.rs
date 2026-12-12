@@ -44,6 +44,8 @@ pub struct ClientRef {
     /// A key for the public address.
     pub public: bool,
     pub limits: KeyLimits,
+    /// Who made it (a roll user id): whose daily budget it uses when that's per person.
+    pub created_by: Option<String>,
 }
 
 /// One finished request, for the store (usage roll-ups and the request log).

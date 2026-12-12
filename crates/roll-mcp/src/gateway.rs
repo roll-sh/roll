@@ -8,7 +8,10 @@
 //! - **Pinned definitions.** A review stores what the upstream lists for each tool and its hash
 //!   (`roll_access::upstreams`). A tool is listed and callable only while what the upstream lists
 //!   now hashes the same; one that changed, or is new, is held until the operator reviews again.
-//!   What a model is shown is always the pinned copy.
+//!   What a model is shown is always the pinned copy. A hold tells someone ([`Gateway::tell_held`]):
+//!   one `upstream_changed` alert per item and what it lists now, an audit row and
+//!   `tools/list_changed` to open listens; and a review looks for its names in other upstreams'
+//!   pins ([`Gateway::rescan`]), which alerts and never holds.
 //! - **Curation.** The operator may list a pinned tool under another name, describe it in their
 //!   own words, hide it, or hold it at a stricter action than its annotations gave it
 //!   ([`curate`]). That's kept beside the pin, so the hash and the check above don't move; the
@@ -81,7 +84,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use health::Outcome;
 use axum::{Json, Router};
-use roll_access::upstreams::{self, Auth, CredentialView, ItemKind, Kept, Pinned, PinnedItem, Upstream};
+use roll_access::upstreams::{self, Auth, Change, CredentialView, ItemKind, Kept, Pinned, PinnedItem, Upstream};
 use roll_access::{Access, Error};
 use roll_auth::lockdown;
 use roll_auth::mcp::{CAPABILITIES, CLIENT_INFO, MODERN, VERSION};
@@ -1129,6 +1132,8 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
     let (up, pins) = g.read(&up.id).await?;
     let (_, items) = g.read_items(&up.id).await?;
     tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), prompts_and_resources = items.len(), acknowledged = ?acked, not_pinned = held_back.len(), by = %by(&ext), "an upstream MCP server's tools were reviewed");
+    // Its names are listed from now: other upstreams' pins that name them are alerted, never held.
+    g.rescan(&up).await;
     let mut v = g.view(&up, &pins, &items, Ok(listed), &others);
     // Pinning everything it lists leaves out what has findings, and says so.
     v["not_pinned"] = json!(held_back);
@@ -2266,18 +2271,15 @@ impl Gateway {
     }
 
     /// The listed names an upstream's tools must not claim ([`scan::Others`]): roll's own, and the
-    /// tools of the upstreams an agent may be offered beside it that its reviewer may know of. For
-    /// one in a project, its project's and the deployment's `oauth` ones (every signed-in person
-    /// lists those), so a finding never tells a project's admin what another project has; for the
-    /// deployment's, every one.
+    /// tools of the upstreams an agent may be offered beside it that its reviewer may know of
+    /// ([`near`]).
     async fn others(&self, up: &Upstream) -> Result<scan::Others, Error> {
         let (a, me) = (self.access.clone(), up.clone());
         let theirs = blocking(move || {
             let mut out = Vec::new();
             let mut all_pins = a.pinned_all()?;
             for u in a.upstreams()? {
-                let near = me.project.is_none() || u.project == me.project || (u.project.is_none() && u.auth == Auth::Oauth);
-                if u.id == me.id || !near {
+                if u.id == me.id || !near(&me, &u) {
                     continue;
                 }
                 for p in all_pins.remove(&u.id).unwrap_or_default() {
@@ -2289,6 +2291,117 @@ impl Gateway {
         })
         .await?;
         Ok(scan::Others::new(crate::tools::all().iter().map(|t| t.name.to_string()).chain(theirs)))
+    }
+
+    /// What a re-list found unlike `up`'s review (docs/mcp.md, "When a pin is held"): each changed,
+    /// gone or new tool, prompt or resource, with the scan's finding kinds of a tool it lists now,
+    /// told once for what it is ([`Access::upstream_held`]). The pins hold whether or not it's told:
+    /// a failure is logged.
+    async fn tell_held(&self, up: &Upstream, listed: &Listed) {
+        let (a, id) = (self.access.clone(), up.id.clone());
+        let (pins, items) = match blocking(move || Ok((a.pinned(&id)?, a.pinned_items(&id)?))).await {
+            Ok(p) => p,
+            Err(e) => return tracing::warn!(upstream = %up.id, error = %e, "reading an upstream's pins to tell what's held"),
+        };
+        let name = |d: &Value| d["name"].as_str().unwrap_or_default().to_string();
+        // Tools first: a changed or new one is scanned as it's listed now, against the names it
+        // must not claim (read only when there's one to scan).
+        let mut found: Vec<(Change, Option<&Value>)> = Vec::new();
+        for p in &pins {
+            match listed.tools.iter().find(|t| t["name"] == p.name.as_str()) {
+                None => found.push((held_change("tool", &p.name, "gone", format!("{}>gone", p.hash)), None)),
+                Some(t) => {
+                    let now = upstreams::definition_hash(t);
+                    if now != p.hash {
+                        found.push((held_change("tool", &p.name, "changed", format!("{}>{now}", p.hash)), Some(t)));
+                    }
+                }
+            }
+        }
+        for t in listed.tools.iter().filter(|t| !pins.iter().any(|p| t["name"] == p.name.as_str())) {
+            found.push((held_change("tool", &name(t), "new", upstreams::definition_hash(t)), Some(t)));
+        }
+        for i in &items {
+            let kind = i.kind.as_str();
+            match listed.item(i.kind, &i.name) {
+                None => found.push((held_change(kind, &i.name, "gone", format!("{}>gone", i.hash)), None)),
+                Some(d) => {
+                    let now = upstreams::item_hash(i.kind, d);
+                    if now != i.hash {
+                        found.push((held_change(kind, &i.name, "changed", format!("{}>{now}", i.hash)), None));
+                    }
+                }
+            }
+        }
+        for (kind, d) in listed.items.iter().filter(|(k, d)| !items.iter().any(|i| i.kind == *k && d["name"] == i.name.as_str())) {
+            found.push((held_change(kind.as_str(), &name(d), "new", upstreams::item_hash(*kind, d)), None));
+        }
+        if found.is_empty() {
+            return;
+        }
+        if found.iter().any(|(_, d)| d.is_some()) {
+            match self.others(up).await {
+                Ok(others) => {
+                    for (c, d) in found.iter_mut() {
+                        if let Some(d) = *d {
+                            c.findings = finding_kinds(&scan::scan(d, &others));
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(upstream = %up.id, error = %e, "reading the names an upstream's tools must not claim"),
+            }
+        }
+        let changes: Vec<Change> = found.into_iter().map(|(c, _)| c).collect();
+        let (a, held) = (self.access.clone(), up.clone());
+        match blocking(move || a.upstream_held(&held, &changes)).await {
+            Ok(told) if !told.is_empty() => tracing::info!(upstream = %up.id, name = %up.name, items = told.len(), "an upstream MCP server lists something unlike its review: held and alerted"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(upstream = %up.id, error = %e, "telling what an upstream's review holds"),
+        }
+    }
+
+    /// Other upstreams' pinned tools that name `by`'s (just reviewed) where an agent may be offered
+    /// both ([`near`]), alerted once per tool and findings ([`Access::upstream_shadowed`]) and never
+    /// held: a well-chosen name must not take another project's tools offline. Scanned as their
+    /// review scanned them, against `by`'s names alone; a failure is logged.
+    async fn rescan(&self, by: &Upstream) {
+        let (a, me) = (self.access.clone(), by.clone());
+        let done = blocking(move || {
+            let mut all = a.pinned_all()?;
+            let mine = all.remove(&me.id).unwrap_or_default();
+            let names: Vec<String> = mine.iter().flat_map(|p| [format!("{}{}{}", me.name, upstreams::SEPARATOR, p.name), listed_as(&me, p)]).collect();
+            if names.is_empty() {
+                return Ok(0);
+            }
+            let theirs = scan::Others::new(names.iter().cloned());
+            let mut told = 0;
+            for u in a.upstreams()? {
+                if u.id == me.id || !near(&u, &me) {
+                    continue;
+                }
+                let mut found = Vec::new();
+                for p in all.remove(&u.id).unwrap_or_default() {
+                    // Most pins name none of them: only those that do are scanned.
+                    let text = p.definition.to_string();
+                    if !names.iter().any(|n| text.contains(n.as_str())) {
+                        continue;
+                    }
+                    let before = scan::scan(&p.definition, &scan::Others::default());
+                    let named: Vec<scan::Finding> = scan::scan(&p.definition, &theirs).into_iter().filter(|f| f.kind == scan::Kind::Shadowing && !before.contains(f)).collect();
+                    if !named.is_empty() {
+                        found.push(Change { findings: finding_kinds(&named), ..held_change("tool", &p.name, "shadowing", format!("{}>{}", p.hash, scan::digest(&named))) });
+                    }
+                }
+                told += a.upstream_shadowed(&u, &me, &found)?.len();
+            }
+            Ok(told)
+        })
+        .await;
+        match done {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(upstream = %by.id, name = %by.name, tools = n, "other upstreams' pinned tools name a reviewed upstream's: alerted"),
+            Err(e) => tracing::warn!(upstream = %by.id, error = %e, "looking for a reviewed upstream's names in other upstreams' pins"),
+        }
     }
 
     fn session(&self, id: &str) -> Option<Session> {
@@ -2715,7 +2828,10 @@ impl Gateway {
             }
         }
         match self.list_live(up, lane).await {
-            Ok(_) => {
+            Ok(listed) => {
+                if up.reviewed_at.is_some() {
+                    self.tell_held(up, &listed).await;
+                }
                 if marked {
                     let (a, id) = (self.access.clone(), up.id.clone());
                     if let Err(e) = blocking(move || a.mark_upstream_up(&id)).await {
@@ -2857,6 +2973,27 @@ impl Gateway {
         }
         out
     }
+}
+
+/// Whether an agent offered `me`'s tools may be offered `other`'s beside them, as `me`'s reviewer
+/// may know of it: for one in a project, its project's and the deployment's `oauth` ones (every
+/// signed-in person lists those), so nothing tells a project's admin what another project has;
+/// for the deployment's, every one.
+fn near(me: &Upstream, other: &Upstream) -> bool {
+    me.project.is_none() || other.project == me.project || (other.project.is_none() && other.auth == Auth::Oauth)
+}
+
+/// One item as a hold names it, its findings still to read.
+fn held_change(kind: &'static str, name: &str, change: &'static str, claim: String) -> Change {
+    Change { kind, name: clip(name, 128), change, findings: Vec::new(), claim }
+}
+
+/// The kinds of `findings`, each once: what an alert names (never a span).
+fn finding_kinds(findings: &[scan::Finding]) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = findings.iter().map(|f| f.kind.as_str()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
 }
 
 /// A pinned prompt or resource as `/v1/mcp` lists it: the reviewed definition under the gateway's

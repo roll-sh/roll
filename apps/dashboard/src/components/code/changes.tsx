@@ -45,6 +45,9 @@ import {
 import { RepoConversation } from "@/components/bots/comments";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
+/** `o` without `k`. */
+const omit = (o: Record<string, string>, k: string) => Object.fromEntries(Object.entries(o).filter(([key]) => key !== k));
+
 type Filter = "active" | ChangeState | "all";
 
 const FILTERS: { label: string; value: Filter }[] = [
@@ -158,6 +161,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const [selection, setSelection] = useState<LineSelection | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   const [replying, setReplying] = useState<string | null>(null);
+  // Suggestions picked to apply as one revision: thread → comment.
+  const [batch, setBatch] = useState<Record<string, string>>({});
   const [verdict, setVerdict] = useState<Verdict>("comment");
   const submitRef = useRef<HTMLButtonElement>(null);
   const writer = !!repo && canWrite(info, repo);
@@ -261,6 +266,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           reply: (t, body) => run(`reply-${t}`, () => codeApi.reply(t, body)),
           setResolved: (t, resolved) => run(`resolve-${t}`, () => (resolved ? codeApi.resolveThread(t) : codeApi.unresolveThread(t))),
           apply: (t, comment) => run(`apply-${comment}`, () => codeApi.applySuggestion(t, comment)),
+          // One suggestion per thread: picking another of the same thread replaces it.
+          batch: { picked: batch, toggle: (t, comment) => setBatch((b) => (b[t] === comment ? omit(b, t) : { ...b, [t]: comment })) },
           replying,
           onReplyDone: () => setReplying(null),
         };
@@ -461,10 +468,39 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               <div className="min-w-0 space-y-5">
                 {(c.body.trim() || writer) && (
                   <section className={`${sheet} px-5 py-4`}>
-                    <EditableBody value={c.body} canEdit={writer && c.state !== "landed"} onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())} className="text-[13.5px]" />
+                    <EditableBody
+                      repo={r.full_name}
+                      value={c.body}
+                      canEdit={writer && c.state !== "landed"}
+                      onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())}
+                      template={() => import("@/lib/repo-templates").then((m) => m.loadPullRequestTemplate(r.full_name, r.default_branch))}
+                      className="text-[13.5px]"
+                    />
                   </section>
                 )}
                 <RepoConversation repo={r} kind="change" id={c.id} />
+                {Object.keys(batch).length > 0 && writer && (
+                  <div role="status" className={`${sheet} flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 text-[13px]`}>
+                    <span className="min-w-0 flex-1 text-muted">
+                      {Object.keys(batch).length === 1 ? "1 suggestion" : `${Object.keys(batch).length} suggestions`} in a batch, applied as one revision
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void run("apply-batch", () => codeApi.applySuggestions(c.id, Object.entries(batch).map(([thread, comment]) => ({ thread, comment })))).then(
+                          (ok) => ok && setBatch({}),
+                        )
+                      }
+                      disabled={busy !== null}
+                      className={primary}
+                    >
+                      {busy === "apply-batch" ? <span className="shimmer">Applying…</span> : "Apply as one revision"}
+                    </button>
+                    <button type="button" onClick={() => setBatch({})} disabled={busy !== null} className={btn}>
+                      Clear
+                    </button>
+                  </div>
+                )}
                 <section aria-label="Files">
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>

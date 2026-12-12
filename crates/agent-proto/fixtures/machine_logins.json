@@ -477,7 +477,8 @@
                 "label": "Acme",
                 "email": "ada@example.com",
                 "state": "ready",
-                "created_at": 1762000000000
+                "created_at": 1762000000000,
+                "added_by": "own_ada"
               },
               {
                 "id": "gwa_9b8a7c6d5e4f3a21",
@@ -487,6 +488,15 @@
                 "error": "429: rate limited",
                 "cooling_until": 1762000060000,
                 "created_at": 1762000000000
+              },
+              {
+                "id": "gwa_1c2d3e4f5a6b7c8d",
+                "provider": "codex",
+                "label": "Plus",
+                "email": "ada@example.com",
+                "state": "paused",
+                "created_at": 1762000000000,
+                "added_by": "own_ada"
               }
             ]
           },
@@ -518,7 +528,18 @@
       },
       "appearance": {
         "color": "violet",
-        "kind": "cloud"
+        "kind": "cloud",
+        "role": "management",
+        "tags": [
+          "eu"
+        ]
+      },
+      "temporary": {
+        "lifetime": {
+          "idle_hours": 24
+        },
+        "expires_at": 1762086400000,
+        "waiting": "it hosts the gateway"
       },
       "created_at": 1762000000000,
       "last_seen": 1762000000000

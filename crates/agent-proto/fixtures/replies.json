@@ -7,6 +7,13 @@
     "id": "thr_a1b2c3d4e5f60718"
   },
   {
+    "type": "bot_started",
+    "id": "thr_a1b2c3d4e5f60718",
+    "dropped": [
+      "gwc_0123456789abcdef"
+    ]
+  },
+  {
     "type": "diff",
     "stat": {
       "files": 1,
@@ -178,7 +185,9 @@
         "models": [
           "claude-*"
         ],
-        "daily_tokens": 2000000
+        "daily_tokens": 2000000,
+        "per_person": true,
+        "person": "own_ana"
       },
       "last4": "k3qa",
       "created_by": "ada",
@@ -261,7 +270,8 @@
         "label": "Acme",
         "email": "ada@example.com",
         "state": "ready",
-        "created_at": 1762000000000
+        "created_at": 1762000000000,
+        "added_by": "own_ada"
       },
       {
         "id": "gwa_9b8a7c6d5e4f3a21",
@@ -271,6 +281,15 @@
         "error": "429: rate limited",
         "cooling_until": 1762000060000,
         "created_at": 1762000000000
+      },
+      {
+        "id": "gwa_1c2d3e4f5a6b7c8d",
+        "provider": "codex",
+        "label": "Plus",
+        "email": "ada@example.com",
+        "state": "paused",
+        "created_at": 1762000000000,
+        "added_by": "own_ada"
       }
     ]
   },
@@ -362,7 +381,8 @@
   {
     "type": "gateway_signin_status",
     "id": "gws_7a1c2e9f0b3d4c58",
-    "state": "waiting"
+    "state": "waiting",
+    "added_by": "own_ada"
   },
   {
     "type": "gateway_signin_status",
@@ -526,5 +546,10 @@
     "type": "error",
     "code": "machine_offline",
     "message": "the machine isn't connected"
+  },
+  {
+    "type": "error",
+    "code": "key_gone",
+    "message": "the model gateway's key gwc_0123456789abcdef isn't kept on this machine"
   }
 ]

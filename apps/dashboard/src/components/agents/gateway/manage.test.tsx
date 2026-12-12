@@ -3,16 +3,19 @@
  * the owner's machines (one that can't take it says why) and a new sandbox, and runs without a
  * dialog, one line saying how it goes, what it left to do once it's done, and Try again when it
  * failed, the gateway staying where it was. Removing asks first, saying what's deleted, then
- * offers to delete the sandbox one click rented for it.
+ * offers to delete the sandbox one click rented for it. A gateway on a sandbox whose roll is too
+ * old for sign-ins updates in one click: a new sandbox, what didn't move counted, the old one
+ * offered for deletion, its other work said first.
  */
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, GatewayInfo, GatewayMoved, GatewayPlan } from "@/lib/agents-api";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
-import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
-import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
-import { GatewayMenu, ManageLine, resetGatewayManage } from "./manage";
+import { MOVE_OLD_KEY } from "@/lib/gateway-move";
+import { machine, machineConfig, mirrored, provider, SEAL_KEY, thread } from "@/test/agents";
+import { agentsHarness, fakeServices, renderAgents, SIZE } from "@/test/agents-render";
+import { GatewayMenu, ManageLine, resetGatewayManage, UpdateGatewayLine } from "./manage";
 
 const running: GatewayInfo = { settings: { enabled: true, port: 8790 }, keys: [], clients: [], run: { state: "running", addresses: ["127.0.0.1:8790"], since: 1 } };
 const info = (name: string, gateway?: GatewayInfo) => ({ hostname: name, os: "linux" as const, arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider()], settings: machineConfig({}, gateway ? { gateway } : {}), seal_key: SEAL_KEY });
@@ -113,5 +116,45 @@ describe("the gateway card's menu", () => {
     expect(api.leave).not.toHaveBeenCalled();
     expect(api.remove).not.toHaveBeenCalled();
     expect(sent).toEqual([]);
+  });
+
+  it("updates a gateway too old for sign-ins on a new sandbox, says what didn't move, and offers the old one", async () => {
+    const asked: string[] = [];
+    vi.spyOn(window, "confirm").mockImplementation((q) => (asked.push(String(q)), true));
+    const fresh = machine({ id: "mch_new", name: "model-access-2", sandbox: { size: "small", tier: "shared", status: "running" }, info: info("model-access-2") });
+    let h: ReturnType<typeof agentsHarness> | undefined;
+    const create = vi.fn(async () => {
+      h!.client.enqueue({ type: "machine", cursor: 2, machine: fresh });
+      return { sandbox: { id: "sbx_2", name: "model-access" }, machine: { id: fresh.id } } as never;
+    });
+    const list = vi.fn(async () => ({ sandboxes: [{ id: "sbx_1", machine: HOST.id }], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true }));
+    const remove = vi.fn(async () => null);
+    const move = vi.fn(async (): Promise<GatewayMoved> => ({ plan: { ...PLAN, host: fresh.id }, left: [{ what: "Anthropic's key", why: MOVE_OLD_KEY }, { what: "OpenAI's key", why: MOVE_OLD_KEY }], wiped: true }));
+    const api = { get: vi.fn(async () => PLAN), move } as unknown as GatewayApi;
+    h = agentsHarness({ machines: [HOST, LAPTOP], entities: [mirrored("thread", thread({ id: "thr_1" }), 3, HOST.id)], ctx: { services: fakeServices({ gateway: api, sandboxes: { list: list as never, create, remove } }) } });
+    renderAgents(
+      <>
+        <UpdateGatewayLine host={HOST} />
+        <ManageLine />
+      </>,
+      h,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Update the gateway" }));
+
+    expect(await screen.findByText("The gateway is up to date, on model-access-2.")).toBeInTheDocument();
+    expect(asked[0]).toMatch(/model-access keeps its 1 thread: only the gateway moves/);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(move).toHaveBeenCalledWith("acme", fresh.id);
+    expect(screen.getByText("2 API keys need adding again: Anthropic and OpenAI.")).toBeInTheDocument();
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("acme", "sbx_1"));
+    expect(asked[1]).toMatch(/^Delete the sandbox model-access too\? .*its 1 thread goes with it/);
+  });
+
+  it("moves an old sandbox's gateway to a new sandbox as the update", async () => {
+    const create = vi.fn(() => new Promise<never>(() => {}));
+    setup({}, { sandboxes: { create } });
+    await pick("Move to…", "A new sandbox");
+    expect(await screen.findByRole("status")).toHaveTextContent("Updating the gateway…");
+    expect(create).toHaveBeenCalledWith("acme", expect.objectContaining({ name: "model-access" }));
   });
 });

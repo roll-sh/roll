@@ -220,6 +220,8 @@ pub(crate) struct BotChild {
     pub isolated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<agent_proto::BotPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<agent_proto::BotGateway>,
 }
 
 /// What a bot's thread keeps for its provider sessions (docs/code/bots.md §7.3: the turn's token
@@ -232,6 +234,11 @@ pub(crate) struct BotPrivate {
     /// is opened only as the provider's session starts. `Debug` never prints the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<agent_proto::BotPool>,
+    /// The owner's model gateway for this turn (docs/code/bots.md §6.1): the bot's client key on
+    /// this home, its box always filled in here (`bot_start` takes it from the ones kept when the
+    /// relay names the client alone). `Debug` never prints the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<agent_proto::BotGateway>,
     /// How many agents the turn may run at once: with any, its session also gets this daemon's
     /// orchestrator MCP as server `agents`.
     #[serde(default)]
@@ -667,7 +674,7 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, lead, agents, private_to } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, gateway, lead, agents, private_to } => {
                 let spec = threads::NewThread {
                     // A lead's turn runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -681,7 +688,7 @@ impl Host {
                     title: Some(title),
                     orchestrator: false,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, agents }, lead, private_to).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
@@ -752,14 +759,15 @@ impl Host {
             Command::GatewayTest { upstream } => self.gateway_test(upstream.as_deref()).await,
             Command::GatewayRemove {} => self.gateway_remove().await,
             Command::GatewayStatus {} => self.gateway_status().await,
-            Command::GatewayUsage { from, to, by, bucket } => self.gateway_usage(from, to, by, bucket).await,
+            Command::GatewayUsage { from, to, by, bucket, clients } => self.gateway_usage(from, to, by, bucket, &clients).await,
             Command::GatewayLog { after, before, limit, errors } => self.gateway_log(after, before, limit, errors).await,
             Command::GatewayLogBody { seq } => self.gateway_log_body(seq).await,
-            Command::GatewaySigninStart { provider, flow } => self.gateway_signin_start(provider, flow).await,
+            Command::GatewaySigninStart { provider, flow, added_by } => self.gateway_signin_start(provider, flow, added_by).await,
             Command::GatewaySigninFinish { id, sealed } => self.gateway_signin_finish(&id, &sealed).await,
             Command::GatewaySigninStatus { id } => self.gateway_signin_status(&id).await,
             Command::GatewaySigninCancel { id } => self.gateway_signin_cancel(&id).await,
             Command::GatewayAccountRemove { account } => self.gateway_account_remove(&account).await,
+            Command::GatewayAccountPause { account, paused } => self.gateway_account_pause(&account, paused).await,
             Command::GatewayRestart {} => self.gateway_restart().await,
             Command::GatewayExport { move_id, seal_key } => self.gateway_export(&move_id, &seal_key).await,
             Command::GatewayImport { move_id, settings, sealed } => self.gateway_import(&move_id, *settings, &sealed).await,

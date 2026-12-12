@@ -556,6 +556,19 @@ impl Engine {
         if self.snapshot_for_earlier(r).await? {
             self.store.mark_step(&r.id, &r.head, "copies")?;
         }
+        // The whole preview's data reset (asked for all of it, or the project's schedule): what
+        // the backend holds for a service besides its branches goes too (roll apps' template
+        // previews), before this head's seed, and its own first-deploy seed runs again after the
+        // redeploy (docs/previews.md, "Seeds").
+        if reset_due || asked.iter().any(|a| a == "*") {
+            for svc in self.store.services(&r.id)? {
+                match self.apps.reset_data(&r.id, &svc.name).await {
+                    Ok(Some(emptied)) if !emptied.is_empty() => self.store.log(&r.id, &format!("{}: its own databases emptied too ({}), and its first-deploy seed runs again after the deploy", svc.name, emptied.join(", ")))?,
+                    Ok(_) => {}
+                    Err(e) => self.store.log(&r.id, &format!("{}: its own databases weren't emptied: {e:#}", svc.name))?,
+                }
+            }
+        }
         if reset_any || reset_due || !asked.is_empty() {
             self.store.update(&r.id, |row| {
                 // Only what this converge did: a reset asked for meanwhile stays asked.
@@ -1368,15 +1381,15 @@ impl Engine {
         // What each service's flows ran on; the checkpoints kept from an earlier head (their
         // runs not replayed: nothing they start from changed), the runs that passed whole, and
         // the other engines one of whose runs didn't come back.
-        let (flows_data, flows_kept, flows_passed, engines_failed, engines_missed) = match &flows_shot {
-            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone(), f.missed.clone()),
-            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        let (flows_data, flows_kept, flows_passed, engines_failed, engines_missed, not_its_code) = match &flows_shot {
+            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone(), f.missed.clone(), f.not_its_code.clone()),
+            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
         let data_of = |f: &crate::flows::FlowRun| -> (bool, Option<String>) {
             let svc = f.service.as_deref().unwrap_or(&first.name);
             flows_data.iter().find(|(s, ..)| s == svc).map(|(_, c, why)| (*c, why.clone())).unwrap_or((false, None))
         };
-        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false, engine: None, within_ms: None };
+        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false, engine: None, within_ms: None, coverage: false, view: None };
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
         let taken = match flows_shot {
@@ -1517,6 +1530,8 @@ impl Engine {
                 // The other engines that didn't replay the flows at this head: on the change.
                 if kept {
                     let _ = self.store.set_runtime_fact(&r.id, crate::FLOWS_MISSED, Some(&crate::FlowsMissed { head: r.build().to_string(), missed: engines_missed }));
+                    // And the flows it didn't replay because none of their code is in the push.
+                    let _ = self.store.set_runtime_fact(&r.id, crate::FLOWS_KEPT, Some(&crate::FlowsKept { head: r.build().to_string(), not_its_code }));
                 }
                 if kept && r.change_id.is_some() {
                     self.compare_with_default_branch(r).await;

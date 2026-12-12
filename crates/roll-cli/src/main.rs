@@ -7,6 +7,7 @@ mod mcp_code;
 mod mcp_catalogue;
 mod mcp_upstream;
 mod agent;
+mod agent_machines;
 mod automation;
 mod code;
 mod connect;

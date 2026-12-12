@@ -14,6 +14,10 @@ use serde_json::Value;
 /// Version of the daemon ↔ relay protocol. The relay refuses a `hello` with a different major.
 pub const PROTOCOL: u32 = 1;
 
+/// What a daemon answers (`invalid`) to a command its roll doesn't know, word for word in every
+/// release: the relay tells an older roll by it (a move from a gateway too old to export).
+pub const UNKNOWN_COMMAND: &str = "this machine's roll doesn't understand that command; update it";
+
 /// Milliseconds since the Unix epoch.
 pub type Millis = u64;
 
@@ -73,13 +77,13 @@ pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
 };
 pub use gateway::{
-    AccountState, Attempt, CircuitState, ClientSeen, GatewayAccount, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMember, GatewayMove, GatewayMoved,
-    GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
+    AccountState, Attempt, BotGateway, CircuitState, ClientSeen, GatewayAccount, GatewayAccountSet, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMe, GatewayMeUsage,
+    GatewayMember, GatewayMove, GatewayMoved, GatewayRole, GatewaySigninNew, GatewaySigninPaste, SharedAccount, UsageShare, GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
     RouteSpec, RouteTarget, SigninFlow, SigninState,
     SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
     gateway_limits,
 };
-pub use identity::{IdentityColor, MachineAppearance, MachineKind, ProjectIcon, ProjectLogo};
+pub use identity::{IdentityColor, MachineAppearance, MachineColor, MachineKind, MachineLifetime, MachineRole, ProjectIcon, ProjectLogo, Temporary};
 pub use pool::{
     BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
     PoolStatus, PoolStrategy, PoolWindow, pool_limits,
@@ -2262,6 +2266,10 @@ pub enum Command {
         /// home. Unset: the provider runs as the credential the relay decided.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<BotPool>,
+        /// The owner's model gateway (docs/code/bots.md §6.1): the turn's provider goes through
+        /// it with the bot's own client key on this home. Unset: as `pool` says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway: Option<Box<BotGateway>>,
         /// A lead's turn (docs/code/bots.md §7.5): it writes no code, so it gets no checkout. It
         /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
         #[serde(default, skip_serializing_if = "is_false")]
@@ -2539,6 +2547,10 @@ pub enum Command {
         by: UsageBy,
         #[serde(default)]
         bucket: UsageBucket,
+        /// Only these client keys' requests (at most [`gateway_limits::USAGE_CLIENTS`]); empty:
+        /// everyone's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clients: Vec<String>,
     },
     /// The request log, newest first: entries after `after` (live tail) or before `before`
     /// (paging back), at most `limit` ([`gateway_limits::LOG_PAGE`]).
@@ -2567,6 +2579,10 @@ pub enum Command {
         provider: SubscriptionProvider,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flow: Option<SigninFlow>,
+        /// Who it's for (a roll user id): the account it makes is theirs to pause and remove.
+        /// roll's relay sets it to the person who asked, whatever a caller sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_by: Option<String>,
     },
     /// Finish a browser sign-in: `sealed` is the address the provider sent the browser to (or the
     /// code its page showed), sealed to the host with [`gateway::signin_context`]`(id)`. Answers
@@ -2582,6 +2598,9 @@ pub enum Command {
     /// Sign an account out of the gateway: its tokens are deleted on the host.
     #[serde(rename = "gateway.account.remove")]
     GatewayAccountRemove { account: String },
+    /// Pause an account (no request goes to it; it stays signed in) or resume it.
+    #[serde(rename = "gateway.account.pause")]
+    GatewayAccountPause { account: String, paused: bool },
     /// Stop the gateway and open it again from what's stored here: its listeners bound again, its
     /// circuits, cool-downs and sign-ins in progress forgotten. Settings, keys, accounts, clients
     /// and history stay.
@@ -2766,6 +2785,13 @@ pub enum Reply {
     Ok,
     /// The command made a record (a project, thread, run or terminal).
     Created { id: String },
+    /// `bot.start`'s thread, and the bots' keys on the model gateway this machine stopped keeping
+    /// to make room for the turn's (it keeps at most 64): the relay revokes those.
+    BotStarted {
+        id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
+    },
     Diff(Diff),
     Entries { entries: Vec<FsEntry> },
     File(FileContent),
@@ -2862,6 +2888,9 @@ pub enum ErrorCode {
     /// The daemon didn't answer in time (from the relay).
     Timeout,
     Internal,
+    /// `bot.start`: the bot's key on the model gateway isn't kept on this machine, or can't be
+    /// opened here (sealed to a key it no longer has). The relay revokes it and issues another.
+    KeyGone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3066,9 +3095,12 @@ pub struct Machine {
     /// Set for roll-hosted sandboxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxInfo>,
-    /// Its colour and kind, as its owner set them (the relay's, like its name).
+    /// Its colour, kind, role and tags, as its owner set them (the relay's, like its name).
     #[serde(default, skip_serializing_if = "MachineAppearance::is_empty")]
     pub appearance: MachineAppearance,
+    /// Set when it's temporary: deleted (a sandbox) or unlinked (a computer) when its lifetime ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<Temporary>,
     pub created_at: Millis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<Millis>,
@@ -3183,7 +3215,7 @@ pub enum StreamEvent {
     /// A record changed (SSE `id:` is its cursor).
     Entity(Box<Mirrored>),
     /// A machine was added, renamed, connected or disconnected (SSE `id:` is its cursor).
-    Machine { cursor: u64, machine: Machine },
+    Machine { cursor: u64, machine: Box<Machine> },
     /// A machine was revoked.
     MachineRemoved { cursor: u64, machine: MachineId },
     /// Ephemeral (no SSE `id:`).

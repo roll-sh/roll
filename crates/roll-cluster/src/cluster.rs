@@ -1058,6 +1058,20 @@ impl Cluster {
         self.while_guarded(&g, fut).await
     }
 
+    /// [`Cluster::while_owner`] for work the next owner starts again (an import): it stops
+    /// (`None`) as soon as `key` starts being handed off, so the handoff doesn't wait out
+    /// `handoff_timeout` for work it would cut anyway, and count a failure. A GitHub import of a
+    /// large repository held a swap's handoff for 30 s and failed a deploy (2026-12-11).
+    pub async fn while_owner_yielding<T>(&self, key: &str, fut: impl Future<Output = T>) -> Option<T> {
+        let g = self.guard(key)?;
+        let ending = g.ending();
+        tokio::select! {
+            biased;
+            _ = ending => None,
+            v = self.while_guarded(&g, fut) => v,
+        }
+    }
+
     /// [`Cluster::while_owner`] under a guard already held.
     pub async fn while_guarded<T>(&self, g: &Guard, fut: impl Future<Output = T>) -> Option<T> {
         let mut fut = std::pin::pin!(fut);

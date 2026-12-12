@@ -1,4 +1,4 @@
-import { createFileRoute, notFound, useRouter } from "@tanstack/react-router";
+import { createFileRoute, notFound, redirect, useRouter } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
@@ -6,7 +6,7 @@ import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { EditableBody, EditableTitle, LabelsField, OpenClose, PriorityField } from "@/components/code/edit-in-place";
+import { EditableBody, EditableTitle, IssueClose, LabelsField, PriorityField } from "@/components/code/edit-in-place";
 import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
@@ -34,11 +34,13 @@ const STATE: Record<WorkItem["state"], { label: string; icon: LucideIcon }> = {
  * labels and its pull requests. Writers hand it to a bot there, or take it back.
  */
 export const Route = createFileRoute("/$owner/$repo/work/$number")({
-  loader: async ({ context: { repo }, params: { number } }) => {
-    const n = Number(number);
+  loader: async ({ context: { repo }, params }) => {
+    const n = Number(params.number);
     if (!Number.isSafeInteger(n) || n < 1) throw notFound();
     const data = await import("@/lib/repo-data");
     const { item, now } = await data.workItem(repo, n);
+    // The pull request with this number, when it isn't an issue (the shared numbers, as above).
+    if (!item && (await data.change(repo, params.number))) throw redirect({ to: "/$owner/$repo/changes/$number", params, statusCode: 308 });
     return { item: or404(item), now };
   },
   head: ({ match, loaderData, params: { number } }) => {
@@ -90,7 +92,16 @@ function IssuePage() {
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
           {writer && (
             <span className="ml-auto">
-              <OpenClose open={open} onSet={(o) => update({ state: o ? "open" : "closed" })} />
+              <IssueClose
+                open={open}
+                onState={(state) => update({ state })}
+                onDuplicate={async (n) => {
+                  // The comment says which, its #N a link to it; then it closes as not planned.
+                  const posted = await conv.post(`Duplicate of #${n}`, new Map());
+                  if (posted !== true) throw new Error(typeof posted === "string" ? posted : "The comment didn't post: try again");
+                  await update({ state: "closed" });
+                }}
+              />
             </span>
           )}
         </div>
@@ -99,7 +110,7 @@ function IssuePage() {
       <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_17rem]">
         <div className="min-w-0 space-y-8">
           <section className="rounded-xl border border-line bg-panel px-6 py-5">
-            <EditableBody value={w.body} canEdit={writer} onSave={(body) => update({ body })} className="text-[14px]" />
+            <EditableBody repo={w.repo} value={w.body} canEdit={writer} onSave={(body) => update({ body })} className="text-[14px]" />
           </section>
           {goal && <GoalStrip goal={goal} viewer={handle} />}
           <ConversationView

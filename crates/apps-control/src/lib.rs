@@ -78,6 +78,7 @@ pub mod pprof;
 pub mod profiles;
 pub mod public;
 pub mod preview_gate;
+pub mod preview_seed;
 pub mod push;
 pub mod resp_cache;
 pub mod rotate;
@@ -90,6 +91,7 @@ pub mod ssh;
 pub mod spend;
 pub mod store;
 pub mod traces;
+pub mod views;
 pub mod visit;
 pub mod vitals;
 pub mod csp;
@@ -586,6 +588,7 @@ pub struct Apps {
     pushers: push::Pushers,
     /// Who may still open a project's environments ([`Apps::set_visitors`]).
     pub(crate) visitors: std::sync::OnceLock<Arc<dyn integrations::Visitors>>,
+    pub(crate) cut_offs: std::sync::OnceLock<Arc<dyn integrations::CutOffs>>,
     /// The tokens that name a service by its id ([`Apps::set_service_grants`]).
     pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
@@ -1121,6 +1124,7 @@ impl Apps {
             explain_failed: Mutex::new(HashMap::new()),
             pushers: push::Pushers::default(),
             visitors: std::sync::OnceLock::new(),
+            cut_offs: std::sync::OnceLock::new(),
             service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
             oidc: std::sync::OnceLock::new(),
@@ -1494,7 +1498,23 @@ impl Apps {
         let (id, env_s, branch) = (svc.id.clone(), env.to_string(), branch.map(|b| b.map(str::to_string)));
         let ports = self.cfg.ports;
         let (sid, e) = (svc.id.clone(), env.to_string());
-        let new = self.db(move |s| Ok(s.environment(&sid, &e).is_err())).await?;
+        let new = self.db(move |s| s.environment_if(&sid, &e)).await?.is_none();
+        // A new environment never starts on an earlier one's files: a volume of its name left
+        // behind (its delete couldn't remove it: something still mounted it, or Docker failed)
+        // goes first, and while it can't, the environment isn't made.
+        if new {
+            match self.deps.runtime.remove_volume(&volume_name(&svc.id, env)).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(service = %svc.id, env, "apps: an earlier environment's volume was still there: removed before this one was made");
+                    self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System).line("an earlier environment of this name left its volume: removed before this one was made");
+                }
+                Err(err) => {
+                    tracing::warn!(service = %svc.id, env, error = %format!("{err:#}"), "apps: an environment isn't made over an earlier one's volume");
+                    return Err(Error::Conflict(format!("{env}'s earlier volume is still there and couldn't be removed ({err:#}): the environment isn't made over its files; try again")));
+                }
+            }
+        }
         let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, mark });
         let row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
         // A new environment's secrets have somewhere to go (best effort: none is no secrets).
@@ -2439,6 +2459,11 @@ impl Apps {
             self.drop_peer(id, &e.name).await;
         }
         self.drop_sandboxes(id, None).await;
+        // Every container of it, this process's or an earlier one's, before its volumes: a
+        // container left mounting one keeps it.
+        for name in self.deps.runtime.list(Some(id)).await {
+            self.deps.runtime.remove(&name).await;
+        }
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
@@ -2449,10 +2474,9 @@ impl Apps {
             if throwaway {
                 self.drop_backups(id, &e.name).await;
             }
-            self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await;
-        }
-        for name in self.deps.runtime.list(Some(id)).await {
-            self.deps.runtime.remove(&name).await;
+            if let Err(err) = self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await {
+                tracing::warn!(service = %id, env = %e.name, error = %format!("{err:#}"), "apps: a deleted service's volume stays (an environment made again of its name removes it first, or is refused)");
+            }
         }
         self.deps.runtime.forget_service(id).await;
         // Links to it from the project's other services go (their next deploy drops the URLs).
@@ -2832,6 +2856,7 @@ impl Apps {
                 self.check_states_of(&r.service, &r.name, &r.checks)
             },
             checks: r.checks.clone(),
+            preview_seed: self.preview_seed_of(&r).await,
             heartbeat_states: self.heartbeat_states_of(&r.service, &r.name, &r.heartbeats).await,
             heartbeats: r.heartbeats.clone(),
             split: r.split.clone(),
@@ -3434,7 +3459,7 @@ impl Apps {
             Some(_) => return Err(Error::BadRequest("variables_from is another environment's name".into())),
         };
         let (sid, e) = (service.to_string(), env.to_string());
-        let existed = self.db(move |s| s.environment(&sid, &e)).await.is_ok();
+        let existed = self.db(move |s| s.environment_if(&sid, &e)).await?.is_some();
         let copied = match (&variables_from, existed) {
             (Some(f), false) => {
                 let (sid, f) = (service.to_string(), f.clone());
@@ -3580,7 +3605,7 @@ impl Apps {
             let mut more = 0;
             for (t, _) in self.linked_templates(&svc).await? {
                 let (tid, e) = (t.id.clone(), env.to_string());
-                more += usize::from(self.db(move |s| Ok(s.environment(&tid, &e).is_err())).await?);
+                more += usize::from(self.db(move |s| s.environment_if(&tid, &e)).await?.is_none());
             }
             self.template_preview_room(&svc.project, more).await?;
         }
@@ -4101,6 +4126,9 @@ impl Apps {
         self.drop_check_failures(service, Some(env)).await;
         let (sid, e) = (service.to_string(), env.to_string());
         self.audited(audit, move |s| s.delete_environment(&sid, &e)).await?;
+        // Its seed's record: a seed still running finds it gone and writes nothing back.
+        let key = crate::preview_seed::seed_key(service, env, row.created_at);
+        let _ = self.db(move |s| s.take_state(&key)).await;
         // Its peer after the row (a check in flight finishes first; none starts again).
         self.drop_peer(service, env).await;
         self.hosts_changed();
@@ -4127,7 +4155,11 @@ impl Apps {
         if throwaway {
             self.drop_backups(service, env).await;
         }
-        self.deps.runtime.remove_volume(&volume_name(service, env)).await;
+        // One that stays (something still mounts it) is removed when an environment of its name is
+        // made again, which is refused until it's gone (`ensure_environment_as`).
+        if let Err(err) = self.deps.runtime.remove_volume(&volume_name(service, env)).await {
+            tracing::warn!(service, env, error = %format!("{err:#}"), "apps: a deleted environment's volume stays");
+        }
         let sid = service.to_string();
         if let Ok(svc) = self.db(move |s| s.service(&sid)).await {
             self.drop_network_if_unused(&svc.project, env, service).await;
@@ -6790,6 +6822,12 @@ impl Apps {
     /// owner, and what's revoked as one lands. Set once.
     pub fn set_service_grants(&self, g: Arc<dyn integrations::ServiceGrants>) {
         let _ = self.service_grants.set(g);
+    }
+
+    /// When people were cut off (roll-access's record). Set once; unset, only this node's own
+    /// cut-offs end what's open here.
+    pub fn set_cut_offs(&self, c: Arc<dyn integrations::CutOffs>) {
+        let _ = self.cut_offs.set(c);
     }
 
     /// Who may still open a project's environments (roll-accounts). Set once.

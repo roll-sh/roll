@@ -60,6 +60,11 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/gateway/public", put(super::gateway::set_public))
         .route("/v1/code/agents/{owner}/gateway/keys", post(super::gateway::new_key))
         .route("/v1/code/agents/{owner}/gateway/keys/{client}", delete(super::gateway::revoke_key))
+        .route("/v1/code/agents/{owner}/gateway/me", get(super::gateway_me::get_me))
+        .route("/v1/code/agents/{owner}/gateway/signins", post(super::gateway_me::signin_start))
+        .route("/v1/code/agents/{owner}/gateway/signins/{id}", get(super::gateway_me::signin_status).delete(super::gateway_me::signin_cancel))
+        .route("/v1/code/agents/{owner}/gateway/signins/{id}/finish", post(super::gateway_me::signin_finish))
+        .route("/v1/code/agents/{owner}/gateway/accounts/{account}", patch(super::gateway_me::account_set).delete(super::gateway_me::account_remove))
         .route("/v1/code/agents/{owner}/threads/{thread}/shares", post(share::create))
         .route("/v1/code/agents/{owner}/shares", get(share::list))
         .route("/v1/code/agents/{owner}/shares/{id}", delete(share::revoke))
@@ -117,20 +122,55 @@ pub(crate) fn machine_name(v: Option<&Value>, default: &str) -> Result<String> {
 }
 
 /// A `PATCH …/machines/{machine}` body: each key that is there changes that field.
-fn machine_patch(b: &Value) -> Result<store::MachinePatch> {
+pub(crate) fn machine_patch(b: &Value) -> Result<store::MachinePatch> {
+    const KEYS: [&str; 6] = ["name", "color", "kind", "role", "tags", "temporary"];
     let o = b.as_object().ok_or_else(|| Error::Invalid("the body is an object".into()))?;
-    if !["name", "color", "kind"].iter().any(|k| o.contains_key(*k)) {
-        return Err(Error::Invalid("say what to change: name, color or kind".into()));
+    if !KEYS.iter().any(|k| o.contains_key(*k)) {
+        return Err(Error::Invalid("say what to change: name, color, kind, role, tags or temporary".into()));
     }
     fn field<T: serde::de::DeserializeOwned>(o: &serde_json::Map<String, Value>, k: &str) -> Result<Option<Option<T>>> {
         o.get(k)
             .map(|v| serde_json::from_value(v.clone()).map_err(|_| Error::Invalid(format!("{k} {v} isn't one roll knows"))))
             .transpose()
     }
+    let role = match o.get("role") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(r)) => Some(Some(agent_proto::MachineRole::parse(r).map_err(Error::Invalid)?)),
+        Some(_) => return Err(Error::Invalid("role is a string".into())),
+    };
+    let tags = match o.get("tags") {
+        None => None,
+        Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(a)) => {
+            let tags = a.iter().map(|t| t.as_str().map(str::to_string).ok_or_else(|| Error::Invalid("tags are strings".into()))).collect::<Result<Vec<_>>>()?;
+            Some(agent_proto::MachineAppearance::check_tags(tags).map_err(Error::Invalid)?)
+        }
+        Some(_) => return Err(Error::Invalid("tags is a list of strings".into())),
+    };
+    // `temporary`: a lifetime ({"idle_hours": N} or {"at": ms}), or null (Keep).
+    let lifetime = match o.get("temporary") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let l: agent_proto::MachineLifetime =
+                serde_json::from_value(v.clone()).map_err(|_| Error::Invalid("temporary is {\"idle_hours\": N} or {\"at\": <unix ms>}, or null to keep it".into()))?;
+            let l = l.check().map_err(Error::Invalid)?;
+            if let agent_proto::MachineLifetime::At(at) = l
+                && at <= code_sql::now_ms().max(0) as u64
+            {
+                return Err(Error::Invalid("temporary.at is in the past".into()));
+            }
+            Some(Some(l))
+        }
+    };
     Ok(store::MachinePatch {
         name: o.get("name").map(|v| machine_name(Some(v).filter(|v| !v.is_null()), "")).transpose()?,
         color: field(o, "color")?,
         kind: field(o, "kind")?,
+        role,
+        tags,
+        lifetime,
     })
 }
 
@@ -300,16 +340,38 @@ async fn add_machine(State(code): S, caller: Caller, Path(owner): Path<String>, 
     }
 }
 
-/// Rename a machine or change its colour and kind: `{name?, color?, kind?}`, at least one; a
-/// `null` colour or kind clears it (back to the one made from its id and OS).
+/// Rename a machine, or change its colour, kind, role, tags or lifetime: `{name?, color?, kind?,
+/// role?, tags?, temporary?}`, at least one; `null` clears one (a colour or kind back to the one
+/// made from its id and OS; `temporary: null` is Keep). A lifetime set starts its clock now.
 async fn update_machine(State(code): S, caller: Caller, Path((owner, machine)): Path<(String, String)>, Body(b): Body) -> Result<Json<agent_proto::Machine>> {
     let o = manageable(&code, &caller, &owner)?;
     let patch = machine_patch(&b)?;
     let hub = code.agents.hub(&o.id);
     let _order = hub.order.lock().await;
-    let m = store::update_machine(code.db.sql(), &o.id, &machine, &patch)?.ok_or_else(|| Error::NotFound(format!("machine {machine}")))?;
+    let m = match store::update_machine(code.db.sql(), &o.id, &machine, &patch)? {
+        store::Updated::Machine(m) => m,
+        store::Updated::NotFound => return Err(Error::NotFound(format!("machine {machine}"))),
+        store::Updated::Expiring => return Err(Error::Conflict(format!("{machine}'s lifetime ended and it's being removed"))),
+    };
     code.publish_machine(&m);
+    if m.temporary.is_some() {
+        code.start_machine_expiry();
+    }
     Ok(Json(code.machine_json(&m)))
+}
+
+/// A command for a temporary machine starts its idle clock again.
+async fn used(code: &Code, m: &store::MachineRow) {
+    if m.temporary.is_none() {
+        return;
+    }
+    let hub = code.agents.hub(&m.owner_id);
+    let _order = hub.order.lock().await;
+    match store::used(code.db.sql(), &m.id) {
+        Ok(Some(row)) => code.publish_machine(&row),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(machine = %m.id, error = %e, "noting a temporary machine's use"),
+    }
 }
 
 /// Revoke a machine: its token stops working and its link closes now.
@@ -522,7 +584,7 @@ impl Stream {
             evs.push(if m.revoked {
                 StreamEvent::MachineRemoved { cursor: m.cursor, machine: agent_proto::MachineId(m.id.clone()) }
             } else {
-                StreamEvent::Machine { cursor: m.cursor, machine: self.code.machine_json(m) }
+                StreamEvent::Machine { cursor: m.cursor, machine: Box::new(self.code.machine_json(m)) }
             });
         }
         // One row per owner and document: its last save, if it's newer.
@@ -647,11 +709,12 @@ async fn command(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
-    let req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
+    let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
     if req.id.trim().is_empty() || req.id.len() > 128 {
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));
     }
     let m = live_machine(&code, &o, &machine)?;
+    used(&code, &m).await;
     // A thread private to someone else (a bot's chat, its agents) isn't there for this caller.
     if let Some(thread) = thread_named(&code, &o.id, &req.command)? {
         not_private(&code, &caller, &o.id, &thread)?;
@@ -667,7 +730,7 @@ async fn command(
     }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).
-    match &req.command {
+    match &mut req.command {
         agent_proto::Command::MachineConfigure { settings } => {
             (**settings).clone().check().map_err(Error::Invalid)?;
         }
@@ -710,6 +773,11 @@ async fn command(
         // its tokens never leave it.
         agent_proto::Command::GatewaySigninFinish { sealed, .. } => {
             sealed.check().map_err(Error::Invalid)?;
+        }
+        // The account it makes is the asker's (docs/code/gateway.md, "Your model access"), never
+        // whoever a body names.
+        agent_proto::Command::GatewaySigninStart { added_by, .. } => {
+            *added_by = super::gateway_me::person(&code, &caller, &owner).ok().map(|(_, p)| p.id);
         }
         // A key for the public address is the relay's to make (`POST …/gateway/keys`): it keeps
         // the key's hash, which the address checks.
@@ -812,7 +880,7 @@ async fn drop_work(State(code): S, caller: Caller, Path((owner, thread)): Path<(
 pub(crate) fn reply_status(reply: &Reply) -> StatusCode {
     match reply {
         Reply::Error(e) => match e.code {
-            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::NotFound | ErrorCode::KeyGone => StatusCode::NOT_FOUND,
             ErrorCode::Invalid => StatusCode::BAD_REQUEST,
             ErrorCode::Conflict => StatusCode::CONFLICT,
             ErrorCode::Provider => StatusCode::UNPROCESSABLE_ENTITY,

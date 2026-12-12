@@ -8,6 +8,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { IDENTITY_COLORS, type GatewayAccount, type IdentityColor, type UsageBucket, type UsageBy, type UsageReport, type UsageRow } from "@/lib/agents-api";
 import { compact, metricOf, rowsInRange, stackUsage, usageTotals, usd } from "@/lib/agents-gateway";
+import { useTeam } from "@/lib/bots-team";
+import { BotAvatar } from "@/components/bots/bot-avatar";
+import { BotChip } from "@/components/bots/bot-chip";
 import { signinName } from "@/lib/model-access";
 import { Monogram, tint } from "../identity";
 import { ProviderMarks } from "../model-access";
@@ -52,7 +55,7 @@ const sumBy = (rows: readonly UsageRow[]) => {
 };
 
 /** A big number, its label over it and a line under it. */
-function Big({ label, value, line, mono = true, dot }: { label: string; value: string; line?: string; mono?: boolean; dot?: string }) {
+export function Big({ label, value, line, mono = true, dot }: { label: string; value: string; line?: string; mono?: boolean; dot?: string }) {
   return (
     <div className="min-w-0">
       <dt className="text-[12px] text-subtle">{label}</dt>
@@ -65,7 +68,7 @@ function Big({ label, value, line, mono = true, dot }: { label: string; value: s
   );
 }
 
-function Panel({ title, action, children, className }: { title?: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
+export function Panel({ title, action, children, className }: { title?: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
     <section aria-label={title} className={cn("rounded-xl border border-line-2 bg-panel inset-shadow-highlight", className)}>
       {title && (
@@ -80,7 +83,7 @@ function Panel({ title, action, children, className }: { title?: string; action?
 }
 
 /** A thin bar: `share` of it filled. */
-function Bar({ share, className, style }: { share: number; className?: string; style?: React.CSSProperties }) {
+export function Bar({ share, className, style }: { share: number; className?: string; style?: React.CSSProperties }) {
   return (
     <span className="relative block h-1 w-full overflow-hidden rounded-full bg-fg/[0.08]" aria-hidden>
       <span className={cn("absolute inset-y-0 left-0 rounded-full", className ?? "bg-muted")} style={{ width: `${Math.max(0, Math.min(1, share)) * 100}%`, ...style }} />
@@ -95,7 +98,7 @@ const days = (ms: number) => {
   return h >= 1 ? `${h} hour${h === 1 ? "" : "s"}` : "a few minutes";
 };
 
-const pct = (part: number, all: number) => (all > 0 && part > 0 ? `${((part / all) * 100).toFixed(part / all < 0.1 ? 1 : 0)}%` : "0%");
+export const pct = (part: number, all: number) => (all > 0 && part > 0 ? `${((part / all) * 100).toFixed(part / all < 0.1 ? 1 : 0)}%` : "0%");
 
 // ── Overview ──
 
@@ -279,9 +282,15 @@ export function UsagePane({ view }: { view: GatewayView }) {
 
 function GroupList({ view, group, report }: { view: GatewayView; group: Group; report: UsageReport | null }) {
   const rows = useMemo(() => (report && report.by === group ? [...sumBy(rowsInRange(report)).entries()].map(([key, rs]) => ({ key, ...usageTotals(rs) })).filter((r) => r.requests > 0).sort((a, b) => b.tokens - a.tokens || a.key.localeCompare(b.key)) : null), [report, group]);
+  const team = useTeam();
   if (!rows) return <Panel className="h-24">{null}</Panel>;
   const all = rows.reduce((a, r) => a + r.tokens, 0);
   const clients = view.info?.clients ?? [];
+  /** A bot's own key (docs/code/bots.md §6.1): made by the bot, it shows as the bot, with its face. */
+  const botOf = (key: string) => {
+    const by = group === "client" ? clients.find((x) => x.id === key)?.created_by : undefined;
+    return by?.startsWith("bot_") ? (team.bots.find((b) => b.id === by) ?? { handle: clients.find((x) => x.id === key)?.name.replace(/^@/, "") ?? "", display_name: null, owner: null, avatar: null }) : null;
+  };
   /** The mark for a row: its account's provider, or its model's maker. */
   const mark = (key: string) => {
     if (group === "account") {
@@ -296,6 +305,8 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
       const c = clients.find((x) => x.id === key);
       if (!key) return { name: "Without a key", line: "the host's own clients" };
       if (!c) return { name: "A revoked key", line: "no longer works" };
+      const bot = botOf(key);
+      if (bot) return { name: bot.display_name ?? c.name, line: `@${bot.handle}` };
       if (c.public) return { name: c.name, line: [c.tools?.join(", "), c.last4 && `key …${c.last4}`].filter(Boolean).join(" · ") || "a key on its public address" };
       return { name: c.name, line: "a machine on the gateway" };
     }
@@ -313,9 +324,12 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
         {rows.map((r) => {
           const d = describe(r.key);
           const colour = colourOf(r.key || group);
+          const bot = botOf(r.key);
           return (
             <li key={r.key} className="flex items-center gap-3 py-3" style={tint(colour)}>
-              {mark(r.key) ? (
+              {bot?.owner ? (
+                <BotAvatar owner={bot.owner} handle={bot.handle} avatar={bot.avatar} size={28} className="shrink-0" />
+              ) : mark(r.key) ? (
                 <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-(--tint)/15 text-fg" aria-hidden>
                   {mark(r.key)}
                 </span>
@@ -323,7 +337,10 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
                 <Monogram text={(d.name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase()} color={colour} className="size-7" />
               )}
               <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px]">{d.name}</p>
+                <p className="flex min-w-0 items-center gap-1.5 text-[13px]">
+                  <span className="truncate">{d.name}</span>
+                  {bot && <BotChip />}
+                </p>
                 <p className="truncate text-[12px] text-subtle">{[d.line, `${compact(r.requests)} request${r.requests === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}</p>
               </div>
               <span className="w-24 shrink-0 sm:w-48">
@@ -339,7 +356,7 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
 }
 
 /** A model's maker's mark, when its name says who (`claude-*`, `gpt-*`, `gemini-*`); nothing otherwise. */
-function ModelMark({ model, className }: { model: string; className?: string }) {
+export function ModelMark({ model, className }: { model: string; className?: string }) {
   const Logo = modelLogo(model);
   return Logo ? <Logo className={cn("shrink-0", className)} aria-hidden /> : null;
 }

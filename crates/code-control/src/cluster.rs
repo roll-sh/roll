@@ -329,6 +329,7 @@ impl Code {
         if let Some(owner) = repo_id.strip_prefix(AGENTS_KEY) {
             self.kick_sandboxes(owner);
             self.wake_automations(owner);
+            self.expire_machines(owner).await;
             return;
         }
         let r = match self.db.repo_by_id(repo_id) {
@@ -397,6 +398,16 @@ impl Code {
         match self.cluster() {
             None => Some(fut.await),
             Some(c) => c.while_owner(repo_id, fut).await,
+        }
+    }
+
+    /// [`Code::while_owner`] for work the next owner starts again (an import, resumed from
+    /// [`Code::resume_repo`]): it stops (`None`) as soon as the repo starts being handed off,
+    /// instead of holding the handoff for the cluster's `handoff_timeout` and failing it.
+    pub(crate) async fn while_owner_yielding<T>(&self, repo_id: &str, fut: impl Future<Output = T>) -> Option<T> {
+        match self.cluster() {
+            None => Some(fut.await),
+            Some(c) => c.while_owner_yielding(repo_id, fut).await,
         }
     }
 

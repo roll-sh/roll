@@ -272,9 +272,11 @@ impl Host {
 
     /// `gateway.signin.start`: asks the provider for a device code, or makes a browser
     /// sign-in's address. The reply is what the person opens (and the code they type).
-    pub(crate) async fn gateway_signin_start(&self, provider: SubscriptionProvider, flow: Option<SigninFlow>) -> Res<Reply> {
+    /// `added_by` is who the account will be (a roll user id; the relay says, whoever asked).
+    pub(crate) async fn gateway_signin_start(&self, provider: SubscriptionProvider, flow: Option<SigninFlow>, added_by: Option<String>) -> Res<Reply> {
         let gw = self.hosted_or_404()?.gateway;
-        Ok(Reply::GatewaySignin(gw.signin_start(provider, flow).await.map_err(signin_fail)?))
+        let added_by = added_by.filter(|b| !b.is_empty() && b.len() <= gateway_limits::USER_ID && !b.chars().any(char::is_control));
+        Ok(Reply::GatewaySignin(gw.signin_start(provider, flow, added_by).await.map_err(signin_fail)?))
     }
 
     /// `gateway.signin.finish`: a browser sign-in's pasted address (or code), sealed to this
@@ -305,6 +307,16 @@ impl Host {
     pub(crate) async fn gateway_account_remove(&self, account: &str) -> Res<Reply> {
         let gw = self.hosted_or_404()?.gateway;
         if !gw.remove_account(account)? {
+            return Err(Fail::NotFound(format!("account {account}")));
+        }
+        self.publish_info().await;
+        Ok(Reply::Ok)
+    }
+
+    /// `gateway.account.pause`: no request goes to it until it's resumed (it stays signed in).
+    pub(crate) async fn gateway_account_pause(&self, account: &str, paused: bool) -> Res<Reply> {
+        let gw = self.hosted_or_404()?.gateway;
+        if !gw.pause_account(account, paused).await? {
             return Err(Fail::NotFound(format!("account {account}")));
         }
         self.publish_info().await;
@@ -383,7 +395,7 @@ impl Host {
         stored.settings = settings;
         self.store.put_setting(gateway::SETTING, &stored)?;
         let hosted = self.gateway_apply(stored).await?;
-        let (took, mut left) = hosted.gateway.import_accounts(accounts);
+        let (took, mut left) = hosted.gateway.import_accounts(accounts).await;
         left.splice(0..0, carried);
         if let Err(e) = hosted.gateway.import_clients(&clients) {
             left.push(MoveLeft { what: "the public address's keys".into(), why: format!("they couldn't be kept here ({e:#}): make new ones") });
@@ -454,12 +466,15 @@ impl Host {
         Ok(Reply::GatewayStatus(self.hosted_or_404()?.gateway.status().await))
     }
 
-    pub(crate) async fn gateway_usage(&self, from: Millis, to: Millis, by: UsageBy, bucket: UsageBucket) -> Res<Reply> {
+    pub(crate) async fn gateway_usage(&self, from: Millis, to: Millis, by: UsageBy, bucket: UsageBucket, clients: &[String]) -> Res<Reply> {
         if from > to {
             return Err(Fail::Invalid("usage is from a time to a later one".into()));
         }
+        if clients.len() > gateway_limits::USAGE_CLIENTS {
+            return Err(Fail::Invalid(format!("usage is narrowed to at most {} client keys", gateway_limits::USAGE_CLIENTS)));
+        }
         let gw = self.hosted_or_404()?.gateway;
-        Ok(Reply::GatewayUsage(gw.usage(from, to, by, bucket)?))
+        Ok(Reply::GatewayUsage(gw.usage(from, to, by, bucket, clients)?))
     }
 
     pub(crate) async fn gateway_log(&self, after: Option<u64>, before: Option<u64>, limit: u16, errors: bool) -> Res<Reply> {

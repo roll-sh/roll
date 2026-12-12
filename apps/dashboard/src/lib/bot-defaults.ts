@@ -3,7 +3,7 @@
  * (docs/code/bots.md §10.2): it's useful at once and widens nothing. Pure: the dialog and its test
  * read it.
  *
- * - Where it runs: the owner's first online computer with a signed-in provider, else the first
+ * - Where it runs: the Management machine (the role, read at each turn) when one has it, else the owner's first online computer with a signed-in provider, else the first
  *   online computer, else a sandbox. What runs it: that provider's default model at medium effort.
  * - Who pays: the owner's default (`inherit`). Who sees it: everyone for an org's bot, its members
  *   for a member's own bot in an org.
@@ -26,9 +26,9 @@ export interface Look {
   template: BotTemplate["id"] | null;
 }
 
-/** The home a new bot starts on. */
+/** The home a new bot starts on: the Management role when a machine has it (docs/code/agents.md, "Roles"). */
 export function defaultHome(homes: readonly HomeOption[]): HomeOption | null {
-  return homes.find((h) => h.online && h.home.kind === "machine" && h.providers.some((p) => p.auth === "ready")) ?? homes.find((h) => h.online && h.home.kind === "machine") ?? homes.find((h) => h.home.kind === "sandbox") ?? null;
+  return homes.find((h) => h.home.kind === "role" && h.home.role === "management") ?? homes.find((h) => h.online && h.home.kind === "machine" && h.providers.some((p) => p.auth === "ready")) ?? homes.find((h) => h.online && h.home.kind === "machine") ?? homes.find((h) => h.home.kind === "sandbox") ?? null;
 }
 
 export function newBotDraft(look: Look, options: BotOptions | null, personal: boolean): BotCreate {

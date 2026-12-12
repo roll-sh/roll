@@ -120,10 +120,10 @@ export async function run(repo: Repo, number: string) {
   return loadRun({ data: { repo: repo.full_name, number } });
 }
 
-export async function work(repo: Repo) {
-  if (inBrowser(repo)) return read.readWork(viewerCode(), repo.full_name);
+export async function work(repo: Repo, tab: read.WorkTab = "active", page: { before?: number; q?: string } = {}) {
+  if (inBrowser(repo)) return read.readWork(viewerCode(), repo.full_name, tab, page);
   const { loadWork } = await import("./repo-server");
-  return loadWork({ data: repo.full_name });
+  return loadWork({ data: { repo: repo.full_name, tab, ...page } });
 }
 
 export async function workItem(repo: Repo, number: number) {

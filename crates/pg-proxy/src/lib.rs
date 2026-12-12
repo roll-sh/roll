@@ -7,23 +7,22 @@
 //! handshake long enough to learn the backend's cancel key so `pg_cancel` keeps working. The
 //! exception is a decoy role ([`decoy`]): the proxy refuses its login itself, as Postgres would.
 //!
-//! An endpoint named with `-pooler` (`<id>-pooler`) is its pooled URL, when the router has a
-//! [`pool::Pooler`] (rolld's `ROLL_PG_POOLER`): the proxy checks the login itself ([`scram`]) and
-//! shares backends between the role's clients a transaction at a time ([`relay`],
-//! docs/postgres/pooled-url.md).
+//! An endpoint named with `-pooler` (`<id>-pooler`) is its pooled URL, when the router pools
+//! ([`Router::pooling`], rolld's `ROLL_PG_POOLER`): the same relay to [`Path::Pooled`], the
+//! compute's pooler port, where a pooler of the compute's own (PgBouncer in roll's image) shares
+//! its backends between the role's clients a transaction at a time (docs/postgres/pooled-url.md,
+//! "Phase 2b"). The proxy only routes: which port pools is the control plane's, and how it pools
+//! is the compute's.
 
 pub mod decoy;
-pub mod pool;
-mod pooled;
 pub mod protocol;
-mod relay;
-pub mod scram;
 
 use bytes::BytesMut;
 use protocol::{Startup, error_response, read_message, read_startup, take_endpoint_option, write_all};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
@@ -36,12 +35,23 @@ pub enum RouteError {
     NotFound(String),
     /// The endpoint exists but could not be started.
     Unavailable(String),
+    /// The pooled URL of an endpoint whose compute has no pooler (an image without one).
+    NoPooler(String),
+}
+
+/// Which of a compute's ports a connection goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Path {
+    /// Postgres itself.
+    Direct,
+    /// The compute's pooler (`<id>-pooler`).
+    Pooled,
 }
 
 /// Resolves endpoints to live compute addresses. Implemented by the control plane.
 pub trait Router: Send + Sync + 'static {
-    /// Return the address of a running compute for `endpoint`, starting it if suspended.
-    fn wake(&self, endpoint: &str) -> impl Future<Output = Result<SocketAddr, RouteError>> + Send;
+    /// The address of `endpoint`'s compute on `path`, starting it if suspended.
+    fn wake(&self, endpoint: &str, path: Path) -> impl Future<Output = Result<SocketAddr, RouteError>> + Send;
     /// Whether `user` is a decoy role at `endpoint` (roll secrets' Postgres decoys). Asked on
     /// every login before [`Router::wake`], so it's one indexed read (it may wait, once per
     /// compute image, while the image's answers are learned). A decoy's login is told to whoever
@@ -58,20 +68,24 @@ pub trait Router: Send + Sync + 'static {
         let _ = (endpoint, user);
         None
     }
+    /// A direct connection: these keep the compute awake.
     fn connection_opened(&self, endpoint: &str);
     fn connection_closed(&self, endpoint: &str);
-    /// The pools behind the pooled URL; `None` while it's off (`<id>-pooler` is then just an
-    /// endpoint that doesn't exist).
-    fn pooler(&self) -> Option<Arc<pool::Pooler>> {
-        None
+    /// Whether `<id>-pooler` is the pooled URL of `<id>`; while it isn't, it's just an endpoint
+    /// that doesn't exist.
+    fn pooling(&self) -> bool {
+        false
     }
-    /// `role`'s verifier and login rights at `endpoint` as its compute has them now (woken if it
-    /// sleeps), for a pooled login: one read on each, never cached. `None`: no such role.
-    fn role_secret(&self, endpoint: &str, role: &str) -> impl Future<Output = Result<Option<pool::RoleSecret>, RouteError>> + Send {
-        let _ = (endpoint, role);
-        async { Ok(None) }
+    /// A pooled client's traffic, at most once every [`TOUCH_EVERY`] a connection: it moves the
+    /// endpoint's last activity, but a pooled client doesn't keep the compute awake as a
+    /// connection does (its pooler's clients are disconnected when it suspends).
+    fn touch(&self, endpoint: &str) {
+        let _ = endpoint;
     }
 }
+
+/// How often a pooled connection with traffic tells [`Router::touch`].
+pub const TOUCH_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct ProxyConfig {
@@ -166,9 +180,8 @@ impl<R: Router> Proxy<R> {
             }
         }
         // `<id>-pooler` in either is the pooled URL of `<id>`, when there is one.
-        let pooler = self.router.pooler();
         let mut pooled = false;
-        if pooler.is_some() {
+        if self.router.pooling() {
             for name in [&mut named, &mut endpoint].into_iter().flatten() {
                 let (id, p) = protocol::pooled(name);
                 if p {
@@ -197,28 +210,35 @@ impl<R: Router> Proxy<R> {
         }
         // Postgres cuts a longer name to 63 bytes, and no decoy's name is that long.
         let user = params.iter().find(|(k, _)| k == "user").map(|(_, v)| v.as_str()).filter(|u| !u.is_empty() && u.len() < 64);
-        // A decoy whose image's answers roll doesn't know goes to Postgres, told all the same.
+        // A decoy whose image's answers roll doesn't know goes to Postgres, told all the same; so
+        // does one on the pooled URL, whose answers are the pooler's, not the image's Postgres'.
         if let Some(user) = user
             && let Some(d) = self.router.decoy(&endpoint, user, peer).await
-            && let Some(answers) = &d.answers
+            && let Some(answers) = d.answers.as_ref().filter(|_| !pooled)
         {
             let warm = self.seen.lock().unwrap().get(&endpoint).and_then(|s| s.warm).unwrap_or(WARM_DEFAULT);
             decoy::refuse(&mut client, version, &params, user, &d, warm, answers).await?;
             return Ok(());
         }
-        if let Some(pooler) = pooler.filter(|_| pooled) {
-            return self.serve_pooled(pooler, client, endpoint, version, params, peer).await;
+        let path = if pooled { Path::Pooled } else { Path::Direct };
+        // A replication connection holds a server of its own for good, and one the role may not
+        // open fails the pool's next logins for a while (PgBouncer's server_login_retry).
+        if path == Path::Pooled && params.iter().any(|(k, v)| k == "replication" && decoy::parse_bool(v) != Some(false)) {
+            let msg = "replication connections aren't pooled: use the endpoint's direct URL (DATABASE_URL)";
+            write_all(&mut client, &error_response("0A000", msg)).await?;
+            return Ok(());
         }
 
         let asked = Instant::now();
-        let addr = match self.router.wake(&endpoint).await {
+        let addr = match self.router.wake(&endpoint, path).await {
             Ok(addr) => addr,
-            Err(RouteError::NotFound(m)) => {
-                write_all(&mut client, &error_response("3D000", &m)).await?;
-                return Ok(());
-            }
-            Err(RouteError::Unavailable(m)) => {
-                write_all(&mut client, &error_response("57P03", &m)).await?;
+            Err(e) => {
+                let (code, m) = match e {
+                    RouteError::NotFound(m) => ("3D000", m),
+                    RouteError::Unavailable(m) => ("57P03", m),
+                    RouteError::NoPooler(m) => ("0A000", m),
+                };
+                write_all(&mut client, &error_response(code, &m)).await?;
                 return Ok(());
             }
         };
@@ -235,10 +255,12 @@ impl<R: Router> Proxy<R> {
         backend.set_nodelay(true)?;
         write_all(&mut backend, &protocol::encode_startup(version, &params)).await?;
 
-        self.router.connection_opened(&endpoint);
-        let _guard = ConnGuard { router: self.router.as_ref(), endpoint: &endpoint };
+        let _guard = (path == Path::Direct).then(|| {
+            self.router.connection_opened(&endpoint);
+            ConnGuard { router: self.router.as_ref(), endpoint: &endpoint }
+        });
         let mut cancel_key = None;
-        let login = Login { endpoint: &endpoint, asked };
+        let login = Login { endpoint: &endpoint, asked, path };
         let result = self.relay(client, backend, addr, &mut cancel_key, login).await;
         if let Some(key) = cancel_key {
             self.cancel_map.lock().unwrap().remove(&key);
@@ -254,12 +276,30 @@ impl<R: Router> Proxy<R> {
         cancel_key: &mut Option<CancelKey>,
         login: Login<'_>,
     ) -> anyhow::Result<()> {
-        let (mut client_r, mut client_w) = tokio::io::split(client);
-        let (mut backend_r, mut backend_w) = backend.into_split();
+        let (client_r, mut client_w) = tokio::io::split(client);
+        let (backend_r, mut backend_w) = backend.into_split();
+        // A pooled client's traffic, either way (a long result streaming back too), moves the
+        // endpoint's last activity (`Router::touch`).
+        let moved = AtomicBool::new(false);
+        let watching = (login.path == Path::Pooled).then_some(&moved);
+        let mut client_r = Watched { inner: client_r, moved: watching };
+        let mut backend_r = Watched { inner: backend_r, moved: watching };
 
         let client_to_backend = async {
             let _ = copy(&mut client_r, &mut backend_w).await;
             let _ = backend_w.shutdown().await;
+        };
+        let touching = async {
+            if login.path == Path::Direct {
+                return std::future::pending().await;
+            }
+            let mut every = tokio::time::interval(TOUCH_EVERY);
+            loop {
+                every.tick().await;
+                if moved.swap(false, Ordering::Relaxed) {
+                    self.router.touch(login.endpoint);
+                }
+            }
         };
 
         let backend_to_client = async {
@@ -297,6 +337,7 @@ impl<R: Router> Proxy<R> {
         tokio::select! {
             _ = client_to_backend => {}
             _ = backend_to_client => {}
+            _ = touching => {}
         }
         Ok(())
     }
@@ -315,11 +356,11 @@ impl<R: Router> Proxy<R> {
     }
 
     async fn forward_cancel(&self, pid: i32, key: Vec<u8>) -> anyhow::Result<()> {
-        let direct = self.cancel_map.lock().unwrap().get(&(pid, key.clone())).map(|addr| (*addr, pid, key.clone()));
-        // A pooled client's key: whatever backend it holds now, never pooled again after.
-        let target = direct.or_else(|| self.router.pooler()?.cancel(pid, &key));
-        // Unknown keys are dropped silently, exactly like Postgres does.
-        if let Some((addr, pid, key)) = target {
+        // A pooled client's key is its pooler's, mapped to the pooler's address: the pooler sends
+        // it on to whichever server runs the client's query. Unknown keys are dropped silently,
+        // exactly like Postgres does.
+        let target = self.cancel_map.lock().unwrap().get(&(pid, key.clone())).copied();
+        if let Some(addr) = target {
             let mut s = TcpStream::connect(addr).await?;
             write_all(&mut s, &protocol::encode_cancel(pid, &key)).await?;
         }
@@ -332,6 +373,26 @@ struct Login<'a> {
     endpoint: &'a str,
     /// When the proxy asked to wake its compute.
     asked: Instant,
+    path: Path,
+}
+
+/// A client's reads, noting that bytes moved (`moved`, for a pooled connection).
+struct Watched<'a, R> {
+    inner: R,
+    moved: Option<&'a AtomicBool>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Some(moved) = self.moved
+            && buf.filled().len() > before
+        {
+            moved.store(true, Ordering::Relaxed);
+        }
+        polled
+    }
 }
 
 struct ConnGuard<'a, R: Router> {
@@ -342,5 +403,60 @@ struct ConnGuard<'a, R: Router> {
 impl<R: Router> Drop for ConnGuard<'_, R> {
     fn drop(&mut self) {
         self.router.connection_closed(self.endpoint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// Records each wake and answers it with an error: the code the client gets says which.
+    struct Fake {
+        pooling: bool,
+        woken: Mutex<Vec<(String, Path)>>,
+    }
+
+    impl Router for Fake {
+        async fn wake(&self, endpoint: &str, path: Path) -> Result<SocketAddr, RouteError> {
+            self.woken.lock().unwrap().push((endpoint.to_string(), path));
+            Err(match path {
+                Path::Pooled => RouteError::NoPooler("no pooler".into()),
+                Path::Direct => RouteError::NotFound("no such endpoint".into()),
+            })
+        }
+        fn pooling(&self) -> bool {
+            self.pooling
+        }
+        fn connection_opened(&self, _: &str) {}
+        fn connection_closed(&self, _: &str) {}
+    }
+
+    /// The SQLSTATE a login with `params` is refused with, and what was woken for it.
+    async fn login(pooling: bool, params: &[(&str, &str)]) -> (String, Vec<(String, Path)>) {
+        let router = Arc::new(Fake { pooling, woken: Mutex::default() });
+        let proxy = Proxy::new(router.clone(), ProxyConfig { listen: "127.0.0.1:0".parse().unwrap(), default_endpoint: None });
+        let (mut client, server) = tokio::io::duplex(4096);
+        let params: Vec<(String, String)> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        write_all(&mut client, &protocol::encode_startup(196608, &params)).await.unwrap();
+        proxy.serve_connection(server, None, None).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer.first(), Some(&b'E'));
+        let woken = router.woken.lock().unwrap().clone();
+        (protocol::error_fields(&answer[5..]).0, woken)
+    }
+
+    #[tokio::test]
+    async fn the_pooler_suffix_chooses_the_computes_pooler() {
+        let user = ("user", "app");
+        let woke = |e: &str, p| vec![(e.to_string(), p)];
+        assert_eq!(login(true, &[user, ("options", "endpoint=ep_a-pooler")]).await, ("0A000".into(), woke("ep_a", Path::Pooled)));
+        assert_eq!(login(true, &[user, ("options", "endpoint=ep_a")]).await, ("3D000".into(), woke("ep_a", Path::Direct)));
+        // While the pooled URL is off, the suffix is part of a name that doesn't exist.
+        assert_eq!(login(false, &[user, ("options", "endpoint=ep_a-pooler")]).await, ("3D000".into(), woke("ep_a-pooler", Path::Direct)));
+        // A replication connection isn't pooled, and nothing is woken for it.
+        assert_eq!(login(true, &[user, ("replication", "database"), ("options", "endpoint=ep_a-pooler")]).await, ("0A000".into(), vec![]));
+        assert_eq!(login(true, &[user, ("replication", "of"), ("options", "endpoint=ep_a-pooler")]).await.1, woke("ep_a", Path::Pooled));
     }
 }

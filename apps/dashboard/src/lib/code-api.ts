@@ -979,7 +979,7 @@ export interface PreviewEnvironment {
     /** Each page that differs (`path` `""`: the first page) and who accepted it at this head; `failed`: a flow's checkpoint waiting because its flow failed there where main's didn't ("step 4: click #pay: nothing matched"). */
     pages?: { path: string; percent: number; by: string | null; unstable?: boolean; failed?: string }[];
     /** Each of the project's flows replayed at its head; `step` and `why` where it failed (or `why` where roll stopped it); `retried`: how its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"); `steady_on_main`: flaky here where main never was, how many of main's runs of its steps there are (none flaky; said, never held); `kept_from`: not replayed at this head (nothing its run starts from changed), the head whose result it keeps. */
-    flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone"; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in"; step?: number; why?: string; retried?: string; steady_on_main?: number; kept_from?: string; /** needs_sign_in: the service its flows run on signed out. */ sign_in?: string; /** In quarantine in its engine: [flaky, runs] of main's last runs; holds nothing. */ quarantined?: [number, number] }[];
+    flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone"; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in"; step?: number; why?: string; retried?: string; steady_on_main?: number; kept_from?: string; /** Why it wasn't replayed: nothing its run starts from changed, or none of the files the push touches is one its run's flows ran on main. */ kept_why?: "unchanged" | "not_its_code"; /** needs_sign_in: the service its flows run on signed out. */ sign_in?: string; /** In quarantine in its engine: [flaky, runs] of main's last runs; holds nothing. */ quarantined?: [number, number] }[];
     /** The other engines the flows didn't replay in at its head, and why (`copies`, `broke`, `out_of_time`, `nothing_back`, `own_data`): said, never held. */
     engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: string }[];
   };
@@ -1296,6 +1296,34 @@ export interface ReviewStatus {
   blockers: Blocker[];
   auto_approved: { rule: string } | null;
   rules: ReviewRules;
+}
+
+/** GitHub's reactions, by their API names. */
+export type ReactionEmoji = "+1" | "-1" | "laugh" | "hooray" | "confused" | "heart" | "rocket" | "eyes";
+
+/** One kind of reaction on a thing: how many, whether the viewer is one, the first 10 names. */
+export interface Reaction {
+  emoji: ReactionEmoji;
+  count: number;
+  mine: boolean;
+  people: string[];
+}
+
+/** One row of a person's inbox (`GET /v1/code/inbox`): a pull request or issue where something of
+ *  theirs happened, with its newest cause. */
+export interface InboxItem {
+  id: string;
+  /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
+  reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed";
+  read: boolean;
+  done: boolean;
+  updated_at: number;
+  /** The next page's `before`, from the last row. */
+  cursor: number;
+  repo: string;
+  subject: { kind: "change" | "work"; id: string; number: number; title: string; state: string };
+  actor: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
+  comment: string | null;
 }
 
 export interface ReviewRequest {
@@ -2140,6 +2168,26 @@ export function createCodeApi(
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
     applySuggestion: (thread: string, comment?: string) =>
       call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
+    applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
+      call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),
+    /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
+    inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
+      call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */
+    reactions: (kind: "change" | "work", id: string) =>
+      call<{ subject: Reaction[]; comments: Record<string, Reaction[]> }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/reactions`),
+    /** The caller's reaction on it, or on comment `comment` of its conversation (`on`: add; else take back). */
+    react: (kind: "change" | "work", id: string, emoji: ReactionEmoji, on: boolean, comment?: string) =>
+      call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}${comment ? `/comments/${enc(comment)}` : ""}/reactions/${enc(emoji)}`),
+    /** The caller's open pull requests across the repos they read (the ones they opened). */
+    myChanges: () => call<Change[]>("GET", "/v1/code/me/changes"),
+    /** The open issues given to the caller across the repos they read. */
+    myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
+    /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
+    inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
+    /** Marks the caller's rows done: out of the list until something new happens there. */
+    inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>
@@ -2197,7 +2245,8 @@ export function createCodeApi(
       call<Billing>("PUT", `/v1/code/owners/${enc(owner)}/billing`, patch),
     usage: (owner: string, month?: string) => call<Usage>("GET", `/v1/code/owners/${enc(owner)}/usage${qs({ month })}`),
 
-    work: (repo: string, q: { state?: WorkState; label?: string } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs(q)}`),
+    /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
+    work: (repo: string, q: { state?: WorkState | string; label?: string; before?: number; q?: string; limit?: number } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
@@ -2236,6 +2285,8 @@ export function createCodeApi(
       call<Omit<HostConnection, "repos">>("POST", `/v1/code/owners/${enc(owner)}/hosts`, input),
     /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
     reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
+    /** Import a connected repo's history again after its import failed: it goes on from what's stored. */
+    retryImport: (repo: string) => call<Repo>("POST", `${rp(repo)}/import`),
     deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
     /** A connection's token replaced in place: the host must take it, as the same account. */
     replaceHostToken: (owner: string, id: string, input: { token: string; username?: string; scheme?: string }) =>

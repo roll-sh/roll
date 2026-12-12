@@ -168,9 +168,24 @@ pub enum Ci {
     /// None reported: nothing to wait for.
     None,
     Pending,
+    /// Not decided yet, and why (roll CI: a landing with no run of its own whose checked head
+    /// failed; a later head that passes decides it). Waited on as `Pending` is.
+    Held(String),
     Passed,
+    /// Passed as part of this later commit, which contains it (roll CI checked only that head):
+    /// it's that commit that deploys, the tree that ran the checks, never the push's own.
+    PassedAt(String),
     /// Which failed.
     Failed(String),
+}
+
+/// When people were cut off, as roll-access records it in the cut-off's own write
+/// (`person_cut_offs`, `POST /v1/access/people/{user}/revoke` on any node, one with roll apps or
+/// not): what [`crate::Apps::cut_offs_pass`] ends on this node.
+#[async_trait]
+pub trait CutOffs: Send + Sync {
+    /// The people cut off at `since` (unix ms) or later, and when.
+    async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>>;
 }
 
 /// Project secrets per environment: roll secrets (feature/roll-secrets, docs/secrets.md).

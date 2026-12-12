@@ -103,6 +103,10 @@ fn insert(tx: &rusqlite::Transaction<'_>, c: &GatewayClient, hash: &str) -> anyh
         "INSERT INTO clients (id, name, machine, hash, created_at, public, limits, last4, created_by, tools) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![c.id, c.name, c.machine.as_ref().map(MachineId::as_str), hash, sql_int(c.created_at), i64::from(c.public), limits, c.last4, c.created_by, tools],
     )?;
+    // Whose day it counts in: the person its limits name (a bot's key for a member's turns), else its maker.
+    if let Some(person) = c.limits.person.as_ref().or(c.created_by.as_ref()) {
+        tx.execute("INSERT INTO client_people (client, person) VALUES (?1, ?2) ON CONFLICT (client) DO NOTHING", params![c.id, person])?;
+    }
     Ok(())
 }
 
@@ -113,7 +117,7 @@ pub(super) fn verify(store: &Store, key: &str, now: u64) -> anyhow::Result<Optio
     let wanted = key_hash(key);
     let db = store.db();
     let found = db
-        .query_row("SELECT id, machine, hash, public, limits FROM clients WHERE hash = ?1", [&wanted], |r| {
+        .query_row("SELECT id, machine, hash, public, limits, created_by FROM clients WHERE hash = ?1", [&wanted], |r| {
             let limits: Option<String> = r.get(4)?;
             Ok((
                 ClientRef {
@@ -121,6 +125,7 @@ pub(super) fn verify(store: &Store, key: &str, now: u64) -> anyhow::Result<Optio
                     machine: r.get::<_, Option<String>>(1)?.map(MachineId),
                     public: r.get::<_, i64>(3)? != 0,
                     limits: limits.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default(),
+                    created_by: r.get(5)?,
                 },
                 r.get::<_, String>(2)?,
             ))
@@ -171,7 +176,15 @@ pub(super) fn set_limits(store: &Store, id: &str, name: Option<&str>, limits: Ke
     let limits = limits.check().map_err(anyhow::Error::msg)?;
     let name = name.map(check_name).transpose()?;
     let json = (!limits.is_none()).then(|| serde_json::to_string(&limits)).transpose()?;
-    let n = store.db().execute("UPDATE clients SET limits = ?2, name = coalesce(?3, name) WHERE id = ?1", params![id, json, name])?;
+    let mut db = store.db();
+    let tx = db.transaction()?;
+    let n = tx.execute("UPDATE clients SET limits = ?2, name = coalesce(?3, name) WHERE id = ?1", params![id, json, name])?;
+    if n > 0
+        && let Some(person) = &limits.person
+    {
+        tx.execute("INSERT INTO client_people (client, person) VALUES (?1, ?2) ON CONFLICT (client) DO UPDATE SET person = excluded.person", params![id, person])?;
+    }
+    tx.commit()?;
     Ok(n > 0)
 }
 

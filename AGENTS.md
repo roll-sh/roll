@@ -108,7 +108,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - A TLS config takes its provider from `roll_tls::provider(<the one you'd use>)`, never one made
     in place: a FIPS build (`--features fips` on rolld and roll, docs/secrets.md "A FIPS build")
     swaps it for aws-lc's FIPS module there, and a roll-tls test fails on any other.
-  - `crates/pg-proxy` is the Postgres wire proxy; its transaction pooling is roll apps' thread's to build (docs/postgres/pooled-url.md, "Decided"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
+  - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
@@ -629,6 +629,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - **Never** another API key of the same provider after a 429. A subscription's own accounts,
       and an org's pool moving a request to another of its accounts, are routing the owner
       chose.
+    - **Its people** (`code-control/src/agents/gateway_people.rs`, gateway.md "Members' limits",
+      "Leaving"): a key of someone who doesn't manage the gateway has the plan's members' limits
+      (a daily budget per person, on the host), never limits they chose; a public key works only
+      while its maker is in the org, asked on every request; leaving pauses the accounts they
+      connected (durable until the host is back), which stay theirs to remove. A person's caps
+      count places held in the same write. "Your model access" never wakes the host.
     - **`GatewayNotice`.** Every place a machine uses the gateway shows it (its requests go out
       from the gateway's computer).
   - Chat ops (docs/code/chatops.md): `crates/code-chat` is the Slack and Discord wire (no roll
