@@ -4209,22 +4209,35 @@ service's: "Notes on every preview", below).
     service's code can be kept too, by what its flows ran on main (below).
   - **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
     the code a change touched). Main's preview replays its flows in Chromium with V8's precise
-    coverage on (the DevTools protocol's `Profiler.startPreciseCoverage`, `shot.js`'s `$COVERAGE`;
-    Chromium only): at each of a flow's checkpoints the scripts from the preview's own origin that
-    ran since the flow began are its, each counted whole by the files its source map names
-    (`sourceMappingURL`, else `<script>.map`; fetched only from that origin, no redirects, 16 MiB
-    and 5 s at most, 20 s for a run's maps; a data: URL read in place), read as JSON for its
-    `sources` alone. A bundler's runtime, a virtual module and `node_modules` aren't the repo's;
-    a script with no map roll can read is said by its path (`unmapped`), an inline script by its
-    page's. What a flow that passed ran is kept per flow and per revision of its service main ran
-    (`flow_coverage`, keyed by its steps' digest): file names only, never a script's source or a
-    line, bounded ("Bounds"). A change's push then keeps a flows' run that would replay (its
-    service rebuilt; nothing else it starts from changed but the release's head, whose code is
-    never a browser's) only when every file that differs between the revision its kept result ran
-    and the one the push builds (`files_between`: a revert of a file the run ran, or main's
-    changes a rebase brought in, differ there too, where "since the merge base" alone would miss
-    them) is one roll can see and none is its flows' code, by main's coverage at the change's
-    merge base (`coverage::pick`). Every file must be:
+    coverage on (the DevTools protocol's `Profiler.startPreciseCoverage`, function by function,
+    `shot.js`'s `$COVERAGE`; Chromium only). At each of a flow's checkpoints the scripts from the
+    preview's own origin that ran since the flow began are its, and so is what ran between flows
+    (every flow's). Each script names the files its source map names (`sourceMappingURL`, else
+    `<script>.map`; fetched only from that origin, no redirects, 16 MiB and 5 s at most, 20 s for a
+    run's maps; a data: URL read in place). The map is read as JSON for its `sources`, its
+    `mappings` and a digest of each file's `sourcesContent`. A bundler's runtime, a virtual module
+    and `node_modules` aren't the repo's. A script with no map roll can read is said by its path
+    (`unmapped`), an inline script by its page's. Where the mappings place the script's code (each
+    segment by its generated line and column, in the script's own text, which V8 hands over and
+    roll keeps only as its line starts) and the map carries a file's content, the flow also says
+    that file's lines (`coverage::Lines`, as `<digest>:<runs>`): which hold code of a function that
+    ran in the flow, by V8's innermost function range around the segment, and which only code of
+    functions that never did. A file whose every naming script can't say so (no content, mappings
+    that don't decode or fall outside the script, a script whose text changed between loads, past
+    2,000,000 segments a map) says no lines. Neither does any flow of a run where a worker
+    started (a dedicated, shared or service worker: its code runs where the page's coverage can't
+    see). What a flow that passed ran is kept per flow and per revision of its service main ran
+    (`flow_coverage`, keyed by its steps' digest): file names, digests and line states only, never
+    a script's source, bounded ("Bounds").
+
+    A change's push then keeps a flows' run that would replay (its service rebuilt; nothing else
+    it starts from changed but the release's head, whose code is never a browser's) only when
+    every file that differs between the change's merge base and either the revision its kept
+    result ran or the one the push builds is one roll can see and none is its flows' code, by
+    main's coverage at that merge base (`coverage::pick`). Main's coverage is the merge base's, so
+    what the change did before the kept run counts too (a change that made the run reach a file
+    at its last push makes that file the run's code at this one), and so do a revert and main's
+    changes a rebase brought in. Every file must be:
     - in the service's `github.browser_paths` (gitignore-style, as `paths`): the paths only its
       browser runs. Coverage is the browser's; code the server runs too (rendered there, an API
       route, a server component) is never in it, so a project that sets none keeps replaying
@@ -4233,25 +4246,48 @@ service's: "Notes on every preview", below).
     - none of what coverage can't see: `roll.toml`, a lockfile or what the build installs, a
       migration, a stylesheet (or a component with styles of its own), a page template, build or
       run configuration (`coverage::unseen_kind`);
-    - named by none of the run's flows' scripts, and by some flow's on the service at the merge
-      base: a file no flow's scripts name may have had all its code inlined into another's by the
-      minifier (a constant, a small function), where no map names it, so it always replays.
+    - either named by none of the run's flows' scripts and by some flow's on the service at the
+      merge base (a file no flow's scripts name may have had all its code inlined into another's
+      by the minifier, a constant or a small function, where no map names it, so it always
+      replays), or named by the run's flows' scripts and changed only inside functions none of
+      them ran (`coverage::inert`): every place the push changes it, in the merge base's lines
+      (a Myers line diff against each revision), is inside the body of a function of at least three
+      lines, not on its first or last line (which it may share with code outside it); the
+      function's own lines (inside it, in no function of its) hold some code the maps place, so
+      its code is where they say rather than inlined away; and none of its inner lines ran in any
+      of the run's flows. Functions come from parsing the merge base's file (oxc: `.js`, `.mjs`,
+      `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`; a file that doesn't parse whole, one with a
+      lone CR or a U+2028/U+2029 a bundler may count as a line, or one past 512 KiB has none), and
+      every flow of the run that names the file must say its lines, of the merge base's very
+      content (its digest), so a line is the line main built. A changed line outside every function
+      (a top-level statement, a constant a minifier may have inlined anywhere) replays. A push reads
+      at most 40 such files (`MAX_SHAPES`; past it, a file the run's scripts name is its code).
     And every flow of the run has coverage of its steps there, with no `unmapped` script (a script
     roll can't see into could be any file's). Otherwise the run replays, the activity saying why
     ("its flows checkout, cart on web are replayed: the change touches src/cart.ts, which its flow
-    cart runs"). A run kept so keeps its checkpoints and last runs as one nothing changed for does
+    cart runs"; "…at line 16, outside any function of it that roll saw on main and none of its
+    flows ran"). A run kept so keeps its checkpoints and last runs as one nothing changed for does
     (`kept_from`), saying why (`visual_review.flows[].kept_why`: `not_its_code`, else
     `unchanged`), in the activity ("…weren't replayed at this head: their code isn't in this
     change…"), the sheet and the change's preview panel ("passed at cs_2, not replayed since: its
     code isn't in this change"). It's a run's, not a flow's: a run's flows go one after another
     on the same copies, each from what the ones before it left, so one replayed means all of them
-    are. With one run a service (40 checkpoints or fewer), every file is either that run's flows'
-    or named by no flow, so nothing is kept: the gain is for services with several runs, the ones
-    a push waits on longest. Only Chromium's runs are
+    are. So a service with one run (40 checkpoints or fewer, most projects) keeps it at a push
+    that changes only functions its flows never called: a click handler no flow clicks, a page
+    component no flow visits in the same bundle. Only Chromium's runs are
     picked: another engine's may run a script Chromium never loads (a polyfill for it), so its
-    runs replay as before. Main's and branch previews always replay everything. Whole scripts, not
-    lines, and maps' `sources`, not their mappings: a coarser set, which only ever replays more.
-    `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`.
+    runs replay as before. Main's and branch previews always replay everything.
+
+    What this rests on, past the browser's own: a minifier that moves a function's code into
+    another keeps mappings to where it came from, as a source map is meant to (a constant it folds
+    keeps none, and its line then replays), and doesn't keep a copy of a function it also inlined
+    elsewhere and folded away; and what
+    the build reads from the source as text rather than runs (a class name Tailwind scans for, an
+    `import.meta.glob(…, { eager: true })` Vite hoists to the module's top) changes nothing a flow
+    sees unless a function that ran says so. The server's code, other engines' and a flow rather
+    than a run are in "Next".
+    `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`,
+    `a_single_run_service_keeps_its_run_when_the_push_changes_only_functions_its_flows_never_ran`.
   - **Bounds.** 100 flows a project, 30 steps a flow, 5 checkpoints a flow, 40 a run and 200 in
     all (five runs' worth, taken side by side). Picked from a flows' run measured on ai-server (2026-12-09,
     under a load of about 60 from other work; Playwright's image at the run's 1 CPU and 1 GiB,
@@ -4277,14 +4313,23 @@ service's: "Notes on every preview", below).
     Chromium runs read their coverage within their own time, charged as theirs: 500 scripts a
     flow, a map 16 MiB and 5 s, 20 s for all of a run's maps, 4,000 files a flow (`coverage::
     MAX_SOURCES`, 300 characters each) and 20 scripts without a map, the run's line 4 MiB; past
-    any, the flow keeps no coverage there, so it replays. Kept for each flow's newest 5 revisions
+    any, the flow keeps no coverage there, so it replays. For lines: a script's text 16 MiB (only
+    its line starts kept), 200,000 function ranges a script and 2,000,000 segments a map (past
+    either, its files say no lines), 256 KiB of line states a flow (`coverage::LINES_BYTES`; past
+    it, none) and 3.5 MiB for all of a run's (the flows with the most saying none first); a file
+    that says none is its flows' whole code, as before. Kept for each flow's newest 5 revisions
     of its service on main (`HEADS_KEPT`) and 8 MiB a project (`PROJECT_BYTES`, the oldest going
     first), both in rolld's database beside the flows; a change reads at most 2,000 files a push
     (`MAX_CHANGED`; past it, every run replays). Measured on ai-server (2026-12-11, under a load of
     about 45 from other work; `~/.cache/rpv/cov/measure`): a run of 8 flows and 24 checkpoints
     whose page runs a 4,000-function script with a 300-file map took 44.3 to 49.6 s without
     coverage and 45.3 to 47.4 s with it (medians 44.8 and 46.5, three runs each, interleaved):
-    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). `max_usd_month` caps it all, as every run. A replay waits for each step's
+    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). With lines (2026-12-12, under a load of 25 to 170 from other work; `~/.cache/rpv/covmap/measure`):
+    the same run, its map now carrying its 300 files' content and mappings for every function and
+    the click calling half of them, took 45.6 to 47.1 s (median 46.4) against main's coverage's
+    45.1 to 50.8 s (46.5) and 44.9 to 46.2 s (45.0) without coverage, three runs each, interleaved:
+    reading the maps' mappings and the script's text adds nothing past the spread, and its line is
+    311 KiB (each flow's lines 39 KiB), what `flow_coverage` keeps a revision of it. `max_usd_month` caps it all, as every run. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
     there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
@@ -6372,22 +6417,30 @@ on main), a flow that flakes on main set aside per engine (each engine's history
 version of its steps; quarantined after 3 flaky runs since its last 5 clean ones, reporting and
 holding nothing), and the change saying which engine didn't replay its flows at a push and why.
 Then flows picked by what a change's code reaches: main's Chromium replays keep which files each
-flow's scripts' source maps name, and a change's push keeps a run none of whose flows' code it
-touches, where every file it touches is one only the browser runs (`github.browser_paths`) and
-one roll can see. Then flows made from Playwright tests: the dashboard reads a spec into a flow's
+flow's scripts' source maps name, and which of their lines hold code of functions that ran, and a
+change's push keeps a run none of whose flows' code it touches, where every file it touches is one
+only the browser runs (`github.browser_paths`) and one roll can see, a single-run service's too
+when the push changes only functions its flows never ran. Then flows made from Playwright tests: the dashboard reads a spec into a flow's
 steps, listing what it can't import, and `POST …/flows` checks them as an edit's. And sessions: a search reaches what their console said (its masked words, in the sealed summary
 beside each recording), the list filters by a funnel of up to five steps and says how many of the
 sessions it read reached each, and a project keeps named filters of it.
 
 1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
-   - the server's code: V8 coverage is the browser's, and a service's server (Node's own
-     `NODE_V8_COVERAGE`, another language's) would need its process's coverage kept per flow on
-     main's copies, so every file outside `github.browser_paths` replays its runs;
-   - a file no flow's scripts name (its code may have been inlined into another's by the
-     minifier): reading the maps' `mappings` to tell which files' code is in a script, and the
-     build's own module graph to tell which of a script's files a line came from, would let a
-     service with one run (40 checkpoints or fewer) keep one;
+   - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
+     server ran per run, but three things are missing: the copy's process must write it at the
+     run's end (Node writes it only on a clean exit, so roll would need its own preload calling
+     `v8.takeCoverage()`); paths must be mapped through Node's source-map cache; and, the one that
+     decides it, the build's own coverage. A static or prerendered page (Next.js's static pages,
+     an SSG) runs its components and data loaders at build time, where no flow's coverage sees
+     them, so a function no flow ran at runtime can still be what a page shows. Until a build's
+     coverage counts as every flow's, every file outside `github.browser_paths` replays its runs,
+     and so does every other language's and roll apps' services;
+   - a change outside every function (a top-level statement, a constant), in a function a
+     minifier inlined away, or in a file whose map carries no content: the build's own module
+     graph would say which module each line of a script came from;
+   - a run where a worker started: its code runs in its own isolate, whose coverage roll doesn't
+     take, so its flows say no lines;
    - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next

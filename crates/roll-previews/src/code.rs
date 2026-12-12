@@ -557,6 +557,20 @@ impl Source for CodeSource {
         Ok(Some(files.into_iter().map(|d| (d.path.as_str().to_string(), d.old_oid.is_some() && d.new_oid.is_some() && d.old_mode == d.new_mode)).collect()))
     }
 
+    async fn file_at(&self, repo: &str, revision: &str, path: &str, max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        let r = self.repo(repo)?;
+        let Some(cs) = self.code.store.resolve(&r.id, revision)? else { return Ok(None) };
+        let Some(e) = self.code.store.entry(&r.id, &cs, path)? else { return Ok(None) };
+        // A regular or executable file, never a link or a submodule.
+        if !e.file_mode().is_some_and(|m| matches!(m.git(), b"100644" | b"100755")) {
+            return Ok(None);
+        }
+        if self.code.store.blob_size(&r.id, &e.oid)?.is_none_or(|n| n > max as u64) {
+            return Ok(None);
+        }
+        Ok(self.code.store.get_blob(&r.id, &e.oid).await?.map(|b| b.to_vec()))
+    }
+
     async fn merge_base(&self, repo: &str, head: &str) -> anyhow::Result<Option<String>> {
         let r = self.repo(repo)?;
         let Some(cs) = self.code.store.resolve(&r.id, head)? else { return Ok(None) };
