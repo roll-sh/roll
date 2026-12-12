@@ -602,3 +602,50 @@ async fn state_survives_a_restart() {
     let w = a.ok("POST", "/v1/code/repos/acme/renamed/work", Some(json!({ "title": "w2" }))).await;
     assert_eq!(w["number"], 3);
 }
+
+/// A revision downloads as one archive (GitHub's "Download ZIP" and source archives): every file
+/// under `<repo>-<rev>/`, an executable's mode and a symlink kept, in a zip and a tar.gz alike.
+#[tokio::test]
+async fn a_revision_downloads_as_an_archive() {
+    use std::io::Read;
+    let a = app(None);
+    a.repo("acme", "x").await;
+    let p = "/v1/code/repos/acme/x";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "files", "files": {
+        "a/b.txt": { "content": "bee\n" },
+        "bin/run": { "content": "#!/bin/sh\n", "mode": "100755" },
+        "link": { "content": "bin/run", "mode": "120000" },
+    } }))).await;
+
+    let (s, gz) = a.raw("GET", &format!("{p}/archive/main.tar.gz"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&gz[..]));
+    let mut seen = Vec::new();
+    for e in tar.entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().to_string_lossy().into_owned();
+        let (mode, link) = (e.header().mode().unwrap(), e.link_name().unwrap().map(|l| l.to_string_lossy().into_owned()));
+        let mut body = String::new();
+        e.read_to_string(&mut body).unwrap();
+        seen.push((path, mode, link, body));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("x-main/a/b.txt".into(), 0o644, None, "bee\n".into()),
+            ("x-main/bin/run".into(), 0o755, None, "#!/bin/sh\n".into()),
+            ("x-main/link".into(), 0o777, Some("bin/run".into()), String::new()),
+        ]
+    );
+
+    let (s, zip) = a.raw("GET", &format!("{p}/archive/main.zip"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    let mut body = String::new();
+    z.by_name("x-main/a/b.txt").unwrap().read_to_string(&mut body).unwrap();
+    assert_eq!(body, "bee\n");
+    assert_eq!(z.by_name("x-main/bin/run").unwrap().unix_mode().map(|m| m & 0o777), Some(0o755));
+
+    assert_eq!(a.raw("GET", &format!("{p}/archive/main.rar"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.raw("GET", &format!("{p}/archive/nope.zip"), None, None).await.0, StatusCode::NOT_FOUND);
+}
