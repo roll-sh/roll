@@ -156,6 +156,7 @@ fn reads() -> Vec<(&'static str, String)> {
     vec![
         repo(""),
         repo("/refs"),
+        repo("/releases"),
         repo("/landings"),
         repo("/tree/main"),
         repo("/tree/main/"),
@@ -203,6 +204,9 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/changes"),
         repo("POST", "/work"),
         repo("POST", "/work/claim"),
+        repo("POST", "/releases"),
+        repo("PATCH", "/releases/rel_x"),
+        repo("DELETE", "/releases/rel_x"),
         repo("POST", "/statuses/main"),
         repo("POST", "/ci/suggest"),
         repo("POST", "/ci/runs/{run}/cancel"),

@@ -7,6 +7,7 @@
 
 import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
+import type { ReleasesApi } from "./releases-api";
 
 /** The current time in Unix seconds. */
 export const nowSeconds = () => Date.now() / 1000;
@@ -92,9 +93,21 @@ export async function readDirectory(code: CodeApi, repo: string, rev: string, pa
   return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry!.name }, now: nowSeconds() };
 }
 
-export async function readHome(code: CodeApi, repo: string, rev: string) {
-  const [dir, log] = await Promise.all([readDirectory(code, repo, rev, ""), orNull(code.log(repo, { rev, limit: 8 }))]);
-  return { dir, landings: log?.items ?? [] };
+export async function readHome(code: CodeApi, rel: ReleasesApi, repo: string, rev: string) {
+  const [dir, log, release] = await Promise.all([readDirectory(code, repo, rev, ""), orNull(code.log(repo, { rev, limit: 8 })), orNull(rel.latest(repo)).catch(() => null)]);
+  return { dir, landings: log?.items ?? [], release };
+}
+
+/** A page of a repo's releases (`before`: the last one of the page before), newest first. */
+export async function readReleases(rel: ReleasesApi, repo: string, before?: string) {
+  return { releases: await orNull(rel.list(repo, { before, limit: RELEASES_PAGE })), now: nowSeconds() };
+}
+
+/** How many releases a page shows. */
+export const RELEASES_PAGE = 10;
+
+export async function readRelease(rel: ReleasesApi, repo: string, tag: string) {
+  return { release: await orNull(rel.byTag(repo, tag)), now: nowSeconds() };
 }
 
 /** `lang` is the highlighter's id; `label` is the language as people write it. */

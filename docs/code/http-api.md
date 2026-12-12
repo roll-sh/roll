@@ -292,6 +292,33 @@ FileDiff = {path, old_path: string | null, change: "added" | "modified" | "delet
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Releases
+
+Paths under `/v1/code/repos/{owner}/{repo}`. A release (GitHub's) is a tag with a title and notes;
+its downloads are the archives of its tag (`/archive/{tag}.zip`, `.tar.gz`). Anyone who reads the
+repo reads published releases; its writers also read drafts, and make, change and delete releases.
+Deleting a release keeps its tag. MCP: `list_releases`, `create_release`.
+
+```
+GET    /releases?before=&limit= → Release[] newest first (made); drafts for writers only; `before` the
+       last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
+GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
+GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
+       draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
+       (404 for a target that isn't one); one that does stays where it is (409 `tag_exists` for a
+       `target` elsewhere). 400 for a name git refuses (`git check-ref-format`, at most 200), a
+       title past 200 or notes past 125,000 characters; 409 `release_exists` for a tag with one
+PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers); publishing a draft dates
+       it (`published_at`), making one a draft again undates it
+DELETE /releases/{id} → 204 (writers): the release, never its tag
+
+Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
+           prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
+           changeset: string | null /* its tag's now; null once the tag is gone */, git: sha | null,
+           created_at, published_at: number | null /* null for a draft */}
+```
+
 ## Writing and landing
 
 ```
