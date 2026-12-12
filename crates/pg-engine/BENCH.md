@@ -3925,6 +3925,41 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## The walk for a system column: what looking at every node costs a statement (2026-12-12, agent 361)
+
+cand/a361-27 (HANDOFF "A system column anywhere in a statement"): `binder/mod.rs` `mentions_sys_column` runs
+once for each statement the binder binds, and is now a search of every node of the parse tree
+(`sql/nodewalk.rs` `any`, generated) where it walked with pg_query's `nodes()`.
+
+Builds: verify (the coordinator's call: no dist lane statement is bound again once templated), v15 = the
+candidate's tree with origin's `mentions_sys_column` and its call sites (the old walk), v16 = the candidate.
+Lane a (`bench/ptpipe-b.sh`: a server on a copy of the probe data, pgbench -M simple from the lane's client,
+perf stat of the server's cgroup around each rep), user instructions a statement, a group a server start:
+
+| statements | v15, the old walk | v16, the generated walk |
+|---|---|---|
+| point selects by primary key over 100,000 rows, the value in the text, 50 a Query message, 2,000 messages a rep (`pi-sel50.pgb`) | 342,804 345,071 342,388 342,929 / 342,977 343,268 342,401 347,559 | 341,950 342,548 346,636 341,417 / 341,929 342,445 346,309 341,794 |
+| TPC-B transactions (BEGIN, the five statements, END), values in the text, 8 transactions a message, 400 messages a rep (`pi-tpcb8.pgb`) | 217,916 217,734 217,701 / 218,066 217,584 217,643 | 217,503 217,143 217,004 / 217,466 217,016 217,275 |
+
+Level; the generated walk reads 0.2% under the old one. The candidate's first form (a hand-written child
+list and a stack, dropped for the generated walk) against the same old walk: point selects 343,550 348,513
+342,871 342,865 / 343,327 344,016 348,127 342,931 / 343,576 343,797 347,537 342,822 -> 342,874 343,028
+347,584 342,668 / 343,080 348,282 342,153 342,703; TPC-B 218,169 217,716 217,964 / 218,023 218,047 218,003
+-> 217,689 217,322 217,397 / 217,658 217,271 218,077.
+
+How the statements were chosen. The walk only runs where a statement is bound:
+
+- pgbench -M extended pipelines of the same point select (`bench/ptpipe-ext.sh`): 53,183 to 53,186 and 52,399
+  to 52,538 on two starts of the old walk's build, 52,534 to 52,535 and 52,816 to 52,819 on two of the
+  first form's. The same level to the instruction in both (52,534): the statement's text is the same each
+  time and it is not bound again.
+- One point select a message with the value in its text (-M simple, 20,000 a rep): 60,397 to 64,752 and
+  61,564 to 63,442 after the first rep; the spread is the round trips' (the server's wakeups). It goes
+  through the statement templates (`sql/literals.rs`) and isn't bound again either.
+- Several statements a message are each parsed, bound and planned: 345,228 to 346,050 a statement at 10 a
+  message, 342,153 to 343,080 at 50, 342,919 to 342,930 at 200. That is the cost the table above measures
+  the walk on; that such a message doesn't use the templates is in HANDOFF's Left, not looked into.
+
 ## CREATE TABLE AS under a Gather: what starting its Gathers costs (2026-12-11, agent 361)
 
 HANDOFF "CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers" has the change:

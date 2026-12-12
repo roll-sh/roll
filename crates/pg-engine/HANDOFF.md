@@ -27187,6 +27187,125 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A system column anywhere in a statement: the walk that looks for one sees every node (agent 361)
+
+Agent 351's find (`count(*) FILTER (WHERE (ctid::text::point)[0] >= 88)` fails with `column "ctid" does not
+exist`), and what it was one case of: cand/a361-27.
+
+**What it was.** A table's scan carries ctid, xmin, cmin, xmax and cmax only when the statement names one
+(`Binder::want_sys`), and `binder/mod.rs` `mentions_sys_column` decided that by walking the parse tree with
+pg_query's `nodes()`. That walk is made for the tables a statement names: of an expression it follows the
+operators, function arguments, CASE branches, casts, rows and sub-selects, and nothing else. A system column
+in any other place was not seen, the scans went without, and the binder then answered `column "ctid" does
+not exist` with the detail "There is a column named "ctid" in table ..., but it cannot be referenced from
+this part of the query". Five children had been added by hand as they were met (RETURNING, COLLATE, an
+indirection's argument, an aggregate's ORDER BY, a window's keys). Probed against PostgreSQL 18.6
+(`~/.cache/a361/s2.sql`, `s3.sql`), roll refused and 18.6 ran a system column in:
+
+- an aggregate's FILTER (plain, ordered-set, a window's, JSON_ARRAYAGG's and JSON_OBJECTAGG's);
+- `ARRAY[ctid]`, a subscript and a slice bound, a CASE's argument (`CASE ctid WHEN`), a sub-select's test
+  expression (`ctid IN (SELECT ...)`, `= ANY (SELECT ...)`), a named argument;
+- GROUPING SETS, ROLLUP, CUBE, GROUPING(), DISTINCT ON with an indirection;
+- a sub-select in LIMIT, OFFSET, a window frame's offset or TABLESAMPLE's REPEATABLE;
+- VALUES rows: alone, LATERAL, and an INSERT's;
+- xmlforest, xmlattributes, XMLTABLE's arguments and column defaults; every SQL/JSON constructor and query
+  function, IS JSON, JSON_TABLE;
+- `UPDATE ... SET (a, b) = (SELECT ...)`, an assigned subscript, a MERGE action's SET;
+- and any of these inside EXPLAIN, PREPARE, CREATE TABLE AS, a view's query, DECLARE CURSOR, COPY (query), a
+  WITH query.
+
+**What changed.**
+
+- `tools/gen_nodewalk.py` and what it generates, `sql/nodewalk.rs`: the tree had a complete walk of a parse
+  tree already, made from pg_query's types (every message type that can hold a node gets a function over
+  those fields), which the statement templates use to find every A_Const; it was mutable only. The generator
+  now makes a search by shared reference beside it, `nodewalk::any(node, test)`: pre-order, stopping at the
+  first node the test holds for. +1,816 generated lines.
+- `binder/mod.rs` `mentions_sys_column` is that search for a ColumnRef whose last field is a system column's
+  name. The five hand-added children are gone with the old walk. The search recurses as deep as the tree
+  goes, so it runs under `stack::with_tree_headroom`, and for a tree that isn't the running statement's (a
+  view's query, a policy's expression: `binder/select.rs`, `binder/rls.rs`) with the headroom of its own
+  text's length.
+- Dropped on the way: a hand-written child list (`ast::raw_children`, the list of PostgreSQL's
+  `raw_expression_tree_walker`, 300 lines), the first form, built and tested before the generated walk was
+  found. The generated one can't leave a field out.
+- ON CONFLICT DO UPDATE's SET and WHERE over the existing row (`u.ctid`, `u.xmin`, ...), which the walk alone
+  didn't reach: the action's expressions are evaluated over the existing row followed by EXCLUDED's, with no
+  system columns of the existing row. `binder/dml.rs` `bind_on_conflict` gives the target's entry its system
+  columns after EXCLUDED's columns (EXCLUDED has none: `excluded.ctid` is 18.6's error too); `exec/dml.rs`
+  `InsertNode::on_conflict` (agent 351's recent lines, its OK) appends them to that row: the values it
+  already made for RETURNING old, made before the action's WHERE instead of after it. Only for a statement
+  that names a system column (`InsertPlan::sys`).
+
+**Measured.** BENCH "The walk for a system column: what looking at every node costs a statement". The walk
+runs once for each statement the binder binds, so the pair is of statements that are bound: verify builds
+(the coordinator's call for this change), v15 the old walk and v16 the candidate on the same tree, lane a,
+user instructions a statement:
+
+- Point selects by primary key, the value in the text, fifty a Query message: 342,388 to 343,268 ->
+  341,417 to 342,548 (two server starts each; one reading a start is 345,000 to 347,600 in both).
+- TPC-B's transactions (BEGIN, its five statements, END), the values in the text, eight a message: 217,584
+  to 218,066 -> 217,004 to 217,503.
+
+Level, the generated walk 0.2% under the old one: it recurses over the tree where pg_query's builds a queue
+and a list of every node it reaches with its depth and context. (The first form, the hand-written list, read
+the same: 342,822 to 343,576 -> 342,153 to 343,080 and 217,716 to 218,169 -> 217,271 to 218,077.)
+
+What the pair doesn't show, and why it is made this way: a statement sent one a message, and a prepared or
+pipelined one, goes through the statement templates and is not bound again; there both builds read the same
+count to the instruction (52,534 a pipelined point select). See Left.
+
+**Tests.** `tests/sql/a361_sys_columns.sql`, recorded from PostgreSQL 18.6: 82 statements, one or more a
+form above, agent 351's first; with the two places 18.6 refuses (`excluded.ctid`, a MERGE WHEN condition)
+and the tables' contents after the writes. On origin's code 60 of them fail with `column ... does not
+exist`. Two mutants, each failing the golden: the old walk (origin's `mentions_sys_column` and its call
+sites) and the existing row without its system columns in ON CONFLICT DO UPDATE (`bind_on_conflict`'s
+`sys_col` off: its five statements).
+
+**Gates.** Quick-check on ef84c5d073 (the code commit, on origin 28a63405ea): all ok. Clippy: none new in
+the changed files; tests: 164 passed in 9 binaries, and on the checked build; regress: 51148/51150 units
+match, 0 newly differing; isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not
+run: left to the train (no dist build was made for this candidate). On a27213481c's tree (the same code
+before its commits were made one, on origin 759ea99385): the golden recorded from PostgreSQL 18.6 and equal
+on the first run; the whole golden suite (3 passed, 0 failed); the two mutants; the pair. Rebased onto origin
+fe60677f35 (four commits, the executor's and their docs, landed meanwhile; no conflict, the same patch) as
+48d9406260: nothing run again there.
+
+**Whose lines.** `exec/dml.rs` `InsertNode::on_conflict`: agent 351's recent commits, its OK for these lines
+(nothing of its open work crosses them). The rest is the binder's and the generator's.
+
+**Left.**
+
+- The other callers of pg_query's `nodes()` see the same part of a statement. Shown against 18.6
+  (`~/.cache/a361/n1.sql`, `n1.pg`, `n1.won`):
+  - `binder/select.rs` `count_cte_refs`: a WITH query read inside `ARRAY[(SELECT ...)]`, a CASE's argument
+    or LIMIT's sub-select isn't counted. Read twice, once of them there: 18.6 scans the CTE twice (CTE Scan),
+    roll inlines both. Read once, there: 18.6 inlines it, roll keeps `CTE w`.
+  - `session/ddl/trigger.rs` `check_when_refs`: `CREATE TRIGGER ... BEFORE INSERT ... WHEN (ARRAY[OLD.id] IS
+    NOT NULL)` is created (18.6: "INSERT trigger's WHEN condition cannot reference OLD values");
+    `WHEN (CASE OLD.ctid WHEN ...)` on a BEFORE UPDATE trigger is refused (18.6 creates it); `ARRAY[NEW.ctid]`
+    gets another error's text.
+  - `session/ddl/objects.rs` `mentions_system_column`, `session/ddl/stats.rs`, a generated column:
+    `CREATE INDEX ... ((ARRAY[ctid]))`, `CREATE STATISTICS ... ON (ARRAY[ctid]), id`, `GENERATED ALWAYS AS
+    ((ARRAY[ctid::text])[1])` answer `column "ctid" does not exist` for 18.6's "index creation on system
+    columns is not supported", "statistics creation on system columns is not supported", "cannot use system
+    column "ctid" in column generation expression".
+  - No difference shown for `binder/unread.rs` (a kept subquery's outputs read only inside such a child),
+    `binder/views.rs` (dropping a column a view reads there) and the row-level-security test of
+    `bind_statement_inner`.
+  `nodewalk::any` is there for them.
+- Unowned, a cost: a Query message of several statements doesn't go through the statement templates
+  (`sql/literals.rs`: "a query of one statement"), so each of its statements is parsed, bound and planned.
+  On the verify builds of this candidate's pair, user instructions a point select by primary key: one a
+  message 61,000 (60,400 to 64,700), prepared or pipelined 52,534, several a message 343,000 (345,000 at 10
+  a message, 343,000 at 50 and at 200), 5.6 times. TPC-B's statements, eight transactions a message: 218,000
+  a statement. Why that path binds each statement where a single one is templated was not looked into.
+- `JSON_VALUE(j, '$.b' DEFAULT (ctid::text::point)[1]::int ON EMPTY)`: 18.6 answers "DEFAULT expression must
+  not contain column references" at the expression's start; roll "can only specify a constant, non-aggregate
+  function, or operator expression for DEFAULT" at the cast. `binder/sqljson.rs` `behavior_default` looks
+  through every cast, PostgreSQL's ValidJsonBehaviorDefaultExpr only through the I/O and relabel ones (a cast
+  by a function is a FuncExpr and passes). Not this change's.
+
 ## CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers (agent 361)
 
 The Left item "CREATE TABLE AS ... runs its query without the Gather's bookkeeping" of the sections below:
