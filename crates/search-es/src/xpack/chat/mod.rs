@@ -652,6 +652,22 @@ impl Answering {
 
     /// The next event: `Sources` first, then the answer's text as it comes, then `Done` (or an
     /// `Error` that ends it).
+    /// Reads a non-streamed answer to its end (or its first error) as one wait on the model: the
+    /// request holds no slot meanwhile and queues for its slots once, when the answer is in
+    /// (`thread_pool::remote`); the chunks' small decode runs outside them, as a streamed answer's
+    /// does. The answer's deadline is inside, so the wait always ends.
+    pub async fn read_whole(&mut self) -> EsResult<()> {
+        crate::thread_pool::remote(async {
+            while let Some(e) = self.next().await {
+                if let Event::Error(e) = e {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn next(&mut self) -> Option<Event> {
         if self.ended {
             return None;
@@ -662,6 +678,8 @@ impl Answering {
         }
         loop {
             let Some(values) = self.values.as_mut() else { return Some(self.flush_or_end()) };
+            // No wait of its own: a non-streamed answer is read in one (`read_whole`), a streamed one
+            // after the request gave its slots back.
             let read = match tokio::time::timeout_at(self.deadline, values.next()).await {
                 Err(_) => return Some(self.fail(EsError::status(504, format!("the answer took longer than its [{}ms]", self.timeout.as_millis())))),
                 Ok(None) => {
@@ -793,7 +811,11 @@ pub async fn run(ctx: &Ctx<'_>, profile: &Profile, ask: Ask) -> EsResult<Answeri
     let (uri, body) = retrieval(ctx, profile, &ask)?;
     let resp = match tokio::time::timeout_at(deadline, internal::call(c, "POST", &uri, Some(&body))).await {
         Ok(r) => r?,
-        Err(_) => return Err(EsError::status(504, format!("the answer's search took longer than its [{}ms]", timeout.as_millis()))),
+        Err(_) => {
+            // The search may have been in a remote wait (a query's embedding) with our slots out.
+            crate::thread_pool::settle().await;
+            return Err(EsError::status(504, format!("the answer's search took longer than its [{}ms]", timeout.as_millis())));
+        }
     };
     let resp_bytes = json_bytes(&resp) as u64;
     held.add(resp_bytes, "<chat sources>")?;
@@ -1065,11 +1087,7 @@ pub async fn answer(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let stream = ask.stream;
     let mut a = run(ctx, &p, ask).await?;
     if !stream {
-        while let Some(e) = a.next().await {
-            if let Event::Error(e) = e {
-                return Err(e);
-            }
-        }
+        a.read_whole().await?;
         return Reply::ok(a.to_value());
     }
     Ok(Reply::Stream(200, "text/event-stream".into(), native_events(a)))

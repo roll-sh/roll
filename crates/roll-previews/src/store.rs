@@ -4219,10 +4219,14 @@ impl Store {
     // ── flows: a project's recorded sessions replayed as regression tests ──
 
     /// A new flow in `project`: 409 for a name it has, past [`crate::flows::MAX_FLOWS`], or past
-    /// [`crate::flows::MAX_FLOW_PAGES`] checkpoints in all.
+    /// [`crate::flows::MAX_FLOW_PAGES`] checkpoints in all. Its typed values (a flow made from a
+    /// Playwright test's, given as it's made) are sealed as an edit's are; what an edit is held to
+    /// (`recorded`) keeps none.
     pub fn create_flow(&self, project: &str, name: &str, page: &str, steps: &[crate::flows::FlowStep], from: &crate::flows::FlowFrom, by: &str) -> Result<crate::flows::Flow> {
+        use crate::flows::FlowStep;
         let (id, now) = (format!("pvf_{}", crate::new_id()), self.now_ms()?);
-        let (steps_json, source) = (json_of(&steps)?, json_of(from)?);
+        let recorded: Vec<FlowStep> = steps.iter().map(|s| if let FlowStep::Type(sel, _) = s { FlowStep::Type(sel.clone(), None) } else { s.clone() }).collect();
+        let (steps_json, recorded_json, source) = (json_of(&self.seal_flow_values(project, &id, steps)?)?, json_of(&recorded)?, json_of(from)?);
         self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM flows WHERE project_id = ?", [project], |r| r.get(0))?;
             if n as usize >= crate::flows::MAX_FLOWS {
@@ -4235,7 +4239,7 @@ impl Store {
             }
             c.execute(
                 "INSERT INTO flows (id, project_id, name, page, steps, recorded, source, by, at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                params![id, project, name, page, steps_json, steps_json, source, by, now],
+                params![id, project, name, page, steps_json, recorded_json, source, by, now],
             )?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'made', ?, ?, 1)", params![project, id, name, by, now])?;
             Ok(())
@@ -4256,14 +4260,15 @@ impl Store {
 
     /// A flow's typed values as kept: each sealed with the deployment key, bound to the project,
     /// the flow, the step and its field ([`SEALED_VALUE`] first). None is kept in the clear: with
-    /// no key, a value is refused (and there's no recording to make a flow from either).
+    /// no key, a value is refused (and there's no recording to make a flow from either). A `$NAME`
+    /// (a variable of the preview's, read at each run) is no value of its own and stays as it is.
     fn seal_flow_values(&self, project: &str, id: &str, steps: &[crate::flows::FlowStep]) -> Result<Vec<crate::flows::FlowStep>> {
         use crate::flows::FlowStep;
         steps
             .iter()
             .enumerate()
             .map(|(i, s)| match s {
-                FlowStep::Type(sel, Some(v)) => {
+                FlowStep::Type(sel, Some(v)) if crate::settings::var_ref(v).is_none() => {
                     let sealer = self.sealer.get().ok_or_else(|| Error::BadRequest("a flow's typed values are kept sealed, and roll has no deployment key here".into()))?;
                     Ok(FlowStep::Type(sel.clone(), Some(format!("{SEALED_VALUE}{}", sealer.seal(&flow_value_aad(project, id, i, sel), v)))))
                 }

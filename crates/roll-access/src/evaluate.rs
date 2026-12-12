@@ -1442,7 +1442,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
         && let Some((untrusted, private)) = ctx.grant.taint.both(code_sql::now_ms())
-        && let Some(call) = egress(&access, m, row, pin.as_ref(), &target, action).await
+        && let Some(call) = egress(&access, m, row, pin.as_ref(), &target, action, &ctx.grant.taint.from).await
     {
         let why = crate::flow::why(untrusted, private, &call);
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
@@ -2424,13 +2424,22 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 }
 
 /// What an agent's call sends out, in words, when it does (docs/mcp.md, "Flow guard"): a tool
-/// flagged `egress` (open world and not read-only), an upstream MCP server's tool that isn't
-/// pinned `read` (whatever it's sent leaves roll), or a write to a public roll code repo (its
-/// comments, work items and changes are anyone's to read). Bodies are never parsed for it.
-async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action) -> Option<String> {
+/// flagged `egress` (open world and not read-only), an upstream MCP server's tool (whatever it's
+/// sent leaves roll, whether the tool reads or writes there; one pinned `read` doesn't count only
+/// when all the grant's private data came from that upstream itself, `from`), or a write to a
+/// public roll code repo (its comments, work items and changes are anyone's to read). Bodies are
+/// never parsed for it.
+async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
     if let Some(p) = pin {
-        return (p.action != Action::Read).then(|| format!("{}, an upstream MCP server's tool pinned {}{on}", m.tool, p.action));
+        if p.action != Action::Read {
+            return Some(format!("{}, an upstream MCP server's tool pinned {}{on}", m.tool, p.action));
+        }
+        let upstream = match target {
+            Target::One(r) => r.id.as_deref().unwrap_or_default(),
+            _ => "",
+        };
+        return (upstream.is_empty() || !from.only(upstream, code_sql::now_ms())).then(|| format!("{}, an upstream MCP server's read-only tool{on}: its arguments go to that upstream, and the private data came from elsewhere", m.tool));
     }
     if m.egress {
         return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));

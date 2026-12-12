@@ -1461,6 +1461,9 @@ pub struct Switch<'a> {
     pub vars_hash: Option<&'a str>,
     /// [`Store::seal_snapshot`] of the variables it went live with.
     pub snapshot: Option<&'a str>,
+    /// A preview's seed record ([`crate::preview_seed::seed_key`]), written `due` with the
+    /// switch when this is the environment's first deployment to go live (`from` is none).
+    pub seed: Option<&'a str>,
 }
 
 /// Custom domains a service may claim, and a project: one tenant never floods the shared
@@ -3071,7 +3074,7 @@ impl Store {
     /// `epoch` (the service's lease epoch on the node switching), it's fenced too: a node whose
     /// lease is older than one that has already switched this service can't switch it.
     pub fn switch_active(&self, w: &Switch<'_>) -> Result<bool> {
-        let Switch { service, env, from, to, ready_ms, epoch, vars_hash, snapshot } = *w;
+        let Switch { service, env, from, to, ready_ms, epoch, vars_hash, snapshot, seed } = *w;
         let now = self.now()?;
         self.write(|c| {
             if let Some(ep) = epoch {
@@ -3106,6 +3109,11 @@ impl Store {
             // Its variables too: a change made the moment after can't land in its snapshot.
             if let Some(sealed) = snapshot {
                 c.execute("INSERT INTO deploy_vars (deployment, sealed) VALUES (?, ?) ON CONFLICT (deployment) DO UPDATE SET sealed = excluded.sealed", params![to, sealed])?;
+            }
+            // A preview's first deployment live: its seed is due, once (a record already there,
+            // from an earlier first, stays as it is).
+            if let Some(key) = seed.filter(|_| from.is_none()) {
+                c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![key, r#"{"status":"due"}"#])?;
             }
             let revision: Option<String> = c.query_row("SELECT revision FROM deployments WHERE id = ?", [to], |r| r.get(0)).optional()?.flatten();
             insert_event(c, now, "deploy.active", service, env, Some(to), &serde_json::json!({ "revision": revision, "replaced": from }))?;
@@ -8645,7 +8653,7 @@ mod tests {
         let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'production', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
-        let sw = |from, to, epoch| Switch { service: "svc_a", env: "production", from, to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None };
+        let sw = |from, to, epoch| Switch { service: "svc_a", env: "production", from, to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None, seed: None };
         // The new owner (epoch 2) switches; the old one (epoch 1), finishing its rollout late,
         // can't, even from the state it saw.
         assert!(s.switch_active(&sw(None, "dep_new", 2)).unwrap());

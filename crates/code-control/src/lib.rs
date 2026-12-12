@@ -23,6 +23,7 @@ pub mod leaks;
 pub mod github;
 pub mod hosts;
 pub mod inbox;
+pub mod mine;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
