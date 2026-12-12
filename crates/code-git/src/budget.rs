@@ -301,15 +301,26 @@ impl Drop for Lease {
 }
 
 /// Bytes charged to a shared lease, released when dropped.
-pub(crate) struct Charge {
+pub struct Charge {
     lease: Arc<Lease>,
     bytes: u64,
 }
 
 impl Charge {
-    pub(crate) async fn new(lease: &Arc<Lease>, bytes: u64) -> Result<Charge, BudgetError> {
+    pub async fn new(lease: &Arc<Lease>, bytes: u64) -> Result<Charge, BudgetError> {
         lease.charge(bytes).await?;
         Ok(Charge { lease: lease.clone(), bytes })
+    }
+
+    /// Speculation never waits for memory or evicts another request. Leave room
+    /// for the current entry while the next batch is being read.
+    pub(crate) fn spare(lease: &Arc<Lease>, bytes: u64, headroom: u64) -> Option<Charge> {
+        let mut st = lease.inner.lock();
+        if !matches!(lease.inner.decide(&st, lease.id, bytes.saturating_add(headroom)), Decision::Grant) {
+            return None;
+        }
+        Inner::grant(&mut st, lease.id, bytes);
+        Some(Charge { lease: lease.clone(), bytes })
     }
 
     pub(crate) fn empty(lease: &Arc<Lease>) -> Charge {

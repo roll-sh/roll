@@ -15,8 +15,8 @@ the ideas of Piper and Mononoke/Bonsai, and adapts it to a multi-tenant serverle
 - **Clients are online.** The server owns history, merging and rebasing. Clients are thin.
 - **Source control as a service.** Every client operation is also an HTTP call, so most agents
   never materialize a repository.
-- **Landing costs O(size of the change), never O(size of the repo).** There are no packfiles,
-  no repo maintenance and no fully materialized repo on the server.
+- **Landing costs O(size of the change), never O(size of the repo).** The lander works on
+  changesets. Derived clone packs are built independently in the background.
 - **Git is an interop format, not the storage format.** `git clone/fetch/push` and the GitHub
   mirror are served from data that is derived from changesets.
 
@@ -749,7 +749,32 @@ requests check membership in batches and read each blob only when writing the pa
 LRU caches object lists by repo id, wants, depth and filter. Incremental fetches still walk
 from wants to haves.
 
-The writer compares adjacent versions of a file and copies common prefixes and suffixes
+The owner builds disposable clone packs on ref movement, takeover or clone demand.
+A single builder per node coalesces updates for five seconds and refreshes a moving repo
+at most every 15 minutes. It seeds a private bare object database from the previous pack
+and streams missing objects through Git's index-pack. The first build needs temporary
+disk for the inflated history. There is no checkout. Git runs without inherited config,
+templates or hooks. The roll code image includes Git. Without Git or enough space, the
+live path still works.
+
+The full pack covers the default branch and other advertised branches (default alone
+above 4,096 tips). Git pack-objects uses path hints, a ten-object window, two threads,
+32 MiB windows and up to 50 levels of REF_DELTA. A separate depth-one snapshot has
+independent entries for lazy checkout and shallow clones. Git verifies both packs
+before publication. Each index records the object id, end offset and earlier base
+position. Immutable generation keys live under `code/<repo>/clone/v1/`. The owner
+conditionally swaps one pointer and sweeps old files on publication after a grace period.
+The builder handles 128 to one million objects, up to 100 MiB each. It reserves
+512 MiB plus 192 bytes per object from the git memory budget. A smaller request
+limit can prevent a build. Readers still use a pack another owner prepared.
+
+After authorization and planning, a node selects only wanted entries whose whole
+base chain was also selected. It reads one range from object storage, skips gaps,
+appends new objects and recomputes the count and checksum. Commits and trees come
+first to keep blobless reads short. A missing pack falls back to live reads, with one
+SQL query per page, 32 concurrent blob reads and one prefetched batch when memory permits.
+
+The live writer compares adjacent versions of a file and copies common prefixes and suffixes
 with Git REF_DELTA instructions, with at most 16 links in a chain. A router keeps up to four
 sets of pack entries, each up to 512 MiB and 262,144 ids, in private temporary files.
 One writer fills the cache as bytes go out. A clone of a later head can stream a cached

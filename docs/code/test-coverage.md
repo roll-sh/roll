@@ -1446,6 +1446,7 @@ code, and a plain git remote through `code_forge::git`.
 | protocol v0 clone and push | `git_cli.rs::protocol_v0_clone_and_push` |
 | v2: capability advertisement, `ls-refs` (`ref-prefix`, `symrefs`, `peel`, `unborn`), fetch acknowledgments | `code-git/tests/http.rs::advertisements`, `http.rs::ls_refs_arguments`, `http.rs::gzip_bodies_and_protocol_errors` |
 | a clone streams progress before planning finishes | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
+| shared clone packs with bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
 | shallow (depth, deepen, unshallow) and partial clones (`blob:none`, `tree:0`), through the generic walk and through changesets | `git_cli.rs::shallow_and_partial_clones`, `git_more.rs::shallow_partial_and_incremental_fetches` |
 | gzip request bodies, gzip bombs, request size limits | `http.rs::gzip_bodies_and_protocol_errors`, `http.rs::request_limits` |
 | ERR packets: deepen-since, unsupported filter, bad oid, unknown argument, unknown command, garbage | `http.rs::gzip_bodies_and_protocol_errors` |
