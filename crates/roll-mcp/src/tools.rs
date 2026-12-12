@@ -548,7 +548,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
             "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
-            "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" => "deploy",
+            "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" | "preview-seed" => "deploy",
             "private-network" => "configure",
             "visitors" if read => "observe",
             "visitors" => "configure",
@@ -1794,6 +1794,15 @@ static TOOLS: &[Tool] = &[
     ),
     t("apps_sleep", "Sleep", "Stop an environment's instances until a request or apps_wake wakes them.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/sleep", &[SERVICE, ENV]),
     t("apps_wake", "Wake", "Start a sleeping environment's instances.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/wake", &[SERVICE, ENV]),
+    t(
+        "apps_run_preview_seed",
+        "Run a preview's seed again",
+        "Run a preview (pv-) environment's seed (the service's preview_seed) again after it failed or was cancelled: now when the live deployment is current (now: true), else after its next deploy goes live. Its job and status are in apps_get_environment's preview_seed. A succeeded one runs again only after a data reset.",
+        "apps",
+        "POST",
+        "/v1/apps/services/{service}/environments/{env}/preview-seed",
+        &[SERVICE, ENV],
+    ),
     t("apps_usage", "Service usage", "An environment's usage and cost per day.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/usage", &[SERVICE, ENV, q("days", Ty::Int, "Days back")]),
     t("apps_restart", "Restart a service", "Restart an environment's instances.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/restart", &[SERVICE, ENV]),
     t(

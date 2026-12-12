@@ -2497,6 +2497,9 @@ static ROWS: &[Row] = &[
     // A preview's data reset (roll previews' reset): its template previews emptied, its seed due
     // again. A `pv-` environment's only (a 400 otherwise), so never production's data: write.
     row("POST", "/v1/apps/services/{id}/environments/{env}/data/reset", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A preview's seed run again: the repo's own command, in a preview, where any writer may run
+    // any job.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/preview-seed", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // Writing a domain's records at the customer's DNS provider, with their token where it takes
