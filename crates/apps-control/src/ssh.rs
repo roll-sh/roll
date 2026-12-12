@@ -116,13 +116,15 @@ const KEY_ALGORITHMS: &[russh::keys::Algorithm] = &[
 /// Its application string (`ssh:` by default) is in what the key signed (russh's ssh-key
 /// verifies `SHA-256(application) ‖ flags ‖ counter ‖ SHA-256(data)`, as `sshsig.rs` does) and in
 /// its fingerprint, which is how the account's key is found: a key made for another application
-/// is another key.
+/// is another key. A security key is judged by its own type too, not only by the signature's
+/// algorithm: one whose signature came under a plain algorithm is refused, never let in untouched.
 fn touched(key: &russh::server::VerifiedPublicKey<'_>) -> bool {
     use russh::keys::Algorithm::{SkEcdsaSha2NistP256, SkEd25519};
-    match key.algorithm {
-        SkEd25519 | SkEcdsaSha2NistP256 => key.security_key.is_some_and(|sk| sk.flags & russh::server::SecurityKeySignature::USER_PRESENT != 0),
-        _ => true,
+    let sk = |a: &russh::keys::Algorithm| matches!(a, SkEd25519 | SkEcdsaSha2NistP256);
+    if !sk(key.algorithm) && !sk(&key.public_key.algorithm()) {
+        return true;
     }
+    key.security_key.is_some_and(|sk| sk.flags & russh::server::SecurityKeySignature::USER_PRESENT != 0)
 }
 
 /// The key exchanges taken: russh's defaults without group exchange (the client picks the

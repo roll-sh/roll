@@ -618,7 +618,11 @@ A service whose image is in roll's own registry needs neither:
   project whose org's code owner is the package's owner. This is the rule `Workspace::trusts`
   uses for repos (`roll_secrets::access::owns_repo`, `crates/rolld/src/secrets.rs`
   `impl Owners for People`). A package of another owner needs a login by hand, as any registry
-  does (a person's `rlt_` token with a `packages` read rule).
+  does (a person's `rlt_` token with a `packages` read rule). So a person's project moved into an
+  org stops pulling the person's private packages without one (and an org's moved out, the
+  org's) at its services' next deploy or pull: the refusal says whose the project is now and
+  that a login is needed (`rolld/src/packages.rs` `project_note`, the same words for every
+  refusal, about the caller's own project only).
 - **The login** is a registry token minted for that service: handle `apps:<svc_…>`, `pull` on
   that one package, `internal`, one hour. It goes to dockerd with that pull only
   (`X-Registry-Auth`), as stored logins do, and is never stored by apps. The reaper's pass mints
