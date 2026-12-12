@@ -6294,9 +6294,15 @@ impl ScanNode {
         // (A scan run for each outer row, its range bound by the outer row's values, a SubPlan's
         // or a nested loop's inner side: PostgreSQL puts no Gather there, and threads started
         // per run cost more than its few rows. TPC-H q20's 8,332 runs took 9 s.)
-        if workers == 0 || !ctx.outer.borrow().is_empty() {
+        if !ctx.outer.borrow().is_empty() {
             return Ok(None);
         }
+        // With workers off, a modelled heap's aggregating index-only scan (below) still takes
+        // the workers' code, on this thread (`ParScan::start_inline`), as a sequential scan's
+        // aggregation does (`start_parallel`'s `serial`): one chunk, read in index order, its
+        // entries made rows in batches (361's GROUP BY over an index, 734 M user instructions
+        // a run on the row-at-a-time path).
+        let serial = workers == 0;
         // A modelled heap (its rows' heap order and pages the model's): only an aggregation's
         // index-only scan, its entries' order not seen, each entry taken through the model as
         // PostgreSQL's index-only scan takes it (`sizing::IosVis`: on a page the visibility map
@@ -6318,6 +6324,9 @@ impl ScanNode {
             ios_cols = Some(cols);
             vis = Some((counts, snap));
         }
+        if serial && vis.is_none() {
+            return Ok(None);
+        }
         let txn = ctx.txn.borrow();
         let fetch = match &ios_cols {
             Some(_) => None,
@@ -6330,18 +6339,24 @@ impl ScanNode {
         if self.reads_little(&start, &end, None, ctx) {
             return Ok(None);
         }
-        let lo = txn.scan_snap(&start, &end, &snap).next().transpose()?.map(|(k, _)| k);
-        let hi = txn.scan_rev(&start, &end, Some(&*snap)).next().transpose()?.map(|(k, _)| k);
-        let (Some(lo), Some(hi)) = (lo, hi) else {
-            return Ok(None);
+        // (Inline: the range as one chunk, no seeks for its ends or cuts.)
+        let bounds = if serial {
+            vec![start, end]
+        } else {
+            let lo = txn.scan_snap(&start, &end, &snap).next().transpose()?.map(|(k, _)| k);
+            let hi = txn.scan_rev(&start, &end, Some(&*snap)).next().transpose()?.map(|(k, _)| k);
+            let (Some(lo), Some(hi)) = (lo, hi) else {
+                return Ok(None);
+            };
+            let cuts = keyed_cuts(&txn, split_keys(&lo, &hi, ParScan::chunks(workers)), &start, &end, &snap, None)?;
+            if cuts.is_empty() {
+                return Ok(None);
+            }
+            let mut bounds = vec![start];
+            bounds.extend(cuts);
+            bounds.push(end);
+            bounds
         };
-        let cuts = keyed_cuts(&txn, split_keys(&lo, &hi, ParScan::chunks(workers)), &start, &end, &snap, None)?;
-        if cuts.is_empty() {
-            return Ok(None);
-        }
-        let mut bounds = vec![start];
-        bounds.extend(cuts);
-        bounds.push(end);
         // (A full index scan fetching its rows reads the whole table: a bulk read when the
         // table's rows are.)
         let bulk = {
@@ -6392,7 +6407,10 @@ impl ScanNode {
         // store writing column blocks too: an index's entries are never column blocks.)
         let ahead = super::parscan::IosAhead::of(&d);
         let d = Decode { ahead, ..d };
-        let par = ParScan::start(scans, workers, pool, d);
+        let par = match serial {
+            true => Some(ParScan::start_inline(scans, d)),
+            false => ParScan::start(scans, workers, pool, d),
+        };
         if par.is_some() {
             self.ios_vis = vis.map(|(counts, _)| counts);
         }

@@ -2351,6 +2351,72 @@ fn modelled_index_only_counts_inner() {
 }
 
 #[test]
+fn serial_index_only_aggregation_reads_inline() {
+    on_session_thread(serial_index_only_inline_inner);
+}
+
+/// With workers off, an aggregation's index-only scan of a modelled heap reads its entries on
+/// the executor's thread by the workers' code (`ParScan::start_inline`, one chunk in index
+/// order): the counts and statistics are the row-at-a-time path's (EXPLAIN ANALYZE's run),
+/// 18.6's after an UPDATE (`modelled_index_only_counts`' table), and the same under the transaction's own
+/// DELETE; a streamed grouping, whose output shows the rows' order, is the one over the same scan read a row
+/// at a time.
+fn serial_index_only_inline_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, pad text); \
+         INSERT INTO t SELECT g, g % 97, repeat('x', 100) FROM generate_series(1, 200000) g; \
+         CREATE TABLE u (id int, k int); \
+         INSERT INTO u SELECT g, (g * 7919) % 5000 FROM generate_series(1, 100000) g; CREATE INDEX u_k ON u (k)",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) t").unwrap();
+    s.query("VACUUM (ANALYZE) u").unwrap();
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0").unwrap();
+    let count = "SELECT count(*) FROM t";
+    let plan = out(&mut s, &format!("EXPLAIN {count}"));
+    assert!(plan.iter().any(|l| l.contains("Index Only Scan using t_pkey") && !l.contains("Parallel")), "{plan:?}");
+    let inline = || pg_engine::exec::parscan::inline_started();
+    let analyzed = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {count}");
+    // Every page all-visible.
+    let (a, i) = (ios_stats(&mut s), inline());
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 0, 0]);
+    assert!(inline() > i, "read inline");
+    // 200 rows updated: EXPLAIN ANALYZE's scan first, a row at a time, as in 18.6's run; then
+    // this one fetches the entries on pages still not all-visible, as 18.6's does.
+    s.query("UPDATE t SET v = v + 1 WHERE id % 1000 = 7").unwrap();
+    out(&mut s, &analyzed);
+    let a = ios_stats(&mut s);
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 11616, 11616]);
+    // The transaction's own DELETE: the same counts as the row-at-a-time scan's.
+    s.query("BEGIN; DELETE FROM t WHERE id % 1000 = 9").unwrap();
+    let a = ios_stats(&mut s);
+    out(&mut s, &analyzed);
+    let b = ios_stats(&mut s);
+    let i = inline();
+    assert_eq!(out(&mut s, count), ["[Int8(199800)]"]);
+    assert!(inline() > i, "read inline");
+    assert_eq!(delta(b, ios_stats(&mut s)), delta(a, b), "as the row-at-a-time scan counts");
+    s.query("ROLLBACK").unwrap();
+    // A grouping streamed over u_k: its groups come in the scan's order (5,000 of them, the rows
+    // inserted out of key order), read inline and a row at a time (below an OFFSET). (u_k's range
+    // is under 512 kB stored.)
+    s.query("SET min_parallel_index_scan_size = 0; SET enable_hashagg = off").unwrap();
+    let groups = "SELECT k, count(*) FROM u GROUP BY k";
+    let plan = out(&mut s, &format!("EXPLAIN {groups}"));
+    assert!(plan.iter().any(|l| l.contains("GroupAggregate")) && plan.iter().any(|l| l.contains("Index Only Scan using u_k")), "{plan:?}");
+    let i = inline();
+    let fast = out(&mut s, groups);
+    assert!(inline() > i, "read inline");
+    assert_eq!(fast.len(), 5000);
+    assert_eq!(fast, out(&mut s, "SELECT k, count(*) FROM (SELECT k FROM u ORDER BY k OFFSET 0) s GROUP BY k"));
+}
+
+#[test]
 fn an_index_only_count_tests_the_pages_at_each_fill() {
     on_session_thread(index_only_count_per_fill_inner);
 }
