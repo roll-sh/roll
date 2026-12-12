@@ -51,6 +51,7 @@ pub mod store;
 pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
+pub mod reseal;
 pub mod upstreams;
 pub mod unusual;
 
@@ -352,6 +353,9 @@ pub struct Config {
     /// What seals MCP Events' webhook signing key, from `ROLL_SECRET_KEY` (events_key.rs); without
     /// it deliveries carry the HMAC only.
     pub events_key: Option<events_key::EventsKey>,
+    /// rolld's deployment-key sealer, which seals sinks', MCP Events webhooks' and the MCP
+    /// gateway's secrets: what the reseal after a key rotation moves them with (`reseal.rs`).
+    pub sealer: Option<code_review::secret::Sealer>,
     /// Tokens each checkup scan checks at most ([`checkup::SCAN_BATCH`]; tests lower it).
     pub checkup_batch: usize,
 }
@@ -374,6 +378,7 @@ impl Default for Config {
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
             events_key: None,
+            sealer: None,
             checkup_batch: checkup::SCAN_BATCH,
         }
     }

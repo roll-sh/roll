@@ -1336,6 +1336,7 @@ impl Store {
         db.ensure_schema(crate::events_key::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
         db.ensure_schema(crate::recordings::SCHEMA)?;
+        db.ensure_schema(crate::reseal::SCHEMA)?;
         crate::recordings::migrate(&db)?;
         db.ensure_schema(elevations::SCHEMA)?;
         // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.

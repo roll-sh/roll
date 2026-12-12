@@ -6344,3 +6344,55 @@ async fn an_unusual_request_asks_when_the_policy_says() {
     assert!(s.is_success(), "{p}");
     assert_eq!(d.as_user("usr_ada", Method::GET, &format!("/v1/previews/pv_in_{}", p["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
 }
+
+/// A rotated deployment key (docs/permissions.md, "Key rotation"): what roll-access keeps sealed
+/// with it and never writes again (an audit sink's secret, an MCP Events webhook's, the gateway's
+/// upstream credential, hook secret and a person's tokens) is moved onto the current key, so the
+/// previous one can go; the admins' checkup says when.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotated_key_reseals_what_access_keeps_so_the_previous_key_can_go() {
+    use code_review::secret::Sealer;
+    use roll_access::reseal::{EVENT_SUB, SINK, UPSTREAM, aad};
+    use roll_access::upstreams::{hook_bound, tokens_bound};
+    use roll_keyring::DeploymentKeys;
+    let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+    let rotated = DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap();
+    let d = Daemon::with(50, |c| c.sealer = Some(Sealer::with_keys(&rotated).unwrap()));
+    // Written before the rotation: sealed with the old key alone.
+    let before = Sealer::new(old).unwrap();
+    let values = [
+        ("audit_sinks", "secret", aad(SINK, "snk_1"), "sink-signing-secret"),
+        ("mcp_event_subs", "secret", aad(EVENT_SUB, "evs_1"), "whsec_events"),
+        ("mcp_upstreams", "cred_sealed", aad(UPSTREAM, "mcpu_1"), "upstream-api-key"),
+        ("mcp_upstreams", "hook_sealed", aad(UPSTREAM, &hook_bound("mcpu_1")), "hook-secret"),
+        ("mcp_upstream_connections", "sealed", aad(UPSTREAM, &tokens_bound("mcpu_1", "usr_ada", "https://as.example")), "{\"access\":\"at\"}"),
+    ];
+    let sealed: Vec<String> = values.iter().map(|(_, _, aad, v)| before.seal(aad, v)).collect();
+    d.access
+        .store
+        .db
+        .write(|c| {
+            use code_sql::params;
+            c.execute("INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, running_until, retry_at, created_at, created_by) VALUES ('snk_1', 'https://siem.example', ?, 0, '', 'ok', 0, 0, 0, 'operator')", [&sealed[0]])?;
+            c.execute("INSERT INTO mcp_event_subs (id, grant_id, name, arguments, url, secret, cursor, lockdown, expires_at, created_at) VALUES ('evs_1', 'grt_1', 'e', '{}', 'https://hooks.example', ?, '', 0, 0, 0)", [&sealed[1]])?;
+            c.execute("INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_sealed, hook_sealed, created_at, created_by) VALUES ('mcpu_1', 'up', 'https://mcp.example', 'authorization', ?, ?, 0, 'operator')", params![sealed[2], sealed[3]])?;
+            c.execute("INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, state, connected_at, version) VALUES ('mcpu_1', 'usr_ada', 'ada', 'https://as.example', 'https://mcp.example', ?, 'connected', 0, 1)", [&sealed[4]])?;
+            Ok::<_, code_sql::Error>(())
+        })
+        .unwrap();
+    let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(checkup["reseal"]["resealed"], json!(0), "not yet: {checkup}");
+    while d.access.reseal_page().unwrap() {}
+    let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!((checkup["reseal"]["resealed"].as_str(), checkup["reseal"]["unopened"].as_u64()), (Some("all"), Some(0)), "{checkup}");
+    // The previous key gone: every value still opens, with the current key alone.
+    let after = Sealer::new(new).unwrap();
+    for (table, col, aad, value) in &values {
+        let now: String = d.access.store.db.read(|c| c.query_row(&format!("SELECT {col} FROM {table} LIMIT 1"), (), |r| r.get(0))).unwrap();
+        assert_eq!(after.open(aad, &now).unwrap(), *value, "{table}.{col}");
+    }
+    // A person's checkup is their own tokens': the deployment's reseal isn't theirs.
+    d.people.add("usr_ada", "ada");
+    let (_, mine) = d.as_user("usr_ada", Method::GET, "/v1/access/checkup", None).await;
+    assert!(mine.get("reseal").is_none(), "{mine}");
+}
