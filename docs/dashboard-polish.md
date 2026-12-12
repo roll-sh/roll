@@ -1509,7 +1509,7 @@ conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.t
 A tag a release makes (or takes back) is a `push` event, as a git push of it is, so webhooks and
 automations keyed on tags hear of a release's. An archive leaves out a path with a `\`, a NUL or a
 drive letter (an extractor on Windows reads them as directories) and holds a path a pushed tree
-repeats once (#TAG_ARCHIVE).
+repeats once (#2557).
 
 ## Next
 
