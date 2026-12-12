@@ -4,8 +4,10 @@
 //! registered under its person while it lasts ([`Apps::hold_person`]).
 //!
 //! - **On the node that cut them off**, [`Apps::cut_off`] ends them at once.
-//! - **On every other node**, the cut-off is a row in the store. [`Apps::cut_offs_pass`] reads the
-//!   rows every [`PASS_S`] seconds and ends what was opened before each one. Something opened
+//! - **On every node**, the cut-off is roll-access's row (`person_cut_offs`, written in the
+//!   cut-off's own write, on whichever node took it, one with roll apps or not).
+//!   [`Apps::cut_offs_pass`] reads the rows every [`PASS_S`] seconds
+//!   ([`crate::integrations::CutOffs`]) and ends what was opened before each one. Something opened
 //!   after it is left alone: the gate let it in as the person they are now.
 //!
 //! Their tokens and sessions are roll-access's and roll accounts' to end, and their SSH keys go
@@ -20,8 +22,6 @@ use tokio_util::sync::CancellationToken;
 
 /// How often every node reads the cut-offs (only while something of a person's is open on it).
 pub const PASS_S: u64 = 30;
-/// How long a cut-off is kept: nothing apps holds open lasts longer.
-const KEPT_MS: i64 = 24 * 3_600_000;
 
 struct Open {
     person: String,
@@ -94,22 +94,20 @@ impl Apps {
         }
     }
 
-    /// `person` was cut off now: recorded for every node, and what they hold open on this one
-    /// ended. How many ended here.
+    /// `person` was cut off now (roll-access recorded it for every node): what they hold open on
+    /// this one ended at once. How many.
     pub async fn cut_off(self: &Arc<Self>, person: &str) -> crate::Result<usize> {
-        let at = code_sql::now_ms();
-        // Here first: a write that fails still ends what's open on this node.
-        let ended = self.held.end(person, at);
-        let p = person.to_string();
-        self.db(move |s| s.cut_off(&p, at)).await?;
-        Ok(ended)
+        Ok(self.held.end(person, code_sql::now_ms()))
     }
 
     /// Every node: the cut-offs any node recorded, and what they end here. Nothing to read while
     /// nothing of anyone's is open.
     pub async fn cut_offs_pass(self: &Arc<Self>) {
+        // From the oldest thing open here, its 30 s margin included (roll-access keeps a day of
+        // them).
         let Some(since) = self.held.open.lock().values().map(|o| o.opened).min() else { return };
-        match self.db(move |s| s.cut_offs_since(since)).await {
+        let Some(cut_offs) = self.cut_offs.get().cloned() else { return };
+        match cut_offs.since(since).await {
             Ok(rows) => {
                 for (person, at) in rows {
                     let n = self.held.end(&person, at);
@@ -122,8 +120,4 @@ impl Apps {
         }
     }
 
-    pub(crate) async fn prune_cut_offs(self: &Arc<Self>) {
-        let before = code_sql::now_ms() - KEPT_MS;
-        let _ = self.db(move |s| s.prune_cut_offs(before)).await;
-    }
 }

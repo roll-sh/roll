@@ -105,9 +105,19 @@ impl Apps {
         // (Boxed: a delete's future inside its callers' would be past the compiler's depth.)
         let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
         match gone.await {
-            Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) => {}
+            // Gone already: that delete removed its volume, or an environment made again of its
+            // name will (`ensure_environment_as`).
+            Err(Error::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
         }
+        // Not done until its volume is gone: one that stays holds what was seeded (the
+        // environment made again would be refused over it anyway). The PUT is tried again.
+        if let Err(err) = self.deps.runtime.remove_volume(&crate::volume_name(service, env)).await {
+            tracing::warn!(service, env, error = %format!("{err:#}"), "apps: a trust drop's volume stays");
+            return Err(Error::Conflict(format!("{env}'s seeded volume couldn't be removed yet ({err:#}); try again")));
+        }
+        Ok(())
     }
 
     /// The template services of `svc`'s project it links (another service's URLs).
@@ -200,7 +210,7 @@ impl Apps {
 
     async fn template_preview(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, t: &ServiceRow) -> Result<()> {
         let (tid, e) = (t.id.clone(), env.name.clone());
-        let existing = self.db(move |s| Ok(s.environment(&tid, &e).ok())).await?;
+        let existing = self.db(move |s| s.environment_if(&tid, &e)).await?;
         let (row, fresh) = match existing {
             Some(r) if !r.ephemeral => return Ok(()),
             Some(r) => (r, false),

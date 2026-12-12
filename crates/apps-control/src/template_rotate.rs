@@ -650,6 +650,7 @@ impl Apps {
             ("ROLL_SOURCE_ROOT_PASSWORD", source_root.clone()),
             ("ROLL_USER", user),
             ("ROLL_PASSWORD", q(&password)),
+            ("ROLL_PASSWORD_RAW", password.clone()),
             ("ROLL_KEEP_OLD", if pending.is_some() { "1".into() } else { String::new() }),
             ("ROLL_OLD_USER", pending.and_then(|p| p.drop.clone()).unwrap_or_default()),
             ("ROLL_DB", get("MONGO_INITDB_DATABASE").unwrap_or_else(|| "app".into())),
