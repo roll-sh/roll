@@ -6,7 +6,7 @@ import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { EditableBody, EditableTitle, LabelsField, OpenClose, PriorityField } from "@/components/code/edit-in-place";
+import { EditableBody, EditableTitle, IssueClose, LabelsField, PriorityField } from "@/components/code/edit-in-place";
 import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
@@ -92,7 +92,16 @@ function IssuePage() {
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
           {writer && (
             <span className="ml-auto">
-              <OpenClose open={open} onSet={(o) => update({ state: o ? "open" : "closed" })} />
+              <IssueClose
+                open={open}
+                onState={(state) => update({ state })}
+                onDuplicate={async (n) => {
+                  // The comment says which, its #N a link to it; then it closes as not planned.
+                  const posted = await conv.post(`Duplicate of #${n}`, new Map());
+                  if (posted !== true) throw new Error(typeof posted === "string" ? posted : "The comment didn't post: try again");
+                  await update({ state: "closed" });
+                }}
+              />
             </span>
           )}
         </div>
