@@ -4291,7 +4291,12 @@ service's: "Notes on every preview", below).
     about 45 from other work; `~/.cache/rpv/cov/measure`): a run of 8 flows and 24 checkpoints
     whose page runs a 4,000-function script with a 300-file map took 44.3 to 49.6 s without
     coverage and 45.3 to 47.4 s with it (medians 44.8 and 46.5, three runs each, interleaved):
-    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). `max_usd_month` caps it all, as every run. A replay waits for each step's
+    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). With lines (2026-12-12, under a load of 25 to 170 from other work; `~/.cache/rpv/covmap/measure`):
+    the same run, its map now carrying its 300 files' content and mappings for every function and
+    the click calling half of them, took 45.6 to 47.1 s (median 46.4) against main's coverage's
+    45.1 to 50.8 s (46.5) and 44.9 to 46.2 s (45.0) without coverage, three runs each, interleaved:
+    reading the maps' mappings and the script's text adds nothing past the spread, and its line is
+    311 KiB (each flow's lines 39 KiB), what `flow_coverage` keeps a revision of it. `max_usd_month` caps it all, as every run. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
     there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
