@@ -180,7 +180,8 @@ fn production(text: &str) -> &str {
 fn secrets_randomness_through_roll_crypto() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "roll-seal/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
+    // Not roll-seal: its v1 (X25519) is compiled out of a FIPS build and v2 draws from aws-lc itself.
+    for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
         files.extend(sources(&crates.join(dir)));
     }
     files.extend(["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs"].map(|f| crates.join(f)));
