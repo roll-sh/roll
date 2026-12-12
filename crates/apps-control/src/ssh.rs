@@ -370,8 +370,8 @@ fn site(ip: IpAddr) -> Option<IpAddr> {
 
 /// A number in [0, 1), for [`PRE_AUTH_EARLY`]'s drops.
 fn roll() -> f64 {
-    let mut b = [0u8; 4];
-    getrandom::fill(&mut b).map_or(0.0, |()| f64::from(u32::from_le_bytes(b)) / 4_294_967_296.0)
+    let b: [u8; 4] = roll_crypto::random_array();
+    f64::from(u32::from_le_bytes(b)) / 4_294_967_296.0
 }
 
 /// Whether a new connection is dropped with `held` not signed in yet and `roll` drawn

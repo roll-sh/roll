@@ -2938,10 +2938,14 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
 }
 
 /// Preview databases across every project are held to the node's cap
-/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`), counting what holds a volume (a deleted template service's
-/// too): past it a preview comes up without the database, as with `ROLL_APPS_TEMPLATE_PREVIEWS=0`
-/// (its `pv-` environment made, a deploy into it `inactive` saying why, the linking service without
-/// the link's variables), and `GET /v1/apps/health` counts them.
+/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`): past it a preview comes up without the database, as with
+/// `ROLL_APPS_TEMPLATE_PREVIEWS=0` (its `pv-` environment made, a deploy into it `inactive` saying
+/// why, the linking service without the link's variables and its seed skipped saying why), and
+/// `GET /v1/apps/health` counts them. A left-out one is never kept as it is, and a template
+/// environment never runs without its root password (a new lasting one gets its passwords as
+/// it's made). A deleted template service's preview databases go with it, live previews or not,
+/// and a restore brings none back; the room they free takes the left-out one back in at its
+/// preview's next deploy, and the seed runs then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preview_database_past_the_nodes_cap_comes_up_without_it() {
     let w = world_with(|cfg| cfg.template_previews_node = 2).await;
@@ -2964,17 +2968,20 @@ async fn a_preview_database_past_the_nodes_cap_comes_up_without_it() {
         assert_eq!(st, StatusCode::CREATED, "{db}");
         dbs.push(db["id"].as_str().unwrap().to_string());
     }
-    // One in each project: both under the project's cap (5), and the node's two.
+    // One in each project: both under the project's cap (5), and the node's two. The first
+    // project's is its preview of `web`'s, which links it.
     for id in &dbs {
         let (st, e) = operator(pv(id, "pv-1")).await;
         assert_eq!(st, StatusCode::OK, "{e}");
     }
-    // A deleted template service's previews keep their volumes (48 hours): still counted.
-    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{}", dbs[0]), None).await.0, StatusCode::NO_CONTENT);
+    let (web, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let web_id = web["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{web_id}/links/service/{}", dbs[0]), Some(json!({}))).await;
+    assert_eq!(operator(pv(&web_id, "pv-1")).await.0, StatusCode::OK);
     let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
     assert_eq!(h["template_previews"], json!({"open": 2, "cap": 2}), "{h}");
     // Past the cap, another project's preview comes up all the same, without its database.
-    let app = json!({ "project": other, "name": "blog", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} });
+    let app = json!({ "project": other, "name": "blog", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "preview_seed": "exit 0"} });
     let (st, app) = call(&w.api, "POST", "/v1/apps/services", Some(app)).await;
     assert_eq!(st, StatusCode::CREATED, "{app}");
     let app_id = app["id"].as_str().unwrap().to_string();
@@ -2996,6 +3003,43 @@ async fn a_preview_database_past_the_nodes_cap_comes_up_without_it() {
     assert!(v.get("DATABASE_URL").is_none(), "{v}");
     let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
     assert_eq!(h["template_previews"]["open"], 2, "a left-out one holds nothing: {h}");
+    // Its seed doesn't run without the database, saying why; nor when asked to.
+    let e = get_until(&w.api, &pv(&app_id, "pv-2"), |e| e["preview_seed"]["status"] == "skipped").await;
+    assert!(e["preview_seed"]["error"].as_str().is_some_and(|m| m.contains("left out at the deployment's cap")), "{e}");
+    let (st, r) = call(&w.api, "POST", &format!("{}/preview-seed", pv(&app_id, "pv-2")), None).await;
+    assert!(st == StatusCode::CONFLICT && r.to_string().contains("left out at the deployment's cap"), "{st} {r}");
+    // A left-out one isn't kept as it is: it would be a lasting database without its passwords.
+    let (st, r) = call(&w.api, "PUT", &pv(&dbs[1], "pv-2"), Some(json!({"ephemeral": false}))).await;
+    assert!(st == StatusCode::CONFLICT && r.to_string().contains("left out"), "{st} {r}");
+    // A new lasting environment of a template has its passwords before anything deploys it; one
+    // without its root password never runs.
+    let staging = pv(&dbs[1], "staging");
+    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0, StatusCode::OK);
+    assert!(call(&w.api, "GET", &format!("{staging}/variables"), None).await.1.to_string().contains("MYSQL_ROOT_PASSWORD"));
+    assert_eq!(call(&w.api, "PATCH", &format!("{staging}/variables"), Some(json!({"unset": ["MYSQL_ROOT_PASSWORD"]}))).await.0, StatusCode::OK);
+    let (_, d) = call(&w.api, "POST", &format!("{staging}/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &dbs[1], "staging", d["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "inactive" && d["message"].as_str().is_some_and(|m| m.contains("no MYSQL_ROOT_PASSWORD")), "{d}");
+    // A deleted template service's preview databases go with it, though `web`'s preview is live,
+    // and free their places; a restore brings none back.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{}", dbs[0]), None).await.0, StatusCode::NO_CONTENT);
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"]["open"], 1, "{h}");
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{}/restore", dbs[0]), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "GET", &pv(&dbs[0], "pv-1"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"]["open"], 1, "{h}");
+    // With room, the preview's next deploy (roll previews' PUT first) takes the left-out one back
+    // in, and its seed runs once that deploy is live.
+    assert_eq!(operator(pv(&app_id, "pv-2")).await.0, StatusCode::OK);
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"]["open"], 2, "{h}");
+    get_until(&w.api, &pv(&dbs[1], "pv-2"), |e| e["active"]["id"].is_string()).await;
+    let (_, d) = call(&w.api, "POST", &format!("{}/deploys", pv(&app_id, "pv-2")), Some(json!({}))).await;
+    assert_eq!(settled(&w, &app_id, "pv-2", d["id"].as_str().unwrap()).await["status"], "active");
+    let (_, v) = call(&w.api, "GET", &format!("{}/variables/values", pv(&app_id, "pv-2")), None).await;
+    assert!(v.get("DATABASE_URL").is_some(), "{v}");
+    get_until(&w.api, &pv(&app_id, "pv-2"), |e| e["preview_seed"]["status"] == "succeeded").await;
 }
 
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
@@ -7934,11 +7978,29 @@ async fn a_deployment_without_traffic_answers_on_its_own_url_until_put_live() {
 /// A named view (roll previews' flows runs on a copy of a preview's data): the active deployment's
 /// image again on the given values, reached only at its own URL, shut in on a network of its own
 /// under none of the service's names (beside a preview with `egress: roll`)
-/// and without the preview's key; the operator's alone; the same name and body answer it again,
-/// another body is a 409; gone after DELETE (a second DELETE too) and with its environment.
+/// and without the preview's key; a link it gives no value of its own is left out, with no relay on
+/// its network, and its answer names it (`unreached`); the operator's alone; the same name and body
+/// answer it again, another body is a 409; gone after DELETE (a second DELETE too) and with its
+/// environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
-    let w = world().await;
+    // Two links in roll secrets, on this host's loopback, each reached through its relay.
+    struct Linked;
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Linked {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
+            let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
+            Ok(vec![var("DATABASE_URL", "postgres://app:pw@127.0.0.1:55432/main", "postgres", "main"), var("REDIS_URL", "redis://default:pw@127.0.0.1:6380", "redis", "cache")])
+        }
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
+            true
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Linked)).await;
+    w.fake.use_links(apps_control::runtime::links::Links::new(w._dir.path().join("links")).allowing([55432, 6380]));
     let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/pv-abc");
@@ -7969,23 +8031,24 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     // A preview with `egress: roll`: its services share a closed network, under their names.
     let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "egress": {"mode": "roll"}}))).await;
     assert_eq!(st, StatusCode::OK, "{e}");
-    let vars = json!({"set": {"DATABASE_URL": "postgres://preview", "ROLL_PREVIEW_KEY": "pk", "FAKE_ECHO": "DATABASE_URL,ROLL_PREVIEW_KEY"}});
+    let vars = json!({"set": {"ROLL_PREVIEW_KEY": "pk", "FAKE_ECHO": "DATABASE_URL,REDIS_URL,ROLL_PREVIEW_KEY"}});
     assert!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(vars)).await.0.is_success());
     let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
     let d = settled(&w, &id, "pv-abc", d["id"].as_str().unwrap()).await;
     assert_eq!(d["status"], "active", "{d}");
     let h = host(&call(&w.api, "GET", &base, None).await.1["url"]);
     let view = format!("{base}/views/flows-1");
-    let body = json!({"deployment": d["id"], "variables": {"DATABASE_URL": "postgres://copy-1"}});
+    let body = json!({"deployment": d["id"], "variables": {"DATABASE_URL": "postgres://copy:pw@127.0.0.1:55432/copy-1"}});
     assert_eq!(call(&w.api, "PUT", &view, Some(body.clone())).await.0, StatusCode::FORBIDDEN, "the operator's alone");
     assert_eq!(operator("PUT", &format!("/v1/apps/services/{id}/environments/production/views/flows-1"), Some(body.clone())).await.0, StatusCode::BAD_REQUEST, "a preview's only");
     let (st, made) = operator("PUT", &view, Some(body.clone())).await;
-    assert_eq!((st, &made["name"], &made["deployment"]), (StatusCode::CREATED, &json!("flows-1"), &d["id"]), "{made}");
+    assert_eq!((st, &made["name"], &made["deployment"], &made["unreached"]), (StatusCode::CREATED, &json!("flows-1"), &d["id"], &json!(["REDIS_URL"])), "{made}");
     let v = ready("flows-1").await;
     assert_eq!(v["status"], "ready", "{v}");
-    // Its own URL runs it on the copy's value, without the preview's key.
+    // Its own URL runs it on the copy's value, through the relay, without the preview's key or
+    // the link it gave no value of its own.
     let (st, at) = visit(&w, &host(&v["url"]), "/").await;
-    assert_eq!((st, &at["vars"]["DATABASE_URL"], &at["vars"]["ROLL_PREVIEW_KEY"]), (StatusCode::OK, &json!("postgres://copy-1"), &Value::Null), "{at}");
+    assert_eq!((st, &at["vars"]["DATABASE_URL"], &at["vars"]["ROLL_PREVIEW_KEY"], &at["vars"]["REDIS_URL"]), (StatusCode::OK, &json!("postgres://copy:pw@roll-link-55432:55432/copy-1"), &Value::Null, &Value::Null), "{at}");
     let own = w.apps.store.view(&id, "pv-abc", "flows-1").unwrap().unwrap().deployment;
     let (name, _, _) = w.fake.instances(&id).into_iter().find(|(_, dep, s)| *dep == own && *s == FakeState::Running).expect("the view's instance");
     let spec = w.fake.spec(&name).unwrap();
@@ -7997,14 +8060,18 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
     let live_spec = w.fake.spec(&live_name).unwrap();
     assert_eq!((live_spec.network.as_deref(), live_spec.aliases.first().map(String::as_str)), (Some(closed.as_str()), Some("web")));
     assert!(!spec.vars.iter().any(|(k, _)| k == "ROLL_PREVIEW_KEY" || k == "HTTPS_PROXY"), "{:?}", spec.vars);
+    // Of the two links' relays, its network gets the one it overrides only (roll's own stay); the
+    // preview has both.
+    let relay = |vars: &[(String, String)], port: u16| apps_control::runtime::links::ports(vars).contains(&port);
+    assert_eq!((relay(&spec.vars, 55432), relay(&spec.vars, 6380), relay(&live_spec.vars, 55432), relay(&live_spec.vars, 6380)), (true, false, true, true));
     // No traffic: the environment still serves its own deployment on its own values.
     let (_, live) = visit(&w, &h, "/").await;
-    assert_eq!((&live["deployment"], &live["vars"]["DATABASE_URL"]), (&d["id"], &json!("postgres://preview")), "{live}");
+    assert_eq!((&live["deployment"], &live["vars"]["DATABASE_URL"]), (&d["id"], &json!("postgres://app:pw@roll-link-55432:55432/main")), "{live}");
     assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["id"], d["id"], "never switched to");
     // The same body is the same view; another is a 409.
     let (st, again) = operator("PUT", &view, Some(body.clone())).await;
     assert_eq!((st, &again["status"], &again["url"]), (StatusCode::OK, &json!("ready"), &v["url"]), "{again}");
-    let other = json!({"deployment": d["id"], "variables": {"DATABASE_URL": "postgres://copy-2"}});
+    let other = json!({"deployment": d["id"], "variables": {"DATABASE_URL": "postgres://copy:pw@127.0.0.1:55432/copy-2"}});
     let (st, refused) = operator("PUT", &view, Some(other)).await;
     assert_eq!((st, &refused["code"]), (StatusCode::CONFLICT, &json!("name_taken")), "{refused}");
     // Deleted: its URL, its instance and its values go; a second DELETE is fine.
