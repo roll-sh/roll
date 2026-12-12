@@ -3615,6 +3615,72 @@ impl AggNode {
         (0..self.groups.len()).all(|i| sorted.iter().any(|(k, ..)| *k == i))
     }
 
+    /// The input's rows fed to the states of the one group of an aggregation without GROUP
+    /// BY (`run`'s, where its rows aren't aggregated in parts): the states made when the first
+    /// row comes (None: no row; `run` makes the empty group's then), with no key, hash or
+    /// lookup a row. Nothing spills and nothing is modelled without groups: no hash table's
+    /// order, no memory of one. `narrow`: the input's rows are of the columns read alone
+    /// (`NarrowIn`), in flat batches when true.
+    ///
+    /// (Its own function, never inlined: as a branch of `run`'s loops it moved their code,
+    /// the 100,000 groups +0.87% for a path they don't take.)
+    #[inline(never)]
+    fn feed_one_group(
+        &self,
+        input: &mut BoxNode,
+        narrow: Option<&(std::rc::Rc<NarrowIn>, bool)>,
+        share: &[Option<usize>],
+        presorted_agg: Option<usize>,
+        ctx: &ExecCtx,
+    ) -> Result<Option<Vec<AggState>>> {
+        let begin = || -> Result<Vec<AggState>> {
+            let mut states = self.states(&[], ctx)?;
+            if let Some(p) = presorted_agg {
+                states[p].set_presorted();
+            }
+            Ok(states)
+        };
+        let fed = |aggs: &[AggCall], states: &mut [AggState], row: &[Value]| -> Result<()> {
+            ctx.check()?;
+            for ((a, st), sh) in aggs.iter().zip(states.iter_mut()).zip(share) {
+                if sh.is_none() {
+                    feed(a, st, row, ctx)?;
+                }
+            }
+            Ok(())
+        };
+        let mut states: Option<Vec<AggState>> = None;
+        match narrow {
+            // (A scan's batches of the columns read.)
+            Some((n, true)) => {
+                while let Some((fvals, fwidth)) = input.next_flat(ctx)? {
+                    flat_batch_fits(fvals.len(), fwidth, n.cols.len())?;
+                    if fvals.is_empty() {
+                        continue;
+                    }
+                    if states.is_none() {
+                        states = Some(begin()?);
+                    }
+                    let st = states.as_mut().expect("the group");
+                    for row in fvals.chunks_exact(fwidth) {
+                        fed(&n.aggs, st, row)?;
+                    }
+                }
+            }
+            other => {
+                let aggs: &[AggCall] = other.map_or(&self.aggs[..], |(n, _)| &n.aggs[..]);
+                if let Some(row) = input.next(ctx)? {
+                    let st = states.insert(begin()?);
+                    fed(aggs, st, &row)?;
+                    while let Some(row) = input.next(ctx)? {
+                        fed(aggs, st, &row)?;
+                    }
+                }
+            }
+        }
+        Ok(states)
+    }
+
     /// A new group's aggregate states; direct arguments see the group's key.
     fn states(&self, key: &[Value], ctx: &ExecCtx) -> Result<Vec<AggState>> {
         let split = self.split(ctx);
@@ -3997,7 +4063,14 @@ impl AggNode {
             // (The first pass over a scan's rows of the columns read alone, a batch at a
             // time where it has them, `fwidth` values a row: its own loop. In one loop with
             // the rows below, those paid 12 to 27 instructions each for the choice.)
-            if let Some((n, flat)) = narrow.as_ref().filter(|_| batch.is_none()) {
+            // (No GROUP BY: one group, each row feeding its states, in a function of its own:
+            // `feed_one_group`. Chosen here, once: in the rows' turns below each row made an
+            // empty key, hashed it and looked its group up.)
+            if self.groups.is_empty() && !parts && spill.is_none() && batch.is_none() {
+                if let Some(states) = self.feed_one_group(&mut input, narrow.as_ref(), &share, presorted_agg, ctx)? {
+                    groups.push((Vec::new(), states));
+                }
+            } else if let Some((n, flat)) = narrow.as_ref().filter(|_| batch.is_none()) {
                 let (mut fvals, mut fwidth, mut fat): (Vec<Value>, usize, usize) = (Vec::new(), 1, 0);
                 loop {
                     let owned: Row;
