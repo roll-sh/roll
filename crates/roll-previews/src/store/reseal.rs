@@ -1,0 +1,304 @@
+//! Resealing under a rotated deployment key (docs/secrets.md, "Key rotation"; docs/previews.md,
+//! "Credentials at rest"): everything roll previews keeps sealed that only another key opens (the
+//! rotation's previous key) is sealed again with the current one, so `ROLL_SECRET_KEY_PREVIOUS`
+//! can go. Each column's associated data is what its own code seals it to:
+//!
+//! - `settings.json`: the rules' pasted values (`env`, `env_for`), `replay_login`'s body and
+//!   `github.login`'s and `github.logins`' steps, each sealed on its own inside the rules
+//!   ([`Store::rules_values`]); a project's rules are one value here, counted once;
+//! - `previews.vars`: a preview's own variables;
+//! - `keys.value` (`screenshots`): the screenshot links' key;
+//! - `resources.kept`, `pinned_data.kept`, `restore_points.kept`: what a branch's product handed
+//!   out once (its credentials), live, at an earlier push and at a restore point;
+//! - `replay_writes.sealed`: the writes a replay sends again;
+//! - `note_recordings.sealed`, `note_drafts.sealed`: a note's recording, and a draft waiting;
+//! - `sessions.sealed`, `sessions.log`: a kept session's recording, and its summary;
+//! - `replay_assets.sealed`, `replay_asset_keys.sealed`: a replay's pictures and fonts, and the
+//!   key their digests are made with;
+//! - `flows.steps`: a flow's typed values, each sealed on its own inside the steps.
+//!
+//! The pass is roll-keyring's ([`roll_keyring::reseal`]: pages of 250, one write each, each value
+//! replaced only while it's still the one read, a cursor per current key in `reseal_cursors`). Only
+//! a node that seals with the rotation's new key reseals, and of those only previews' leader (the
+//! cluster singleton `previews`), a few pages a minute (`Engine::run`).
+
+use super::*;
+use crate::ports::Sealer;
+use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::{Reseal, Resealer};
+
+/// What [`Store::resealed`] says of the current key.
+pub type Resealed = Status;
+
+/// How a column holds what's sealed.
+#[derive(Clone, Copy)]
+enum Which {
+    /// The whole value.
+    Whole,
+    /// A project's rules: values inside the JSON, each bound to its project, scope and name.
+    Rules,
+    /// A flow's steps: each typed value inside the JSON, bound to its flow, step and field.
+    Flow,
+}
+
+/// Each whole value only where it's sealed (`v1:…`): one may be empty, or kept in the clear from
+/// before the node had a key.
+const COLUMNS: &[Column<Which>] = &[
+    Column::new("settings", &["project_id"], "json", Which::Rules, |v| v[0].clone()).only("json LIKE '%v1:%'"),
+    Column::new("previews", &["id"], "vars", Which::Whole, |v| vars_aad(&v[0])).only("vars LIKE 'v1:%'"),
+    Column::new("keys", &["name"], "value", Which::Whole, |_| SIGNING_AAD.to_string()).only("name = 'screenshots' AND value LIKE 'v1:%'"),
+    Column::new("resources", &["preview_id", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[1], &v[2], "")).only("kept LIKE 'v1:%'"),
+    Column::new("pinned_data", &["preview_id", "revision", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[2], &v[3], &v[1])).only("kept LIKE 'v1:%'"),
+    Column::new("restore_points", &["preview_id", "point", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[2], &v[3], &v[1])).only("kept LIKE 'v1:%'"),
+    Column::new("replay_writes", &["id"], "sealed", Which::Whole, |v| write_aad(&v[1], &v[0])).more(&["preview_id"]).only("sealed LIKE 'v1:%'"),
+    Column::new("note_recordings", &["preview_id", "token"], "sealed", Which::Whole, |v| recording_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("note_drafts", &["preview_id", "token"], "sealed", Which::Whole, |v| draft_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("sessions", &["preview_id", "id"], "sealed", Which::Whole, |v| session_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("sessions", &["preview_id", "id"], "log", Which::Whole, |v| session_log_aad(&v[0], &v[1])).only("log LIKE 'v1:%'"),
+    Column::new("replay_assets", &["preview_id", "digest"], "sealed", Which::Whole, |v| replay_asset_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("replay_asset_keys", &["preview_id"], "sealed", Which::Whole, |v| replay_asset_key_aad(&v[0])).only("sealed LIKE 'v1:%'"),
+    Column::new("flows", &["id"], "steps", Which::Flow, |v| flow_aad(&v[1], &v[0])).more(&["project_id"]),
+];
+
+/// A branch's credentials' associated data from its row; a kind no version wrote opens nothing.
+fn kept_of(id: &str, kind: &str, parent: &str, of: &str) -> String {
+    Kind::parse(kind).map(|k| kept_aad(id, k, parent, of)).unwrap_or_default()
+}
+
+/// The sealer's own reseal, and the values inside a project's rules and a flow's steps.
+struct Keys<'a>(&'a dyn Resealer<Which = ()>);
+
+/// What a reseal of the values inside one JSON did.
+#[derive(Default)]
+struct Inside {
+    moved: bool,
+    unopened: bool,
+}
+
+impl Inside {
+    /// `sealed`, sealed to `aad`, moved onto the current key where it opens with another.
+    fn one(&mut self, keys: &Keys<'_>, aad: &str, sealed: &mut String) {
+        match keys.0.reseal((), aad, sealed) {
+            Reseal::Current => {}
+            Reseal::Unopened => self.unopened = true,
+            Reseal::New(new) => (*sealed, self.moved) = (new, true),
+        }
+    }
+
+    /// A JSON string sealed to `aad`, if it's one.
+    fn value(&mut self, keys: &Keys<'_>, aad: &str, v: Option<&mut serde_json::Value>) {
+        if let Some(v) = v
+            && let Some(s) = v.as_str().filter(|s| s.starts_with("v1:"))
+        {
+            let mut s = s.to_string();
+            self.one(keys, aad, &mut s);
+            *v = serde_json::Value::String(s);
+        }
+    }
+
+    /// What the whole value becomes: left as it is when anything in it opens with no key here
+    /// (it fails to read as a whole already).
+    fn done(self, json: impl FnOnce() -> String) -> Reseal {
+        match self {
+            Inside { unopened: true, .. } => Reseal::Unopened,
+            Inside { moved: true, .. } => Reseal::New(json()),
+            _ => Reseal::Current,
+        }
+    }
+}
+
+impl Keys<'_> {
+    /// A project's rules, as [`Store::rules_values`] seals them.
+    fn rules(&self, project: &str, json: &str) -> Reseal {
+        use crate::settings::{GITHUB_LOGIN_SCOPE, REPLAY_LOGIN_SCOPE, logins_scope};
+        let Ok(mut rules) = serde_json::from_str::<serde_json::Value>(json) else { return Reseal::Current };
+        let mut inside = Inside::default();
+        if let Some(env) = rules.get_mut("env").and_then(|e| e.as_object_mut()) {
+            for (name, v) in env.iter_mut() {
+                inside.value(self, &rules_aad(project, "env", name), Some(v));
+            }
+        }
+        if let Some(env_for) = rules.get_mut("env_for").and_then(|e| e.as_object_mut()) {
+            for (pattern, vars) in env_for.iter_mut() {
+                for (name, v) in vars.as_object_mut().into_iter().flatten() {
+                    inside.value(self, &rules_aad(project, &format!("env_for {pattern}"), name), Some(v));
+                }
+            }
+        }
+        inside.value(self, &rules_aad(project, REPLAY_LOGIN_SCOPE, "body"), rules.pointer_mut("/replay_login/body"));
+        inside.value(self, &rules_aad(project, GITHUB_LOGIN_SCOPE, "steps"), rules.pointer_mut("/github/login/steps"));
+        if let Some(logins) = rules.pointer_mut("/github/logins").and_then(|l| l.as_object_mut()) {
+            for (service, login) in logins.iter_mut() {
+                inside.value(self, &rules_aad(project, &logins_scope(service), "steps"), login.get_mut("steps"));
+            }
+        }
+        inside.done(|| rules.to_string())
+    }
+
+    /// A flow's steps, as [`Store::seal_flow_values`] seals them (`flow`: [`flow_aad`]).
+    fn flow(&self, flow: &str, json: &str) -> Reseal {
+        use crate::flows::FlowStep;
+        let Ok(mut steps) = serde_json::from_str::<Vec<FlowStep>>(json) else { return Reseal::Current };
+        let mut inside = Inside::default();
+        for (i, step) in steps.iter_mut().enumerate() {
+            if let FlowStep::Type(sel, Some(v)) = step
+                && let Some(sealed) = v.strip_prefix(SEALED_VALUE)
+            {
+                let mut sealed = sealed.to_string();
+                inside.one(self, &flow_step_aad(flow, i, sel), &mut sealed);
+                *v = format!("{SEALED_VALUE}{sealed}");
+            }
+        }
+        inside.done(|| serde_json::to_string(&steps).expect("JSON"))
+    }
+}
+
+impl Resealer for Keys<'_> {
+    type Which = Which;
+
+    fn key_id(&self) -> String {
+        self.0.key_id()
+    }
+
+    fn opening_ids(&self) -> Vec<String> {
+        self.0.opening_ids()
+    }
+
+    fn rotating(&self) -> bool {
+        self.0.rotating()
+    }
+
+    fn reseal(&self, which: Which, aad: &str, sealed: &str) -> Reseal {
+        match which {
+            Which::Whole => self.0.reseal((), aad, sealed),
+            Which::Rules => self.rules(aad, sealed),
+            Which::Flow => self.flow(aad, sealed),
+        }
+    }
+}
+
+/// rolld's sealer: AES-256-GCM under the deployment key's ring, as roll's reviewer keys are
+/// (`code_review::secret`), so the reseal moves it.
+impl Sealer for code_review::secret::Sealer {
+    fn seal(&self, aad: &str, plain: &str) -> String {
+        code_review::secret::Sealer::seal(self, aad, plain)
+    }
+
+    fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+        code_review::secret::Sealer::open(self, aad, sealed).ok()
+    }
+
+    fn seal_bytes(&self, aad: &str, plain: &[u8]) -> String {
+        code_review::secret::Sealer::seal_bytes(self, aad, plain)
+    }
+
+    fn open_bytes(&self, aad: &str, sealed: &str) -> Option<Vec<u8>> {
+        code_review::secret::Sealer::open_bytes(self, aad, sealed).ok()
+    }
+
+    fn resealer(&self) -> Option<&dyn Resealer<Which = ()>> {
+        Some(self)
+    }
+}
+
+fn sweep<'a>(keys: &'a Keys<'a>) -> Sweep<'a, Keys<'a>> {
+    Sweep { sealer: keys, columns: COLUMNS, table: "reseal_cursors", prefix: "previews:reseal" }
+}
+
+impl Store {
+    fn resealer(&self) -> Option<&dyn Resealer<Which = ()>> {
+        self.sealer.get().and_then(|s| s.resealer())
+    }
+
+    /// The reseal under the current deployment key; none without one.
+    pub fn resealed(&self) -> Result<Option<Resealed>> {
+        let Some(keys) = self.resealer().map(Keys) else { return Ok(None) };
+        Ok(Some(self.db.read(|c| sweep(&keys).status(c))?))
+    }
+
+    /// One page of the reseal: `false` once a pass under the current key is finished (or none is
+    /// needed). Each page is one write.
+    pub fn reseal_page(&self) -> Result<bool> {
+        let Some(keys) = self.resealer().filter(|r| r.rotating()).map(Keys) else { return Ok(false) };
+        let now = code_sql::now_ms();
+        Ok(self.db.write(|c| sweep(&keys).page(c, now))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roll_keyring::DeploymentKeys;
+
+    const OLD: &str = "fake-old-deployment-key-0123456789abcdef";
+    const NEW: &str = "fake-new-deployment-key-0123456789abcdef";
+
+    fn keyed(file: &std::path::Path, keys: DeploymentKeys) -> Store {
+        let s = Store::open(&Target::Sqlite(file.to_path_buf()), Default::default()).unwrap();
+        s.set_sealer(std::sync::Arc::new(code_review::secret::Sealer::with_keys(&keys).unwrap())).unwrap();
+        s
+    }
+
+    /// After a rotation, the reseal seals again with the new key what only the previous one
+    /// opened: a preview's variables, the rules' pasted values and sign-in body, and a flow's
+    /// typed value read back as written through it, and then with the new key alone.
+    #[test]
+    fn a_rotation_reseals_what_only_the_previous_key_opens() {
+        use crate::flows::{FlowFrom, FlowStep};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.db");
+        let before = keyed(&file, DeploymentKeys::from(OLD));
+        let new = New {
+            project_id: "prj_1".into(),
+            key: "pr7".into(),
+            project_name: "shop".into(),
+            repo: "acme/web".into(),
+            change_id: Some("chg_1".into()),
+            branch: Some("feat".into()),
+            number: Some(7),
+            title: "t".into(),
+            github_pr: Some(7),
+            head: "cs_1".into(),
+            trusted: true,
+            state: State::Creating,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let (p, _) = before.create(&new).unwrap();
+        before
+            .update_vars(&p.id, |v| {
+                v.insert("STRIPE_KEY".into(), "sk_test_51Hx9".into());
+                Ok(())
+            })
+            .unwrap();
+        let mut rules: serde_json::Value = serde_json::to_value(Settings::default()).unwrap();
+        rules["env"] = serde_json::json!({ "TOKEN": "tok_rules_77" });
+        rules["replay_login"] = serde_json::json!({ "path": "/login", "body": { "password": "pw_login_88" } });
+        before.put_settings("prj_1", &serde_json::from_value(rules).unwrap()).unwrap();
+        let from = FlowFrom { preview: p.id.clone(), repo: None, service: None, session: None, note: None, spec: None };
+        let flow = before.create_flow("prj_1", "checkout", "/", &[FlowStep::Type("#card".into(), Some("4242 4242".into()))], &from, "ada").unwrap();
+        let reads = |s: &Store| {
+            assert_eq!(s.vars(&p.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
+            let rules = s.settings("prj_1").unwrap();
+            assert_eq!(rules.env["TOKEN"], "tok_rules_77");
+            let body = rules.replay_login.unwrap().body_with(|_| None, |_| None).unwrap().0;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "password": "pw_login_88" }));
+            assert_eq!(s.flow("prj_1", &flow.id).unwrap().unwrap().steps, [FlowStep::Type("#card".into(), Some("4242 4242".into()))]);
+        };
+        reads(&before);
+        drop(before);
+
+        // Rotated: the new key seals, the old one still opens; nothing is resealed yet.
+        let rotated = keyed(&file, DeploymentKeys::new(NEW.to_string().into(), Some(OLD.to_string().into()), None).unwrap());
+        let status = rotated.resealed().unwrap().unwrap();
+        assert!(!status.all && status.resealed == 0, "{status:?}");
+        while rotated.reseal_page().unwrap() {}
+        let status = rotated.resealed().unwrap().unwrap();
+        assert_eq!((status.all, status.resealed, status.unopened), (true, 3, 0), "the variables, the rules and the flow");
+        reads(&rotated);
+        drop(rotated);
+
+        // The previous key gone: everything still opens.
+        reads(&keyed(&file, DeploymentKeys::from(NEW)));
+    }
+}

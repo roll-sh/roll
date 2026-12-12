@@ -7,6 +7,9 @@ use crate::settings::Settings;
 use crate::{Activity, Desired, Error, Kind, Mode, Preview, Resource, ResourceState, Result, Service, ServiceState, State};
 use code_sql::{Conn, Db, OptionalExtension, Target, params};
 
+mod reseal;
+pub use reseal::Resealed;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (
     project_id TEXT PRIMARY KEY,
@@ -612,6 +615,11 @@ CREATE TABLE IF NOT EXISTS page_uploads (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS page_uploads_counted ON page_uploads (preview_id, counted, at);
+-- Where the reseal after a deployment-key rotation is, one row per current key (`reseal.rs`).
+CREATE TABLE IF NOT EXISTS reseal_cursors (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS note_drafts (
     preview_id TEXT NOT NULL,
     token TEXT NOT NULL,
@@ -1309,8 +1317,23 @@ fn checkpoints_fit(others: &[String], steps: &[crate::flows::FlowStep]) -> Resul
     Ok(())
 }
 
+/// What a flow's typed values are sealed to, before each one's step and field.
+fn flow_aad(project: &str, flow: &str) -> String {
+    format!("preview-flow:{project}:{flow}")
+}
+
 fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
-    format!("preview-flow:{project}:{flow}:{step}:{sel}")
+    flow_step_aad(&flow_aad(project, flow), step, sel)
+}
+
+/// One typed value's, after its flow's [`flow_aad`].
+fn flow_step_aad(flow: &str, step: usize, sel: &str) -> String {
+    format!("{flow}:{step}:{sel}")
+}
+
+/// What a pasted value in a project's rules is sealed to: the project, its scope and its name.
+fn rules_aad(project: &str, scope: &str, name: &str) -> String {
+    format!("preview-rules:{project}:{scope}:{name}")
 }
 
 fn session_aad(preview: &str, id: &str) -> String {
@@ -1735,7 +1758,7 @@ impl Store {
     /// (`github.login.steps`) are sealed whole the same way where one types a value of its own;
     /// steps of nothing but `$NAME`s stay as they are.
     fn rules_values(&self, project: &str, mut s: Settings, open: bool) -> Result<Settings> {
-        let aad = |scope: &str, name: &str| format!("preview-rules:{project}:{scope}:{name}");
+        let aad = |scope: &str, name: &str| rules_aad(project, scope, name);
         let each = |scope: &str, vars: &mut std::collections::BTreeMap<String, String>| -> Result<()> {
             for (k, v) in vars.iter_mut() {
                 if crate::settings::is_reference(v) {

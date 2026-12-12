@@ -1159,6 +1159,11 @@ pub trait Sealer: Send + Sync {
         use base64::Engine as _;
         self.open(aad, sealed).and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
     }
+    /// How a rotation's reseal moves what this seals onto the current key (rolld's: the
+    /// deployment key's ring). `None`: one key only, nothing to move.
+    fn resealer(&self) -> Option<&dyn roll_keyring::Resealer<Which = ()>> {
+        None
+    }
 }
 
 /// What shrinks a replay's photos past [`crate::recording::assets::PICTURE_MAX`] outside rolld's

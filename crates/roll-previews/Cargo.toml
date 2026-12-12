@@ -17,6 +17,7 @@ axum = { workspace = true, features = ["ws"] }
 bytes.workspace = true
 code-control.workspace = true
 code-preview.workspace = true
+code-review.workspace = true
 roll-net.workspace = true
 code-sql.workspace = true
 diffy.workspace = true
@@ -37,6 +38,7 @@ parking_lot.workspace = true
 percent-encoding.workspace = true
 roll-cluster.workspace = true
 roll-intercept.workspace = true
+roll-keyring = { workspace = true, features = ["reseal"] }
 roll-workspace.workspace = true
 roll-auth.workspace = true
 roll-oidc.workspace = true

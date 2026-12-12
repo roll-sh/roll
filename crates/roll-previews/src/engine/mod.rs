@@ -210,6 +210,11 @@ type OidcIssued = HashMap<(String, String, String), (i64, crate::OidcToken)>;
 /// How often the leader looks for masked bases to delete.
 const BASES_SWEPT_EVERY: Duration = Duration::from_secs(600);
 
+/// How often the leader takes a few pages of the reseal after a deployment-key rotation
+/// (`store/reseal.rs`), and how many.
+const RESEAL_EVERY: Duration = Duration::from_secs(60);
+const RESEAL_PAGES: usize = 8;
+
 /// Code running on a copy of a preview's data on roll's runtime: main's on a change's
 /// (main_on_change.rs), or the preview's own for replayed writes (replay.rs): its revision, and
 /// the copy's variables.
@@ -365,6 +370,9 @@ pub struct Engine {
     swept: Mutex<Option<std::time::Instant>>,
     /// When old masked bases were last looked for (every [`BASES_SWEPT_EVERY`]).
     bases_swept: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// When the reseal after a deployment-key rotation last took its pages (every
+    /// [`RESEAL_EVERY`]).
+    resealed: parking_lot::Mutex<Option<std::time::Instant>>,
     /// When every unresolved note's work item was last read (every
     /// [`requests::FIXED_NOTES_SWEPT_EVERY`]).
     fixed_notes_swept: parking_lot::Mutex<Option<std::time::Instant>>,
@@ -448,6 +456,7 @@ impl Engine {
             discover_wanted: Mutex::new(std::collections::HashSet::new()),
             swept: Mutex::new(None),
             bases_swept: parking_lot::Mutex::new(None),
+            resealed: parking_lot::Mutex::new(None),
             fixed_notes_swept: parking_lot::Mutex::new(None),
             drains: std::sync::OnceLock::new(),
             issuer: std::sync::OnceLock::new(),
@@ -780,6 +789,20 @@ impl Engine {
                         self.drop_old_mask_bases(&b, kind, &parent).await;
                     }
                 }
+            }
+            // What only a rotation's previous key opens, sealed again with the current one.
+            let reseal = { let mut at = self.resealed.lock(); let due = at.is_none_or(|t| t.elapsed() >= RESEAL_EVERY); if due { *at = Some(std::time::Instant::now()); } due };
+            if reseal {
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || {
+                    for _ in 0..RESEAL_PAGES {
+                        match store.reseal_page() {
+                            Ok(true) => {}
+                            Ok(false) => return,
+                            Err(e) => return warn!(error = %e, "previews: resealing under the current deployment key"),
+                        }
+                    }
+                });
             }
         }
         let now = self.store.now_ms()?;
