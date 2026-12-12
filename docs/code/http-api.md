@@ -994,6 +994,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
+            blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
             changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
