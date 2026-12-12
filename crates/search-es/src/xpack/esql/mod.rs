@@ -790,21 +790,23 @@ pub async fn put_view(ctx: &Ctx<'_>) -> EsResult<Reply> {
 /// Security and the handlers both read the names here, so they never disagree. An empty one
 /// before a name is Elasticsearch's 400.
 pub fn view_expressions(ctx: &Ctx) -> EsResult<Vec<String>> {
-    let list = match ctx.param("name") {
-        None | Some("" | "_all") => return Ok(vec!["*".to_string()]),
-        Some(list) => list,
-    };
-    let mut out: Vec<String> = list.split(',').map(str::to_string).collect();
-    while out.last().is_some_and(String::is_empty) {
-        out.pop();
-    }
-    if out.is_empty() {
-        return Ok(vec!["*".to_string()]);
-    }
+    let out = split_view_names(ctx);
     if out.iter().any(String::is_empty) {
         return Err(EsError::invalid_index_name("", "expression cannot be empty"));
     }
     Ok(out)
+}
+
+/// [`view_expressions`] before its check: the empty names (Elasticsearch's 400) still in.
+pub fn split_view_names(ctx: &Ctx) -> Vec<String> {
+    let mut out: Vec<String> = ctx.param("name").unwrap_or_default().split(',').map(str::to_string).collect();
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    if out.is_empty() || out == ["_all"] {
+        return vec!["*".to_string()];
+    }
+    out
 }
 
 /// The concrete view names among `exprs`, each authorized as given; a wildcard is narrowed to

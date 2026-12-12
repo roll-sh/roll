@@ -645,15 +645,18 @@ async fn async_results_survive_unload_and_crash() {
     assert_eq!(ok(&n, "c1", "GET", &format!("/_eql/search/status/{eql_id}"), "").await["is_running"], false);
 }
 
-/// Object stores whose cluster-state saves wait while `held` is set (a slow object store).
+/// Object stores whose cluster-state saves wait while `held` is set (a slow object store),
+/// counting the saves waiting.
 struct HeldSaves {
     inner: ObjectStores,
     held: tokio::sync::watch::Sender<bool>,
+    waiting: Arc<AtomicU64>,
 }
 
 struct HeldMeta {
     inner: Arc<dyn search_es::MetaStore>,
     held: tokio::sync::watch::Receiver<bool>,
+    waiting: Arc<AtomicU64>,
 }
 
 #[async_trait::async_trait]
@@ -662,7 +665,11 @@ impl search_es::MetaStore for HeldMeta {
         self.inner.load().await
     }
     async fn save(&self, version: u64, state: bytes::Bytes) -> anyhow::Result<()> {
-        let _ = self.held.clone().wait_for(|h| !*h).await;
+        if *self.held.borrow() {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let _ = self.held.clone().wait_for(|h| !*h).await;
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         self.inner.save(version, state).await
     }
 }
@@ -670,7 +677,7 @@ impl search_es::MetaStore for HeldMeta {
 #[async_trait::async_trait]
 impl search_server::StoreProvider for HeldSaves {
     async fn meta_store(&self, cluster: &str) -> anyhow::Result<Arc<dyn search_es::MetaStore>> {
-        Ok(Arc::new(HeldMeta { inner: self.inner.meta_store(cluster).await?, held: self.held.subscribe() }))
+        Ok(Arc::new(HeldMeta { inner: self.inner.meta_store(cluster).await?, held: self.held.subscribe(), waiting: self.waiting.clone() }))
     }
     async fn branch(&self, parent: &str, child: &str) -> anyhow::Result<()> {
         self.inner.branch(parent, child).await
@@ -686,49 +693,55 @@ impl search_server::StoreProvider for HeldSaves {
     }
 }
 
-/// The step that stores async results after a request takes every request's pending changes.
-/// When the client of the request running it goes away mid-save, the changes it took are kept
-/// for the next save, not lost:
-/// - two results are made while the cluster's state saves are held, the first's save creating
-///   `.async-search`, the second waiting behind it holding both results' changes;
-/// - the second's client goes away;
-/// - after the saves resume, an unload and a wake, both results are in `.async-search`.
+/// Async results are saved one save at a time, and a request whose result another request's
+/// save took waits for that save. When the client of the request saving goes away mid-save,
+/// what it took isn't lost, and the request waiting behind it stores it, with its own result,
+/// before it's acknowledged:
+/// - the first result's save, which creates `.async-search`, is held;
+/// - a second result's request waits for its turn;
+/// - the first's client goes away and the saves resume;
+/// - by the second's answer both results are in `.async-search`, and they stay across an unload
+///   and a wake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn results_another_request_was_saving_survive_its_client_going() {
     let store = open_store(search_store::test_objects("server-async-drop"), "n1", &cache_dir("async-drop"), 0).await;
     let (held, _) = tokio::sync::watch::channel(false);
-    let provider = Arc::new(HeldSaves { inner: ObjectStores::new(store.clone()), held: held.clone() });
+    let waiting = Arc::new(AtomicU64::new(0));
+    let provider = Arc::new(HeldSaves { inner: ObjectStores::new(store.clone()), held: held.clone(), waiting: waiting.clone() });
     let n = Node::new(catalog(), provider, NodeConfig::default());
     ok(&n, "c1", "POST", "/q/_bulk?refresh=true", "{\"index\":{\"_id\":\"1\"}}\n{\"n\":1}\n").await;
     let loaded = n.get_loaded("c1").unwrap();
-    let results = || (loaded.cluster.xpack.results.len(), loaded.cluster.xpack.results.has_changes());
     held.send_replace(true);
     // The first result: its request takes its change and waits in the save that creates the index.
     let (n1, first) = (n.clone(), req("c1", "POST", "/q/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", "{}"));
     let first = tokio::spawn(async move { n1.handle(first).await });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while results() != (1, false) {
-        assert!(Instant::now() < deadline, "the first result's save started: {:?}", results());
+    while waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the first result's save started");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The second: its request takes both changes, then waits behind the first's save.
+    // The second: stored, its request waiting for its turn to save.
     let (n2, second) = (n.clone(), req("c1", "POST", "/_query/async", r#"{"query":"FROM q | LIMIT 1","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#));
     let second = tokio::spawn(async move { n2.handle(second).await });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while results() != (2, false) {
-        assert!(Instant::now() < deadline, "the second result's save started: {:?}", results());
+    while loaded.cluster.xpack.results.len() < 2 {
+        assert!(Instant::now() < deadline, "the second result was stored");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    second.abort();
-    let _ = second.await;
+    first.abort();
+    let _ = first.await;
     held.send_replace(false);
-    let r = first.await.unwrap();
+    let r = second.await.unwrap();
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let count = async || {
+        ok(&n, "c1", "POST", "/.async-search/_refresh", "").await;
+        ok(&n, "c1", "GET", "/.async-search/_count", "").await["count"].clone()
+    };
+    assert_eq!(count().await, 2, "both results stored by the second's answer");
     drop(loaded);
     assert!(n.unload("c1").await);
-    let stored = ok(&n, "c1", "GET", "/.async-search/_count", "").await;
-    assert_eq!(stored["count"], 2, "{stored}");
+    assert_eq!(count().await, 2, "both results after an unload and a wake");
 }
 
 /// An idle unload is invisible: writes nobody refreshed stay unsearchable across it (the

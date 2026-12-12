@@ -1174,13 +1174,14 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         // caller's (`esql::requested_views`, `datasources::get_dataset`), as Elasticsearch
         // resolves them. Making a dataset also needs the cluster's leave to use its data source.
         Scope::Index if NAMED_APIS.contains(&ctx.api.name()) => {
-            // An empty name in a list is Elasticsearch's 400, whoever asks.
-            if !matches!(ctx.api.name(), "esql.put_view" | "esql.put_dataset") {
-                crate::xpack::esql::view_expressions(ctx)?;
-            }
             let exprs = target_expressions(ctx);
             if !eff.allows_index_action(&action) {
                 return Err(denied(p, &action, Some(&exprs)));
+            }
+            // An empty name in a list is Elasticsearch's 400 for a caller the action is granted
+            // to somewhere (a caller it isn't got the 403 above, its empty names left out).
+            if !matches!(ctx.api.name(), "esql.put_view" | "esql.put_dataset") {
+                crate::xpack::esql::view_expressions(ctx)?;
             }
             // One made is the name exactly as given; a get or delete checks its concrete names.
             let made = matches!(ctx.api.name(), "esql.put_view" | "esql.put_dataset");
@@ -2213,7 +2214,7 @@ fn target_expressions(ctx: &Ctx) -> Vec<String> {
         "indices.rollover" => ctx.path_param("alias").map(|a| vec![a.to_string()]).unwrap_or_default(),
         // An ES|QL view is named by itself, never resolved as an index.
         "esql.put_view" | "esql.put_dataset" => vec![ctx.path_param("name").unwrap_or_default().to_string()],
-        api if NAMED_APIS.contains(&api) => crate::xpack::esql::view_expressions(ctx).unwrap_or_default(),
+        api if NAMED_APIS.contains(&api) => crate::xpack::esql::split_view_names(ctx).into_iter().filter(|n| !n.is_empty()).collect(),
         "indices.resolve_index" => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         _ => crate::api::index_expressions(ctx),
     }

@@ -635,6 +635,13 @@ impl crate::cluster::Cluster {
         if !results.has_changes() {
             return Ok(());
         }
+        // One save at a time. A change stays noted (`has_changes`) until the save that took it
+        // has written it, so a request whose change another request's save took waits here for
+        // that save, and writes what it put back if it was dropped, before it's acknowledged.
+        let _turn = results.save_turn().await;
+        if !results.has_changes() {
+            return Ok(());
+        }
         let now = crate::time::now_millis();
         let st = self.state();
         // What this call took is every request's changes, not only its caller's: whatever it
@@ -799,5 +806,6 @@ impl Drop for Unwritten<'_> {
         if self.written < self.changes.len() {
             self.results.note_changed(self.changes.drain(self.written..).map(|(id, _)| id));
         }
+        self.results.written();
     }
 }

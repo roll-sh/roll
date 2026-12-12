@@ -319,14 +319,15 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         // data stream is authorized there, as any write's.
         "roll.otlp.logs" | "roll.otlp.traces" | "roll.otlp.metrics" => Some((Any, "indices:data/write/bulk")),
         "sql.query" | "sql.translate" => Some((Any, "indices:data/read/sql")),
-        // Async results, a query's status and a cursor: any authenticated caller, as on
-        // Elasticsearch, because the handlers check the caller opened them
-        // (`async_results::get_own`/`remove_own`, else `cancel_task` to remove); an owner with
-        // only an index's `read` reaches its own. roll's own action names.
+        // Async results and a cursor: any authenticated caller, as on Elasticsearch, because the
+        // handlers check the caller opened them (`async_results::get_own`/`remove_own`, else
+        // `cancel_task` to remove); an owner with only an index's `read` reaches its own. A
+        // running query's status (`get_query`) checks no owner: `monitor`, as on Elasticsearch.
+        // roll's own action names.
         "esql.async_query_get" => Some((Any, "cluster:monitor/xpack/esql/async_query_get")),
         "esql.async_query_stop" => Some((Any, "cluster:monitor/xpack/esql/async_query_stop")),
         "esql.async_query_delete" => Some((Any, "cluster:monitor/xpack/esql/async_query_delete")),
-        "esql.get_query" => Some((Any, "cluster:monitor/xpack/esql/get_query")),
+        "esql.get_query" => Some((Cluster, "cluster:monitor/xpack/esql/get_query")),
         "sql.get_async" => Some((Any, "cluster:monitor/xpack/sql/get_async")),
         "sql.delete_async" => Some((Any, "cluster:monitor/xpack/sql/delete_async")),
         "sql.clear_cursor" => Some((Any, "cluster:monitor/xpack/sql/clear_cursor")),
