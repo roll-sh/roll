@@ -832,10 +832,32 @@ fn runs_by_query(api: Api) -> bool {
 /// search's request waited for one to be read at all (a top-10 match at 23 ms p50 and 406 ms
 /// p99 with the search itself taking 36 ms at p99; docs/benchmarks/search.md, "Searches ahead
 /// of bulk"). Off the reactor like searches, on threads of their own (Elasticsearch's `write`
-/// pool, gated by [`crate::thread_pool`]); like a by-query run, a client that disconnects
-/// doesn't cancel it.
+/// pool, gated by [`crate::thread_pool`]). A client that disconnects stops it
+/// ([`handle_shared_admitted`]): items already applied stay applied, and nothing after them
+/// starts.
 fn runs_bulk(api: Api) -> bool {
     matches!(api, Api::Bulk)
+}
+
+thread_local! {
+    /// Set while a request runs on a blocking thread of its own ([`handle_shared_admitted`]'s
+    /// bulk), where its awaits are polled and a client that disconnects drops them.
+    static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as a request's own until dropped.
+struct OwnThread(bool);
+
+impl OwnThread {
+    fn enter() -> OwnThread {
+        OwnThread(OWN_THREAD.replace(true))
+    }
+}
+
+impl Drop for OwnThread {
+    fn drop(&mut self) {
+        OWN_THREAD.set(self.0);
+    }
 }
 
 /// Whether this thread is a tokio worker that may hand its other tasks to another thread.
@@ -856,6 +878,11 @@ pub(crate) fn can_block_in_place() -> bool {
 /// that can't block in place, the searches fix their own limits: a guard held across an
 /// `.await` there would hand this request's limit to the next one on the thread.
 async fn dispatch_off_reactor(ctx: &Ctx<'_>) -> EsResult<Reply> {
+    // Already on a thread of its own: awaited there, so a client that disconnects drops the
+    // bulk at its next await (a nested `block_on` would keep polling it to its end).
+    if runs_bulk(ctx.api) && OWN_THREAD.get() {
+        return crate::api::dispatch(ctx).await;
+    }
     if (runs_searches(ctx.api) || runs_by_query(ctx.api) || runs_bulk(ctx.api)) && can_block_in_place() {
         return tokio::task::block_in_place(|| {
             // Registered on the thread the search runs on (the task is thread-bound).
@@ -970,9 +997,17 @@ pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
 /// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
 /// cluster of `dialect`: what a read that only lists or describes doesn't do.
 pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
+    api_of(dialect, method, uri).is_some_and(runs_searches)
+}
+
+/// The API `method` `uri` routes to on a cluster of `dialect`.
+fn api_of(dialect: Dialect, method: &str, uri: &str) -> Option<Api> {
     let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
-    Method::parse(&method.to_ascii_uppercase())
-        .is_some_and(|m| matches!(routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }), Routed::Found(r) if runs_searches(r.api)))
+    let m = Method::parse(&method.to_ascii_uppercase())?;
+    match routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }) {
+        Routed::Found(r) => Some(r.api),
+        _ => None,
+    }
 }
 
 /// [`handle`] for a cluster the caller shares: a search runs on a blocking thread and is
@@ -980,6 +1015,12 @@ pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
 /// Elasticsearch cancels a search task whose REST channel closed
 /// (`RestCancellableNodeClient`). Its scripts and collectors poll the flag, so a script that
 /// loops forever stops instead of burning a core.
+///
+/// A `_bulk` runs on a blocking thread too, where its connection's task keeps polling the
+/// client: when the client goes, the bulk is dropped at its next await (an endpoint's
+/// embedding call closes) or stops at its next item or shard write (the same flag,
+/// `api::bulk`), and gives its slots back. On a worker taken out of the reactor instead, its
+/// connection wasn't polled, and it ran to its end holding them.
 pub async fn handle_shared(cluster: &std::sync::Arc<Cluster>, req: EsRequest) -> EsResponse {
     handle_shared_admitted(cluster, req, None, None).await
 }
@@ -989,11 +1030,15 @@ pub async fn handle_shared(cluster: &std::sync::Arc<Cluster>, req: EsRequest) ->
 pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
     // A client's request: its audit context covers the calls it makes to the cluster too.
     let audit = crate::xpack::security::audit::scope(cluster, &req);
-    if !searches(cluster.dialect, &req.method, &req.uri) || !can_block_in_place() {
-        return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted, node)).await;
-    }
+    let bulk = match api_of(cluster.dialect, &req.method, &req.uri) {
+        Some(api) if can_block_in_place() && runs_searches(api) => false,
+        Some(api) if can_block_in_place() && runs_bulk(api) => true,
+        _ => return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted, node)).await,
+    };
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut guard = CancelOnDrop(Some(flag.clone()));
+    // Dropped with this future: a bulk's thread then drops the bulk at its next await.
+    let (_gone, gone) = tokio::sync::oneshot::channel::<()>();
     let cluster = cluster.clone();
     let rt = tokio::runtime::Handle::current();
     // The search's CPU on the blocking thread is the request's (`search_index::cpu`).
@@ -1001,7 +1046,21 @@ pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRe
     let task = tokio::task::spawn_blocking(move || {
         let ctl = search_index::search::SearchControl { cancelled: Some(flag), ..Default::default() };
         let _ambient = search_index::search::set_ambient_control(Some(ctl));
-        search_index::cpu::charge(sink, || rt.block_on(crate::xpack::security::audit::run(audit, handle_admitted(&cluster, req, admitted, node))))
+        let run = crate::xpack::security::audit::run(audit, handle_admitted(&cluster, req, admitted, node));
+        search_index::cpu::charge(sink, || {
+            if !bulk {
+                return rt.block_on(run);
+            }
+            let _own = OwnThread::enter();
+            rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    r = run => r,
+                    // Nobody reads this: the connection is gone.
+                    _ = gone => render_error(&EsError::new(400, "task_cancelled_exception", "task cancelled [http channel closed]"), None, false, false, Vec::new(), false, Dialect::Elasticsearch),
+                }
+            })
+        })
     });
     let r = task.await;
     guard.disarm();

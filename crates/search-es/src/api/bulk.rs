@@ -289,6 +289,7 @@ pub async fn bulk(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut items = items;
     let mut embed_failed = embed_ahead(ctx, &mut items, &denied).await;
     let items = items;
+    let stop = Stop::of_thread();
     let mut ahead = super::bulk_ahead::Ahead::new(ctx.cluster, &items, &ids);
     // Index items with a document prepared ahead are applied with the other items of their
     // shard, the shards in parallel (Elasticsearch's shard-level bulk requests); every other
@@ -307,14 +308,18 @@ pub async fn bulk(ctx: &Ctx<'_>) -> EsResult<Reply> {
             continue;
         }
         if !ahead.has(i) {
-            apply_queued(&mut queued, &mut slots);
+            apply_queued(&mut queued, &mut slots, &stop);
         }
+        stop.check()?;
         let expr = it.index.clone().unwrap_or_default();
         let generated = auto[i].then(|| ids[i].clone()).flatten();
         let run = {
-            let (q, sl) = (&mut queued, &mut slots);
+            let (q, sl, stop) = (&mut queued, &mut slots, &stop);
             let mut take = |idx: &std::sync::Arc<crate::meta::IndexMeta>| ahead.take(ctx.cluster, &items, &ids, i, idx);
-            let mut barrier = || apply_queued(q, sl);
+            let mut barrier = || {
+                apply_queued(q, sl, stop);
+                stop.check()
+            };
             run_item(ctx, it, &expr, generated, document::Ahead { take: &mut take, defer: Some(&mut barrier) }).await
         };
         match run {
@@ -322,7 +327,8 @@ pub async fn bulk(ctx: &Ctx<'_>) -> EsResult<Reply> {
             Run::Ready(w) => queued.push((i, w)),
         }
     }
-    apply_queued(&mut queued, &mut slots);
+    apply_queued(&mut queued, &mut slots, &stop);
+    stop.check()?;
     // Items are written straight into one pre-rendered JSON array (`json::raw`): about 200
     // bytes each, instead of a tree of maps per item.
     let mut out_items = crate::json::raw::buffer(items.len() * 200 + 2);
@@ -513,9 +519,33 @@ enum Run {
 /// Writes waiting for their shard (item position and write), in request order.
 type Queue = Vec<(usize, Box<document::ReadyWrite>)>;
 
+/// The flag a client that disconnects sets ([`crate::rest::handle_shared_admitted`]): the bulk
+/// stops at its next item, and each shard's queue at its next write. What was applied stays
+/// applied and nothing after it starts, so each shard holds a prefix of its items in request
+/// order, as a shard-level bulk that stopped there would. The client is gone, so nobody sees
+/// the error; the bulk only gives its slots back sooner.
+struct Stop(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl Stop {
+    /// This thread's: the search control's cancellation flag, when a request set one.
+    fn of_thread() -> Stop {
+        Stop(search_index::search::ambient_control().and_then(|c| c.cancelled))
+    }
+
+    #[inline]
+    fn now(&self) -> bool {
+        self.0.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn check(&self) -> EsResult<()> {
+        if self.now() { Err(EsError::new(400, "task_cancelled_exception", "task cancelled [http channel closed]")) } else { Ok(()) }
+    }
+}
+
 /// Applies the queued writes, each shard's in order, different shards in parallel on the search
-/// pool workers (a single shard's on the calling thread).
-fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>]) {
+/// pool workers (a single shard's on the calling thread). A shard's writes after `stop` was set
+/// aren't applied (their slots stay empty).
+fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>], stop: &Stop) {
     if queued.is_empty() {
         return;
     }
@@ -529,6 +559,7 @@ fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>]) {
     }
     let run = |q: Queue| -> Vec<(usize, Slot)> {
         q.into_iter()
+            .take_while(|_| !stop.now())
             .map(|(i, w)| {
                 let id = w.id.clone();
                 (i, Slot::Applied(w.apply(), id))
@@ -604,8 +635,10 @@ async fn run_item(ctx: &Ctx<'_>, it: &Item, expr: &str, generated: Option<String
         Action::Index | Action::Create => run_index(ctx, it, expr, generated, ahead).await,
         _ => {
             // Anything else may read or change what the queued writes change.
-            if let Some(barrier) = ahead.defer {
-                barrier();
+            if let Some(barrier) = ahead.defer
+                && let Err(e) = barrier()
+            {
+                return Run::Done(Err(Box::new((e, expr.to_string(), it.args.id.clone(), None))));
             }
             Run::Done(run_other(ctx, it, expr).await)
         }

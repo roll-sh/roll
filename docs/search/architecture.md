@@ -195,6 +195,17 @@ server.
    lock, a turn) is what another request waits for while it holds slots, so a wait for another
    request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
    many of its requests wait at once.
+
+   **A `_bulk` whose client goes gives its slots back.** A bulk runs on a blocking thread of
+   its own, its connection's task polling the client meanwhile, as a search does
+   (`rest::handle_shared_admitted`). When the client disconnects, the bulk is dropped at its
+   next await (an endpoint's embedding call closes, a queued wait leaves its queue) or stops at
+   its next item or shard write (the search control's cancellation flag, one relaxed load per
+   item; `api::bulk::Stop`). What was applied stays applied and nothing after it starts, so each
+   shard holds a prefix of the bulk's items in request order, and the slots come back at once.
+   Before, a bulk ran on its worker taken out of the reactor (`block_in_place`), where its
+   connection wasn't polled, so it ran to its end holding its slots. Elasticsearch doesn't
+   cancel a bulk whose channel closes; nobody reads the answer either way.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for
