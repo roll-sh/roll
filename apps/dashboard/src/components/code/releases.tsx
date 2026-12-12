@@ -4,7 +4,8 @@ import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { releaseHref, treeHref } from "@/components/repo/paths";
 import { btn, Confirm, ErrorNote, input, primary } from "@/components/ui";
-import { codeApi, type NewRelease, type Release } from "@/lib/code-api";
+import type { NewRelease, Release } from "@/lib/code-api";
+import { releasesApi } from "@/lib/releases-api";
 import { useDraft, useLeaveGuard } from "@/lib/drafts";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
@@ -58,7 +59,7 @@ export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }
         {writer && (
           <span className="ml-auto flex gap-2">
             {r.draft && (
-              <button type="button" className={btn} disabled={busy} onClick={() => void act(() => codeApi.updateRelease(repo, r.id, { draft: false }))}>
+              <button type="button" className={btn} disabled={busy} onClick={() => void act(() => releasesApi.update(repo, r.id, { draft: false }))}>
                 Publish
               </button>
             )}
@@ -94,7 +95,7 @@ export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }
       </header>
       {mode === "delete" && (
         <div className="px-5 pt-4">
-          <Confirm word={r.tag} action="Delete release" busy={busy} onConfirm={() => void act(async () => (await codeApi.deleteRelease(repo, r.id), null))} onCancel={() => setMode("view")}>
+          <Confirm word={r.tag} action="Delete release" busy={busy} onConfirm={() => void act(async () => (await releasesApi.remove(repo, r.id), null))} onCancel={() => setMode("view")}>
             Delete the release {r.name}? Its tag stays, with its files.
           </Confirm>
         </div>
@@ -157,8 +158,8 @@ export function ReleaseForm({
     setError(null);
     try {
       const r = release
-        ? await codeApi.updateRelease(repo, release.id, { name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease })
-        : await codeApi.createRelease(repo, { tag: draft.tag.trim(), target: draft.target || undefined, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
+        ? await releasesApi.update(repo, release.id, { name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease })
+        : await releasesApi.create(repo, { tag: draft.tag.trim(), target: draft.target || undefined, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
       // Published or saved: a new release's form starts empty next time.
       if (!release) setDraft(fresh);
       onSaved(r);

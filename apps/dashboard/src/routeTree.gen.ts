@@ -88,8 +88,7 @@ import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/
 import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits/index'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
-import { Route as OwnerRepoReleasesIndexRouteImport } from './routes/$owner/$repo/releases/index'
-import { Route as OwnerRepoReleasesNewRouteImport } from './routes/$owner/$repo/releases/new'
+import { Route as OwnerRepoReleasesSplatRouteImport } from './routes/$owner/$repo/releases/$'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
 import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/work/$number'
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
@@ -108,7 +107,6 @@ import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/da
 import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoChangesNumberOpengraphImageRouteImport } from './routes/$owner/$repo/changes/$number/opengraph-image'
-import { Route as OwnerRepoReleasesTagSplatRouteImport } from './routes/$owner/$repo/releases/tag/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
 import { Route as OwnerRepoWorkNumberOpengraphImageRouteImport } from './routes/$owner/$repo/work/$number/opengraph-image'
 import { Route as DashboardBotsOwnerHandleIndexRouteImport } from './routes/dashboard/bots/$owner/$handle/index'
@@ -516,14 +514,9 @@ const OwnerRepoInfoRefsRoute = OwnerRepoInfoRefsRouteImport.update({
   path: '/info/refs',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
-const OwnerRepoReleasesIndexRoute = OwnerRepoReleasesIndexRouteImport.update({
-  id: '/releases/',
-  path: '/releases/',
-  getParentRoute: () => OwnerRepoRouteRoute,
-} as any)
-const OwnerRepoReleasesNewRoute = OwnerRepoReleasesNewRouteImport.update({
-  id: '/releases/new',
-  path: '/releases/new',
+const OwnerRepoReleasesSplatRoute = OwnerRepoReleasesSplatRouteImport.update({
+  id: '/releases/$',
+  path: '/releases/$',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoWorkIndexRoute = OwnerRepoWorkIndexRouteImport.update({
@@ -625,12 +618,6 @@ const OwnerRepoChangesNumberOpengraphImageRoute =
     id: '/opengraph-image',
     path: '/opengraph-image',
     getParentRoute: () => OwnerRepoChangesNumberRoute,
-  } as any)
-const OwnerRepoReleasesTagSplatRoute =
-  OwnerRepoReleasesTagSplatRouteImport.update({
-    id: '/releases/tag/$',
-    path: '/releases/tag/$',
-    getParentRoute: () => OwnerRepoRouteRoute,
   } as any)
 const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   id: '/tree/$rev/$',
@@ -745,7 +732,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
-  '/$owner/$repo/releases/new': typeof OwnerRepoReleasesNewRoute
+  '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -762,13 +749,11 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
-  '/$owner/$repo/releases/': typeof OwnerRepoReleasesIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
-  '/$owner/$repo/releases/tag/$': typeof OwnerRepoReleasesTagSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -852,7 +837,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
-  '/$owner/$repo/releases/new': typeof OwnerRepoReleasesNewRoute
+  '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -869,13 +854,11 @@ export interface FileRoutesByTo {
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits': typeof OwnerRepoCommitsIndexRoute
-  '/$owner/$repo/releases': typeof OwnerRepoReleasesIndexRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
   '/dashboard/queues/queues': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
-  '/$owner/$repo/releases/tag/$': typeof OwnerRepoReleasesTagSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -961,7 +944,7 @@ export interface FileRoutesById {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
-  '/$owner/$repo/releases/new': typeof OwnerRepoReleasesNewRoute
+  '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -978,13 +961,11 @@ export interface FileRoutesById {
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
-  '/$owner/$repo/releases/': typeof OwnerRepoReleasesIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
-  '/$owner/$repo/releases/tag/$': typeof OwnerRepoReleasesTagSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -1071,7 +1052,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
-    | '/$owner/$repo/releases/new'
+    | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1088,13 +1069,11 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
     | '/$owner/$repo/commits/'
-    | '/$owner/$repo/releases/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
-    | '/$owner/$repo/releases/tag/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1178,7 +1157,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
-    | '/$owner/$repo/releases/new'
+    | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1195,13 +1174,11 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changes'
     | '/$owner/$repo/ci'
     | '/$owner/$repo/commits'
-    | '/$owner/$repo/releases'
     | '/$owner/$repo/work'
     | '/agents/s/$id'
     | '/dashboard/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
-    | '/$owner/$repo/releases/tag/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1286,7 +1263,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
-    | '/$owner/$repo/releases/new'
+    | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1303,13 +1280,11 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
     | '/$owner/$repo/commits/'
-    | '/$owner/$repo/releases/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
-    | '/$owner/$repo/releases/tag/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1953,18 +1928,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoInfoRefsRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
-    '/$owner/$repo/releases/': {
-      id: '/$owner/$repo/releases/'
-      path: '/releases'
-      fullPath: '/$owner/$repo/releases/'
-      preLoaderRoute: typeof OwnerRepoReleasesIndexRouteImport
-      parentRoute: typeof OwnerRepoRouteRoute
-    }
-    '/$owner/$repo/releases/new': {
-      id: '/$owner/$repo/releases/new'
-      path: '/releases/new'
-      fullPath: '/$owner/$repo/releases/new'
-      preLoaderRoute: typeof OwnerRepoReleasesNewRouteImport
+    '/$owner/$repo/releases/$': {
+      id: '/$owner/$repo/releases/$'
+      path: '/releases/$'
+      fullPath: '/$owner/$repo/releases/$'
+      preLoaderRoute: typeof OwnerRepoReleasesSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/work/': {
@@ -2093,13 +2061,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoChangesNumberOpengraphImageRouteImport
       parentRoute: typeof OwnerRepoChangesNumberRoute
     }
-    '/$owner/$repo/releases/tag/$': {
-      id: '/$owner/$repo/releases/tag/$'
-      path: '/releases/tag/$'
-      fullPath: '/$owner/$repo/releases/tag/$'
-      preLoaderRoute: typeof OwnerRepoReleasesTagSplatRouteImport
-      parentRoute: typeof OwnerRepoRouteRoute
-    }
     '/$owner/$repo/tree/$rev/$': {
       id: '/$owner/$repo/tree/$rev/$'
       path: '/tree/$rev/$'
@@ -2186,15 +2147,13 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoCiNumberRoute: typeof OwnerRepoCiNumberRoute
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
-  OwnerRepoReleasesNewRoute: typeof OwnerRepoReleasesNewRoute
+  OwnerRepoReleasesSplatRoute: typeof OwnerRepoReleasesSplatRoute
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRouteWithChildren
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
   OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
-  OwnerRepoReleasesIndexRoute: typeof OwnerRepoReleasesIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
-  OwnerRepoReleasesTagSplatRoute: typeof OwnerRepoReleasesTagSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
 }
 
@@ -2212,15 +2171,13 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCiNumberRoute: OwnerRepoCiNumberRoute,
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
-  OwnerRepoReleasesNewRoute: OwnerRepoReleasesNewRoute,
+  OwnerRepoReleasesSplatRoute: OwnerRepoReleasesSplatRoute,
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRouteWithChildren,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
   OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
-  OwnerRepoReleasesIndexRoute: OwnerRepoReleasesIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
-  OwnerRepoReleasesTagSplatRoute: OwnerRepoReleasesTagSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
 }
 

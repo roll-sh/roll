@@ -1455,6 +1455,11 @@ release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `
 is one (GitHub's addresses), `/releases/new` makes one, and the repo's home shows the latest. Agents
 have `list_releases` and `create_release`.
 
+Main's pull-request page was at its budget (1,120 KiB), so any new route put it over: the release
+pages are one splat route whose loader loads with them (`lib/releases-load.ts`), their calls a module
+of their own (`lib/releases-api.ts`), and the pull-request page loads a preview's panel (its flows and
+`previews-api`) only when it has one: 1,080 KiB now. The repo page is at its 630.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.

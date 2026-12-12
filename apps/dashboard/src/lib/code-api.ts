@@ -2098,12 +2098,6 @@ export function createCodeApi(
     transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
     refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
-    releases: (repo: string, q: { before?: string; limit?: number } = {}) => call<Release[]>("GET", `${rp(repo)}/releases${qs(q)}`),
-    latestRelease: (repo: string) => call<Release>("GET", `${rp(repo)}/releases/latest`),
-    releaseByTag: (repo: string, tag: string) => call<Release>("GET", `${rp(repo)}/releases/tags/${filePath(tag)}`),
-    createRelease: (repo: string, r: NewRelease) => call<Release>("POST", `${rp(repo)}/releases`, r),
-    updateRelease: (repo: string, id: string, patch: Partial<Pick<Release, "name" | "body" | "draft" | "prerelease">>) => call<Release>("PATCH", `${rp(repo)}/releases/${enc(id)}`, patch),
-    deleteRelease: (repo: string, id: string) => call<null>("DELETE", `${rp(repo)}/releases/${enc(id)}`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
