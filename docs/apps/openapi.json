@@ -6265,6 +6265,53 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/template/query": {
+      "post": {
+        "description": "Answers `{ template, columns: string[], rows: any[][], cut: \"rows\" | \"bytes\" | null, limit, took_ms }`: one read run in a MySQL or MongoDB template's live instance (woken first). The query reaches the client on its stdin (MySQL; in the exec's 0600 env file, never a command line) or in its script's environment (mongosh). MySQL takes one statement (a `;` only at its end) starting with `SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, `TABLE` or `VALUES`, with no `INTO OUTFILE`/`DUMPFILE`, `/*! … */`, `\\` outside a string or `delimiter` (the client's own commands), run as root with `--binary-mode` in a session that is `SET SESSION TRANSACTION READ ONLY` (what else writes, such as `WITH … DELETE`, the server refuses), against `MYSQL_DATABASE` unless it names another schema; its values are strings or null (`--xml`: a NULL isn't the string `NULL`), binary ones as hex. MongoDB takes JSON: `{ find: <collection>, filter?, projection?, sort?, skip?, limit? }` or `{ aggregate: <collection>, pipeline }` with no `$out` or `$merge` anywhere, and `database` when it isn't `MONGO_INITDB_DATABASE`; values are relaxed Extended JSON, and `columns` every top-level field its documents have, in the order they first come (a document without one has null there). `limit` 1–500, default 100; `cut` is `rows` when there were more, `bytes` when the client's output passed 1 MiB (the rows before it; it's cut in the instance), else null. Stopped (killed in the instance) after 15 s. Audited as `audit.template.queried` (the template, how many rows, `cut`; never the query, which can hold a value). 400 for a query that isn't one of those (before anything runs), a RabbitMQ (its queues are in `…/template/tables`), a service not made from a template, or the server's own error (its words: a syntax error, `Cannot execute statement in a READ ONLY transaction`); 409 when nothing is deployed or running there, or the query ran past 15 s.",
+        "operationId": "postServicesIdEnvironmentsEnvTemplateQuery",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ query, limit? }`"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ template, columns: string[], rows: any[][], cut: \"rows\" | \"bytes\" | null, limit, took_ms }`: one read run in a MySQL or MongoDB template's live instance (woken first). The query reaches the client on its stdin (MySQL; in the exec's 0600 env file, never a command line) or in its script's environment (mongosh). MySQL takes one statement (a `;` only at its end) starting with `SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, `TABLE` or `VALUES`, with no `INTO OUTFILE`/`DUMPFILE`, `/*! … */`, `\\` outside a string or `delimiter` (the client's own commands), run as root with `--binary-mode` in a session that is `SET SESSION TRANSACTION READ ONLY` (what else writes, such as `WITH … DELETE`, the server refuses), against `MYSQL_DATABASE` unless it names another schema; its values are strings or null (`--xml`: a NULL isn't the string `NULL`), binary ones as hex. MongoDB takes JSON: `{ find: <collection>, filter?, projection?, sort?, skip?, limit? }` or `{ aggregate: <collection>, pipeline }` with no `$out` or `$merge` anywhere, and `database` when it isn't `MONGO_INITDB_DATABASE`; values are relaxed Extended JSON, and `columns` every top-level field its documents have, in the order they first come (a document without one has null there). `limit` 1–500, default 100; `cut` is `rows` when there were more, `bytes` when the client's output passed 1 MiB (the rows before it; it's cut in the instance), else null. Stopped (killed in the instance) after 15 s. Audited as `audit.template.queried` (the template, how many rows, `cut`; never the query, which can hold a value). 400 for a query that isn't one of those (before anything runs), a RabbitMQ (its queues are in `…/template/tables`), a service not made from a template, or the server's own error (its words: a syntax error, `Cannot execute statement in a READ ONLY transaction`); 409 when nothing is deployed or running there, or the query ran past 15 s"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Query environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "reveal (rows are data)"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/template/rotate": {
       "post": {
         "description": "Answers `{ template, user, deployments: { service, environment, id, status }[], waiting: string[], live }`: a MySQL, MongoDB or RabbitMQ template's password for the user its links hand out, changed in its running instance (`docker exec`, the new password in a 0600 env file, never a command line), stored sealed where its variables are (its roll secrets folder as the caller once they moved; roll apps' own rows too when the folder opens a change request), and every service that links it in the environment redeployed with it and followed until they settle (`waiting`: those not redeployed, and why). MySQL keeps both passwords meanwhile (`RETAIN CURRENT PASSWORD`, then `DISCARD OLD PASSWORD`); MongoDB and RabbitMQ hold one per user, so a second user is made like the first (its roles; its tags and permissions), `app` and `app_2` in turn, and `user` names it. The old password (or user) is revoked by a pass every 10 s, on the service's owner, once no deployment made before the rotation runs, is live or is still to go live in a linked service there (its instances drained); a revocation that fails is tried again, waiting twice as long each time (an hour at most). A MongoDB or RabbitMQ service made before it had an app user gets one (MongoDB's `readWrite` on its database; RabbitMQ's every permission on the vhost and no tags, named `client` where the administrator is `app` or `app_2`) and links get it from then on; the administrator stays. Audited as `audit.template.rotated` with the new value's write (the user and the linked services, never a value). 202 while a redeploy is still going, waits for an approval or failed (`live` is true only when every redeploy is `active`). 400 for a service not made from a template; 403 when the caller may not redeploy a linked service there (deploy in production, write elsewhere), before anything changes; 409 when nothing is deployed or running there, when the server refused the new password (nothing changed), when storing it failed (undone at the server), while the last rotation's old password still waits (it names the linked services still running with it), or while roll changes the server's users for another reason (its app user after a deploy, the variables after a volume restore).",
@@ -6300,6 +6347,43 @@
           "services"
         ],
         "x-roll-action": "admin (its credentials), and what redeploying each linked service needs"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/template/tables": {
+      "get": {
+        "description": "Answers `{ template, tables: { database, name, kind, rows }[], cut }`: what a template database holds (README, \"Data tab\"), read in its live instance (woken first, as a shell's is; `docker exec`, its password the instance's own environment's, never a command line): MySQL's tables and views in every schema but its own (`kind` `table` or `view`, `rows` its `table_rows` estimate, none for a view), MongoDB's collections and views in every database but `admin`, `config` and `local` (`rows` its `estimatedDocumentCount`), RabbitMQ's queues in its vhost (`database` the vhost, `kind` `queue`, `rows` its messages). At most 1,000, sorted (MySQL); `cut` says more were left out. 400 for a service not made from a template; 409 when nothing is deployed or running there, or the client didn't answer in 15 s.",
+        "operationId": "getServicesIdEnvironmentsEnvTemplateTables",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ template, tables: { database, name, kind, rows }[], cut }`: what a template database holds (README, \"Data tab\"), read in its live instance (woken first, as a shell's is; `docker exec`, its password the instance's own environment's, never a command line): MySQL's tables and views in every schema but its own (`kind` `table` or `view`, `rows` its `table_rows` estimate, none for a view), MongoDB's collections and views in every database but `admin`, `config` and `local` (`rows` its `estimatedDocumentCount`), RabbitMQ's queues in its vhost (`database` the vhost, `kind` `queue`, `rows` its messages). At most 1,000, sorted (MySQL); `cut` says more were left out. 400 for a service not made from a template; 409 when nothing is deployed or running there, or the client didn't answer in 15 s"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List tables",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/traces": {
