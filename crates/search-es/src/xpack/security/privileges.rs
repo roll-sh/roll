@@ -136,6 +136,11 @@ pub const INDEX: &[Named] = &[
     Named { name: "delete_view", patterns: &["indices:admin/esql/view/delete"] },
     Named { name: "read_view_metadata", patterns: &["indices:admin/esql/view/get"] },
     Named { name: "manage_view", patterns: &["indices:admin/esql/view/*"] },
+    // ES|QL federation datasets (`_query/dataset/{name}`), authorized on the dataset's name.
+    Named { name: "create_dataset", patterns: &["indices:admin/esql/dataset/put"] },
+    Named { name: "delete_dataset", patterns: &["indices:admin/esql/dataset/delete"] },
+    Named { name: "read_dataset_metadata", patterns: &["indices:admin/esql/dataset/get"] },
+    Named { name: "manage_dataset", patterns: &["indices:admin/esql/dataset/*"] },
     Named { name: "monitor", patterns: &["indices:monitor/*", "indices:admin/data_stream/get", "indices:admin/data_stream/lifecycle/explain"] },
     Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index"] },
     Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
@@ -144,12 +149,8 @@ pub const INDEX: &[Named] = &[
 ];
 
 const INDEX_EXTRA: &[&str] = &[
-    "create_dataset",
     "cross_cluster_replication",
     "cross_cluster_replication_internal",
-    "delete_dataset",
-    "manage_dataset",
-    "read_dataset_metadata",
 ];
 
 /// `*` matches any run of characters (Elasticsearch's action automata).
@@ -318,6 +319,18 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         // data stream is authorized there, as any write's.
         "roll.otlp.logs" | "roll.otlp.traces" | "roll.otlp.metrics" => Some((Any, "indices:data/write/bulk")),
         "sql.query" | "sql.translate" => Some((Any, "indices:data/read/sql")),
+        // Async results, a query's status and a cursor: the handlers check the caller opened
+        // them (`async_results::get_own`/`remove_own`, else `cancel_task` to remove), so these
+        // only need to be known; roll's own names, as before they were listed.
+        "esql.async_query_get" => Some((Cluster, "cluster:monitor/xpack/esql/async_query_get")),
+        "esql.async_query_stop" => Some((Cluster, "cluster:monitor/xpack/esql/async_query_stop")),
+        "esql.async_query_delete" => Some((Cluster, "cluster:monitor/xpack/esql/async_query_delete")),
+        "esql.get_query" => Some((Cluster, "cluster:monitor/xpack/esql/get_query")),
+        "sql.get_async" => Some((Cluster, "cluster:monitor/xpack/sql/get_async")),
+        "sql.delete_async" => Some((Cluster, "cluster:monitor/xpack/sql/delete_async")),
+        "sql.clear_cursor" => Some((Cluster, "cluster:monitor/xpack/sql/clear_cursor")),
+        "eql.get" => Some((Cluster, "cluster:monitor/xpack/eql/get")),
+        "eql.delete" => Some((Cluster, "cluster:monitor/xpack/eql/delete")),
         "index" | "create" => Some((Index, "indices:data/write/index")),
         "update" => Some((Index, "indices:data/write/update")),
         "delete" => Some((Index, "indices:data/write/delete")),
@@ -518,7 +531,9 @@ fn guessed_action(api: &str) -> (Scope, String) {
         "logstash" => format!("cluster:admin/logstash/pipeline/{name}"),
         "text_structure" => format!("cluster:monitor/text_structure/{name}"),
         "inference" => format!("cluster:admin/xpack/inference/{name}"),
-        "esql" | "sql" | "eql" => format!("cluster:monitor/xpack/{family}/{name}"),
+        // An unlisted one that isn't named as a read needs `manage`: the federation APIs got
+        // through as `monitor` here before they were listed.
+        "esql" | "sql" | "eql" => format!("cluster:{kind}/xpack/{family}/{name}"),
         _ => format!("cluster:{kind}/xpack/{family}/{name}"),
     };
     (Cluster, action)
@@ -700,6 +715,27 @@ pub fn is_restricted(index: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// An API with no listed action whose name says it changes something never gets a
+    /// `monitor` action from the name-built guess: an unlisted mutator fails closed until its
+    /// row lands (a read-named one may stay `monitor`).
+    #[test]
+    fn a_guessed_action_never_lets_monitor_change_anything() {
+        const WRITES: &[&str] = &["put", "post", "delete", "create", "update", "stop", "start", "set", "clear", "close", "cancel", "reset", "execute", "invalidate", "grant", "remove", "add", "bulk", "import", "migrate", "promote", "restore", "upgrade", "activate", "deactivate", "enable", "disable"];
+        let wrong: Vec<String> = crate::routes::API_NAMES
+            .iter()
+            .filter(|api| super::listed_action(api).is_none())
+            .filter(|api| {
+                let name = api.split_once('.').map_or(**api, |(_, n)| n);
+                let read = ["get", "list", "query", "exists"].iter().any(|r| name.starts_with(r));
+                !read && name.split('_').any(|w| WRITES.contains(&w))
+            })
+            .map(|api| (api, super::action_of(api).1))
+            .filter(|(_, a)| a.starts_with("cluster:monitor/") || a.starts_with("indices:monitor/"))
+            .map(|(api, a)| format!("{api} -> {a}"))
+            .collect();
+        assert!(wrong.is_empty(), "unlisted APIs that change something guessed as monitor actions:\n{}", wrong.join("\n"));
+    }
+
     use super::*;
     use crate::obj;
 

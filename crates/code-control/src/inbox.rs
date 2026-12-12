@@ -209,6 +209,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/inbox/count", get(count))
         .route("/v1/code/inbox/read", post(read))
         .route("/v1/code/inbox/done", post(done))
+        .route("/v1/code/inbox/unread", post(unread))
         .route("/v1/code/changes/{id}/mute", get(muted_change).put(mute_change).delete(unmute_change))
         .route("/v1/code/work/{id}/mute", get(muted_work).put(mute_work).delete(unmute_work))
 }
@@ -458,6 +459,27 @@ async fn read(State(code): S, caller: Caller, Json(m): Json<Mark>) -> Result<Sta
 /// `POST /v1/code/inbox/done`: rows done (out of the list until something new happens there).
 async fn done(State(code): S, caller: Caller, Json(m): Json<Mark>) -> Result<StatusCode> {
     mark(&code, &caller, m, "UPDATE inbox SET done_at = ?, read_at = COALESCE(read_at, ?) WHERE owner_id = ? AND done_at IS NULL")
+}
+
+#[derive(Deserialize)]
+struct Unread {
+    ids: Vec<String>,
+}
+
+/// `POST /v1/code/inbox/unread`: rows back to unread (GitHub's Mark as unread), by id only; done
+/// rows stay done. Ids that aren't the caller's change nothing.
+async fn unread(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result<StatusCode> {
+    let Some(me) = person(&code, &caller)? else { return Err(Error::Forbidden("an inbox is a signed-in person's".into())) };
+    if u.ids.len() > IDS_MAX {
+        return Err(Error::Invalid(format!("at most {IDS_MAX} ids at once")));
+    }
+    code.db.sql().write(|c| {
+        for id in &u.ids {
+            c.execute("UPDATE inbox SET read_at = NULL WHERE owner_id = ? AND id = ?", params![me, id])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// One of the marks over the caller's own rows: `sql` takes the time (twice for done), the owner,

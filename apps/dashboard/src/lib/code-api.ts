@@ -2222,6 +2222,8 @@ export function createCodeApi(
         "GET",
         `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, unread: q.unread ? "true" : undefined, reason: q.reason, repo: q.repo, before: q.before, before_id: q.before_id, limit: q.limit })}`,
       ),
+    /** Whether the signed-in person muted a pull request or issue (false for anyone else). */
+    muted: (kind: "change" | "work", id: string) => call<{ muted: boolean }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
     /** Mute (`on`) or unmute a pull request or issue in the person's own inbox (GitHub's Unsubscribe): only a mention reaches them there while muted. */
     setMuted: (kind: "change" | "work", id: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
     /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */
@@ -2238,6 +2240,8 @@ export function createCodeApi(
     inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
     inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    /** Rows back to unread (GitHub's Mark as unread). */
+    inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>

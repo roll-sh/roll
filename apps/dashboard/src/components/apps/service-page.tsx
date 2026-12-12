@@ -37,12 +37,13 @@ import { onDemand, useWarm } from "../on-demand";
 import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
-export const SERVICE_TABS = ["code", "deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
+export const SERVICE_TABS = ["code", "deployments", "data", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
 export type ServiceTab = (typeof SERVICE_TABS)[number];
 
 const TAB_LABEL: Record<ServiceTab, string> = {
   code: "Code",
   deployments: "Deployments",
+  data: "Data",
   logs: "Logs",
   metrics: "Metrics",
   variables: "Variables",
@@ -471,7 +472,8 @@ const SettingsTab = onDemand(() => import("./settings").then((m) => m.SettingsTa
 const UsageTab = onDemand(() => import("./usage").then((m) => m.UsageTab));
 const EventsTab = onDemand(() => import("./activity").then((m) => m.EventsTab));
 const FunctionCode = onDemand(() => import("./function-code").then((m) => m.FunctionCode));
-const TAB_CODE = [FunctionCode, JobsTab, ShellTab, FormsPanel, RuntimeLogs, SettingsTab, UsageTab, EventsTab];
+const DataTab = onDemand(() => import("./data").then((m) => m.DataTab));
+const TAB_CODE = [FunctionCode, JobsTab, ShellTab, FormsPanel, RuntimeLogs, SettingsTab, UsageTab, EventsTab, DataTab];
 
 export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBack }: { id: string; env?: string; tab?: string; logQuery?: string; logBack?: string }) {
   const navigate = useNavigate();
@@ -866,7 +868,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
       {tab !== "deployments" && <DeployStrip latest={data.deploys?.[0] ?? null} live={env?.active?.id ?? null} onOpen={() => go({ tab: "deployments" })} />}
 
       <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
-        {SERVICE_TABS.filter((t) => t !== "code" || isFunction).map((t) => (
+        {SERVICE_TABS.filter((t) => (t !== "code" || isFunction) && (t !== "data" || service.template)).map((t) => (
           <button
             key={t}
             onClick={() => go({ tab: t })}
@@ -900,6 +902,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
             <FunctionCode service={service.id} env={envName} latest={data.deploys?.[0] ?? null} onSaved={refresh} />
           ) : tab === "deployments" || tab === "code" ? (
             <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
+          ) : tab === "data" ? (
+            service.template ? <DataTab service={service.id} env={envName} template={service.template} /> : <p className="text-[13px] text-muted">Only a database made from a template has a Data tab: its rows are its own app's to show.</p>
           ) : tab === "logs" ? (
             <RuntimeLogs service={service.id} project={service.project} env={envName} retentionDays={env?.log_retention_days ?? 7} initialFilter={logQuery} initialDays={Number(logBack) || undefined} onSearch={logUrl} onGroup={() => go({ tab: "metrics" })} />
           ) : tab === "metrics" ? (

@@ -3019,6 +3019,12 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!(w.as_person("bo", "POST", "/v1/code/inbox/read", Some(json!({}))).await.0, StatusCode::NO_CONTENT);
     assert_eq!(unread("bo").await, Some(0));
     assert_eq!(inbox("bo", "").await.1[0]["read"].as_bool(), Some(true));
+    // Back to unread (GitHub's Mark as unread), by id; someone else's ids change nothing.
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/inbox/unread", Some(json!({ "ids": [id] }))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(unread("bo").await, Some(0));
+    assert_eq!(w.as_person("bo", "POST", "/v1/code/inbox/unread", Some(json!({ "ids": [id] }))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!((unread("bo").await, inbox("bo", "").await.1[0]["read"].as_bool()), (Some(1), Some(false)));
+    w.as_person("bo", "POST", "/v1/code/inbox/read", Some(json!({ "ids": [id] }))).await;
     assert_eq!(w.as_person("ana", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [id] }))).await.0, StatusCode::NO_CONTENT);
     assert_eq!(inbox("bo", "").await.1.as_array().map(Vec::len), Some(1), "someone else's ids change nothing");
     assert_eq!(w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [id] }))).await.0, StatusCode::NO_CONTENT);
