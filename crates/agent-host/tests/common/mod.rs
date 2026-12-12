@@ -61,6 +61,7 @@ impl World {
         let host = open(home.path(), providers).await;
         let repo_path = std::fs::canonicalize(repo.path()).unwrap();
         let Reply::Created { id } = run(&host, Command::ProjectAdd {
+            background: false,
             path: repo_path.to_string_lossy().into(),
             name: None,
             clone: None,

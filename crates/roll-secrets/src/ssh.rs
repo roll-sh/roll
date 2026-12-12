@@ -206,7 +206,7 @@ fn certificate(ca: &SigningKey, public: &[u8; 32], key_id: &str, principals: &[S
 
 fn serial() -> [u8; 8] {
     let mut serial = [0u8; 8];
-    getrandom::fill(&mut serial).expect("system randomness");
+    roll_crypto::random(&mut serial);
     serial
 }
 
@@ -321,7 +321,7 @@ fn cidr_within(inner: &str, outer: &str) -> bool {
 /// The `<type>-cert-v01@openssh.com …` line, and its serial (hex).
 fn sign_cert(ca: &SigningKey, c: &Cert<'_>, serial: &[u8; 8]) -> (String, String) {
     let mut nonce = [0u8; 32];
-    getrandom::fill(&mut nonce).expect("system randomness");
+    roll_crypto::random(&mut nonce);
     let cert_type = format!("{}-cert-v01@openssh.com", c.key_type);
     let (key_id, principals, valid_after, valid_before) = (c.key_id, c.principals, c.valid_after, c.valid_before);
     let mut body = Vec::new();
@@ -492,7 +492,7 @@ pub struct HostCert {
 fn private_key(key: &SigningKey, comment: &str) -> zeroize::Zeroizing<String> {
     let public = key.public();
     let mut check = [0u8; 4];
-    getrandom::fill(&mut check).expect("system randomness");
+    roll_crypto::random(&mut check);
     let mut private = zeroize::Zeroizing::new(Vec::new());
     private.extend_from_slice(&check);
     private.extend_from_slice(&check);
@@ -527,7 +527,7 @@ fn private_key(key: &SigningKey, comment: &str) -> zeroize::Zeroizing<String> {
 
 fn new_key() -> SigningKey {
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    getrandom::fill(seed.as_mut()).expect("system randomness");
+    roll_crypto::random(seed.as_mut());
     SigningKey::from_bytes(&seed)
 }
 

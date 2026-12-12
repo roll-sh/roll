@@ -3,13 +3,14 @@ import { GitBranch, Search, Tag } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
-import { branchesHref, changesetHref, commitsHref, treeHref } from "@/components/repo/paths";
+import { branchesHref, changesetHref, commitsHref, newReleaseHref, releaseHref, treeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { BRANCHES_READ } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
+import { canChange, useViewer } from "@/lib/viewer";
 
 type Tab = "branches" | "tags";
 // As the ref picker reads them.
@@ -21,8 +22,8 @@ export const Route = createFileRoute("/$owner/$repo/branches")({
   validateSearch: (s: Record<string, unknown>): { tab?: Tab } => (s.tab === "tags" ? { tab: "tags" } : {}),
   loader: async ({ context: { repo } }) => {
     const data = await import("@/lib/repo-data");
-    const { refs, now } = await data.branches(repo);
-    return { refs: or404(refs), now };
+    const { refs, released, now } = await data.branches(repo);
+    return { refs: or404(refs), released, now };
   },
   head: ({ match }) => repoHead(match, match.search.tab === "tags" ? "Tags" : "Branches"),
   component: Branches,
@@ -32,7 +33,9 @@ export const Route = createFileRoute("/$owner/$repo/branches")({
 function Branches() {
   const { repo } = Route.useRouteContext();
   const { tab = "branches" } = Route.useSearch();
-  const { refs, now } = Route.useLoaderData();
+  const { refs, released, now } = Route.useLoaderData();
+  const writer = canChange(useViewer(), repo);
+  const hasRelease = new Set(released);
   const [q, setQ] = useState("");
   const full = repo.full_name;
   const tags = refs.filter((r) => isTag(r.name));
@@ -77,6 +80,18 @@ function Branches() {
               ) : (
                 <span className="flex-1 font-mono text-[11.5px] text-subtle">{shortId(r.changeset)}</span>
               )}
+              {isTag(r.name) &&
+                (hasRelease.has(short(r.name)) ? (
+                  <Link href={releaseHref(full, short(r.name))} className="shrink-0 text-[12px] text-subtle hover:text-fg">
+                    Release
+                  </Link>
+                ) : (
+                  writer && (
+                    <Link href={newReleaseHref(full, short(r.name))} className="shrink-0 text-[12px] text-subtle hover:text-fg">
+                      Make a release
+                    </Link>
+                  )
+                ))}
               <Link href={commitsHref(full, r.name)} className="shrink-0 text-[12px] text-subtle hover:text-fg">
                 Commits
               </Link>

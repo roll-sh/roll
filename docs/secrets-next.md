@@ -4,6 +4,32 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-12 14:00 CET.** FIPS steps 2a and 2b have landed (#2290, #2238). The seventy-eighth review is done (FIPS 2a and 2b, #2194, #2196, #2219 and #2224, read together), and every finding but one test is fixed on main (#2534). roll's push check has a real merge base (#2535). Since #2251:
+- #2238, FIPS step 2b: a FIPS-approved sealed box (`roll-seal-v2-p256`: ECDH P-256, HKDF-SHA256, AES-256-GCM) in the server, `roll`, all six clients and agents' endpoint keys, with one test vector that every client opens.
+- #2290, FIPS step 2a: `crates/roll-crypto` gives every product its primitives (SHA-2, HMAC, HKDF, PBKDF2, AES-GCM, ECDSA, Ed25519, RSA, JWT). In an ordinary build they are the crates roll always used, byte for byte; in a FIPS build they are aws-lc's module. MD5 and SHA-1 go only through `roll_crypto::legacy`, naming the use. A FIPS build hashes new passwords with PBKDF2-HMAC-SHA256 at 600k iterations and rehashes argon2 at sign-in.
+  - Landing it took seven merges of main. Other threads kept adding direct `sha2` and `hmac` calls: previews' flows, the gateway's keys, and Postgres' SCRAM verifier, which had moved to pg-control.
+  - The merge queue squashed it onto a newer main that the gate hadn't seen. roll apps' review 21 had added a `decrypt` call in between, so apps-control stopped compiling. #2521 fixed that within the hour.
+- #2529: since roll apps' review 21, making an environment ran the `docker` CLI, so rolld's secrets tests (no Docker, empty `PATH`) failed. A machine without `docker` now holds no volume.
+- #2534, the 78th review's fixes:
+  - Medium: a TOTP key's lock and last accepted code follow its seed's fingerprint, not its version. A comment edit had reset both for a writer guessing codes.
+  - Medium: `roll secrets edit` on Windows closes its temporary file before the editor opens it. Every edit had failed.
+  - Randomness: everything roll secrets makes takes `roll_crypto::random`, which is the module's DRBG in a FIPS build, and a test fails on any other source.
+  - Low:
+    - a change request checks `if_seq`;
+    - a planned promotion checks the target as well as the source, again inside its write;
+    - `ca_public_domain` in health names CAs made for a public domain before the rule;
+    - roll apps' password rehash race no longer loses a sign-in;
+    - the MD5/SHA-1 scan reads every dependency table.
+- #2535: roll's own push check, and every place a change's paths are read (reviews, CODEOWNERS, CI, the AI reviewer), took the merge base from a first-parent walk. A branch that had merged main walked back to where it was first cut, so it read weeks of main as its own. Its check failed with "past 20000 candidates", or as adding a value that main held. The merge base is now the newest commit the branch shares with main. A branch sharing none within 5,000 commits is named as unread.
+
+In flight: nothing of roll secrets'.
+
+Ranked next:
+1. A flow test for a watch after a refused renewal (the 78th's sixth finding). `roll run --watch` gets a renewal answered with 400 or 409, then reads its folder again and restarts with the new credential. This is how a GitHub App token is replaced before it ends.
+2. Rewriting other products' sealed data after a deployment-key rotation: TOTP and SSO seeds in roll accounts, and roll code's reviewer keys. roll apps' reseal sweep has landed and is the pattern to follow.
+3. A CA skipping an older key that fails to open (the 76th's suggestion beside bug 2).
+4. The seventy-ninth review (cold, read only): #2521, #2529, #2534 and #2535 read together, plus anything a FIPS build still leaves outside the module. Start with the reach of `getrandom` outside roll secrets.
+
 **State, 2026-12-10 00:25 CET.** The seventy-seventh review (outside link providers, CA and ACME issuing, the CLI's other commands) is done, and every finding from it is fixed on main. FIPS's four open questions are decided (the user's word of 12-09: choose what's best, and report). Since #2211:
 - #2219, data loss (the 77th's bug 1): `roll secrets edit` leaves out keys it couldn't read (sensitive, or writable but not revealable), names them in the file's header, and sends only what changed, never a whole-folder replace; a replacing import keeps keys the caller can't reveal (`kept`), which protects older CLIs. `backup --out` won't overwrite without `--force` or a yes; `edit`'s temporary file on Windows gets the user's own access list.
 - #2224 (the 77th's bug 2 and the rest): deleting a public certificate with a held leak revocation is refused (409 `in_use`, send it first); `promote`'s rows carry a `source_stamp` and the apply answers 409 `stale` if the source moved; Kubernetes clusters, GitHub Apps, Snowflake, Atlas and directories replace their credential (checked first, the replacer becomes the maker); private TLS CAs refuse public suffixes, as SSH CAs do; rolld keeps one Kubernetes client per cluster CA.

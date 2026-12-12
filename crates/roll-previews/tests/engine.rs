@@ -3790,9 +3790,10 @@ async fn a_change_replays_only_the_flows_its_push_could_change() {
 
 /// A change's push replays only the flows' runs whose code it can reach (Meticulous replays the
 /// sessions that cover the code a change touched): main's replays say which files each flow's
-/// scripts ran, and a push whose every file is one only the browser runs (`github.browser_paths`),
-/// changed in place and run by none of a run's flows keeps that run's results, saying why. A
-/// stylesheet, which coverage can't see, replays them all.
+/// scripts ran, and which of their lines, and a push whose every file since its merge base is one
+/// only the browser runs (`github.browser_paths`), changed in place, and run by none of a run's
+/// flows, or changed only inside a function none of them ran, keeps that run's results, saying
+/// why. A stylesheet, which coverage can't see, replays them all.
 #[tokio::test]
 async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     use roll_previews::flows::{FlowStep::*, KeptWhy};
@@ -3811,10 +3812,14 @@ async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     e.engine.store.put_settings(&e.project, &s).unwrap();
     // Nine flows of five checkpoints: two runs, the first eight's and f-9's. f-9's scripts name
     // src/admin.ts, the others' src/cart.ts.
+    // The others' maps say which of src/cart.ts's lines ran: `add`'s, not `clear`'s.
+    let cart = "export function add(cart, item) {\n  cart.push(item);\n  return cart;\n}\n\nexport function clear(cart) {\n  cart.length = 0;\n  return cart;\n}\n";
     let names: Vec<String> = (1..=9).map(|n| format!("f-{n}")).collect();
     for n in &names {
         let ran = if n == "f-9" { "src/admin.ts" } else { "src/cart.ts" };
         e.apps.coverage.lock().insert(n.clone(), vec!["src/main.tsx".into(), ran.into()]);
+        let lines = format!("{}:4r1.4m", roll_previews::coverage::digest(cart.as_bytes()));
+        e.apps.coverage_lines.lock().insert(n.clone(), [("src/cart.ts".to_string(), lines)].into());
     }
     for n in &names {
         let session = keep_checkout_session(&e, &id);
@@ -3825,20 +3830,20 @@ async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none() && r.repo == "acme/api").unwrap();
     let main_rev = e.engine.store.services(&base.id).unwrap().into_iter().find(|s| s.name == api).unwrap().revision.unwrap();
     passes_until(&e, "main's coverage of every flow", || e.engine.store.flow_coverage(&e.project, &api, &main_rev).unwrap().len() == names.len()).await;
+    e.code.texts.lock().insert(format!("{main_rev}:src/cart.ts"), cart.into());
+    e.code.files.lock().insert(format!("{main_rev}..cs_cov2"), Vec::new());
     e.code.edit("chg_cov", |c| c.head = "cs_cov2".into());
     passes_until(&e, "the change's first flows", || shot_at(&e, &id, "cs_cov2")).await;
     assert_eq!(e.engine.store.services(&id).unwrap()[0].revision.as_deref(), Some("cs_cov2"));
-    // A push touching src/admin.ts: only f-9's run runs it.
-    let push = |head: &'static str, files: Vec<(&str, &[(&str, bool)])>| {
-        for (from, f) in files {
-            e.code.files.lock().insert(format!("{from}..{head}"), f.iter().map(|(p, m)| (p.to_string(), *m)).collect());
-        }
+    // A push touching src/admin.ts since main: only f-9's run runs it.
+    let push = |head: &'static str, f: &[(&str, bool)]| {
+        e.code.files.lock().insert(format!("{main_rev}..{head}"), f.iter().map(|(p, m)| (p.to_string(), *m)).collect());
         e.code.merge_bases.lock().insert(head.into(), main_rev.clone());
         let asked = e.apps.flow_runs.lock().len();
         e.code.edit("chg_cov", |c| c.head = head.into());
         asked
     };
-    let asked = push("cs_cov3", vec![("cs_cov2", &[("src/admin.ts", true)])]);
+    let asked = push("cs_cov3", &[("src/admin.ts", true)]);
     passes_until(&e, "the push's flows", || shot_at(&e, &id, "cs_cov3")).await;
     let runs = |asked: usize| e.apps.flow_runs.lock()[asked..].iter().filter(|(p, ..)| *p == id).map(|(.., n)| n.clone()).collect::<Vec<_>>();
     assert_eq!(runs(asked), vec![vec!["f-9".to_string()]], "only the run whose code it touches");
@@ -3848,9 +3853,18 @@ async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     assert_eq!((result("f-9").kept_from, result("f-9").kept_why), (None, None));
     let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.iter().any(|m| m.contains("weren't replayed at this head: their code isn't in this change")), "{said:?}");
+    // A push that takes src/admin.ts back and changes src/cart.ts only inside `clear`, which none
+    // of the first eight ran: their run is still kept; f-9's, whose run at cs_cov3 ran the
+    // change's src/admin.ts, replays.
+    e.code.texts.lock().insert("cs_cov4:src/cart.ts".into(), cart.replace("cart.length = 0;", "cart.splice(0);"));
+    let asked = push("cs_cov4", &[("src/cart.ts", true)]);
+    passes_until(&e, "the push's flows", || shot_at(&e, &id, "cs_cov4")).await;
+    assert_eq!(runs(asked), vec![vec!["f-9".to_string()]], "only the run whose code it was");
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert_eq!(v.flows.iter().find(|f| f.name == "f-1").unwrap().kept_from.as_deref(), Some("cs_cov2"), "{v:?}");
     // A stylesheet coverage can't see: both runs replay, saying why.
-    let asked = push("cs_cov4", vec![("cs_cov2", &[("src/admin.ts", true), ("src/app.css", true)]), ("cs_cov3", &[("src/app.css", true)])]);
-    passes_until(&e, "the next push's flows", || shot_at(&e, &id, "cs_cov4")).await;
+    let asked = push("cs_cov5", &[("src/app.css", true), ("src/cart.ts", true)]);
+    passes_until(&e, "the next push's flows", || shot_at(&e, &id, "cs_cov5")).await;
     assert_eq!(runs(asked).len(), 2, "{:?}", runs(asked));
     let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.iter().any(|m| m.contains("are replayed: the change touches src/app.css, a stylesheet")), "{said:?}");
@@ -4038,6 +4052,77 @@ async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_sa
     let first = e.engine.store.services(&id).unwrap()[0].name.clone();
     assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} weren't replayed in Firefox: they ran on the preview's own data"))), "{said:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "the Postgres copy made first is gone: {:?}", e.pg.branches.lock());
+}
+
+/// A service on roll apps runs its flows in a view of its live deployment (roll apps' `PUT
+/// …/views/flows-<n>`) on fresh copies of the data, waited on until it's ready: the order goes
+/// into the copy, never into what the preview serves, and the view and the copies go after.
+#[tokio::test]
+async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, found) = flow_on_runtime(&e, "chg_vw").await;
+    // Its services are roll apps', which runs views: nothing of roll's runtime.
+    e.apps.runtime.store(false, Ordering::SeqCst);
+    e.apps.has_views.store(true, Ordering::SeqCst);
+    // A link it has no copy of (a Redis previews doesn't branch) roll apps leaves out of the view.
+    *e.apps.views_unreached.lock() = vec!["CACHE_URL".into()];
+    e.code.edit("chg_vw", |c| c.head = "cs_vw2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_vw2")).await;
+    let web = e.engine.store.services(&id).unwrap()[0].name.clone();
+    // Main's preview replays the flow too, in views of its own.
+    let made: Vec<_> = e.apps.views_made.lock().iter().filter(|(p, ..)| *p == id).cloned().collect();
+    assert_eq!(made.iter().map(|(_, s, n, _)| (s.as_str(), n.as_str())).collect::<Vec<_>>(), [(web.as_str(), "flows-0")], "one view, of its live service");
+    let db = made[0].3.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.trim_start_matches("fake://").to_string()).unwrap();
+    assert!(db != live && db.ends_with("-f"), "the copy's, never the preview's own: {db}");
+    assert_eq!(*found.lock(), vec![vec!["seed".to_string()]], "it ran in the view, on the copy");
+    assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "the order never reached what the preview serves");
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert!(run.on_copy && run.own_data.is_none(), "{run:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.contains(&format!("{web}'s view on the copies reaches none of CACHE_URL (no copy of theirs), so a page's call through them failed there, as on main's")), "{said:?}");
+    assert!(e.apps.views_live.lock().is_empty(), "the views are gone: {:?}", e.apps.views_live.lock());
+    assert_eq!(e.apps.views_deleted.lock().iter().filter(|(p, ..)| *p == id).count(), 1);
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// A roll apps with views whose node holding the service predates them (its hop answers 404):
+/// the view made is deleted again, and the run goes on on the preview's own data, saying which
+/// node and why, never the view's copies taken for the live instance.
+#[tokio::test]
+async fn a_view_an_older_holder_refuses_runs_flows_on_the_previews_own_data_and_says_so() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _live, _found) = flow_on_runtime(&e, "chg_ov").await;
+    e.apps.runtime.store(false, Ordering::SeqCst);
+    e.apps.has_views.store(true, Ordering::SeqCst);
+    e.apps.view_holder_old.store(true, Ordering::SeqCst);
+    e.code.edit("chg_ov", |c| c.head = "cs_ov2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_ov2")).await;
+    let web = e.engine.store.services(&id).unwrap()[0].name.clone();
+    let why = format!("{web}'s instance is on node-b, which predates roll apps' views, so it takes no run in a view on a copy of the data");
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert_eq!((run.on_copy, run.own_data.as_deref()), (false, Some(why.as_str())));
+    assert!(e.apps.views_live.lock().is_empty(), "the view is gone: {:?}", e.apps.views_live.lock());
+    assert!(e.apps.views_deleted.lock().iter().any(|(p, ..)| *p == id), "the view made was deleted");
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// A roll apps without views: the flows run on the preview's own service and data, as before,
+/// and the activity and the flow's last run say why; nothing is copied.
+#[tokio::test]
+async fn a_roll_apps_without_views_runs_flows_on_the_previews_own_data_and_says_so() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, found) = flow_on_runtime(&e, "chg_nv").await;
+    e.apps.runtime.store(false, Ordering::SeqCst);
+    e.code.edit("chg_nv", |c| c.head = "cs_nv2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_nv2")).await;
+    let web = e.engine.store.services(&id).unwrap()[0].name.clone();
+    let why = format!("{web} runs on roll apps, which here takes no run on a copy of the data (it predates views)");
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert_eq!((run.on_copy, run.own_data.as_deref()), (false, Some(why.as_str())));
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.contains(&format!("its flows ran on the preview's own data, and what they wrote stays: {why}")), "{said:?}");
+    assert!(found.lock().is_empty() && e.apps.views_made.lock().is_empty(), "no run on copies or in a view");
+    assert!(e.pg.branches.lock().contains(&live) && !e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "nothing copied: {:?}", e.pg.branches.lock());
 }
 
 /// A flows' copy a crash (or a failed delete) left behind is found where its product made it (a

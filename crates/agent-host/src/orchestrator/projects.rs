@@ -36,11 +36,106 @@ const SETUP_COLS: u16 = 120;
 const SETUP_ROWS: u16 = 32;
 
 impl Host {
+    /// Reserve the canonical destination and publish it before any network I/O.
+    /// The project mutex protects individual updates, never a background transfer.
+    pub(super) async fn start_clone(&self, path: String, name: Option<String>, repo: RepoRef, grant: Option<CodeGrant>) -> Res<Reply> {
+        let grant = grant.filter(|g| g.repo == repo)
+            .ok_or_else(|| Fail::Invalid(format!("cloning {}/{} needs access granted by the relay", repo.owner, repo.repo)))?;
+        let path = self.clone_target(&path, &repo)?;
+        let parent = path.parent().filter(|_| path.is_absolute()).ok_or_else(|| Fail::Invalid("the path must be absolute".into()))?;
+        let leaf = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| Fail::Invalid("invalid project path".into()))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?;
+        let dest = tokio::fs::canonicalize(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?.join(leaf);
+        let path = dest.to_str().ok_or_else(|| Fail::Invalid("the path is not UTF-8".into()))?.to_string();
+        let guard = self.projects.lock().await;
+        let existing = self.store.list(EntityKind::Project)?.into_iter().find_map(|e| match e {
+            Entity::Project(p) if p.path == path => Some(p),
+            _ => None,
+        });
+        if let Some(p) = &existing && matches!(p.clone_status, Some(CloneStatus::Cloning { .. })) {
+            if p.repo.as_ref() != Some(&repo) { return Err(Fail::Conflict("that path is already in use".into())); }
+            return Ok(Reply::Created { id: p.id.0.clone() });
+        }
+        // Keep the existing checks for a completed checkout, an occupied directory or
+        // a pre-existing plain project. Never turn an unrelated folder into a pending repo.
+        if existing.as_ref().is_some_and(|p| p.clone_status.is_none()) || tokio::fs::symlink_metadata(&dest).await.is_ok() {
+            let empty = match tokio::fs::read_dir(&dest).await {
+                Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
+                Err(_) => false,
+            };
+            if !empty || existing.as_ref().is_some_and(|p| p.clone_status.is_none()) {
+                drop(guard);
+                return self.project_add(path, name, Some(repo), Some(grant)).await;
+            }
+        }
+        let at = now();
+        let mut p = existing.unwrap_or_else(|| Project {
+            id: ProjectId::from_suffix(&super::suffix()),
+            name: name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| leaf.to_string()),
+            path, repo: None, git: None, clone_status: None, settings: ProjectSettings::default(),
+            pull: None, logo: None, created_at: at, updated_at: at,
+        });
+        p.repo = Some(repo);
+        p.clone_status = Some(CloneStatus::Cloning { progress: None });
+        p.updated_at = at;
+        let id = p.id.clone();
+        self.put(vec![Entity::Project(p)])?;
+        let host = self.me.clone();
+        let project = id.clone();
+        tokio::spawn(async move {
+            if let Some(host) = host.upgrade()
+                && let Err(e) = host.run_clone(&project, &dest, grant).await
+            {
+                tracing::warn!("recording checkout of {project}: {e:?}");
+            }
+        });
+        Ok(Reply::Created { id: id.0 })
+    }
+
+    async fn run_clone(&self, id: &ProjectId, dest: &Path, grant: CodeGrant) -> Res<()> {
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let clone = git::clone_checkout(&grant, dest, git::NETWORK_IDLE, Some(tx));
+        tokio::pin!(clone);
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            tokio::select! {
+                result = &mut clone => break result,
+                _ = tick.tick() => {
+                    if !rx.has_changed().unwrap_or(false) { continue; }
+                    let progress = Some(*rx.borrow_and_update());
+                    let _guard = self.projects.lock().await;
+                    let mut p = self.project_record(id)?;
+                    p.clone_status = Some(CloneStatus::Cloning { progress });
+                    p.updated_at = now();
+                    self.put(vec![Entity::Project(p)])?;
+                }
+            }
+        };
+        {
+            let _guard = self.projects.lock().await;
+            let mut p = self.project_record(id)?;
+            if result.is_ok() {
+                p.git = git::info(dest).await;
+                p.logo = self.find_logo(&p.path, &p.settings.icon).await;
+                p.clone_status = None;
+            } else {
+                p.clone_status = Some(CloneStatus::Failed);
+            }
+            p.updated_at = now();
+            self.put(vec![Entity::Project(p)])?;
+        }
+        if result.is_ok() && git::complete_history(&grant, dest).await.is_err() {
+            tracing::warn!("could not deepen {id}, keeping its shallow checkout");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn project_update(&self, id: &ProjectId, name: Option<String>, settings: Option<ProjectSettings>, grant: Option<CodeGrant>) -> Res<Reply> {
         let settings = settings.map(checked).transpose()?;
         let turned_on = {
             let _guard = self.projects.lock().await;
-            let mut p = self.project(id)?;
+            let mut p = self.project_record(id)?;
             if let Some(name) = name {
                 let name = name.trim();
                 if name.is_empty() || name.chars().count() > MAX_NAME {
@@ -57,7 +152,7 @@ impl Host {
                 p.settings = settings;
             }
             p.updated_at = now();
-            let on = p.settings.auto_pull;
+            let on = p.settings.auto_pull && p.clone_status.is_none();
             self.put(vec![Entity::Project(p)])?;
             on && !was_on
         };

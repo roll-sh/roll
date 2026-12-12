@@ -151,6 +151,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/files"), get(read_files).put(write_files).layer(DefaultBodyLimit::max(crate::shell::FILES_MAX)))
         .route(&format!("{env}/sleep"), post(sleep))
         .route(&format!("{env}/data/reset"), post(reset_data))
+        .route(&format!("{env}/preview-seed"), post(seed_again))
         .route(&format!("{env}/wake"), post(wake))
         .route(&format!("{env}/variables"), get(variables).patch(change_variables))
         .route(&format!("{env}/diff"), get(env_diff))
@@ -2031,6 +2032,11 @@ async fn reset_data(State(apps): S, Path((id, env)): Path<(String, String)>) -> 
     ok(apps.reset_preview_data(&id, &env).await?)
 }
 
+/// `POST …/preview-seed`: a preview's failed or cancelled seed run again ([`Apps::seed_again`]).
+async fn seed_again(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.seed_again(&id, &env).await?)
+}
+
 async fn wake(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.wake(&id, &env).await?)
 }
@@ -2323,11 +2329,13 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
 /// `GET /v1/apps/health`: the reseal under the current deployment key (docs/secrets.md, "Key
 /// rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key, else how
 /// many values were moved onto the current one so far. `views: true`: what this roll apps can do,
-/// for a client that checks before it asks (roll previews' flows).
+/// for a client that checks before it asks (roll previews' flows). `template_previews`: how many
+/// preview databases are open and this node's cap on them (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`).
 async fn health(State(apps): S) -> R {
     let r = apps.db(|s| s.resealed()).await?;
     let resealed = if r.all { json!("all") } else { json!(r.resealed) };
-    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true }))
+    let template_previews = apps.template_previews_health().await?;
+    ok(json!({ "key": r.key, "resealed": resealed, "unopened": r.unopened, "finished_at": r.finished_at, "views": true, "template_previews": template_previews }))
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's

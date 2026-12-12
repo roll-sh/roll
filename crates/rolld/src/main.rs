@@ -898,6 +898,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
         c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone(), orgs: billing_orgs.clone() }), billing.clone());
+        c.code.start_sandboxes();
         let (code, ws, accounts) = (c.code.clone(), workspace.clone(), people.accounts.clone());
         workspace.on_event(Box::new(move |e| {
             if e.action == "project.transfer" {
@@ -1111,6 +1112,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // …and the issuers whose CI tokens open a project's private previews (`bypass_issuers`).
     if let Some((rt, _)) = &preview_hosts {
         rt.set_oidc_fetch(secrets::oidc_fetch(&args, !auth.enforcing()));
+    }
+    // …and another site's fonts a preview's session replay shows, fetched when it's kept.
+    if let Some(e) = &previews_engine {
+        let _ = e.outside.set(secrets::page_fetch(args.code_webhook_allow_private.unwrap_or(!auth.enforcing())));
     }
     // Approvals can be posted to a Slack channel through roll code's chat ops.
     if let Some(c) = &code {
@@ -1603,7 +1608,7 @@ async fn start_code(
             review
         },
         // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_MACHINES_API_KEY, … (docs/code/agents.md).
-        sandboxes: code_control::agents::sandbox::SandboxConfig::from_env()?,
+        sandboxes: code_control::agents::sandbox::SandboxConfig { wait_for_namespaces: true, ..code_control::agents::sandbox::SandboxConfig::from_env()? },
         max_streams_per_caller: args.code_max_streams_per_caller,
         max_streams: args.code_max_streams,
         trust_forwarded_for: args.code_trust_forwarded_for,
@@ -1642,7 +1647,6 @@ async fn start_code(
     if let Some(b) = code.sandboxes.backend_name() {
         info!(backend = b, "roll code: sandboxes on");
     }
-    code.start_sandboxes();
     // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
     code.start_machine_expiry();
     // Linear: roll's OAuth app (ROLL_LINEAR_CLIENT_ID, ROLL_LINEAR_CLIENT_SECRET,

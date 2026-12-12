@@ -1400,13 +1400,22 @@ pub struct ServiceRow {
     pub template: Option<String>,
 }
 
-const TEMPLATE_PREVIEWS_OPEN: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.project = ? AND s.template IS NOT NULL AND s.deleted_at IS NULL AND e.ephemeral <> 0";
+/// The template previews that hold a volume: a deleted template service's too (its environments
+/// and volumes stay 48 hours, and a restore brings them back), but none left out at the node's
+/// cap ([`crate::template_previews::LEFT_OUT`]: it never runs). `?` the project.
+const TEMPLATE_PREVIEWS_OPEN: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.project = ? AND s.template IS NOT NULL AND e.ephemeral <> 0 AND NOT EXISTS (SELECT 1 FROM state st WHERE st.key = 'template_preview_left_out:' || e.service || '/' || e.name)";
+/// The deployment's: every project's ([`AppsConfig::template_previews_node`](crate::AppsConfig)).
+const TEMPLATE_PREVIEWS_OPEN_ALL: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.template IS NOT NULL AND e.ephemeral <> 0 AND NOT EXISTS (SELECT 1 FROM state st WHERE st.key = 'template_preview_left_out:' || e.service || '/' || e.name)";
 
 /// A template preview's cap, checked in the write that makes it ([`Store::put_environment_capped`]).
 pub struct PreviewCap {
     pub project: String,
     /// 0: none runs, so none is counted or refused (each is a plain environment).
     pub cap: usize,
+    /// The deployment's cap on this node (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`), every project's
+    /// counted; one made past it is left out ([`crate::template_previews::LEFT_OUT`]); 0 leaves
+    /// every new one out (when `cap` lets any run).
+    pub node: usize,
     /// Made for the previews that link it: marked so the pass deletes it once none does.
     pub mark: bool,
 }
@@ -1566,6 +1575,8 @@ pub struct Pruned {
     pub image: Option<String>,
     /// Its kept source (a folder upload's bundle), to delete with it.
     pub source: Option<String>,
+    /// A named view's (its network goes with it).
+    pub view: bool,
 }
 
 const DEPLOY_COLS: &str = "id, service, env, status, cause, revision, message, image, plan, rollback_of, error, created_at, started_at, finished_at, ready_ms, run, vars_hash, actor, pruned_at, error_detail, image_bytes, pinned_at";
@@ -3084,8 +3095,65 @@ impl Store {
         Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN, [project], |r| r.get::<_, i64>(0))? as usize)
     }
 
+    /// The template previews open in every project.
+    pub fn template_previews_open_all(&self) -> Result<usize> {
+        Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// A template preview left out at the node's cap ([`crate::template_previews::LEFT_OUT`])
+    /// taken back in when both caps have room for it now, counted in the write that takes its mark
+    /// off (as [`Store::put_environment_capped`] counts one it makes). Whether it was.
+    pub fn take_left_out_if_room(&self, service: &str, env: &str, cap: &PreviewCap) -> Result<bool> {
+        let k = format!("{}{service}/{env}", crate::template_previews::LEFT_OUT);
+        self.write(|c| {
+            if cap.cap == 0 || c.query_row("SELECT 1 FROM state WHERE key = ?", [k.as_str()], |_| Ok(())).optional()?.is_none() {
+                return Ok(false);
+            }
+            // It isn't counted while it's left out: room is one place more than what's open.
+            let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
+            let all = c.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize;
+            if open >= cap.cap || all >= cap.node {
+                return Ok(false);
+            }
+            c.execute("DELETE FROM state WHERE key = ?", [k.as_str()])?;
+            Ok(true)
+        })
+    }
+
+    /// What a data reset does with template preview `env` of `service` ([`crate::Apps::reset_plan`]),
+    /// read and decided in one write: None, it has no ephemeral one of that name; `Some(true)`, the
+    /// one a reset made ([`crate::template_previews::RESET_MADE`]) that nothing used since (no
+    /// deployment of the project's other services in `env` was made after it: only one made since
+    /// has its new passwords), kept; `Some(false)`, deleted, so its reset's mark goes now.
+    pub fn reset_plan_one(&self, service: &str, env: &str) -> Result<Option<bool>> {
+        let k = format!("{}{service}/{env}", crate::template_previews::RESET_MADE);
+        self.write(|c| {
+            let Some(row) = c.query_row(&format!("SELECT {ENV_COLS} FROM environments WHERE service = ? AND name = ?"), [service, env], env_row).optional()?.filter(|r| r.ephemeral) else { return Ok(None) };
+            let made = c.query_row("SELECT value FROM state WHERE key = ?", [k.as_str()], |r| r.get::<_, String>(0)).optional()?;
+            if made == Some(row.created_at.to_string()) {
+                let project: String = c.query_row("SELECT project FROM services WHERE id = ?", [service], |r| r.get(0))?;
+                let used = c
+                    .query_row("SELECT 1 FROM deployments d JOIN services s ON s.id = d.service WHERE s.project = ? AND s.template IS NULL AND d.env = ? AND d.created_at >= ? LIMIT 1", params![project, env, row.created_at], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_some();
+                if !used {
+                    return Ok(Some(true));
+                }
+            }
+            c.execute("DELETE FROM state WHERE key = ?", [k.as_str()])?;
+            Ok(Some(false))
+        })
+    }
+
+    /// Whether `env` of `service` has variable `name` in roll apps' rows (moved to roll secrets
+    /// or not), or keeps its variables in roll secrets ([`EnvStore`]).
+    pub fn holds_variable(&self, service: &str, env: &str, name: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, name], |_| Ok(())).optional()?.is_some() || self.env_store(service, env)?.is_some())
+    }
+
     /// [`Store::put_environment`]; with `cap`, a new one is a template preview: counted against
-    /// the project's cap in the same write (refused past it), and marked made for the previews
+    /// the project's cap (refused past it) and the node's (every project's: made left out past it,
+    /// [`crate::template_previews::LEFT_OUT`]) in the same write, and marked made for the previews
     /// that link it when `cap.mark` ([`crate::template_previews::MADE`], its `created_at`).
     #[allow(clippy::too_many_arguments)]
     pub fn put_environment_capped(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>, cap: Option<&PreviewCap>) -> Result<EnvRow> {
@@ -3095,9 +3163,15 @@ impl Store {
             if existing.is_none()
                 && let Some(cap) = cap
             {
-                let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
-                if cap.cap > 0 && open >= cap.cap {
-                    return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
+                if cap.cap > 0 {
+                    let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
+                    if open >= cap.cap {
+                        return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
+                    }
+                    let all = c.query_row(TEMPLATE_PREVIEWS_OPEN_ALL, (), |r| r.get::<_, i64>(0))? as usize;
+                    if all >= cap.node {
+                        c.execute("INSERT INTO state (key, value) VALUES (?, '') ON CONFLICT (key) DO NOTHING", [format!("{}{service}/{env}", crate::template_previews::LEFT_OUT)])?;
+                    }
                 }
                 if cap.mark {
                     c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [format!("{}{service}/{env}", crate::template_previews::MADE), now.to_string()])?;
@@ -4263,9 +4337,9 @@ impl Store {
                     c.execute("DELETE FROM deploy_overrides WHERE deployment = ?", [&id])?;
                     // A named view no one asked for in a day (its caller crashed before it
                     // deleted it) goes with its record.
-                    c.execute("DELETE FROM env_views WHERE deployment = ?", [&id])?;
+                    let view = c.execute("DELETE FROM env_views WHERE deployment = ?", [&id])? > 0;
                     let source = c.query_row("SELECT source_key FROM deployments WHERE id = ?", [&id], |r| r.get::<_, Option<String>>(0))?;
-                    out.push(Pruned { id, image, source });
+                    out.push(Pruned { id, image, source, view });
                     continue;
                 }
                 let removed = status == "removed";
@@ -4285,7 +4359,7 @@ impl Store {
                 // History keeps its counts; its findings went with its image.
                 c.execute("UPDATE deploy_scans SET items = '[]', sbom = NULL WHERE deployment = ?", [&id])?;
                 let source = c.query_row("SELECT source_key FROM deployments WHERE id = ?", [&id], |r| r.get::<_, Option<String>>(0))?;
-                out.push(Pruned { id, image, source });
+                out.push(Pruned { id, image, source, view: false });
             }
             for p in &mut out {
                 if let Some(img) = &p.image
@@ -4789,13 +4863,14 @@ impl Store {
         })
     }
 
-    /// `set`, every one sealed, unless `env` has any of `names` already: in one write, so two
-    /// callers at once never make two sets (a template preview's passwords). Whether it set them.
+    /// `set`, every one sealed, unless `env` has any of `names` already (one moved to roll secrets
+    /// too: never written over): in one write, so two callers at once never make two sets (a
+    /// template environment's passwords). Whether it set them.
     pub fn seed_variables(&self, service: &str, env: &str, names: &[&str], set: &BTreeMap<String, String>) -> Result<bool> {
         let sealed: Vec<(String, String, String)> = set.iter().map(|(k, v)| (k.clone(), self.sealer.seal(&Self::aad(service, env, k), v), reference_of(v))).collect();
         self.write(|c| {
             for n in names {
-                if c.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ? AND moved = 0", [service, env, n], |_| Ok(())).optional()?.is_some() {
+                if c.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n], |_| Ok(())).optional()?.is_some() {
                     return Ok(false);
                 }
             }
@@ -6559,8 +6634,13 @@ impl Store {
 
     /// A FIPS build's move of an environment's password to its new hash (`roll_crypto::password`):
     /// only while the password is still `old`. Whether it moved.
-    pub fn rehash_password(&self, service: &str, env: &str, old: &str, new: &str) -> Result<bool> {
-        Ok(self.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])? == 1)
+    /// Moves an environment's password hash from `old` to `new` unless it changed in between, and
+    /// answers the hash stored afterwards (another sign-in's rehash may have won).
+    pub fn rehash_password(&self, service: &str, env: &str, old: &str, new: &str) -> Result<Option<String>> {
+        self.write(|c| {
+            c.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])?;
+            Ok(c.query_row("SELECT password_hash FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+        })
     }
 
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {
@@ -7337,6 +7417,15 @@ impl Store {
 
     pub fn view(&self, service: &str, env: &str, name: &str) -> Result<Option<ViewRow>> {
         Ok(self.db.query_row("SELECT name, source, deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], view_row).optional()?)
+    }
+
+    /// The deployments of the service's views (of `env`'s only, with one): their networks go
+    /// with them ([`crate::view_network_name`]).
+    pub fn view_deployments(&self, service: &str, env: Option<&str>) -> Result<Vec<String>> {
+        Ok(match env {
+            Some(e) => self.db.query("SELECT deployment FROM env_views WHERE service = ? AND env = ?", [service, e], |r| r.get(0))?,
+            None => self.db.query("SELECT deployment FROM env_views WHERE service = ?", [service], |r| r.get(0))?,
+        })
     }
 
     /// The view whose deployment `deployment` is, if it's one's.
@@ -8356,7 +8445,7 @@ impl Store {
         const KEY: &str = "ssh_host_key";
         if self.state(KEY)?.is_none() {
             let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut seed[..]).map_err(|e| Error::Internal(format!("system randomness: {e}")))?;
+            roll_crypto::random(&mut seed[..]);
             let hex_seed = zeroize::Zeroizing::new(hex::encode(&seed[..]));
             self.claim_state(KEY, &self.sealer.seal("ssh:host_key", &hex_seed))?;
         }

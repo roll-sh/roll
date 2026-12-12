@@ -265,6 +265,40 @@ fn browsers_or_skip() -> bool {
     here
 }
 
+/// A replay's photo past 1 MiB is shrunk in the browsers image with no network, as rolld asks
+/// (`runtime::shrink_in`): Chromium decodes it and draws it at twice the size it was shown at, a
+/// WebP within 1 MiB that roll's own reading of its header accepts; a picture that doesn't decode
+/// comes back with why, never bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_past_1_mib_is_shrunk_in_the_browsers_image_to_its_shown_size() {
+    use roll_previews::recording::assets::{PICTURE_MAX, big_picture, dimensions, shrunk_ok};
+    if !browsers_or_skip() {
+        return;
+    }
+    // Like a photo: a gradient with grain, 2000×1500 pixels, past 1 MiB as a PNG.
+    let mut img = image::RgbImage::new(2000, 1500);
+    let mut seed = 0x2545_f491_u32;
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let grain = (seed % 32) as u8;
+        *p = image::Rgb([(x / 8) as u8 ^ grain, (y / 6) as u8 ^ grain, grain.wrapping_mul(7)]);
+    }
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    assert!(png.len() > PICTURE_MAX, "{} bytes", png.len());
+    let photo = big_picture("image/png", &png, (400, 300)).unwrap();
+    // Whole by its header and its last chunk, with no pixels in it.
+    let empty = [&png[..33], b"\0\0\0\0IEND\xae\x42\x60\x82".as_slice()].concat();
+    let empty = big_picture("image/png", &empty, (400, 300)).unwrap();
+    let out = roll_previews::runtime::shrink_in(roll_previews::runtime::BROWSERS_IMAGE, &[photo.clone(), empty]).await.unwrap();
+    let webp = out[0].as_ref().unwrap();
+    assert!(shrunk_ok(&photo, webp), "{} bytes", webp.len());
+    assert_eq!(dimensions("image/webp", webp), Some((800, 600)));
+    assert_eq!(out[1], Err("it doesn't decode".to_string()));
+}
+
 /// A flow replays in Firefox and WebKit as in Chromium (`github.flow_browsers`): its order placed
 /// once, its checkpoints passing where its assertions hold, and a step that can't run failing at
 /// its step with why, each checkpoint a page of its own in that engine; what its pages served is
@@ -462,7 +496,9 @@ const MAPPED: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>
 /// What main's flows' run says each flow's page ran (`$COVERAGE`, docs/previews.md, "Flows picked
 /// by what a change's code reaches"): the files each script's source map names, a flow's own (one
 /// that never asked for `/lazy.js` doesn't name it), with a bundler's runtime and `node_modules`
-/// left out, and a script with no map said by its path.
+/// left out, and a script with no map said by its path; and, where a map's mappings place the
+/// code and carry the file's content, which of its lines hold code of functions that ran in the
+/// flow (`more` only once clicked; `never` in neither) and which of ones that never did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     use base64::Engine as _;
@@ -472,11 +508,14 @@ async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     let map = |sources: &[&str]| json!({ "version": 3, "sources": sources, "names": [], "mappings": "AAAA" }).to_string();
     let lazy_map = base64::engine::general_purpose::STANDARD.encode(map(&["webpack://shop/./src/lazy.ts"]));
     let lazy = format!("import(\"/plain.js\").then(() => {{ const p = document.createElement(\"p\"); p.id = \"lazy\"; document.body.append(p); }});\n//# sourceMappingURL=data:application/json;base64,{lazy_map}\n");
-    let app_map = map(&["webpack://shop/./src/main.ts", "webpack://shop/webpack/runtime/define property getters", "webpack://shop/../node_modules/react/index.js"]);
+    // src/main.ts's two functions and the line that wires one to the button, minified a line each.
+    let main_ts = "function more() {\n  import(\"/lazy.js\");\n}\nfunction never() {\n  console.log(\"x\");\n}\ndocument.getElementById(\"more\").onclick = more;\n";
+    let app_js = "function more(){import(\"/lazy.js\")}\nfunction never(){console.log(\"x\")}\ndocument.getElementById(\"more\").onclick=more;\n//# sourceMappingURL=app.js.map\n";
+    let app_map = json!({ "version": 3, "sources": ["webpack://shop/./src/main.ts", "webpack://shop/webpack/runtime/define property getters", "webpack://shop/../node_modules/react/index.js"], "sourcesContent": [main_ts], "names": [], "mappings": "AAAA,gBACA;AAEA,iBACA;AAEA" }).to_string();
     let js = |body: String| ([(axum::http::header::CONTENT_TYPE, "text/javascript")], body);
     let app = axum::Router::new()
         .route("/", axum::routing::get(|| async { axum::response::Html(MAPPED) }))
-        .route("/app.js", axum::routing::get(move || async move { js("document.getElementById(\"more\").onclick = () => import(\"/lazy.js\");\n//# sourceMappingURL=app.js.map\n".into()) }))
+        .route("/app.js", axum::routing::get(move || async move { js(app_js.into()) }))
         .route("/app.js.map", axum::routing::get(move || async move { app_map }))
         .route("/lazy.js", axum::routing::get(move || async move { js(lazy) }))
         .route("/plain.js", axum::routing::get(move || async move { js("export const plain = 1;\n".into()) }));
@@ -488,6 +527,8 @@ async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     let ran = roll_previews::coverage::from_browser(&std::fs::read_to_string(out.path().join("s.png.coverage.json")).unwrap());
     let of = |flow: &str| ran.iter().find(|r| r.flow == flow).cloned().unwrap_or_else(|| panic!("{flow}: {ran:?}"));
     assert!(of("home").whole && of("more").whole, "{ran:?}");
-    assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], unmapped: vec![] });
-    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()] });
+    let lines = |states: &str| [("src/main.ts".to_string(), format!("{}:{states}", roll_previews::coverage::digest(main_ts.as_bytes())))].into();
+    assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], lines: lines("2m1.2m1.1r"), ..Default::default() });
+    // src/lazy.ts's map carries no content: its lines aren't said.
+    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()], lines: lines("2r1.2m1.1r") });
 }

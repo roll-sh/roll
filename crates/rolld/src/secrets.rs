@@ -679,6 +679,13 @@ pub fn oidc_fetch(args: &crate::Args, open: bool) -> Arc<dyn roll_oidc::Fetch + 
     Arc::new(syncs::OidcFetch::new(args.code_webhook_allow_private.unwrap_or(open)))
 }
 
+/// How roll previews fetches what a page names on another site (a replay's other sites' fonts):
+/// the same guarded client, private addresses only where webhooks may go to them
+/// (`allow_private`: `ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, else an open daemon).
+pub fn page_fetch(allow_private: bool) -> Arc<dyn roll_oidc::Fetch + Send + Sync> {
+    Arc::new(syncs::PageFetch::new(allow_private))
+}
+
 /// Where roll secrets keeps its data: the system database's `secrets` schema, else
 /// `<home>/secrets.db`.
 pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Target, code_sql::PgOptions)> {

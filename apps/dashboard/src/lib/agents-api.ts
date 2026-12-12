@@ -76,7 +76,15 @@ export interface GitInfo {
   dirty: boolean;
 }
 
+export type CloneStatus = { status: "cloning"; progress: number | null } | { status: "failed" };
+
+export function cloneLabel(state: CloneStatus) {
+  if (state.status === "failed") return "Clone failed";
+  return state.progress == null ? "Cloning…" : `Cloning… ${state.progress}%`;
+}
+
 export interface Project {
+  clone_status?: CloneStatus;
   id: ProjectId;
   name: string;
   path: string;
@@ -1697,7 +1705,7 @@ export const coming = (s: MachineState): boolean => s === "waking" || s === "boo
 export type SendMode = "queue" | "steer";
 
 export type Command =
-  | { type: "project.add"; path: string; name?: string; clone?: RepoRef }
+  | { type: "project.add"; path: string; name?: string; clone?: RepoRef; background?: boolean }
   | { type: "project.remove"; project: ProjectId }
   | {
       type: "project.update";
@@ -2322,7 +2330,12 @@ const pullOutcomeD: Decoder<PullOutcome> = tagged("status", {
   failed: obj<{ message: string }>({ message: str }),
 } satisfies Record<PullOutcome["status"], Decoder<object>>);
 const pullResultD = obj<PullResult>({ at: int, outcome: pullOutcomeD });
+const cloneStatusD: Decoder<CloneStatus> = tagged("status", {
+  cloning: obj<{ progress: number | null }>({ progress: opt(int) }),
+  failed: obj({}),
+});
 const projectD = obj<Project>({
+  clone_status: optional(cloneStatusD),
   id: str,
   name: str,
   path: str,
@@ -2957,7 +2970,7 @@ export const machineD = obj<Machine>({
 type Body<C, K> = Omit<Extract<C, { type: K }>, "type">;
 const cmd = <K extends CommandType>(shape: Decoder<Body<Command, K>>) => shape;
 export const commandD: Decoder<Command> = tagged("type", {
-  "project.add": cmd<"project.add">(obj({ path: str, name: optional(str), clone: optional(repoRefD) })),
+  "project.add": cmd<"project.add">(obj({ path: str, name: optional(str), clone: optional(repoRefD), background: optional(bool) })),
   "project.remove": cmd<"project.remove">(obj({ project: str })),
   "project.update": cmd<"project.update">(obj({ project: str, name: optional(str), settings: optional(obj(settingsFields)) })),
   "project.pull": cmd<"project.pull">(obj({ project: str })),
@@ -3311,6 +3324,7 @@ export function expectOk<R extends Reply>(reply: Reply, ...types: R["type"][]): 
 
 /** `POST …/machines/{machine}/projects`: a new roll code repo, cloned onto the machine. */
 export interface NewRepoProject {
+  background?: boolean;
   /** The idempotency key. */
   id: string;
   repo: { name: string; description?: string; visibility?: "public" | "private" };

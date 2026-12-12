@@ -1418,33 +1418,120 @@ came from, "wants to land this on `main` from `feature/x`", and its public page 
 
 The pull request page is at 1,119 of its 1,120 KiB: the next thing on it pays for itself.
 
+## A blocked mark, archives, and a flake that failed every gate (#2519, #2520, #2522)
+
+An issue list marks the issues that wait on others still open (`WorkItem.blocked`, counted where an
+issue's people and changes are read; #2519, Linear's). A revision downloads as a zip or a tar.gz
+(`…/archive/{rev}.zip`, GitHub's Download ZIP in the repo's Clone panel; #2522): streamed as it's
+built through a channel of 256 KiB chunks, a 413 past 100,000 files or 2 GiB, `.`/`..` paths left out,
+symlinks kept as symlinks.
+
+The dashboard's vitest passed every test and exited 1 on "reading 'config'" at `canResolve` in a
+third of loaded runs: `agents-mac-click.test.tsx` rendered a terminal, whose `import("@xterm/xterm")`
+outlived the test. It stands in for the terminal now, as two other agents tests did (#2520; a module
+that throws on import proves which test starts it).
+
+Left for chat ops (agents' area), and still failing alone at a load of 14 on 12-12: `code-control/tests/chatops.rs::rollie_streams_a_bots_answer_and_stops_it`
+times out at its first "the stream" in two runs of three on main, at a load of 20 too: the bot's first
+words never reach the fake Slack. The follower streams a turn's words once the turn has its run, and
+reschedules itself with a compare-and-swap on `chat_actions.next_at` (`Handled::Again`, which does
+nothing when the swap misses); the test logs nothing to tell which.
+
+## Link previews, served comments, and releases (#2526, #2528, #2530, #2533)
+
+A link to a repo, a pull request or an issue unfurls as a large card (#2526, GitHub's): one renderer
+(`lib/og-card.tsx`, satori and resvg) draws it and agents' share card. The three image routes read as
+a crawler does, anonymously, so a private or missing repo's card is one generic card that names
+nothing, and a private repo's pull request is never read. A pull request's or issue's preview
+describes it by its own body (`excerpt`), not the repo's description. A person's or org's card
+(#2530) is `/opengraph-image/{owner}`, under the reserved name: `/{owner}/opengraph-image` would hide
+a repo of that name. It counts the public repos the anonymous read lists, never `repos_count`.
+
+A public issue's comments are in its served page (#2528): the server's issue read takes them too, and
+the conversation starts from them with no loading state, then reads again as the viewer.
+
+Releases (#2533, GitHub's) are a tag with a title and notes; their downloads are the tag's
+archives (#2522). A release makes its tag at a branch when the tag is new and never moves one that
+exists; drafts are its writers'; "latest" is the newest published that isn't a prerelease; deleting a
+release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `/releases/tag/{tag}`
+is one (GitHub's addresses), `/releases/new` makes one, and the repo's home shows the latest. Agents
+have `list_releases` and `create_release`. A tag on the Tags tab links its release, or offers its
+writers to make one (#2538). A `release` event (published, a draft created, edited, deleted) goes to
+the repo's stream, its webhooks and automations, promised in the write that made it (#2540).
+
+Main's pull-request page was at its budget (1,120 KiB), so any new route put it over: the release
+pages are one splat route whose loader loads with them (`lib/releases-load.ts`), their calls a module
+of their own (`lib/releases-api.ts`), and the pull-request page loads a preview's panel (its flows and
+`previews-api`) only when it has one: 1,080 KiB now. The repo page is at its 630.
+
+A statement's machine lines name the sandbox each machine runs as (`components/billing/machine-names.ts`:
+the owner's sandboxes, read once, their `machine` to their name), its id under the name; a machine
+the owner no longer has stays its id. Billing's usage feed carries no names, so the dashboard joins
+them, for the people who see the lines (#2543).
+
+## The twelfth review: releases' leaks and races (#2548)
+
+A Fable subagent read the week's surfaces (releases, cards, served comments, the inbox, reactions,
+archives, billing names) against GitHub's and Linear's. Fixed here, in releases:
+- A draft's `release` events reached every reader's event stream, its notes before publication:
+  a reader's stream leaves them out now (`webhooks.rs::a_readers_stream_never_carries_a_draft_release`).
+- A bot could make a tag and publish it as Latest through `POST /releases` (git refuses its tags):
+  `403 bot_release` on every release write.
+- Edits read the row outside the write: two edits undid each other, and an edit of a release just
+  deleted answered 200. Read and written in one transaction now (a 404 for one that's gone).
+- A draft made its tag at once (announcing the version) and a lost race left a tag with no
+  release: a draft remembers its `target` and tags when published; a tag a request made goes again
+  when its release isn't stored.
+- On a public repo a writer never saw their drafts (pages read as no one): release reads go as the
+  viewer once the browser is someone's, and a writer's list reads again on mount.
+- An edit's form reopened with the text last saved, overwriting a teammate's fix: saved or
+  cancelled, it's forgotten; a prerelease change counts as unsaved.
+
+Checked sound by the review: cards gate on a public repo and read anonymously; served comments,
+the inbox's reads and marks, reactions and archives check access first; billing names fall back
+to the id.
+
+## The twelfth review's archives and inbox (#2551)
+
+Archives are bounded now: at most 8 built at once on a node, each taking one of its caller's stream
+slots (the event streams' limits; a 429 with `Retry-After` past either), and a client that takes
+nothing for 30 s ends its download, so a slow reader never pins a blocking thread for good
+(`streams.rs::an_archive_download_takes_a_stream_slot`). Whoever opened an issue or a pull request
+hears of comments on it, first among the people told (GitHub's and Linear's author subscription).
+The inbox pages on `(updated_at, id)` (`before_id`), so rows of one millisecond are never skipped.
+
+Link-preview cards were drawn from scratch on every request (satori and resvg on the server's loop,
+about 400 ms): what's on a card is still read on every request, so a repo made private goes
+generic at once, but a card drawn lately comes from memory (the last 64, by what's on them) and a
+conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.tsx`'s `cardFor`;
+13 ms either way against a stub API) (#2552).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **An issue list's "blocked" mark** (Linear's): the list can't tell which issues wait on others
-   (`work_blockers` is read one issue at a time); the list's answer needs it (server).
-2. **Left from the tenth review:** an issue's comments aren't in its served page (a crawler sees its
-   title, body and author only); no preview image for a repo, profile, pull request or issue link
-   (GitHub makes a card); no archive download or releases.
-   From the eleventh: a statement's lines name the machine by id (`mch_…`): only machines write
-   lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
-3. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+1. **The twelfth review's rest**, most harmful first:
+   - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
+   - A tag made from a release sends no `push` event; archives' entry names keep `\` and drive
+     letters; a release's source links can't carry a token (private repos by token).
+   - Completeness: release assets, generated notes, a tag picker; inbox mute, mark unread, filters,
+     live updates, keyboard triage; cards for scripts Geist lacks.
+2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-4. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+3. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

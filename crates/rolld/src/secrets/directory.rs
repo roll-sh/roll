@@ -276,7 +276,7 @@ async fn passmod(l: &mut Ldap) -> Result<bool, String> {
 /// A password nobody keeps, with each kind of character Active Directory's complexity rules ask for.
 fn throwaway() -> String {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect::<String>() + "Aa1!"
 }
 
@@ -439,7 +439,7 @@ mod tests {
 
     fn roll_secrets_password() -> String {
         let mut b = [0u8; 18];
-        getrandom::fill(&mut b).unwrap();
+        roll_crypto::random(&mut b);
         b.iter().map(|x| format!("{x:02x}")).collect::<String>() + "Aa1"
     }
 

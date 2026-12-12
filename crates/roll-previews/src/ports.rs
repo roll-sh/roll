@@ -667,6 +667,12 @@ pub trait Source: Send + Sync {
     async fn files_between(&self, _repo: &str, _from: &str, _to: &str) -> anyhow::Result<Option<Vec<(String, bool)>>> {
         Ok(None)
     }
+    /// File `path` of `repo` at `revision`, if it's a file there no longer than `max` bytes
+    /// (`None`: not, or not known): what a change's push changed in a file its flows' scripts name
+    /// is read from it (docs/previews.md, "Flows picked by what a change's code reaches").
+    async fn file_at(&self, _repo: &str, _revision: &str, _path: &str, _max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Where `head` of `repo` left the default branch (`None`: not known).
     async fn merge_base(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
@@ -1005,6 +1011,30 @@ impl std::fmt::Display for StillDeploying {
 
 impl std::error::Error for StillDeploying {}
 
+/// Where a view ([`Apps::view`]) is: roll apps' `View.status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewStatus {
+    Starting,
+    /// Up, with the environment's link variables it reaches none of (`unreached`: roll apps relays
+    /// only the links the view's values override, so a call through any other fails there).
+    Ready(Vec<String>),
+    /// Why (its deploy's error, or what ended it).
+    Failed(String),
+}
+
+/// A screenshot in a view (`ShotOptions::view`) that the service's holder can't take: it predates
+/// views (its hop answered 404), so it would never join the view's instance.
+#[derive(Debug)]
+pub struct NoView(pub String);
+
+impl std::fmt::Display for NoView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, which predates roll apps' views", self.0)
+    }
+}
+
+impl std::error::Error for NoView {}
+
 /// A branched resource's kind and parent, and its own variables (unprefixed).
 pub type BranchVars = (Kind, String, Vec<(String, String)>);
 
@@ -1129,6 +1159,15 @@ pub trait Sealer: Send + Sync {
         use base64::Engine as _;
         self.open(aad, sealed).and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
     }
+}
+
+/// What shrinks a replay's photos past [`crate::recording::assets::PICTURE_MAX`] outside rolld's
+/// process (docs/previews.md, "Its pictures and fonts, from roll"): rolld's runtime, in roll's
+/// browsers image with no network. Each picture's WebP, or why it wasn't made, in the order asked;
+/// what comes back is the page's picture, checked again ([`crate::recording::assets::shrunk_ok`]).
+#[async_trait]
+pub trait Shrinker: Send + Sync {
+    async fn shrink(&self, pictures: Vec<crate::recording::assets::Shrink>) -> anyhow::Result<Vec<Result<Vec<u8>, String>>>;
 }
 
 /// What reads an OpenTelemetry export request (OTLP/HTTP: protobuf or JSON, gzip or not) into
@@ -1376,6 +1415,22 @@ pub trait Apps: Send + Sync {
     /// preview's data).
     async fn view_build(&self, _preview: &str, _service: &str, _deployment: &str, _plain: &[(String, String)], _branches: &[BranchVars]) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// Whether this backend runs views ([`Apps::view`]): roll apps' health says `views`.
+    async fn views(&self) -> bool {
+        false
+    }
+    /// View `name` of the service in the preview's environment (roll apps' `PUT …/views/{name}`):
+    /// its active deployment again, shut in, taking no traffic but its own, with `plain` and each
+    /// link to a branched parent from `branches` (as a deploy sets them) over the environment's
+    /// own values for those names. Made, or the one of that name with the same values: asking
+    /// again polls it. `Ok(None)`: none here (not this backend's service, or no views).
+    async fn view(&self, _preview: &str, _service: &str, _name: &str, _plain: &[(String, String)], _branches: &[BranchVars]) -> anyhow::Result<Option<ViewStatus>> {
+        Ok(None)
+    }
+    /// View `name` gone, with its values and instances; Ok when there's none.
+    async fn delete_view(&self, _preview: &str, _service: &str, _name: &str) -> anyhow::Result<()> {
+        Ok(())
     }
     /// Its errors in the last `minutes`, grouped (none where the backend can't tell when a line
     /// was written). Text the backend cuts before grouping it is masked first with `masks`' values

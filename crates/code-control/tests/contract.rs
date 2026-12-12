@@ -602,3 +602,111 @@ async fn state_survives_a_restart() {
     let w = a.ok("POST", "/v1/code/repos/acme/renamed/work", Some(json!({ "title": "w2" }))).await;
     assert_eq!(w["number"], 3);
 }
+
+/// A revision downloads as one archive (GitHub's "Download ZIP" and source archives): every file
+/// under `<repo>-<rev>/`, an executable's mode and a symlink kept, in a zip and a tar.gz alike.
+#[tokio::test]
+async fn a_revision_downloads_as_an_archive() {
+    use std::io::Read;
+    let a = app(None);
+    a.repo("acme", "x").await;
+    let p = "/v1/code/repos/acme/x";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "files", "files": {
+        "a/b.txt": { "content": "bee\n" },
+        "bin/run": { "content": "#!/bin/sh\n", "mode": "100755" },
+        "link": { "content": "bin/run", "mode": "120000" },
+    } }))).await;
+
+    let (s, gz) = a.raw("GET", &format!("{p}/archive/main.tar.gz"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&gz[..]));
+    let mut seen = Vec::new();
+    for e in tar.entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().to_string_lossy().into_owned();
+        let (mode, link) = (e.header().mode().unwrap(), e.link_name().unwrap().map(|l| l.to_string_lossy().into_owned()));
+        let mut body = String::new();
+        e.read_to_string(&mut body).unwrap();
+        seen.push((path, mode, link, body));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("x-main/a/b.txt".into(), 0o644, None, "bee\n".into()),
+            ("x-main/bin/run".into(), 0o755, None, "#!/bin/sh\n".into()),
+            ("x-main/link".into(), 0o777, Some("bin/run".into()), String::new()),
+        ]
+    );
+
+    let (s, zip) = a.raw("GET", &format!("{p}/archive/main.zip"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    let mut body = String::new();
+    z.by_name("x-main/a/b.txt").unwrap().read_to_string(&mut body).unwrap();
+    assert_eq!(body, "bee\n");
+    assert_eq!(z.by_name("x-main/bin/run").unwrap().unix_mode().map(|m| m & 0o777), Some(0o755));
+
+    assert_eq!(a.raw("GET", &format!("{p}/archive/main.rar"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.raw("GET", &format!("{p}/archive/nope.zip"), None, None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Releases (GitHub's): a release makes its tag at a target when the tag is new, a draft is its
+/// writers' until published, "latest" is the newest published that isn't a prerelease, and
+/// deleting a release keeps its tag.
+#[tokio::test]
+async fn releases_tag_publish_and_stay_tagged() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let p = "/v1/code/repos/acme/x";
+    let first = a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } })), root).await.1;
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "two", "files": { "a.txt": { "content": "2" } } })), root).await;
+    let at_first = first["changeset"].as_str().unwrap();
+
+    // A new tag at a target; the release names its changeset and has no title but the tag.
+    let (s, v1) = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.0", "target": at_first, "body": "First." })), root).await;
+    assert_eq!(s, StatusCode::CREATED, "{v1}");
+    assert_eq!((v1["name"].as_str(), v1["changeset"].as_str(), v1["draft"].as_bool(), v1["latest"].as_bool()), (Some("v1.0.0"), Some(at_first), Some(false), Some(true)), "{v1}");
+    let refs = a.req("GET", &format!("{p}/refs"), None, root).await.1;
+    assert!(refs.as_array().unwrap().iter().any(|r| r["name"] == "refs/tags/v1.0.0" && r["changeset"] == at_first), "{refs}");
+    // One release a tag; an existing tag isn't moved by another target; names follow git's rules.
+    assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.0" })), root).await.1["code"], "release_exists");
+    assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "bad..tag" })), root).await.0, StatusCode::BAD_REQUEST);
+
+    // A draft and a prerelease: anonymous readers see neither the draft nor it as latest. A draft
+    // makes no tag (it announces nothing): it says where its tag goes when it's published.
+    let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "name": "Two", "draft": true })), root).await.1;
+    let tagged = |refs: &Value, name: &str| refs.as_array().unwrap().iter().any(|r| r["name"] == name);
+    assert!(!tagged(&a.req("GET", &format!("{p}/refs"), None, root).await.1, "refs/tags/v2.0.0"));
+    assert!(draft["target"].is_string() && draft["changeset"].is_null(), "{draft}");
+    a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0-rc.1", "prerelease": true })), root).await;
+    let tags = |v: &Value| v.as_array().unwrap().iter().map(|r| r["tag"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(tags(&a.req("GET", &format!("{p}/releases"), None, None).await.1), ["v2.0.0-rc.1", "v1.0.0"]);
+    assert_eq!(tags(&a.req("GET", &format!("{p}/releases"), None, root).await.1), ["v2.0.0-rc.1", "v2.0.0", "v1.0.0"]);
+    assert_eq!(a.req("GET", &format!("{p}/releases/tags/v2.0.0"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.req("GET", &format!("{p}/releases/latest"), None, None).await.1["tag"], "v1.0.0");
+    // Paging: after the newest, the rest.
+    let rc = a.req("GET", &format!("{p}/releases?limit=1"), None, None).await.1;
+    let rest = a.req("GET", &format!("{p}/releases?before={}", rc[0]["id"].as_str().unwrap()), None, None).await.1;
+    assert_eq!(tags(&rest), ["v1.0.0"]);
+
+    // Publishing the draft dates it and makes it latest; its writers only.
+    let id = draft["id"].as_str().unwrap();
+    assert_eq!(a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "draft": false })), None).await.0, StatusCode::UNAUTHORIZED);
+    let published = a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "draft": false, "body": "Two." })), root).await.1;
+    assert!(published["published_at"].is_number(), "{published}");
+    // Published, its tag is made where the draft said.
+    assert_eq!((published["changeset"].as_str(), published["target"].is_null()), (draft["target"].as_str(), true), "{published}");
+    let latest = a.req("GET", &format!("{p}/releases/latest"), None, None).await.1;
+    assert_eq!((latest["tag"].as_str(), latest["name"].as_str(), latest["body"].as_str()), (Some("v2.0.0"), Some("Two"), Some("Two.")));
+
+    // Deleting a release keeps its tag.
+    assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}"), None, root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(a.req("GET", &format!("{p}/releases/tags/v2.0.0"), None, root).await.0, StatusCode::NOT_FOUND);
+    // An edit of a release that's gone is a 404, never a 200 for nothing.
+    assert_eq!(a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "body": "late" })), root).await.0, StatusCode::NOT_FOUND);
+    let refs = a.req("GET", &format!("{p}/refs"), None, root).await.1;
+    assert!(refs.as_array().unwrap().iter().any(|r| r["name"] == "refs/tags/v2.0.0"), "{refs}");
+}

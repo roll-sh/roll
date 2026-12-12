@@ -240,9 +240,10 @@ pub(crate) fn actions_of(code: &Code, turn: &str) -> Vec<Value> {
 }
 
 /// `POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo` (→ `BotAction`): the person the
-/// turn worked for, or an admin of the owner, undoes what the bot did, exactly. 409 when it can't
-/// be (`in_use`: a bot it made has worked since; `undone`; `not_undoable`).
-pub(crate) async fn undo(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>) -> Result<Json<Value>> {
+/// turn worked for, or an admin of the owner, undoes what the bot did, exactly, in their signed-in
+/// session (never a token). 409 when it can't be (`in_use`: a bot it made has worked since;
+/// `undone`; `not_undoable`).
+pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, Path((owner, handle, id)): Path<(String, String, String)>) -> Result<Json<Value>> {
     if caller.bot().is_some() {
         return Err(refuse("not_yours_to_change", "A bot undoes nothing: the person it worked for, or an admin, does.".into()));
     }
@@ -262,6 +263,7 @@ pub(crate) async fn undo(State(code): S, caller: Caller, Path((owner, handle, id
     if me != principal && !Code::manages(&caller, &o.id) {
         return Err(not_found());
     }
+    code.person_decides(&caller, via, "Undoing a bot's action", &format!("/dashboard/bots/{}/{}", o.name, bot.handle))?;
     if undone_at.is_some() {
         return Err(Error::Coded(409, "undone", "This was undone already.".into()));
     }

@@ -145,11 +145,6 @@ impl Host {
         Ok(Ok((gw, dropped)))
     }
 
-    /// The endpoint a provider uses, for what `hello` says about it.
-    pub(crate) fn endpoint_of(&self, id: &ProviderId) -> Option<EndpointInfo> {
-        self.endpoints.lock().unwrap().iter().find(|l| l.stored.spec.serves(id)).map(Live::info)
-    }
-
     pub(crate) fn endpoint_infos(&self) -> Vec<EndpointInfo> {
         self.endpoints.lock().unwrap().iter().map(Live::info).collect()
     }

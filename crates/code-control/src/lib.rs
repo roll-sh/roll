@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod ai;
 pub mod api;
+pub mod archive;
 pub mod bots;
 pub mod broken;
 pub mod ci;
@@ -12,6 +13,7 @@ pub mod ci_runners;
 pub mod chatops;
 pub mod checkout;
 pub mod cluster;
+mod clone_packs;
 pub mod db;
 mod documents;
 pub mod ext;
@@ -25,6 +27,7 @@ pub mod hosts;
 pub mod inbox;
 pub mod mine;
 pub mod reactions;
+pub mod releases;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -623,6 +626,7 @@ pub struct Code {
     pub(crate) duties: cluster::Duties,
     /// One memory budget for every git request this node serves.
     pub git_budget: code_git::MemoryBudget,
+    clone_packs: clone_packs::Jobs,
     /// roll code agents: connected machines, live event channels, commands in flight.
     pub agents: agents::Agents,
     /// roll-hosted sandboxes: the backend and the owners' reconcilers.
@@ -763,6 +767,7 @@ impl Code {
             cluster: std::sync::OnceLock::new(),
             duties: cluster::Duties::default(),
             git_budget,
+            clone_packs: Default::default(),
             agents: agents::Agents::default(),
             sandboxes,
             automations: agents::automations::Automations::default(),
@@ -776,6 +781,7 @@ impl Code {
         if let Some(cfg) = code.config.cluster.clone() {
             cluster::join(&code, cluster_db, cfg)?;
         }
+        clone_packs::start(&code);
         hosts::start(&code);
         Ok(code)
     }

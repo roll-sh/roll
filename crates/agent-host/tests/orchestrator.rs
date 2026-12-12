@@ -948,7 +948,7 @@ impl Remote {
         }
         std::fs::write(home.path().join("config.toml"), format!("[projects]\npull_every = {pull_every}\n")).unwrap();
         let host = open(home.path(), providers).await;
-        let Reply::Created { id } = run(&host, Command::ProjectAdd { path: dir.to_string_lossy().into(), name: None, clone: None }).await else {
+        let Reply::Created { id } = run(&host, Command::ProjectAdd { background: false, path: dir.to_string_lossy().into(), name: None, clone: None }).await else {
             panic!("project.add failed")
         };
         Remote { host, project: ProjectId(id), dir, other, bare, _dirs: vec![home, root] }
@@ -1158,7 +1158,7 @@ async fn a_project_carries_its_logo_and_its_icon_setting_picks_another() {
     std::fs::create_dir_all(root.join("public")).unwrap();
     std::fs::write(root.join("public/favicon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
     let host = open(home.path(), vec![FakeProvider::new("codex")]).await;
-    let Reply::Created { id } = run(&host, Command::ProjectAdd { path: root.to_string_lossy().into(), name: None, clone: None }).await else {
+    let Reply::Created { id } = run(&host, Command::ProjectAdd { background: false, path: root.to_string_lossy().into(), name: None, clone: None }).await else {
         panic!("project.add failed")
     };
     let project = ProjectId(id);
@@ -1299,7 +1299,7 @@ async fn machine_settings_are_checked_stored_applied_and_reported_without_creden
     std::fs::write(home.path().join("config.toml"), CLAUDE_FILE).unwrap();
     let (codex, claude) = (FakeProvider::new("codex"), FakeProvider::new("claude"));
     let host = open(home.path(), vec![codex.clone(), claude.clone()]).await;
-    let Reply::Created { id } = run(&host, Command::ProjectAdd { path: repo.path().to_string_lossy().into(), name: None, clone: None }).await else {
+    let Reply::Created { id } = run(&host, Command::ProjectAdd { background: false, path: repo.path().to_string_lossy().into(), name: None, clone: None }).await else {
         panic!("project.add failed")
     };
     let project = ProjectId(id);

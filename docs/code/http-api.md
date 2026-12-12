@@ -260,6 +260,11 @@ GET /tree/{rev}/{*path} → {rev, changeset, path,
                  last_change: null | {changeset, message, time}}]}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
+GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
+     streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
+     is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
+     429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
+     event stream does); a client that takes nothing for 30 s ends its download
 GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
@@ -287,6 +292,39 @@ Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[
 FileDiff = {path, old_path: string | null, change: "added" | "modified" | "deleted",
             mode: string | null, old_mode: string | null, binary: bool,
             additions, deletions, patch: string | null /* unified diff */}
+```
+
+## Releases
+
+Paths under `/v1/code/repos/{owner}/{repo}`. A release (GitHub's) is a tag with a title and notes;
+its downloads are the archives of its tag (`/archive/{tag}.zip`, `.tar.gz`). Anyone who reads the
+repo reads published releases; its writers also read drafts, and make, change and delete releases
+(a bot never does: `403 bot_release`, as it pushes no tag). Deleting a release keeps its tag. A
+draft makes no tag: it remembers where (`target`) and makes it when it's published, so a draft
+announces nothing. MCP: `list_releases`, `create_release`.
+
+```
+GET    /releases?before=&limit= → Release[] newest first (made); drafts for writers only; `before` the
+       last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
+GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
+GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
+       draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
+       (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
+       (409 `tag_exists` for a `target` elsewhere). A tag this request made goes again when its
+       release isn't stored (another release of the tag won). 400 for a name git refuses (`git check-ref-format`, at most 200), a
+       title past 200 or notes past 125,000 characters; 409 `release_exists` for a tag with one
+PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers); publishing a draft dates
+       it (`published_at`) and makes its tag at its `target` when the tag still doesn't exist; making
+       one a draft again undates it. Read and written in one transaction: 404 for a release deleted
+       meanwhile
+DELETE /releases/{id} → 204 (writers): the release, never its tag
+
+Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
+           prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
+           changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
+           git: sha | null, target: string | null /* a draft's: where its tag is made when published */,
+           created_at, published_at: number | null /* null for a draft */}
 ```
 
 ## Writing and landing
@@ -745,15 +783,16 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
-      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; roll's own
+      (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
+      issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
       assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
-      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
-      the last row's `cursor` (the next page); `all=true` keeps done rows, `done=true` lists only them. A mention
+      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
+      the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
       given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
@@ -994,6 +1033,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
+            blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
             changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
@@ -1586,13 +1626,17 @@ GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[] 
 ## Events (SSE)
 
 `GET /v1/code/repos/{owner}/{repo}/events` sends the event types `landed`, `change`, `work`, `check`,
-`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot` and `bot_request`. Repo webhooks get the same events with the same data.
+`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot`, `bot_request` and `release`. Repo webhooks get the same events with the same data.
 A `bot` event is a bot's session in the repo moving: `{action: "session.opened" | "turn.queued" | "turn.started" | "turn.held" | "turn.finished" | "session.stopped" | "session.ended",
 bot: PublicBot, session: SessionSummary, turn: Turn | null}`; a `bot_request` event is one of its requests: `{action: "opened" | "answered" | "expired" | "withdrawn",
 bot: PublicBot, session: SessionSummary, request: BotRequest}`. Each is promised in the write that made the change and read once it committed, so it's the
 state that change made. A chat's words aren't in them: the turn's `message`, `reply`, `steers` and its report's `summary` and `left`
 are empty, and a request's `body` and answer `text` too. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
 A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
+A `release` event is `{action: "published" | "created" /* a draft saved */ | "edited" | "deleted", release: Release}` (Releases),
+promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
+(saved, edited, deleted) go to webhooks and automations and to its writers' streams, never to a
+reader's.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
@@ -1646,7 +1690,7 @@ GET    /v1/code/repos/{owner}/{repo}/leaks?history= → {head, files, found: [{k
 GET    /v1/code/repos/{owner}/{repo}/webhooks → Webhook[]                       writers (401 anonymous, 403 others)
 POST   /v1/code/repos/{owner}/{repo}/webhooks {url, events?, secret?, active?}
        → 201 {webhook: Webhook, ping: delivery id, secret? /* only when roll generated it: shown once */}
-       events: any of landed, change, review, thread, check, queue, work, preview, push, budget, masking, comment, or ["*"] (default
+       events: any of landed, change, review, thread, check, queue, work, preview, push, budget, masking, comment, release, or ["*"] (default
        ["landed"]); secret: 16-200 characters (default: generated, rlw_…); 400 bad url/events/secret, or
        no ROLL_SECRET_KEY on the server (also for PATCH); at most 20 per repo (422)
 GET    /v1/code/repos/{owner}/{repo}/webhooks/{id} → Webhook · PATCH {url?, events?, secret?, active?} → Webhook
@@ -1981,6 +2025,11 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        the command again with the same id": the sandbox keeps waking, and the same id is safe to send
        again. A sandbox being deleted (or failed) never wakes: machine_offline at once.
        `bot.start` (a bot's turn, Bots) is roll's own: this route answers it 403.
+       With `background: true`, a new `project.add` clone replies `created` after storing the
+       project. Its mirrored `clone_status` is {status: "cloning", progress: number | null}
+       (percent received), {status: "failed"} on failure, and absent once usable. Retry a
+       failure by adding the same path with a fresh command id. Without the flag, the
+       command waits for the checkout.
        Commands on a roll code repo (docs/code/agents.md, "Agents in roll code"): `project.add` with
        `clone: {owner, repo}` and `thread.publish` in a project that is a roll code repo carry a grant
        for that repo to the daemon. The repo is the machine's owner's, or another owner's the sender
@@ -2000,7 +2049,7 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        queue repo, the landing rules otherwise), and a blocked or conflicting land is still a 200.
 
 POST /v1/code/agents/{owner}/machines/{machine}/projects {id /* idempotency key */, repo: {name, description?,
-       visibility?, default_branch?}, path?, name?} → Reply (200, as for commands)
+       visibility?, default_branch?}, path?, name?, background?} → Reply (200, as for commands)
        Creates the repo (POST /v1/code/repos on the caller's behalf: its 403/422 pass through; a 409, the
        repo already existing, is a retry and goes on), lands a README as the first commit if the repo has
        no history, and clones it onto the machine as a project

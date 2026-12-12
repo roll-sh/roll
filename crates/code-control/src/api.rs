@@ -64,6 +64,32 @@ impl FromRequestParts<Arc<Code>> for Caller {
     }
 }
 
+/// How a request came, beside who it is ([`Caller`]): what a person decides for a bot or a goal
+/// takes their signed-in session (docs/code/bots.md §4.2, [`Code::person_decides`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// A person's signed-in session (rolld's gate signed it in, with no token of its own).
+    Session,
+    /// A scoped or OAuth grant (`rlt_`, `rlo_`): a person's own token too, or the operator's.
+    Grant,
+    /// A bearer token roll code reads itself (an owner's `rlc_`, an agent's or a bot's, an
+    /// automation's, a review app's, the operator's own), or none.
+    Bearer,
+}
+
+impl<St: Send + Sync> FromRequestParts<St> for Via {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &St) -> Result<Self, Self::Rejection> {
+        Ok(match roll_auth::Grant::on(&parts.extensions) {
+            Some(g) if g.kind == roll_auth::GrantKind::Session => Via::Session,
+            Some(_) => Via::Grant,
+            None if token(parts).is_none() && parts.extensions.get::<roll_auth::SignedIn>().is_some() => Via::Session,
+            None => Via::Bearer,
+        })
+    }
+}
+
 /// The JSON body, or a 400 that says what's wrong with it.
 pub(crate) struct Body(pub(crate) Value);
 
@@ -189,6 +215,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::inbox::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
+        .merge(crate::releases::routes())
+        .merge(crate::archive::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
         // The webhook route sets its own limit.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -1174,6 +1202,8 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
         Err(resp) => return Ok(*resp),
     };
     let repo_id = r.id.clone();
+    // A draft release is its writers' until it's published: a reader's stream never carries one.
+    let writer = code.check_write(&caller, &r).is_ok();
     let landed = futures::stream::unfold((code.store.subscribe(&r.id), code.clone()), |(mut rx, code)| async move {
         loop {
             match rx.recv().await {
@@ -1187,10 +1217,10 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
             }
         }
     });
-    let control = futures::stream::unfold((code.subscribe(), repo_id), |(mut rx, repo_id)| async move {
+    let control = futures::stream::unfold((code.subscribe(), repo_id), move |(mut rx, repo_id)| async move {
         loop {
             match rx.recv().await {
-                Ok(e) if e.repo_id == repo_id => return Some(((e.kind, e.data), (rx, repo_id))),
+                Ok(e) if e.repo_id == repo_id && (writer || !(e.kind == "release" && e.data["release"]["draft"] == true)) => return Some(((e.kind, e.data), (rx, repo_id))),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
             }

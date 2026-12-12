@@ -120,7 +120,7 @@ export function UsageMeter({ v, capped }: { v: Pick<MonthView, "usage" | "includ
 }
 
 /** Where this month's money went: by product, then each resource (machines first). */
-export function SpendBreakdown({ statement }: { statement: Statement | null }) {
+export function SpendBreakdown({ statement, names }: { statement: Statement | null; names: Map<string, string> }) {
   if (!statement) return null;
   const { products, resources } = spendBy(statement.lines);
   const top = products[0]?.amount ?? 0n;
@@ -153,7 +153,7 @@ export function SpendBreakdown({ statement }: { statement: Statement | null }) {
               {resources.map((r) => (
                 <tr key={r.key}>
                   <td className="py-2 pl-4 align-top">
-                    <span className="block font-mono text-[12px]">{r.resource}</span>
+                    <Resource id={r.resource} name={r.resource ? names.get(r.resource) : undefined} />
                     <span className="block text-[11px] text-subtle">{productLabel(r.product)}</span>
                     {/* A phone has no room for the What column: what it was goes under it. */}
                     <span className="block text-[11px] text-muted sm:hidden">{r.description}</span>
@@ -171,6 +171,17 @@ export function SpendBreakdown({ statement }: { statement: Statement | null }) {
 }
 
 /** What happens at the cap, in plain words: the same sentence wherever the cap shows. */
+/** A line's resource: its name, with its id under it, or the id alone when it has no name. */
+export function Resource({ id, name }: { id: string | null; name: string | undefined }) {
+  if (!name) return <span className="block font-mono text-[12px]">{id}</span>;
+  return (
+    <>
+      <span className="block text-[13px] font-medium">{name}</span>
+      <span className="block font-mono text-[11px] text-subtle">{id}</span>
+    </>
+  );
+}
+
 export function CapWords() {
   return (
     <p className="flex gap-2 text-[12px] leading-relaxed text-muted">
