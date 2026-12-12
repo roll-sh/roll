@@ -369,6 +369,41 @@ impl AcmeAccount {
         *slot = Some(account.clone());
         Ok(account)
     }
+
+    /// After a deployment-key rotation: the account key, made once and never written again (a
+    /// renewal seals only its certificate), sealed again with the current key so
+    /// `ROLL_SECRET_KEY_PREVIOUS` can go (docs/secrets.md, "Key rotation"). Only on a node that
+    /// seals with the rotation's new key ([`Sealer::rotating`]); `None` elsewhere. Every node may
+    /// run it: each writes the same account under the current key.
+    pub async fn reseal(&self) -> anyhow::Result<Option<Reseal>> {
+        if !self.sealer.rotating() {
+            return Ok(None);
+        }
+        let key = self.key();
+        let (resealed, unopened) = match self.objects.get(&key).await? {
+            None => (0, 0),
+            Some(sealed) => match self.sealer.reseal(&key, &sealed) {
+                crate::seal::Resealed::Current => (0, 0),
+                crate::seal::Resealed::Unopened => (0, 1),
+                crate::seal::Resealed::New(again) => {
+                    self.objects.put(&key, again.into()).await?;
+                    (1, 0)
+                }
+            },
+        };
+        Ok(Some(Reseal { key: self.sealer.key_id(), resealed, unopened }))
+    }
+}
+
+/// What a reseal of the ACME account key did ([`AcmeAccount::reseal`]), as the edge logs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reseal {
+    /// The current deployment key's id (a hash, never the key).
+    pub key: String,
+    /// Sealed again with it (0 or 1: one account per directory).
+    pub resealed: u64,
+    /// Opened by no key this node has (one dropped too soon).
+    pub unopened: u64,
 }
 
 /// An ACME client with one [`Solver`].
@@ -508,5 +543,47 @@ impl Issuer for Acme {
             let account = self.account.get().await?;
             order(&account, &self.solver, names, Timing { propagation: cfg.propagation, timeout: cfg.timeout }).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pg_storage::StorageConfig;
+
+    const OLD: &str = "fake-old-deployment-key-0123456789abcdef";
+    const NEW: &str = "fake-new-deployment-key-fedcba9876543210";
+
+    fn keys(current: &str, previous: Option<&str>) -> roll_keyring::DeploymentKeys {
+        let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+        roll_keyring::DeploymentKeys::new(z(current), previous.map(z), None).unwrap()
+    }
+
+    /// After a rotation, the ACME account key (never written again on its own) is sealed again
+    /// with the new key, so it opens once the previous key is gone; a node without the old key
+    /// says it doesn't open, and one not rotating does nothing.
+    #[tokio::test]
+    async fn a_rotation_reseals_the_account_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Objects::new(&StorageConfig::Local(dir.path().to_path_buf())).unwrap();
+        let cfg = AcmeConfig::new("https://acme.test/directory");
+        let before = AcmeAccount::new(cfg.clone(), objects.clone(), Sealer::with_keys(&keys(OLD, None)).unwrap());
+        let key = before.key();
+        objects.put(&key, before.sealer.seal(&key, b"{\"id\":\"acct\"}").into()).await.unwrap();
+        assert_eq!(before.reseal().await.unwrap(), None, "not rotating: nothing to do");
+
+        let after = AcmeAccount::new(cfg.clone(), objects.clone(), Sealer::with_keys(&keys(NEW, Some(OLD))).unwrap());
+        let r = after.reseal().await.unwrap().unwrap();
+        assert_eq!((r.resealed, r.unopened), (1, 0), "{r:?}");
+        assert_eq!(r.key, after.sealer.key_id());
+        let new_only = Sealer::with_keys(&keys(NEW, None)).unwrap();
+        let sealed = objects.get(&key).await.unwrap().unwrap();
+        assert_eq!(new_only.open(&key, &sealed).unwrap(), b"{\"id\":\"acct\"}", "opens without the previous key");
+        assert_eq!(after.reseal().await.unwrap().map(|r| (r.resealed, r.unopened)), Some((0, 0)), "a second pass has nothing to do");
+
+        let unrelated = "fake-other-deployment-key-00112233445566";
+        objects.put(&key, before.sealer.seal(&key, b"{}").into()).await.unwrap();
+        let lost = AcmeAccount::new(cfg, objects, Sealer::with_keys(&keys(NEW, Some(unrelated))).unwrap());
+        assert_eq!(lost.reseal().await.unwrap().map(|r| (r.resealed, r.unopened)), Some((0, 1)));
     }
 }
