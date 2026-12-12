@@ -7,7 +7,8 @@
 //! previews' own (`roll-previews/src/feedback.js`: what went wrong on the page and what the
 //! reviewer did go with a note), without what only previews' proxy serves (share links' guests,
 //! a reviewer's flags); the tagger is a copy of previews' `runtime.rs` `Tagger`. A team
-//! visitor's note carries a session replay where roll previews keeps them ([`recording`]).
+//! visitor's note carries a session replay where roll previews keeps them ([`recording`]), and
+//! a roll person's session is kept without a note where the project keeps sessions ([`session`]).
 
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -27,6 +28,9 @@ const MAX_NOTES: usize = 200;
 /// Where a team visitor's page sends its session replay with a note (roll previews'
 /// `RECORDING_PATH`).
 pub const RECORDING: &str = "/__roll/recording";
+/// Where a team visitor's page sends its session when something went wrong on it (roll
+/// previews' `SESSION_PATH`).
+pub const SESSION: &str = "/__roll/session";
 /// The biggest replay a page sends: roll previews' `recording::MAX` (rolld asserts they agree).
 pub const RECORDING_MAX: usize = 2 << 20;
 const TAG: &[u8] = b"<script src=\"/__roll/feedback.js\" defer></script>";
@@ -206,6 +210,37 @@ pub async fn recording(notes: Option<std::sync::Arc<dyn crate::integrations::Fee
     }
 }
 
+/// A team visitor's session (`POST /__roll/session?why=`), sent by their page when something
+/// went wrong on it or as a sample, handed to roll previews
+/// ([`crate::integrations::FeedbackNotes::keep_session`]) and answered as previews' own proxy
+/// answers it: `201 {"session": <id>}`, or `{}` where nothing is kept. `person`: the roll person
+/// apps let in by their session and their visit (anyone else: a 404, as for any other method, as
+/// on previews' proxy, where a link's visitor or a share link's guest keeps none); from the page's
+/// own origin only; previews asked whether it keeps one before a byte is read, then read in chunks
+/// up to [`RECORDING_MAX`], a 413 past it.
+pub async fn session(notes: Option<std::sync::Arc<dyn crate::integrations::FeedbackNotes>>, service: &str, env: &str, person: Option<(&str, &str)>, req: axum::extract::Request) -> Response {
+    let (Some(n), Some((user, visitor))) = (notes, person) else { return (StatusCode::NOT_FOUND, "sessions are kept for the team, and read in roll").into_response() };
+    if req.method() != axum::http::Method::POST {
+        return (StatusCode::NOT_FOUND, "sessions are kept for the team, and read in roll").into_response();
+    }
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+    let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if host.is_empty() || origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+        return (StatusCode::FORBIDDEN, "sessions come from the preview's own pages").into_response();
+    }
+    let why = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "why").map(|(_, v)| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned()).unwrap_or_default();
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    if n.session_days(service, env).await.is_none() {
+        return (headers, axum::Json(serde_json::json!({}))).into_response();
+    }
+    let Some(bytes) = read_capped(req.into_body(), RECORDING_MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a session is 2 MiB at most").into_response() };
+    match n.keep_session(service, env, user, visitor, &why, bytes).await {
+        Ok(Some(id)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "session": id }))).into_response(),
+        Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
+        Err((status, why)) => (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), axum::Json(serde_json::json!({ "error": why }))).into_response(),
+    }
+}
+
 /// A body read chunk by chunk, none once it's past `max` (or fails): nothing is sized from what
 /// the request says its length is, and nothing past `max` is kept.
 async fn read_capped(body: Body, max: usize) -> Option<Vec<u8>> {
@@ -224,12 +259,15 @@ async fn read_capped(body: Body, max: usize) -> Option<Vec<u8>> {
 /// The button's script, sending notes to `target` (the preview in roll's dashboard), or, for a
 /// share link's guest (`guest`), posting them from the page (they aren't told where roll is).
 /// `record`: the page keeps a session replay for a note (a team visitor's, where roll previews
-/// keeps recordings).
-pub fn script(target: &str, guest: bool, record: bool) -> Response {
+/// keeps recordings). `sessions`: the days a roll person's sessions are kept without a note
+/// (0: none are), which the page's toolbar says and its triggers act on.
+pub fn script(target: &str, guest: bool, record: bool, sessions: u32) -> Response {
     let target = if guest { "" } else { target };
     let recorder = if record && !guest { format!("({RECORDER}\n)") } else { "null".to_string() };
+    let sessions = if record && !guest { sessions } else { 0 };
     let js = SCRIPT
         .replace("__ROLL_RECORDER__", &recorder)
+        .replace("__ROLL_SESSIONS__", &sessions.to_string())
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_FLAGS__", "[]")

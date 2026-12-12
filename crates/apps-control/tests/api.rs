@@ -8237,6 +8237,79 @@ async fn a_team_visitors_note_carries_a_session_replay() {
     assert!(seen[0] != seen[1] && !seen.contains(&kept.0.lock()[0].1), "{seen:?}");
 }
 
+/// A roll person's session on a preview environment is kept without a note where roll previews
+/// keeps the project's sessions, as on previews' own proxy: their page is told the days, and
+/// `POST /__roll/session` goes to previews through the port with who they are, their visit and
+/// why, read up to 2 MiB. A link's visitor and anyone on an open preview keep none (a 404, and a
+/// page told 0), as on previews' proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_roll_persons_session_is_kept_through_previews_and_nobody_elses() {
+    use apps_control::integrations::{FeedbackNotes, Note};
+    let w = world_with(|c| c.web_url = Some("https://roll.test".into())).await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let link = "t".repeat(32);
+    let mut hosts = BTreeMap::new();
+    for (env, access) in [("pv-team", json!({"token": link, "signed_in": true})), ("pv-open", Value::Null)] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": access, "feedback": true}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+    }
+    // Ada signed in to roll there: her session of the environment.
+    let visit = "v".repeat(40);
+    w.apps.store.put_visit_session(&apps_control::public::token_hash(&visit), &id, "pv-team", "usr_ada", "ses_1", code_sql::now_ms() + 3_600_000).unwrap();
+    type Session = (String, String, String, String, usize);
+    struct Kept(Mutex<Vec<Session>>);
+    #[async_trait]
+    impl FeedbackNotes for Kept {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            true
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
+        async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
+            Some(3)
+        }
+        async fn keep_session(&self, _service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            self.0.lock().push((env.into(), user.into(), visitor.into(), why.into(), bytes.len()));
+            Ok(Some("pvs_1".into()))
+        }
+    }
+    let kept = Arc::new(Kept(Mutex::new(Vec::new())));
+    w.apps.set_feedback_notes(kept.clone());
+    let send = |env: &'static str, method: &'static str, path: &'static str, cookie: &str, body: Body| {
+        let h = &hosts[env];
+        let req = Request::builder().method(method).uri(path).header("host", h).header("origin", format!("http://{h}")).header("cookie", cookie).body(body).unwrap();
+        w.public.clone().oneshot(req)
+    };
+    let text = |r: axum::response::Response| async move { String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap() };
+    let days_said = |js: String| js.split("const SESSIONS = (typeof ").nth(1).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+    let ada = format!("roll_visit_pv-team={visit}");
+    let js = text(send("pv-team", "GET", "/__roll/feedback.js", &ada, Body::empty()).await.unwrap()).await;
+    assert_eq!(days_said(js).as_deref(), Some("3"), "her page says her sessions are kept, for how long");
+    let r = send("pv-team", "POST", "/__roll/session?why=error%2Crage", &ada, Body::from(r#"{"events":[]}"#)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(serde_json::from_str::<Value>(&text(r).await).unwrap(), json!({"session": "pvs_1"}));
+    assert_eq!(*kept.0.lock(), vec![("pv-team".to_string(), "usr_ada".to_string(), "person:usr_ada".to_string(), "error,rage".to_string(), 13)]);
+    assert_eq!(send("pv-team", "GET", "/__roll/session", &ada, Body::empty()).await.unwrap().status(), StatusCode::NOT_FOUND, "nothing of one goes out");
+    // Past 2 MiB, in chunks with no length said: refused, nothing handed on.
+    let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
+    assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &ada, Body::from_stream(chunks)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // The link's visitor (anyone it was passed to), and anyone on an open preview: none kept.
+    let linked = format!("roll_access_pv-team={link}");
+    assert_eq!(days_said(text(send("pv-team", "GET", "/__roll/feedback.js", &linked, Body::empty()).await.unwrap()).await).as_deref(), Some("0"));
+    assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &linked, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(send("pv-open", "POST", "/__roll/session?why=error", "", Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(kept.0.lock().len(), 1, "only hers");
+}
+
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,
 /// scaling in one at a time once fewer are wanted; streams by id, and only for a worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
