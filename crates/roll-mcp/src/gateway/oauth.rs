@@ -84,8 +84,8 @@ pub(super) fn scopes(s: &str) -> Option<String> {
 /// PKCE's S256 challenge for a verifier.
 pub(super) fn challenge(verifier: &str) -> String {
     use base64::Engine;
-    use sha2::Digest;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(verifier.as_bytes()))
 }
 
 /// A parameter of a `WWW-Authenticate` challenge (`resource_metadata="…"`).
@@ -403,7 +403,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap();
         let access = roll_access::Access::with_db(db, roll_access::Config::default(), roll_access::Resolvers::default()).unwrap();
-        let settings = super::super::Settings { allow_private: false, seal: None, secrets: None, locked: true, live_for: Duration::ZERO, api_url: "https://roll.test".into(), web_url: "https://roll.test".into(), stdio: None };
+        let settings = super::super::Settings { allow_private: false, seal: None, secrets: None, locked: true, live_for: Duration::ZERO, api_url: "https://roll.test".into(), web_url: "https://roll.test".into(), origins: Vec::new(), stdio: None };
         let g = Gateway::new(access, settings).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

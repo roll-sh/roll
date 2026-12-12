@@ -7,7 +7,7 @@
 //! refresh token only with a proof by that key. Clients that send no proof get bearer tokens as
 //! before: binding is offered, not required.
 
-use sha2::Digest as _;
+use roll_crypto::sha2::Digest as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -37,7 +37,7 @@ fn b64(bytes: &[u8]) -> String {
 
 /// `ath`: the access token's SHA-256, base64url.
 pub fn ath(token: &str) -> String {
-    b64(&sha2::Sha256::digest(token.as_bytes()))
+    b64(&roll_crypto::sha2::Sha256::digest(token.as_bytes()))
 }
 
 /// The one `DPoP` header of a request: none, or more than one, is no proof (RFC 9449 4.3).
@@ -61,7 +61,7 @@ fn same_uri(claimed: &str, expected: &str) -> bool {
 /// (`ath`; none at the token endpoint), at `now` (unix seconds). Why not, when it isn't valid.
 pub fn check(proof: &str, htm: &str, htu: &str, token: Option<&str>, now: i64) -> Result<Proof, &'static str> {
     use base64::Engine as _;
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+    use roll_crypto::jwt::{Algorithm, DecodingKey, Validation};
     if proof.len() > MAX_PROOF {
         return Err("the DPoP proof is too large");
     }
@@ -82,7 +82,7 @@ pub fn check(proof: &str, htm: &str, htu: &str, token: Option<&str>, now: i64) -
     if jwk.get("kty").and_then(|k| k.as_str()) == Some("RSA") && jwk.get("n").and_then(|n| n.as_str()).and_then(|n| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n).ok()).is_none_or(|n| n.len() < 256) {
         return Err("the DPoP proof's RSA key is under 2048 bits");
     }
-    let header = jsonwebtoken::decode_header(proof).map_err(|_| "the DPoP proof's header doesn't parse")?;
+    let header = roll_crypto::jwt::decode_header(proof).map_err(|_| "the DPoP proof's header doesn't parse")?;
     if !matches!(header.alg, Algorithm::ES256 | Algorithm::EdDSA | Algorithm::RS256) {
         return Err("the DPoP proof's alg isn't one roll takes (ES256, EdDSA, RS256)");
     }
@@ -92,7 +92,7 @@ pub fn check(proof: &str, htm: &str, htu: &str, token: Option<&str>, now: i64) -
     v.set_required_spec_claims::<&str>(&[]);
     v.validate_exp = false;
     v.validate_aud = false;
-    let claims = jsonwebtoken::decode::<serde_json::Value>(proof, &key, &v).map_err(|_| "the DPoP proof's signature doesn't check out with its jwk")?.claims;
+    let claims = roll_crypto::jwt::decode::<serde_json::Value>(proof, &key, &v).map_err(|_| "the DPoP proof's signature doesn't check out with its jwk")?.claims;
     let jti = claims["jti"].as_str().filter(|j| !j.is_empty() && j.len() <= 256).ok_or("the DPoP proof has no jti")?;
     if claims["htm"].as_str() != Some(htm) {
         return Err("the DPoP proof's htm isn't this request's method");
@@ -109,7 +109,7 @@ pub fn check(proof: &str, htm: &str, htu: &str, token: Option<&str>, now: i64) -
     {
         return Err("the DPoP proof's ath isn't this token's hash");
     }
-    let jkt = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256).map_err(|_| "the DPoP proof's jwk has no thumbprint")?;
+    let jkt = jwk.thumbprint(roll_crypto::jwt::jwk::ThumbprintHash::SHA256).map_err(|_| "the DPoP proof's jwk has no thumbprint")?;
     Ok(Proof { jkt, jti: jti.to_string(), iat })
 }
 
@@ -228,11 +228,11 @@ mod tests {
     /// computes it) for its own method and URL only.
     #[test]
     fn thumbprints_and_proofs() {
-        let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(serde_json::json!({
+        let jwk: roll_crypto::jwt::jwk::Jwk = serde_json::from_value(serde_json::json!({
             "kty": "RSA", "e": "AQAB", "alg": "RS256", "kid": "2011-04-29",
             "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
         })).unwrap();
-        assert_eq!(jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256).unwrap(), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
+        assert_eq!(jwk.thumbprint(roll_crypto::jwt::jwk::ThumbprintHash::SHA256).unwrap(), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
         let key = roll_auth::dpop::Key::generate().unwrap();
         let now = 1_800_000_000;
         let proof = key.proof_at("POST", "https://roll.example/v1/mcp", Some("rlo_x"), now, "j1");

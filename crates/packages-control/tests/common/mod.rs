@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use packages_control::fake::{FakeCredentials, FakeOwners};
 use packages_control::{Caller, Config, Packages, Perm, Subject};
 use serde_json::{Value, json};
-use sha2::Digest as _;
+use roll_crypto::sha2::Digest as _;
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -88,7 +88,7 @@ impl Answer {
 }
 
 pub fn digest(b: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(sha2::Sha256::digest(b)))
+    format!("sha256:{}", hex::encode(roll_crypto::sha2::Sha256::digest(b)))
 }
 
 pub fn basic(secret: &str) -> String {

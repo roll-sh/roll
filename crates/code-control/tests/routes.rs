@@ -695,6 +695,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/inbox".into()),
         ("GET", "/v1/code/me/changes".into()),
         ("GET", "/v1/code/me/work".into()),
+        ("GET", format!("{R}/archive/main.zip")),
         ("GET", "/v1/code/changes/chg_x/reactions".into()),
         ("PUT", "/v1/code/changes/chg_x/reactions/heart".into()),
         ("DELETE", "/v1/code/changes/chg_x/comments/cmt_x/reactions/heart".into()),
@@ -1327,7 +1328,7 @@ async fn agent_grants_follow_the_auth_matrix() {
     // An expired grant, and tokens that look like one.
     let priv_id = a.req("GET", "/v1/code/repos/acme/priv", None, Some(ADMIN)).await.1["id"].as_str().unwrap().to_string();
     let expired = "rlg_0000000000000000000000000000000000000000000000ff";
-    let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(expired.as_bytes()));
+    let hash = hex::encode(<roll_crypto::sha2::Sha256 as roll_crypto::sha2::Digest>::digest(expired.as_bytes()));
     code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None, None).unwrap();
     for t in [expired, "rlg_nope"] {
         assert_eq!(git_refs(a, "priv", "git-upload-pack", t).await, UNAUTHORIZED, "{t}");

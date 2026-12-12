@@ -398,7 +398,7 @@ pub struct RepoQueue {
 }
 
 const WORK_COLS: &str =
-    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance";
+    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of";
 
 fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
     Ok(WorkItem {
@@ -425,6 +425,10 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         outside: r.get::<_, i64>(14)? != 0,
         assignee: None,
         delegate: None,
+        author: None,
+        opened_by: r.get(19)?,
+        duplicate_of: r.get(20)?,
+        blocked: 0,
         assignee_id: r.get(15)?,
         delegate_id: r.get(16)?,
     })
@@ -508,6 +512,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "run_approved_head", "TEXT"),
     // Who opened a change, for the inbox's outcomes (#2469's next).
     ("changes", "opened_by", "TEXT"),
+    // Who opened an issue (its author), and the issue it was closed as a duplicate of (its number).
+    ("work_items", "opened_by", "TEXT"),
+    ("work_items", "duplicate_of", "INTEGER"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.
@@ -1670,7 +1677,20 @@ impl Db {
         let owner: Option<String> = self.sql.query_row("SELECT owner_id FROM repos WHERE id = ?", [w.repo_id.as_str()], |r| r.get(0)).optional()?;
         w.assignee = w.assignee_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.delegate = w.delegate_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
+        w.author = w.opened_by.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
+        // The issues it waits on that are still open: a list marks it blocked without reading each.
+        w.blocked = self.sql.query_row(
+            "SELECT COUNT(*) FROM work_blockers b JOIN work_items o ON o.id = b.blocked_by WHERE b.work_id = ? AND o.state NOT IN ('done', 'closed')",
+            [w.id.as_str()],
+            |r| r.get::<_, i64>(0),
+        )? as u32;
         Ok(w)
+    }
+
+    /// The person who opened an issue made through the API (a person's call), once.
+    pub fn set_work_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
+        self.sql.execute("UPDATE work_items SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
+        Ok(())
     }
 
     pub fn work(&self, id: &str) -> Result<Option<WorkItem>> {
@@ -1811,8 +1831,8 @@ impl Db {
     pub fn update_work(&self, w: &WorkItem) -> Result<()> {
         self.sql.execute(
             "UPDATE work_items SET title = ?, body = ?, labels = ?, priority = ?, state = ?, claimed_by = ?, lease_until = ?, \
-             github_url = ?, outside = ?, updated_at = ? WHERE id = ?",
-            params![w.title, w.body, json(&w.labels), w.priority, w.state.as_str(), w.claimed_by, w.lease_until, w.github_url, w.outside as i64, now(), w.id],
+             github_url = ?, outside = ?, duplicate_of = ?, updated_at = ? WHERE id = ?",
+            params![w.title, w.body, json(&w.labels), w.priority, w.state.as_str(), w.claimed_by, w.lease_until, w.github_url, w.outside as i64, w.duplicate_of, now(), w.id],
         )?;
         Ok(())
     }

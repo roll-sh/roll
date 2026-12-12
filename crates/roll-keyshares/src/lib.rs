@@ -27,7 +27,7 @@
 //! rather than taken from a crate: the workspace has no audited Shamir crate, and the maintained
 //! ones bring their own share encodings without set ids or checks.
 
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// What every share starts with.

@@ -33,7 +33,7 @@ use s3_proto::xml::escape;
 use s3_proto::{Code, S3Error};
 use s3_store::sts::{self as st, OidcProvider, Role, Session, SessionRole, WebIdentity};
 use s3_store::{AccessKey, Permission, Store};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const XMLNS: &str = "https://sts.amazonaws.com/doc/2011-06-15/";

@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 agent-proto.workspace = true
 zeroize.workspace = true
 # A runner's tree, packed to a file of its own and streamed (`ci_runners/api.rs`).
@@ -36,9 +37,11 @@ comrak.workspace = true
 croner.workspace = true
 diffy.workspace = true
 futures.workspace = true
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-hmac.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 # The gateway's public address: HTTP/1.1 to the gateway over a relay-forwarded stream.
@@ -59,7 +62,6 @@ reqwest = { workspace = true, features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

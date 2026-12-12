@@ -335,8 +335,8 @@ impl Opened {
             return asym::verify(self.kind, &self.open_bytes(v)?, o, input, &raw);
         }
         let key = self.open(v)?;
-        let public = ring::signature::KeyPair::public_key(&signer(&key)?).as_ref().to_vec();
-        Ok(ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(input, &raw).is_ok())
+        let public = roll_crypto::ring::signature::KeyPair::public_key(&signer(&key)?).as_ref().to_vec();
+        Ok(roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ED25519, public).verify(input, &raw).is_ok())
     }
 
     fn hmac_only(&self) -> Result<()> {
@@ -349,7 +349,7 @@ impl Opened {
     fn hmac(&self, input: &[u8]) -> Result<String> {
         self.hmac_only()?;
         let (v, key) = self.latest()?;
-        Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(ring::hmac::sign(&mac_key(&key), input).as_ref())))
+        Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(roll_crypto::ring::hmac::sign(&mac_key(&key), input).as_ref())))
     }
 
     fn hmac_verify(&self, input: &[u8], mac: &str) -> Result<bool> {
@@ -359,23 +359,23 @@ impl Opened {
             return Ok(false);
         }
         let key = self.open(v)?;
-        Ok(ring::hmac::verify(&mac_key(&key), input, &raw).is_ok())
+        Ok(roll_crypto::ring::hmac::verify(&mac_key(&key), input, &raw).is_ok())
     }
 }
 
 /// A use's own key, derived from a version's bytes.
 fn derive(key: &[u8; 32], label: &str) -> zeroize::Zeroizing<[u8; 32]> {
     let mut out = zeroize::Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<sha2::Sha256>::new(None, key).expand(label.as_bytes(), out.as_mut()).expect("32 bytes is a valid HKDF-SHA256 length");
+    roll_crypto::kdf::hkdf_sha256(None, key, label.as_bytes(), out.as_mut());
     out
 }
 
-fn signer(key: &[u8; 32]) -> Result<ring::signature::Ed25519KeyPair> {
-    ring::signature::Ed25519KeyPair::from_seed_unchecked(derive(key, "roll-transit:v1:ed25519").as_ref()).map_err(|_| Error::Internal("a signing key didn't derive".into()))
+fn signer(key: &[u8; 32]) -> Result<roll_crypto::ring::signature::Ed25519KeyPair> {
+    roll_crypto::ring::signature::Ed25519KeyPair::from_seed_unchecked(derive(key, "roll-transit:v1:ed25519").as_ref()).map_err(|_| Error::Internal("a signing key didn't derive".into()))
 }
 
-fn mac_key(key: &[u8; 32]) -> ring::hmac::Key {
-    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, derive(key, "roll-transit:v1:hmac-sha256").as_ref())
+fn mac_key(key: &[u8; 32]) -> roll_crypto::ring::hmac::Key {
+    roll_crypto::ring::hmac::Key::new(roll_crypto::ring::hmac::HMAC_SHA256, derive(key, "roll-transit:v1:hmac-sha256").as_ref())
 }
 
 /// One input to sign or HMAC (base64).
@@ -901,7 +901,7 @@ impl Secrets {
                     return Ok(PublicKey { version: *v, public_key, pem, jwk });
                 }
                 let k: &[u8; 32] = k.as_slice().try_into().map_err(|_| Error::Internal("a key version is damaged".into()))?;
-                let raw = ring::signature::KeyPair::public_key(&signer(k)?).as_ref().to_vec();
+                let raw = roll_crypto::ring::signature::KeyPair::public_key(&signer(k)?).as_ref().to_vec();
                 // SPKI for Ed25519 (RFC 8410): a fixed 12-byte header, then the key.
                 let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
                 der.extend_from_slice(&raw);

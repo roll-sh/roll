@@ -260,6 +260,9 @@ GET /tree/{rev}/{*path} → {rev, changeset, path,
                  last_change: null | {changeset, message, time}}]}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
+GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
+     streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
+     is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one
 GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
@@ -992,6 +995,9 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null,
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
+            author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
+            duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
+            blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
             changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
@@ -1002,7 +1008,9 @@ POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, pare
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
 GET   /v1/code/repos/{owner}/{repo}/work/{number} → WorkItem
-GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?} → WorkItem
+GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?,
+      duplicate_of?: number | null} → WorkItem    `duplicate_of`: another issue of the repo (closes this one unless `state` is given;
+      reopening drops it).
       assignee: a person's name who can read the repo, or null (400 otherwise). delegate: a bot (its id,
       handle or owner/handle; 400 `not_a_bot`), or null. Delegating asks the bot as the caller (Bots): in the
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody

@@ -30,7 +30,7 @@ use model::{Comment, Paged, PullRequest, Repository};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use url::Url;

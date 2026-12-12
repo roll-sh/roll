@@ -3,8 +3,8 @@
 //! five minutes old is a replay, whatever its signature.
 
 use crate::{MAX_SKEW_S, VerifyError};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::Sha256;
 
 fn mac(signing_secret: &str, timestamp: &str, body: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(signing_secret.as_bytes())

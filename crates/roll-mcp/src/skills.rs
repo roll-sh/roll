@@ -5,7 +5,7 @@
 //! decided by the gate. A connection gets the skills whose tools it has, as with prompts.
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 pub const EXT: &str = "io.modelcontextprotocol/skills";
 const PREFIX: &str = "skill://roll/";

@@ -152,7 +152,7 @@ const EXTRACTION_LIMITS: &[L] = &[L::TitleSize, L::BodySize, L::KeywordsSize, L:
 /// extraction rulesets and `exclude_tags` as configured, the preset and its `docs` selectors,
 /// `full_html_extraction_enabled`, the limits a page is cut to, and [`EXTRACTION_VERSION`].
 fn fingerprint(rulesets: &Value, exclude: &Value, docs: Option<&Value>, preset: Option<&str>, full_html: bool, limits: &Limits) -> String {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let cut: Vec<String> = EXTRACTION_LIMITS.iter().map(|l| limits.get(*l).to_string()).collect();
     let docs = docs.map_or_else(|| "null".to_string(), Value::to_json);

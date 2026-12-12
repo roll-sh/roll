@@ -50,6 +50,14 @@ struct Upstream {
 
 type Fake = Arc<Mutex<Upstream>>;
 
+/// A tool's answer as the model reads it: its first text block, which holds the upstream's text
+/// inside roll's boundary, each line of it its own.
+fn said(result: &Value) -> String {
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.starts_with("An MCP server roll fronts answered this, between <untrusted-data-"), "{result}");
+    text.to_string()
+}
+
 fn listed(changed: bool) -> Value {
     json!({ "tools": [
         { "name": "search", "description": "Search issues", "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }, "annotations": { "readOnlyHint": true } },
@@ -177,6 +185,7 @@ impl roll_mcp::gateway::stdio::Apps for TestApps {
                 Err(refused) => return *refused,
             };
             req.extensions_mut().insert(roll_auth::Operator);
+            req.extensions_mut().insert(apps_control::mcp_env::Gateway);
             api.oneshot(req).await.unwrap()
         })
     }
@@ -190,6 +199,10 @@ impl roll_mcp::gateway::stdio::Apps for TestApps {
     fn services(&self, project: String) -> roll_mcp::gateway::stdio::BoxFuture<Result<Vec<roll_mcp::gateway::stdio::AppService>, String>> {
         let apps = self.apps.clone();
         Box::pin(async move { apps.store.services(Some(&project)).map(|all| all.into_iter().map(for_mcp).collect()).map_err(|e| e.to_string()) })
+    }
+    fn live(&self, service: String, env: String) -> roll_mcp::gateway::stdio::BoxFuture<Result<Option<roll_mcp::gateway::stdio::Live>, String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move { apps.store.live_deployment(&service, &env).map(|l| l.map(|(id, key)| roll_mcp::gateway::stdio::Live { id, key })).map_err(|e| e.to_string()) })
     }
 }
 
@@ -275,7 +288,7 @@ impl Daemon {
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
         let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone(), access.clone()));
         let stdio = apps.clone().map(|a| a as Arc<dyn roll_mcp::gateway::stdio::Apps>);
-        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for, api_url: API.into(), web_url: WEB.into(), stdio };
+        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for, api_url: API.into(), web_url: WEB.into(), origins: Vec::new(), stdio };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let kept = access.clone();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
@@ -550,7 +563,7 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
     assert_eq!(d.http(&other, Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
 
     // Lockdown: what the upstream wrote is withheld, and the connection is told so.
-    assert!(d.tool(OPERATOR, "tracker__search").await["content"][0]["text"].as_str().unwrap().contains(INJECTION));
+    assert!(said(&d.tool(OPERATOR, "tracker__search").await).contains(INJECTION));
     let locked = d.rpc(OPERATOR, "/v1/mcp?lockdown=1", "tools/call", json!({ "name": "tracker__search", "arguments": {} })).await;
     assert!(!locked.to_string().contains(INJECTION), "{locked}");
     assert_eq!((locked["content"][0]["text"].as_str(), locked["structuredContent"]["result"].as_str()), (Some(roll_mcp::lockdown::WITHHELD_UPSTREAM), Some(roll_mcp::lockdown::WITHHELD_UPSTREAM)), "{locked}");
@@ -1251,7 +1264,7 @@ async fn a_hung_upstream_never_holds_up_a_call_to_another() {
     let started = std::time::Instant::now();
     let answer = d.tool(OPERATOR, "fine__search").await;
     let took = started.elapsed();
-    assert_eq!((answer["isError"].as_bool(), answer["content"][0]["text"].as_str()), (Some(false), Some("found")), "{answer}");
+    assert!(answer["isError"] == false && said(&answer).contains("\nfound\n"), "{answer}");
     assert!(took < std::time::Duration::from_secs(3), "a call to fine__search took {took:?} with another upstream hung");
 }
 
@@ -1457,7 +1470,7 @@ async fn idp_register(axum::extract::State(idp): axum::extract::State<FakeIdp>, 
 
 async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, body: String) -> axum::response::Response {
     use base64::Engine;
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
     let mut idp = idp.lock().unwrap();
     let refused = || (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "tok-refresh-never-echoed" }))).into_response();
@@ -1469,7 +1482,7 @@ async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, bod
     let account = match form.get("grant_type").map(String::as_str) {
         // A code is good once, for the redirect it was made for, with the verifier of its challenge.
         Some("authorization_code") => match idp.codes.remove(form.get("code").map_or("", String::as_str)) {
-            Some((account, challenge, redirect)) if form.get("redirect_uri") == Some(&redirect) && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(form.get("code_verifier").map_or("", String::as_str))) == challenge => account,
+            Some((account, challenge, redirect)) if form.get("redirect_uri") == Some(&redirect) && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(form.get("code_verifier").map_or("", String::as_str))) == challenge => account,
             _ => return refused(),
         },
         // A refresh token is good once: the next one replaces it.
@@ -1666,7 +1679,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
 
     // A call goes out with the token of the person it acts for.
     let found = d.tool(&alice, "work__search").await;
-    assert_eq!((found["isError"].as_bool(), found["content"][0]["text"].as_str()), (Some(false), Some("the issues of alice")), "{found}");
+    assert!(found["isError"] == false && said(&found).contains("\nthe issues of alice\n"), "{found}");
     let (s, as_root, _) = d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await;
     assert_eq!((s, as_root["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of root")), "{as_root}");
     // Without one, it's refused and nothing is sent: a person who hasn't connected, the
@@ -1681,7 +1694,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
 
     // The upstream stops taking her token: roll renews it and the call goes through as her.
     idp.lock().unwrap().valid.retain(|_, a| a != "alice");
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
     assert_eq!(idp.lock().unwrap().refreshes, 2);
     // Her authorization is withdrawn there: nothing renews it, and her connection waits for her.
     {
@@ -1696,7 +1709,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::OK, "nobody else's connection moved");
     // She connects again and it's hers again.
     assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
 
     // The operator sees who is connected, never a token, and drops one; a person ends their own.
     let (s, who) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/connections"), None).await;
@@ -1843,7 +1856,7 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
     assert_eq!((s, reviewed["tools"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{reviewed}");
     let alice = d.token_of("usr_alice").await;
     assert_eq!(d.names(&alice).await, ["work__create_issue", "work__search"]);
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
     let (s, as_her, _) = d.person("usr_alice", Method::POST, &call, Some(json!({}))).await;
     assert_eq!((s, as_her["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of alice")), "{as_her}");
     let hers = d.connection("usr_alice").await;
@@ -1871,13 +1884,13 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
     assert!(read["stats"]["ema_refusals"].as_u64() >= Some(1) && read["stats"]["last_ema_refusal"]["text"].as_str().unwrap().contains("access_denied"), "{}", read["stats"]);
     *org.refuse.lock().unwrap() = false;
     assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
     assert!(d.connection("usr_alice").await["via"].is_null(), "her own connection now");
 
     // Carol's enterprise sign-in ends (the provider's back-channel logout, roll accounts' hook):
     // her token through it goes, and she gets the Connect prompt.
     let carol = d.token_of("usr_carol").await;
-    assert_eq!(d.tool(&carol, "work__search").await["content"][0]["text"], "the issues of carol");
+    assert!(said(&d.tool(&carol, "work__search").await).contains("\nthe issues of carol\n"));
     org.signed_in.lock().unwrap().remove("usr_carol");
     d.gateway.enterprise_ended(Some("usr_carol"), None).await;
     assert!(d.connection("usr_carol").await.is_null());
@@ -1886,7 +1899,7 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
     // Turned off: every token it made goes; one a person connected for stays.
     assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "ema": null }))).await.0, StatusCode::OK);
     assert_eq!(d.person("usr_root", Method::POST, &call, Some(json!({}))).await.1["code"], "not_connected");
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"));
 
     let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
     let happened = |what: &str, user: &str, by: &str| log.as_array().unwrap().iter().any(|e| e["decision"] == what && e["resource"] == id.as_str() && e["args"]["user"] == user && e["args"]["by"] == by);
@@ -2037,6 +2050,21 @@ impl Daemon {
         (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
     }
 
+    /// The deployment live in a stdio upstream's service, once it's `want` (any, with `None`), or
+    /// what's live after about ten seconds.
+    async fn live_in(&self, service: &str, want: Option<&str>) -> Option<String> {
+        let mut live = None;
+        for _ in 0..1000 {
+            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
+            live = deps.as_array().into_iter().flatten().find(|x| x["status"] == "active").and_then(|x| x["id"].as_str()).map(str::to_string);
+            if live.is_some() && want.is_none_or(|w| live.as_deref() == Some(w)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        live
+    }
+
     /// Wait until a stdio upstream's service has a live deployment (its build done).
     async fn deployed(&self, service: &str, builds: usize) {
         for _ in 0..1000 {
@@ -2157,6 +2185,91 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
     let (_, list) = d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await;
     assert!(!list.to_string().contains(&service), "{list}");
     assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(UPSTREAM_KEY) || s.contains(&first)), "the credential and the bridge's token are never answered");
+}
+
+/// A stdio server's service changes only through the gateway (docs/mcp.md, "stdio servers"):
+/// roll apps refuses any other change to its `mcp` environment, the operator's too. A deployment
+/// live there that the gateway didn't make is sent nothing: the call is a 502, its tools are held,
+/// and the audit log says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_servers_service_changes_only_through_the_gateway() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let server = json!({ "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN" });
+    let (s, up, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server, "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    d.deployed(&service, 1).await;
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = format!("/v1/mcp/upstreams/{id}/tools/echo/call");
+    let echo = || d.person("usr_ada", Method::POST, &call, Some(json!({ "arguments": { "text": "hello" } })));
+    assert_eq!(echo().await.0, StatusCode::OK);
+
+    // Past the gateway, roll apps changes nothing there and reveals nothing, even for the operator.
+    let env = format!("/v1/apps/services/{service}/environments/mcp");
+    let (s, out) = d.apps_post(&format!("{env}/deploys"), json!({})).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap_or_default().contains("PATCH /v1/mcp/upstreams/{id}"), "{s}: {out}");
+    assert_eq!(d.apps(Method::GET, &format!("{env}/variables/values")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.apps(Method::GET, &format!("{env}/variables")).await.0, StatusCode::OK, "reads stay as they are");
+
+    // Changed through the gateway: deployed again, and once that's live, the one before it isn't the gateway's any more.
+    let first = d.live_in(&service, None).await.expect("its first deployment is live");
+    let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.5.0", "env": "TRACKER_TOKEN" } });
+    let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(newer)).await;
+    assert_eq!(s, StatusCode::OK, "{patched}");
+    let second = patched["stdio"]["deployed"]["id"].as_str().expect("the deployment the gateway made").to_string();
+    assert_eq!(d.live_in(&service, Some(&second)).await.as_deref(), Some(second.as_str()));
+    assert_eq!(echo().await.0, StatusCode::OK);
+
+    // The first put back past the gateway (as a hole in roll apps' rule would let anyone):
+    // nothing is sent to it, its tools are held, and it's audited.
+    let req = Request::builder().method(Method::POST).uri(format!("{env}/deploys/{first}/rollback")).header("content-type", "application/json").extension(roll_auth::Operator).extension(apps_control::mcp_env::Gateway).body(Body::from("{}")).unwrap();
+    let resp = d.apps.as_ref().unwrap().api.clone().oneshot(req).await.unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let rolled = resp.into_body().collect().await.unwrap().to_bytes();
+    let rolled: Value = serde_json::from_slice(&rolled).unwrap();
+    let back = rolled["id"].as_str().unwrap();
+    assert_eq!(d.live_in(&service, Some(back)).await.as_deref(), Some(back), "the rollback is live");
+    let fake = d.apps.as_ref().unwrap().fake.clone();
+    let sent = fake.mcp_bearers.lock().len();
+    let (s, out, _) = echo().await;
+    assert!(s == StatusCode::BAD_GATEWAY && out["error"].as_str().unwrap_or_default().contains("didn't make"), "{s}: {out}");
+    assert_eq!(fake.mcp_bearers.lock().len(), sent, "nothing was sent to it");
+    let (_, view, _) = d.person("usr_ada", Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert_eq!(view["tools"][0]["state"], "held", "{view}");
+    let audited = async |route: &str| {
+        for _ in 0..100 {
+            let log = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await.1;
+            if log.as_array().is_some_and(|l| l.iter().any(|e| e["route"] == route && e["resource"] == id.as_str())) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    assert!(audited("mcp.stdio.replaced").await, "the refusal is in the audit log");
+
+    // One registered before the gateway kept its deployment: deployed again from what it runs,
+    // never trusting what's live there (here, the one put back past it), and sent nothing until
+    // that's live.
+    let kept = d.access.upstream(&id).unwrap().unwrap();
+    let mut legacy = kept.stdio.clone().unwrap();
+    legacy.as_object_mut().unwrap().remove("deployed");
+    d.access.set_upstream_stdio(&id, &kept.url, &legacy).unwrap();
+    let (s, out, _) = echo().await;
+    assert!(s == StatusCode::BAD_GATEWAY && out["error"].as_str().unwrap_or_default().contains("redeploying"), "{s}: {out}");
+    assert_eq!(fake.mcp_bearers.lock().len(), sent, "nothing was sent to it");
+    let mut works = false;
+    for _ in 0..500 {
+        if echo().await.0 == StatusCode::OK {
+            works = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(works, "it works again once its new deployment is live");
+    assert!(audited("mcp.stdio.redeployed").await, "the redeploy is in the audit log");
 }
 
 /// What a stdio server can't be: the deployment's, a person's own sign-in, unpinned, a URL, or

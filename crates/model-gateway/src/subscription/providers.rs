@@ -1064,7 +1064,7 @@ pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut bod
 /// cascade): the same for a client's session on one account, a new one without a session.
 fn conversation_id(account: &str, session: Option<&str>) -> String {
     let Some(session) = session else { return oauth::random_uuid() };
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{account}\0{session}").as_bytes());
+    let digest = <roll_crypto::sha2::Sha256 as roll_crypto::sha2::Digest>::digest(format!("{account}\0{session}").as_bytes());
     oauth::uuid_of(digest[..16].try_into().unwrap_or_default())
 }
 

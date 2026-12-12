@@ -8,8 +8,8 @@
 //! environment's own key (kept in the store, made the first time a rule needs it), so any node
 //! checks them.
 
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use roll_crypto::hmac::{Hmac, Mac};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// Where a page posts its answer.
 pub const PATH: &str = "/__roll/challenge";

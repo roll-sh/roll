@@ -189,6 +189,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::inbox::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
+        .merge(crate::archive::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
         // The webhook route sets its own limit.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -1045,6 +1046,14 @@ async fn create_work(
 ) -> Result<(StatusCode, Json<WorkItem>)> {
     let r = code.writable(&caller, &owner, &repo)?;
     let w = if b.get("parent_id").is_some() || b.get("acceptance").is_some() { code.create_child(&caller, &r, &b)? } else { code.create_work(&r, &b)? };
+    // A person's issue names them (its author); a token without one leaves it unnamed.
+    let w = match crate::inbox::person(&code, &caller)? {
+        Some(me) => {
+            code.db.set_work_opened_by(&w.id, &me)?;
+            code.work_or_404(&w.id)?
+        }
+        None => w,
+    };
     Ok((StatusCode::CREATED, Json(w)))
 }
 

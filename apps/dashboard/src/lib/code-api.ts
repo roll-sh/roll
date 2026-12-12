@@ -1010,6 +1010,8 @@ export interface Change {
   state: ChangeState;
   base: string;
   head: string;
+  /** The git branch it was pushed as (GitHub's "from feature/x"); none for a change made through the API. */
+  branch?: string | null;
   revision: number;
   work_item: string | null;
   github_pr: number | null;
@@ -1850,6 +1852,12 @@ export interface WorkItem {
   assignee?: WorkPerson | null;
   /** The bot that does it, under the assignee; absent from an API without bots. */
   delegate?: WorkPerson | null;
+  /** The person who opened it (GitHub's "ana opened this issue"); null for an import or a bot's. */
+  author?: WorkPerson | null;
+  /** The issue (its number, same repo) it was closed as a duplicate of. */
+  duplicate_of?: number | null;
+  /** How many of the issues it waits on aren't done or closed (a list's "blocked" mark). */
+  blocked?: number;
   /** Change ids. */
   changes: string[];
   /** The same changes, named; absent from an API without bots. */
@@ -2252,7 +2260,7 @@ export function createCodeApi(
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
       call<WorkItem | null>("POST", `${rp(repo)}/work/claim`, { agent, ...opts }),
     workItem: (repo: string, number: number) => call<WorkItem>("GET", `${rp(repo)}/work/${number}`),
-    updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState }) => call<WorkItem>("PATCH", wk(id), patch),
+    updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
     /** Every issue this one waits on, done or not (readers). */
     blockers: (id: string) => call<{ blocked_by: WorkRef[] }>("GET", `${wk(id)}/blockers`),
     /** Writers: the whole list (issues of the same repo by id or number, at most 30; 400 `cycle`). */

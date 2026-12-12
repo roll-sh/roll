@@ -129,7 +129,7 @@ pub async fn github(State(a): State<Arc<Access>>, headers: HeaderMap, body: axum
     };
     let Ok(sig) = base64::engine::general_purpose::STANDARD.decode(sig) else { return refuse(StatusCode::UNAUTHORIZED, "the signature isn't base64") };
     let Some(key) = a.github_key(id).await else { return refuse(StatusCode::UNAUTHORIZED, "not one of GitHub's keys") };
-    let verifier = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, key);
+    let verifier = roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1, key);
     if verifier.verify(&body, &sig).is_err() {
         return refuse(StatusCode::UNAUTHORIZED, "the signature doesn't match");
     }

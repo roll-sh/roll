@@ -29,7 +29,7 @@ use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::{Error, Result, Secrets, Value, audit, names};
 use base64::Engine as _;
 use code_sql::{Db, OptionalExtension, params};
-use ed25519_dalek::{Signer, SigningKey};
+use roll_crypto::ed25519::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -123,7 +123,7 @@ pub(crate) fn admit_archived(public_key: &str, policy: &str, private_key: &str) 
     let key = SigningKey::from_bytes(&seed);
     let mut parts = public_key.split_whitespace();
     let named = (parts.next() == Some("ssh-ed25519")).then(|| parts.next()).flatten().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
-    if named.as_deref() != Some(ed25519_blob(&key.verifying_key().to_bytes()).as_slice()) {
+    if named.as_deref() != Some(ed25519_blob(&key.public()).as_slice()) {
         return Err(bad("its public key isn't its private key's"));
     }
     Ok(policy)
@@ -350,11 +350,11 @@ fn sign_cert(ca: &SigningKey, c: &Cert<'_>, serial: &[u8; 8]) -> (String, String
     }
     put_string(&mut body, &ext);
     put_string(&mut body, b""); // reserved
-    put_string(&mut body, &ed25519_blob(&ca.verifying_key().to_bytes()));
+    put_string(&mut body, &ed25519_blob(&ca.public()));
     let sig = ca.sign(&body);
     let mut sig_blob = Vec::new();
     put_string(&mut sig_blob, b"ssh-ed25519");
-    put_string(&mut sig_blob, &sig.to_bytes());
+    put_string(&mut sig_blob, &sig);
     put_string(&mut body, &sig_blob);
     (format!("{cert_type} {} {key_id}", b64(&body)), serial.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -490,7 +490,7 @@ pub struct HostCert {
 
 /// An unencrypted OpenSSH private key (PROTOCOL.key) for `key`.
 fn private_key(key: &SigningKey, comment: &str) -> zeroize::Zeroizing<String> {
-    let public = key.verifying_key().to_bytes();
+    let public = key.public();
     let mut check = [0u8; 4];
     getrandom::fill(&mut check).expect("system randomness");
     let mut private = zeroize::Zeroizing::new(Vec::new());
@@ -628,7 +628,7 @@ impl LinkProvider for Provider {
         let user = new_key();
         // The key id names the lease's label (what it's for), as sshd logs it.
         let key_id: String = label.chars().map(|c| if c.is_ascii_graphic() { c } else { '-' }).take(128).collect();
-        let cert = certificate(&ca, &user.verifying_key().to_bytes(), &key_id, &principals, &Critical::of(link)?.within(&name, &policy)?, after, before);
+        let cert = certificate(&ca, &user.public(), &key_id, &principals, &Critical::of(link)?.within(&name, &policy)?, after, before);
         let key = private_key(&user, &key_id);
         let parts = BTreeMap::from([("certificate".to_string(), Value::new(cert)), ("private_key".to_string(), Value::new(key.to_string()))]);
         Ok(Issued { expires_at: None, parts, handle: json!({ "principals": principals, "valid_before": before }) })
@@ -671,8 +671,8 @@ impl Secrets {
         let dek = self.project(project)?;
         let key = new_key();
         let id = names::new_id("sca", 16);
-        let public_key = format!("ssh-ed25519 {} roll-secrets:{}", b64(&ed25519_blob(&key.verifying_key().to_bytes())), n.name);
-        let sealed = dek.seal(&aad(project, &id), &Value::new(b64(&key.to_bytes())));
+        let public_key = format!("ssh-ed25519 {} roll-secrets:{}", b64(&ed25519_blob(&key.public())), n.name);
+        let sealed = dek.seal(&aad(project, &id), &Value::new(b64(key.to_bytes().as_ref())));
         let now = self.db.now_ms()?;
         let ca = SshCa { id: id.clone(), name: n.name, known_hosts: known_hosts(&public_key, &policy), public_key, policy, created_at: now, created_by: caller.made_by().to_string() };
         self.db.write(|c| {
