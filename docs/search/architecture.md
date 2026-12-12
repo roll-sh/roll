@@ -662,9 +662,9 @@ node can't open fails that read: the error names the cluster, but neither the va
 
 After the deployment key rotates (docs/secrets.md, "Key rotation"), the previous key
 (`ROLL_SECRET_KEY_PREVIOUS`) still opens what it sealed, and search seals all of it again with the
-new key, so the previous key can go (`search-control` `reseal.rs`). Only a node that seals with the
-new key does this: one where an older key opens and no next key is set. Search keeps sealed values
-in two places, and each gets a pass that fits it.
+new key (`search-control` `reseal.rs`). When the previous key can go is docs/secrets.md's to
+say. Only a node that seals with the new key does this: one where an older key opens and no next
+key is set. Search keeps sealed values in two places, and each gets a pass that fits it.
 
 - **The catalog.** Clusters' passwords, remotes' credentials, export targets' headers and alert
   rules' webhook secrets go through roll-keyring's shared sweep (`roll_keyring::reseal`). It takes
@@ -692,8 +692,10 @@ A value that no key opens is counted as `unopened` and left as it is, never an e
 pass. That includes an SMTP credential whose account was pointed at another server since it was
 set. `GET /v1/search` shows the operator
 `reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending}}`.
-`all` means that neither the catalog nor any cluster's state holds a value that only another key
-opens, and that every value opened. Deleted clusters kept for restoring aren't loaded, so they
+`all` means that a pass over the catalog and over every cluster's state finished, with every value
+opened, since this node started. During a rolling restart, nodes not yet restarted still seal with
+the old key. So a node forgets, as it starts, the clusters resealed before it started, and they
+are resealed again (woken again if asleep). roll-keyring's catalog pass resets the same way. Deleted clusters kept for restoring aren't loaded, so they
 count as `deleted_pending` until they're restored (and loaded) or purged. Snapshots and a
 cluster's older saved states (its point-in-time history) keep what they were taken with: a secret
 restored from before the rotation opens only while the previous key is set.

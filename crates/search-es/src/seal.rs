@@ -636,7 +636,7 @@ fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&st
 
 /// Seals again with the current key every value the cluster's state keeps that only an older key
 /// opens (docs/secrets.md, "Key rotation"), in one state update (on its owner: the node it's
-/// loaded on), so `ROLL_SECRET_KEY_PREVIOUS` can go. Nothing unless the node is rotating
+/// loaded on). Nothing unless the node is rotating
 /// ([`Sealer::rotating`]). The update goes over the state as it is then: a value written since the
 /// look before it is the current key's already. A value no key opens is counted, never an error.
 pub async fn reseal_cluster(cluster: &Cluster) -> EsResult<Resealed> {

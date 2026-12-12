@@ -1,8 +1,8 @@
 //! Resealing under a rotated deployment key (docs/secrets.md, "Key rotation";
 //! docs/search/architecture.md, "Key rotation"): every value roll search keeps sealed that opens
 //! only with a key other than the current one (the rotation's previous key, or a single node's
-//! former key file) is opened and sealed again with the current one, so
-//! `ROLL_SECRET_KEY_PREVIOUS` can go. Search keeps sealed values in two places, and each gets the
+//! former key file) is opened and sealed again with the current one (when
+//! `ROLL_SECRET_KEY_PREVIOUS` can go is docs/secrets.md's to say). Search keeps sealed values in two places, and each gets the
 //! pass that fits it:
 //!
 //! - **The catalog** (code-sql): clusters' passwords, remotes' credentials, export targets'
@@ -24,7 +24,10 @@
 //!   loaded or placed elsewhere is that node's to do.
 //!
 //! Only a node that seals with the rotation's new key reseals (`Sealer::rotating`: an older key
-//! opens, no next key is set). A value no key opens is counted as unopened, never an error that
+//! opens, no next key is set). During a rolling restart, nodes not yet restarted still seal with
+//! the old key, so a cluster resealed before then may hold their writes: every rotating node, as it
+//! starts, forgets the records made before it started ([`Store::forget_reseals_before`]), and the
+//! clusters are resealed again (roll-keyring's catalog pass resets the same way). A value no key opens is counted as unopened, never an error that
 //! stops a pass. Deleted clusters kept for restoring aren't loaded: they stay pending until
 //! they're restored (and loaded) or purged.
 
@@ -168,6 +171,12 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets the records under key `key` made before `before` (ms): a node starting now may
+    /// have sealed with an older key since.
+    pub(crate) fn forget_reseals_before(&self, key: &str, before: i64) -> anyhow::Result<usize> {
+        Ok(self.db().write(|x| x.execute("DELETE FROM search_reseal_clusters WHERE key = ?1 AND at < ?2", code_sql::params![key, before]))?)
+    }
+
     /// Under key `key`: live clusters no load has resealed, deleted ones kept for restoring that
     /// none had, and what the loads that did resealed and couldn't open.
     pub(crate) fn reseal_counts(&self, key: &str) -> anyhow::Result<(i64, i64, i64, i64)> {
@@ -185,8 +194,9 @@ impl Store {
 impl Control {
     /// The reseal under the current deployment key, as `GET /v1/search` shows the operator:
     /// `{key, resealed: "all" | count, unopened, finished_at, clusters: {pending, deleted_pending}}`.
-    /// `all` once neither the catalog nor any cluster's state (deleted ones kept for restoring
-    /// too) holds a value only another key opens, and every value opened.
+    /// `all` once a pass over the catalog and over every cluster's state (deleted ones kept for
+    /// restoring too) finished with every value opened, since this node started. Whether the
+    /// previous key can go is docs/secrets.md's ("Key rotation"), not this answer's alone.
     pub fn resealed(&self) -> anyhow::Result<Value> {
         let catalog = self.store.catalog_resealed()?;
         let rotating = self.cfg.sealer.as_ref().is_some_and(|s| s.rotating());
@@ -232,8 +242,16 @@ impl Control {
     pub(crate) fn start_reseal(&self) {
         use roll_keyring::Resealer as _;
         let Some(me) = self.me.get().cloned() else { return };
-        if !Keys::of(&self.store).rotating() && !self.cfg.sealer.as_ref().is_some_and(|s| s.rotating()) {
+        let clusters = self.cfg.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id());
+        if !Keys::of(&self.store).rotating() && clusters.is_none() {
             return;
+        }
+        if let Some(key) = clusters {
+            match self.store.forget_reseals_before(&key, crate::meter::now_ms()) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(clusters = n, "search clusters resealed before this node started are resealed again"),
+                Err(e) => tracing::warn!(error = %e, "forgetting search clusters' earlier reseals failed"),
+            }
         }
         tokio::spawn(async move {
             let mut after = String::new();
