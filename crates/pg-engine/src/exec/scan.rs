@@ -1034,6 +1034,12 @@ fn open_scan_as(
     above: Option<Rc<[bool]>>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
+    // (A partial index's implied conjuncts left out: the node owns that plan.)
+    let reduced = pred_reduced(s);
+    let (s, shared) = match &reduced {
+        Some(r) => (r, None),
+        None => (s, shared),
+    };
     let secondary = s.current_of.is_none() && s.index.as_ref().is_some_and(|(ix, _)| reads_entries(ix));
     let only = s.current_of.as_ref().map(|_| ranges[0].0.clone());
     let rev = s.reverse && s.index.is_some() && only.is_none();
@@ -3079,6 +3085,38 @@ pub static POINT_PICKS: crate::counter::Counter = crate::counter::Counter::new()
 /// Rows index-only scans made from index entries alone (`ScanNode::index_row`), for tests.
 #[doc(hidden)]
 pub static ROWS_FROM_INDEX_ENTRIES: crate::counter::Counter = crate::counter::Counter::new();
+
+/// Filter conjuncts a partial index's predicate implies that scans left out (`pred_reduced`), for
+/// tests.
+#[doc(hidden)]
+pub static PRED_IMPLIED_LEFT_OUT: crate::counter::Counter = crate::counter::Counter::new();
+
+/// `s` without the filter conjuncts its partial index's predicate implies (`ScanPlan::
+/// pred_implied`, found by planning for this index): PostgreSQL's plan leaves them out
+/// (create_indexscan_plan), so they're never evaluated, and an index-only scan's rows can come
+/// from its entries (`index_only_columns_of` reads the filter left). None: nothing to leave out,
+/// the plan's index not the one they were found for (a pass that chose again), or a target of an
+/// UPDATE, DELETE, row lock or WHERE CURRENT OF, whose quals are rechecked on the row's newest
+/// version. A conjunct a later pass rewrote matches none of them and is evaluated.
+fn pred_reduced(s: &ScanPlan) -> Option<ScanPlan> {
+    let (oid, implied) = &**s.pred_implied.as_ref()?;
+    let (ix, _) = s.index.as_ref()?;
+    if ix.oid != *oid || s.mark.is_some() || s.with_key || s.current_of.is_some() {
+        return None;
+    }
+    let all = conjuncts(s.filter.as_ref()?);
+    let mut keep: Vec<Expr> = all.iter().filter(|c| !implied.iter().any(|i| i.same_as(c))).map(|c| (*c).clone()).collect();
+    if keep.len() == all.len() {
+        return None;
+    }
+    PRED_IMPLIED_LEFT_OUT.fetch_add((all.len() - keep.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+    let filter = match keep.len() {
+        0 => None,
+        1 => keep.pop(),
+        _ => Some(Expr::And(keep)),
+    };
+    Some(ScanPlan { filter, ..s.clone() })
+}
 
 /// Index entries a dense fetch matched to rows of column blocks left unmade
 /// (`ScanNode::fetch_dense_cols`, storage format 5), for tests.
