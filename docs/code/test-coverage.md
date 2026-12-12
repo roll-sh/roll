@@ -2070,6 +2070,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | a bot's avatar says its state from the first paint, and under reduced motion holds each state's pose still (failed eyes shut and head down, on hold half shut) | `src/components/bots/bot-avatar.test.tsx` |
 | summoning a bot in a conversation: bots listed above people and put in from the keyboard; its question answered in one press by the person it asks | `src/components/bots/bots-conversation.test.tsx` |
 | a bot's profile at `/{owner}/@{handle}` resolves ahead of a repo of the same name | `src/router.test.tsx` ("gives a bot's profile its own page") |
+| a public issue's comments are in its served page and show at once, then the viewer's own read replaces them | `src/components/bots/use-conversation.test.tsx` |
 | Needs you: a request answered in one press or by its number key on the focused card, or in words alone; a failed answer keeps its card and says why (the provider's own approval, approved in one press while its home is offline, stays to answer again); the session's composer sends on Enter, which steers the bot at its next step | `src/components/bots/bots-app.test.tsx` |
 | Needs you follows the stream: an answered request leaves at once and a new one is read in, without waiting for the poll | `src/lib/bots-inbox.test.tsx` |
 | a request takes words alone, except where whose plan pays or the provider's approval must be chosen; an approval read as what it runs (its command) or changes (its files), and why | `src/lib/bot-state.test.ts` ("answering a request") |
