@@ -4,7 +4,7 @@ import { formatUsd, type Statement } from "@/lib/billing-api";
 import { csvName, monthName, nanos, productLabel, quantity, statementCsv } from "@/lib/billing-view";
 import { Collapse } from "../agents/animated-height";
 import { btn } from "../ui";
-import { Card } from "./billing-month";
+import { Card, Resource } from "./billing-month";
 import { Connecting } from "../ui";
 import { LoadFailed } from "../loading";
 
@@ -26,7 +26,7 @@ function download(s: Statement) {
  * resource, quantity, amount) and its totals exactly as the API sums them: amounts are read to the
  * cent here, and the CSV keeps every nano-dollar.
  */
-export function Statements({ statements, failed = 0, onRetry }: { statements: Statement[] | null; failed?: number; onRetry?: () => void }) {
+export function Statements({ statements, failed = 0, onRetry, names = new Map() }: { statements: Statement[] | null; failed?: number; onRetry?: () => void; names?: Map<string, string> }) {
   const [open, setOpen] = useState<string | null>(null);
   return (
     <Card id="statements" title="Statements" aside={statements?.length ? "past months" : undefined}>
@@ -64,7 +64,7 @@ export function Statements({ statements, failed = 0, onRetry }: { statements: St
                   </span>
                 </button>
                 <Collapse open={shown}>
-                  <StatementDetail s={s} />
+                  <StatementDetail s={s} names={names} />
                 </Collapse>
               </li>
             );
@@ -84,7 +84,7 @@ export function Statements({ statements, failed = 0, onRetry }: { statements: St
 }
 
 /** One month's lines and totals. */
-export function StatementDetail({ s }: { s: Statement }) {
+export function StatementDetail({ s, names = new Map() }: { s: Statement; names?: Map<string, string> }) {
   const applied = nanos(s.included_applied_usd);
   return (
     <div className="px-4 pb-4" data-statement={s.period}>
@@ -104,7 +104,7 @@ export function StatementDetail({ s }: { s: Statement }) {
                 <tr key={`${l.resource}-${i}`}>
                   <td className="px-3 py-1.5 text-muted">{productLabel(l.product)}</td>
                   <td className="px-3 py-1.5">
-                    <span className="block font-mono">{l.resource}</span>
+                    <Resource id={l.resource} name={names.get(l.resource)} />
                     <span className="block text-[11px] text-subtle">{l.description}</span>
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap text-muted tabular-nums">{quantity(l)}</td>
