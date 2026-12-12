@@ -1351,12 +1351,13 @@ async fn a_sandbox_on_roll_machines_sleeps_and_a_command_wakes_it() {
     let token = body["env"]["ROLL_AGENT_TOKEN"].as_str().unwrap().to_string();
 
     // Idle: asleep at the service (its memory checkpointed), not stopped.
-    let (d, _) = Daemon::connect(&w.url, &token).await;
+    let (mut d, _) = Daemon::connect(&w.url, &token).await;
     let asleep = w.until(&id, "asleep", |s| s["stopped_reason"] == "idle").await;
     assert_eq!((asleep["status"].as_str(), asleep["desired"].as_str()), (Some("stopped"), Some("asleep")), "{asleep}");
     let (mid, m) = fleet.lock().of(&id);
     assert_eq!(m["state"], "sleeping");
     assert!(fleet.lock().asked(&mid, "stop").is_empty(), "slept, not stopped");
+    assert_eq!(d.recv_or_close().await, Err(Some(1012)), "reconnect on wake");
     drop(d);
     w.wait_online(&machine, false).await;
 
@@ -1382,6 +1383,31 @@ async fn a_sandbox_on_roll_machines_sleeps_and_a_command_wakes_it() {
     assert_eq!(send.await.unwrap().0, StatusCode::OK);
     // The service never saw anything but its own API.
     assert!(fleet.lock().calls.iter().all(|(c, _)| c.contains("/v1/machines")));
+}
+
+/// The daemon's first hello brings a pending boot up to date without waiting for
+/// the periodic sweep. Only the fleet can confirm that the sandbox is running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_hello_refreshes_a_pending_boot() {
+    let w = world(|c| c.reconcile_every = Duration::from_secs(30)).await;
+    w.mock.lock().hold_creating = true;
+    let made = w.create(json!({ "name": "box" })).await;
+    let id = made["sandbox"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let token = loop {
+        {
+            let mut f = w.mock.lock();
+            if f.calls.iter().any(|(call, _)| call.starts_with("GET /v1/machines/m_")) {
+                let (mid, _) = f.of(id);
+                f.machines.get_mut(&mid).unwrap()["state"] = json!("running");
+                break f.creates[0]["env"]["ROLL_AGENT_TOKEN"].as_str().unwrap().to_string();
+            }
+        }
+        assert!(Instant::now() < deadline, "the fleet never received the create");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let (_daemon, _) = Daemon::connect(&w.url, &token).await;
+    w.until(id, "connected sandbox", status_is("running")).await;
 }
 
 /// A start that reads copied secrets again sends only those keys (`env_change`): the owner's own
@@ -1463,7 +1489,8 @@ async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
     let change = EnvChange { set: [("DATABASE_URL".to_string(), "postgres://x".to_string())].into(), unset: vec![] };
     assert!(b.start_with(&id, &spec, &change).await.unwrap());
     let actions: Vec<String> = fleet.lock().calls.iter().filter(|(c, _)| c.starts_with("POST /v1/machines/m_")).map(|(c, _)| c.rsplit('/').next().unwrap().to_string()).collect();
-    assert_eq!(actions, ["sleep", "stop", "start"]);
+    assert_eq!(actions, ["sleep", "start"]);
+    assert_eq!(fleet.lock().envs[&id]["DATABASE_URL"], "postgres://x");
     // A start that doesn't apply (it runs) is worth trying again, not a failure.
     assert!(matches!(b.start(&id).await, Err(BackendError::Transient(_))));
 
@@ -1654,6 +1681,28 @@ async fn an_orgs_sandbox_is_made_in_the_orgs_account() {
     assert_eq!(b.fleet.lock().creates[0]["account"], "org_acme");
     let (quotas, create) = (b.at("PUT /v1/accounts/org_acme/quotas").expect("its quotas"), b.at("POST /v1/machines").unwrap());
     assert!(quotas < create, "the account's quotas before its first machine");
+}
+
+/// At startup an agents lease can arrive before the workspace. A pending create
+/// waits for the namespace instead of provisioning in roll's account and moving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_create_waits_for_the_workspace() {
+    let w = world(|c| {
+        c.wait_for_namespaces = true;
+        c.reconcile_every = Duration::from_secs(30);
+    })
+    .await;
+    let made = w.create(json!({ "name": "box" })).await;
+    let id = made["sandbox"]["id"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(w.mock.lock().creates.is_empty());
+    let spaces = Arc::new(Spaces::default());
+    spaces.owners.lock().insert(w.a.code.owner_or_404("acme").unwrap().id, "org_acme".into());
+    w.a.code.set_sandbox_billing(spaces, None);
+    w.until(id, "running", status_is("running")).await;
+    let fleet = w.mock.lock();
+    assert_eq!(fleet.creates[0]["account"], "org_acme");
+    assert!(!fleet.calls.iter().any(|(call, _)| call.ends_with("/account")));
 }
 
 /// A reached spend cap answers the create 402 `spend_cap_reached`, naming the limit and the

@@ -247,7 +247,12 @@ a replay is still catching up. A frame the daemon can't read (a newer relay's fr
 command, or garbage) is skipped and the link stays up; a command among them gets an `invalid`
 reply. The relay does the same after `hello`: a daemon frame it can't read is skipped, a reply
 among them gives its waiters an `internal` error at once (not the timeout), and an entities batch
-keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s). A daemon that is stopping
+keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
+Before a fleet sleep the relay requests a reconnect (1012) so a checkpoint can capture the daemon
+between connections. In the sandbox image the daemon also samples wall time every 200 ms. After
+a gap of at least 3 s it redials immediately, even if the old socket still looks open and the
+guest's monotonic clock paused. This needs no extra network heartbeats.
+A daemon that is stopping
 (SIGTERM: a sandbox going to sleep, `docker stop`) sends the records its shutdown wrote, runs no new
 command (they stay waiting on the relay, which sends them again on the next link), and closes the
 link once the relay has acknowledged every record up to its newest `seq` (3 s at most). The relay's close codes say what to do:
@@ -1675,8 +1680,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     those being deleted or asked to be. Sleeping is the service's (`POST …/sleep`: a memory
     checkpoint that wakes in about 200 ms), and a start wakes it. A start with copied secrets read
     again sends only that change (`env_change`: `set` and `unset`, merged into what the machine was
-    made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
-    change reaches a fresh boot rather than a checkpoint that still holds the old values. While a
+    made with). The service discards a sleeping machine's checkpoint and boots with the new env
+    in response to that one request. While a
     machine's `desired` and `state` disagree (asked to run but still asleep, or the other way) it's
     on its way, and the reconciler waits. Errors: unreachable, 5xx (`no_capacity` too), 409
     `invalid_state` and the tenant's own 429 are retried; 400 `invalid_spec` and 401 aren't. A
@@ -1746,7 +1751,10 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   "Sandboxes").
 - **The reconciler** (one per owner, on the node holding `agents:<owner id>`; kicked by the
   owner's requests, started by taking the lease, on a single node by `Code::start_sandboxes`)
-  looks every 30 s: it creates what isn't created yet (retrying capacity errors, adopting a create
+  looks every 30 s. A create or command wake gets its own look under the same per-sandbox lock
+  so it can start while another machine is busy. The first hello during a boot or wake triggers
+  a fresh look. The relay publishes online immediately, and the backend confirms running for
+  metering. The reconciler creates what isn't created yet (retrying capacity errors, adopting a create
   whose answer was lost by roll's id, failing one the backend refuses or that takes over 15
   minutes), starts a sandbox that should run but stopped on its own, puts an idle one to sleep,
   records the backend's status into

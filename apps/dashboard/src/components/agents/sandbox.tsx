@@ -169,7 +169,8 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
   useEscapeLayer(confirm, () => setConfirm(false));
-  const status = info.status;
+  // The relay can publish hello before the fleet reports the boot.
+  const status = machine.online && (info.status === "creating" || info.status === "starting") ? "running" : info.status;
   const used = sb ? sandboxes?.usage.get(sb.id) : undefined;
   const moving = status === "creating" || status === "starting" || status === "deleting";
   const asleep = status === "stopped" && info.stopped_reason !== "owner";
@@ -231,7 +232,7 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
           )}
         </p>
       )}
-      {status === "creating" && !sb?.plan_limit && <p data-line className="text-[11.5px] text-subtle">Booting. It connects on its own in a minute or so, and isn't billed until it does.</p>}
+      {status === "creating" && !sb?.plan_limit && <p data-line className="text-[11.5px] text-subtle">Booting. It connects automatically and isn't billed until it does.</p>}
       {/* Up, but its daemon never said hello: the server bills nothing until it does. */}
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>

@@ -89,7 +89,7 @@ export function deriveGraph(data: AgentsData, opts: GraphOptions = {}): Graph {
   // A sandbox pulses while it boots or wakes.
   for (const m of machines) {
     const s = m.sandbox?.status;
-    add({ key: keyOf.machine(m.id), kind: "machine", id: m.id, machine: m.id, parent: null, busy: s === "creating" || s === "starting", relation: null });
+    add({ key: keyOf.machine(m.id), kind: "machine", id: m.id, machine: m.id, parent: null, busy: !m.online && (s === "creating" || s === "starting"), relation: null });
   }
 
   const projects = [...data.projects.values()].sort((a, b) => a.value.name.localeCompare(b.value.name) || a.value.id.localeCompare(b.value.id));

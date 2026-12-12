@@ -204,7 +204,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     // A plain http:// URL is the operator's own choice (local development): `roll` in the sandbox
     // takes it as given instead of refusing it.
     if api_url.starts_with("http://") {
-        full.insert("ROLL_INSECURE_HTTP".into(), "1".into());
+        full.insert("ROLL_INSECURE_HTTP".into(), "true".into());
     }
     full.insert("ROLL_API_URL".into(), api_url);
     full.insert("ROLL_AGENT_TOKEN".into(), token.clone());
@@ -242,7 +242,8 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     }
     code.publish_machine(&m);
     drop(order);
-    code.kick_sandboxes(&o.id);
+    tracing::info!(sandbox = %id, machine = %machine_id, tier = size.tier.as_str(), "sandbox create accepted");
+    code.kick_sandbox(&o.id, &id);
     if m.temporary.is_some() {
         code.start_machine_expiry();
     }
@@ -267,6 +268,9 @@ async fn want(code: &Code, owner_id: &str, id: &str, desired: Desired) -> Result
             Some(_) => {}
             None => return Err(Error::NotFound(format!("sandbox {id}"))),
         }
+    }
+    if desired == Desired::Running {
+        tracing::info!(sandbox = %id, "sandbox start accepted");
     }
     code.reconcile_now(owner_id, id).await
 }
