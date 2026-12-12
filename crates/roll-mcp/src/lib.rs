@@ -1635,7 +1635,8 @@ const LISTEN_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
 /// event type list changes) and says when the connection's tools change: an access request
 /// approved, a rule remembered, the token edited. The event types follow the tools (a feed is
 /// offered while its tool is), so they're told when they change with them (SEP-3415). The grant is looked up again every few seconds, never cached;
-/// once it stops working the stream ends. A connection with the operator's token never changes.
+/// once it stops working the stream ends. An upstream behind the gateway found unlike its review
+/// (a pin held, on any node: `Access::upstream_changes`) tells every listen, the operator's too.
 async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let asked = &msg["params"]["notifications"];
@@ -1660,7 +1661,7 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         Principal::Operator => None,
     };
     // A few open at once per token: each looks at its grant every few seconds.
-    let held = match ListenSlot::take(grant.as_deref().unwrap_or("operator"), LISTENS_PER_TOKEN) {
+    let slot = match ListenSlot::take(grant.as_deref().unwrap_or("operator"), LISTENS_PER_TOKEN) {
         Some(h) => h,
         None => return Json(rpc_error(id, -32000, format!("at most {LISTENS_PER_TOKEN} subscriptions open at once per token on this node: close one first"))).into_response(),
     };
@@ -1684,10 +1685,17 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         let types: Vec<String> = if event_types { events::list(&now)["events"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_string)).collect() } else { Vec::new() };
         Some((tool_names(&now), types))
     };
+    // How many times an upstream was found unlike its review, as it last looked.
+    let held_count = |access: Option<Arc<roll_access::Access>>| async move {
+        let a = access?;
+        tokio::task::spawn_blocking(move || a.upstream_changes().ok()).await.ok().flatten()
+    };
     struct State {
         ctx: Arc<Ctx>,
         /// The tools and event types it was offered when it last looked.
         last: Option<(Vec<String>, Vec<String>)>,
+        /// The upstreams' changes when it last looked ([`roll_access::Access::upstream_changes`]).
+        held: Option<i64>,
         queue: Vec<Value>,
         done: bool,
         /// Held while the stream lives: dropped with it, whoever ends it.
@@ -1698,7 +1706,7 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         Some(g) => now(ctx.clone(), g.clone(), access.clone()).await,
         None => Some((Vec::new(), Vec::new())),
     };
-    let start = State { ctx, last, queue: vec![ack], done: false, _slot: held };
+    let start = State { ctx, last, held: held_count(access.clone()).await, queue: vec![ack], done: false, _slot: slot };
     let stream = futures::stream::unfold(start, move |mut s| {
         let (id, grant, access) = (id.clone(), grant.clone(), access.clone());
         async move {
@@ -1722,7 +1730,12 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
                     Some(_) if over => {}
                     Some(names) => {
                         let meta = json!({ "io.modelcontextprotocol/subscriptionId": id });
-                        if s.last.as_ref().is_some_and(|l| l.0 != names.0) {
+                        let held = held_count(access.clone()).await;
+                        let upstream_held = held.is_some() && s.held.is_some() && held != s.held;
+                        if held.is_some() {
+                            s.held = held;
+                        }
+                        if upstream_held || s.last.as_ref().is_some_and(|l| l.0 != names.0) {
                             if tools {
                                 s.queue.push(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": { "_meta": meta } }));
                             }

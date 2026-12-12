@@ -327,7 +327,8 @@ A 2026-07-28 client can ask what happened instead of being asked (MCP Events, SE
 agent hears roll's alerts on `access.alert` (`GET /v1/access/alerts`, tied to `access_activity`; a
 person's own connections hear those about their own tokens): a failing tool (`tool_failing`), a decoy token used
 (`decoy_used`, once an hour per decoy), and a leaked token or another product's secret revoked
-(`token_revoked`, `secret_revoked`, with where it was found and never the secret), a token doing
+(`token_revoked`, `secret_revoked`, with where it was found and never the secret), an upstream
+behind the gateway found unlike its review (`upstream_changed`: [When a pin is held](#when-a-pin-is-held)), a token doing
 something unusual for it (`unusual`: its first use in 30 days of a product, an action or an upstream
 tool, or a spike against its own month, once a day per grant and kind; docs/permissions.md,
 "Unusual behaviour"), and the checkup's new findings (`checkup_finding`: one node an hour compares the operator's checkup with
@@ -1175,8 +1176,8 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
   [holds it at](#curating)), so a client's read-only mode and roll's gate agree.
 - What the upstream lists now is read again at most every 30 seconds (an upstream that didn't
   answer, every 10). A tool is listed and callable only while it hashes to its pin. One that
-  changed, is new, or is gone is held: not listed, and a call answers 409. An upstream that can't be
-  read offers nothing.
+  changed, is new, or is gone is held: not listed, and a call answers 409, and someone is told
+  ([When a pin is held](#when-a-pin-is-held)). An upstream that can't be read offers nothing.
 - A call reads its own upstream alone. `tools/call`, `prompts/get`, `resources/read` and
   `completion/complete` naming `X__…` (or `roll://upstream/X/…`) read upstream X's row, its pins
   and what it lists in the caller's lane, never another upstream's. One that hangs holds up calls
@@ -1196,6 +1197,51 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
 - The operator reviews again to offer it (`GET` shows what's pinned and what it is now).
 - At most 256 tools are pinned per upstream, each definition at most 64 KiB, with names of
   letters, digits, `_`, `-` and `.` (up to 94 characters). What isn't is listed as `unpinned` with why.
+
+### When a pin is held
+
+A rug pull that only drops a tool out of lists goes unnoticed. So when a node reads an upstream again
+and finds a pinned tool, prompt or resource changed or gone, or something new, it tells (in
+`roll-mcp`'s gateway, `Gateway::tell_held`, and roll-access's `Access::upstream_held`):
+
+- **One `upstream_changed` alert** per item and what it is now (`GET /v1/access/alerts`, MCP Events'
+  `access.alert`): `{upstream, server, project, items: [{kind, name, change, findings}], count}`,
+  `change` being `changed`, `gone` or `new`, and `findings` the [scan](#scanned-before-pinning)'s
+  finding kinds of a tool as it's listed now. It goes on the feed of each admin and owner of the
+  upstream's project (the operator's feed has every alert), or on the operator's alone for the
+  deployment's upstreams and a project with none. Each item is claimed in the store by the upstream,
+  its kind and name, the pinned hash and the hash it lists now, so no node tells the same change
+  twice, however often it's read; a change back to an earlier definition is a new change. A review
+  that pins it ends the hold; the claims go with the upstream.
+- **One audit row** `mcp.upstream.held` (source `gateway`, the upstream as its resource, decision
+  `held`): `{upstream, items, count}` as above.
+- **`notifications/tools/list_changed`** (and prompts', when it was asked for) on every open
+  `subscriptions/listen`, the operator's too: the count of what was told is in the store, and each
+  listen compares it every few seconds, on any node.
+
+Only what's listed is read: an upstream nobody lists or calls isn't read, and tells nothing until
+it is. An `oauth` upstream is read in each person's own lane, and the claims make that one alert.
+
+A review also reads other upstreams' pins for its own names (`Gateway::rescan`): where an agent may
+be offered both (the same rule as [shadowing](#scanned-before-pinning): a project's own, and the
+deployment's `oauth` ones; for one of the deployment's, every upstream), a pinned tool whose
+definition names one of its tools (`<upstream>__<tool>` or how it's listed) is alerted as
+`upstream_changed` with `change: "shadowing"` and `by: {upstream, server}`, once per tool and
+findings. Registering one names nothing until its first review, so that's when it runs.
+
+What was decided, and why (2026-12-10):
+
+1. **Names and finding kinds, never spans.** An alert and an audit row are read by people and agents
+   outside a review: they say what to look at, never repeat the upstream's text.
+2. **Once per item and hash.** An upstream that flips a definition on every list must not flood
+   anyone; a new definition is a new thing to look at.
+3. **Shadowing on a rescan alerts and never holds.** The tool was reviewed and nothing in it
+   changed; a well-chosen name registered elsewhere must not knock another project's tools offline.
+   Its next review shows the finding, as every review does.
+
+Its tests: `a_changed_tool_is_alerted_once_audited_and_told_to_listens` and
+`a_review_alerts_other_upstreams_pins_that_name_its_tools_and_holds_none` in
+`crates/roll-mcp/tests/gateway.rs`.
 
 ### Scanned before pinning
 
