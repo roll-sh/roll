@@ -230,8 +230,7 @@ impl Engine {
         }
         // Its processes carry a marker of their own, by which [`Engine::sweep`] finds them in
         // the container; the id callers get carries it too.
-        let mut marker = [0u8; 16];
-        getrandom::fill(&mut marker).map_err(|e| anyhow::anyhow!("system randomness: {e}"))?;
+        let marker: [u8; 16] = roll_crypto::random_array();
         let marker = hex::encode(marker);
         let session = format!("{SESSION_VAR}={marker}");
         let env: Vec<&str> = env.iter().copied().chain([session.as_str()]).collect();
