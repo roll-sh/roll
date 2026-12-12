@@ -4347,7 +4347,10 @@ TLS certificates for services (mTLS between them), with no CA to run.
     cross-signed certificates), and a restore checks each as a renewal made it (its root of the
     same name on that key, each cross-signature by the next key) before it takes it, so restored
     leaves keep CRL and OCSP answers signed by the key that issued them. A data key rotation
-    re-encrypts the older key with the rest.
+    re-encrypts the older key with the rest. An older key that doesn't open (a damaged row) is left
+    out, said in the log with the CA and its generation: the CA still signs with its current key,
+    and only that key's leaves go without answers. Their CRL is a 503 naming the key, never one
+    signed by another key, which a client would refuse.
   - **If you pinned the old root** (a trust store, a mesh's CA bundle, a mobile app's pin):
     1. Renew with `--rekey` well before the old root ends.
     2. Add the new certificate (`roll secrets cas cert NAME`, or the answer) to every trust store
