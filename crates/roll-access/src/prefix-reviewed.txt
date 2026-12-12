@@ -341,6 +341,12 @@ GET /v1/code/work/{id}/comments
 POST /v1/code/work/{id}/comments
 DELETE /v1/code/work/{id}/comments/{cid}
 PATCH /v1/code/work/{id}/comments/{cid}
+GET /v1/code/changes/{id}/mute
+PUT /v1/code/changes/{id}/mute
+DELETE /v1/code/changes/{id}/mute
+GET /v1/code/work/{id}/mute
+PUT /v1/code/work/{id}/mute
+DELETE /v1/code/work/{id}/mute
 GET /v1/code/changes/{id}/reactions
 PUT /v1/code/changes/{id}/reactions/{emoji}
 DELETE /v1/code/changes/{id}/reactions/{emoji}
