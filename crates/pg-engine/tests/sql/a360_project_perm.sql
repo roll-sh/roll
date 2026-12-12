@@ -23,6 +23,25 @@ FROM a360_pp ORDER BY id LIMIT 10;
 SELECT count(*), md5(string_agg(v || ':' || rk || ':' || id || ':' || s || ':' || k, ',' ORDER BY id))
 FROM (SELECT v, rank() OVER (PARTITION BY w ORDER BY k, id) rk, id, sum(id) OVER (PARTITION BY w ORDER BY k, id) s, k FROM a360_pp) t;
 
+-- a narrow table (a window's row of 5 values: under three times a 2- or 3-column output, so these move in place;
+-- a360_pp's rows of 13 are too wide for its 3-column outputs): every order of id, r, k, and in memory and on tape
+CREATE TABLE a360_pq (id int, k int, t text, f float8) WITH (autovacuum_enabled = off);
+INSERT INTO a360_pq SELECT i, i % 40, 'v' || i, i / 3.0 FROM generate_series(1, 4000) i;
+ANALYZE a360_pq;
+SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) r, k FROM a360_pq ORDER BY r, id LIMIT 6;
+SELECT count(*), md5(string_agg(id || ':' || r || ':' || k, ',' ORDER BY r, id))
+FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) r, k FROM a360_pq ORDER BY r, id OFFSET 0) s;
+SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) r FROM a360_pq ORDER BY r, id LIMIT 6;
+SELECT r, k, id FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) r FROM a360_pq) s ORDER BY r, id LIMIT 6;
+SELECT row_number() OVER (PARTITION BY k ORDER BY id) r, id FROM a360_pq ORDER BY r, id LIMIT 6;
+SELECT t, id, row_number() OVER (PARTITION BY k ORDER BY f DESC) r FROM a360_pq ORDER BY r, id LIMIT 6;
+SET work_mem = '64kB';
+SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) r, k FROM a360_pq ORDER BY r, id OFFSET 3990;
+SELECT count(*), md5(string_agg(r || ':' || k || ':' || id, ',' ORDER BY r, id))
+FROM (SELECT row_number() OVER (PARTITION BY k ORDER BY id) r, k, id FROM a360_pq ORDER BY r, id OFFSET 0) s;
+RESET work_mem;
+DROP TABLE a360_pq;
+
 -- fallbacks: a column read twice, a computed output, a row much wider than the output
 SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) r, id AS id2, k FROM a360_pp ORDER BY r, id LIMIT 5;
 SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) + 1 r1, k FROM a360_pp ORDER BY r1, id LIMIT 5;
