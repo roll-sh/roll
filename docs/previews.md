@@ -3917,6 +3917,39 @@ service's: "Notes on every preview", below).
     roll's copies of the data, its masks, its other engines and its `replay_login` aren't in it
     (it runs against whatever `BASE_URL` serves). A flow's sign-in whose service roll can't tell is
     the first (its preview gone) is left out.
+  - **Made from a Playwright test** (Meticulous's and Chromatic's interaction tests, the other way):
+    the previews settings' "Import a Playwright test" takes a `.spec.ts`, picked or pasted, and
+    reads it in the browser (`lib/flow-playwright-import.ts`; nothing of it is run). Each `test(…)`
+    is a flow, named after its title: its first `page.goto` is the flow's page (a path; a full
+    URL's path, its query dropped and said), then, in order:
+    - `locator(S).click()`, `.fill(V)` and `.press(K)` (Enter, Escape or Tab), with `.first()` or
+      without, and `page.click`, `page.fill` and `page.press`; `getByTestId(T)` is
+      `[data-testid="T"]`;
+    - `page.keyboard.press(K)`: on the element the step before acted on (said);
+    - `page.waitForTimeout(ms)` up to 5 s, and the export's `scrollTo`;
+    - `expect(locator).toBeVisible()`, `toBeHidden()`, `not.toBeVisible()` and the export's
+      `toHaveCount(0)` as `present` and `absent`; `toContainText`, `toHaveText` and
+      `expect(page.getByText(T)).toBeVisible()` as `text` (on an element other than the body,
+      looked for on the whole page, said); `expect(page).toHaveURL(path)` and the export's
+      `expect.poll` as `path`;
+    - `toHaveScreenshot()` as a checkpoint (an element's, the page's, said).
+
+    A selector is kept only in the recorder's grammar ("Stable selectors"), a typed value only as a
+    string or `process.env.X`, and everything else is listed as not imported, line by line, with
+    why: a `getByRole`, a CSS class, `selectOption` (a flow has no step that chooses an option), a
+    second `goto`, a pattern, a `beforeEach` (roll signs a service in with `github.logins`). Nothing
+    is guessed. A spec ends at a checkpoint: one is added after its last step where it doesn't, and
+    only its first 5 checkpoints and 30 steps are kept, said. A spec the export wrote reads back to
+    the same steps (its typed values aside: the export never wrote them). The person sees what was
+    understood and what wasn't, picks the service it runs on, and gives its typed values: the
+    literal the test typed, or `$X` for `process.env.X`, typed at each run from the preview's own
+    environment as a sign-in's `$NAME` is (a preview without it stops the flow there, saying so;
+    one left empty is given later in the flow's editor). Then `POST …/flows` with its steps: roll
+    checks them as it does an edit's (`flows::check_steps`), a given value is sealed and masked as
+    an edited one is (a `$NAME`, being no value, stays as written and what it reads is masked at
+    each run), and an edit is held to the test's steps as a recorded flow's is to its recording's.
+    It runs on that service of the repo whose previews have it (`repo` names which, where several
+    do), as a recorded flow does where it was recorded.
   - **Where it runs.** In a browser run of its own beside the first service's screenshot run
     (`shot.js`, its checks' world, its budgets), on a copy of the preview's data run by the
     service its recording came from again (below), against each new head of every preview of the
@@ -4895,10 +4928,10 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}], engine_recent?: [{engine, recent?, recent_changes?}], version?, needs_sign_in?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's, and `engine_recent` each other engine's history, all of the flow's `version` ("A flow that flakes on main, set aside per engine"). `last_run.needs_sign_in`: it failed at a page that asked to sign in, on a run that wasn't signed in ("Signed in on every service"). Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?, spec?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}], engine_recent?: [{engine, recent?, recent_changes?}], version?, needs_sign_in?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.spec`: made from that Playwright test, `from.preview` then one of its service's previews. `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's, and `engine_recent` each other engine's history, all of the flow's `version` ("A flow that flakes on main, set aside per engine"). `last_run.needs_sign_in`: it failed at a page that asked to sign in, on a run that wasn't signed in ("Signed in on every service"). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
-| `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
-| `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
+| `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews); or `{name, service, page, steps, given?, repo?, spec?}` ("Made from a Playwright test") | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30), or made from `steps` (`said` empty): every typed step's value `null`, its values in `given` by the step's number (1 on; a value, sealed, or `$NAME`, the preview's variable at each run), the steps checked as an edit's are (roll's grammar, the recorder's selectors, 30 at most, 1 to 5 checkpoints, no assertion after the last), `page` a path from `/`, `service` one of the project's trusted previews' (`repo` names which repo's, where several have it; the flow runs only on that repo's previews), `spec` the test file's name. 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, a name outside `a-z 0-9 -`, steps or a page roll doesn't replay, a value in `steps` or a `given` that isn't a typed step's, and a service no preview of the project (or of `repo`) has, or several repos do; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched or a test they read in the dashboard |
+| `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording (or its Playwright test) gave (a typed value may be `$NAME`, the preview's variable at each run; steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
 | `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call). A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
 | `DELETE /v1/previews/projects/{project}/bypass` | | 204 |
@@ -6387,7 +6420,8 @@ Then flows picked by what a change's code reaches: main's Chromium replays keep 
 flow's scripts' source maps name, and which of their lines hold code of functions that ran, and a
 change's push keeps a run none of whose flows' code it touches, where every file it touches is one
 only the browser runs (`github.browser_paths`) and one roll can see, a single-run service's too
-when the push changes only functions its flows never ran. And sessions: a search reaches what their console said (its masked words, in the sealed summary
+when the push changes only functions its flows never ran. Then flows made from Playwright tests: the dashboard reads a spec into a flow's
+steps, listing what it can't import, and `POST …/flows` checks them as an edit's. And sessions: a search reaches what their console said (its masked words, in the sealed summary
 beside each recording), the list filters by a funnel of up to five steps and says how many of the
 sessions it read reached each, and a project keeps named filters of it.
 
@@ -6411,17 +6445,14 @@ sessions it read reached each, and a project keeps named filters of it.
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
      would start it from other data than main's.
-2. **Flows made from Playwright tests** (Meticulous, Chromatic's interaction tests): importing a
-   spec's steps, selectors and screenshots as a flow. Exporting one is done (since 2026-12-11:
-   "Exported as a Playwright test").
-3. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
+2. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
    PostHog keep those too): a picture past 1 MiB is kept only shrunk to the size it was shown at,
    which needs a sandbox that decodes it outside rolld (roll keeps pictures and fonts from the
    preview's own hosts since 2026-12-10), and another site's font past 96 KiB plays in a fallback
    font.
-4. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+3. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-5. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+4. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 

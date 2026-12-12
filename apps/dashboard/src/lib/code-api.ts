@@ -2157,9 +2157,16 @@ export function createCodeApi(
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
     applySuggestion: (thread: string, comment?: string) =>
       call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
+    applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
+      call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),
     /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
     inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
       call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** The caller's open pull requests across the repos they read (the ones they opened). */
+    myChanges: () => call<Change[]>("GET", "/v1/code/me/changes"),
+    /** The open issues given to the caller across the repos they read. */
+    myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
     /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
     inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */

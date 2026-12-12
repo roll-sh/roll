@@ -4219,6 +4219,64 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     assert_eq!(lines, ["signup for ***"]);
 }
 
+/// A flow made from a Playwright test's steps (the dashboard reads the spec) is held to what a
+/// recorded flow's edit is: roll's grammar, the recorder's selectors, a page from `/`, 30 steps, 1
+/// to 5 checkpoints, no check after the last, a value only given to a typed step. It runs on the
+/// repo whose previews have the service it names, and replays as a recorded one: its given value
+/// sealed and masked, its `$NAME` typed from the preview's own variables.
+#[tokio::test]
+async fn a_flow_made_from_steps_is_checked_as_a_recorded_one_and_runs() {
+    use roll_previews::engine::flows::Imported;
+    use roll_previews::flows::FlowStep::{self, *};
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change("chg_pw", 1));
+    let chg = || e.engine.store.row_by_change("chg_pw").unwrap().unwrap();
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_pw").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let service = e.engine.store.services(&chg().id).unwrap()[0].name.clone();
+    e.engine.set_vars(&chg().id, [("SIGNUP_NAME".to_string(), Some("Ada Lovelace".to_string()))].into()).await.unwrap();
+    let email = "input[name=\"email\"]".to_string();
+    let import = |steps: Vec<FlowStep>, given: &[(&str, &str)], page: &str| Imported {
+        name: "signup".into(),
+        repo: None,
+        service: service.clone(),
+        page: page.into(),
+        steps,
+        given: given.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        spec: Some("signup.spec.ts".into()),
+    };
+    let steps = vec![Click("#start".into()), Type(email.clone(), None), Type("#name".into(), None), Press(email.clone(), "Enter".into()), Text("Welcome".into()), Shot];
+    let thirty_one: Vec<FlowStep> = std::iter::repeat_n(Click("#start".into()), 30).chain([Shot]).collect();
+    for (what, bad, given, page) in [
+        ("a selector outside the recorder's grammar", vec![Click("text=Sign up".into()), Shot], vec![], "/signup"),
+        ("a page not from /", steps.clone(), vec![], "signup"),
+        ("more than 30 steps", thirty_one, vec![], "/signup"),
+        ("no checkpoint", vec![Click("#start".into())], vec![], "/signup"),
+        ("6 checkpoints", vec![Shot; 6], vec![], "/signup"),
+        ("a check after the last checkpoint", vec![Shot, Text("late".into())], vec![], "/signup"),
+        ("a value in its steps", vec![Type(email.clone(), Some("ada@example.com".into())), Shot], vec![], "/signup"),
+        ("a value for a step that isn't typed", steps.clone(), vec![("1", "a click")], "/signup"),
+    ] {
+        let r = e.engine.import_flow(&e.project, import(bad, &given, page), "ada").await;
+        assert!(matches!(r, Err(roll_previews::Error::BadRequest(_))), "{what}: {r:?}");
+    }
+    let nowhere = Imported { service: "nowhere".into(), ..import(steps.clone(), &[], "/signup") };
+    assert!(matches!(e.engine.import_flow(&e.project, nowhere, "ada").await, Err(roll_previews::Error::BadRequest(_))), "a service none of the project's previews has");
+    let flow = e.engine.import_flow(&e.project, import(steps.clone(), &[("2", "ada@example.com"), ("3", "$SIGNUP_NAME")], "/signup"), "ada").await.unwrap();
+    assert_eq!((flow.from.repo.as_deref(), flow.from.service.as_deref()), (Some(chg().repo.as_str()), Some(service.as_str())));
+    assert_eq!(flow.recorded, steps, "an edit is held to its steps, without their values");
+    assert!(!flow.listed().to_string().contains("ada@example.com"));
+    // The change's next push replays it, the app echoing what was typed on the checkpoint's page.
+    e.apps.page_report.lock().insert("flow:signup.1".into(), roll_previews::PageReport { text: Some("Welcome, Ada Lovelace <ada@example.com>".into()), ..Default::default() });
+    e.code.edit("chg_pw", |c| c.head = "cs_pw2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &chg().id, "cs_pw2")).await;
+    let asked = e.apps.flows.lock().iter().rev().find(|(p, f)| *p == chg().id && f.iter().any(|f| f.name == "signup")).map(|(_, f)| f.clone()).unwrap();
+    let signup = asked.iter().find(|f| f.name == "signup").unwrap();
+    assert_eq!((&signup.steps[1..3], &signup.stop), (&[Type(email, Some("ada@example.com".into())), Type("#name".into(), Some("Ada Lovelace".into()))][..], &None));
+    let page = e.engine.store.kept_page(&chg().id, "flow:signup.1").unwrap().expect("its checkpoint");
+    assert_eq!(page.report.text.as_deref(), Some("Welcome, *** <***>"));
+}
+
 /// A flow on another service than the first runs signed out there until the project gives that
 /// service a sign-in for its flows (`github.logins`): one that stops at a sign-in the way main's
 /// does then says it needs one, and holds nothing, instead of reading as broken on main. Given

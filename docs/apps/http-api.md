@@ -180,6 +180,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `POST /v1/apps/services/{id}/environments/{env}/cache/purge` | `{ paths?, tags? }` (1–100 absolute paths, any query, a trailing `*` a prefix; 1–100 tags its answers carried, any case; neither: everything) | `{ purged }`: how many kept answers went (on-demand revalidation, "Public traffic"); a Next app's shared cache too (everything emptied, or those tags and the paths' own expired) | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/instances/{name}/restart` | | `Environment` (a web service's: a fresh instance answers before this one drains; 404 for no such instance, 409 if the fresh one didn't start: this one keeps serving) | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/sleep` | | `Environment` | deploy* |
+| `POST /v1/apps/services/{id}/environments/{env}/data/reset` | | `{ emptied: string[] /* the template services whose preview was emptied */, seed: "due" \| null /* the environment's seed, due again for its next deploy that goes live (null: it has none) */, notes: string[] }`: roll previews' reset of a preview's data (README "A preview's first-deploy command"). Each template preview of the environment's (a linked template's ephemeral environment of its name) deleted, its instances then its volume, and made again as at its making: an empty volume, new sealed passwords, deployed. Safe twice; 200 with nothing emptied when it has none. 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 while its seed runs, or while a template preview on another node is emptied there (ask again) | write (a preview's data only) |
 | `POST /v1/apps/services/{id}/environments/{env}/wake` | | `Environment` | write (it starts compute someone pays for; a visitor's request wakes a public environment through the proxy, not this route) |
 | `GET /v1/apps/services/{id}/environments/{env}/variables` | | `Variables` (values masked) | read |
 | `GET /v1/apps/services/{id}/environments/{env}/advice` | | `{ days: 7, minutes, advice: { kind: "memory" \| "cpu" \| "max_instances" \| "min_instances", message, set: { run: Partial<Run> } /* the PUT …/environments/{env} body that acts on it */, saving_usd_month?: number }[] }`: what its last week of minutes says (memory past 85% of its limit, CPU past 90% in its busiest minutes, requests turned away at max_instances, warm instances idle 80% of the time); nothing before an hour of running | read |
@@ -412,6 +413,12 @@ type Run = {
   teardown?: string;        // once before a preview (ephemeral) environment is deleted, in a container of its
                             // live image with its variables (at most 2 minutes, once per deployment; a failure is a
                             // job.failed event, never holding the delete)
+  preview_seed?: string;    // once in a preview (`pv-`) environment after its first deploy goes live, as a job with its
+                            // variables (a seed), once its template previews take connections (5 minutes at most).
+                            // Read from the default branch's head (the service's settings, then roll.toml there),
+                            // never the change's; never in production or a lasting environment, never twice for one
+                            // environment as made (again after …/data/reset); a failure is said, never failing the
+                            // deploy. A service with a `volume` skips it: a job doesn't mount the volume
   pre_deploy?: string;      // once per deploy, in a container of the new image with its variables and
                             // the project network (no volume), before the switch: a migration. A
                             // non-zero exit fails the deploy; the old one keeps serving
@@ -795,6 +802,7 @@ type Environment = EnvironmentSummary & {
   volume_used?: { bytes: number; at: number }; // how full its volume was when last measured (hourly, on its owner), when it has one
   checks?: Check[];         // its uptime checks (as the PUT's)
   check_states?: { name: string; up: boolean | null /* null: not tried yet; false once down */; failures: number; last_at: number | null; status: number | null; ms: number | null; error: string | null; down_since: number | null; slow: boolean /* two passes in a row over its slow_ms, until one isn't */; failure_at?: number /* a browser check's last failure kept: …/checks/{name}/screenshot and /trace */; metrics?: { lcp_ms: number; cls: number; ttfb_ms: number; kb: number; requests: number } /* a browser check's lab metrics from its last run */; over_budget?: string /* its last pass was over its budgets, and how: never down */; deployment?: string /* a preview's: the deployment this result is of (production's browser checks run once on each of its heads; another or none: not run for the live one yet) */ }[]; // on its owner
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string /* its job (`…/jobs/{job}`, log `job:<id>`) */; error?: string /* why it failed, or was skipped (a service with a volume) */ }; // a preview's first-deploy command (`run.preview_seed`); absent: not a preview, or nothing to run
   heartbeats?: { name: string; every_s: number; grace_s: number; added_at: number }[]; // as the PUT's (never a token)
   heartbeat_states?: { name: string; last_ping_at: number | null; due_at: number /* before the grace */; missed: boolean }[];
   heartbeat_urls?: Record<string, string>; // only in the answer to the PUT that added them: each new heartbeat's ping URL, shown once (a credential: left out for a caller that may not reveal)

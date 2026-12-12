@@ -737,6 +737,11 @@ POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "ol
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, or whoever started the thread
+POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comment?})[]} → {change: Change, threads: Thread[]}
+      writers; several threads' suggestions (each its `comment`'s, default its latest) as one revision, 1 to 50, every
+      thread resolved (GitHub's "Add suggestion to batch"). As one: 409 when a thread's lines changed since or two
+      threads change the same lines of a file, 422 without a suggestion or on the old side, 404 for a thread of
+      another change
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
@@ -753,6 +758,11 @@ GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "re
       given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/me/changes → Change[]    a signed-in person's open pull requests (open, queued or conflicting) across the repos
+      they read now, the ones they opened (`opened_by`: through the API, or a push of theirs), most recently moved first,
+      100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
+      My issues)
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
 POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
