@@ -1526,14 +1526,18 @@ outcomes) or one repo on request, and each row says whether it's muted, with a b
 A pull request's and an issue's own page has the same mute in its side column, under
 Notifications (GitHub's; #2566).
 
+The inbox is triaged from the keyboard (GitHub's and Linear's: `j`/`k` move, `o` opens, `e` done,
+`u` read or unread, `m` mute), a read row goes back to unread (`POST /v1/code/inbox/unread`, by
+id), and the list reads again when the tab comes back, unless an older page is open (#TRIAGE).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: release assets, generated notes, a tag picker; inbox mark unread, live updates,
-     keyboard triage; cards for scripts Geist lacks.
+   - Completeness: release assets, generated notes, a tag picker; the inbox live while it's open (it
+     reads again on coming back to the tab); cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

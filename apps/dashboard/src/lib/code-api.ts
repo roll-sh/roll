@@ -2240,6 +2240,8 @@ export function createCodeApi(
     inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
     inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    /** Rows back to unread (GitHub's Mark as unread). */
+    inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>

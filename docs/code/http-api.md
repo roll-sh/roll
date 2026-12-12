@@ -813,6 +813,8 @@ GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted} | 204    a person's
       Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was. Readers of the
       repo; anyone else (an agent's token) gets `{muted: false}` and 403 on a write
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
+      most 200; done rows stay done)
 POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
       aren't the caller's change nothing. 403 for a caller with no inbox

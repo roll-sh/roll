@@ -777,6 +777,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/inbox/count".into()),
         ("POST", "/v1/code/inbox/read".into()),
         ("POST", "/v1/code/inbox/done".into()),
+        ("POST", "/v1/code/inbox/unread".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("PUT", "/v1/code/owners/acme/follow".into()),
         ("DELETE", "/v1/code/owners/acme/follow".into()),
