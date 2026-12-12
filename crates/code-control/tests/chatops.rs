@@ -1315,7 +1315,7 @@ impl FakeHome {
         let (out, mut outq) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
         let project = json!({ "kind": "project", "id": "prj_web", "name": "web", "path": "/src/web", "repo": { "owner": "acme", "repo": "web" }, "created_at": 1, "updated_at": 1 });
         out.send(vec![project]).unwrap();
-        let (got, again) = (commands.clone(), out.clone());
+        let got = commands.clone();
         tokio::spawn(async move {
             let (seq, mut runs) = (AtomicU64::new(10), 0u32);
             let frame = |es: Vec<Value>| {
@@ -1336,19 +1336,17 @@ impl FakeHome {
                         let reply = match serde_json::from_str::<RelayFrame>(t.as_str()) {
                             Ok(RelayFrame::Command { id, command, .. }) => {
                                 got.lock().push((*command).clone());
-                                let result = match &*command {
+                                let (records, result) = match &*command {
                                     Command::BotStart { .. } => {
                                         runs += 1;
                                         let r = format!("run_{runs}");
-                                        let _ = again.send(vec![thread_record("running", Some(&r), runs), run_record(runs, "running")]);
-                                        Reply::Created { id: "thr_bot1".into() }
+                                        (vec![thread_record("running", Some(&r), runs), run_record(runs, "running")], Reply::Created { id: "thr_bot1".into() })
                                     }
-                                    Command::RunInterrupt { .. } => {
-                                        let _ = again.send(vec![run_record(runs, "interrupted"), thread_record("idle", None, runs)]);
-                                        Reply::Ok
-                                    }
-                                    _ => Reply::Ok,
+                                    Command::RunInterrupt { .. } => (vec![run_record(runs, "interrupted"), thread_record("idle", None, runs)], Reply::Ok),
+                                    _ => (vec![], Reply::Ok),
                                 };
+                                // As a daemon does: a command's records are on the link before its reply.
+                                if !records.is_empty() && tx.send(frame(records)).await.is_err() { return }
                                 DaemonFrame::Reply { id, result }
                             }
                             _ => DaemonFrame::Pong,
