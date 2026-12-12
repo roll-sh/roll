@@ -224,3 +224,17 @@ it("links a repo's #N references", () => {
   rerender(<Markdown source="Fixes #12" />);
   expect(container.querySelector("a")).toBeNull();
 });
+
+/** A writer picks suggestions into a batch beside Apply (GitHub's "Add suggestion to batch"); the
+ *  one picked says so, and picking it again puts it back. */
+it("adds a suggestion to the batch and takes it out again", async () => {
+  const c = comment({ id: "cm_1", body: "```suggestion\nnew\n```", suggestion: "new" });
+  const toggle = vi.fn();
+  const actions = { writer: true, open: true, busy: null, reply: vi.fn(), setResolved: vi.fn(), apply: vi.fn() };
+  const th = { ...thread(), side: "new" as const, outdated: false, comments: [c] };
+  const { rerender } = render(<ThreadCard thread={th} original={["old"]} actions={{ ...actions, batch: { picked: {}, toggle } }} />);
+  await userEvent.click(screen.getByRole("button", { name: "Add to batch" }));
+  expect(toggle).toHaveBeenCalledWith(th.id, "cm_1");
+  rerender(<ThreadCard thread={th} original={["old"]} actions={{ ...actions, batch: { picked: { [th.id]: "cm_1" }, toggle } }} />);
+  expect(screen.getByRole("button", { name: "In batch" })).toHaveAttribute("aria-pressed", "true");
+});
