@@ -150,6 +150,7 @@ POST /v1/code/owners/{owner}/tokens
 DELETE /v1/code/owners/{owner}/tokens/{id}
 GET /v1/code/repos/{owner}/{repo}/audit
 GET /v1/code/repos/{owner}/{repo}/blame/{rev}/{*path}
+GET /v1/code/repos/{owner}/{repo}/archive/{*spec}
 GET /v1/code/repos/{owner}/{repo}/blob/{rev}/{*path}
 GET /v1/code/repos/{owner}/{repo}/changes
 POST /v1/code/repos/{owner}/{repo}/changes
