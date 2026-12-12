@@ -1464,12 +1464,17 @@ pages are one splat route whose loader loads with them (`lib/releases-load.ts`),
 of their own (`lib/releases-api.ts`), and the pull-request page loads a preview's panel (its flows and
 `previews-api`) only when it has one: 1,080 KiB now. The repo page is at its 630.
 
+A statement's machine lines name the sandbox each machine runs as (`components/billing/machine-names.ts`:
+the owner's sandboxes, read once, their `machine` to their name), its id under the name; a machine
+the owner no longer has stays its id. Billing's usage feed carries no names, so the dashboard joins
+them, for the people who see the lines (#2543).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Left from the eleventh review:** a statement's lines name the machine by id (`mch_…`): only machines write
-   lines, and a line carries no name (`roll-billing`'s `Line`: a server field).
+1. **A twelfth review** of the week's surfaces (releases, link previews, the inbox, reactions) against
+   GitHub's and Linear's, by a subagent with no stake in them.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
