@@ -677,6 +677,7 @@ impl Db {
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
             crate::inbox::SCHEMA,
+            crate::reactions::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,
@@ -1172,6 +1173,7 @@ impl Db {
             c.execute("DELETE FROM owner_pins WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM stars WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM inbox WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM reactions WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM audit WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repos WHERE id = ?", [id])?;
