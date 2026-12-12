@@ -674,7 +674,12 @@ every connection and session of one token shares them, and so does a token's exc
 starts with its parent's, so an agent the guard asked can't send the data out through a fresh
 child, and a sub-agent's reads count for the agent it answers. Each is a pair of columns on the grant's
 row (`untrusted_at`/`untrusted_what`, `private_at`/`private_what`), so the gate reads them in the
-grant lookup it already does on every request.
+grant lookup it already does on every request. The private mark also keeps where its data came from
+(`private_from`, `flow::Sources`): `roll` for roll's own products, or an upstream's id, each with
+the time it last set the mark, at most 16 (`flow::MAX_SOURCES`). A source past them sets the
+mark's overflow instead, and while that's within its hour every upstream call counts as sending
+data out. Each source expires as the mark does, and the write that sets the mark merges its source
+into the list in the same transaction (on the whole family).
 - `untrusted`, set by an answer (not a refusal) that holds text from outside roll:
   - customer data (`tools::answers_data`: rows, objects, documents, messages, logs; [Customer data
     is data](#customer-data-is-data)): anyone may have written a row. This one is set on a
@@ -693,12 +698,16 @@ grant lookup it already does on every request.
     objects, search hits and documents, secrets' values, queue and stream messages, logs, roll
     code's files and diffs, …);
   - a tool whose route can `reveal`;
-  - an upstream tool pinned `read`, or a resource read, on an upstream roll signs in to (the
-    operator's credential, or each person's own sign-in): one anyone could call without a
+  - any answer of an upstream roll signs in to (the operator's credential, or each person's own
+    sign-in): a tool's, whatever it was pinned as (a server that leaves out `readOnlyHint` has its
+    tools pinned as writes, and they answer files and records too), a resource, a prompt, an
+    argument's completions. Its source is that upstream. One anyone could call without a
     credential is public;
   - any upstream's answer the gateway found sensitive data in (a card number, an IBAN, 20 email
     addresses or more, an SSN, a national id: [Sensitive data in the gateway](#sensitive-data-in-the-gateway)),
-    whoever may call the upstream.
+    whoever may call the upstream. Its source is that upstream.
+
+  Every other private read's source is `roll`.
 
   It errs toward marking: a repo's file may be public, and still marks.
 - A mark lasts an hour from the last read that set it (`flow::WINDOW_MS`). An agent works on one
@@ -718,6 +727,11 @@ are never parsed for it.
   a Git URL, a model provider's call. A fronted set's tool (roll code's) by the same annotations.
   `McpCall::egress` carries it to the gate.
 - An upstream MCP server's tool that isn't pinned `read`: whatever it's sent leaves roll.
+- An upstream's tool pinned `read`, unless every source of the grant's private mark within the hour
+  is that upstream itself (and the mark hasn't overflowed): a read sends the upstream its
+  arguments, so an agent that read Postgres rows could send them as another upstream's search
+  query, and its operator reads them. What an agent read from the upstream it searches goes back
+  where it came from.
 - A write (`write`, `deploy`) to a public roll code repo: its comments, work items and changes are
   anyone's to read. The gate asks rolld's `public-repo` resolver, only once a grant has both marks.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
@@ -745,6 +759,15 @@ script's flow is the code a person wrote, and CI doesn't read strangers' text to
 send. An MCP client is a model that does. The default asks for MCP calls because a person can say
 yes in seconds, and refusing would break the common case (reading an issue, then commenting) for
 everyone; an operator who'd rather an agent never sends data out after reading both sets `refuse`.
+
+**Reads of an upstream** (decided 2026-12-10, the safest choice that doesn't teach people to click
+yes): a call to an upstream's `read`-pinned tool sends data out unless all the private data came
+from that upstream, so reading an issue tracker and searching it again doesn't ask, while
+searching another upstream with Postgres rows does. The mark keeps at most 16 sources: a token
+that read from more places is treated as one whose data could be anyone's. Any answer of an
+upstream roll signs in to marks private whatever its tool was pinned as, since the pin's action
+is only what the server claimed with `readOnlyHint`. roll's own tools that reach outside roll
+count whatever the sources.
 
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 

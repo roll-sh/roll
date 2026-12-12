@@ -2492,6 +2492,9 @@ static ROWS: &[Row] = &[
     // Waking starts compute someone pays for (and a private environment's, only its holders
     // could start): write, as waking a queues vhost is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/wake", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A preview's data reset (roll previews' reset): its template previews emptied, its seed due
+    // again. A `pv-` environment's only (a 400 otherwise), so never production's data: write.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/reset", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // Writing a domain's records at the customer's DNS provider, with their token where it takes
@@ -2703,6 +2706,9 @@ static ROWS: &[Row] = &[
     // A person's inbox: each row by its repo, as the grant reads it; the count and the marks are
     // the person's own state, no repo named.
     row("GET", "/v1/code/inbox", "code", R, list("repo")),
+    // A person's own pull requests and issues across repos: each by its repo.
+    row("GET", "/v1/code/me/changes", "code", R, list("repo")),
+    row("GET", "/v1/code/me/work", "code", R, list("repo")),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),

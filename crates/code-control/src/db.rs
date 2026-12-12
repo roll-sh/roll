@@ -692,6 +692,14 @@ impl Db {
         // A goal's children are read by their parent (bots.md §5.7); the column is newer than
         // the table.
         sql.migrate("work_items_parent_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS work_parent ON work_items (parent_id)"))?;
+        // A person's own pull requests and issues across repos (`mine.rs`); both columns are newer
+        // than their tables.
+        sql.migrate("your_work_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS changes_opened_by ON changes (opened_by, updated_at); \
+                 CREATE INDEX IF NOT EXISTS work_assignee ON work_items (assignee, updated_at)",
+            )
+        })?;
         // A token named `agent:<x>` is a bot's (docs/code/bots.md §4.1): ones from before bots
         // name no bot record and go (roll isn't public: no compatibility path).
         // A person has one chat with a bot (docs/code/bots.md §2.1): their earlier chat sessions

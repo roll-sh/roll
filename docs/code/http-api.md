@@ -753,6 +753,11 @@ GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "re
       given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/me/changes → Change[]    a signed-in person's open pull requests (open, queued or conflicting) across the repos
+      they read now, the ones they opened (`opened_by`: through the API, or a push of theirs), most recently moved first,
+      100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
+GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
+      My issues)
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
 POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that

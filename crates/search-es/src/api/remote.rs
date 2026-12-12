@@ -557,8 +557,13 @@ impl Client {
     }
 
     /// Sends one request and reads its answer, at most [`Rules`]' buffer limit of it, charged to
-    /// the breaker while it's held.
+    /// the breaker while it's held. A remote wait: the request holds none of its slots meanwhile
+    /// ([`crate::thread_pool::remote`]).
     async fn exchange(&self, method: &reqwest::Method, path_query: &str, body: Option<&str>) -> EsResult<Body> {
+        crate::thread_pool::remote(self.exchange_unslotted(method, path_query, body)).await
+    }
+
+    async fn exchange_unslotted(&self, method: &reqwest::Method, path_query: &str, body: Option<&str>) -> EsResult<Body> {
         let url = format!("{}{path_query}", self.base);
         let mut rb = self.http.request(method.clone(), &url).timeout(self.exchange);
         if let Some(b) = body {
