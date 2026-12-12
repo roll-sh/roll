@@ -112,8 +112,8 @@ impl Lines {
 
 /// A file's content's digest as a flow's [`Lines`] say it: the first 16 hex digits of its SHA-256.
 pub fn digest(content: &[u8]) -> String {
-    use sha2::Digest as _;
-    hex::encode(&sha2::Sha256::digest(content)[..8])
+    use roll_crypto::sha2::Digest as _;
+    hex::encode(&roll_crypto::sha2::Sha256::digest(content)[..8])
 }
 
 /// What `shot.js` wrote of each flow's coverage (`{<flow>: {sources, unmapped, whole}}`), bounded
