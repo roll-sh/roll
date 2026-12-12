@@ -202,16 +202,13 @@ server.
    request's remote wait is inside the wait too. A cluster's `max_in_flight` still bounds how
    many of its requests wait at once.
 
-   **A `_bulk` whose client goes gives its slots back.** A bulk runs on a blocking thread of
-   its own, its connection's task polling the client meanwhile, as a search does
-   (`rest::handle_shared_admitted`). When the client disconnects, the bulk is dropped at its
-   next await (an endpoint's embedding call closes, a queued wait leaves its queue) or stops at
-   its next item or shard write (the search control's cancellation flag, one relaxed load per
-   item; `api::bulk::Stop`). What was applied stays applied and nothing after it starts, so each
-   shard holds a prefix of the bulk's items in request order, and the slots come back at once.
-   Before, a bulk ran on its worker taken out of the reactor (`block_in_place`), where its
-   connection wasn't polled, so it ran to its end holding its slots. Elasticsearch doesn't
-   cancel a bulk whose channel closes; nobody reads the answer either way.
+   **A `_bulk` whose client goes completes**, as Elasticsearch's does (`RestBulkAction` runs it
+   on a plain client, and a bulk's task isn't cancellable), so every item of a bulk the node
+   received lands. It runs on its worker taken out of the reactor (`block_in_place`), where its
+   connection isn't polled, so its request stays in flight while its items apply: it keeps its
+   cluster's `max_in_flight` permit (no unload runs under them), and what it applied becomes
+   durable as any write's does. While it waits on an endpoint it holds no pool or node slot, as above; what it holds is
+   the permit, its thread and the endpoint call, and it takes the slots back for its items.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

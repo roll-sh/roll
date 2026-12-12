@@ -201,9 +201,8 @@ pub struct Ahead<'a> {
     /// With `Some`, a write that uses the prepared document comes back as [`Indexed::Ready`]
     /// (`_bulk` applies the writes of different shards in parallel, as Elasticsearch runs a
     /// request's shard-level bulks). The callback applies every write handed back so far; it
-    /// runs before this item writes any other way, so each shard sees its items in order. Its
-    /// error (the bulk was cancelled part way) fails this item unwritten.
-    pub defer: Option<&'a mut (dyn FnMut() -> EsResult<()> + Send)>,
+    /// runs before this item writes any other way, so each shard sees its items in order.
+    pub defer: Option<&'a mut (dyn FnMut() + Send)>,
 }
 
 /// An index write done, or (with [`Ahead::defer`]) ready to apply.
@@ -276,7 +275,7 @@ pub async fn index_one_ahead(ctx: &Ctx<'_>, expr: &str, args: WriteArgs, source:
     }
     // Any other write applies here: the writes handed back go first.
     if let Some(barrier) = ahead.and_then(|a| a.defer) {
-        barrier()?;
+        barrier();
     }
     let Some(initial_ds) = initial_ds else {
         return index_resolved(ctx, target, args, source, auto_id, &named).await.map(Indexed::Done);
