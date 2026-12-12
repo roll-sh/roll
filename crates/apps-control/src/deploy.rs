@@ -138,13 +138,13 @@ impl Apps {
                 self.db(move |s| s.environment(&sid, &e)).await?
             }
         };
-        // A template preview where this node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): nothing
-        // runs. Answered `inactive`, saying so, so a preview comes up without the database.
-        if self.template_preview_off(&svc, &row) {
-            let d = NewDeployment { trigger: by.trigger, revision: None, message: "skipped: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)".into(), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
+        // A template preview that runs nothing (this node makes none, or it was made at the node's
+        // cap): answered `inactive`, saying so, so a preview comes up without the database.
+        if let Some(why) = self.template_preview_off(&svc, &row).await? {
+            let d = NewDeployment { trigger: by.trigger, revision: None, message: format!("skipped: {why}"), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
             let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
             let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
-            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("not deployed: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0), so the preview's services that link it go without it");
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("not deployed: {why}, so the preview's services that link it go without it (left out)"));
             return Ok(dep);
         }
         let mut message = message.unwrap_or_default();

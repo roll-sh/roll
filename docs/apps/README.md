@@ -7475,13 +7475,19 @@ database, never production's:
   without its passwords.
 - **Bounded per node.** Railway and Render bill each preview database; here the operator pays,
   and each one's volume sits on a node's disk. So the open ones across every project are held to
-  `ROLL_APPS_TEMPLATE_PREVIEWS_NODE` (default 50; 0 refuses every new one), counted in the same
-  write as the project's cap, and refused the same way: 409 `limit_reached`, saying how many are
-  open and the cap. It counts the deployment's, not one node's: the catalog doesn't say which node
+  `ROLL_APPS_TEMPLATE_PREVIEWS_NODE` (default 50; 0 leaves every new one out), counted in the
+  same write as the project's cap. What's counted is what holds a volume: a deleted template
+  service's previews too (they keep their volumes for the 48 hours a restore can bring them back
+  in). Past it a preview isn't refused, since the count is every project's and one owner's
+  previews mustn't stop another's: it comes up without the database, as with
+  `ROLL_APPS_TEMPLATE_PREVIEWS=0` (the template's `pv-<id>` environment made left out, with no
+  passwords and no volume, not counted; a deploy into it `inactive`, "skipped" with why; the
+  linking preview's log saying its variables are left out). It stays left out until the preview
+  closes. The project's own cap still refuses (its own doing). It counts the deployment's, not one node's: the catalog doesn't say which node
   holds a volume (a template's owner can move to another node, and the fleet refuses volumes, so
   template previews run on Docker nodes), so the deployment's count is the one a write can check
   exactly, and on one node it is the node's. `GET /v1/apps/health` says `template_previews: {open,
-  cap}`. To let previews come up without their databases instead, set `ROLL_APPS_TEMPLATE_PREVIEWS=0`.
+  cap}`. To let every preview come up without its databases, set `ROLL_APPS_TEMPLATE_PREVIEWS=0`.
 
 roll previews (`crates/rolld/src/previews/services.rs`): its `PUT` and deploy of each service's
 `pv-<id>` environment make the template previews, and its `DELETE` of them closes them. It sends
@@ -7493,7 +7499,7 @@ Tests: `api.rs::a_preview_gets_a_database_of_its_own_from_a_template_it_links` (
 covers the preview's variables, its own sealed passwords, no backups (not even as it goes), a fork's
 preview refused a seed (and after `access: null`), a preview never told refused, a public one said
 to be the repo's own seeded from production's latest backup, sleeping with the preview, the cap,
-the delete once the preview goes, and one a person kept staying. `api.rs::a_preview_database_past_the_nodes_cap_is_refused`: past the node's cap across projects, a 409 naming it, and health's count. `docker.rs::a_preview_reaches_its_own_mysql_on_docker`
+the delete once the preview goes, and one a person kept staying. `api.rs::a_preview_database_past_the_nodes_cap_comes_up_without_it`: a deleted template service's previews still counted, past the node's cap across projects a preview without its database (the template's `inactive`, the link's variables left out), and health's count. `docker.rs::a_preview_reaches_its_own_mysql_on_docker`
 (`pnpm test:apps --docker`): a preview's worker queries `db.pv-1.internal` with its own password.
 
 ## Log drains

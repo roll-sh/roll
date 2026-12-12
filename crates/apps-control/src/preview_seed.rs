@@ -207,7 +207,8 @@ impl Apps {
                 let up = self
                     .db(move |s| {
                         let Some(r) = s.environment_if(&tid, &e)? else { return Ok(after.is_none()) };
-                        if !r.ephemeral {
+                        // A lasting one, or one left out at the node's cap (it never comes up).
+                        if !r.ephemeral || s.get_state(&format!("{}{tid}/{e}", crate::template_previews::LEFT_OUT))?.is_some() {
                             return Ok(true);
                         }
                         let current = after.is_none_or(|a| r.created_at >= a) || crate::template_previews::reset_made(s, &r)?;

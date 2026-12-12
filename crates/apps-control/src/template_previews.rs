@@ -55,14 +55,18 @@ pub(crate) fn template_cap_refusal(open: usize, cap: usize) -> Error {
     }
 }
 
-/// The refusal past the node's cap of template previews (every project's counted: a volume's
-/// node isn't in the catalog, so the deployment's count bounds each node's).
-pub(crate) fn node_cap_refusal(open: usize, cap: usize) -> Error {
-    match cap {
-        0 => Error::Refused(Code::LimitReached, "a preview's database: this node allows no template previews (ROLL_APPS_TEMPLATE_PREVIEWS_NODE=0)".into()),
-        _ => Error::Refused(Code::LimitReached, format!("a preview's database: {open} template previews are open across every project, and this node allows {cap} (ROLL_APPS_TEMPLATE_PREVIEWS_NODE; each keeps its volume on the node's disk): close a preview first")),
-    }
-}
+/// `template_preview_left_out:<service>/<env>`: a template preview made while the deployment's
+/// preview databases were at the node's cap (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`; every project's
+/// counted: a volume's node isn't in the catalog). It runs nothing, as with
+/// `ROLL_APPS_TEMPLATE_PREVIEWS=0`: no passwords, no volume, not counted, and the previews that
+/// link it come up without it (one owner's previews never stop another project's whole). Written
+/// in the write that makes it ([`crate::store::Store::put_environment_capped`]); gone with it.
+pub(crate) const LEFT_OUT: &str = "template_preview_left_out:";
+
+/// Why a template preview runs nothing: this node makes none.
+const OFF_WHY: &str = "this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)";
+/// Why a template preview runs nothing: made at the node's cap.
+const AT_CAP_WHY: &str = "the node's preview databases were at their cap when it was made (ROLL_APPS_TEMPLATE_PREVIEWS_NODE)";
 
 /// Whether `row`'s volume is never backed up, and has no backups to restore: a template's preview
 /// (it goes with the preview), or a preview's environment ever seeded from another environment
@@ -129,30 +133,35 @@ impl Apps {
         Ok(plan)
     }
 
-    /// Whether `row` of `svc` is a template's preview where this node makes none
-    /// (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): it has no passwords, so nothing of it may run.
-    pub(crate) fn template_preview_off(&self, svc: &ServiceRow, row: &EnvRow) -> bool {
-        svc.template.is_some() && row.ephemeral && self.cfg.template_previews == 0
+    /// Why `row` of `svc` is a template's preview that runs nothing: this node makes none
+    /// (`ROLL_APPS_TEMPLATE_PREVIEWS=0`), or it was made at the node's cap ([`LEFT_OUT`]). It has
+    /// no passwords, so nothing of it may run. None: it runs.
+    pub(crate) async fn template_preview_off(self: &Arc<Self>, svc: &ServiceRow, row: &EnvRow) -> Result<Option<&'static str>> {
+        if svc.template.is_none() || !row.ephemeral {
+            return Ok(None);
+        }
+        if self.cfg.template_previews == 0 {
+            return Ok(Some(OFF_WHY));
+        }
+        let k = format!("{LEFT_OUT}{}/{}", svc.id, row.name);
+        Ok(self.db(move |s| s.get_state(&k)).await?.map(|_| AT_CAP_WHY))
     }
 
-    /// The one refusal of anything that would start or fill a template preview where this node
-    /// makes none (a promote, a redeploy, a rollback, a restart, a wake, a restore): it would run a
-    /// database without its passwords. A deploy is answered `inactive` instead (`Apps::deploy_as`).
-    /// Fails closed: a read that fails refuses (only a service or environment that isn't there
-    /// passes, for the caller's own 404).
+    /// The one refusal of anything that would start or fill a template preview that runs nothing
+    /// ([`Apps::template_preview_off`]: a promote, a redeploy, a rollback, a restart, a wake, a
+    /// restore): it would run a database without its passwords. A deploy is answered `inactive`
+    /// instead (`Apps::deploy_as`). Fails closed: a read that fails refuses (only a service or
+    /// environment that isn't there passes, for the caller's own 404).
     pub(crate) async fn refuse_template_preview_off(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
-        if self.cfg.template_previews > 0 {
-            return Ok(());
-        }
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = match self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await {
             Ok(both) => both,
             Err(Error::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        match self.template_preview_off(&svc, &row) {
-            true => Err(Error::Conflict(format!("{env} of {} is a preview's database, and this node makes none (ROLL_APPS_TEMPLATE_PREVIEWS=0): nothing of it runs", svc.name))),
-            false => Ok(()),
+        match self.template_preview_off(&svc, &row).await? {
+            Some(why) => Err(Error::Conflict(format!("{env} of {} is a preview's database left out ({why}): nothing of it runs", svc.name))),
+            None => Ok(()),
         }
     }
 
@@ -222,25 +231,22 @@ impl Apps {
         .await
     }
 
-    /// Room in `project`, and on this node, for `more` template previews, or the refusal naming
-    /// the cap: each is a database or broker of its own (up to 1 CPU and 1 GiB while awake, and
-    /// its volume on the node's disk). A read before anything is made, so a preview of a service
-    /// that links some is refused whole; the write that makes each one counts again
-    /// ([`Store::put_environment_capped`]). With a project cap of 0 none is made, and a linking
-    /// preview comes up without them.
+    /// Room in `project` for `more` template previews, or the refusal naming the project's cap
+    /// (the project's own doing): each is a database or broker of its own (up to 1 CPU and 1 GiB
+    /// while awake, and its volume on the node's disk). A read before anything is made, so a
+    /// preview of a service that links some is refused whole; the write that makes each one counts
+    /// again ([`Store::put_environment_capped`]). With a project cap of 0 none is made, and at the
+    /// node's cap each is left out ([`LEFT_OUT`]): a linking preview comes up without them.
     pub(crate) async fn template_preview_room(self: &Arc<Self>, project: &str, more: usize) -> Result<()> {
-        let (cap, node) = (self.cfg.template_previews, self.cfg.template_previews_node);
+        let cap = self.cfg.template_previews;
         if more == 0 || cap == 0 {
             return Ok(());
         }
         let p = project.to_string();
-        let (open, all) = self.db(move |s| Ok((s.template_previews_open(&p)?, s.template_previews_open_all()?))).await?;
-        if open + more > cap {
-            return Err(template_cap_refusal(open, cap));
-        }
-        match all + more <= node {
+        let open = self.db(move |s| s.template_previews_open(&p)).await?;
+        match open + more <= cap {
             true => Ok(()),
-            false => Err(node_cap_refusal(all, node)),
+            false => Err(template_cap_refusal(open, cap)),
         }
     }
 
@@ -256,7 +262,10 @@ impl Apps {
     /// kept up). True when its variables were made now.
     /// With a cap of 0 none runs: it gets none, so links leave it out.
     pub(crate) async fn template_preview_own(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<bool> {
-        let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).filter(|_| env.ephemeral && self.cfg.template_previews > 0) else { return Ok(false) };
+        let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).filter(|_| env.ephemeral) else { return Ok(false) };
+        if self.template_preview_off(svc, env).await?.is_some() {
+            return Ok(false);
+        }
         let (sid, e) = (svc.id.clone(), env.name.clone());
         let made = self
             .db(move |s| {
@@ -294,19 +303,25 @@ impl Apps {
         }
         let mut said = Vec::new();
         for (t, tpl) in self.linked_templates(svc).await.unwrap_or_default() {
-            if let Err(e) = self.template_preview(svc, env, &t).await {
-                tracing::warn!(service = %svc.id, env = %env.name, template = %t.id, error = %e, "apps: a preview's template database wasn't made");
-                said.push(format!("{} ({}) has no {} environment of its own: {e}", t.name, tpl.name(), env.name));
+            match self.template_preview(svc, env, &t).await {
+                Ok(None) => {}
+                Ok(Some(why)) => said.push(format!("{} gets no {} environment: {why}, so its variables are left out", t.name, env.name)),
+                Err(e) => {
+                    tracing::warn!(service = %svc.id, env = %env.name, template = %t.id, error = %e, "apps: a preview's template database wasn't made");
+                    said.push(format!("{} ({}) has no {} environment of its own: {e}", t.name, tpl.name(), env.name));
+                }
             }
         }
         said
     }
 
-    async fn template_preview(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, t: &ServiceRow) -> Result<()> {
+    /// `t`'s preview for `svc`'s preview `env`, made, given its passwords and deployed as needed.
+    /// Some(why): it's left out ([`Apps::template_preview_off`]), so nothing of it runs.
+    async fn template_preview(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, t: &ServiceRow) -> Result<Option<&'static str>> {
         let (tid, e) = (t.id.clone(), env.name.clone());
         let existing = self.db(move |s| s.environment_if(&tid, &e)).await?;
         let (row, fresh) = match existing {
-            Some(r) if !r.ephemeral => return Ok(()),
+            Some(r) if !r.ephemeral => return Ok(None),
             Some(r) => (r, false),
             None => {
                 let pname = {
@@ -319,6 +334,9 @@ impl Apps {
                 (row, true)
             }
         };
+        if let Some(why) = self.template_preview_off(t, &row).await? {
+            return Ok(Some(why));
+        }
         // On the preview's network: a closed preview's services reach each other on its closed one.
         let made = self.made_here(&row).await;
         if (fresh || made) && (row.egress != env.egress || row.egress_by != env.egress_by) {
@@ -336,7 +354,7 @@ impl Apps {
             let key = fresh.then(|| format!("template-preview-{}", row.created_at));
             self.deploy_template_preview(t, &row, &format!("a preview's database, for {}", svc.name), key).await?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The template's image deployed into its preview `row`, as a deploy of an image service is

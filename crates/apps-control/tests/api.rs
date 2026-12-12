@@ -2914,10 +2914,12 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
 }
 
 /// Preview databases across every project are held to the node's cap
-/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`): past it a new one is refused before it's made, saying how
-/// many are open and the cap, and `GET /v1/apps/health` counts them.
+/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`), counting what holds a volume (a deleted template service's
+/// too): past it a preview comes up without the database, as with `ROLL_APPS_TEMPLATE_PREVIEWS=0`
+/// (its `pv-` environment made, a deploy into it `inactive` saying why, the linking service without
+/// the link's variables), and `GET /v1/apps/health` counts them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_preview_database_past_the_nodes_cap_is_refused() {
+async fn a_preview_database_past_the_nodes_cap_comes_up_without_it() {
     let w = world_with(|cfg| cfg.template_previews_node = 2).await;
     let other = w.ws.create("", "beta", "", None).unwrap().id;
     // roll previews (the operator, in process) makes each template's `pv-<id>` environment.
@@ -2943,13 +2945,33 @@ async fn a_preview_database_past_the_nodes_cap_is_refused() {
         let (st, e) = operator(pv(id, "pv-1")).await;
         assert_eq!(st, StatusCode::OK, "{e}");
     }
+    // A deleted template service's previews keep their volumes (48 hours): still counted.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{}", dbs[0]), None).await.0, StatusCode::NO_CONTENT);
     let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
     assert_eq!(h["template_previews"], json!({"open": 2, "cap": 2}), "{h}");
-    let (st, e) = operator(pv(&dbs[0], "pv-2")).await;
-    assert_eq!((st, &e["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{e}");
-    let said = e["error"].as_str().unwrap_or_default();
-    assert!(said.contains("2 template previews are open") && said.contains("allows 2 (ROLL_APPS_TEMPLATE_PREVIEWS_NODE"), "{e}");
-    assert_eq!(call(&w.api, "GET", &pv(&dbs[0], "pv-2"), None).await.0, StatusCode::NOT_FOUND, "nothing made");
+    // Past the cap, another project's preview comes up all the same, without its database.
+    let app = json!({ "project": other, "name": "blog", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} });
+    let (st, app) = call(&w.api, "POST", "/v1/apps/services", Some(app)).await;
+    assert_eq!(st, StatusCode::CREATED, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{}", dbs[1]), Some(json!({}))).await;
+    for svc in [&dbs[1], &app_id] {
+        let (st, e) = operator(pv(svc, "pv-2")).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (st, d) = call(&w.api, "POST", &format!("{}/deploys", pv(svc, "pv-2")), Some(json!({}))).await;
+        assert!(st.is_success(), "{d}");
+        let d = settled(&w, svc, "pv-2", d["id"].as_str().unwrap()).await;
+        if *svc == dbs[1] {
+            assert_eq!(d["status"], "inactive", "{d}");
+            assert!(d["message"].as_str().is_some_and(|m| m.contains("at their cap")), "{d}");
+        } else {
+            assert_eq!(d["status"], "active", "{d}");
+        }
+    }
+    let (_, v) = call(&w.api, "GET", &format!("{}/variables/values", pv(&app_id, "pv-2")), None).await;
+    assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"]["open"], 2, "a left-out one holds nothing: {h}");
 }
 
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
