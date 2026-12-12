@@ -1517,7 +1517,7 @@ plain links, which carry a session's cookie but never a token: someone reading w
 public (`components/code/download-link.tsx`); a public repo or a session keeps the plain link
 (#2559).
 
-## Muting a thread, and the inbox's filters (#INBOX_MUTE)
+## Muting a thread, and the inbox's filters (#2565)
 
 A person mutes a pull request or issue (GitHub's Unsubscribe; `PUT|DELETE …/{changes|work}/{id}/mute`):
 while muted only a mention of them writes their row there, and their row stays as it was. The inbox
