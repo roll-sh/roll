@@ -2967,17 +2967,26 @@ fn project_moves(exprs: &[Expr]) -> Option<Box<[u32]>> {
 }
 
 /// The projection of `r` with `moves`: the evaluated expressions first, in order (they read
-/// the row whole), then the moved columns taken out of it.
+/// the row whole), then the moved columns taken out of it. `moves` are `project_moves`':
+/// a column moves only when one output reads it, so no two outputs move the same one.
 #[inline(never)]
 fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
+    debug_assert!(moves.iter().enumerate().all(|(i, &m)| m == NOT_MOVED || !moves[..i].contains(&m)), "a column moved twice");
     // Bound retained slot storage when a narrow result comes from a wide input.
-    if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().enumerate().all(|(i, &m)| {
-        m != NOT_MOVED && (m as usize) < r.len() && (i == 0 || moves[i - 1] < m)
-    }) {
-        // Increasing distinct sources are at or after their destinations: no swap
-        // overwrites an unread column. Truncation drops every unselected value.
-        for (i, &m) in moves.iter().enumerate() {
-            r.swap(i, m as usize);
+    if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().all(|&m| m != NOT_MOVED && (m as usize) < r.len()) {
+        // Every output a column of the row, in any order (a window function's result between
+        // two columns: `id, r, k` over `id, k, …, r`, a new row each time before, 400 to 480
+        // instructions): each put in its place by a swap, a permutation applied cycle by
+        // cycle. An output's column already swapped away by an earlier output (`k < i`) went
+        // to where that output's column was: followed until it is at or after `i`, which it
+        // is after as many steps as outputs before it at most (the sources are distinct).
+        // Truncation drops every unselected value.
+        for i in 0..moves.len() {
+            let mut k = moves[i] as usize;
+            while k < i {
+                k = moves[k] as usize;
+            }
+            r.swap(i, k);
         }
         r.truncate(moves.len());
         return Ok(r);
@@ -3057,6 +3066,49 @@ mod projection_tests {
             assert_eq!(kept.strong_count(), 1, "selected value moved without cloning");
             drop(out);
             assert!(kept.upgrade().is_none());
+        });
+    }
+
+    /// Distinct columns in any order (every choice of up to 4 of a row's up to 6 values, in
+    /// every order) move in place: each output is its column, and the row's storage is reused
+    /// whenever it is not over three times the output's.
+    #[test]
+    fn distinct_columns_in_any_order_move_in_place() {
+        fn orders(len: u32, n: usize, cur: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+            if cur.len() == n {
+                out.push(cur.clone());
+                return;
+            }
+            for m in 0..len {
+                if !cur.contains(&m) {
+                    cur.push(m);
+                    orders(len, n, cur, out);
+                    cur.pop();
+                }
+            }
+        }
+        with_ctx(|ctx| {
+            let mut tried = 0;
+            for len in 1..=6u32 {
+                for n in 1..=4.min(len as usize) {
+                    let mut all = Vec::new();
+                    orders(len, n, &mut Vec::new(), &mut all);
+                    for moves in all {
+                        let values: Vec<Value> = (0..len).map(|i| Value::text(&format!("c{i}"))).collect();
+                        let exprs: Vec<_> = moves.iter().map(|&i| col(i as usize)).collect();
+                        let want: Vec<_> = moves.iter().map(|&i| values[i as usize].clone()).collect();
+                        let (ptr, cap) = (values.as_ptr(), values.capacity());
+                        let out = project_moving(&exprs, &moves, None, values, ctx).unwrap();
+                        assert_eq!(out, want, "moves {moves:?} of {len}");
+                        if cap <= n * 3 {
+                            assert_eq!((out.as_ptr(), out.len()), (ptr, n), "moves {moves:?} of {len} in place");
+                            tried += 1;
+                        }
+                    }
+                }
+            }
+            // (Choices of n columns of len values in order with len <= 3n: 6 + 70 + 210 + 504.)
+            assert_eq!(tried, 790);
         });
     }
 
