@@ -182,8 +182,14 @@ server.
    slots: its waits and fan-outs are the caller's own, and a pool slot it takes is given back and
    taken back with the caller's. Every pool slot comes back first (in a fixed order: `search`,
    `write`, `get`, `analyze`), then the node's, as the server admits a request; an internal call
-   that has to queue for its pool queues as a remote wait, holding none of its caller's slots. So
-   a request never holds a node-wide slot while it queues in its cluster's pools: before, a
+   that has to queue for its pool queues as a remote wait, holding none of its caller's slots
+   while every branch of the request waits (a branch that queues while a sibling runs keeps the
+   node's slot until every branch waits: held by running work, not a cycle). The fixed order
+   holds at take-back. At an internal call's admission it holds only because an internal call
+   takes no pool ranked above one its request holds (a write's enrich reload: `write`, then a
+   `_search`; a debug build fails one that does), since the slot it's granted is held while the
+   request takes back the rest. So, while every branch waits, a request never holds a node-wide
+   slot while it queues in its cluster's pools: before, a
    `_search` taking back its `search` slot then the node's, and a chat answer or watch
    `_execute` taking back the node's then its internal `_search`'s `search` slot, could each
    hold what the other queued for and stall every running slot of the node. An internal call (EQL's point in time and

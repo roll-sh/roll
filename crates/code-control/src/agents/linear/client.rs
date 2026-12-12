@@ -226,8 +226,8 @@ impl Linear {
 /// A UUID made from a key: the same key, the same id. Linear takes a client's `id` on creates, so
 /// a retried create makes nothing twice.
 pub fn uuid_for(key: &str) -> String {
-    use sha2::Digest;
-    let mut b: [u8; 16] = sha2::Sha256::digest(key.as_bytes())[..16].try_into().expect("16 bytes");
+    use roll_crypto::sha2::Digest;
+    let mut b: [u8; 16] = roll_crypto::sha2::Sha256::digest(key.as_bytes())[..16].try_into().expect("16 bytes");
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex::encode(b);

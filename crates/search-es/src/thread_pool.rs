@@ -20,7 +20,8 @@
 //!
 //! **Waits on remote services hold no slot.** A request that waits on something outside the
 //! node (an inference endpoint the tenant chose, up to `roll.inference.max_timeout`; a remote
-//! cluster `_reindex` reads from; a by-query run's throttle delay) gives its pool slot back for
+//! cluster `_reindex` reads from; a by-query run's throttle delay; an internal call's queue for
+//! its pool, [`admit_request`]) gives its pool slot back for
 //! the wait, and the node's slots too ([`NodeSlots`]: a shared node's running slot and write
 //! share), then takes them again in the same order and queues as when it was admitted: its
 //! pool's FIFO, then the node's round-robin by cluster ([`remote`]). So tenants whose endpoints
@@ -370,9 +371,11 @@ impl Held {
 
     /// Takes the slots back if they're out, one branch at a time: a branch that finds another
     /// taking them waits for it and checks again. Every pool slot first, in [`PoolName`] order,
-    /// then the node's, as the server admits a request (pool, then node): a request never holds
-    /// a node-wide slot while it queues in its cluster's pools, so two requests can't each hold
-    /// what the other queues for.
+    /// then the node's, as the server admits a request (pool, then node): while every branch of
+    /// it waits, a request never holds a node-wide slot while it queues in its cluster's pools, so
+    /// two requests can't each hold what the other queues for. (A branch that queues while a
+    /// sibling runs keeps the node's slot until every branch waits: held by running work, not a
+    /// cycle.)
     async fn settle(&self) {
         loop {
             let taken = self.taken.notified();
@@ -722,17 +725,47 @@ impl ThreadPools {
 /// each item refused, single-document APIs fail with the rejection itself.
 pub(crate) async fn admit_request(ctx: &crate::rest::Ctx<'_>) -> Result<Option<Admission>, crate::error::EsResult<crate::rest::Reply>> {
     let Some(name) = pool_of(ctx.api) else { return Ok(None) };
-    let pool = ctx.cluster.thread_pools.pool(name);
-    // An internal call of a request that holds this pool's slot runs on that slot.
+    admit_in_request(ctx.cluster.thread_pools.pool(name)).await.map_err(|r| rejection_reply(ctx, &r))
+}
+
+/// A slot of `pool` for a request ([`admit_request`]); `None` when it runs on its caller's slot
+/// of that pool ([`rides_caller`]).
+async fn admit_in_request(pool: &Arc<Pool>) -> Result<Option<Admission>, Rejected> {
     if rides_caller(pool) {
         return Ok(None);
     }
-    // Queued, it holds none of the request's slots (an internal call's caller's): taking the
-    // pool's while it held the node's would be the order inversion `settle` avoids. A free slot,
-    // or a full queue's refusal, answers at the first poll.
-    match remote(pool.admit()).await {
-        Ok(a) => Ok(Some(a)),
-        Err(r) => Err(rejection_reply(ctx, &r)),
+    // Pools are taken back in `PoolName` order after a wait, and an internal call that queues
+    // holds the slot it's granted while its request takes back the others: so it may only take
+    // a pool ranked at or below every pool its request holds (a write's enrich reload: `write`,
+    // then an internal `_search`), or two requests could each hold the pool the other queues for.
+    debug_assert!(
+        HELD.try_with(|h| h.pool.lock().iter().all(|(_, slot)| pool_name(slot) as u8 >= pool.name as u8)).unwrap_or(true),
+        "an internal call on the {} pool, below one its request holds",
+        pool.name.as_str()
+    );
+    // Queued, it holds none of the request's slots (an internal call's caller's) while every
+    // branch of it waits: taking the pool's while it held the node's would be the order inversion
+    // `settle` avoids. A free slot, or a full queue's refusal, answers at the first poll. A task
+    // only from when the request holds the rest of its slots again: dropped while it takes them
+    // back, the slot counts as no completed task.
+    let granted = remote(async {
+        pool.admit().await.map(|mut a| {
+            a.completes = false;
+            a
+        })
+    })
+    .await;
+    Ok(Some(granted.map(|mut a| {
+        a.completes = true;
+        a.started = Instant::now();
+        a
+    })?))
+}
+
+fn pool_name(slot: &PoolSlot) -> PoolName {
+    match slot {
+        PoolSlot::Held(a) => a.pool.name,
+        PoolSlot::Out(p, _) => p.name,
     }
 }
 
@@ -1060,6 +1093,11 @@ mod tests {
         }
     }
 
+    /// A request's place on [`OneSlot`]'s node, admitted holding the slot.
+    fn one_slot(sem: &Arc<tokio::sync::Semaphore>) -> Arc<dyn NodeSlots> {
+        Arc::new(OneSlot { sem: sem.clone(), held: Mutex::new(Some(sem.clone().try_acquire_owned().unwrap())) })
+    }
+
     /// Two requests take back the same two slots after their waits: Q (a `_search` waiting on its
     /// inference endpoint) its own `search` slot and the node's; W (chat's `_answer`, a watch's
     /// `_execute`: no `search` slot of its own) the node's and its internal `_search`'s `search`
@@ -1071,20 +1109,17 @@ mod tests {
     async fn pool_slots_come_back_before_the_nodes_so_two_requests_never_wait_on_each_other() {
         let search = Pool::new(PoolName::Search, "n", 1, 1, Some(10), true);
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let node = |sem: &Arc<tokio::sync::Semaphore>| -> Arc<dyn NodeSlots> {
-            Arc::new(OneSlot { sem: sem.clone(), held: Mutex::new(Some(sem.clone().try_acquire_owned().unwrap())) })
-        };
         let idle = || search.stats().active == 0 && sem.available_permits() == 1;
         let (tq, rq) = tokio::sync::oneshot::channel::<()>();
         let (tw, rw) = tokio::sync::oneshot::channel::<()>();
         let s = search.clone();
-        let q = tokio::spawn(holding(Some(node(&sem)), async move {
+        let q = tokio::spawn(holding(Some(one_slot(&sem)), async move {
             let _h = hold(Some(s.admit().await.ok().unwrap()));
             remote(async { rq.await.ok() }).await;
         }));
         until("Q waits holding nothing", idle).await;
         let s = search.clone();
-        let w = tokio::spawn(holding(Some(node(&sem)), async move {
+        let w = tokio::spawn(holding(Some(one_slot(&sem)), async move {
             holding(None, async move {
                 let _h = hold(Some(s.admit().await.ok().unwrap()));
                 remote(async { rw.await.ok() }).await;
@@ -1104,6 +1139,41 @@ mod tests {
         drop(other_tenant);
         let both = tokio::time::timeout(Duration::from_secs(2), async { (q.await.is_ok(), w.await.is_ok()) }).await;
         assert_eq!(both.ok(), Some((true, true)), "deadlock: one holds the search slot and waits for the node, the other holds the node and waits for the search slot");
+    }
+
+    /// The same two requests at admission, through `rest::handle`: W (chat's `_answer`, a watch's
+    /// `_execute`), holding the node's one slot, makes an internal `_search` while Q holds the only
+    /// `search` slot and queues for the node. W's internal call queues for `search` holding
+    /// nothing, so Q takes the node, ends, and W goes on.
+    #[tokio::test]
+    async fn an_internal_call_queues_for_its_pool_holding_no_node_slot() {
+        let mut cfg = crate::ClusterConfig::new("c");
+        cfg.node_settings = vec![("thread_pool.search.size".into(), "1".into())];
+        let c = Arc::new(crate::Cluster::open(cfg, Arc::new(crate::MemoryStore::new())).await.unwrap());
+        let search = c.thread_pools.pool(PoolName::Search).clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let (tq, rq) = tokio::sync::oneshot::channel::<()>();
+        let (tw, rw) = tokio::sync::oneshot::channel::<()>();
+        let s = search.clone();
+        let q = tokio::spawn(holding(Some(one_slot(&sem)), async move {
+            let _h = hold(Some(s.admit().await.ok().unwrap()));
+            remote(async { rq.await.ok() }).await;
+        }));
+        until("Q waits holding nothing", || search.stats().active == 0 && sem.available_permits() == 1).await;
+        let w = tokio::spawn(holding(Some(one_slot(&sem)), {
+            let c = c.clone();
+            async move {
+                // CPU work, holding the node's slot.
+                let _ = rw.await;
+                crate::rest::handle(&c, crate::EsRequest::json("POST", "/_search", "{}".to_string())).await.status
+            }
+        }));
+        until("W holds the node", || sem.available_permits() == 0).await;
+        tq.send(()).unwrap();
+        until("Q took its search slot back and queues for the node", || search.stats().active == 1).await;
+        tw.send(()).unwrap();
+        let both = tokio::time::timeout(Duration::from_secs(5), async { (q.await.is_ok(), w.await.ok()) }).await;
+        assert_eq!(both.ok(), Some((true, Some(200))), "deadlock: W holds the node and queues for search, Q holds search and queues for the node");
     }
 
     /// EQL's internal point in time and `_search` pages admit on the `search` pool their caller

@@ -567,7 +567,7 @@ impl Phases {
 /// image that can't run.) The image is made here, with a layer of random bytes no daemon has.
 #[tokio::test]
 async fn a_layout_missing_a_layer_puts_no_image_in_the_daemon() {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
         eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
         return;

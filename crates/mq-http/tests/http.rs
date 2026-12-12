@@ -777,12 +777,12 @@ async fn receiver(fail_first: usize, always_fail: bool) -> (String, tokio::sync:
 }
 
 fn verify(secret: &str, h: &Hit) -> bool {
-    use hmac::{Hmac, Mac};
+    use roll_crypto::hmac::{Hmac, Mac};
     let sig = h.headers["roll-signature"].to_str().unwrap();
     let (t, v1) = sig.split_once(',').unwrap();
     let t = t.strip_prefix("t=").unwrap();
     let v1 = v1.strip_prefix("v1=").unwrap();
-    let mut m = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut m = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     m.update(format!("{t}.{}", h.body).as_bytes());
     hex::encode(m.finalize().into_bytes()) == v1
 }

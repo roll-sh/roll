@@ -11,7 +11,7 @@ use agent_proto::{GatewayClient, KeyLimits, MachineId, gateway_limits};
 use rand::RngCore;
 use roll_auth::credentials::{GATEWAY_KEY_PREFIX, checksum_ok, new_secret};
 use rusqlite::{OptionalExtension, params};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// A key from before the checksum: `rgk_` + 43 base64url characters (32 bytes).
 const LEGACY_LEN: usize = 4 + 43;

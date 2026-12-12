@@ -232,7 +232,7 @@ pub struct Occurrence {
 }
 
 fn occurrence(kind: Kind, lines: &[&str], at: i64, instance: Option<String>, deployment: Option<String>) -> Occurrence {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let (key, title) = if kind == Kind::Line {
         let m = message(lines[0]);
         (normal(m.trim()).chars().take(300).collect::<String>(), m.chars().take(300).collect())

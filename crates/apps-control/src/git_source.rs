@@ -310,11 +310,11 @@ pub async fn fetch_lfs(r: &Remote<'_>, dir: &Path) -> anyhow::Result<usize> {
             let mut res = get.send().await.map_err(|e| anyhow::anyhow!("LFS object {oid}: {}", e.without_url()))?;
             anyhow::ensure!(res.status().is_success(), "LFS object {oid}: {}", res.status());
             // Streamed to a file beside the pointer, checked as it comes, then put in its place.
-            use sha2::Digest;
+            use roll_crypto::sha2::Digest;
             use std::io::Write;
             let part = path.with_extension("roll-lfs");
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
-            let (mut h, mut n) = (sha2::Sha256::new(), 0u64);
+            let (mut h, mut n) = (roll_crypto::sha2::Sha256::new(), 0u64);
             while let Some(c) = res.chunk().await? {
                 n += c.len() as u64;
                 anyhow::ensure!(n <= *size, "LFS object {oid} is longer than its pointer says");

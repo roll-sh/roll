@@ -44,7 +44,7 @@ use s3_proto::time::http_date;
 use s3_proto::{Code, S3Error};
 use s3_store::cdn::CdnMode;
 use s3_store::{ByteStream, Class, Derived, Encryption, NewDerived, ObjectMeta, Store, StoreError};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

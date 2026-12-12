@@ -13,7 +13,7 @@
 
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// The client's opt-in, and roll's answer in discovery, for ETags.
 pub const ETAGS: &str = "roll/etag";

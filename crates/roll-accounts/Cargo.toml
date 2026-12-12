@@ -7,10 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-aes-gcm.workspace = true
+roll-crypto.workspace = true
 roll-keyring.workspace = true
 anyhow.workspace = true
-argon2.workspace = true
 async-trait.workspace = true
 aws-config.workspace = true
 aws-sdk-sesv2.workspace = true
@@ -24,15 +23,14 @@ ipnet.workspace = true
 p521.workspace = true
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["rustls", "form"] }
-ring.workspace = true
 roll-auth.workspace = true
 roll-net.workspace = true
 roll-oidc.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
+roll-tls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

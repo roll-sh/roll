@@ -16,12 +16,11 @@
 //! The salts, lengths and a key check value live in a sidecar (`.s3-sse/<key>.json`), written
 //! before the blob and removed after it. Listings report the plaintext size from it, like S3.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use anyhow::{Context, Result, bail};
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 
 use super::CustomerKey;
 
@@ -90,7 +89,7 @@ fn cipher(key: &CustomerKey, salt_hex: &str) -> Result<Aes256Gcm> {
     let salt = hex::decode(salt_hex).context("bad segment salt")?;
     anyhow::ensure!(salt.len() == 16, "bad segment salt");
     let k = zeroize::Zeroizing::new(hmac(key.bytes(), &[b"roll-local-sse-c/v1/segment", &salt]));
-    Ok(Aes256Gcm::new_from_slice(k.as_ref()).expect("32-byte key"))
+    Ok(Aes256Gcm::new(&k))
 }
 
 fn nonce(index: u64) -> [u8; 12] {
@@ -129,10 +128,8 @@ impl Encryptor {
 
     fn seal(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let last = self.index + 1 == chunks_of(self.seg_len);
-        let ct = self
-            .cipher
-            .encrypt(Nonce::from_slice(&nonce(self.index)), Payload { msg: &self.buf, aad: &aad(self.index, last, self.seg_len) })
-            .map_err(|_| anyhow::anyhow!("encrypting a chunk failed"))?;
+        // A counter nonce under a key of the segment's own (roll_crypto::aead, `seal_with_nonce`).
+        let ct = self.cipher.seal_with_nonce(&nonce(self.index), &aad(self.index, last, self.seg_len), &self.buf);
         out.extend_from_slice(&ct);
         self.buf.clear();
         self.index += 1;
@@ -205,8 +202,9 @@ pub(super) fn open(key: &CustomerKey, side: &Sidecar, c: &ChunkRead, stored: &[u
     let seg = &side.segments[c.segment];
     let last = c.index + 1 == chunks_of(seg.len);
     cipher(key, &seg.salt)?
-        .decrypt(Nonce::from_slice(&nonce(c.index)), Payload { msg: stored, aad: &aad(c.index, last, seg.len) })
-        .map_err(|_| anyhow::anyhow!("an encrypted chunk failed authentication (damaged blob or wrong key)"))
+        .open_with_nonce(&nonce(c.index), &aad(c.index, last, seg.len), stored)
+        .map(|p| p.to_vec())
+        .ok_or_else(|| anyhow::anyhow!("an encrypted chunk failed authentication (damaged blob or wrong key)"))
 }
 
 #[cfg(test)]
