@@ -941,6 +941,20 @@ password (`postgres://roll:redacted@host/main`), anything else becomes `"[redact
 may create a database without `reveal` gets the new database, not its password. `ask` for `reveal`
 counts as not allowed here: an answer is never held for a person.
 
+A credential roll makes and answers once (an `rl?_…` token, code or secret) is one too, whatever
+action its route is: adding an agents machine (`token`, `rlm_…`) or an install code (`code`,
+`rli_…`, one exchange makes a machine and its token), an owner token (`rlc_…`), a review app's
+token and secret (made or rotated), a repo webhook's generated secret, an automation's webhook
+secret when it's saved, and an apps deploy hook's `path` (`rlk_…`). Without `reveal` an `admin`
+grant does the work and gets the credential as `"[redacted]"`. Decided 2026-12-12, after a grant
+with agents `admin` and `reveal` denied got an install code in the clear. roll-access's
+`every_credential_answered_is_revealed` holds every such route (`CREDENTIAL_ANSWERS`) to it, or
+to a reason it needn't: a token made with a token is within its maker's rules, an invite link
+joins only the invited person signed in, a value request's token only puts a value in. A contract
+line under `docs/` that names an `rl?_…` credential for a `/v1/` route fails the test until the
+route is listed. A person's own session isn't redacted here (code, agents and apps aren't member
+products), so the dashboard still shows each once.
+
 A list is judged item by item: a token with `reveal` on one database and `read` on every one lists
 them all, and sees only that one's credentials (the others' are replaced). A preview's links
 (`share_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access token, so they

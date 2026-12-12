@@ -2492,7 +2492,8 @@ static ROWS: &[Row] = &[
     // A deploy hook is a credential that deploys, outside roll's tokens (no expiry, rules or
     // audit here; its URL is the secret, shown once): making, rotating or removing one is admin,
     // as an API key is. The hook's own URL isn't behind the gate.
-    row("POST", "/v1/apps/services/{id}/environments/{env}/hook", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A deploy hook's path holds its token (`rlk_…`), a standing credential that deploys.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/hook", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["path"]),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/hook", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // Waking starts compute someone pays for (and a private environment's, only its holders
     // could start): write, as waking a queues vhost is.
@@ -2756,7 +2757,8 @@ static ROWS: &[Row] = &[
     // managers too).
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/usage", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
-    row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
+    // A webhook's signing secret (`rlw_…`), when roll made it, is answered once.
+    row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")).reveals(&["secret"]),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
     row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
     // Importing a connected repo again after it failed: with the same connection, its manager's.
@@ -2787,6 +2789,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}", "code", R, Tgt::Product),
     row("PATCH", "/v1/code/owners/{owner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/owners/{owner}/", "code", ADMIN, Tgt::Product),
+    // Credentials made here and answered once: an owner token (`rlc_…`, the owner's whole roll
+    // code) and a review app's token and signing secret (`rla_…`, `rls_…`).
+    row("POST", "/v1/code/owners/{owner}/tokens", "code", ADMIN, Tgt::Product).reveals(&["token"]),
+    row("POST", "/v1/code/owners/{owner}/review-apps", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]),
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
     // An owner's public page (roll code shows each caller only the repos they read, and usage only
     // when the owner shows it or the caller manages it): reads. Following is the person's own
@@ -2816,6 +2822,7 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
     // The hosts roll code connects to and what each can do: static, nobody's.
     row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
@@ -2837,10 +2844,12 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/", "agents", M, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", Act::Body(agent_command_action), one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
-    // Adding a machine mints its long-lived machine token, as approving a login does.
-    row("POST", "/v1/code/agents/{owner}/machines", "agents", ADMIN, one(&["owner"], "owner")),
-    // An install code is a login approved in advance: one exchange makes a machine and its token.
-    row("POST", "/v1/code/agents/{owner}/install-codes", "agents", ADMIN, one(&["owner"], "owner")),
+    // Adding a machine mints its long-lived machine token, as approving a login does. The token
+    // (`rlm_…`) is a credential: redacted unless the grant may reveal (`CREDENTIAL_ANSWERS`).
+    row("POST", "/v1/code/agents/{owner}/machines", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["token"]),
+    // An install code is a login approved in advance: one exchange makes a machine and its token,
+    // so the code (`rli_…`) is a credential too.
+    row("POST", "/v1/code/agents/{owner}/install-codes", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["code"]),
     // A share is an anonymous link to a copy of the thread (prompts, code, tool output): how its
     // content leaves the owner, as previews' and secrets' shares are.
     row("POST", "/v1/code/agents/{owner}/threads/{thread}/shares", "agents", REVEAL, one(&["owner"], "owner")),
@@ -2935,6 +2944,10 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/bots/pool/machines/{machine}", "agents", ADMIN, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
+    // Saving an automation with a webhook trigger answers its secret (`rlh_…`) once, as rotating
+    // it above does: redacted unless the grant may reveal.
+    row("POST", "/v1/code/agents/{owner}/automations", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]),
+    row("PUT", "/v1/code/agents/{owner}/automations/{id}", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,
     // `{owner}` and the decoded `{name}` joined (`acme/shop/web`). The registry's token exchange
     // answers only what the presented credential could already do; the registry itself asks
@@ -3288,5 +3301,91 @@ mod tests {
         routes.sort();
         routes.dedup();
         assert_eq!(routes.len(), n, "a route and method has two rows");
+    }
+
+    /// Why a route that answers an invite link needn't reveal it.
+    const INVITE: &str = "the link is accepted only by the invited person, signed in (their user or address), at a role the inviter may still give";
+    /// Why a credential a token makes for its caller needn't reveal it.
+    const BOUNDED: &str = "a token made with a token is within its maker's rules, so it hands the caller nothing it can't already do";
+
+    /// Routes that answer a credential roll makes (`rl?_…`), with the answer field it's in. Each
+    /// row reveals that field (redacted unless the grant may reveal), is a `reveal` row itself, or
+    /// says why not. A route answering a new one goes here: a contract line that starts with
+    /// `METHOD /v1/…` (or a table row whose first cell does) and names one fails the test until
+    /// it's listed.
+    const CREDENTIAL_ANSWERS: &[(&str, &str, &str, Option<&str>)] = &[
+        ("POST", "/v1/code/agents/{owner}/machines", "token", None),
+        ("POST", "/v1/code/agents/{owner}/install-codes", "code", None),
+        ("POST", "/v1/code/owners/{owner}/tokens", "token", None),
+        ("POST", "/v1/code/owners/{owner}/review-apps", "token", None),
+        ("POST", "/v1/code/owners/{owner}/review-apps", "secret", None),
+        ("POST", "/v1/code/review-apps/{id}/rotate", "token", None),
+        ("POST", "/v1/code/review-apps/{id}/rotate", "secret", None),
+        ("POST", "/v1/code/owners/{owner}/ci/runners", "token", None),
+        ("POST", "/v1/code/repos/{owner}/{repo}/webhooks", "secret", None),
+        ("POST", "/v1/code/agents/{owner}/automations", "webhook_secret", None),
+        ("PUT", "/v1/code/agents/{owner}/automations/{id}", "webhook_secret", None),
+        ("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "secret", None),
+        ("POST", "/v1/apps/services/{id}/environments/{env}/hook", "path", None),
+        ("POST", "/v1/previews/projects/{project}/hooks", "path", None),
+        ("POST", "/v1/secrets/projects/{project}/gateways", "token", None),
+        ("POST", "/v1/access/tokens", "token", Some(BOUNDED)),
+        ("POST", "/v1/access/tokens/{id}/rotate", "token", Some(BOUNDED)),
+        ("POST", "/v1/workspace/projects/{id}/invites", "url", Some(INVITE)),
+        ("POST", "/v1/orgs/{org}/invites", "url", Some(INVITE)),
+        ("POST", "/v1/orgs/{org}/invites/{invite}/resend", "url", Some(INVITE)),
+        ("POST", "/v1/secrets/projects/{project}/environments/{env}/value-requests", "token", Some("its holder only puts one value into the folder, which the caller's write already does; it reads nothing")),
+        ("POST", "/v1/code/agents/login/poll", "token", Some("no grant calls it: a device's own poll, answered once to the holder of its device or install code")),
+        ("GET", "/v1/code/agents/connect", "-", Some("takes a machine token, answers none")),
+        ("POST", "/v1/previews/hooks/{secret}", "-", Some("takes a hook's secret in its path, answers none")),
+    ];
+
+    /// docs/permissions.md, "Credentials in answers": a grant that may not reveal never gets a
+    /// credential roll makes in the clear, whatever else it may do.
+    #[test]
+    fn every_credential_answered_is_revealed() {
+        for &(m, route, field, why) in CREDENTIAL_ANSWERS {
+            if why.is_some() {
+                continue;
+            }
+            let f = find(m, route, route).unwrap_or_else(|| panic!("{m} {route} has no row"));
+            assert_eq!(f.row.route, route, "{m} {route} is decided by a prefix: give it its own row");
+            let revealed = f.row.reveals.contains(&field) || f.row.action(m, &[], None) == Action::Reveal;
+            assert!(revealed, "{m} {route} answers a credential in `{field}`: `.reveals(&[\"{field}\"])`, or say why not");
+        }
+        // Every contract line that names a credential is listed.
+        fn credential(line: &str) -> bool {
+            let b = line.as_bytes();
+            (0..b.len().saturating_sub(3)).any(|i| (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && b[i] == b'r' && b[i + 1] == b'l' && b[i + 2].is_ascii_lowercase() && b[i + 3] == b'_')
+        }
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "md") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut docs = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs"), &mut docs);
+        assert!(docs.len() > 10, "docs/ is where the contracts are");
+        let mut missing = Vec::new();
+        for path in docs {
+            for line in std::fs::read_to_string(&path).unwrap().lines().filter(|l| credential(l)) {
+                let shaped = line.trim_start().trim_start_matches("| ").trim_start_matches('`');
+                let mut words = shaped.split(|c: char| c.is_whitespace() || c == '`').filter(|w| !w.is_empty());
+                let (Some(m), Some(route)) = (words.next(), words.next()) else { continue };
+                if !matches!(m, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") || !route.starts_with("/v1/") {
+                    continue;
+                }
+                let route = route.split('?').next().unwrap_or(route);
+                if !CREDENTIAL_ANSWERS.iter().any(|&(lm, lr, _, _)| lm == m && lr == route) {
+                    missing.push(format!("{m} {route} ({})", path.display()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "these contract lines name a credential; list each in CREDENTIAL_ANSWERS: {missing:#?}");
     }
 }

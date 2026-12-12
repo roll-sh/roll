@@ -55,7 +55,6 @@ GET /v1/apps/services/{id}/environments/{env}/variables
 GET /v1/apps/services/{id}/environments/{env}/volume/backups
 GET /v1/apps/services/{id}/links
 GET /v1/code/agents/{owner}/automations
-POST /v1/code/agents/{owner}/automations
 GET /v1/code/agents/{owner}/automations/catalog
 GET /v1/code/agents/{owner}/automations/notices
 GET /v1/code/agents/{owner}/automations/runs
@@ -65,7 +64,6 @@ POST /v1/code/agents/{owner}/automations/runs/{run}/retry
 POST /v1/code/agents/{owner}/automations/test
 DELETE /v1/code/agents/{owner}/automations/{id}
 GET /v1/code/agents/{owner}/automations/{id}
-PUT /v1/code/agents/{owner}/automations/{id}
 POST /v1/code/agents/{owner}/automations/{id}/disable
 POST /v1/code/agents/{owner}/automations/{id}/enable
 POST /v1/code/agents/{owner}/automations/{id}/run
@@ -141,12 +139,10 @@ PUT /v1/code/owners/{owner}/hosts/{id}
 GET /v1/code/owners/{owner}/hosts/{id}/repos
 PUT /v1/code/owners/{owner}/pins
 GET /v1/code/owners/{owner}/review-apps
-POST /v1/code/owners/{owner}/review-apps
 DELETE /v1/code/owners/{owner}/review-provider
 GET /v1/code/owners/{owner}/review-provider
 PUT /v1/code/owners/{owner}/review-provider
 GET /v1/code/owners/{owner}/tokens
-POST /v1/code/owners/{owner}/tokens
 DELETE /v1/code/owners/{owner}/tokens/{id}
 GET /v1/code/repos/{owner}/{repo}/audit
 GET /v1/code/repos/{owner}/{repo}/blame/{rev}/{*path}
@@ -194,7 +190,6 @@ POST /v1/code/repos/{owner}/{repo}/work/claim
 GET /v1/code/repos/{owner}/{repo}/work/{number}
 GET /v1/code/review-apps/{id}/deliveries
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver
-POST /v1/code/review-apps/{id}/rotate
 POST /v1/code/threads/{id}/apply
 POST /v1/code/threads/{id}/comments
 POST /v1/code/threads/{id}/resolve
