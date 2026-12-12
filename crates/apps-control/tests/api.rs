@@ -2488,7 +2488,8 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
 
 /// A preview's first-deploy command (Heroku review apps' `postdeploy`): once in a pv- environment
 /// after its first deploy goes live, as a job, never on its later deploys or in production; the
-/// default branch's command, never the change's; a failure said on the preview while its
+/// default branch's command, never the change's; once after a restart, one a lost process ran
+/// ended as interrupted, and run again when asked; a failure said on the preview while its
 /// deployment stays live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_previews_seed_runs_once_after_its_first_deploy() {
@@ -2519,6 +2520,29 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!((ran("exit 0"), ran("exit 7")), (1, 0), "once, the default branch's, never production's: {:?}", w.fake.commands_made.lock());
     assert!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1.get("preview_seed").is_none());
+    // A restart or a takeover (`resume_service`) runs a due seed once; one `running` whose job
+    // no process has ends failed as interrupted, and `POST …/preview-seed` runs it again: now,
+    // its deployment live and current.
+    let key = format!("preview_seed:{id}/pv-3:{}", w.apps.store.environment(&id, "pv-3").unwrap().created_at);
+    w.apps.store.update_state(&key, |_| Some(json!({"status": "due"}).to_string())).unwrap();
+    w.apps.resume_service(&id).await;
+    get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    w.apps.resume_service(&id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ran("exit 0"), 2, "once");
+    w.apps.store.update_state(&key, |_| Some(json!({"status": "running", "job": "job_gone"}).to_string())).unwrap();
+    w.apps.resume_service(&id).await;
+    let e = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "failed").await;
+    assert!(e["preview_seed"]["error"].as_str().unwrap().contains("interrupted"), "{e}");
+    let again = format!("{pv}/preview-seed");
+    let (st, r) = call(&w.api, "POST", &again, None).await;
+    assert_eq!((st, r["now"].as_bool()), (StatusCode::OK, Some(true)), "{r}");
+    get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    assert_eq!(ran("exit 0"), 3);
+    // A succeeded one runs again only on fresh data (a reset); production has none.
+    let (st, r) = call(&w.api, "POST", &again, None).await;
+    assert!(st == StatusCode::CONFLICT && r.to_string().contains("data reset"), "{st} {r}");
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/preview-seed"), None).await.0, StatusCode::BAD_REQUEST);
     // A seed that fails is said on the preview and in its log; its deployment stays live.
     w.code.push("c3c3c3c3c3c3", "a failing seed", &[("roll.toml", &seed("exit 3"))]);
     let pv4 = format!("/v1/apps/services/{id}/environments/pv-4");

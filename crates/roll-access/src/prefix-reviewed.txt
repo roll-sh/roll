@@ -166,6 +166,12 @@ GET /v1/code/repos/{owner}/{repo}/paths/{rev}
 GET /v1/code/repos/{owner}/{repo}/queue
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}
 GET /v1/code/repos/{owner}/{repo}/refs
+GET /v1/code/repos/{owner}/{repo}/releases
+POST /v1/code/repos/{owner}/{repo}/releases
+GET /v1/code/repos/{owner}/{repo}/releases/latest
+GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}
+PATCH /v1/code/repos/{owner}/{repo}/releases/{id}
+DELETE /v1/code/repos/{owner}/{repo}/releases/{id}
 GET /v1/code/repos/{owner}/{repo}/landings
 GET /v1/code/repos/{owner}/{repo}/review-settings
 GET /v1/code/repos/{owner}/{repo}/reviewer
@@ -329,7 +335,6 @@ GET /v1/code/work/{id}/blockers
 PUT /v1/code/work/{id}/blockers
 GET /v1/code/work/{id}/plan
 PUT /v1/code/work/{id}/plan
-POST /v1/code/work/{id}/plan/approve
 GET /v1/code/work/{id}/goal
 GET /v1/code/work/{id}/bot-sessions
 GET /v1/code/work/{id}/comments

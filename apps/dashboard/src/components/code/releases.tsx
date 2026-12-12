@@ -1,0 +1,259 @@
+import { FileArchive, Tag } from "lucide-react";
+import { useState } from "react";
+import { Markdown } from "@/components/code/markdown";
+import { Link } from "@/components/link";
+import { releaseHref, treeHref } from "@/components/repo/paths";
+import { btn, Confirm, ErrorNote, input, primary } from "@/components/ui";
+import type { NewRelease, Release } from "@/lib/code-api";
+import { releasesApi } from "@/lib/releases-api";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
+import { ROLL_API } from "@/lib/roll-api";
+import { ago } from "@/lib/time";
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** A release's source archives (`…/archive/{tag}.zip`): each part of a tag encoded (it may hold `/`). */
+const archive = (repo: string, tag: string, ext: "zip" | "tar.gz") => `${ROLL_API}/v1/code/repos/${repo}/archive/${tag.split("/").map(encodeURIComponent).join("/")}.${ext}`;
+
+function Badge({ children, strong = false }: { children: string; strong?: boolean }) {
+  return <span className={`shrink-0 rounded-full border border-line-2 px-2 py-px text-[11px] ${strong ? "text-fg" : "text-muted"}`}>{children}</span>;
+}
+
+/**
+ * One release (GitHub's): its title, what it is (latest, a prerelease, a draft), who published
+ * it when, its notes and its source archives. Its writers edit, publish or delete it here.
+ */
+export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }: { repo: string; release: Release; now: number; writer: boolean; linked: boolean; onChanged: (r: Release | null) => void }) {
+  const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const act = async (f: () => Promise<Release | null>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      onChanged(await f());
+      setMode("view");
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (mode === "edit") return <ReleaseForm repo={repo} release={r} onCancel={() => setMode("view")} onSaved={(x) => (setMode("view"), onChanged(x))} />;
+  const when = r.published_at ?? r.created_at;
+  return (
+    <article className="rounded-xl border border-line bg-panel">
+      <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-line px-5 py-4">
+        <h2 className="min-w-0 text-[20px] font-semibold tracking-[-0.04em]">
+          {linked ? (
+            <Link href={releaseHref(repo, r.tag)} className="hover:underline">
+              {r.name}
+            </Link>
+          ) : (
+            r.name
+          )}
+        </h2>
+        {r.latest && <Badge strong>Latest</Badge>}
+        {r.prerelease && <Badge>Pre-release</Badge>}
+        {r.draft && <Badge>Draft</Badge>}
+        {writer && (
+          <span className="ml-auto flex gap-2">
+            {r.draft && (
+              <button type="button" className={btn} disabled={busy} onClick={() => void act(() => releasesApi.update(repo, r.id, { draft: false }))}>
+                Publish
+              </button>
+            )}
+            <button type="button" className={btn} disabled={busy} onClick={() => setMode("edit")}>
+              Edit
+            </button>
+            <button type="button" className={btn} disabled={busy} onClick={() => setMode("delete")}>
+              Delete
+            </button>
+          </span>
+        )}
+        <p className="flex basis-full flex-wrap items-center gap-x-2 text-[13px] text-muted">
+          <Link href={treeHref(repo, r.tag)} className="inline-flex items-center gap-1 font-mono text-[12px] hover:text-fg">
+            <Tag className="size-3.5" strokeWidth={1.5} /> {r.tag}
+          </Link>
+          {r.changeset === null && <span className="text-subtle">(the tag is gone)</span>}
+          <span>
+            {r.author ? (
+              <>
+                <Link href={`/${r.author.name}`} className="font-medium text-fg/85 hover:underline">
+                  {r.author.display_name || r.author.name}
+                </Link>{" "}
+                {r.draft ? "drafted it" : "released it"}
+              </>
+            ) : r.draft ? (
+              "drafted"
+            ) : (
+              "released"
+            )}{" "}
+            {ago(when, now)}
+          </span>
+        </p>
+      </header>
+      {mode === "delete" && (
+        <div className="px-5 pt-4">
+          <Confirm word={r.tag} action="Delete release" busy={busy} onConfirm={() => void act(async () => (await releasesApi.remove(repo, r.id), null))} onCancel={() => setMode("view")}>
+            Delete the release {r.name}? Its tag stays, with its files.
+          </Confirm>
+        </div>
+      )}
+      <div className="px-5 py-4">
+        {r.body.trim() ? <Markdown source={r.body} repo={repo} className="text-[14px]" /> : <p className="text-[13px] text-subtle">No notes.</p>}
+        <ErrorNote error={error} />
+      </div>
+      {r.changeset !== null && (
+        <footer className="border-t border-line px-5 py-3">
+          <h3 className="text-[12px] font-medium text-muted">Assets</h3>
+          <ul className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
+            {(["zip", "tar.gz"] as const).map((ext) => (
+              <li key={ext}>
+                <a href={archive(repo, r.tag, ext)} download className="inline-flex items-center gap-1.5 text-accent hover:underline">
+                  <FileArchive className="size-3.5" strokeWidth={1.5} /> Source code ({ext})
+                </a>
+              </li>
+            ))}
+          </ul>
+        </footer>
+      )}
+    </article>
+  );
+}
+
+/**
+ * A release made or changed: its tag (made at a branch when new), title, notes with a preview,
+ * and whether it's a prerelease; published, or saved as a draft. A new one's text is kept with
+ * the repo for the tab's life, as a comment's is.
+ */
+export function ReleaseForm({
+  repo,
+  release,
+  initialTag = "",
+  branches = [],
+  defaultBranch = "",
+  onCancel,
+  onSaved,
+}: {
+  repo: string;
+  release?: Release;
+  initialTag?: string;
+  /** Where a new tag can be made. */
+  branches?: string[];
+  defaultBranch?: string;
+  onCancel: () => void;
+  onSaved: (r: Release) => void;
+}) {
+  const fresh = { tag: initialTag, target: defaultBranch, name: "", body: "", prerelease: false };
+  const [draft, setDraft] = useDraft(`release:${repo}:${release?.id ?? "new"}`, () => (release ? { tag: release.tag, target: "", name: release.name === release.tag ? "" : release.name, body: release.body, prerelease: release.prerelease } : fresh));
+  const [preview, setPreview] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dirty = release ? draft.body !== release.body || draft.name !== (release.name === release.tag ? "" : release.name) : !!(draft.tag.trim() || draft.name.trim() || draft.body.trim());
+  useLeaveGuard(dirty && !busy);
+  const set = (patch: Partial<typeof draft>) => setDraft((d) => ({ ...d, ...patch }));
+  const save = async (asDraft: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = release
+        ? await releasesApi.update(repo, release.id, { name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease })
+        : await releasesApi.create(repo, { tag: draft.tag.trim(), target: draft.target || undefined, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
+      // Published or saved: a new release's form starts empty next time.
+      if (!release) setDraft(fresh);
+      onSaved(r);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const ready = !busy && (!!release || draft.tag.trim().length > 0);
+  return (
+    <form
+      className="space-y-4 rounded-xl border border-line bg-panel p-5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save(false);
+      }}
+    >
+      <div className="flex flex-wrap gap-3">
+        <label className="flex min-w-48 flex-1 flex-col gap-1 text-[12px] text-muted">
+          Tag
+          <input
+            className={`${input} font-mono`}
+            value={draft.tag}
+            onChange={(e) => set({ tag: e.target.value })}
+            placeholder="v1.0.0"
+            disabled={!!release}
+            required
+            autoFocus={!release && !initialTag}
+            spellCheck={false}
+          />
+        </label>
+        {!release && branches.length > 0 && (
+          <label className="flex min-w-40 flex-col gap-1 text-[12px] text-muted">
+            Made at, when new
+            <select className={input} value={draft.target} onChange={(e) => set({ target: e.target.value })}>
+              {branches.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      <label className="flex flex-col gap-1 text-[12px] text-muted">
+        Title
+        <input className={input} value={draft.name} onChange={(e) => set({ name: e.target.value })} placeholder={draft.tag.trim() || "The tag, when empty"} maxLength={200} />
+      </label>
+      <div className="rounded-lg border border-line focus-within:border-line-2">
+        <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5" role="tablist" aria-label="Write or preview">
+          {(
+            [
+              ["Write", false],
+              ["Preview", true],
+            ] as const
+          ).map(([label, p]) => (
+            <button key={label} type="button" role="tab" aria-selected={preview === p} onClick={() => setPreview(p)} className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+        {preview ? (
+          <div className="min-h-40 px-4 py-3" role="tabpanel" aria-label="Preview">
+            {draft.body.trim() ? <Markdown source={draft.body} repo={repo} className="text-[14px]" /> : <p className="text-[13px] text-subtle">Nothing to preview.</p>}
+          </div>
+        ) : (
+          <textarea
+            aria-label="Release notes"
+            className="block min-h-40 w-full resize-y bg-transparent px-4 py-3 text-[13.5px] outline-none placeholder:text-subtle"
+            value={draft.body}
+            onChange={(e) => set({ body: e.target.value })}
+            placeholder="What changed, in markdown"
+          />
+        )}
+      </div>
+      <label className="flex items-center gap-2 text-[13px] text-muted">
+        <input type="checkbox" checked={draft.prerelease} onChange={(e) => set({ prerelease: e.target.checked })} />
+        A pre-release: not ready for production, never the latest
+      </label>
+      <ErrorNote error={error} />
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="submit" className={primary} disabled={!ready}>
+          {release ? "Save" : "Publish release"}
+        </button>
+        {!release && (
+          <button type="button" className={btn} disabled={!ready} onClick={() => void save(true)}>
+            Save draft
+          </button>
+        )}
+        <button type="button" className={btn} disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}

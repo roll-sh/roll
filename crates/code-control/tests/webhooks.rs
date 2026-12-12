@@ -1027,6 +1027,28 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     a.code.emit_project(&a.code.find_repo("acme", "api").unwrap().id, "masking", masking.clone()).unwrap();
     assert_eq!(ev.next("masking").await, masking);
 
+    // release = {action, release: Release}: published (the latest), a draft saved then published,
+    // edited, deleted (as it was).
+    let rel = a.ok("POST", &format!("{P}/releases"), Some(json!({ "tag": "v1.0.0", "body": "one" }))).await;
+    let got = ev.next("release").await;
+    assert_eq!(keys(&got), ["action", "release"]);
+    assert_eq!((got["action"].as_str(), &got["release"], &got["release"]["latest"]), (Some("published"), &rel, &json!(true)));
+    assert_eq!(
+        keys(&got["release"]),
+        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "created_at", "published_at"])
+    );
+    let draft = a.ok("POST", &format!("{P}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true }))).await;
+    assert_eq!((ev.next("release").await["action"].as_str(), draft["latest"].as_bool()), (Some("created"), Some(false)));
+    let rid = draft["id"].as_str().unwrap().to_string();
+    let published = a.ok("PATCH", &format!("{P}/releases/{rid}"), Some(json!({ "draft": false }))).await;
+    let got = ev.next("release").await;
+    assert_eq!((got["action"].as_str(), &got["release"], published["latest"].as_bool()), (Some("published"), &published, Some(true)));
+    a.ok("PATCH", &format!("{P}/releases/{rid}"), Some(json!({ "body": "two" }))).await;
+    assert_eq!(ev.next("release").await["action"], "edited");
+    assert_eq!(a.req("DELETE", &format!("{P}/releases/{rid}"), None, None).await.0, StatusCode::NO_CONTENT);
+    let got = ev.next("release").await;
+    assert_eq!((got["action"].as_str(), got["release"]["id"].as_str(), got["release"]["body"].as_str()), (Some("deleted"), Some(rid.as_str()), Some("two")));
+
     // comment = {action, comment: Comment, subject: {kind, id, repo}}: a person's (ada's).
     let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
     let (s, posted) = signed_in(&a, &ada, "POST", &format!("/v1/code/changes/{id}/comments"), Some(json!({ "body": "looks right" }))).await;

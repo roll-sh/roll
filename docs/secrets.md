@@ -6184,6 +6184,17 @@ has the commit before roll hears of it, so a value found is a leak.
   adds since its merge base: the check stays failing while the branch still adds a value, so a
   clean commit on top doesn't hide it. Lines are cut into candidates as `roll secrets scan` cuts
   them.
+  - **The merge base** is the newest commit the branch shares with the default branch, as
+    `git merge-base` and GitHub's three-dot compare take it. After merging the default branch,
+    that's what it merged.
+  - **Why it changed (2026-12-12).** It used to be the first commit on the branch's first-parent
+    chain that the default branch had. A merge's first parent is the branch itself, so that walk
+    went back to where the branch was first cut and counted everything the default branch did
+    since as the branch's. A long branch that merged main ran out of candidates in main's own
+    files ("Read 0 new commits and the branch since it left the default branch … past 20000
+    candidates") and failed without having found anything.
+  - **No merge base.** A branch that shares no commit with the default branch close enough to
+    find (5,000 of its own commits) is named as unread, never read whole.
 - **Bounds.** At most 1,000 commits, 256 MiB read, files up to 64 MiB, lines up to 8 MiB and
   20,000 candidates a push (one scan). What isn't read is named in the check run and the check
   fails ("Couldn't read all of this push"): never passed unread. Binary files aren't text and

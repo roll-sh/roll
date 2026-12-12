@@ -292,6 +292,33 @@ FileDiff = {path, old_path: string | null, change: "added" | "modified" | "delet
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Releases
+
+Paths under `/v1/code/repos/{owner}/{repo}`. A release (GitHub's) is a tag with a title and notes;
+its downloads are the archives of its tag (`/archive/{tag}.zip`, `.tar.gz`). Anyone who reads the
+repo reads published releases; its writers also read drafts, and make, change and delete releases.
+Deleting a release keeps its tag. MCP: `list_releases`, `create_release`.
+
+```
+GET    /releases?before=&limit= → Release[] newest first (made); drafts for writers only; `before` the
+       last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
+GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
+GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
+       draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
+       (404 for a target that isn't one); one that does stays where it is (409 `tag_exists` for a
+       `target` elsewhere). 400 for a name git refuses (`git check-ref-format`, at most 200), a
+       title past 200 or notes past 125,000 characters; 409 `release_exists` for a tag with one
+PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers); publishing a draft dates
+       it (`published_at`), making one a draft again undates it
+DELETE /releases/{id} → 204 (writers): the release, never its tag
+
+Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
+           prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
+           changeset: string | null /* its tag's now; null once the tag is gone */, git: sha | null,
+           created_at, published_at: number | null /* null for a draft */}
+```
+
 ## Writing and landing
 
 ```
@@ -1590,13 +1617,15 @@ GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[] 
 ## Events (SSE)
 
 `GET /v1/code/repos/{owner}/{repo}/events` sends the event types `landed`, `change`, `work`, `check`,
-`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot` and `bot_request`. Repo webhooks get the same events with the same data.
+`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot`, `bot_request` and `release`. Repo webhooks get the same events with the same data.
 A `bot` event is a bot's session in the repo moving: `{action: "session.opened" | "turn.queued" | "turn.started" | "turn.held" | "turn.finished" | "session.stopped" | "session.ended",
 bot: PublicBot, session: SessionSummary, turn: Turn | null}`; a `bot_request` event is one of its requests: `{action: "opened" | "answered" | "expired" | "withdrawn",
 bot: PublicBot, session: SessionSummary, request: BotRequest}`. Each is promised in the write that made the change and read once it committed, so it's the
 state that change made. A chat's words aren't in them: the turn's `message`, `reply`, `steers` and its report's `summary` and `left`
 are empty, and a request's `body` and answer `text` too. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
 A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
+A `release` event is `{action: "published" | "created" /* a draft saved */ | "edited" | "deleted", release: Release}` (Releases),
+promised in the write that made it; a deleted release is as it was, its tag kept.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
@@ -1650,7 +1679,7 @@ GET    /v1/code/repos/{owner}/{repo}/leaks?history= → {head, files, found: [{k
 GET    /v1/code/repos/{owner}/{repo}/webhooks → Webhook[]                       writers (401 anonymous, 403 others)
 POST   /v1/code/repos/{owner}/{repo}/webhooks {url, events?, secret?, active?}
        → 201 {webhook: Webhook, ping: delivery id, secret? /* only when roll generated it: shown once */}
-       events: any of landed, change, review, thread, check, queue, work, preview, push, budget, masking, comment, or ["*"] (default
+       events: any of landed, change, review, thread, check, queue, work, preview, push, budget, masking, comment, release, or ["*"] (default
        ["landed"]); secret: 16-200 characters (default: generated, rlw_…); 400 bad url/events/secret, or
        no ROLL_SECRET_KEY on the server (also for PATCH); at most 20 per repo (422)
 GET    /v1/code/repos/{owner}/{repo}/webhooks/{id} → Webhook · PATCH {url?, events?, secret?, active?} → Webhook

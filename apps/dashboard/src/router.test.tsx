@@ -18,6 +18,8 @@ describe("the route tree", () => {
     expect(route("/dashboard")).toBe("/dashboard/");
     expect(route("/acme/web/queue")).toBe("/$owner/$repo/queue");
     expect(route("/acme/web/settings")).toBe("/$owner/$repo/settings");
+    expect(route("/acme/web/releases")).toBe("/$owner/$repo/releases/$");
+    expect(router.getMatchedRoutes("/acme/web/releases/tag/release/2026-12")[1]).toMatchObject({ _splat: "tag/release/2026-12" });
     expect(route("/dashboard/code")).toBe("/dashboard/code/");
     expect(route("/dashboard/storage/-/iam")).toBe("/dashboard/storage/-/iam");
     expect(route("/dashboard/storage/photos")).toBe("/dashboard/storage/$bucket");

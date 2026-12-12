@@ -386,6 +386,37 @@ export interface Ref {
   git: string | null;
 }
 
+/** A release (docs/code/http-api.md, "Releases"): a tag with a title and notes; its downloads are its tag's archives. */
+export interface Release {
+  id: string;
+  tag: string;
+  /** Its title: the tag when it has none. */
+  name: string;
+  /** Markdown. */
+  body: string;
+  draft: boolean;
+  prerelease: boolean;
+  /** The newest published release that isn't a prerelease. */
+  latest: boolean;
+  author: { name: string; display_name: string } | null;
+  /** Its tag's changeset now; null once the tag is gone. */
+  changeset: string | null;
+  git: string | null;
+  created_at: number;
+  /** Null for a draft. */
+  published_at: number | null;
+}
+
+export interface NewRelease {
+  tag: string;
+  /** Where a new tag is made (a branch, tag or changeset); the default branch. */
+  target?: string;
+  name?: string;
+  body?: string;
+  draft?: boolean;
+  prerelease?: boolean;
+}
+
 // ── reading code ──
 
 export type EntryKind = "file" | "dir" | "symlink" | "submodule";
@@ -1625,7 +1656,7 @@ export interface LeakScan {
 
 // ── webhooks and commit statuses ──
 
-export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking"] as const;
+export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "release"] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 
 export interface Webhook {
@@ -1982,6 +2013,8 @@ export interface CodeEvents {
   bot: { action: string; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; turn: unknown };
   /** One of a bot session's requests opened or moved on. */
   bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
+  /** A release published, a draft saved, edited or deleted (Releases). */
+  release: { action: "published" | "created" | "edited" | "deleted"; release: Release };
 }
 
 // ── client ──
@@ -2364,7 +2397,7 @@ export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 
 
 export type EventHandlers = { [K in keyof CodeEvents]?: (data: CodeEvents[K]) => void } & { open?: (open: boolean) => void };
 
-const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request"];
+const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request", "release"];
 
 /** Route one raw event to its handler; unknown kinds and bad JSON are dropped. */
 export function dispatchEvent(handlers: EventHandlers, kind: string, data: string) {

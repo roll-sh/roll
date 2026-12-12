@@ -392,6 +392,78 @@ impl Apps {
         self.changed(service);
         Ok(serde_json::json!({ "emptied": emptied, "seed": seed, "notes": said }))
     }
+
+    /// `POST …/environments/{env}/preview-seed` (a person's "run it again"; any writer's, who may
+    /// run any job there): a `failed` or `cancelled` seed (or a `skipped` one, now that it has a
+    /// command and no volume) set `due` again, a compare-and-set from the record it read. It runs
+    /// now when the live deployment is the one it would run from (live, awake, nothing on the
+    /// way, no change since it went live), else after the next deploy that goes live, as a data
+    /// reset's does. One already `due` is left as it is; one that succeeded runs again only on
+    /// fresh data (a reset), and one under way is a 409.
+    pub async fn seed_again(self: &Arc<Self>, service: &str, env: &str) -> Result<serde_json::Value> {
+        if !env.starts_with("pv-") {
+            return Err(Error::BadRequest(format!("{env} isn't a preview's environment (pv-…): only a preview has a seed")));
+        }
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
+        if !seeds(&row) {
+            return Err(Error::BadRequest(format!("{env} was kept (not ephemeral): only a preview has a seed")));
+        }
+        if svc.run.volume.is_some() {
+            return Err(Error::Conflict(format!("its seed doesn't run: {VOLUME_SKIP}")));
+        }
+        match self.seed_command(&svc, &row).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(Error::Conflict(format!("{} has no preview_seed (run.preview_seed, or roll.toml's [app.run] at the default branch's head)", svc.name))),
+            Err(e) => return Err(Error::Conflict(format!("its command wasn't read from the default branch: {e:#}"))),
+        }
+        let (k, d) = (seed_key(service, env, row.created_at), PreviewSeed::default().value());
+        // Read and set in one write: what it was decides, and nothing moves it in between.
+        // `Ok(())`: set due; `Err(was)`: left as it was (None: there's no record yet).
+        let moved = self
+            .db(move |s| {
+                let mut moved = Err(None);
+                s.update_state(&k, |old| {
+                    let rec = old.and_then(read);
+                    // Skipped: for want of a command or for a volume, neither so now (checked above).
+                    let again = rec.as_ref().is_some_and(|r| matches!(r.status, SeedStatus::Failed | SeedStatus::Cancelled | SeedStatus::Skipped));
+                    moved = if again { Ok(()) } else { Err(rec) };
+                    again.then(|| d.clone())
+                })?;
+                Ok(moved)
+            })
+            .await?;
+        if let Err(was) = moved {
+            return match was.map(|r| r.status) {
+                None => Err(Error::Conflict(format!("nothing has gone live in {env} yet: its seed runs after its first deploy"))),
+                Some(SeedStatus::Due) => Ok(serde_json::json!({ "seed": SeedStatus::Due, "now": false })),
+                Some(SeedStatus::Succeeded) => Err(Error::Conflict(format!("{env}'s seed succeeded: a data reset (roll previews' reset) runs it again, on fresh data"))),
+                Some(_) => Err(Error::Conflict(format!("{env}'s seed is running: wait for it to end"))),
+            };
+        }
+        let now = self.seed_runs_now(&svc, &row).await;
+        let log = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
+        log.line(if now { "preview seed due again: it runs now" } else { "preview seed due again: it runs after the next deploy goes live" });
+        if now {
+            let (this, sid, e) = (self.clone(), service.to_string(), env.to_string());
+            tokio::spawn(async move { this.preview_seed(&sid, &e).await });
+        }
+        self.changed(service);
+        Ok(serde_json::json!({ "seed": SeedStatus::Due, "now": now }))
+    }
+
+    /// Whether the environment's live deployment is the one a seed set due now would run from:
+    /// one is live and awake, none is on the way, and nothing changed since it went live (else
+    /// the next deploy's switch runs it, with what that deploy carries).
+    async fn seed_runs_now(self: &Arc<Self>, svc: &ServiceRow, row: &EnvRow) -> bool {
+        let Some(active) = row.active.clone() else { return false };
+        let (sid, e) = (svc.id.clone(), row.name.clone());
+        let on_the_way = self.db(move |s| Ok(s.pending_deployments(&sid)?.iter().any(|d| d.environment == e))).await.unwrap_or(true);
+        if on_the_way || self.needs_deploy(svc, row, &active).await.unwrap_or(true) {
+            return false;
+        }
+        self.load_live(&svc.id, &row.name).await.is_ok_and(|l| !l.paused())
+    }
 }
 
 fn read(value: &str) -> Option<PreviewSeed> {

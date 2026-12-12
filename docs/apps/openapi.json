@@ -4797,6 +4797,43 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/preview-seed": {
+      "post": {
+        "description": "Answers `{ seed: \"due\", now: boolean /* it runs now; false: after the next deploy that goes live */ }`: a preview's seed run again (README \"A preview's first-deploy command\"). A `failed` or `cancelled` one (or a `skipped` one, now that it has a command and no volume) is set `due` again, a compare-and-set from what was read; it runs now when the live deployment is the one it would run from (live, awake, none on the way, no change since it went live), else after the next deploy goes live. One already `due`: 200, nothing changes (`now: false`). 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 when the service has no `preview_seed` (or its data is its own volume), before its first deploy went live, while the seed runs, or once it succeeded (a data reset runs it again, on fresh data).",
+        "operationId": "postServicesIdEnvironmentsEnvPreviewSeed",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ seed: \"due\", now: boolean /* it runs now; false: after the next deploy that goes live */ }`: a preview's seed run again (README \"A preview's first-deploy command\"). A `failed` or `cancelled` one (or a `skipped` one, now that it has a command and no volume) is set `due` again, a compare-and-set from what was read; it runs now when the live deployment is the one it would run from (live, awake, none on the way, no change since it went live), else after the next deploy goes live. One already `due`: 200, nothing changes (`now: false`). 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 when the service has no `preview_seed` (or its data is its own volume), before its first deploy went live, while the seed runs, or once it succeeded (a data reset runs it again, on fresh data)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Preview seed environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "write (the repo's own command in a preview: any writer, who may run any job there)"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/private-network": {
       "delete": {
         "description": "Answers 204 (its peer and forwarders stop now).",
