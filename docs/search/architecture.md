@@ -172,14 +172,18 @@ server.
    A wait answered at its first poll (a cached answer) gives nothing back, so fast endpoints
    pay no queue turn. A wait dropped before its end (a cancelled or timed-out remote
    `_reindex`, chat's retrieval timeout, an alerting monitor's `_execute` limit) leaves the slots
-   owed, and the code that goes on takes them back first, its callers' too
-   (`thread_pool::settle`); a debug build fails a request that ends owed. The embeddings are applied, mapped and indexed after the slots are
+   owed, and the code that goes on takes them back first (`thread_pool::settle`); a debug build
+   fails a request that ends owed. The embeddings are applied, mapped and indexed after the slots are
    back, and a bulk's items to one shard still apply in order. Elasticsearch's bulk inference
    filter likewise calls the endpoints before the write reaches its `write` pool. A request
    coming back from a wait queues in its pool like any other and counts in its `queue` (and
    toward `queue_size`), but it's never refused; the pool's task time counts only the spans a
-   slot was held. An internal call (EQL's point in time and pages, SQL's and MVT's `_search`)
-   whose caller holds a slot of the same pool runs on that slot instead of admitting again, so
+   slot was held. An internal call (`rest::handle` inside a handler) runs inside its caller's
+   slots: its waits and fan-outs are the caller's own, and a pool slot it takes is given back and
+   taken back with the caller's (the request's own pool slot, the node's, then its internal calls'
+   outermost first, the order they were taken in). An internal call (EQL's point in time and
+   pages, SQL's and MVT's `_search`) whose request holds a slot of the same pool already runs on
+   that slot instead of admitting again, so
    callers holding every slot never wait on their own internal calls. Such a call counts as no
    task of its own (the pool's `active`, `completed` and task time count its caller once), and
    internal calls a request makes in parallel branches share its one slot. The rule that keeps it free of deadlock: nothing held across such a wait (a
