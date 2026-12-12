@@ -87,14 +87,15 @@ export async function commits(repo: Repo, rev: string, path?: string, cursor?: s
   return loadCommits({ data: { repo: repo.full_name, rev, path, cursor } });
 }
 
+// A release's drafts are its writers': read as the viewer whenever the browser is someone's.
 export async function releases(repo: Repo, before?: string) {
-  if (inBrowser(repo)) return read.readReleases(viewerReleases(), repo.full_name, before);
+  if (inBrowser(repo) || asSomeone()) return read.readReleases(viewerReleases(), repo.full_name, before);
   const { loadReleases } = await import("./repo-server");
   return loadReleases({ data: { repo: repo.full_name, before } });
 }
 
 export async function release(repo: Repo, tag: string) {
-  if (inBrowser(repo)) return read.readRelease(viewerReleases(), repo.full_name, tag);
+  if (inBrowser(repo) || asSomeone()) return read.readRelease(viewerReleases(), repo.full_name, tag);
   const { loadRelease } = await import("./repo-server");
   return loadRelease({ data: { repo: repo.full_name, tag } });
 }

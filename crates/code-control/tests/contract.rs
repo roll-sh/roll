@@ -675,8 +675,12 @@ async fn releases_tag_publish_and_stay_tagged() {
     assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.0" })), root).await.1["code"], "release_exists");
     assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "bad..tag" })), root).await.0, StatusCode::BAD_REQUEST);
 
-    // A draft and a prerelease: anonymous readers see neither the draft nor it as latest.
+    // A draft and a prerelease: anonymous readers see neither the draft nor it as latest. A draft
+    // makes no tag (it announces nothing): it says where its tag goes when it's published.
     let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "name": "Two", "draft": true })), root).await.1;
+    let tagged = |refs: &Value, name: &str| refs.as_array().unwrap().iter().any(|r| r["name"] == name);
+    assert!(!tagged(&a.req("GET", &format!("{p}/refs"), None, root).await.1, "refs/tags/v2.0.0"));
+    assert!(draft["target"].is_string() && draft["changeset"].is_null(), "{draft}");
     a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0-rc.1", "prerelease": true })), root).await;
     let tags = |v: &Value| v.as_array().unwrap().iter().map(|r| r["tag"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(tags(&a.req("GET", &format!("{p}/releases"), None, None).await.1), ["v2.0.0-rc.1", "v1.0.0"]);
@@ -693,12 +697,16 @@ async fn releases_tag_publish_and_stay_tagged() {
     assert_eq!(a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "draft": false })), None).await.0, StatusCode::UNAUTHORIZED);
     let published = a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "draft": false, "body": "Two." })), root).await.1;
     assert!(published["published_at"].is_number(), "{published}");
+    // Published, its tag is made where the draft said.
+    assert_eq!((published["changeset"].as_str(), published["target"].is_null()), (draft["target"].as_str(), true), "{published}");
     let latest = a.req("GET", &format!("{p}/releases/latest"), None, None).await.1;
     assert_eq!((latest["tag"].as_str(), latest["name"].as_str(), latest["body"].as_str()), (Some("v2.0.0"), Some("Two"), Some("Two.")));
 
     // Deleting a release keeps its tag.
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", &format!("{p}/releases/tags/v2.0.0"), None, root).await.0, StatusCode::NOT_FOUND);
+    // An edit of a release that's gone is a 404, never a 200 for nothing.
+    assert_eq!(a.req("PATCH", &format!("{p}/releases/{id}"), Some(json!({ "body": "late" })), root).await.0, StatusCode::NOT_FOUND);
     let refs = a.req("GET", &format!("{p}/refs"), None, root).await.1;
     assert!(refs.as_array().unwrap().iter().any(|r| r["name"] == "refs/tags/v2.0.0"), "{refs}");
 }

@@ -6,7 +6,7 @@ import { releaseHref, treeHref } from "@/components/repo/paths";
 import { btn, Confirm, ErrorNote, input, primary } from "@/components/ui";
 import type { NewRelease, Release } from "@/lib/code-api";
 import { releasesApi } from "@/lib/releases-api";
-import { useDraft, useLeaveGuard } from "@/lib/drafts";
+import { forgetDrafts, useDraft, useLeaveGuard } from "@/lib/drafts";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
 
@@ -75,7 +75,7 @@ export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }
           <Link href={treeHref(repo, r.tag)} className="inline-flex items-center gap-1 font-mono text-[12px] hover:text-fg">
             <Tag className="size-3.5" strokeWidth={1.5} /> {r.tag}
           </Link>
-          {r.changeset === null && <span className="text-subtle">(the tag is gone)</span>}
+          {r.changeset === null && <span className="text-subtle">{r.draft ? "(tagged when published)" : "(the tag is gone)"}</span>}
           <span>
             {r.author ? (
               <>
@@ -146,11 +146,16 @@ export function ReleaseForm({
   onSaved: (r: Release) => void;
 }) {
   const fresh = { tag: initialTag, target: defaultBranch, name: "", body: "", prerelease: false };
-  const [draft, setDraft] = useDraft(`release:${repo}:${release?.id ?? "new"}`, () => (release ? { tag: release.tag, target: "", name: release.name === release.tag ? "" : release.name, body: release.body, prerelease: release.prerelease } : fresh));
+  const key = `release:${repo}:${release?.id ?? "new"}`;
+  const [draft, setDraft] = useDraft(key, () => (release ? { tag: release.tag, target: "", name: release.name === release.tag ? "" : release.name, body: release.body, prerelease: release.prerelease } : fresh));
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dirty = release ? draft.body !== release.body || draft.name !== (release.name === release.tag ? "" : release.name) : !!(draft.tag.trim() || draft.name.trim() || draft.body.trim());
+  const dirty = release
+    ? draft.body !== release.body || draft.name !== (release.name === release.tag ? "" : release.name) || draft.prerelease !== release.prerelease
+    : !!(draft.tag.trim() || draft.name.trim() || draft.body.trim());
+  // Saved or given up, an edit's text goes: the next Edit starts from the release as it is then.
+  const done = () => forgetDrafts(key);
   useLeaveGuard(dirty && !busy);
   const set = (patch: Partial<typeof draft>) => setDraft((d) => ({ ...d, ...patch }));
   const save = async (asDraft: boolean) => {
@@ -161,7 +166,7 @@ export function ReleaseForm({
         ? await releasesApi.update(repo, release.id, { name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease })
         : await releasesApi.create(repo, { tag: draft.tag.trim(), target: draft.target || undefined, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
       // Published or saved: a new release's form starts empty next time.
-      if (!release) setDraft(fresh);
+      done();
       onSaved(r);
     } catch (e) {
       setError(message(e));
@@ -250,7 +255,15 @@ export function ReleaseForm({
             Save draft
           </button>
         )}
-        <button type="button" className={btn} disabled={busy} onClick={onCancel}>
+        <button
+          type="button"
+          className={btn}
+          disabled={busy}
+          onClick={() => {
+            if (release) done();
+            onCancel();
+          }}
+        >
           Cancel
         </button>
       </div>
