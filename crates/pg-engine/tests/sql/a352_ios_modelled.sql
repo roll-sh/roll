@@ -4,9 +4,9 @@
 -- not after an UPDATE and a DELETE, and a transaction's own uncommitted DELETE. A forward and a
 -- backward scan, a GROUP BY and a DISTINCT, an unbounded bpchar whose values differ only by
 -- trailing spaces, and (agent 362's case) a numeric index holding 1.0, 1.00 and 1.000, whose
--- equal keys aren't equal values: its scan keeps heap order. (Not compared, as they differ from
--- 18.6 with or without the change: idx_tup_read after the UPDATE, where roll counts about one scan's
--- entries more; and the numeric rows' order after an UPDATE that only changes a value's scale.)
+-- equal keys aren't equal values: its scan keeps heap order. idx_tup_read after the UPDATE too: a
+-- run of equal keys counts each of its rows against the entries walked (Kills::rows_read). (Not
+-- compared: the numeric rows' order after an UPDATE that only changes a value's scale.)
 CREATE TABLE a352m_t (id int, y text, k text, m int, b bpchar);
 INSERT INTO a352m_t SELECT g, md5(g::text), 'k' || (g % 100), g % 100, CASE g % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'a ' ELSE 'a  ' END FROM generate_series(1, 20000) g;
 CREATE INDEX a352m_m ON a352m_t (m);
@@ -33,12 +33,12 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m, cou
 SELECT count(*), sum(c) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s;
 SELECT m FROM a352m_t ORDER BY m DESC LIMIT 3;
 SELECT pg_stat_force_next_flush();
-SELECT indexrelname, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1;
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1;
 DELETE FROM a352m_t WHERE id % 1000 = 9;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT m FROM a352m_t;
 SELECT count(*), sum(c) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s;
 SELECT pg_stat_force_next_flush();
-SELECT indexrelname, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1;
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1;
 BEGIN;
 DELETE FROM a352m_t WHERE m = 42;
 SELECT count(*), sum(c) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s;

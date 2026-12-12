@@ -1,0 +1,337 @@
+> CREATE TABLE a362_ug (id int PRIMARY KEY, n int, x numeric(12, 2), f float8, t text, d date, ok bool)
+-- CREATE TABLE
+
+> INSERT INTO a362_ug SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 97 END, (i % 1000) / 7.0, i / 3.0,
+>   CASE WHEN i % 13 = 0 THEN NULL ELSE 'k' || (i * 7919 % 211) END, date '2024-01-01' + i % 500, i % 3 = 0
+>   FROM generate_series(1, 6000) i
+-- INSERT 0 6000
+
+> CREATE TABLE a362_ug2 (id int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a362_ug2 SELECT i * 3, i % 5 FROM generate_series(1, 700) i
+-- INSERT 0 700
+
+> ANALYZE a362_ug
+-- ANALYZE
+
+> ANALYZE a362_ug2
+-- ANALYZE
+
+> SELECT count(*), count(n), sum(n), avg(n), min(n), max(n) FROM a362_ug
+count:int8 | count:int8 | sum:int8 | avg:numeric | min:int4 | max:int4
+6000 | 5455 | 261358 | 47.9116406966086159 | 0 | 96
+-- SELECT 1
+
+> SELECT sum(x), avg(x), min(x), max(x), sum(f), min(t), max(t), min(d), max(d), bool_and(ok), bool_or(ok) FROM a362_ug
+sum:numeric | avg:numeric | min:numeric | max:numeric | sum:float8 | min:text | max:text | min:date | max:date | bool_and:bool | bool_or:bool
+428142.84 | 71.3571400000000000 | 0.00 | 142.71 | 6001000 | k0 | k99 | 2024-01-01 | 2025-05-14 | f | t
+-- SELECT 1
+
+> SELECT sum(n) FROM a362_ug WHERE id > 5990
+sum:int8
+707
+-- SELECT 1
+
+> SELECT sum(n), count(*) FROM a362_ug WHERE n = 5 AND t LIKE 'k1%'
+sum:int8 | count:int8
+135 | 27
+-- SELECT 1
+
+> SELECT sum(n * 2 + 1), sum(x * n), count(n + id) FROM a362_ug
+sum:int8 | sum:numeric | count:int8
+528171 | 18641468.97 | 5455
+-- SELECT 1
+
+> SELECT sum(1), count(1), max(2), min('a') FROM a362_ug
+sum:int8 | count:int8 | max:int4 | min:text
+6000 | 6000 | 2 | a
+-- SELECT 1
+
+> SELECT count(*), count(n), sum(n), avg(n), min(t), max(d), bool_and(ok), array_agg(n), string_agg(t, ',') FROM a362_ug WHERE id < 0
+count:int8 | count:int8 | sum:int8 | avg:numeric | min:text | max:date | bool_and:bool | array_agg:int4[] | string_agg:text
+0 | 0 | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+-- SELECT 1
+
+> SELECT sum(n), count(*) FROM a362_ug WHERE false
+sum:int8 | count:int8
+NULL | 0
+-- SELECT 1
+
+> SELECT count(*), sum(w) FROM a362_ug2 WHERE id > 100000
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*) FILTER (WHERE ok), sum(n) FILTER (WHERE n > 50), count(*) FILTER (WHERE t IS NULL), max(t) FILTER (WHERE id < 100) FROM a362_ug
+count:int8 | sum:int8 | count:int8 | max:text
+2000 | 189502 | 461 | k98
+-- SELECT 1
+
+> SELECT count(DISTINCT n), sum(DISTINCT n), count(DISTINCT t), count(DISTINCT ok) FROM a362_ug
+count:int8 | sum:int8 | count:int8 | count:int8
+97 | 4656 | 211 | 2
+-- SELECT 1
+
+> SELECT string_agg(t, ',' ORDER BY id) FROM a362_ug WHERE id <= 12
+string_agg:text
+k112,k13,k125,k26,k138,k39,k151,k52,k164,k65,k177,k78
+-- SELECT 1
+
+> SELECT array_agg(n ORDER BY n DESC NULLS LAST, id) FROM a362_ug WHERE id <= 15
+array_agg:int4[]
+{15,14,13,12,10,9,8,7,6,5,4,3,2,1,NULL}
+-- SELECT 1
+
+> SELECT array_agg(DISTINCT n ORDER BY n) FROM a362_ug WHERE id <= 40 AND n < 20
+array_agg:int4[]
+{1,2,3,4,5,6,7,8,9,10,12,13,14,15,16,17,18,19}
+-- SELECT 1
+
+> SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n), percentile_disc(0.9) WITHIN GROUP (ORDER BY x), mode() WITHIN GROUP (ORDER BY n) FROM a362_ug
+percentile_cont:float8 | percentile_disc:numeric | mode:int4
+48 | 128.43 | 3
+-- SELECT 1
+
+> SELECT rank(50) WITHIN GROUP (ORDER BY n), dense_rank(50) WITHIN GROUP (ORDER BY n) FROM a362_ug
+rank:int8 | dense_rank:int8
+2819 | 51
+-- SELECT 1
+
+> SELECT sum(n), avg(n), sum(n), count(n), avg(n) FROM a362_ug
+sum:int8 | avg:numeric | sum:int8 | count:int8 | avg:numeric
+261358 | 47.9116406966086159 | 261358 | 5455 | 47.9116406966086159
+-- SELECT 1
+
+> SELECT stddev_samp(n)::numeric(20, 6), variance(x)::numeric(20, 6), corr(n, f)::numeric(20, 12), regr_slope(f, n)::numeric(20, 6) FROM a362_ug
+stddev_samp:numeric | variance:numeric | corr:numeric | regr_slope:numeric
+27.961468 | 1700.961665 | 0.010208242892 | 0.210817
+-- SELECT 1
+
+> SELECT bit_and(n), bit_or(n), bit_xor(n), every(n IS DISTINCT FROM 1000) FROM a362_ug
+bit_and:int4 | bit_or:int4 | bit_xor:int4 | every:bool
+0 | 127 | 16 | t
+-- SELECT 1
+
+> SELECT jsonb_agg(n ORDER BY id), json_object_agg(id, t ORDER BY id) FROM a362_ug WHERE id <= 5
+jsonb_agg:jsonb | json_object_agg:json
+[1, 2, 3, 4, 5] | { "1" : "k112", "2" : "k13", "3" : "k125", "4" : "k26", "5" : "k138" }
+-- SELECT 1
+
+> SELECT sum(n) FROM a362_ug HAVING count(*) > 10
+sum:int8
+261358
+-- SELECT 1
+
+> SELECT sum(n) FROM a362_ug HAVING count(*) > 100000
+sum:int8
+-- SELECT 0
+
+> SELECT 1 FROM a362_ug HAVING true
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT 1 FROM a362_ug WHERE false HAVING true
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT 'x' FROM a362_ug HAVING max(n) < 0
+?column?:text
+-- SELECT 0
+
+> SELECT count(*), sum(a.n), sum(b.w), max(a.t) FROM a362_ug a JOIN a362_ug2 b ON a.id = b.id
+count:int8 | sum:int8 | sum:int8 | max:text
+700 | 30389 | 1400 | k99
+-- SELECT 1
+
+> SELECT count(*), sum(a.n), count(b.w) FROM a362_ug a LEFT JOIN a362_ug2 b ON a.id = b.id AND b.w > 2
+count:int8 | sum:int8 | count:int8
+6000 | 261358 | 280
+-- SELECT 1
+
+> SELECT count(*), sum(s), max(c) FROM (SELECT n, sum(id) AS s, count(*) AS c FROM a362_ug GROUP BY n) g
+count:int8 | sum:numeric | max:int8
+98 | 18003000 | 545
+-- SELECT 1
+
+> SELECT count(*), sum(n) FROM (SELECT n FROM a362_ug ORDER BY id DESC LIMIT 37) l
+count:int8 | sum:int8
+37 | 2204
+-- SELECT 1
+
+> SELECT count(*), sum(n) FROM (SELECT DISTINCT n FROM a362_ug) dd
+count:int8 | sum:int8
+98 | 4656
+-- SELECT 1
+
+> SELECT sum(i), count(*), avg(i) FROM generate_series(1, 1000) i
+sum:int8 | count:int8 | avg:numeric
+500500 | 1000 | 500.5000000000000000
+-- SELECT 1
+
+> SELECT sum(v), count(*), max(s) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'c')) v(v, s)
+sum:int8 | count:int8 | max:text
+3 | 3 | c
+-- SELECT 1
+
+> SELECT count(*), sum(n) FROM (SELECT n FROM a362_ug WHERE id < 50 UNION ALL SELECT w FROM a362_ug2) u
+count:int8 | sum:int8
+749 | 2515
+-- SELECT 1
+
+> SELECT sum(n), count(*) FROM a362_ug WHERE id IN (SELECT id FROM a362_ug2 WHERE w = 1)
+sum:int8 | count:int8
+6098 | 140
+-- SELECT 1
+
+> SELECT sum(n) OVER (), count(*) FROM a362_ug GROUP BY n ORDER BY 1, 2 LIMIT 3
+sum:int8 | count:int8
+4656 | 55
+4656 | 55
+4656 | 55
+-- SELECT 3
+
+> SELECT b.id, (SELECT sum(a.n) FROM a362_ug a WHERE a.id < b.id), (SELECT count(*) FROM a362_ug a WHERE a.n = b.w) FROM a362_ug2 b WHERE b.id <= 30 ORDER BY b.id
+id:int4 | sum:int8 | count:int8
+3 | 3 | 56
+6 | 15 | 56
+9 | 36 | 57
+12 | 55 | 56
+15 | 94 | 56
+18 | 142 | 56
+21 | 199 | 56
+24 | 243 | 57
+27 | 318 | 56
+30 | 402 | 56
+-- SELECT 10
+
+> SELECT b.id, (SELECT max(a.t) FROM a362_ug a WHERE a.id = b.id + 100000) FROM a362_ug2 b WHERE b.id <= 9 ORDER BY b.id
+id:int4 | max:text
+3 | NULL
+6 | NULL
+9 | NULL
+-- SELECT 3
+
+> SELECT b.w, (SELECT sum(a.n + b.w) FROM a362_ug a WHERE a.id <= 20) FROM a362_ug2 b WHERE b.id <= 15 ORDER BY b.id
+w:int4 | sum:int8
+1 | 218
+2 | 237
+3 | 256
+4 | 275
+0 | 199
+-- SELECT 5
+
+> SELECT count(*) FROM a362_ug2 b WHERE (SELECT count(*) FROM a362_ug a WHERE a.id = b.id) = 1
+count:int8
+700
+-- SELECT 1
+
+> SELECT min(id), max(id) FROM a362_ug
+min:int4 | max:int4
+1 | 6000
+-- SELECT 1
+
+> SELECT max(id) FROM a362_ug WHERE id < 100
+max:int4
+99
+-- SELECT 1
+
+> SELECT count(*) FROM a362_ug
+count:int8
+6000
+-- SELECT 1
+
+> SELECT sum(1 / (n - 5)) FROM a362_ug
+ERROR 22012: division by zero
+
+> SELECT sum(n), percentile_cont(2) WITHIN GROUP (ORDER BY n) FROM a362_ug
+ERROR 22003: percentile value 2 is not between 0 and 1
+
+> SELECT sum(n), percentile_cont(2) WITHIN GROUP (ORDER BY n) FROM a362_ug WHERE false
+ERROR 22003: percentile value 2 is not between 0 and 1
+
+> SELECT sum(1 / (n - 5)), percentile_cont(2) WITHIN GROUP (ORDER BY n) FROM a362_ug
+ERROR 22012: division by zero
+
+> SELECT sum(id::int2 * 1000::int2) FROM a362_ug
+ERROR 22003: smallint out of range
+
+> SELECT sum(9223372036854775807::int8) FROM a362_ug WHERE id <= 2
+sum:numeric
+18446744073709551614
+-- SELECT 1
+
+> SELECT sum(t::int) FROM a362_ug WHERE id <= 3
+ERROR 22P02: invalid input syntax for type integer: "k112"
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT count(*), count(n), sum(n), avg(n), min(n), max(n), sum(x), min(t), max(d) FROM a362_ug
+count:int8 | count:int8 | sum:int8 | avg:numeric | min:int4 | max:int4 | sum:numeric | min:text | max:date
+6000 | 5455 | 261358 | 47.9116406966086159 | 0 | 96 | 428142.84 | k0 | 2025-05-14
+-- SELECT 1
+
+> SELECT sum(f), avg(f), min(f), max(f) FROM a362_ug
+sum:float8 | avg:float8 | min:float8 | max:float8
+6001000 | 1000.1666666666666 | 0.3333333333333333 | 2000
+-- SELECT 1
+
+> SELECT sum(n), count(*) FROM a362_ug WHERE n = 5 AND t LIKE 'k1%'
+sum:int8 | count:int8
+135 | 27
+-- SELECT 1
+
+> SELECT count(*), sum(n) FROM a362_ug WHERE id < 0
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT sum(n) FILTER (WHERE ok), string_agg(t, '' ORDER BY id) FILTER (WHERE id < 9) FROM a362_ug
+sum:int8 | string_agg:text
+87306 | k112k13k125k26k138k39k151k52
+-- SELECT 1
+
+> UPDATE a362_ug SET n = n + 1000 WHERE id % 1500 = 0
+-- UPDATE 4
+
+> DELETE FROM a362_ug WHERE id % 1999 = 0
+-- DELETE 3
+
+> SELECT count(*), count(n), sum(n), avg(n), min(n), max(n), sum(f) FROM a362_ug
+count:int8 | count:int8 | sum:int8 | avg:numeric | min:int4 | max:int4 | sum:float8
+5997 | 5452 | 265198 | 48.6423330887747616 | 0 | 1090 | 5997002.000000001
+-- SELECT 1
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT sum(n), count(*) FROM a362_ug
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a362_ug
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT sum(n) FROM a362_ug HAVING count(*) > 10
+QUERY PLAN:text
+Aggregate
+  Filter: (count(*) > 10)
+  ->  Seq Scan on a362_ug
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT sum(n), count(*) FROM a362_ug WHERE id < 2000
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Index Scan using a362_ug_pkey on a362_ug (actual rows=1998.00 loops=1)
+        Index Cond: (id < 2000)
+        Index Searches: 1
+-- EXPLAIN
+
+> DROP TABLE a362_ug
+-- DROP TABLE
+
+> DROP TABLE a362_ug2
+-- DROP TABLE
+

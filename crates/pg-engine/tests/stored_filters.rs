@@ -250,3 +250,36 @@ fn direct_projection_preserves_values_expressions_and_effects() {
     assert_eq!(error.code, pg_engine::error::code::DIVISION_BY_ZERO);
     assert_eq!(get(&mut s, "SELECT currval('projection_effect')"), vec![vec![Value::Int8(1)]]);
 }
+
+/// A partial index's implied qual is left out of what an index scan through it evaluates
+/// (`exec::scan::pred_reduced`, as PostgreSQL's create_indexscan_plan leaves it out of the plan):
+/// the scan's rows are the filter's, and the conjuncts left out are counted for a fully implied
+/// qual, not for one the predicate doesn't imply nor for an UPDATE's scan (a target's quals are
+/// rechecked on the row's newest version).
+#[test]
+fn partial_index_implied_quals_are_left_out() {
+    use pg_engine::exec::scan::PRED_IMPLIED_LEFT_OUT;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path());
+    let mut s = engine_session(store.clone(), "p");
+    s.query("SET max_parallel_workers_per_gather = 0; SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    s.query(
+        "CREATE TABLE p (id int, a int, b int); INSERT INTO p SELECT g, g % 100, g % 300 FROM generate_series(1, 20000) g; \
+         CREATE INDEX p_a ON p (a) WHERE b < 10; ANALYZE p",
+    )
+    .unwrap();
+    let left = || PRED_IMPLIED_LEFT_OUT.load(Relaxed);
+    let q = "SELECT count(*) FROM p WHERE a = 5 AND b < 10";
+    assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).contains("p_a"), "the partial index");
+    let n = left();
+    assert!(rows(&mut s, q).contains("Int8(67)"));
+    assert!(left() > n, "the implied qual left out");
+    // (b < 5 implies the predicate, the predicate not it: evaluated.)
+    let n = left();
+    assert!(rows(&mut s, "SELECT count(*) FROM p WHERE a = 5 AND b < 5").contains("Int8(0)"));
+    assert_eq!(left(), n, "a qual the predicate doesn't imply");
+    let n = left();
+    s.query("UPDATE p SET id = id WHERE a = 5 AND b < 10").unwrap();
+    assert_eq!(left(), n, "an UPDATE's scan keeps its quals");
+    assert!(rows(&mut s, q).contains("Int8(67)"));
+}
