@@ -230,6 +230,7 @@ GET /v1/code/review-requests                                                    
 GET /v1/code/inbox                                                              a person's own inbox, read by the dashboard; an agent token has none
 GET /v1/code/me/changes                                                         a person's own open pull requests across repos, read by the dashboard; an agent lists changes per repo
 GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
+POST /v1/code/changes/{id}/suggestions/apply                                    a person's batch in the dashboard; an agent applies one at a time with apply_suggestion
 GET /v1/code/inbox/count                                                        the dashboard's unread count of a person's own inbox
 POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
 POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard
