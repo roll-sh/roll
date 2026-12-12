@@ -17,7 +17,7 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
   const [open, setOpen] = useState("");
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<unknown>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
 
@@ -32,7 +32,7 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
         setSaved(r.files.length ? JSON.stringify(f) : "");
         setOpen(f.find((x) => ENTRIES.includes(x.path))?.path ?? f[0]!.path);
       },
-      (e: unknown) => live && setLoadError(e),
+      (e: unknown) => live && setLoadError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       live = false;
@@ -74,7 +74,7 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
     <div className="space-y-5">
       <section className={`${panel} overflow-hidden`}>
         <div className="flex items-center gap-1 border-b border-line px-2 py-1.5">
-          <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="Files">
+          <div className="scroll-fade-x flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="Files">
             {files.map((f) => (
               <span key={f.path} className={`${tab} ${f.path === current.path ? "bg-fg/[0.07] text-fg" : "text-muted hover:text-fg"}`}>
                 <button type="button" role="tab" aria-selected={f.path === current.path} onClick={() => setOpen(f.path)}>
@@ -91,7 +91,7 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
                       if (open === f.path) setOpen(rest[0]?.path ?? "");
                     }}
                   >
-                    <X className="size-3" strokeWidth={1.5} />
+                    <X className="size-3.5" strokeWidth={1.5} />
                   </button>
                 )}
               </span>
