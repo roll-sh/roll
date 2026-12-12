@@ -163,6 +163,9 @@ it("tells a change's failed flow from one broken on main", () => {
   // A flow not replayed at this head is said, though it passed: whose result it keeps.
   rerender(<FlowResults branch="main" flows={[{ name: "signup", engine: "webkit-phone", state: "passed", kept_from: "cs_abcdef123" }]} />);
   expect(screen.getByRole("listitem")).toHaveTextContent("signup flow in WebKit at a phone's size passed at cs_abcd, not replayed since: nothing its run starts from changed");
+  // One kept because its code isn't in the change says that instead.
+  rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed", kept_from: "cs_abcdef123", kept_why: "not_its_code" }]} />);
+  expect(screen.getByRole("listitem")).toHaveTextContent("signup flow passed at cs_abcd, not replayed since: its code isn't in this change (none of the files it touches is one its flows ran on main)");
 });
 
 /** The list says where each flow runs and how many of the project's 200 checkpoints its flows take;

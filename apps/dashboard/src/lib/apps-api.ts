@@ -229,6 +229,8 @@ export interface Run {
   pre_deploy?: string;
   /** Once before a preview environment is deleted (Heroku's `pr-predestroy`). */
   teardown?: string;
+  /** Once in a preview environment after its first deploy goes live (Heroku's `postdeploy`), read from the default branch's head. */
+  preview_seed?: string;
   /** Another service of the project (its name) this one goes live after: a push's deploy waits at `ready` for the leader's release of the same push. */
   release_after?: string;
   /** How long such a deploy waits for its leader (60–21600 s; 1800 when unset). */
@@ -1070,6 +1072,8 @@ export interface Environment extends EnvironmentSummary {
   checks?: UptimeCheck[];
   /** How each check stands on its owner. */
   check_states?: UptimeCheckState[];
+  /** A preview's first-deploy command: where it is (absent: not a preview, or nothing to run). */
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string; error?: string };
   heartbeats?: Heartbeat[];
   heartbeat_states?: HeartbeatState[];
   /** When it's paused by the clock (weekly windows). */

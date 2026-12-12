@@ -954,6 +954,7 @@ impl Code {
                 branch,
                 trusted,
                 draft,
+                opened_by: crate::inbox::person(self, caller)?.as_deref(),
             },
         )?;
         if let Some(mut wi) = work
@@ -1068,14 +1069,15 @@ impl Code {
         Ok(c)
     }
 
-    pub fn close_change(&self, c: &Change) -> Result<Change> {
+    /// `by`: the person closing it, if one is (an API call, a deleted branch's pusher).
+    pub fn close_change(&self, c: &Change, by: Option<&str>) -> Result<Change> {
         if c.state == ChangeState::Landed {
             return Err(Error::Conflict(format!("change {} already landed", c.number)));
         }
         if let Some(r) = self.db.repo_by_id(&c.repo_id)? {
             self.queued_change_moved(&r, c, false)?;
         }
-        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None)?;
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
@@ -1144,7 +1146,7 @@ impl Code {
         match self.land(r, None, head, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
-                self.mark_landed(c, &l)?;
+                self.mark_landed(c, &l, crate::inbox::person(self, caller)?.as_deref())?;
                 Ok(landed_json(&l))
             }
             Ok(LandOutcome::Conflict(k)) => {
@@ -1163,13 +1165,13 @@ impl Code {
         }
     }
 
-    pub(crate) fn mark_landed(&self, c: &Change, l: &Landed) -> Result<()> {
-        self.mark_landed_as(c, &cs_id(&l.changeset))
+    pub(crate) fn mark_landed(&self, c: &Change, l: &Landed, by: Option<&str>) -> Result<()> {
+        self.mark_landed_as(c, &cs_id(&l.changeset), by)
     }
 
     /// The change landed as changeset `landed_as`: its work item is done.
-    pub(crate) fn mark_landed_as(&self, c: &Change, landed_as: &str) -> Result<()> {
-        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Landed, Some(landed_as), None)?;
+    pub(crate) fn mark_landed_as(&self, c: &Change, landed_as: &str, by: Option<&str>) -> Result<()> {
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Landed, Some(landed_as), None, by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         if let Some(wid) = &c.work_item

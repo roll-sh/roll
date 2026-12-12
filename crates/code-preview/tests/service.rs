@@ -377,7 +377,7 @@ async fn previews_follow_their_change() {
     let c2 = a.change(json!({ "x2": { "content": "1" } })).await;
     until("a second preview", 10, || (previews.created.lock().len() == 2).then_some(())).await;
     until("the preview on the change", 10, || a.get(&c2.id).preview).await;
-    a.code.close_change(&a.get(&c2.id)).unwrap();
+    a.code.close_change(&a.get(&c2.id), None).unwrap();
     until("the second preview to go", 10, || (previews.deleted.lock().len() == 2).then_some(())).await;
     a.land(json!({ "roll.toml": { "content": format!("{toml}auto = false\n") } })).await;
     let c3 = a.change(json!({ "x3": { "content": "1" } })).await;

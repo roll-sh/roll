@@ -9,6 +9,9 @@ use crate::provider::ProviderConfig;
 use agent_proto::*;
 use std::time::Instant;
 
+/// The bots' keys on the model gateway a machine keeps at most.
+const BOT_GATEWAY_KEYS: usize = 64;
+
 /// A `roll://` key's state until roll's relay sends it.
 const WAITING: &str = "waiting for roll's relay to send this key from roll secrets";
 
@@ -74,6 +77,72 @@ impl Host {
         let key = self.seal.open_with(&agent_proto::pool::client_context(&pool.client), &pool.sealed).map_err(|_| Fail::Invalid("the pool's client key wasn't sealed to this machine".into()))?;
         let using = provider.endpoint_use(&spec, Some(key.expose())).map_err(Fail::Invalid)?;
         Ok(using.apply(self.own_provider_config(id)))
+    }
+
+    /// A bot turn's provider config on the owner's model gateway (docs/code/bots.md §6.1): as
+    /// [`Self::pool_use`], with the gateway as its `gateway` endpoint and the bot's own client key
+    /// on this home (opened here, as a member's endpoint key is; the error never holds it).
+    pub(crate) fn bot_gateway_use(&self, id: &ProviderId, gw: &agent_proto::BotGateway) -> Res<ProviderConfig> {
+        let provider = self.provider(id)?;
+        let spec = EndpointSpec {
+            id: agent_proto::gateway_limits::ENDPOINT_ID.into(),
+            name: "the model gateway".into(),
+            kind: agent_proto::EndpointKind::Gateway,
+            base_url: gw.base_url.clone(),
+            providers: vec![id.clone()],
+            url_env: None,
+            key_env: None,
+            key_ref: None,
+            fallback: false,
+        }
+        .check()
+        .map_err(Fail::Invalid)?;
+        let key = self.open_bot_gateway_key(gw).map_err(Fail::Invalid)?;
+        let using = provider.endpoint_use(&spec, Some(key.expose())).map_err(Fail::Invalid)?;
+        Ok(using.apply(self.own_provider_config(id)))
+    }
+
+    /// The bot's key in `gw`'s box, opened; why not, when it isn't there or isn't sealed to this
+    /// machine (`key_gone` at `bot.start`).
+    fn open_bot_gateway_key(&self, gw: &agent_proto::BotGateway) -> Result<crate::endpoints::Secret, String> {
+        let gone = || format!("the model gateway's key {} isn't kept on this machine", gw.client);
+        let sealed = gw.sealed.as_ref().ok_or_else(gone)?;
+        self.seal.open(agent_proto::gateway_limits::ENDPOINT_ID, sealed).map_err(|_| format!("the model gateway's key {} wasn't sealed to this machine", gw.client))
+    }
+
+    /// A bot's key on the model gateway, kept sealed in `agent.db` (`bot_gateway_keys`) when the
+    /// relay sends its box, and taken from there when it names the client alone. `Ok(Err(why))`
+    /// when the key is gone here: not kept, or a box this machine can't open (its seal key
+    /// changed); the relay revokes it and issues another. Also the keys dropped to make room for
+    /// it (the newest [`BOT_GATEWAY_KEYS`] are kept), for the relay to revoke.
+    pub(crate) fn keep_bot_gateway_key(&self, mut gw: agent_proto::BotGateway) -> Res<Result<(agent_proto::BotGateway, Vec<String>), String>> {
+        const SETTING: &str = "bot_gateway_keys";
+        let mut kept: Vec<(String, agent_proto::SealedSecret)> = self.store.setting(SETTING)?.unwrap_or_default();
+        let mut dropped = Vec::new();
+        match &gw.sealed {
+            Some(sealed) => {
+                if let Err(why) = self.open_bot_gateway_key(&gw) {
+                    return Ok(Err(why));
+                }
+                kept.retain(|(c, _)| c != &gw.client);
+                kept.push((gw.client.clone(), sealed.clone()));
+                let over = kept.len().saturating_sub(BOT_GATEWAY_KEYS);
+                dropped = kept.drain(..over).map(|(c, _)| c).collect();
+                self.store.put_setting(SETTING, &kept)?;
+            }
+            None => {
+                gw.sealed = kept.iter().find(|(c, _)| c == &gw.client).map(|(_, s)| s.clone());
+                if let Err(why) = self.open_bot_gateway_key(&gw) {
+                    // A box it can't open is no use to keep.
+                    if gw.sealed.is_some() {
+                        kept.retain(|(c, _)| c != &gw.client);
+                        self.store.put_setting(SETTING, &kept)?;
+                    }
+                    return Ok(Err(why));
+                }
+            }
+        }
+        Ok(Ok((gw, dropped)))
     }
 
     /// The endpoint a provider uses, for what `hello` says about it.

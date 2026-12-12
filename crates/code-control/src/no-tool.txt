@@ -56,7 +56,7 @@ GET /v1/code/agents/{owner}/lookup/{source}/{kind}                              
 POST /v1/code/agents/{owner}/lookup/{source}/{kind}                             the dashboard's pickers for an integration's things
 POST /v1/code/agents/{owner}/machines                                           a machine joins with `roll agent up` (device login)
 DELETE /v1/code/agents/{owner}/machines/{machine}                               a person's: removing a machine ends its link
-PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: renaming a machine
+PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: naming a machine, its role, colour, tags and lifetime (a lifetime deletes a sandbox)
 POST /v1/code/agents/{owner}/sandboxes                                          a person's: a sandbox is a machine billed while it runs
 DELETE /v1/code/agents/{owner}/sandboxes/{id}                                   a person's: a sandbox's disk goes with it
 POST /v1/code/agents/{owner}/sandboxes/{id}/start                               a person's: a sandbox is a machine billed while it runs
@@ -228,6 +228,8 @@ DELETE /v1/code/work/{id}/comments/{cid}                                        
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
 GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change
 GET /v1/code/inbox                                                              a person's own inbox, read by the dashboard; an agent token has none
+GET /v1/code/me/changes                                                         a person's own open pull requests across repos, read by the dashboard; an agent lists changes per repo
+GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
 GET /v1/code/inbox/count                                                        the dashboard's unread count of a person's own inbox
 POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
 POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard

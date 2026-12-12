@@ -979,7 +979,7 @@ export interface PreviewEnvironment {
     /** Each page that differs (`path` `""`: the first page) and who accepted it at this head; `failed`: a flow's checkpoint waiting because its flow failed there where main's didn't ("step 4: click #pay: nothing matched"). */
     pages?: { path: string; percent: number; by: string | null; unstable?: boolean; failed?: string }[];
     /** Each of the project's flows replayed at its head; `step` and `why` where it failed (or `why` where roll stopped it); `retried`: how its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"); `steady_on_main`: flaky here where main never was, how many of main's runs of its steps there are (none flaky; said, never held); `kept_from`: not replayed at this head (nothing its run starts from changed), the head whose result it keeps. */
-    flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone"; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in"; step?: number; why?: string; retried?: string; steady_on_main?: number; kept_from?: string; /** needs_sign_in: the service its flows run on signed out. */ sign_in?: string; /** In quarantine in its engine: [flaky, runs] of main's last runs; holds nothing. */ quarantined?: [number, number] }[];
+    flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone"; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in"; step?: number; why?: string; retried?: string; steady_on_main?: number; kept_from?: string; /** Why it wasn't replayed: nothing its run starts from changed, or none of the files the push touches is one its run's flows ran on main. */ kept_why?: "unchanged" | "not_its_code"; /** needs_sign_in: the service its flows run on signed out. */ sign_in?: string; /** In quarantine in its engine: [flaky, runs] of main's last runs; holds nothing. */ quarantined?: [number, number] }[];
     /** The other engines the flows didn't replay in at its head, and why (`copies`, `broke`, `out_of_time`, `nothing_back`, `own_data`): said, never held. */
     engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: string }[];
   };
@@ -1302,7 +1302,8 @@ export interface ReviewStatus {
  *  theirs happened, with its newest cause. */
 export interface InboxItem {
   id: string;
-  reason: "mention" | "reply" | "assigned";
+  /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
+  reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed";
   read: boolean;
   done: boolean;
   updated_at: number;
@@ -2157,11 +2158,16 @@ export function createCodeApi(
     applySuggestion: (thread: string, comment?: string) =>
       call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
     /** The caller's inbox, newest first; `all`: done rows too; `before`: the last row's `cursor` (the next page). */
-    inbox: (q: { all?: boolean; before?: number; limit?: number } = {}) => call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, before: q.before, limit: q.limit })}`),
-    /** Marks the caller's rows read (all of them without `ids`). */
-    inboxRead: (ids?: string[]) => call<null>("POST", "/v1/code/inbox/read", ids ? { ids } : {}),
+    inbox: (q: { all?: boolean; done?: boolean; before?: number; limit?: number } = {}) =>
+      call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, limit: q.limit })}`),
+    /** The caller's open pull requests across the repos they read (the ones they opened). */
+    myChanges: () => call<Change[]>("GET", "/v1/code/me/changes"),
+    /** The open issues given to the caller across the repos they read. */
+    myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
+    /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
+    inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
-    inboxDone: (ids?: string[]) => call<null>("POST", "/v1/code/inbox/done", ids ? { ids } : {}),
+    inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>

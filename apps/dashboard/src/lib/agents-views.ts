@@ -29,6 +29,10 @@ export const statusFilterLabel: Record<StatusFilter, string> = { running: "Runni
  */
 export interface ViewFilter {
   machines?: string[];
+  /** Machines with one of these roles (docs/code/agents.md, "Roles"), read live. */
+  roles?: string[];
+  /** Machines with one of these tags (any case), read live. */
+  tags?: string[];
   projects?: string[];
   status?: StatusFilter[];
   providers?: string[];
@@ -187,7 +191,7 @@ function copyView(v: SavedView): SavedView {
 
 function copyFilter(f: ViewFilter): ViewFilter {
   const out: ViewFilter = {};
-  for (const k of ["machines", "projects", "status", "providers"] as const) if (f[k]?.length) (out as Record<string, unknown>)[k] = [...f[k]!];
+  for (const k of ["machines", "roles", "tags", "projects", "status", "providers"] as const) if (f[k]?.length) (out as Record<string, unknown>)[k] = [...f[k]!];
   if (f.text?.trim()) out.text = f.text;
   return out;
 }
@@ -203,6 +207,10 @@ export function parseFilter(v: unknown): ViewFilter {
   const out: ViewFilter = {};
   for (const k of ["machines", "projects", "providers"] as const) {
     const list = strings(v[k], MAX_FILTER_IDS);
+    if (list.length) out[k] = list;
+  }
+  for (const k of ["roles", "tags"] as const) {
+    const list = strings(v[k], MAX_FILTER_IDS, 32);
     if (list.length) out[k] = list;
   }
   const status = strings(v.status, STATUS_FILTERS.length).filter((s): s is StatusFilter => (STATUS_FILTERS as readonly string[]).includes(s));
@@ -510,7 +518,17 @@ export function resizePin(doc: CanvasDoc, view: string, kind: PinKind, id: strin
 
 // ── what a view shows ──
 
-export const isEmptyFilter = (f: ViewFilter) => !f.machines?.length && !f.projects?.length && !threadFiltered(f);
+export const isEmptyFilter = (f: ViewFilter) => !f.machines?.length && !f.roles?.length && !f.tags?.length && !f.projects?.length && !threadFiltered(f);
+
+/** Whether a machine is one the filter's machines, roles and tags pick. */
+function machinePicked(data: AgentsData, f: ViewFilter, machine: string): boolean {
+  if (f.machines?.length && !f.machines.includes(machine)) return false;
+  if (!f.roles?.length && !f.tags?.length) return true;
+  const a = data.machines.get(machine)?.value.appearance;
+  if (f.roles?.length && !(a?.role && f.roles.includes(a.role))) return false;
+  if (f.tags?.length && !(a?.tags ?? []).some((t) => f.tags!.some((x) => x.toLowerCase() === t.toLowerCase()))) return false;
+  return true;
+}
 /** The filter picks threads (not just machines and projects). */
 const threadFiltered = (f: ViewFilter) => !!(f.status?.length || f.providers?.length || f.text?.trim());
 
@@ -531,7 +549,7 @@ function statusMatches(data: AgentsData, t: Thread, s: StatusFilter, now: number
 
 /** Whether a thread is one the filter picks (machines and projects included). */
 export function threadMatches(data: AgentsData, t: Thread, machine: string, f: ViewFilter, now: number): boolean {
-  if (f.machines?.length && !f.machines.includes(machine)) return false;
+  if (!machinePicked(data, f, machine)) return false;
   if (f.projects?.length && !f.projects.includes(t.project)) return false;
   if (f.status?.length && !f.status.some((s) => statusMatches(data, t, s, now))) return false;
   if (f.providers?.length && !f.providers.includes(t.provider)) return false;
@@ -587,7 +605,7 @@ export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "
       if (n.kind === "thread") {
         const r = data.threads.get(n.id);
         if (r && threadMatches(data, r.value, n.machine, f, now)) withAncestors(n.key);
-      } else if (!byThread && (n.kind === "project" ? (!f.machines?.length || f.machines.includes(n.machine)) && (!f.projects?.length || f.projects.includes(n.id)) : n.kind === "machine" && !f.projects?.length && (!f.machines?.length || f.machines.includes(n.id))))
+      } else if (!byThread && (n.kind === "project" ? machinePicked(data, f, n.machine) && (!f.projects?.length || f.projects.includes(n.id)) : n.kind === "machine" && !f.projects?.length && machinePicked(data, f, n.id)))
         withAncestors(n.key);
     }
     // Satellites of what's kept (a thread's subagents, requests and terminals; a project's or

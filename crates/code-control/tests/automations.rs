@@ -487,6 +487,27 @@ async fn agent_steps_clone_message_publish_and_settle() {
     assert_eq!(fake.sent("thread.archive").len(), 1);
 }
 
+/// "Any connected machine" starts on the Development machine (docs/code/agents.md, "Roles"),
+/// read when the step runs: with two machines that both have the project, the one with the role,
+/// though it was connected second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_online_starts_on_the_development_machine() {
+    let w = world().await;
+    let first = Fake::start(&w, "box").await;
+    let dev = Fake::start(&w, "dev").await;
+    w.ok("PATCH", &format!("/v1/code/agents/acme/machines/{}", dev.machine), Some(json!({ "role": "development" }))).await;
+    let a = w
+        .create(json!({
+            "name": "Go",
+            "trigger": { "type": "manual" },
+            "steps": [{ "id": "start", "kind": "agent.start", "config": { "target": { "type": "any_online" }, "project": { "type": "id", "id": "prj_app" }, "provider": "codex", "prompt": "go" } }],
+        }))
+        .await;
+    let rid = w.run(a["automation"]["id"].as_str().unwrap(), json!({})).await["id"].as_str().unwrap().to_string();
+    w.finished(&rid).await;
+    assert_eq!((first.sent("thread.create").len(), dev.sent("thread.create").len()), (0, 1));
+}
+
 /// Outgoing webhooks: retried with backoff on a 5xx, signed with the automation's secret, with
 /// secrets in headers; the secret's value is never returned, nor in the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

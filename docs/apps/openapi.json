@@ -2740,6 +2740,43 @@
         "x-roll-action": "deploy"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/data/reset": {
+      "post": {
+        "description": "Answers `{ emptied: string[] /* the template services whose preview was emptied */, seed: \"due\" | null /* the environment's seed, due again for its next deploy that goes live (null: it has none) */, notes: string[] }`: roll previews' reset of a preview's data (README \"A preview's first-deploy command\"). Each template preview of the environment's (a linked template's ephemeral environment of its name) deleted, its instances then its volume, and made again as at its making: an empty volume, new sealed passwords, deployed. Safe twice; 200 with nothing emptied when it has none. 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 while its seed runs, or while a template preview on another node is emptied there (ask again).",
+        "operationId": "postServicesIdEnvironmentsEnvDataReset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ emptied: string[] /* the template services whose preview was emptied */, seed: \"due\" | null /* the environment's seed, due again for its next deploy that goes live (null: it has none) */, notes: string[] }`: roll previews' reset of a preview's data (README \"A preview's first-deploy command\"). Each template preview of the environment's (a linked template's ephemeral environment of its name) deleted, its instances then its volume, and made again as at its making: an empty volume, new sealed passwords, deployed. Safe twice; 200 with nothing emptied when it has none. 400 for an environment that isn't a preview's (`pv-`, ephemeral); 409 while its seed runs, or while a template preview on another node is emptied there (ask again)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Reset environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "write (a preview's data only)"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/deploys": {
       "get": {
         "description": "Answers `Deployment[]`, newest first, 100 at most; `before` (unix ms, the last one's `created_at`): the next page; `status` (`queued`, `building`, `deploying`, `ready`, `active`, `inactive`, `failed`, `canceled`, `removed`), `actor` (exactly the deploy's) and `q` (in its message, or the start of its commit; 1–200) narrow it in the database, so a page is 100 matches.",
