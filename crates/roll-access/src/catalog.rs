@@ -1536,7 +1536,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/workspace/projects/{id}/events", "workspace", R, one(&["id"], "project")),
     row("PATCH", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
-    row("DELETE", "/v1/workspace/projects/{id}/members/me", "workspace", R, one(&["id"], "project")),
+    // Leaving is the person's own, whatever their role, and only in their signed-in session: a
+    // token narrowed to reading (CI's, a read-only MCP connection) never takes them out.
+    row("DELETE", "/v1/workspace/projects/{id}/members/me", "workspace", R, one(&["id"], "project")).session_only("leaving a project", "/dashboard/projects/{id}/members"),
     row("GET", "/v1/workspace/projects/{id}/invites", "workspace", ADMIN, one(&["id"], "project")),
     row("POST", "/v1/workspace/projects/{id}/invites", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/invites/{invite}", "workspace", ADMIN, one(&["id"], "project")),
@@ -1564,9 +1566,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
     // A member's own, whatever their role (a member only reads the org): showing the membership on
-    // their public profile, and leaving.
-    row("PATCH", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
-    row("DELETE", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
+    // their public profile, and leaving. Only in their signed-in session: a token narrowed to
+    // reading never publishes their membership or takes them out (docs/orgs.md).
+    row("PATCH", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")).session_only("showing an org on your profile", "/{org}?tab=people"),
+    row("DELETE", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")).session_only("leaving an org", "/{org}?tab=people"),
     row("PATCH", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),

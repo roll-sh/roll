@@ -1779,6 +1779,20 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!(r.status(), 403, "a token never opens Checkout");
     let r = http.get(format!("{api}/v1/billing/me")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(r.status(), 403, "a person's own account is their session's");
+    // A member's own membership is their session's: a token narrowed to reading neither publishes
+    // it nor takes them out (docs/orgs.md); signed in, any member does both.
+    let (s, t) = does(bob, post.clone(), "/v1/access/tokens", Some(serde_json::json!({ "name": "ci", "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, 201, "{t}");
+    let read = t["token"].as_str().unwrap().to_string();
+    let r = http.patch(format!("{api}/v1/orgs/acme/members/me")).bearer_auth(&read).json(&serde_json::json!({ "public": true })).send().await.unwrap();
+    assert_eq!(r.status(), 403, "a read token never publishes the membership");
+    let r = http.delete(format!("{api}/v1/orgs/acme/members/me")).bearer_auth(&read).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["code"].as_str(), Some("needs_session"), "{v}");
+    assert!(v["url"].as_str().is_some_and(|u| u.ends_with("/acme?tab=people")), "{v}");
+    assert_eq!(does(bob, reqwest::Method::PATCH, "/v1/orgs/acme/members/me", Some(serde_json::json!({ "public": true }))).await.0, 200);
+    assert_eq!(does(bob, reqwest::Method::DELETE, "/v1/orgs/acme/members/me", None).await.0, 204, "a member leaves, signed in");
     // Plans are public; Stripe's webhook answers only its signature.
     assert_eq!(http.get(format!("{api}/v1/billing/plans")).send().await.unwrap().status(), 200);
     assert_eq!(http.post(format!("{api}/v1/billing/stripe/webhook")).body("{}").send().await.unwrap().status(), 400);

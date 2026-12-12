@@ -1541,7 +1541,10 @@ type Approval = {
   `access`.
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
   secrets' change-request review, an environment's protection and approvers, a folder's policy) is
-  decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
+  decided only from a person's signed-in session. So is a person's own membership: leaving a
+  project or an org, and showing an org on their profile (`…/members/me`), are `read` rows (any
+  member, whatever their role) and `session_only`, because a `read` row alone let a token narrowed
+  to reading (CI's, a read-only MCP connection) take its person out (decided 2026-12-12). roll secrets asks the same of applying or rolling
   back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
   sets protection, folder policies or break-glass, a break-glass list, an environment's rename,
   a protected folder's imports and sharing a protected folder with another project (the routes'

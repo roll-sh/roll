@@ -185,12 +185,17 @@ before the org is written; if the workspace write fails, the code owner is remov
 - `PATCH /v1/orgs/{org}/members/{user} {role}`: admin; both the old and the new role must be
   covered by the caller's.
 - `DELETE /v1/orgs/{org}/members/{user}`: admin (an owner needs an owner).
-- `DELETE /v1/orgs/{org}/members/me`: any member leaving.
-- `PATCH /v1/orgs/{org}/members/me {public}`: any member, for themselves only: whether the org
+- `DELETE /v1/orgs/{org}/members/me`: any member leaving, signed in.
+- `PATCH /v1/orgs/{org}/members/me {public}`: any member, for themselves only, signed in: whether the org
   shows on their public profile (`GET /v1/code/owners/{owner}/profile`, `orgs`) and they're named
   on the org's own page (the same route for the org's owner, `people`). It's off until they turn
   it on, and nobody sets it for them: an admin can't, and the operator isn't a member. The org's
   page tells everyone how many members it has, and names the private ones only to its members.
+- Both `members/me` calls are a person's own: their catalogue rows are `read` (so any member may,
+  whatever their role) and `session_only`, so only their signed-in session decides them. Every
+  token, their own included, gets 403 `needs_session` naming the org's People tab. Decided
+  2026-12-12: a `read` row alone let a token narrowed to reading (a CI token, a read-only MCP
+  connection) take its person out of the org or publish their membership.
 - 409 `last_owner` when it would leave no owner who can sign in.
 
 Each is one workspace write with its audit row (`member_events`: `org.create`, `org.update`,
@@ -303,8 +308,8 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs/{org}/members` | `read` | `OrgMember[]` |
 | `PATCH /v1/orgs/{org}/members/{user} {role}` | `admin` | `OrgMember`: their own role, a linked group may keep them higher; 403 past your role; 409 `last_owner` |
 | `DELETE /v1/orgs/{org}/members/{user}` | `admin` | 204; 403 `managed` while a linked group keeps them; 409 `last_owner` |
-| `PATCH /v1/orgs/{org}/members/me {public: boolean}` | `read` | `OrgMember`: the caller's own, shown on their public profile or not; 400 for the operator |
-| `DELETE /v1/orgs/{org}/members/me` | `read` | 204: leave; 403 `managed` while a linked group keeps them; 409 `last_owner` |
+| `PATCH /v1/orgs/{org}/members/me {public: boolean}` | `read`, session only | `OrgMember`: the caller's own, shown on their public profile or not; 400 for the operator |
+| `DELETE /v1/orgs/{org}/members/me` | `read`, session only | 204: leave; 403 `managed` while a linked group keeps them; 409 `last_owner` |
 | `GET /v1/orgs/{org}/invites` | `admin` | `OrgInvite[]` |
 | `POST /v1/orgs/{org}/invites {handle | email, role}` | `admin` | 201 `OrgInvite & {url}` |
 | `DELETE /v1/orgs/{org}/invites/{invite}` | `admin` | 204 |
