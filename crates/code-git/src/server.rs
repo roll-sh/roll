@@ -792,7 +792,29 @@ fn stream_pack(
         }
         let (mut w, header) = pack::Writer::new(objects.len() as u32);
         if tx.send(Ok(frame(&header, BAND_DATA))).await.is_err() { return; }
-        let (cached, mut fill) = if f.req.haves.is_empty() || f.req.depth == Some(i32::MAX as u32) {
+        let clone = f.req.haves.is_empty() || f.req.depth == Some(i32::MAX as u32);
+        if clone && objects.len() >= 128 {
+            match s.backend.stored_entries(&repo, &f.req, &mut objects, &lease).await {
+                Ok(Some(mut entries)) => {
+                    while let Some(part) = entries.next().await {
+                        let data = match part {
+                            Ok(data) => data,
+                            Err(e) => {
+                                let _ = tx.send(Err(std::io::Error::other(e))).await;
+                                return;
+                            }
+                        };
+                        for chunk in data.chunks(CHUNK) {
+                            w.reuse(chunk);
+                            if tx.send(Ok(frame(chunk, BAND_DATA))).await.is_err() { return; }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(repo, error = %e, "reading clone pack, using live objects"),
+            }
+        }
+        let (cached, mut fill) = if clone {
             s.packs.lookup(&repo, &mut objects).await
         } else {
             (None, None)
@@ -817,9 +839,15 @@ fn stream_pack(
         let mut buf = BytesMut::with_capacity(CHUNK);
         let mut next = 0;
         let mut batch_len = FIRST_BATCH;
+        // Dropping the producer aborts the one speculative read and releases its charge.
+        let mut ahead = tokio::task::JoinSet::new();
         while next < objects.len() {
             let batch = &objects[next..(next + batch_len).min(objects.len())];
-            let read = match s.backend.read_objects(&repo, batch).await {
+            let result = match ahead.join_next().await {
+                Some(Ok(Some((read, _reservation)))) => read,
+                _ => s.backend.read_objects(&repo, batch, None).await,
+            };
+            let read = match result {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(error = %e, repo, "reading objects for a fetch");
@@ -827,6 +855,7 @@ fn stream_pack(
                     return;
                 }
             };
+            let batch = &batch[..read.len()];
             let bytes: u64 = read.iter().flatten().map(|o| o.data.len() as u64).sum();
             let mut held = match Charge::new(&lease, bytes).await {
                 Ok(c) => c,
@@ -842,6 +871,20 @@ fn stream_pack(
             };
             next += batch.len();
             batch_len = (BATCH_BYTES / (bytes / batch.len() as u64).max(1)).clamp(1, MAX_BATCH as u64) as usize;
+            if next < objects.len() && batch_len > 1
+                && let Some(reservation) = Charge::spare(&lease, BATCH_BYTES, bytes + 1024)
+            {
+                let ids = objects[next..(next + batch_len).min(objects.len())].to_vec();
+                let backend = s.backend.clone();
+                let repo = repo.clone();
+                ahead.spawn(async move {
+                    let result = backend.read_objects(&repo, &ids, Some(BATCH_BYTES)).await;
+                    if let Ok(read) = &result && read.is_empty() {
+                        return None;
+                    }
+                    Some((result, reservation))
+                });
+            }
             let mut base: Option<Object> = None;
             let mut depth = 0;
             for (id, o) in batch.iter().zip(read) {
