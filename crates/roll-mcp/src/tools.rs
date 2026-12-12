@@ -548,11 +548,11 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
             "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
-            "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" | "preview-seed" => "deploy",
+            "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" => "deploy",
             "private-network" => "configure",
             "visitors" if read => "observe",
             "visitors" => "configure",
-            "variables" | "domains" | "forms" | "volume" | "config" | "template" => "configure",
+            "variables" | "domains" | "forms" | "volume" | "config" | "template" | "preview-seed" => "configure",
             _ => return Area::Unplaced,
         },
         ["services", "activity"] | ["events"] | ["health"] => "observe",
