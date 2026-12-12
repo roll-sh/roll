@@ -140,6 +140,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
         .route(&format!("{env}/template/rotate"), post(rotate_template))
+        .route(&format!("{env}/template/tables"), get(template_tables))
+        .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/push"), get(push_states))
         .route(&format!("{env}/promote"), post(promote))
         .route(&format!("{env}/hook"), post(put_hook).delete(delete_hook))
@@ -763,6 +765,22 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
 async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
     let rot = apps.rotate_template(&id, &env, asker(&ext), actor(&ext)).await?;
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
+}
+
+/// `GET …/template/tables`: a template database's tables (MySQL), collections (MongoDB) or
+/// queues (RabbitMQ), read in its live instance (`template_data.rs`).
+async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.template_tables(&id, &env).await?)
+}
+
+/// `POST …/template/query {query, limit}`: one read run in a MySQL or MongoDB template's live
+/// instance, its rows cut at the limit and 1 MiB. Rows are data: audited as
+/// `audit.template.queried` (how many came back, never the query, which can hold a value).
+async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let a = apps.template_query(&id, &env, ask).await?;
+    apps.audit("template.queried", &id, &env, actor(&ext), json!({ "template": a.template, "rows": a.rows.len(), "cut": a.cut })).await;
+    ok(a)
 }
 
 /// A new credential for the link, its environments redeployed with it, the old one revoked once

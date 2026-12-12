@@ -272,7 +272,8 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
     or `ANTHROPIC_API_KEY`, or `ROLL_REVIEW_OPENAI_*`.
   - `byok` is the owner's own key (`PUT /owners/{owner}/review-provider`).
     - It's sealed with AES-256-GCM under `ROLL_SECRET_KEY` (at least 32 characters), with the
-      owner id as associated data.
+      owner id as associated data. After a key rotation it's sealed again with the new key, with
+      everything else roll code keeps sealed (docs/code/http-api.md, `GET /v1/code`'s `reseal`).
     - The API returns only its last 4 characters, and it's never logged.
     - An owner's own key, when set, is used for all their reviews.
 - **Modes:**

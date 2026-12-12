@@ -31,14 +31,30 @@ const OWN_SCREEN_FORK: &str = "a fork's preview takes no picture of your own scr
 /// shrink first (then waiting on the sandbox), why roll didn't keep it, or nothing to say.
 enum ToKeep {
     Asset(&'static str, Vec<u8>),
-    Shrink(crate::recording::assets::Shrink),
+    /// A photo to shrink, and its source's key ([`Engine::came_to`]).
+    Shrink(crate::recording::assets::Shrink, String),
     Shrinking,
     Skip(String),
     None,
 }
 
+/// A recording's photos past 1 MiB as [`Engine::kept_assets`] reads them: the node's shrink slot
+/// its first one takes (`None` inside: the node is shutting down), and how many have one of the
+/// recording's shrinks.
+#[derive(Clone, Copy)]
+struct BigReads<'a> {
+    slot: &'a tokio::sync::OnceCell<Option<tokio::sync::OwnedSemaphorePermit>>,
+    shrinking: &'a std::sync::atomic::AtomicUsize,
+}
+
 /// How long another site's font is waited on (rolld's guarded client gives up at 15 s itself).
 const OUTSIDE_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+/// The most replays' photos a node shrinks at once (each a sandbox of 1 GiB, up to 80 s), and
+/// the most other sites' fonts it fetches at once (each a blocking thread for up to 15 s).
+pub(super) const SHRINKS_AT_ONCE: usize = 2;
+pub(super) const OUTSIDE_AT_ONCE: usize = 4;
+/// The most sources [`Engine::came_to`] remembers on a node; past it, it starts again.
+const KEPT_FROM_MAX: usize = 4096;
 
 /// `n` bytes in MiB, as a reason says them.
 fn mib(n: usize) -> String {
@@ -1275,45 +1291,57 @@ impl Engine {
     }
 
     pub(super) async fn kept_assets(&self, id: &str, rec: &str, service: &str, json: &str) -> Result<usize> {
-        use crate::recording::assets::{FONT_BYTES, Kind, PICTURE_MAX, SHRINK_AT_MOST, shrunk_ok};
+        use crate::recording::assets::{FONT_BYTES, Kind, PICTURE_MAX, shrunk_ok};
         use futures::StreamExt as _;
         use roll_crypto::sha2::Digest as _;
         let Ok(listed) = serde_json::from_str::<crate::recording::Assets>(json) else { return Ok(0) };
         let hosts = self.preview_origins(id)?;
         let wanted: Vec<(Kind, usize, String)> = listed.fonts.iter().cloned().enumerate().map(|(n, u)| (Kind::Font, n, u)).chain(listed.pictures.iter().cloned().enumerate().map(|(n, u)| (Kind::Picture, n, u))).collect();
         let (listed, hosts) = (&listed, &hosts);
-        let mut reads = std::pin::pin!(futures::stream::iter(wanted).map(|(kind, n, url)| async move { (kind, n, self.read_to_keep(id, service, hosts, listed, kind, n, &url).await) }).buffered(4));
-        // Read in order; the photos to shrink go to the sandbox together, at most so many.
+        // The node's shrink slot, taken by the first photo past 1 MiB and held to the shrink's
+        // end; and how many of the recording's photos have one of its shrinks.
+        let (slot, shrinking) = (tokio::sync::OnceCell::new(), std::sync::atomic::AtomicUsize::new(0));
+        let big_reads = BigReads { slot: &slot, shrinking: &shrinking };
+        // Read in order; the photos to shrink go to the sandbox together.
         let mut got: Vec<(Kind, usize, ToKeep)> = Vec::new();
         let mut big = Vec::new();
-        while let Some((kind, n, mut read)) = reads.next().await {
-            if let ToKeep::Shrink(s) = read {
-                read = if big.len() < SHRINK_AT_MOST {
-                    big.push((got.len(), s));
-                    ToKeep::Shrinking
-                } else {
-                    ToKeep::Skip(format!("past {}, and past the {SHRINK_AT_MOST} photos a recording has shrunk", mib(PICTURE_MAX)))
+        {
+            let mut reads = std::pin::pin!(futures::stream::iter(wanted).map(|(kind, n, url)| async move { (kind, n, self.read_to_keep(id, service, hosts, listed, kind, n, &url, big_reads).await) }).buffered(4));
+            while let Some((kind, n, read)) = reads.next().await {
+                let read = match read {
+                    ToKeep::Shrink(s, key) => {
+                        big.push((got.len(), s, key));
+                        ToKeep::Shrinking
+                    }
+                    read => read,
                 };
+                got.push((kind, n, read));
             }
-            got.push((kind, n, read));
         }
         if !big.is_empty() {
-            let (at, asked): (Vec<usize>, Vec<crate::recording::assets::Shrink>) = big.into_iter().unzip();
+            let asked: Vec<crate::recording::assets::Shrink> = big.iter().map(|(_, s, _)| s.clone()).collect();
             let made = match self.shrinker.get() {
-                Some(s) => s.shrink(asked.clone()).await.map_err(|e| e.to_string()),
+                Some(s) => s.shrink(asked).await.map_err(|e| e.to_string()),
                 None => Err("nothing here shrinks a photo".to_string()),
             };
-            for (i, (at, asked)) in at.into_iter().zip(&asked).enumerate() {
+            for (i, (at, asked, key)) in big.into_iter().enumerate() {
                 let was = format!("{}, past {}", mib(asked.bytes.len()), mib(PICTURE_MAX));
                 got[at].2 = match made.as_ref().map(|m| m.get(i)) {
-                    Ok(Some(Ok(out))) if shrunk_ok(asked, out) => ToKeep::Asset("image/webp", out.clone()),
+                    Ok(Some(Ok(out))) if shrunk_ok(&asked, out) => ToKeep::Asset("image/webp", out.clone()),
                     Ok(Some(Ok(_))) => ToKeep::Skip(format!("{was}: what its shrinking made wasn't a WebP within {} at the size asked", mib(PICTURE_MAX))),
                     Ok(Some(Err(why))) => ToKeep::Skip(format!("{was}: shrunk to {} pixels at most, {why}", asked.side.saturating_sub(1))),
                     Ok(None) => ToKeep::Skip(format!("{was}: not shrunk")),
                     Err(e) => ToKeep::Skip(format!("{was}: not shrunk ({e})")),
                 };
+                // What the sandbox said of the photo is its own; a shrinking that broke is asked again.
+                match &got[at].2 {
+                    ToKeep::Asset(_, out) => self.comes_to(id, key, Ok(out)),
+                    ToKeep::Skip(why) if matches!(made.as_ref().map(|m| m.get(i)), Ok(Some(_))) => self.comes_to(id, key, Err(why.clone())),
+                    _ => {}
+                }
             }
         }
+        drop(slot);
         let (mut left, mut fonts_left, mut kept) = (crate::recording::MAX.saturating_sub(json.len()), FONT_BYTES, 0);
         let mut seen = std::collections::HashSet::new();
         for (kind, n, read) in got {
@@ -1325,7 +1353,7 @@ impl Engine {
                     tokio::task::spawn_blocking(move || store.skip_replay_asset(&id, &rec, &slot, &why)).await.map_err(|e| Error::Internal(format!("keeping a replay's picture: {e}")))??;
                     continue;
                 }
-                ToKeep::None | ToKeep::Shrink(_) | ToKeep::Shrinking => continue,
+                ToKeep::None | ToKeep::Shrink(..) | ToKeep::Shrinking => continue,
             };
             let digest = roll_crypto::sha2::Sha256::digest(&bytes);
             let new = !seen.contains(&digest);
@@ -1353,44 +1381,122 @@ impl Engine {
 
     /// One of a recording's pictures or fonts as [`Engine::kept_assets`] reads it to keep: a
     /// picture or font from the preview's own services as [`Engine::read_asset`] reads it, a
-    /// photo past [`crate::recording::assets::PICTURE_MAX`] read up to
-    /// [`crate::recording::assets::SHRINK_IN_MAX`] to be shrunk to the size the recording shows it
-    /// at ([`crate::recording::assets::big_picture`]), another site's font through rolld's guarded
-    /// client ([`Engine::outside_font`]).
+    /// photo past [`crate::recording::assets::PICTURE_MAX`] read again up to
+    /// [`crate::recording::assets::SHRINK_IN_MAX`] (holding the node's shrink slot, `big`) to be
+    /// shrunk to the size the recording shows it at ([`crate::recording::assets::big_picture`]),
+    /// once a preview ([`Engine::came_to`]) and only while the recording's
+    /// [`crate::recording::assets::SHRINK_AT_MOST`] shrinks last; another site's font through
+    /// rolld's guarded client ([`Engine::outside_font`]).
     #[allow(clippy::too_many_arguments)]
-    async fn read_to_keep(&self, id: &str, service: &str, hosts: &[String], listed: &crate::recording::Assets, kind: crate::recording::assets::Kind, n: usize, url: &str) -> ToKeep {
-        use crate::recording::assets::{Kind, PICTURE_MAX, SHRINK_IN_MAX, big_picture};
+    async fn read_to_keep(&self, id: &str, service: &str, hosts: &[String], listed: &crate::recording::Assets, kind: crate::recording::assets::Kind, n: usize, url: &str, big: BigReads<'_>) -> ToKeep {
+        use crate::recording::assets::{Kind, PICTURE_MAX, SHRINK_AT_MOST, SHRINK_IN_MAX, big_picture, served_as};
+        use roll_crypto::sha2::Digest as _;
+        use std::sync::atomic::Ordering;
+        let past = || ToKeep::Skip(format!("past {}, and past the {SHRINK_AT_MOST} photos a recording has shrunk", mib(PICTURE_MAX)));
         match kind {
-            Kind::Font if !url_origin(url).is_some_and(|o| hosts.contains(&o)) => self.outside_font(url).await,
+            Kind::Font if !url_origin(url).is_some_and(|o| hosts.contains(&o)) => self.outside_font(id, url).await,
             Kind::Font => self.read_asset(id, service, kind, url).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
-            Kind::Picture => match self.fetch_asset(id, service, kind, url, SHRINK_IN_MAX).await {
-                Ok((declared, body)) if body.len() <= PICTURE_MAX => self.as_served(id, kind, &declared, body).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
-                Ok((declared, body)) => match big_picture(&declared, &body, listed.shown(n).unwrap_or((1280, 800))) {
-                    Ok(s) => ToKeep::Shrink(s),
-                    Err(why) => ToKeep::Skip(why),
-                },
-                Err(true) => ToKeep::Skip(format!("past the {} a photo is read at to be shrunk", mib(SHRINK_IN_MAX))),
-                Err(false) => ToKeep::None,
-            },
+            Kind::Picture => {
+                match self.fetch_asset(id, service, kind, url, PICTURE_MAX).await {
+                    Ok((declared, body)) => return self.as_served(id, kind, &declared, body).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
+                    Err(false) => return ToKeep::None,
+                    Err(true) if big.shrinking.load(Ordering::SeqCst) >= SHRINK_AT_MOST => return past(),
+                    Err(true) => {}
+                }
+                if big.slot.get_or_init(|| async { self.shrinks.clone().acquire_owned().await.ok() }).await.is_none() {
+                    return ToKeep::None;
+                }
+                let (declared, body) = match self.fetch_asset(id, service, kind, url, SHRINK_IN_MAX).await {
+                    Ok(read) => read,
+                    Err(true) => return ToKeep::Skip(format!("past the {} a photo is read at to be shrunk", mib(SHRINK_IN_MAX))),
+                    Err(false) => return ToKeep::None,
+                };
+                let s = match big_picture(&declared, &body, listed.shown(n).unwrap_or((1280, 800))) {
+                    Ok(s) => s,
+                    Err(why) => return ToKeep::Skip(why),
+                };
+                let key = format!("photo:{}:{}:{}", hex::encode(roll_crypto::sha2::Sha256::digest(&s.bytes)), s.scale.to_bits(), s.side);
+                match self.came_to(id, &key) {
+                    Some(Ok(out)) => served_as(kind, "image/webp", &out).map_or(ToKeep::None, |t| ToKeep::Asset(t, out)),
+                    Some(Err(why)) => ToKeep::Skip(why),
+                    None if big.shrinking.fetch_add(1, Ordering::SeqCst) < SHRINK_AT_MOST => ToKeep::Shrink(s, key),
+                    None => past(),
+                }
+            }
         }
     }
 
-    /// Another site's font (`url`, a page's `https:` URL), fetched once as its recording is kept,
-    /// never from the visitor's browser: only through rolld's guarded client ([`Engine::outside`]:
-    /// public addresses, no redirects, a 2xx), at most [`crate::recording::assets::FONT_MAX`]
-    /// bytes within [`OUTSIDE_FOR`], and kept only as a WOFF2, WOFF, TrueType or OpenType font
-    /// by its bytes ([`crate::recording::assets::outside_font`]).
-    async fn outside_font(&self, url: &str) -> ToKeep {
+    /// What source `key` came to in preview `id` before ([`Engine::comes_to`]): what was kept of
+    /// it (its bytes, as the preview's replay assets keep them by digest), or why nothing was.
+    /// `None`: not asked before, or what it made is no longer kept.
+    fn came_to(&self, id: &str, key: &str) -> Option<std::result::Result<Vec<u8>, String>> {
+        let was = self.kept_from.lock().get(&(id.to_string(), key.to_string())).cloned()?;
+        match was {
+            Err(why) => Some(Err(why)),
+            Ok(digest) => self.store.replay_asset_by_digest(id, &digest).ok().flatten().map(|(_, bytes)| Ok(bytes)),
+        }
+    }
+
+    /// Source `key` of preview `id` came to `made`: the bytes to keep, or why there are none.
+    fn comes_to(&self, id: &str, key: String, made: std::result::Result<&[u8], String>) {
+        let was = match made {
+            Ok(bytes) => match self.store.replay_asset_digest(id, bytes) {
+                Ok(Some(digest)) => Ok(digest),
+                _ => return,
+            },
+            Err(why) => Err(why),
+        };
+        let mut m = self.kept_from.lock();
+        if m.len() >= KEPT_FROM_MAX {
+            m.clear();
+        }
+        m.insert((id.to_string(), key), was);
+    }
+
+    /// Another site's font (`url`, a page's `https:` URL), fetched once a preview as a recording
+    /// naming it is kept ([`Engine::came_to`]: what it came to the first time, kept or not, is
+    /// every later recording's), never from the visitor's browser: only through rolld's guarded
+    /// client ([`Engine::outside`]: public addresses, no redirects, a 2xx), at most
+    /// [`crate::recording::assets::FONT_MAX`] bytes within [`OUTSIDE_FOR`], [`OUTSIDE_AT_ONCE`] on
+    /// the node at once (its slot held until the fetch's thread is done, whatever the wait), and
+    /// kept only as a WOFF2, WOFF, TrueType or OpenType font by its bytes
+    /// ([`crate::recording::assets::outside_font`]).
+    async fn outside_font(&self, id: &str, url: &str) -> ToKeep {
         use crate::recording::assets::{FONT_MAX, outside_font};
         let Some(fetch) = self.outside.get().cloned() else { return ToKeep::Skip("nothing here fetches another site's font".into()) };
-        let u = url.to_string();
-        let got = tokio::time::timeout(OUTSIDE_FOR, tokio::task::spawn_blocking(move || fetch.get(&u, FONT_MAX).map_err(|e| e.to_string()))).await;
-        match got {
-            Ok(Ok(Ok(body))) => outside_font(&body).map_or_else(|| ToKeep::Skip("its site's answer isn't a WOFF2, WOFF, TrueType or OpenType font within 384 KiB".into()), |t| ToKeep::Asset(t, body)),
-            Ok(Ok(Err(e))) => ToKeep::Skip(format!("its site's font wasn't fetched: {e}")),
-            Ok(Err(e)) => ToKeep::Skip(format!("its site's font wasn't fetched: {e}")),
-            Err(_) => ToKeep::Skip(format!("its site didn't answer within {} s", OUTSIDE_FOR.as_secs())),
+        let key = format!("font:{url}");
+        let was = |out: std::result::Result<Vec<u8>, String>| match out {
+            Ok(body) => outside_font(&body).map_or(ToKeep::None, |t| ToKeep::Asset(t, body)),
+            Err(why) => ToKeep::Skip(why),
+        };
+        if let Some(out) = self.came_to(id, &key) {
+            return was(out);
         }
+        let Ok(slot) = self.outside_fetches.clone().acquire_owned().await else { return ToKeep::None };
+        // Another recording's fetch of it may have ended while this one waited.
+        if let Some(out) = self.came_to(id, &key) {
+            return was(out);
+        }
+        let u = url.to_string();
+        let got = tokio::time::timeout(
+            OUTSIDE_FOR,
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                fetch.get(&u, FONT_MAX).map_err(|e| e.to_string())
+            }),
+        )
+        .await;
+        let out = match got {
+            Ok(Ok(Ok(body))) => match outside_font(&body) {
+                Some(_) => Ok(body),
+                None => Err("its site's answer isn't a WOFF2, WOFF, TrueType or OpenType font within 384 KiB".to_string()),
+            },
+            Ok(Ok(Err(e))) => Err(format!("its site's font wasn't fetched: {e}")),
+            Ok(Err(e)) => return ToKeep::Skip(format!("its site's font wasn't fetched: {e}")),
+            Err(_) => Err(format!("its site didn't answer within {} s", OUTSIDE_FOR.as_secs())),
+        };
+        self.comes_to(id, key, out.as_deref().map_err(Clone::clone));
+        was(out)
     }
 
     /// `POST /__roll/draft`: a note as a team reviewer's page sent it (`bytes`), bounded

@@ -235,6 +235,9 @@ GET /v1/code/repos/{owner}/{repo}/releases/latest                               
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}                               a person editing or publishing a release, in the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}                              a person deleting a release, in the dashboard
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets                         a file uploaded to a release (a body of bytes), in the dashboard or with curl
+GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  a release file's download, for a browser or curl
+DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
 DELETE /v1/code/changes/{id}/reactions/{emoji}                                  a person taking back their reaction, in the dashboard
@@ -249,6 +252,7 @@ POST /v1/code/changes/{id}/suggestions/apply                                    
 GET /v1/code/inbox/count                                                        the dashboard's unread count of a person's own inbox
 POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
 POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard
+POST /v1/code/inbox/unread                                                      a person marking rows of their own inbox unread, in the dashboard
 GET /v1/code/changes/{id}/mute                                                  whether a person muted it, read by the dashboard
 PUT /v1/code/changes/{id}/mute                                                  a person muting a thread of their own inbox, in the dashboard
 DELETE /v1/code/changes/{id}/mute                                               a person unmuting a thread of their own inbox, in the dashboard

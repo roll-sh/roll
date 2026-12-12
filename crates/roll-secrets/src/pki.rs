@@ -270,6 +270,9 @@ pub(crate) struct Opened {
     pub generation: u32,
     /// Keys a renewal replaced, with their certificates, while those last.
     pub previous: Vec<(u32, String, Value)>,
+    /// Older keys that didn't open (a damaged row, or one a data-key rotation missed): left out,
+    /// so the CA still signs with its current key, and only their own leaves' CRL can't be signed.
+    pub unopened: Vec<u32>,
 }
 
 impl Opened {
@@ -320,7 +323,20 @@ impl Provider {
         let key = dek.open(&aad(&project, id), &key)?;
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
         let generation = generation.unwrap_or(1).max(1) as u32;
-        let previous = previous.into_iter().map(|(g, c, k)| Ok((g as u32, c, dek.open(&previous_aad(&project, id, g as u32), &k)?))).collect::<Result<Vec<_>>>()?;
+        // An older key that doesn't open is left out (said in the log, never the key), never the
+        // reason the CA stops signing with its current one.
+        let mut unopened = Vec::new();
+        let previous: Vec<(u32, String, Value)> = previous
+            .into_iter()
+            .filter_map(|(g, c, k)| match dek.open(&previous_aad(&project, id, g as u32), &k) {
+                Ok(k) => Some((g as u32, c, k)),
+                Err(_) => {
+                    tracing::warn!(ca = %id, key = g, "a CA's older key doesn't open: left out, so its leaves' CRL can't be signed");
+                    unopened.push(g as u32);
+                    None
+                }
+            })
+            .collect();
         // A root renewed with a new key, while the root before it lasts: its certificate as that
         // root signed it, then that root, so clients that trust either one take its leaves.
         let bridge = match (&parents, cross, previous.iter().find(|(g, _, _)| *g + 1 == generation)) {
@@ -328,7 +344,7 @@ impl Provider {
             _ => None,
         };
         let chain = bridge.unwrap_or_else(|| format!("{certificate}{}", parents.unwrap_or_default()));
-        Ok(Opened { certificate, key, policy, chain, end, generation, previous })
+        Ok(Opened { certificate, key, policy, chain, end, generation, previous, unopened })
     }
 }
 
@@ -1475,7 +1491,12 @@ impl Secrets {
         let revoked: Vec<(String, i64, Option<i64>)> =
             self.db.read(|c| Ok::<_, Error>(c.query("SELECT serial, revoked_at, reason FROM ca_certs WHERE ca_id = ? AND revoked_at IS NOT NULL AND not_after >= ? ORDER BY serial", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?))?;
         let ca = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
-        let (certificate, key) = ca.generation(Some(key.unwrap_or(1)));
+        // Never signed by another key than the one its leaves name: a client would refuse it.
+        let wanted = key.unwrap_or(1);
+        if ca.unopened.contains(&wanted) {
+            return Err(Error::Unavailable(format!("CA {id}'s key {wanted} doesn't open, so the CRL for the certificates it signed can't be signed")));
+        }
+        let (certificate, key) = ca.generation(Some(wanted));
         let ca_key = rcgen::KeyPair::from_pem(key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
         let now = time::OffsetDateTime::now_utc();

@@ -2413,6 +2413,10 @@ static ROWS: &[Row] = &[
     // to its roll secrets folder once its variables moved; the services that link it are
     // redeployed only where the grant also deploys them (roll apps asks for each).
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/rotate", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).writes_too(WritesToo::ServiceFolder),
+    // A template database's data tab: its tables' names and sizes are read; its rows are data, as
+    // variables' values are (a query only reads: the server's session is read-only).
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
     // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
@@ -2728,6 +2732,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
+    row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),

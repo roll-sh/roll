@@ -3537,6 +3537,15 @@ service's: "Notes on every preview", below).
         on its stdin and come back a line each, read up to their caps (`runtime::shrink_in`,
         `shrink.js`). What comes back is the page's picture: kept only a whole WebP within 1 MiB
         whose header says it's no larger than asked, and only the reasons roll knows.
+      - **Bounded on the node, once a preview.** Two of these containers run at once on a node
+        (`SHRINKS_AT_ONCE`), however many recordings send photos: a recording takes the node's
+        slot when it reads its first photo past 1 MiB (each picture is read at 1 MiB first; only
+        one past it is read again up to 16 MiB, holding the slot) and lets go when its shrink
+        ends, so a node holds at most two recordings' photos in memory. Past the recording's 4,
+        a picture past 1 MiB isn't read further. A photo is shrunk once a preview: what its
+        shrinking came to is remembered by the photo's SHA-256 and the size asked (the digest
+        the kept WebP is stored by, or why it wasn't kept), and a later recording showing it
+        keeps that, while the preview keeps it.
       - **Or skipped, saying why.** One that can't be shrunk under 1 MiB (or past 16 MiB, a
         bomb, animated, not decoded, past the 4) isn't kept, and roll keeps why with the
         recording (`replay_asset_skips`, gone with it): its route's 404 says so ("roll didn't
@@ -3550,7 +3559,9 @@ service's: "Notes on every preview", below).
       public addresses only, a private address written out refused before the resolver and a
       name resolving only to private ones by `roll_net::PublicOnly`, no redirects, `https:`,
       15 s, a 2xx), at most 384 KiB (`FONT_MAX`, within the recording's fonts' 1 MiB,
-      `FONT_BYTES`), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
+      `FONT_BYTES`), four at once on a node (`OUTSIDE_AT_ONCE`: rolld's client is blocking, so
+      each fetch holds a thread until it's done, and its slot with it), once a preview a URL
+      (what the first fetch came to, kept or why not, is every later recording's), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
       font, whatever its `Content-Type` said. Kept, sealed and served as the preview's own fonts
       are (`…/fonts/{n}`); one not kept says why there. Private addresses only where roll code's
       webhooks may reach them (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development; an open
@@ -4091,8 +4102,9 @@ service's: "Notes on every preview", below).
     only its first 5 checkpoints and 30 steps are kept, said. A spec the export wrote reads back to
     the same steps (its typed values aside: the export never wrote them). The person sees what was
     understood and what wasn't, picks the service it runs on, and gives its typed values: the
-    literal the test typed, or `$X` for `process.env.X`, typed at each run from the preview's own
-    environment as a sign-in's `$NAME` is (a preview without it stops the flow there, saying so;
+    literal the test typed, or `$X` for `process.env.X` (its `?? "…"` or `|| "…"` literal offered
+    beside it, one click to give that instead), typed at each run from the preview's own
+    environment as a sign-in's `$NAME` is (read as `flows` in roll secrets' audit; a preview without it stops the flow there, saying so;
     one left empty is given later in the flow's editor). Then `POST …/flows` with its steps: roll
     checks them as it does an edit's (`flows::check_steps`), a given value is sealed and masked as
     an edited one is (a `$NAME`, being no value, stays as written and what it reads is masked at
@@ -4227,7 +4239,10 @@ service's: "Notes on every preview", below).
       copies' `-f`, `-f2`… names): the environment's active deployment again, its image never
       rebuilt, with the copies' variables over the environment's own (the branches' names as roll
       swaps them for `<service>@flows`, and each link to a branched parent from its copy, as a
-      deploy sets them; only names the environment has, never `ROLL_PREVIEW_KEY`). roll asks for it
+      deploy sets them; only names the environment has, never `ROLL_PREVIEW_KEY`). The deployment
+      is read once a view and every ask names it, so a push deploying while the view starts
+      doesn't move it; roll apps' 409 (a view of that name of another deployment) fails the run,
+      tried again later, never on the preview's own data. roll asks for it
       again every 0.5 s until it's `ready` (within the flows' time: past it, the run is `late`),
       then the browser joins that view's instance on the service's holder (`ShotOptions.view`),
       never the live one. A view is shut in whatever the environment's egress, takes no traffic
@@ -4235,7 +4250,8 @@ service's: "Notes on every preview", below).
       it has no copy of (a Redis or a bucket previews doesn't branch) gets no relay on the view's
       network (roll apps' `unreached`, #2544), as `<service>@flows` reaches nothing it wasn't given
       copies of: the activity names those variables ("web's view on the copies reaches none of
-      CACHE_URL (no copy of theirs), …"), so a flow that failed calling one says why.
+      CACHE_URL (no copy of theirs), …") when they aren't what it last named for that service,
+      so a flow that failed calling one says why.
       It's deleted with the copies after the run, whatever happened: the run failed, or the flows'
       time ran out. One a crash left goes by its name, as the copies do: before a run makes
       `flows-<n>`, and every `flows-<n>` of the preview's services with its leftover copies. Each
