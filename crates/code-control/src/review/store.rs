@@ -477,6 +477,7 @@ impl Db {
         source: &str,
         external_id: Option<&str>,
         outside: bool,
+        notify: Option<&[String]>,
     ) -> Result<()> {
         let t = now();
         self.write(|c| {
@@ -486,6 +487,11 @@ impl Db {
                 params![id, thread_id, repo_id, author.kind.as_str(), author.name, author.app, body, source, external_id, outside as i64, t, t],
             )?;
             c.execute("UPDATE review_threads SET updated_at = ? WHERE id = ?", params![t, thread_id])?;
+            // The people it reaches hear of it in its own write (the inbox): roll's own comments,
+            // with the people they mention (`notify`); a host's synced ones pass none.
+            if let Some(mentioned) = notify {
+                crate::inbox::review_comment(c, thread_id, repo_id, author, id, mentioned)?;
+            }
             Ok(())
         })
     }

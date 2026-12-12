@@ -18,6 +18,7 @@
 
 mod cleanup;
 mod endpoints;
+mod forwards;
 mod gateway;
 mod handoff;
 mod idle;
@@ -98,6 +99,10 @@ pub struct Host {
     gateway: gateway::Hosting,
     /// An org's pool, when this machine hosts it (`pool.rs`).
     pool: pool::Pooling,
+    /// Ports forwarded over the relay link (`forwards.rs`, `crate::tunnel`).
+    forwards: Arc<crate::tunnel::Forwards>,
+    /// One `forward.*` at a time.
+    forwarding: AsyncMutex<()>,
     /// Whether the gateways this machine's endpoints use answer (their fallback).
     gateway_health: crate::gateway::Health,
     /// Each thread's idle compaction timer (`idle.rs`).
@@ -215,6 +220,8 @@ pub(crate) struct BotChild {
     pub isolated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<agent_proto::BotPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<agent_proto::BotGateway>,
 }
 
 /// What a bot's thread keeps for its provider sessions (docs/code/bots.md §7.3: the turn's token
@@ -227,6 +234,11 @@ pub(crate) struct BotPrivate {
     /// is opened only as the provider's session starts. `Debug` never prints the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<agent_proto::BotPool>,
+    /// The owner's model gateway for this turn (docs/code/bots.md §6.1): the bot's client key on
+    /// this home, its box always filled in here (`bot_start` takes it from the ones kept when the
+    /// relay names the client alone). `Debug` never prints the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<agent_proto::BotGateway>,
     /// How many agents the turn may run at once: with any, its session also gets this daemon's
     /// orchestrator MCP as server `agents`.
     #[serde(default)]
@@ -364,6 +376,8 @@ impl Host {
             endpoints: std::sync::Mutex::new(endpoints),
             gateway: gateway::Hosting::default(),
             pool: pool::Pooling::default(),
+            forwards: crate::tunnel::Forwards::new(),
+            forwarding: AsyncMutex::new(()),
             gateway_health: crate::gateway::Health::default(),
             idle_timers: std::sync::Mutex::new(HashMap::new()),
             whole_diff: whole_diff::Pending::default(),
@@ -375,6 +389,7 @@ impl Host {
         host.spawn_endpoints_start();
         host.spawn_gateway_start();
         host.spawn_pool_start();
+        host.spawn_forwards_start();
         host.recover()?;
         host.mcp.start(Arc::downgrade(&host), listener);
         tasks::spawn_worker(Arc::downgrade(&host), task_work);
@@ -659,7 +674,7 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, lead, agents, private_to } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, gateway, lead, agents, private_to } => {
                 let spec = threads::NewThread {
                     // A lead's turn runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -673,7 +688,7 @@ impl Host {
                     title: Some(title),
                     orchestrator: false,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, agents }, lead, private_to).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
@@ -735,14 +750,27 @@ impl Host {
             Command::GatewayConfigure { settings } => self.gateway_configure(*settings).await,
             Command::GatewayKey { upstream, key } => self.gateway_key(&upstream, key).await,
             Command::GatewayUpstreamKey { upstream, key } => self.gateway_upstream_key(&upstream, key).await,
-            Command::GatewayClientIssue { name, machine, seal_key } => self.gateway_client_issue(&name, machine, &seal_key).await,
+            Command::GatewayClientIssue { name, machine, seal_key, public, limits, by } => {
+                let new = model_gateway::store::NewClient { name, machine, public, limits, created_by: by };
+                self.gateway_client_issue(new, &seal_key).await
+            }
+            Command::GatewayClientLimits { client, name, limits } => self.gateway_client_limits(&client, name.as_deref(), limits).await,
             Command::GatewayClientRevoke { client } => self.gateway_client_revoke(&client).await,
             Command::GatewayTest { upstream } => self.gateway_test(upstream.as_deref()).await,
             Command::GatewayRemove {} => self.gateway_remove().await,
             Command::GatewayStatus {} => self.gateway_status().await,
-            Command::GatewayUsage { from, to, by, bucket } => self.gateway_usage(from, to, by, bucket).await,
+            Command::GatewayUsage { from, to, by, bucket, clients } => self.gateway_usage(from, to, by, bucket, &clients).await,
             Command::GatewayLog { after, before, limit, errors } => self.gateway_log(after, before, limit, errors).await,
             Command::GatewayLogBody { seq } => self.gateway_log_body(seq).await,
+            Command::GatewaySigninStart { provider, flow, added_by } => self.gateway_signin_start(provider, flow, added_by).await,
+            Command::GatewaySigninFinish { id, sealed } => self.gateway_signin_finish(&id, &sealed).await,
+            Command::GatewaySigninStatus { id } => self.gateway_signin_status(&id).await,
+            Command::GatewaySigninCancel { id } => self.gateway_signin_cancel(&id).await,
+            Command::GatewayAccountRemove { account } => self.gateway_account_remove(&account).await,
+            Command::GatewayAccountPause { account, paused } => self.gateway_account_pause(&account, paused).await,
+            Command::GatewayRestart {} => self.gateway_restart().await,
+            Command::GatewayExport { move_id, seal_key } => self.gateway_export(&move_id, &seal_key).await,
+            Command::GatewayImport { move_id, settings, sealed } => self.gateway_import(&move_id, *settings, &sealed).await,
             Command::PoolSetup { settings } => self.pool_setup(settings).await,
             Command::PoolSettings { settings } => self.pool_settings(settings).await,
             Command::PoolStatus {} => self.pool_status().await,
@@ -752,7 +780,9 @@ impl Host {
             Command::PoolSigninCancel { state } => self.pool_signin_cancel(&state).await,
             Command::PoolAccountSet { account, settings } => self.pool_account_set(&account, settings).await,
             Command::PoolAccountRemove { account } => self.pool_account_remove(&account).await,
-            Command::PoolClient { client, seal_key } => self.pool_client(&client, &seal_key).await,
+            Command::PoolClient { client, seal_key, endpoint } => self.pool_client(&client, &seal_key, endpoint.as_deref()).await,
+            Command::ForwardListen { forward, target, endpoint } => self.forward_listen(&forward, target, endpoint).await,
+            Command::ForwardClose { forward } => self.forward_close(&forward).await,
             Command::PoolClientRevoke { client } => self.pool_client_revoke(&client).await,
             Command::PoolCooldownReset {} => self.pool_cooldown_reset().await,
             Command::PoolRemove {} => self.pool_remove().await,
@@ -909,6 +939,14 @@ impl crate::Daemon for Host {
         self.run_granted(id, by, command, None).await
     }
 
+    fn forwards(&self) -> Option<Arc<crate::tunnel::Forwards>> {
+        Some(self.forwards.clone())
+    }
+
+    async fn tunnel_target(&self, target: TunnelTarget) -> Result<u16, String> {
+        self.tunnel_port(target).await
+    }
+
     /// A command runs at most once per (sender, id): its receipt is recorded as started before it
     /// runs and gets its reply after, so a retry gets the reply, and one after a crash mid-way
     /// gets `conflict` instead of a second run. A network failure that kept nothing forgets the
@@ -922,7 +960,7 @@ impl crate::Daemon for Host {
         let reply = {
             let _held = gate.lock().await;
             match self.store.begin_command(&by, &id, now()) {
-                Ok(Receipt::Done(reply)) => reply,
+                Ok(Receipt::Done(reply)) => *reply,
                 Ok(Receipt::Interrupted) => {
                     let reply = Fail::Conflict(format!(
                         "command {id} was running when this machine's daemon stopped, so it may have partly run: look at the state, and send it again with a new id if it's still needed"

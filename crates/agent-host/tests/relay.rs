@@ -374,6 +374,7 @@ async fn a_stopping_daemon_sends_its_last_records_then_closes() {
 struct Relay {
     router: axum::Router,
     url: String,
+    code: Arc<code_control::Code>,
     _dir: tempfile::TempDir,
 }
 
@@ -382,12 +383,12 @@ impl Relay {
         let dir = tempfile::tempdir().unwrap();
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
-        let router = code_control::api::router(code);
+        let router = code_control::api::router(code.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let r = router.clone();
         tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
-        Relay { router, url, _dir: dir }
+        Relay { router, url, code, _dir: dir }
     }
 
     async fn req(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -547,4 +548,357 @@ async fn hello_does_not_wait_for_a_stuck_probe() {
     assert_eq!(p.auth, agent_proto::AuthStatus::Unknown);
     let detail = p.detail.unwrap_or_default();
     assert!(detail.contains("no answer to initialize"), "{detail}");
+}
+
+// ── the org's pool through a relay-forwarded port ──
+
+/// A daemon for either end of a forwarded port: real forwards (`agent_host::tunnel`), the pool's
+/// commands answered as a host would, and `endpoint.set` opened with its own seal key.
+struct PoolFake {
+    tx: broadcast::Sender<Outbound>,
+    seal: agent_host::endpoints::SealKey,
+    forwards: Arc<agent_host::tunnel::Forwards>,
+    /// What a stream opened to it reaches (the host's pool front).
+    target: Option<u16>,
+    commands: parking_lot::Mutex<Vec<Command>>,
+    /// The endpoint it was given, with its key opened.
+    endpoint: parking_lot::Mutex<Option<(agent_proto::EndpointSpec, String)>>,
+}
+
+impl PoolFake {
+    fn new(target: Option<u16>) -> Arc<PoolFake> {
+        Arc::new(PoolFake {
+            tx: broadcast::channel(16).0,
+            seal: agent_host::endpoints::SealKey::generate(),
+            forwards: agent_host::tunnel::Forwards::new(),
+            target,
+            commands: Default::default(),
+            endpoint: Default::default(),
+        })
+    }
+
+    fn sent(&self, f: impl Fn(&Command) -> bool) -> bool {
+        self.commands.lock().iter().any(f)
+    }
+}
+
+#[async_trait]
+impl Daemon for PoolFake {
+    async fn info(&self) -> MachineInfo {
+        let mut i = info("box");
+        i.seal_key = Some(self.seal.public());
+        let claude = agent_proto::ProviderInfo::new(agent_proto::ProviderId("claude".into()), "Claude Code".into(), Default::default());
+        i.providers = vec![agent_proto::ProviderInfo { installed: true, ..claude }];
+        i
+    }
+
+    async fn since(&self, _after: u64, _limit: usize) -> anyhow::Result<Vec<Stamped>> {
+        Ok(Vec::new())
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Outbound> {
+        self.tx.subscribe()
+    }
+
+    async fn last_seq(&self) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+
+    async fn run(&self, _id: String, _by: String, command: Command) -> Reply {
+        self.commands.lock().push(command.clone());
+        match command {
+            Command::ForwardListen { forward, target, endpoint } => {
+                let port = self.forwards.listen(&forward, target, None).await.unwrap();
+                Reply::Forward(agent_proto::ForwardInfo { forward, target, port, endpoint })
+            }
+            Command::ForwardClose { forward } => {
+                self.forwards.close(&forward);
+                Reply::Ok
+            }
+            Command::PoolSetup { .. } | Command::PoolStatus {} => Reply::PoolStatus(agent_proto::PoolStatus {
+                running: true,
+                version: "v8.1.4".into(),
+                url: None,
+                local_url: "http://127.0.0.1:8317".into(),
+                accounts: vec![],
+                clients: vec![],
+                error: None,
+            }),
+            Command::PoolClient { client, seal_key, endpoint } => {
+                let context = match endpoint {
+                    Some(e) => agent_proto::SealedSecret::context(&e),
+                    None => agent_proto::pool::client_context(&client),
+                };
+                let sealed = agent_proto::seal::seal_with(&seal_key, &context, "rpk_for_the_laptop").unwrap();
+                Reply::PoolClient(agent_proto::PoolClientKey { client, sealed, url: None, local_url: "http://127.0.0.1:8317".into() })
+            }
+            // As the gateway's host: a client key sealed straight to the member's endpoint.
+            Command::GatewayClientIssue { name, machine, seal_key, .. } => {
+                let context = agent_proto::SealedSecret::context(agent_proto::gateway_limits::ENDPOINT_ID);
+                let sealed = agent_proto::seal::seal_with(&seal_key, &context, "rgk_for_the_laptop").unwrap();
+                let client = agent_proto::GatewayClient { id: "gwc_00000000000000aa".into(), name, machine, created_at: 1, ..Default::default() };
+                Reply::GatewayClient(agent_proto::IssuedClient { client, sealed, key_hash: None })
+            }
+            Command::EndpointSet { endpoint, key: agent_proto::KeyChange::Set { sealed } } => match self.seal.open(&endpoint.id, &sealed) {
+                Ok(k) => {
+                    *self.endpoint.lock() = Some((endpoint, k.expose().to_string()));
+                    Reply::Ok
+                }
+                Err(e) => Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Invalid, message: e }),
+            },
+            _ => Reply::Ok,
+        }
+    }
+
+    fn forwards(&self) -> Option<Arc<agent_host::tunnel::Forwards>> {
+        Some(self.forwards.clone())
+    }
+
+    async fn tunnel_target(&self, _target: agent_proto::TunnelTarget) -> Result<u16, String> {
+        self.target.ok_or_else(|| "this machine hosts no pool".to_string())
+    }
+}
+
+/// The pool's proxy as a client sees it: says what it was asked, then gives the body back.
+async fn echo_proxy() -> u16 {
+    let app = axum::Router::new().fallback(|req: Request<Body>| async move {
+        let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+        let line = format!("{} {} key={auth} ", req.method(), req.uri().path());
+        let body = axum::body::to_bytes(req.into_body(), 8 << 20).await.unwrap();
+        [line.into_bytes(), body.to_vec()].concat()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+impl Relay {
+    /// A new machine of `owner`: its id and token.
+    async fn machine(&self, owner: &str, name: &str) -> (String, String) {
+        let (s, m) = self.req("POST", &format!("/v1/code/agents/{owner}/machines"), Some(json!({ "name": name }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{m}");
+        (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string())
+    }
+
+    async fn wait_online(&self, owner: &str, n: usize) {
+        for _ in 0..250 {
+            let (_, ms) = self.req("GET", &format!("/v1/code/agents/{owner}/machines"), None).await;
+            if ms.as_array().is_some_and(|a| a.iter().filter(|m| m["online"] == true).count() >= n) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{n} machines of {owner} didn't come online");
+    }
+}
+
+/// A link spoken by hand, for frames a daemon of ours never sends.
+struct RawLink(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>);
+
+impl RawLink {
+    async fn connect(api: &str, token: &str) -> RawLink {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = relay::connect_url(api).unwrap().into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: info("raw") };
+        ws.send(Message::text(serde_json::to_string(&hello).unwrap())).await.unwrap();
+        RawLink(ws)
+    }
+
+    /// Sends an `open` of `payload` on `stream`; the reason the relay closes it with.
+    async fn refused(&mut self, stream: u32, payload: &[u8]) -> String {
+        let mut f = vec![1u8];
+        f.extend_from_slice(&stream.to_be_bytes());
+        f.extend_from_slice(payload);
+        self.0.send(Message::binary(f)).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), self.0.next()).await.expect("an answer").unwrap().unwrap() {
+                Message::Binary(b) => match agent_proto::TunnelFrame::decode(&b).unwrap() {
+                    agent_proto::TunnelFrame::Close { stream: s, reason } if s == stream => return reason,
+                    other => panic!("expected a close, got {other:?}"),
+                },
+                _ => continue,
+            }
+        }
+    }
+}
+
+/// docs/code/bots.md §6.3, "the relay-forwarded port": a machine an admin puts on the org's pool
+/// gets a forwarded port, its own key sealed by the host straight to it, and an endpoint at the
+/// port; a request through it reaches the proxy on the other machine through the relay (a body
+/// four windows long, both ways), the proxy's management API stays out of reach, and leaving
+/// revokes the key and closes the port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_machine_on_the_pool_reaches_it_through_the_relay() {
+    let relay = Relay::start().await;
+    relay.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let (host_id, host_token) = relay.machine("acme", "pool-box").await;
+    let (laptop_id, laptop_token) = relay.machine("acme", "laptop").await;
+    let front = agent_host::pool::front::start(echo_proxy().await).await.unwrap();
+    let host = PoolFake::new(Some(front.port));
+    let laptop = PoolFake::new(None);
+    let _host_link = start(host.clone(), &relay.url, &host_token);
+    let _laptop_link = start(laptop.clone(), &relay.url, &laptop_token);
+    relay.wait_online("acme", 2).await;
+
+    let pool = "/v1/code/agents/acme/bots/pool";
+    let (s, p) = relay.req("POST", pool, Some(json!({ "host": { "kind": "machine", "id": host_id } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    let join = json!({ "machine": laptop_id });
+    let (s, p) = relay.req("POST", &format!("{pool}/machines"), Some(join.clone())).await;
+    assert_eq!((s, p["code"].as_str()), (StatusCode::CONFLICT, Some("pool_for")), "machines wait for an admin to let them: {p}");
+    assert_eq!(relay.req("PATCH", pool, Some(json!({ "pool_for": "bots_and_members" }))).await.0, StatusCode::OK);
+    let (s, p) = relay.req("POST", &format!("{pool}/machines"), Some(join)).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!((p["machines"][0]["machine"].as_str(), &p["machines"][0]["error"]), (Some(laptop_id.as_str()), &Value::Null), "{p}");
+
+    // The laptop's endpoint: its forwarded port, and a key only it could open.
+    let (spec, key) = laptop.endpoint.lock().clone().expect("the laptop got the endpoint");
+    assert_eq!((spec.id.as_str(), spec.kind), ("roll-pool", agent_proto::EndpointKind::Cliproxy));
+    assert_eq!(key, "rpk_for_the_laptop");
+    let port = laptop.forwards.port("roll-pool").unwrap();
+    assert_eq!(spec.base_url, format!("http://127.0.0.1:{port}"));
+    let client = format!("machine:{laptop_id}");
+    assert!(host.sent(|c| matches!(c, Command::PoolClient { client: c, endpoint: Some(e), .. } if *c == client && e == "roll-pool")));
+
+    // Through the relay to the proxy and back: 1 MiB is four windows each way.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let body: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+    let r = http.post(format!("{}/v1/messages", spec.base_url)).bearer_auth(&key).body(body.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let got = r.bytes().await.unwrap();
+    let head = format!("POST /v1/messages key=Bearer {key} ");
+    assert_eq!(&got[..head.len()], head.as_bytes());
+    assert!(got[head.len()..] == body[..], "the body came back whole");
+    // And again on the same client.
+    let r = http.get(format!("{}/v1/models", spec.base_url)).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "GET /v1/models key=none ");
+    // The proxy's management API isn't reachable from another machine, key or not.
+    let r = http.get(format!("{}/v0/management/config", spec.base_url)).bearer_auth("guess").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Leaving: the key revoked on the host, the endpoint and the port gone.
+    let (s, p) = relay.req("DELETE", &format!("{pool}/machines/{laptop_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["machines"], json!([]));
+    assert!(host.sent(|c| matches!(c, Command::PoolClientRevoke { client: c } if *c == client)));
+    assert!(laptop.sent(|c| matches!(c, Command::EndpointRemove { endpoint } if endpoint == "roll-pool")));
+    assert!(laptop.forwards.port("roll-pool").is_none());
+    // A port it opens on its own goes nowhere now: the relay closes what it would carry.
+    let port = laptop.forwards.listen("roll-pool", agent_proto::TunnelTarget::Pool, None).await.unwrap();
+    assert!(http.get(format!("http://127.0.0.1:{port}/v1/models")).send().await.is_err(), "off the pool, nothing answers");
+}
+
+/// The relay opens a stream only to the opener's own org's pool, only from a machine on it, and
+/// never to a port or address the frame names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_open_only_to_the_pool_from_machines_on_it() {
+    let relay = Relay::start().await;
+    relay.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    relay.req("POST", "/v1/code/owners", Some(json!({ "name": "other", "kind": "org" }))).await;
+    let (host_id, host_token) = relay.machine("acme", "pool-box").await;
+    let (_, stranger_token) = relay.machine("acme", "stranger").await;
+    let (_, outsider_token) = relay.machine("other", "outsider").await;
+    let pool = br#"{"target":"pool"}"#;
+
+    let mut stranger = RawLink::connect(&relay.url, &stranger_token).await;
+    let why = stranger.refused(1, pool).await;
+    assert!(why.contains("acme has no pool"), "{why}");
+    let host = PoolFake::new(None);
+    let _host_link = start(host.clone(), &relay.url, &host_token);
+    relay.wait_online("acme", 2).await;
+    let (s, p) = relay.req("POST", "/v1/code/agents/acme/bots/pool", Some(json!({ "host": { "kind": "machine", "id": host_id } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    assert_eq!(relay.req("PATCH", "/v1/code/agents/acme/bots/pool", Some(json!({ "pool_for": "bots_and_members" }))).await.0, StatusCode::OK);
+
+    // A machine of the org that an admin didn't put on the pool.
+    let why = stranger.refused(2, pool).await;
+    assert!(why.contains("isn't on the org's pool"), "{why}");
+    // A machine of another owner reaches no pool of acme's.
+    let mut outsider = RawLink::connect(&relay.url, &outsider_token).await;
+    let why = outsider.refused(1, pool).await;
+    assert!(why.contains("other has no pool"), "{why}");
+    // An open naming a port, or another target, isn't an open.
+    for bad in [&br#"{"target":"pool","port":22}"#[..], br#"{"target":"tcp","host":"10.0.0.1","port":22}"#] {
+        let why = stranger.refused(3, bad).await;
+        assert!(why.contains("only the org's pool and the owner's gateway"), "{why}");
+    }
+    assert!(!host.sent(|c| matches!(c, Command::PoolClient { .. })), "nobody was given a key");
+}
+
+// ── the owner's gateway on a sandbox, through a relay-forwarded port ──
+
+/// docs/code/gateway.md, "Reachability": a person's own gateway on a sandbox. A laptop that joins
+/// it gets a forwarded port (target `gateway`), a client key the host sealed straight to it, and
+/// its `roll-gateway` endpoint at the port; a request through the port reaches the host's gateway
+/// listener through the relay (a body four windows long, both ways). Only the owner's members get
+/// through: another of the person's machines and another owner's are refused. Leaving revokes the
+/// key, closes the port and cuts what it would carry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_reaches_a_gateway_on_a_sandbox_through_the_relay() {
+    let relay = Relay::start().await;
+    let (s, v) = relay.req("POST", "/v1/code/owners", Some(json!({ "name": "ana", "kind": "user" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    relay.req("POST", "/v1/code/owners", Some(json!({ "name": "other", "kind": "org" }))).await;
+    let (host_id, host_token) = relay.machine("ana", "model-access").await;
+    let sandbox = json!({ "size": "small", "status": "running" }).to_string();
+    let n = relay.code.db.sql().execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", [sandbox.as_str(), host_id.as_str()]).unwrap();
+    assert_eq!(n, 1);
+    let (laptop_id, laptop_token) = relay.machine("ana", "laptop").await;
+    let (_, stranger_token) = relay.machine("ana", "stranger").await;
+    let (_, outsider_token) = relay.machine("other", "outsider").await;
+    // The gateway's listener on its sandbox: an echo server stands in for it.
+    let host = PoolFake::new(Some(echo_proxy().await));
+    let laptop = PoolFake::new(None);
+    let _host_link = start(host.clone(), &relay.url, &host_token);
+    let _laptop_link = start(laptop.clone(), &relay.url, &laptop_token);
+    relay.wait_online("ana", 2).await;
+
+    // A sandbox hosts it: no URL, every member through the relay.
+    let base = "/v1/code/agents/ana/gateway";
+    let (s, p) = relay.req("PUT", base, Some(json!({ "host": host_id, "new_sandboxes": true, "acknowledged_at": 1_700_000_000_000u64 }))).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let (s, p) = relay.req("POST", &format!("{base}/members"), Some(json!({ "machine": laptop_id }))).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let m = &p["members"][0];
+    assert_eq!((m["machine"].as_str(), m["relay"].as_bool(), m["client"].as_str()), (Some(laptop_id.as_str()), Some(true), Some("gwc_00000000000000aa")), "{p}");
+
+    // The laptop's endpoint: its forwarded port, and a key only it could open.
+    let (spec, key) = laptop.endpoint.lock().clone().expect("the laptop got the endpoint");
+    assert_eq!((spec.id.as_str(), spec.kind), ("roll-gateway", agent_proto::EndpointKind::Gateway));
+    assert_eq!(key, "rgk_for_the_laptop");
+    let port = laptop.forwards.port("roll-gateway").unwrap();
+    assert_eq!(spec.base_url, format!("http://127.0.0.1:{port}"));
+    assert!(laptop.sent(|c| matches!(c, Command::ForwardListen { target: agent_proto::TunnelTarget::Gateway, .. })));
+
+    // Through the relay to the gateway and back: 1 MiB is four windows each way.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let body: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+    let r = http.post(format!("{}/v1/messages", spec.base_url)).bearer_auth(&key).body(body.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let got = r.bytes().await.unwrap();
+    let head = format!("POST /v1/messages key=Bearer {key} ");
+    assert_eq!(&got[..head.len()], head.as_bytes());
+    assert!(got[head.len()..] == body[..], "the body came back whole");
+
+    // Only members of the owner's gateway get through.
+    let gateway = br#"{"target":"gateway"}"#;
+    let mut stranger = RawLink::connect(&relay.url, &stranger_token).await;
+    let why = stranger.refused(1, gateway).await;
+    assert!(why.contains("doesn't use the gateway through roll"), "{why}");
+    let mut outsider = RawLink::connect(&relay.url, &outsider_token).await;
+    let why = outsider.refused(1, gateway).await;
+    assert!(why.contains("other has no gateway"), "{why}");
+
+    // Leaving: the key revoked on the host, the endpoint and the port gone, nothing carried.
+    let (s, p) = relay.req("DELETE", &format!("{base}/members/{laptop_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["members"], Value::Null, "{p}");
+    assert!(host.sent(|c| matches!(c, Command::GatewayClientRevoke { client } if client == "gwc_00000000000000aa")));
+    assert!(laptop.sent(|c| matches!(c, Command::EndpointRemove { endpoint } if endpoint == "roll-gateway")));
+    assert!(laptop.forwards.port("roll-gateway").is_none());
+    let port = laptop.forwards.listen("roll-gateway", agent_proto::TunnelTarget::Gateway, None).await.unwrap();
+    assert!(http.get(format!("http://127.0.0.1:{port}/v1/models")).send().await.is_err(), "off the gateway, nothing answers");
 }

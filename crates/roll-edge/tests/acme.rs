@@ -161,7 +161,7 @@ async fn wildcards_are_issued_over_dns01_and_stored_sealed() {
 
     // Every name in the table is served, from certificates Pebble signed, stored sealed; the
     // challenge records are gone again.
-    for name in ["roll.test", "api.roll.test", "ep1.pg.r1.roll.test", "k1.kafka.r1.roll.test", "tasks.r1.roll.test", "photos.rollsite.test", "b1.s3.r1.rollsite.test"] {
+    for name in ["roll.test", "api.roll.test", "acme-kqvz.gateway.roll.test", "ep1.pg.r1.roll.test", "k1.kafka.r1.roll.test", "tasks.r1.roll.test", "photos.rollsite.test", "b1.s3.r1.rollsite.test"] {
         assert!(store.lookup(Some(name)).is_some(), "{name}");
     }
     let api_cert = store.lookup(Some("api.roll.test")).unwrap();
@@ -170,7 +170,7 @@ async fn wildcards_are_issued_over_dns01_and_stored_sealed() {
     let site_cert = store.lookup(Some("photos.rollsite.test")).unwrap();
     assert_ne!(site_cert.cert[0], api_cert.cert[0], "user content has its own certificate");
     let stored = objects.list("system/certs/").await.unwrap();
-    assert_eq!(stored.len(), 3, "two certificates and the ACME account: {stored:?}");
+    assert_eq!(stored.len(), hosts.cert_sets().len() + 1, "every set's certificate and the ACME account: {stored:?}");
     for (key, _) in &stored {
         let raw = objects.get(key).await.unwrap().unwrap();
         // Plaintext key material, long enough not to turn up by chance in ciphertext (a JWK's

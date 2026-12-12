@@ -2596,7 +2596,7 @@ export function followChanges(service: string, opts: ChangeFollower): () => void
 
 export function followLog(
   kind:
-    | { runtime: { service: string; env: string; http?: boolean } }
+    | { runtime: { service: string; env: string; http?: boolean; narrow?: { instance?: string; deployment?: string; stream?: string; level?: string } } }
     | { build: { service: string; env: string; deployment: string } }
     | { job: { service: string; env: string; job: string } }
     | { run: { service: string; env: string; run: string } },
@@ -2611,7 +2611,10 @@ export function followLog(
           ? `${env(kind.run.service, kind.run.env)}/runs/${encodeURIComponent(kind.run.run)}/logs`
           : `${dep(kind.build.service, kind.build.env, kind.build.deployment)}/logs`;
   const http = "runtime" in kind && kind.runtime.http ? true : undefined;
-  const stop = streamSse(`${ROLL_API}${path}${qs({ follow: true, tail: opts.tail ?? 500, http })}`, {
+  // The environment's log narrowed on the server (followed too): the last 500 lines of what's asked
+  // for, not the last 500 lines thinned here.
+  const narrow = "runtime" in kind ? (kind.runtime.narrow ?? {}) : {};
+  const stop = streamSse(`${ROLL_API}${path}${qs({ follow: true, tail: opts.tail ?? 500, http, instance: narrow.instance || undefined, deployment: narrow.deployment || undefined, stream: narrow.stream || undefined, level: narrow.level || undefined })}`, {
     headers: operatorHeaders,
     onOpen: (open) => {
       if (open) opts.onReset();

@@ -1,3 +1,5 @@
+import { noticeFailed } from "@/lib/notice";
+import { useSigninHref } from "@/lib/signin-href";
 import { Users } from "lucide-react";
 import { Connecting } from "@/components/ui";
 import { useEffect, useState } from "react";
@@ -27,8 +29,8 @@ export function PersonCard({ owner: p }: { owner: Owner }) {
   );
 }
 
-/** People, read when the card opens: who follows them, or who they follow. */
-function People({ load, count }: { load: () => Promise<{ items: Owner[] }>; count: number }) {
+/** People, read when the card opens: who follows them, who they follow, who starred a repo. */
+export function People({ load, count }: { load: () => Promise<{ items: Owner[] }>; count: number }) {
   const [items, setItems] = useState<Owner[] | null>();
   useEffect(() => {
     let live = true;
@@ -85,8 +87,9 @@ export function useFollow(owner: string, profile: OwnerProfile | null) {
     setFollow({ on: !was.on, count: Math.max(0, was.count + (was.on ? -1 : 1)) });
     try {
       await (was.on ? codeApi.unfollow(owner) : codeApi.follow(owner));
-    } catch {
+    } catch (e) {
       setFollow(was);
+      noticeFailed(was.on ? `Couldn't unfollow ${owner}` : `Couldn't follow ${owner}`, e);
     }
   };
   return { ...follow, toggle };
@@ -97,9 +100,10 @@ export function useFollow(owner: string, profile: OwnerProfile | null) {
  * sign in; `ready` false (no profile to follow on, or the viewer isn't known yet) keeps it still.
  */
 export function FollowButton({ follow, viewer, ready, className = "" }: { follow: ReturnType<typeof useFollow>; viewer: Viewer; ready: boolean; className?: string }) {
+  const signin = useSigninHref();
   if (viewer.status === "anonymous") {
     return (
-      <Link href="/signin" className={`${ACTION_GO} ${className}`}>
+      <Link href={signin} className={`${ACTION_GO} ${className}`}>
         Follow
       </Link>
     );

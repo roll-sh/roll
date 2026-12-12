@@ -95,7 +95,7 @@ fn sees(caller: &Caller, b: &BotRow) -> bool {
 // ── shapes (docs/code/bots.md §10.6) ──
 
 /// `Home` from the stored `HomeInput`, with the machine's name.
-fn home_json(code: &Code, home: &str) -> (Value, bool) {
+fn home_json(code: &Code, owner_id: &str, home: &str) -> (Value, bool) {
     let h = parse_json(home, json!({}));
     match h["kind"].as_str() {
         Some("machine") => {
@@ -103,6 +103,12 @@ fn home_json(code: &Code, home: &str) -> (Value, bool) {
             let m = crate::agents::store::machine(code.db.sql(), id).ok().flatten().filter(|m| !m.revoked);
             let label = m.as_ref().map_or_else(|| "a removed machine".to_string(), |m| m.name.clone());
             (json!({ "kind": "machine", "id": id, "label": label }), m.is_some() && code.agents.online(id))
+        }
+        Some("role") => {
+            let role = agent_proto::MachineRole::from(h["role"].as_str().unwrap_or("management").to_string());
+            let m = crate::agents::roles::pick(code, owner_id, &role).ok().flatten();
+            let label = m.as_ref().map_or_else(|| format!("The {} machine (none has the role now)", role.label()), |m| format!("The {} machine ({})", role.label(), m.name));
+            (json!({ "kind": "role", "role": role, "id": m.as_ref().map(|m| m.id.clone()), "label": label }), m.is_some_and(|m| code.agents.online(&m.id)))
         }
         _ => {
             let size = h["size"].as_str().or_else(|| code.sandboxes.sizes().first().map(|s| s.name.as_str())).unwrap_or_default();
@@ -280,7 +286,7 @@ fn halted(code: &Code, states: &TurnStates, session: &str) -> Result<Value> {
 }
 
 pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
-    let (home, home_online) = home_json(code, &b.home);
+    let (home, home_online) = home_json(code, &b.owner_id, &b.home);
     let rev: i64 = code.db.sql().query_row("SELECT COALESCE(MAX(rev), 0) FROM bot_instructions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
     let (busy, display) = bot_activity(code, &b.id)?;
     let last_activity: Option<i64> = code.db.sql().query_row("SELECT MAX(updated_at) FROM bot_sessions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
@@ -363,6 +369,7 @@ fn public_home(code: &Code, b: &BotRow) -> Value {
             let whose = code.owner_name_of(b.owner_user.as_deref().unwrap_or(&b.owner_id));
             json!({ "kind": "machine", "label": format!("{whose}'s own machine") })
         }
+        Some("role") => json!({ "kind": "machine", "label": format!("{}'s own machine", code.owner_name_of(&b.owner_id)) }),
         _ => json!({ "kind": "sandbox", "label": "A private roll sandbox" }),
     }
 }
@@ -795,7 +802,7 @@ fn nullable(v: Option<&Value>, what: &str) -> Result<Option<Option<String>>> {
     }
 }
 
-const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "endpoint"];
+const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "endpoint", "gateway"];
 const TEAMMATES: &[&str] = &["owner_plan", "ask_owner", "asker_plan"];
 
 /// The words after `…/bots/` that are routes of their own, so never a handle.
@@ -839,6 +846,17 @@ fn home_input(code: &Code, o: &Owner, v: &Value) -> Result<(String, Option<Vec<a
             let m = crate::agents::store::machine(code.db.sql(), id)?.filter(|m| m.owner_id == o.id && !m.revoked).ok_or_else(|| no_home(format!("{} has no machine {id}.", o.name)))?;
             Ok((json!({ "kind": "machine", "id": m.id }).to_string(), Some(m.info.map(|i| i.providers).unwrap_or_default())))
         }
+        // Whichever machine has the role when a turn starts (docs/code/agents.md, "Roles").
+        Some("role") => {
+            let role = match v.get("role") {
+                None | Some(Value::Null) => agent_proto::MachineRole::Management,
+                Some(Value::String(r)) => agent_proto::MachineRole::parse(r).map_err(no_home)?,
+                Some(_) => return Err(no_home("a role is a string".into())),
+            };
+            // Checked against the machine with the role now, once it has said what it has.
+            let providers = crate::agents::roles::pick(code, &o.id, &role)?.and_then(|m| m.info.map(|i| i.providers));
+            Ok((json!({ "kind": "role", "role": role }).to_string(), providers))
+        }
         Some("sandbox") => {
             // A size is one of the server's sandbox sizes; none is the server's default, decided
             // when the sandbox is made.
@@ -849,7 +867,7 @@ fn home_input(code: &Code, o: &Owner, v: &Value) -> Result<(String, Option<Vec<a
                 Some(_) => Err(no_home(format!("A sandbox's size is one of {}.", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")))),
             }
         }
-        _ => Err(no_home("home is {\"kind\":\"machine\",\"id\":…} or {\"kind\":\"sandbox\",\"size\":…}.".into())),
+        _ => Err(no_home("home is {\"kind\":\"machine\",\"id\":…}, {\"kind\":\"role\",\"role\":\"management\"} or {\"kind\":\"sandbox\",\"size\":…}.".into())),
     }
 }
 
@@ -983,6 +1001,11 @@ fn fill_defaults(code: &Code, caller: &Caller, o: &Owner, mut b: Value) -> Resul
         return Err(bad("a bot is an object"));
     }
     let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
+    let management = || crate::agents::roles::pick(code, &o.id, &agent_proto::MachineRole::Management).ok().flatten().is_some();
+    if b.get("home").is_none_or(Value::is_null) && management() {
+        // A Management machine is where bots run unless someone says otherwise.
+        b["home"] = json!({ "kind": "role", "role": "management" });
+    }
     if b.get("home").is_none_or(Value::is_null) {
         let machines: Vec<crate::agents::store::MachineRow> = crate::agents::store::machines(code.db.sql(), &o.id).unwrap_or_default().into_iter().filter(|m| !m.revoked && m.sandbox.is_none()).collect();
         let with = |m: &crate::agents::store::MachineRow| m.info.as_ref().is_some_and(|i| !i.providers.is_empty());
@@ -1256,11 +1279,23 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
             let kind = if a.bot.id == b.id { "self.updated" } else { "bot.updated" };
             super::manage::receipt(c, a, kind, &b.id, &super::manage::edit_text(a, &b, &changed), &undo)?;
         }
-        Ok::<_, Error>(())
+        // A new way to pay or a new home: its keys on the model gateway end (§6.1).
+        let rekey = changed.iter().any(|f| matches!(*f, "credential" | "home"));
+        Ok::<_, Error>(rekey && super::gateway::revoke_on(c, super::gateway::Keys::Bot(&b.id))?)
+    })
+    .map(|revoked| {
+        if revoked {
+            code.send_gateway_revokes(&o.id);
+        }
     })?;
     // A raised budget: turns held on it look again now (§7.4).
     if changed.contains(&"budget") {
         code.wake_held(&o.id)?;
+        // Its gateway keys' daily tokens follow its monthly budget.
+        if let Some(r) = super::gateway::running(&code, &o.id) {
+            let (code, owner_id) = (code.clone(), o.id.clone());
+            tokio::spawn(async move { super::gateway::sync_limits(&code, &owner_id, &r.host).await });
+        }
     }
     let bot = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {}", b.id)))?;
     if let Some(a) = &acting {
@@ -1288,9 +1323,11 @@ pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle))
 }
 
 /// Delete `b` for `actor` in one write: its sessions stop, its tokens go, its audit stays.
-pub(crate) fn delete_bot(code: &Code, b: &BotRow, actor: &str) -> Result<()> {
+/// Its keys on the owner's model gateway are revoked in the same write (sent to the gateway's host
+/// now, or as it next connects).
+pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()> {
     let o_id = b.owner_id.clone();
-    code.db.sql().write(|c| {
+    let revoked = code.db.sql().write(|c| {
         let t = now();
         c.execute(
             &format!("UPDATE bot_turns SET state = 'stopped', reason = 'bot_deleted', reason_text = 'Its bot was deleted.', resume_at = NULL, ended_at = ? WHERE state IN ({ACTIVE_TURNS}) AND session_id IN (SELECT id FROM bot_sessions WHERE bot_id = ?)"),
@@ -1309,9 +1346,13 @@ pub(crate) fn delete_bot(code: &Code, b: &BotRow, actor: &str) -> Result<()> {
         }
         c.execute("UPDATE bots SET reports_to = NULL WHERE reports_to = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
+        let revoked = super::gateway::revoke_on(c, super::gateway::Keys::Bot(&b.id))?;
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
-        Ok::<_, Error>(())
+        Ok::<_, Error>(revoked)
     })?;
+    if revoked {
+        code.send_gateway_revokes(&o_id);
+    }
     Ok(())
 }
 

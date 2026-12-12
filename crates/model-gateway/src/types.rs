@@ -1,6 +1,6 @@
 //! What the modules hand each other.
 
-use agent_proto::{Attempt, MachineId, WireFormat};
+use agent_proto::{Attempt, KeyLimits, MachineId, WireFormat};
 use zeroize::Zeroizing;
 
 /// A key in memory (an upstream's, or a client key just minted): never printed, wiped when
@@ -41,6 +41,11 @@ pub struct ClientRef {
     /// `gwc_…`.
     pub id: String,
     pub machine: Option<MachineId>,
+    /// A key for the public address.
+    pub public: bool,
+    pub limits: KeyLimits,
+    /// Who made it (a roll user id): whose daily budget it uses when that's per person.
+    pub created_by: Option<String>,
 }
 
 /// One finished request, for the store (usage roll-ups and the request log).

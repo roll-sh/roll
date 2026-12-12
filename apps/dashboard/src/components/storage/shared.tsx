@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { storageApi, type Bucket, type StorageInfo } from "@/lib/storage-api";
 import { errorMessage, getScope, StorageError, subscribe } from "@/lib/storage-session";
 import { POLL_MS } from "../redis/shared";
-import { btn, primary } from "../ui";
+import { adminsOnlyText, btn, primary } from "../ui";
 
 export { Field, Segmented, useAction, type Run } from "../redis/shared";
 
@@ -18,6 +18,8 @@ export function useStorage() {
   const [buckets, setBuckets] = useState<Bucket[] | null>(null);
   const [offline, setOffline] = useState(false);
   const [denied, setDenied] = useState<string | null>(null);
+  // A signed-in person who isn't roll's admin (the gate's operator_only), not an IAM policy's deny.
+  const [admins, setAdmins] = useState(false);
   const [scope, setScope] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -31,6 +33,7 @@ export function useStorage() {
     if (i.status === "fulfilled") setInfo(i.value);
     setBuckets(b.status === "fulfilled" ? b.value : []);
     setDenied(failed.length ? errorMessage(failed[0].reason) : null);
+    setAdmins(failed.some((r) => r.reason instanceof StorageError && (r.reason.code === "operator_only" || adminsOnlyText(r.reason.message))));
   }, []);
 
   useEffect(() => {
@@ -44,18 +47,39 @@ export function useStorage() {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     setBuckets(null);
+    let sleeping = false;
     const loop = async () => {
+      sleeping = false;
+      // A hidden tab reads nothing; shown again, it reads at once.
+      if (document.visibilityState === "hidden") {
+        if (alive) {
+          sleeping = true;
+          timer = setTimeout(loop, POLL_MS * 2);
+        }
+        return;
+      }
       await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS * 2);
+      if (alive) {
+        sleeping = true;
+        timer = setTimeout(loop, POLL_MS * 2);
+      }
     };
     loop();
+    const back = () => {
+      // Only a loop that's waiting: one mid-read goes on as it is.
+      if (document.visibilityState !== "visible" || !sleeping) return;
+      clearTimeout(timer);
+      void loop();
+    };
+    document.addEventListener("visibilitychange", back);
     return () => {
       alive = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", back);
     };
   }, [refresh, scope]);
 
-  return { info, buckets, offline, denied, refresh };
+  return { info, buckets, offline, denied, admins, refresh };
 }
 
 /** Tabs kept in the URL hash, like the Redis pages. */

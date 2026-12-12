@@ -2,7 +2,7 @@
 //! and each owner's cursor. Every read-then-write is one `write` closure that only touches the
 //! database; ids, tokens and codes are made before it (closures may re-run on Postgres).
 
-use agent_proto::{DeviceLogin, Entity, IdentityColor, LoginPoll, MachineAppearance, MachineId, MachineInfo, MachineKind, Mirrored, Scope, Stamped};
+use agent_proto::{DeviceLogin, Entity, LoginPoll, MachineAppearance, MachineColor, MachineId, MachineInfo, MachineKind, MachineLifetime, MachineRole, Mirrored, Scope, Stamped};
 use code_sql::{Conn, OptionalExtension, Row, params};
 use std::collections::HashMap;
 
@@ -84,6 +84,21 @@ CREATE TABLE IF NOT EXISTS agent_grants (
 );
 CREATE INDEX IF NOT EXISTS agent_grants_expiry ON agent_grants (expires_at);
 CREATE INDEX IF NOT EXISTS agent_grants_machine ON agent_grants (machine_id);
+CREATE TABLE IF NOT EXISTS agent_repo_grants (
+    -- Another owner's repo a command someone really sent granted on a machine (a clone, a pull,
+    -- a publish): what lets the relay auto-pull it there (agents::pull). Cleared when the last of
+    -- the machine's projects naming it is removed, or the machine is.
+    machine_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    -- The repo as the command named it (a project's RepoRef).
+    repo_owner TEXT NOT NULL,
+    repo_name TEXT NOT NULL,
+    -- Whose rights the command's grant stood on (agent_grants.via).
+    via TEXT NOT NULL,
+    -- Unix ms.
+    at INTEGER NOT NULL,
+    PRIMARY KEY (machine_id, repo_id)
+);
 CREATE TABLE IF NOT EXISTS agent_links (
     -- What roll code knows about a thread: the change it was published as and the work item it
     -- took. Merged into the thread's mirrored record (Thread.change, Thread.work).
@@ -136,11 +151,34 @@ pub struct MachineRow {
     pub cursor: u64,
     /// Set for a roll-hosted sandbox (`sandbox::store` keeps it in step).
     pub sandbox: Option<agent_proto::SandboxInfo>,
-    /// Its colour and kind, as its owner set them.
+    /// Its colour, kind, role and tags, as its owner set them.
     pub appearance: MachineAppearance,
+    /// Set when it's temporary (`agents::roles`).
+    pub temporary: Option<TemporaryRow>,
 }
 
-const MACHINE_COLS: &str = "id, owner_id, name, info, created_at, last_seen, revoked_at, seq, cursor, sandbox, appearance";
+/// A temporary machine's lifetime and where its expiry is (the `agent_machines` columns
+/// `lifetime`, `used_at`, `expiry_warned`, `expiry_waiting` and `expired_at`).
+#[derive(Clone, Debug)]
+pub struct TemporaryRow {
+    pub lifetime: MachineLifetime,
+    /// When it was last used (a command sent to it, or the lifetime set), unix ms.
+    pub used_at: i64,
+    /// The `ends()` its owner was told about an hour before.
+    pub warned: Option<i64>,
+    /// Why it's past its time and still here.
+    pub waiting: Option<String>,
+    /// When its expiry was claimed: it's being deleted (a sandbox) or unlinked.
+    pub expired_at: Option<i64>,
+}
+
+impl TemporaryRow {
+    pub fn ends(&self) -> i64 {
+        self.lifetime.ends(self.used_at.max(0) as u64).min(i64::MAX as u64) as i64
+    }
+}
+
+const MACHINE_COLS: &str = "id, owner_id, name, info, created_at, last_seen, revoked_at, seq, cursor, sandbox, appearance, lifetime, used_at, expiry_warned, expiry_waiting, expired_at";
 
 fn machine_row(r: &Row<'_>) -> code_sql::Result<MachineRow> {
     Ok(MachineRow {
@@ -155,6 +193,16 @@ fn machine_row(r: &Row<'_>) -> code_sql::Result<MachineRow> {
         cursor: r.get::<_, i64>(8)?.max(0) as u64,
         sandbox: r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str(&s).ok()),
         appearance: r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        temporary: match r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str::<MachineLifetime>(&s).ok()) {
+            Some(lifetime) => Some(TemporaryRow {
+                lifetime,
+                used_at: r.get::<_, Option<i64>>(12)?.unwrap_or_else(|| r.get::<_, i64>(4).unwrap_or(0)),
+                warned: r.get(13)?,
+                waiting: r.get(14)?,
+                expired_at: r.get(15)?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -213,7 +261,7 @@ pub(crate) fn insert_machine(c: &Conn<'_>, id: &str, owner_id: &str, name: &str,
         "INSERT INTO agent_machines (id, owner_id, name, token_hash, created_at, cursor) VALUES (?, ?, ?, ?, ?, ?)",
         params![id, owner_id, name, token_hash, now, cursor as i64],
     )?;
-    let row = MachineRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), info: None, created_at: now, last_seen: None, revoked: false, seq: 0, cursor, sandbox: None, appearance: MachineAppearance::default() };
+    let row = MachineRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), info: None, created_at: now, last_seen: None, revoked: false, seq: 0, cursor, sandbox: None, appearance: MachineAppearance::default(), temporary: None };
     Ok(Some(row))
 }
 
@@ -223,21 +271,36 @@ pub fn add_machine(db: &code_sql::Db, id: &str, owner_id: &str, name: &str, toke
 }
 
 /// A change to a machine's record by its owner: each field `None` leaves it as it is; inside
-/// `color` and `kind`, `Some(None)` clears it.
+/// `color`, `kind`, `role` and `lifetime`, `Some(None)` clears it (a cleared lifetime is Keep).
 #[derive(Clone, Debug, Default)]
 pub struct MachinePatch {
     pub name: Option<String>,
-    pub color: Option<Option<IdentityColor>>,
+    pub color: Option<Option<MachineColor>>,
     pub kind: Option<Option<MachineKind>>,
+    pub role: Option<Option<MachineRole>>,
+    pub tags: Option<Vec<String>>,
+    pub lifetime: Option<Option<MachineLifetime>>,
 }
 
-/// Rename a machine or change how it shows, under one new cursor: the machine as it is now, or
-/// `None` if the owner has no such live machine.
-pub fn update_machine(db: &code_sql::Db, owner_id: &str, id: &str, patch: &MachinePatch) -> code_sql::Result<Option<MachineRow>> {
+/// What [`update_machine`] did.
+pub enum Updated {
+    Machine(Box<MachineRow>),
+    /// The owner has no such live machine.
+    NotFound,
+    /// Its lifetime ended and it's being deleted: too late to keep it.
+    Expiring,
+}
+
+/// Change a machine's record, under one new cursor. A lifetime set starts its clock now.
+pub fn update_machine(db: &code_sql::Db, owner_id: &str, id: &str, patch: &MachinePatch) -> code_sql::Result<Updated> {
+    let now = code_sql::now_ms();
     db.write(|c| {
         let Some(mut m) = machine_on(c, id)?.filter(|m| m.owner_id == owner_id && !m.revoked) else {
-            return Ok(None);
+            return Ok(Updated::NotFound);
         };
+        if patch.lifetime.is_some() && m.temporary.as_ref().is_some_and(|t| t.expired_at.is_some()) {
+            return Ok(Updated::Expiring);
+        }
         if let Some(name) = &patch.name {
             m.name = name.clone();
         }
@@ -247,13 +310,125 @@ pub fn update_machine(db: &code_sql::Db, owner_id: &str, id: &str, patch: &Machi
         if let Some(kind) = patch.kind {
             m.appearance.kind = kind;
         }
+        if let Some(role) = &patch.role {
+            m.appearance.role = role.clone();
+        }
+        if let Some(tags) = &patch.tags {
+            m.appearance.tags = tags.clone();
+        }
         let appearance = (!m.appearance.is_empty()).then(|| serde_json::to_string(&m.appearance).unwrap_or_default());
         let cursor = take_cursors(c, owner_id, 1)?;
         c.execute(
             "UPDATE agent_machines SET name = ?, appearance = ?, cursor = ? WHERE id = ?",
             params![m.name, appearance, cursor as i64, id],
         )?;
+        if let Some(lifetime) = patch.lifetime {
+            let json = lifetime.map(|l| serde_json::to_string(&l).unwrap_or_default());
+            c.execute(
+                "UPDATE agent_machines SET lifetime = ?, used_at = ?, expiry_warned = NULL, expiry_waiting = NULL, expired_at = NULL WHERE id = ?",
+                params![json, now, id],
+            )?;
+        }
+        Ok(c.query_row(&format!("SELECT {MACHINE_COLS} FROM agent_machines WHERE id = ?"), [id], machine_row).optional()?.map_or(Updated::NotFound, |m| Updated::Machine(Box::new(m))))
+    })
+}
+
+/// A temporary machine was used now (a command sent to it): its idle clock starts again. At most
+/// once a minute; the machine as it is now when its record changed (under a new cursor), so its
+/// countdown moves on every device.
+pub fn used(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<MachineRow>> {
+    let now = code_sql::now_ms();
+    db.write(|c| {
+        let Some(m) = machine_on(c, id)?.filter(|m| !m.revoked) else { return Ok(None) };
+        let Some(t) = &m.temporary else { return Ok(None) };
+        if !matches!(t.lifetime, MachineLifetime::IdleHours(_)) || t.expired_at.is_some() || now - t.used_at < 60_000 {
+            return Ok(None);
+        }
+        let cursor = take_cursors(c, &m.owner_id, 1)?;
+        c.execute("UPDATE agent_machines SET used_at = ?, expiry_waiting = NULL, cursor = ? WHERE id = ?", params![now, cursor as i64, id])?;
         c.query_row(&format!("SELECT {MACHINE_COLS} FROM agent_machines WHERE id = ?"), [id], machine_row).optional()
+    })
+}
+
+/// Owners with a temporary machine, for the expiry sweep.
+pub fn owners_with_lifetimes(db: &code_sql::Db) -> code_sql::Result<Vec<String>> {
+    db.query("SELECT DISTINCT owner_id FROM agent_machines WHERE lifetime IS NOT NULL AND revoked_at IS NULL", params![], |r| r.get(0))
+}
+
+/// An owner's temporary machines.
+pub fn temporary_machines(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<MachineRow>> {
+    db.query(
+        &format!("SELECT {MACHINE_COLS} FROM agent_machines WHERE owner_id = ? AND lifetime IS NOT NULL AND revoked_at IS NULL ORDER BY created_at, id"),
+        [owner_id],
+        machine_row,
+    )
+}
+
+/// What the sweep claims of a temporary machine in one write, on its record as it is then.
+pub enum Claim {
+    /// Nothing to do (kept, used again, gone, or already done).
+    Nothing,
+    /// Tell its owner it goes in an hour (once per end).
+    Warn(MachineRow),
+    /// It waits for `why`: tell its owner (once per reason).
+    Wait(MachineRow),
+    /// Its expiry is claimed: delete or unlink it (again after a restart: both are idempotent).
+    Expire(MachineRow),
+}
+
+/// Claim the next step of a temporary machine's expiry: `blocked` says why it can't go now
+/// (read inside the write, on the record as it is). A warning is claimed once per end, a wait
+/// once per reason, an expiry once, and a claimed expiry is handed out again until the machine is
+/// gone, so a crash between the claim and the act repeats the act.
+pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: i64, blocked: &dyn Fn(&Conn<'_>, &MachineRow) -> code_sql::Result<Option<String>>) -> code_sql::Result<Claim> {
+    db.write(|c| {
+        let Some(m) = machine_on(c, id)?.filter(|m| !m.revoked) else { return Ok(Claim::Nothing) };
+        let Some(t) = m.temporary.clone() else { return Ok(Claim::Nothing) };
+        if t.expired_at.is_some() {
+            return Ok(Claim::Expire(m));
+        }
+        let ends = t.ends();
+        if now < ends {
+            if now >= ends - warn_ms && t.warned != Some(ends) {
+                c.execute("UPDATE agent_machines SET expiry_warned = ? WHERE id = ?", params![ends, id])?;
+                return Ok(Claim::Warn(m));
+            }
+            return Ok(Claim::Nothing);
+        }
+        if let Some(why) = blocked(c, &m)? {
+            if t.waiting.as_deref() == Some(why.as_str()) {
+                return Ok(Claim::Nothing);
+            }
+            let cursor = take_cursors(c, &m.owner_id, 1)?;
+            c.execute("UPDATE agent_machines SET expiry_waiting = ?, cursor = ? WHERE id = ?", params![why, cursor as i64, id])?;
+            return Ok(machine_on(c, id)?.map_or(Claim::Nothing, Claim::Wait));
+        }
+        let cursor = take_cursors(c, &m.owner_id, 1)?;
+        c.execute("UPDATE agent_machines SET expired_at = ?, expiry_waiting = NULL, cursor = ? WHERE id = ?", params![now, cursor as i64, id])?;
+        Ok(machine_on(c, id)?.map_or(Claim::Nothing, Claim::Expire))
+    })
+}
+
+/// Set `role` on `to` and take it off every other machine of the owner that had it (the
+/// gateway's role follows the gateway). Each machine changed, under new cursors.
+pub fn move_role(db: &code_sql::Db, owner_id: &str, role: &MachineRole, to: &str) -> code_sql::Result<Vec<MachineRow>> {
+    db.write(|c| {
+        let mut changed = Vec::new();
+        let rows: Vec<MachineRow> = c.query(&format!("SELECT {MACHINE_COLS} FROM agent_machines WHERE owner_id = ? AND revoked_at IS NULL"), [owner_id], machine_row)?;
+        for mut m in rows {
+            let want = if m.id == to { Some(role.clone()) } else if m.appearance.role.as_ref() == Some(role) { None } else { continue };
+            if m.appearance.role == want {
+                continue;
+            }
+            m.appearance.role = want;
+            let appearance = (!m.appearance.is_empty()).then(|| serde_json::to_string(&m.appearance).unwrap_or_default());
+            let cursor = take_cursors(c, owner_id, 1)?;
+            c.execute("UPDATE agent_machines SET appearance = ?, cursor = ? WHERE id = ?", params![appearance, cursor as i64, m.id])?;
+            if let Some(row) = machine_on(c, &m.id)? {
+                changed.push(row);
+            }
+        }
+        Ok(changed)
     })
 }
 
@@ -274,6 +449,7 @@ pub fn revoke_machine(db: &code_sql::Db, owner_id: &str, id: &str) -> code_sql::
         c.execute("DELETE FROM agent_entities WHERE machine_id = ?", [id])?;
         c.execute("DELETE FROM agent_links WHERE machine_id = ?", [id])?;
         c.execute("DELETE FROM agent_grants WHERE machine_id = ?", [id])?;
+        c.execute("DELETE FROM agent_repo_grants WHERE machine_id = ?", [id])?;
         Ok(Some(cursor))
     })
 }
@@ -597,6 +773,11 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                 {
                     c.execute("DELETE FROM agent_links WHERE machine_id = ? AND thread = ?", [machine_id, r.id.as_str()])?;
                 }
+                // A removed project's repo stops auto-pulling there once no other project names it.
+                let removed_repo = match &entity {
+                    Entity::Removed(r) if r.entity == agent_proto::EntityKind::Project => project_repo(c, machine_id, r.id.as_str())?,
+                    _ => None,
+                };
                 let private_to = private_of(c, machine_id, &entity)?;
                 c.execute(
                     "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json, private_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -604,6 +785,11 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                      cursor = excluded.cursor, json = excluded.json, private_to = excluded.private_to",
                     params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to],
                 )?;
+                if let Some(gone) = removed_repo
+                    && !project_repos(c, machine_id)?.contains(&gone)
+                {
+                    c.execute("DELETE FROM agent_repo_grants WHERE machine_id = ? AND repo_owner = ? AND repo_name = ?", [machine_id, gone.owner.as_str(), gone.repo.as_str()])?;
+                }
                 changed.push(Mirrored { cursor, machine: MachineId(machine_id.into()), entity, private_to });
             }
         }
@@ -769,32 +955,77 @@ pub struct GrantRow {
     pub push_ref: Option<String>,
     /// The bot whose turn asked for it (docs/code/bots.md §4.3).
     pub bot_id: Option<String>,
+    /// Whose rights it stands on, checked again on every use (`agents::code::grant`): on a repo
+    /// that isn't the machine's owner's, the machine's person (`own_…`); for a bot's turn, its
+    /// asker; `operator` for the operator's command. `None`: the machine's owner's own repo.
+    pub via: Option<String>,
 }
 
 /// Store a grant (made by the caller); expired ones go here. `push_ref` is the one ref it may
 /// push; without one it only fetches.
-pub fn insert_grant(db: &code_sql::Db, hash: &str, machine_id: &str, repo_id: &str, push_ref: Option<&str>, expires_at: i64, bot_id: Option<&str>) -> code_sql::Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn insert_grant(db: &code_sql::Db, hash: &str, machine_id: &str, repo_id: &str, push_ref: Option<&str>, expires_at: i64, bot_id: Option<&str>, via: Option<&str>) -> code_sql::Result<()> {
     let now = code_sql::now_ms();
     db.write(|c| {
         c.execute("DELETE FROM agent_grants WHERE expires_at < ?", [now])?;
         c.execute(
-            "INSERT INTO agent_grants (token_hash, machine_id, repo_id, can_push, push_ref, expires_at, bot_id) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (token_hash) DO NOTHING",
-            params![hash, machine_id, repo_id, push_ref.is_some(), push_ref, expires_at, bot_id],
+            "INSERT INTO agent_grants (token_hash, machine_id, repo_id, can_push, push_ref, expires_at, bot_id, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (token_hash) DO NOTHING",
+            params![hash, machine_id, repo_id, push_ref.is_some(), push_ref, expires_at, bot_id, via],
         )?;
         Ok(())
     })
 }
 
+/// The repo a mirrored project names, if it's a project that names one.
+fn project_repo(c: &Conn<'_>, machine_id: &str, project: &str) -> code_sql::Result<Option<agent_proto::RepoRef>> {
+    let json: Option<String> = c.query_row("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'project' AND id = ?", [machine_id, project], |r| r.get(0)).optional()?;
+    Ok(match json.and_then(|j| serde_json::from_str(&j).ok()) {
+        Some(Entity::Project(p)) => p.repo,
+        _ => None,
+    })
+}
+
+/// The repos the machine's mirrored projects name.
+fn project_repos(c: &Conn<'_>, machine_id: &str) -> code_sql::Result<Vec<agent_proto::RepoRef>> {
+    let rows: Vec<String> = c.query("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'project'", [machine_id], |r| r.get(0))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|j| match serde_json::from_str(&j) {
+            Ok(Entity::Project(p)) => p.repo,
+            _ => None,
+        })
+        .collect())
+}
+
+/// Record that a command someone sent granted another owner's repo (`repo_id`, named `asked`) on
+/// a machine, standing on `via` (`agent_repo_grants`).
+pub fn record_repo_grant(db: &code_sql::Db, machine_id: &str, repo_id: &str, asked: &agent_proto::RepoRef, via: &str) -> code_sql::Result<()> {
+    let now = code_sql::now_ms();
+    db.write(|c| {
+        c.execute(
+            "INSERT INTO agent_repo_grants (machine_id, repo_id, repo_owner, repo_name, via, at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (machine_id, repo_id) DO UPDATE SET repo_owner = excluded.repo_owner, repo_name = excluded.repo_name, via = excluded.via, at = excluded.at",
+            params![machine_id, repo_id, asked.owner, asked.repo, via, now],
+        )?;
+        Ok(())
+    })
+}
+
+/// Whose rights the last command that granted another owner's repo on a machine stood on, if one did.
+pub fn repo_grant(db: &code_sql::Db, machine_id: &str, repo_id: &str) -> code_sql::Result<Option<String>> {
+    db.query_row("SELECT via FROM agent_repo_grants WHERE machine_id = ? AND repo_id = ?", [machine_id, repo_id], |r| r.get(0)).optional()
+}
+
 /// The grant a token is, while it hasn't expired and its machine isn't revoked.
 pub fn grant_by_token(db: &code_sql::Db, hash: &str) -> code_sql::Result<Option<GrantRow>> {
     db.query_row(
-        "SELECT g.machine_id, m.name, m.owner_id, g.repo_id, g.push_ref, g.bot_id FROM agent_grants g JOIN agent_machines m ON m.id = g.machine_id \
+        "SELECT g.machine_id, m.name, m.owner_id, g.repo_id, g.push_ref, g.bot_id, g.via FROM agent_grants g JOIN agent_machines m ON m.id = g.machine_id \
          WHERE g.token_hash = ? AND g.expires_at >= ? AND m.revoked_at IS NULL",
         params![hash, code_sql::now_ms()],
         |r| {
             // A grant from before grants named their ref pushes nothing.
             let push_ref: Option<String> = r.get(4)?;
-            Ok(GrantRow { machine_id: r.get(0)?, machine_name: r.get(1)?, owner_id: r.get(2)?, repo_id: r.get(3)?, push: push_ref.is_some(), push_ref, bot_id: r.get(5)? })
+            Ok(GrantRow { machine_id: r.get(0)?, machine_name: r.get(1)?, owner_id: r.get(2)?, repo_id: r.get(3)?, push: push_ref.is_some(), push_ref, bot_id: r.get(5)?, via: r.get(6)? })
         },
     )
     .optional()

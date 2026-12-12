@@ -69,7 +69,7 @@ const asPublic = (b: BotRow): PublicBot => ({
   made_by: b.created_by,
   provider: b.provider,
   model: b.model,
-  home: { kind: b.home.kind, label: b.home.label },
+  home: { kind: b.home.kind === "role" ? "machine" : b.home.kind, label: b.home.label },
   display: b.display,
   stats: { sessions: 0, done: 0, changes: 0, last_at: null },
   created_at: b.created_at,
@@ -290,6 +290,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
               <Composer
                 running={going}
                 label={`Message @${s.handle}`}
+                draft={s.id}
                 placeholder={going ? `Message @${s.handle}: it reads it at its next step` : `Ask @${s.handle} to do more here`}
                 disabled={!!bot && (bot.estop || bot.state !== "active")}
                 onSend={send}

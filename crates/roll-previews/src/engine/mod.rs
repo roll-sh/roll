@@ -1410,7 +1410,7 @@ pub use masks::ErrorMasks;
 pub use requests::{NoteRecording, error_span};
 mod requests;
 mod sessions;
-pub use sessions::SESSIONS_SCANNED;
+pub use sessions::{Funnel, SESSIONS_SCANNED, SessionsPage};
 
 #[cfg(test)]
 mod tests {

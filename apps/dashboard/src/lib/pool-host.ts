@@ -59,17 +59,25 @@ export const HELLO_WAIT_MS = 5 * 60_000;
 export const HELLO_EVERY_MS = 2_000;
 
 /**
- * Rent the smallest sandbox, wait for its daemon's hello, then make the pool on it; `onStep` at
- * each step. Throws with what went wrong, in words: the sandbox stays (in Sandboxes) unless it
+ * Rent the smallest sandbox (or wait again for `again`, the one an earlier try rented, while it's
+ * alive: never a second), wait for its daemon's hello, then make the pool on it; `onStep` at each step. Throws with what went wrong, in words: the sandbox stays (in Sandboxes) unless it
  * failed, so the pool can be made on it once it's up.
  */
-export async function poolOnNewSandbox(deps: RentDeps, onStep: (s: RentStep) => void, cancelled: () => boolean = () => false): Promise<Pool> {
-  const list = await deps.list();
-  if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server.");
-  const size = smallestSize(list.sizes);
-  if (!size) throw new Error("This roll server offers no sandbox sizes.");
-  onStep({ step: "renting", size: size.name });
-  const { sandbox, machine } = await deps.create({ name: "pool", size: size.name });
+export async function poolOnNewSandbox(deps: RentDeps, onStep: (s: RentStep) => void, cancelled: () => boolean = () => false, again?: Sandbox): Promise<Pool> {
+  let sandbox: Sandbox;
+  let machine: { id: string };
+  const prior = again ? (await deps.machines()).find((m) => m.id === again.machine) : undefined;
+  if (again && prior && prior.sandbox?.status !== "failed" && prior.sandbox?.status !== "deleting") {
+    sandbox = again;
+    machine = prior;
+  } else {
+    const list = await deps.list();
+    if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server.");
+    const size = smallestSize(list.sizes);
+    if (!size) throw new Error("This roll server offers no sandbox sizes.");
+    onStep({ step: "renting", size: size.name });
+    ({ sandbox, machine } = await deps.create({ name: "pool", size: size.name }));
+  }
   onStep({ step: "starting", sandbox });
   const until = deps.now() + HELLO_WAIT_MS;
   for (;;) {

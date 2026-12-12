@@ -11,11 +11,14 @@
 import { Check, Cloud, Container, Laptop, Monitor, Server, type LucideIcon } from "lucide-react";
 import { useState, type CSSProperties } from "react";
 import { IDENTITY_COLORS, type IdentityColor, type Machine, type MachineKind, type Project } from "@/lib/agents-api";
-import { COLOR_LABEL, colorVar, KIND_LABEL, machineColor, machineKind, MACHINE_KINDS, monogram, projectFace } from "@/lib/agents-identity";
+import { COLOR_LABEL, colorVar, KIND_LABEL, machineKind, machineTint, MACHINE_KINDS, monogram, projectFace, type Tint } from "@/lib/agents-identity";
 
-/** Sets `--tint` for an element and its children (`text-(--tint)`, `bg-(--tint)/15`…). */
-export function tint(c: IdentityColor): CSSProperties {
-  return { "--tint": colorVar(c) } as CSSProperties;
+/**
+ * Sets `--tint` for an element and its children (`text-(--tint)`, `bg-(--tint)/15`…); a machine's
+ * (a bot's colour) also sets `--tint-ink`, the glyph on its fill.
+ */
+export function tint(c: Tint): CSSProperties {
+  return (c.startsWith("bot:") ? { "--tint": colorVar(c), "--tint-ink": `var(--bot-${c.slice(4)}-ink)` } : { "--tint": colorVar(c) }) as unknown as CSSProperties;
 }
 
 type ProjectLike = Pick<Project, "name" | "repo" | "settings" | "logo">;
@@ -79,21 +82,22 @@ export function KindIcon({ kind, className = "size-4" }: { kind: MachineKind; cl
 type MachineLike = Pick<Machine, "id" | "appearance" | "sandbox" | "info">;
 
 /**
- * A machine's kind in its colour. `tile` puts it on its colour at 16% in a rounded square (cards,
- * settings); without, it's the glyph alone (meta lines: "on ada-mbp").
+ * A machine's kind. Its colour is a bot's (a fill, never text): `tile` puts the glyph in the
+ * colour's ink on the colour (cards, settings, rows); without, it's the glyph alone, muted (meta
+ * lines: "on ada-mbp").
  */
 export function MachineIcon({ machine, className = "size-4", tile = false }: { machine: MachineLike; className?: string; tile?: boolean }) {
-  const color = machineColor(machine);
+  const color = machineTint(machine);
   const kind = machineKind(machine);
   if (!tile) {
     return (
-      <span aria-hidden data-identity="machine" data-color={color} className="inline-flex shrink-0 text-(--tint)" style={tint(color)}>
+      <span aria-hidden data-identity="machine" data-color={color} className="inline-flex shrink-0 text-muted">
         <KindIcon kind={kind} className={className} />
       </span>
     );
   }
   return (
-    <span aria-hidden data-identity="machine" data-color={color} className={`grid shrink-0 place-items-center rounded-[25%] bg-(--tint)/16 text-(--tint) ${className}`} style={tint(color)}>
+    <span aria-hidden data-identity="machine" data-color={color} className={`grid shrink-0 place-items-center rounded-[25%] bg-(--tint) text-(--tint-ink) ${className}`} style={tint(color)}>
       <KindIcon kind={kind} className="size-[58%] stroke-[1.75]" />
     </span>
   );
@@ -136,7 +140,7 @@ export function ColorPicker({ value, auto, onChange, label = "Colour" }: { value
 }
 
 /** A machine's kind: Auto (from its OS, or cloud for a sandbox) and the kinds, as icon buttons. */
-export function KindPicker({ value, auto, color, onChange }: { value: MachineKind | undefined; auto: MachineKind; color: IdentityColor; onChange: (k: MachineKind | undefined) => void }) {
+export function KindPicker({ value, auto, color, onChange }: { value: MachineKind | undefined; auto: MachineKind; color: Tint; onChange: (k: MachineKind | undefined) => void }) {
   const option = (k: MachineKind | undefined) => {
     const on = value === k;
     const shown = k ?? auto;
@@ -155,7 +159,7 @@ export function KindPicker({ value, auto, color, onChange }: { value: MachineKin
           on ? "border-line-3 bg-fg/[0.07] text-fg inset-shadow-highlight" : "border-line text-muted hover:bg-fg/[0.04] hover:text-fg"
         }`}
       >
-        <KindIcon kind={shown} className={`size-3.5 stroke-[1.75] ${on ? "text-(--tint)" : ""}`} />
+        <KindIcon kind={shown} className="size-3.5 stroke-[1.75]" />
         {k ? KIND_LABEL[k] : "Auto"}
       </button>
     );

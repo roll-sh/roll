@@ -1,5 +1,6 @@
 import { ArrowUp, CalendarClock, CircleAlert, Square } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useDraft } from "@/lib/drafts";
 import { Markdown } from "@/components/code/markdown";
 import type { MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
@@ -364,6 +365,7 @@ export function Composer({
   label,
   autoFocus = false,
   fill,
+  draft,
 }: {
   running: boolean;
   onSend: (text: string) => Promise<void> | void;
@@ -375,8 +377,11 @@ export function Composer({
   autoFocus?: boolean;
   /** Text a suggestion puts in it (a new `at` each time), focused with the caret at its end. */
   fill?: { text: string; at: number } | null;
+  /** What it's a message to: a message typed and not sent is still there when the panel or page comes back. */
+  draft?: string;
 }) {
-  const [text, setText] = useState("");
+  const own = useId();
+  const [text, setText] = useDraft(`bot-message:${draft ?? own}`, () => "");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);

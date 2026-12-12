@@ -28,19 +28,46 @@ import {
 } from "./agents-api";
 import type { GithubMe, GithubRepoChoice, GithubRepoList, Repo, RepoImport } from "./code-api";
 import type { RepoPick } from "./project-repos";
+import type { WorkspaceIcon } from "./workspace-api";
 import { ApiError } from "./code-call";
 import { codeShell } from "./code-shell";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
 import type { AutomationsApi } from "./automations-api";
 import type { GatewayApi } from "./agents-gateway-api";
 import type { PoolSummary } from "./agents-access";
+import type { PoolJoin } from "./bots-api";
+import type { RentStep } from "./pool-host";
 import type { IntegrationsApi } from "./integrations-api";
 import type { LinearApi } from "./linear-api";
 import type { LookupApi } from "./lookup-api";
-import { sandboxesApi, type SandboxesApi } from "./sandboxes-api";
+import { sandboxesApi, type Sandbox, type SandboxesApi } from "./sandboxes-api";
 
 /** A repo to clone onto a machine (only what the picker shows). */
 export type RepoChoice = Pick<Repo, "owner" | "name" | "full_name" | "description" | "visibility" | "updated_at">;
+
+/** One of the person's roll projects (the workspace's, with its own page) that holds repos, as the add-project dialog lists it. */
+export interface ProjectChoice {
+  id: string;
+  name: string;
+  icon: WorkspaceIcon | null;
+  /** The repos placed in it (`owner/name`), in the order they were added; the dialog keeps those the viewer reaches. */
+  repos: string[];
+}
+
+/**
+ * One owner's repos a machine can clone, as the add-project dialog groups them: the machine's
+ * owner's own, then each org the viewer is in (every org, for the operator). A person's machine
+ * works on any repo the person reaches, unless its org keeps its repos to its own machines
+ * (docs/code/agents.md, "Agents in roll code").
+ */
+export interface RepoGroup {
+  owner: string;
+  org: boolean;
+  /** Most recently updated first; empty when `closed`. */
+  repos: RepoChoice[];
+  /** Why its repos don't open on this owner's machines (the org's setting), said quietly in place of them. */
+  closed?: string;
+}
 
 /**
  * A person's own GitHub, for picking a repo to work on (docs/code/http-api.md, "GitHub"): the
@@ -83,6 +110,10 @@ export interface AgentsServices {
   };
   /** The owner's roll code repos, most recently updated first. */
   repos(owner: string): Promise<RepoChoice[]>;
+  /** The repos `owner`'s machines can clone, by owner: theirs, then the viewer's orgs'. Unset: `repos` alone. */
+  repoGroups?(owner: string): Promise<RepoGroup[]>;
+  /** The roll projects holding repos; unset where there are none to read. */
+  projects?(owner: string): Promise<ProjectChoice[]>;
   /** The person's GitHub repos; unset where there's no GitHub (the demo). */
   github?: GithubServices;
   /**
@@ -113,13 +144,26 @@ export interface AgentsServices {
   endpoints: EndpointProfiles;
   /** The owner's model gateway plan (docs/code/gateway.md); unset: the Gateway section says it isn't here. */
   gateway?: GatewayApi;
-  /**
-   * The org's CLIProxyAPI pool, read only (docs/code/bots.md, "The org's pool"): `null` when it has
-   * none or the caller can't see it. Unset: the canvas shows no pool card.
-   */
-  pool?: { get(owner: string): Promise<PoolSummary | null> };
+  /** The org's CLIProxyAPI pool on the canvas (docs/code/bots.md §6.3). Unset: the canvas shows no pool card. */
+  pool?: PoolService;
   /** The rows pickers show for an integration's things (`lookup-api.ts`): the server looks them up with the owner's token. */
   lookup: LookupApi;
+}
+
+/**
+ * The org's pool as the canvas uses it. `get` is `null` when the owner has none or the caller can't
+ * see it. Joining and leaving are an admin's (the pool's `…/machines`); the host seals each machine's
+ * key to it, so nothing here carries one.
+ */
+export interface PoolService {
+  get(owner: string): Promise<PoolSummary | null>;
+  join?(owner: string, join: PoolJoin): Promise<void>;
+  leave?(owner: string, machine: MachineId): Promise<void>;
+  /** "+ Add → CLIProxyAPI on a sandbox": a pool is an org's, so it asks what the owner is first. */
+  ownerKind?(owner: string): Promise<"org" | "person">;
+  /** Rents the smallest sandbox and makes the pool on it (`lib/pool-host.ts`), saying each step. */
+  /** `again`: the sandbox an earlier try rented, waited for instead of renting another. */
+  onNewSandbox?(owner: string, onStep: (s: RentStep) => void, cancelled: () => boolean, again?: Sandbox): Promise<void>;
 }
 
 /** An owner's endpoint profiles: oldest first; `save` replaces by id, and its `sandbox_default` takes it off the others. */
@@ -231,6 +275,9 @@ const IMPORT_POLL_MS = 1000;
 
 // GitHub is asked only when someone opens it, so the whole code client loads then, not with every page.
 const code = () => import("./code-api").then((m) => m.codeApi);
+// The same for the bots client (the pool).
+const bots = () => import("./bots-api").then((m) => m.viewerBots);
+
 
 /** `repo` once its history is in (a clone before that would be of an empty repo); `progress` hears the import. */
 async function imported(repo: Repo, progress?: (p: RepoImport) => void): Promise<Repo> {
@@ -256,6 +303,17 @@ export function httpServices(
         // The list is everything the caller can see; only the owner's own repos can be cloned.
         .filter((r) => r.owner === owner)
         .sort((a, b) => b.updated_at - a.updated_at),
+    // Loaded with the add-project dialog's list, not with every page.
+    repoGroups: (owner) => import("./agents-repo-groups").then((m) => m.repoGroups(owner, repos)),
+    // Every project holding a repo: the dialog keeps the repos the viewer reaches (`repoGroups`).
+    projects: async () => {
+      const ws = await import("./workspace-store");
+      if (ws.workspaceState().status !== "ready") await ws.loadWorkspace();
+      return ws
+        .workspaceState()
+        .projects.map((p) => ({ id: p.id, name: p.name, icon: p.icon, repos: p.resources.filter((r) => r.kind === "repo").map((r) => r.ref) }))
+        .filter((p) => p.repos.length > 0);
+    },
     createProject: api.createProject,
     github: {
       me: async (owner) => (await code()).githubMe(owner),
@@ -289,7 +347,22 @@ export function httpServices(
     gateway: api.gateway,
     pool: {
       // An owner that isn't an org, or a caller who can't see its pool: no card, nothing said.
-      get: async (owner) => (await import("./bots-api")).viewerBots.pool(owner).catch(() => null),
+      get: async (owner) => (await bots()).pool(owner).catch(() => null),
+      join: async (owner, j) => void (await (await bots()).joinPool(owner, j)),
+      leave: async (owner, machine) => void (await (await bots()).leavePool(owner, machine)),
+      ownerKind: async (owner) => ((await (await code()).owner(owner)).kind === "org" ? "org" : "person"),
+      onNewSandbox: async (owner, onStep, cancelled, again) => {
+        const [{ poolOnNewSandbox }, b] = await Promise.all([import("./pool-host"), bots()]);
+        const deps = {
+          list: () => sandboxes.list(owner),
+          create: (req: Parameters<SandboxesApi["create"]>[1]) => sandboxes.create(owner, req),
+          machines: () => api.machines(owner),
+          createPool: (body: Parameters<typeof b.createPool>[1]) => b.createPool(owner, body),
+          sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+          now: () => Date.now(),
+        };
+        await poolOnNewSandbox(deps, onStep, cancelled, again);
+      },
     },
   };
 }

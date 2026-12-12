@@ -329,6 +329,7 @@ impl Code {
         if let Some(owner) = repo_id.strip_prefix(AGENTS_KEY) {
             self.kick_sandboxes(owner);
             self.wake_automations(owner);
+            self.expire_machines(owner).await;
             return;
         }
         let r = match self.db.repo_by_id(repo_id) {
@@ -397,6 +398,16 @@ impl Code {
         match self.cluster() {
             None => Some(fut.await),
             Some(c) => c.while_owner(repo_id, fut).await,
+        }
+    }
+
+    /// [`Code::while_owner`] for work the next owner starts again (an import, resumed from
+    /// [`Code::resume_repo`]): it stops (`None`) as soon as the repo starts being handed off,
+    /// instead of holding the handoff for the cluster's `handoff_timeout` and failing it.
+    pub(crate) async fn while_owner_yielding<T>(&self, repo_id: &str, fut: impl Future<Output = T>) -> Option<T> {
+        match self.cluster() {
+            None => Some(fut.await),
+            Some(c) => c.while_owner_yielding(repo_id, fut).await,
         }
     }
 
@@ -714,7 +725,7 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 
 /// Keep `guard` for as long as the response body is being sent. An event stream also ends when
 /// the repo starts moving to another node (its client reconnects there).
-fn hold(resp: Response, guard: Guard) -> Response {
+pub(crate) fn hold(resp: Response, guard: Guard) -> Response {
     let stream = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
     let (parts, inner) = resp.into_parts();
     let end: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = if stream { Some(Box::pin(guard.ending())) } else { None };

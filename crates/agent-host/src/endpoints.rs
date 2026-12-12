@@ -118,6 +118,14 @@ impl SealKey {
         check_key(&key)?;
         Ok(Secret::new(key))
     }
+
+    /// Opens a box of up to `max` base64url bytes that isn't one key (a gateway move's, which
+    /// carries every key and sign-in at once): its bytes, or why not (never with any of them).
+    pub fn open_bytes(&self, context: &str, sealed: &SealedSecret, max: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+        let b = roll_seal::Sealed::from(sealed);
+        b.check_shape(max).map_err(|_| "it isn't a sealed box".to_string())?;
+        self.0.open(context, &b).map_err(|_| "it wasn't sealed to this machine".to_string())
+    }
 }
 
 const SEAL_SETTING: &str = "seal_key";

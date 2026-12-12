@@ -35,7 +35,26 @@ export interface Act extends JumpRow {
 export interface BotJump extends JumpRow {
   bot: { owner: string; handle: string; display_name: string; avatar: Avatar; display: DisplayState; state: Bot["state"]; estop: boolean };
 }
-export type Jump = Place | Act | BotJump;
+/** A context to switch to (Linear's Switch workspace, Vercel's Switch team): Enter makes it the app's. */
+export interface ScopeJump extends JumpRow {
+  scope: "personal" | `org_${string}`;
+}
+export type Jump = Place | Act | BotJump | ScopeJump;
+
+/** An organisation's places in ⌘K (its page, settings, members, billing) and switching to it; and back to your own. */
+export function orgJumps(orgs: readonly { id: string; name: string; display_name?: string | null }[], scope: string): Jump[] {
+  const out: Jump[] = [];
+  for (const o of orgs) {
+    const name = o.display_name || o.name;
+    if (scope !== o.id) out.push({ id: `scope:${o.id}`, label: `Switch to ${name}`, hint: "Organisation", scope: o.id as `org_${string}`, also: `${o.name} org team workspace` });
+    out.push({ id: `org:${o.id}`, label: name, hint: "Organisation", href: `/${o.name}`, also: `${o.name} org` });
+    out.push({ id: `org-settings:${o.id}`, label: `${name} settings`, hint: "Organisation · Settings", href: `/${o.name}?tab=settings`, also: `${o.name} org` });
+    out.push({ id: `org-members:${o.id}`, label: `${name} members`, hint: "Organisation · Members", href: `/${o.name}?tab=settings#members`, also: `${o.name} org people invite` });
+    out.push({ id: `org-billing:${o.id}`, label: `${name} billing`, hint: "Organisation · Billing", href: `/dashboard/orgs/${encodeURIComponent(o.name)}/billing`, also: `${o.name} org plan spend` });
+  }
+  if (scope !== "personal" && orgs.length) out.unshift({ id: "scope:personal", label: "Switch to your own", hint: "Personal", scope: "personal", also: "personal me switch workspace" });
+  return out;
+}
 
 /** The bots the viewer can ask, as ⌘K rows; with the bots' own pages ("New bot", "Needs you (2)"). */
 export function botJumps(bots: BotJump["bot"][], waiting: number): Jump[] {
@@ -74,6 +93,7 @@ const PROJECT_PAGES: { label: string; path: string; also?: string }[] = [
 export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }[] = [
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
+  { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
   { label: "MCP and access", href: "/dashboard/access", also: "tokens keys oauth connections" },
   { label: "New token", href: "/dashboard/access/new", also: "api key" },
   { label: "Approvals", href: "/dashboard/access/approvals" },

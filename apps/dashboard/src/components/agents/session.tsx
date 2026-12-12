@@ -524,7 +524,7 @@ function TitleBar({
   const lastRun = runs.at(-1);
   const busy = isBusy(thread.status);
   const pending = [...data.requests.values()].map((r) => r.value).filter((r) => r.thread === thread.id && r.status === "pending");
-  const pill = threadPill(thread, pending, lastRun, !!readyPlan(data, thread));
+  const pill = threadPill(thread, pending, lastRun, !!readyPlan(data, thread), busy && !!machine && !online && thread.archived_at === null);
   const orchestrated = thread.orchestrator ? orchestration(thread, [...data.threads.values()].map((r) => r.value)) : null;
   // Settle, snooze (docs/code/agents.md, "Settling").
   const inboxMenu = useInboxMenu(thread);

@@ -42,6 +42,24 @@ describe("deriving model access", () => {
     expect(a.links.some((l) => l.card === "a:e:spare")).toBe(false);
   });
 
+  it("takes machines on the pool once it lets them: a machine's roll-pool endpoint is its line, a pool machine not reported yet pending or failed", () => {
+    const onPool = withEndpoints("mch_box", "build-box", [on({ id: "roll-pool", name: "acme's pool", kind: "cliproxy", base_url: "http://127.0.0.1:41873", providers: ["codex"] })]);
+    const pool = {
+      state: "ready" as const,
+      host: { kind: "sandbox" as const, id: "mch_srv", label: "ai-server" },
+      pool_for: "bots_and_members" as const,
+      accounts: [],
+      machines: [{ machine: "mch_box", providers: ["codex"], error: null }, { machine: "mch_mbp", providers: ["claude"], error: "it's offline" }],
+    };
+    const a = deriveAccess({ machines: [SRV, onPool, withEndpoints("mch_mbp", "ada-mbp", [])], profiles: [], plan: null, pool });
+    expect(a.cards.map((c) => [c.key, c.readOnly ?? null, c.sandbox ?? null, c.detail])).toEqual([[POOL_CARD, null, true, "0 accounts · bots and machines"]]);
+    expect(a.links.map((l) => [l.key, l.state, l.providers.join(",")])).toEqual([
+      [linkKey("mch_box", POOL_CARD), "on", "codex"],
+      [linkKey("mch_mbp", POOL_CARD), "failed", "claude"],
+      [linkKey("mch_srv", POOL_CARD, "hosts"), "on", ""],
+    ]);
+  });
+
   it("shows what was asked as pending until the record says so, and a disconnect as leaving", () => {
     const pending = new Map([
       [linkKey("mch_srv", endpointCard("cliproxy")), { op: "connect" as const, providers: ["claude" as const], at: 1 }],

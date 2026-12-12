@@ -76,7 +76,7 @@ describe("endpoints in the demo", () => {
     const release = client.hold();
     await new Promise<void>((r) => {
       const t = setInterval(() => {
-        if (client.data.machines.size === 4) {
+        if (client.data.machines.size === 5) {
           clearInterval(t);
           r();
         }
@@ -95,8 +95,10 @@ describe("endpoints in the demo", () => {
     expect(await client.send("mch_demo_box", set)).toEqual({ type: "ok" });
     await new Promise((r) => setTimeout(r, 20));
     expect(info().settings?.endpoints?.map((e) => [e.id, e.key])).toEqual([
-      // Seeded: Claude Code on build-box through the CLIProxyAPI.
+      // Seeded: Claude Code on build-box through the CLIProxyAPI, and its Codex through the org's
+      // pool (which Codex leaves for the new one).
       ["cliproxy", "sealed"],
+      ["roll-pool", "sealed"],
       ["gw", "sealed"],
     ]);
     expect(JSON.stringify(info())).not.toContain("sk-demo");
@@ -106,7 +108,7 @@ describe("endpoints in the demo", () => {
     expect(refused).toMatchObject({ type: "error", code: "invalid" });
     expect(await client.send("mch_demo_box", { type: "endpoint.remove", endpoint: "gw" })).toEqual({ type: "ok" });
     await new Promise((r) => setTimeout(r, 20));
-    expect(info().settings?.endpoints?.map((e) => e.id)).toEqual(["cliproxy"]);
+    expect(info().settings?.endpoints?.map((e) => e.id)).toEqual(["cliproxy", "roll-pool"]);
     release();
   });
 });

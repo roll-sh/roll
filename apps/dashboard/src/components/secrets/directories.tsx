@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { Directory, DirectoryFlavor } from "@/lib/secrets-api";
 import { Segmented } from "../agents/ui/toggle-group";
 import { GatewayPicker } from "./gateways";
+import { ReplaceCredential } from "./replace-credential";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, textareaField, useLoad } from "./ui";
 
@@ -195,6 +196,7 @@ export function Directories() {
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(d.created_at)} · <ActorMark who={d.created_by} />
                 </span>
+                <ReplaceCredential what="bind password" of={d.name} replace={(p) => api.replaceDirectoryPassword(d.id, p)} onReplaced={list.reload} />
                 {deleting === d.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} onClick={() => del(d)}>

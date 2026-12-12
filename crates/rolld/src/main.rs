@@ -98,9 +98,10 @@ struct Args {
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
     pg_compute_networks: pg_control::compute::NetworkPool,
-    /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port shares backends
-    /// between a role's clients a transaction at a time (docs/postgres/pooled-url.md). Off by
-    /// default: no connection string names it yet.
+    /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port goes to its
+    /// compute's pooler (PgBouncer in roll's compute image, sharing backends between a role's
+    /// clients a transaction at a time; docs/postgres/pooled-url.md, "Phase 2b"), and computes on
+    /// such an image run one. Off by default: no connection string names it yet.
     #[arg(long, env = "ROLL_PG_POOLER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     pg_pooler: bool,
     /// Redis (RESP) listen address.
@@ -182,6 +183,12 @@ struct Args {
     /// Unset: only on an open daemon.
     #[arg(long, env = "ROLL_CODE_HOSTS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     code_hosts_allow_private: Option<bool>,
+    /// Where owners' model gateways answer from any computer: `<org>-<four letters>.<host>`
+    /// (docs/code/gateway.md, "The public address"), and `roll connect` asks the bare host. Default:
+    /// `https://gateway.<edge domain>` behind the edge (`ROLL_EDGE`), else off: a self-hosted rolld
+    /// serves the address only when it's set. Empty: off.
+    #[arg(long, env = "ROLL_CODE_GATEWAY_URL")]
+    code_gateway_url: Option<String>,
     /// roll code previews answer on `<change>.<this domain>` (on the API port).
     #[arg(long, env = "ROLL_CODE_PREVIEW_DOMAIN", default_value = "preview.localhost")]
     code_preview_domain: String,
@@ -881,10 +888,20 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
         c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone(), orgs: billing_orgs.clone() }), billing.clone());
-        let code = c.code.clone();
+        let (code, ws, accounts) = (c.code.clone(), workspace.clone(), people.accounts.clone());
         workspace.on_event(Box::new(move |e| {
             if e.action == "project.transfer" {
                 code.sandbox_project_moved(&e.project);
+            }
+            // Someone out of an org (removed, gone, or the org deleted): its model gateway stops
+            // taking their keys and pauses the accounts they connected (docs/code/gateway.md,
+            // "Leaving"). roll code asks whether they're still in it, so a demotion does nothing.
+            if let ("org.lost" | "org.remove" | "org.leave", Some(user)) = (e.action.as_str(), &e.subject)
+                && let Ok(org) = ws.org(roll_workspace::Scope::All, &e.project)
+                && let Some(org_owner) = org.code_owner
+                && let Some(person) = accounts.code_owner_id(user).map_err(|e| e.to_string())?
+            {
+                code.gateway_person_left(&org_owner, &person).map_err(|e| e.to_string())?;
             }
             Ok(())
         }));
@@ -1059,6 +1076,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlr_", move |secret, _why| apps.revoke_leaked_address(secret));
         // The tokens that name a service by its id hold its transfer to another owner.
         a.apps.set_service_grants(std::sync::Arc::new(apps::AccessGrants(access.clone())));
+    }
+    // …and model gateways' public keys (`rgk_`): the relay refuses one at once, its gateway forgets it.
+    if let Some(c) = &code {
+        let code = c.code.clone();
+        access.on_leaked("rgk_", move |secret, _why| code.revoke_leaked_gateway_key(secret));
     }
     // …and project invites' (`rlv_`).
     {
@@ -1432,7 +1454,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
     if args.pg_pooler {
-        config.pooler = Some(pg_proxy::pool::Limits::default());
+        config.pooler = Some(pg_control::config::Pooler::default());
         info!("postgres: the pooled URL is on (<endpoint>-pooler)");
     }
     if !config.tenant_superuser {
@@ -1459,8 +1481,11 @@ struct CodeNode {
 
 impl CodeNode {
     /// Requests for preview hosts go to the preview's container, the rest to `router`.
+    /// Requests for an owner's model gateway's public address go to its machine.
     fn router(&self, router: axum::Router) -> axum::Router {
-        router.layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
+        router
+            .layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
+            .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::public::route))
     }
 }
 
@@ -1572,6 +1597,12 @@ async fn start_code(
         max_streams_per_caller: args.code_max_streams_per_caller,
         max_streams: args.code_max_streams,
         trust_forwarded_for: args.code_trust_forwarded_for,
+        gateway_public_url: match &args.code_gateway_url {
+            Some(u) if u.trim().is_empty() => None,
+            Some(u) => Some(u.trim().trim_end_matches('/').to_string()),
+            // Behind the edge `edge::configure` set it; anywhere else it's off until it's set.
+            None => None,
+        },
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;
@@ -1602,6 +1633,8 @@ async fn start_code(
         info!(backend = b, "roll code: sandboxes on");
     }
     code.start_sandboxes();
+    // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
+    code.start_machine_expiry();
     // Linear: roll's OAuth app (ROLL_LINEAR_CLIENT_ID, ROLL_LINEAR_CLIENT_SECRET,
     // ROLL_LINEAR_WEBHOOK_SECRET; docs/code/automations.md "Linear"). API keys work without it.
     let linear = code_control::agents::linear::LinearConfig::from_env();

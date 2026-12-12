@@ -1,6 +1,7 @@
-//! Search mode, `/v1/mcp?tools=search` (docs/mcp.md, "Search mode"): instead of every tool (~240
-//! with every product on, ~25k tokens, past VS Code's 128-tool limit), the connection lists the
-//! access tools and these: [`FIND`] searches the tools it may use and answers their schemas, and
+//! Search mode, `/v1/mcp?tools=search` (docs/mcp.md, "Search mode"): instead of every tool (~680
+//! with every product on, ~94k tokens, past VS Code's 128-tool limit), the connection lists what
+//! an agent at work needs of access's ([`LISTED`]) and these: [`FIND`] searches the tools it may
+//! use (the rest of access's too) and answers their schemas, and
 //! three run tools run one by its [`Risk`]: [`RUN_READ`] a read-only one, [`RUN`] one that changes
 //! things and can be undone, [`RUN_DESTRUCTIVE`] any (one that deletes, deploys, reveals or
 //! administers too). Three, because clients decide what to run without asking by tool name
@@ -24,6 +25,11 @@ pub const RUNS: [&str; 3] = [RUN_READ, RUN, RUN_DESTRUCTIVE];
 pub fn is_run(name: &str) -> bool {
     RUNS.contains(&name)
 }
+/// Access's tools that search mode lists: who the agent is, what it may do, and asking for more
+/// and waiting on a person's answer. The rest (audit logs, who can, tokens, checkups) are for
+/// someone looking after access, found through [`FIND`] like any product's.
+pub const LISTED: [&str; 4] = ["access_whoami", "access_check", "access_request_access", "access_wait_approval"];
+
 /// Tools [`FIND`] answers with their schemas at most.
 const MAX_FOUND: usize = 25;
 const DEFAULT_FOUND: usize = 8;
@@ -133,9 +139,14 @@ fn product(t: &Value) -> &str {
     t["_meta"]["roll/product"].as_str().unwrap_or("code")
 }
 
-/// The products of the tools [`FIND`] searches (all but access's own), sorted.
+/// The wait that follows what a tool starts (`_meta["roll/then"]`, from tools::Tool's waits).
+fn then(t: &Value) -> Option<&str> {
+    t["_meta"]["roll/then"].as_str()
+}
+
+/// The products of the tools [`FIND`] searches, sorted.
 pub fn products<'a>(all: impl IntoIterator<Item = &'a Value>) -> Vec<&'a str> {
-    let mut products: Vec<&str> = all.into_iter().map(product).filter(|p| *p != "access").collect();
+    let mut products: Vec<&str> = all.into_iter().map(product).collect();
     products.sort_unstable();
     products.dedup();
     products
@@ -168,10 +179,15 @@ pub fn definition(products: &[&str], search: bool) -> Value {
     })
 }
 
+fn listed_as_is(t: &Value) -> bool {
+    product(t) == "access" && t["name"].as_str().is_some_and(|n| LISTED.contains(&n))
+}
+
 /// What `tools/list` answers in search mode, from every tool the connection may use (`all`): the
-/// access tools as they are, the search tool, and each run tool only when it has something to run.
+/// [`LISTED`] access tools as they are, the search tool, and each run tool only when it has
+/// something to run.
 pub fn listed<'a>(all: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
-    let (access, rest): (Vec<&Value>, Vec<&Value>) = all.into_iter().partition(|t| product(t) == "access");
+    let (access, rest): (Vec<&Value>, Vec<&Value>) = all.into_iter().partition(|t| listed_as_is(t));
     let products = products(rest.iter().copied());
     let mut out: Vec<Value> = access.into_iter().cloned().collect();
     if rest.is_empty() {
@@ -378,10 +394,38 @@ fn query_words(query: &str, pool: &[&Value]) -> Vec<String> {
     q
 }
 
+/// What people call a product besides its name.
+const ALSO: &[(&str, &[&str])] = &[("apps", &["app", "service"]), ("postgres", &["postgresql"]), ("streams", &["kafka"]), ("nosql", &["cassandra", "scylla"]), ("search", &["elasticsearch", "opensearch"])];
+
+/// A query that names one product ("deploy my app", "service health") searches only that
+/// product's tools, without the word naming it, when one of them holds every other word of the
+/// query in its name or title. Otherwise that word is a word like any other: "search logs for an
+/// error" is a search of logs (`apps_logs`), not roll search's audit log, and "pause a task queue"
+/// names two products in a task queue's words.
+fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<String>) {
+    let names = |w: &str, p: &str| words(p).iter().any(|n| n == w) || ALSO.iter().any(|(q, also)| *q == p && also.contains(&w));
+    let products = products(pool.iter().copied());
+    let mut named = query.iter().filter_map(|w| products.iter().find(|p| names(w, p)).copied()).collect::<Vec<_>>();
+    named.sort_unstable();
+    named.dedup();
+    let [p] = named[..] else { return (pool.to_vec(), query) };
+    let rest: Vec<String> = query.iter().filter(|w| !names(w, p)).cloned().collect();
+    let own: Vec<&Value> = pool.iter().copied().filter(|t| product(t) == p).collect();
+    let answers = own.iter().any(|t| {
+        let d = Doc::of(t);
+        rest.iter().all(|w| d.has(0, w) > 0.0 || d.has(1, w) > 0.0)
+    });
+    match (answers, rest.is_empty()) {
+        (true, false) => (own, rest),
+        (true, true) => (own, query),
+        (false, _) => (pool.to_vec(), query),
+    }
+}
+
 /// The tools part of [`find`]'s answer.
 fn tools(all: &[Value], search: bool, args: &Value) -> Value {
     let only = args["product"].as_str();
-    let pool: Vec<&Value> = all.iter().filter(|t| product(t) != "access" && only.is_none_or(|p| product(t) == p)).collect();
+    let pool: Vec<&Value> = all.iter().filter(|t| t["name"] != FIND && !t["name"].as_str().is_some_and(is_run) && only.is_none_or(|p| product(t) == p)).collect();
     let query: String = args["query"].as_str().unwrap_or("").chars().take(300).collect();
     let limit = args["limit"].as_u64().map_or(DEFAULT_FOUND, |n| (n as usize).clamp(1, MAX_FOUND));
     let entry = |t: &Value| {
@@ -389,6 +433,10 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
         // On a connection that lists every tool, a tool is called by its name.
         if search {
             e["run_with"] = json!(Risk::of(t).run());
+        }
+        // The wait that follows what it starts (`deploy my app` is a deploy and its wait).
+        if let Some(w) = then(t) {
+            e["then"] = json!(w);
         }
         e
     };
@@ -398,15 +446,34 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
         let exact = pool.iter().find(|t| t["name"].as_str() == Some(query.trim()));
         let mut scored: Vec<(f64, &Value)> = match exact {
             Some(t) => vec![(f64::MAX, *t)],
-            None => rank(&pool, &query_words(&query, &pool)),
+            None => {
+                let words = query_words(&query, &pool);
+                let (pool, words) = if only.is_some() { (pool.clone(), words) } else { narrow(&pool, words) };
+                rank(&pool, &words)
+            }
         };
         // Best first; a tie by name, so the same query answers the same list.
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
-        let more = scored.len().saturating_sub(limit);
-        let found: Vec<Value> = scored
+        let mut picked: Vec<&Value> = Vec::new();
+        for (_, t) in &scored {
+            if picked.len() >= limit {
+                break;
+            }
+            if !picked.iter().any(|p| p["name"] == t["name"]) {
+                picked.push(*t);
+            }
+            // Its wait right after it, a match or not: the next step of what was asked for.
+            if let Some(w) = then(t).and_then(|w| pool.iter().find(|p| p["name"] == w))
+                && picked.len() < limit
+                && !picked.iter().any(|p| p["name"] == w["name"])
+            {
+                picked.push(*w);
+            }
+        }
+        let more = scored.iter().filter(|(_, t)| !picked.iter().any(|p| p["name"] == t["name"])).count();
+        let found: Vec<Value> = picked
             .into_iter()
-            .take(limit)
-            .map(|(_, t)| {
+            .map(|t| {
                 let mut e = entry(t);
                 e["description"] = t["description"].clone();
                 e["inputSchema"] = t["inputSchema"].clone();
@@ -460,6 +527,7 @@ mod tests {
     fn sample() -> Vec<Value> {
         vec![
             tool("access_check", "access", true, "What this token may do"),
+            tool("access_audit_log", "access", true, "Who did what, from the audit log"),
             tool("postgres_create_branch", "postgres", false, "Create a branch of a database"),
             tool("postgres_list_branches", "postgres", true, "List a project's branches"),
             tool("postgres_query", "postgres", true, "Run read-only SQL"),
@@ -515,7 +583,10 @@ mod tests {
             let found = find(&sample(), true, &json!({ "query": "create a postgres branch" }));
             let names: Vec<&str> = found["structuredContent"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(names[0], "postgres_create_branch");
-            assert!(!names.contains(&"access_check"), "the access tools are listed on their own");
+            assert!(!names.contains(&"access_check"), "nothing it doesn't match");
+            // Access's tools that search mode doesn't list are found as any product's are.
+            let audit = find(&sample(), true, &json!({ "query": "audit log" }));
+            assert_eq!((&audit["structuredContent"]["tools"][0]["name"], &audit["structuredContent"]["tools"][0]["run_with"]), (&json!("access_audit_log"), &json!(RUN_READ)));
             assert_eq!(found["structuredContent"]["tools"][0]["run_with"], RUN);
             let by_name = find(&sample(), true, &json!({ "query": "redis_keys" }));
             assert_eq!(by_name["structuredContent"]["tools"].as_array().unwrap().len(), 1);
@@ -532,8 +603,9 @@ mod tests {
             assert_eq!(unwrap(&all, none, RUN, &json!({ "tool": "access_check" })).unwrap().0, "access_check");
             let shown = listed(&all);
             let names: Vec<&str> = shown.iter().map(|t| t["name"].as_str().unwrap()).collect();
-            assert_eq!(names, ["access_check", FIND, RUN_READ, RUN, RUN_DESTRUCTIVE]);
-            assert_eq!(listed(&all[..1]).len(), 1, "nothing to find, nothing listed but access");
+            assert_eq!(names, ["access_check", FIND, RUN_READ, RUN, RUN_DESTRUCTIVE], "access_audit_log is found, not listed");
+            assert_eq!(listed(&all[..1]).len(), 1, "nothing to find, nothing listed but access's own");
+            assert_eq!(listed(&all[..2]).iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), ["access_check", FIND, RUN_READ], "access's others are found too");
         }
     }
 
@@ -629,6 +701,11 @@ mod finds {
             ("which service costs the most this month", "apps_project_usage"),
             ("is the leaked key in my code still live", "secrets_credential_check"),
             ("browser keys for search on my site", "search_list_browser_keys"),
+            // A product's name narrows to its tools when they hold the rest ("service health"), and
+            // is a word like any other when they don't ("search logs", not roll search's).
+            ("search logs for an error", "apps_logs"),
+            ("service health", "apps_get_environment"),
+            ("is my app healthy", "apps_get_environment"),
         ]
         .iter()
         .filter_map(|(q, want)| {
@@ -686,5 +763,57 @@ mod finds {
         let unknown = read(&narrow, "ship_a_servic", json!({ "project": "prj_a" }));
         assert_eq!(refused["isError"], true);
         assert_eq!(refused["content"][0]["text"].as_str().unwrap().replace("ship_a_service", "x"), unknown["content"][0]["text"].as_str().unwrap().replace("ship_a_servic", "x"));
+    }
+
+    /// A tool that starts work names the wait that follows it to its end (`then`), in its
+    /// description and in every match, and `roll_find_tools` answers that wait right after it. The
+    /// links are read from the waits, never listed by hand: every wait follows something, and
+    /// every apps route that answers 202 with what a wait reads (docs/apps/http-api.md) is followed
+    /// by that wait.
+    #[test]
+    fn what_starts_work_names_its_wait() {
+        use serde_json::{Value, json};
+        let all: Vec<Value> = crate::tools::all().iter().map(crate::tools::Tool::definition).collect();
+        let waits: Vec<&str> = crate::tools::all().iter().filter(|t| t.until.is_some()).map(|t| t.name).collect();
+        let then = |t: &Value| t["_meta"]["roll/then"].as_str().map(str::to_string);
+        for t in &all {
+            if let Some(w) = then(t) {
+                assert!(waits.contains(&w.as_str()), "{}: {w} isn't a wait", t["name"]);
+                assert!(t["description"].as_str().unwrap().contains(&w), "{}'s description names {w}", t["name"]);
+            }
+        }
+        for w in &waits {
+            assert!(all.iter().any(|t| then(t).as_deref() == Some(*w)), "{w} follows nothing: name the tools its id comes from in its arguments");
+        }
+        // The contract's 202 answers, by what each wait's route reads.
+        let norm = |r: &str| r.split('?').next().unwrap().split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/");
+        let rows: Vec<(String, &str)> = include_str!("../../../docs/apps/http-api.md").lines().filter_map(|l| l.strip_prefix("| `")).filter_map(|l| l.split_once('`')).map(|(route, rest)| (norm(route), rest)).collect();
+        let reads = |route: &str| rows.iter().find(|(r, _)| r == route).and_then(|(_, rest)| rest.strip_prefix(" | | `")).and_then(|r| r.split_once('`')).map(|(ty, _)| ty);
+        let route_of = |t: &Value| norm(t["_meta"]["roll/route"].as_str().unwrap());
+        let mut checked = 0;
+        for (route, rest) in &rows {
+            let Some(ty) = rest.split_once("202 `").and_then(|(_, r)| r.split_once('`')).map(|(ty, _)| ty) else { continue };
+            let Some(wait) = all.iter().filter(|t| waits.contains(&t["name"].as_str().unwrap())).find(|w| reads(&route_of(w)) == Some(ty)) else { continue };
+            let Some(starter) = all.iter().find(|t| route_of(t) == *route) else { continue };
+            assert_eq!(then(starter).as_deref(), wait["name"].as_str(), "{} answers 202 {ty}", starter["name"]);
+            checked += 1;
+        }
+        assert!(checked >= 7, "the contract's 202 rows went unread ({checked})");
+        // Found together: the deploy, then its wait.
+        let r = super::find(&all, true, &json!({ "query": "deploy my app", "limit": 3 }));
+        let tools = r["structuredContent"]["tools"].as_array().unwrap();
+        assert_eq!((&tools[0]["name"], &tools[0]["then"], &tools[1]["name"]), (&json!("apps_deploy"), &json!("apps_wait_deploy"), &json!("apps_wait_deploy")), "{r}");
+    }
+
+    /// No tool is both read-only and destructive (MCP's hints: a client reads one as safe to run
+    /// without asking), search mode's own included; a question an admin asks changes nothing.
+    #[test]
+    fn no_tool_is_read_only_and_destructive() {
+        let all: Vec<serde_json::Value> = crate::tools::all().iter().map(crate::tools::Tool::definition).collect();
+        let shown = super::listed(&all);
+        let both: Vec<&str> = all.iter().chain(&shown).filter(|t| t["annotations"]["readOnlyHint"] == true && t["annotations"]["destructiveHint"] == true).map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(both.is_empty(), "read-only and destructive: {both:?}");
+        let ro = |n: &str| all.iter().find(|t| t["name"] == n).unwrap()["annotations"]["readOnlyHint"] == true;
+        assert_eq!((ro("access_simulate"), ro("access_who_can"), ro("access_end")), (true, true, false));
     }
 }

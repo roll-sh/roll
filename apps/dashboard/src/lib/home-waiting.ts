@@ -7,7 +7,7 @@
  * the sidebar show those on every page.
  */
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { OpenAlert } from "./apps-api";
 import type { Attention } from "./home-overview";
 import { needsYou } from "./preview-filter";
@@ -150,4 +150,74 @@ export function useNeedsYou(): ReadonlyMap<string, Waiting> {
     if (ws.status === "ready") void askNeedsYou(ws.projects);
   }, [ws.status, ws.projects]);
   return useSyncExternalStore(subscribe, () => state, () => EMPTY);
+}
+
+// ── what waits on your review ──
+
+/** `GET /v1/code/review-requests`: an open pull request asking you to review its current head. */
+export interface ReviewAsk {
+  repo: string;
+  change: string;
+  number: number;
+  title: string;
+  required: boolean;
+  requested_at: number;
+}
+
+/** Home's pills for what waits on your review (GitHub's review-requested:@me): one each for the
+ *  first two, newest first, then how many more, which goes to the newest of those. */
+export function reviewPills(asks: ReviewAsk[]): Attention[] {
+  const href = (a: ReviewAsk) => `/${a.repo}/changes/${a.number}`;
+  const first = asks.slice(0, 2).map((a) => ({ key: `review:${a.change}`, tone: "accent" as const, text: `Review ${a.repo}#${a.number}: ${a.title}`, href: href(a) }));
+  const rest = asks.slice(2);
+  return rest.length ? [...first, { key: "review:more", tone: "accent", text: `${plural(rest.length, "more pull request waits", "more pull requests wait")} on your review`, href: href(rest[0]) }] : first;
+}
+
+/** What waits on your review, read when Home opens and when its tab comes back. Nothing while it
+ *  loads, for someone roll code doesn't know, or when the call fails. */
+export function useReviewAsks(): ReviewAsk[] {
+  const [asks, setAsks] = useState<ReviewAsk[]>([]);
+  useEffect(() => {
+    let live = true;
+    const read = () => void callQuiet<ReviewAsk[]>("/v1/code/review-requests").then((a) => live && setAsks(a), () => {});
+    read();
+    const back = () => document.visibilityState === "visible" && read();
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      live = false;
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, []);
+  return asks;
+}
+
+// ── invites waiting on you ──
+
+/** `GET /v1/workspace/invites`: the invites to projects waiting for the signed-in person. */
+export interface InviteAsk {
+  id: string;
+  project_name: string;
+  role: string;
+  state: string;
+}
+
+/** Home's pill for each invite still to accept (`pending`): it goes to the invites page, where
+ *  the email's link accepts it (the token is only in the email). */
+export function invitePills(invites: InviteAsk[]): Attention[] {
+  return invites
+    .filter((i) => i.state === "pending")
+    .map((i) => ({ key: `invite:${i.id}`, tone: "accent" as const, text: `You're invited to ${i.project_name} as ${i.role}`, href: "/dashboard/invites" }));
+}
+
+/** The person's invites, read when Home opens; nothing for someone signed out or when it fails. */
+export function useInviteAsks(): InviteAsk[] {
+  const [invites, setInvites] = useState<InviteAsk[]>([]);
+  useEffect(() => {
+    let live = true;
+    void callQuiet<InviteAsk[]>("/v1/workspace/invites").then((l) => live && setInvites(l), () => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return invites;
 }

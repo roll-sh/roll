@@ -1,5 +1,6 @@
 import { Check, ChevronDown, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { shown } from "@/lib/shown";
 import { codeApi, type AiJob, type AiModeSetting, type Change, type ReviewAi } from "@/lib/code-api";
 import {
   activeJob,
@@ -53,7 +54,7 @@ export function useAiJobs(changeId: string | null, onFinished?: () => void) {
   }, [reload]);
   useEffect(() => {
     if (!active) return;
-    const t = setInterval(reload, 3000);
+    const t = setInterval(() => shown() && reload(), 3000);
     return () => clearInterval(t);
   }, [active, reload]);
 

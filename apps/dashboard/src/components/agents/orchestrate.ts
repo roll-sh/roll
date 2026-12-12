@@ -6,6 +6,7 @@
  * follow the same rules as the launcher (`new-thread.ts`).
  */
 
+import { roleMachine } from "@/lib/machine-roles";
 import { useCallback, useMemo } from "react";
 import type { ModelOptions, ThreadDefaults } from "@/lib/agents-api";
 import { CommandError, commandId, reachable } from "@/lib/agents-api";
@@ -55,8 +56,11 @@ export function useGoalTargets(): { target: Target | undefined; targets: Target[
     const { projects, machines } = placedProjects(data);
     const threads = [...data.threads.values()].map((r) => r.value);
     const targets = projects.filter(usableIn(machines)).map((project) => ({ project, machine: machines.get(project.machine)! }));
+    // The Development machine's projects first, when it has one that can take a goal (docs/code/agents.md, "Roles").
+    const dev = roleMachine(data, "development");
+    const onDev = dev ? targets.filter((t) => t.machine.id === dev.id) : [];
     const first = defaultProject(
-      targets.map((t) => t.project),
+      (onDev.length ? onDev : targets).map((t) => t.project),
       threads,
       undefined,
       lastProject(),

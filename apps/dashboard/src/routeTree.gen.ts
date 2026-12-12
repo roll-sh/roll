@@ -21,6 +21,7 @@ import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-l
 import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/client-errors'
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
+import { Route as DashboardInboxRouteImport } from './routes/dashboard/inbox'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
 import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
@@ -34,6 +35,7 @@ import { Route as ShareIdRouteImport } from './routes/share/$id'
 import { Route as V2IndexRouteImport } from './routes/v2/index'
 import { Route as V2SplatRouteImport } from './routes/v2/$'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
+import { Route as OwnerRepoBranchesRouteImport } from './routes/$owner/$repo/branches'
 import { Route as OwnerRepoGitReceivePackRouteImport } from './routes/$owner/$repo/git-receive-pack'
 import { Route as OwnerRepoGitUploadPackRouteImport } from './routes/$owner/$repo/git-upload-pack'
 import { Route as OwnerRepoQueueRouteImport } from './routes/$owner/$repo/queue'
@@ -168,6 +170,11 @@ const DashboardDeployRoute = DashboardDeployRouteImport.update({
   path: '/dashboard/deploy',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardInboxRoute = DashboardInboxRouteImport.update({
+  id: '/dashboard/inbox',
+  path: '/dashboard/inbox',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardInvitesRoute = DashboardInvitesRouteImport.update({
   id: '/dashboard/invites',
   path: '/dashboard/invites',
@@ -231,6 +238,11 @@ const V2SplatRoute = V2SplatRouteImport.update({
 const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoBranchesRoute = OwnerRepoBranchesRouteImport.update({
+  id: '/branches',
+  path: '/branches',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoGitReceivePackRoute = OwnerRepoGitReceivePackRouteImport.update({
@@ -628,6 +640,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
@@ -642,6 +655,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
+  '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -727,6 +741,7 @@ export interface FileRoutesByTo {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
@@ -741,6 +756,7 @@ export interface FileRoutesByTo {
   '/dashboard': typeof DashboardIndexRoute
   '/products': typeof ProductsIndexRoute
   '/v2': typeof V2IndexRoute
+  '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -828,6 +844,7 @@ export interface FileRoutesById {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
@@ -842,6 +859,7 @@ export interface FileRoutesById {
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
+  '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -930,6 +948,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
     | '/dashboard/streams'
@@ -944,6 +963,7 @@ export interface FileRouteTypes {
     | '/dashboard/'
     | '/products/'
     | '/v2/'
+    | '/$owner/$repo/branches'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -1029,6 +1049,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
     | '/dashboard/streams'
@@ -1043,6 +1064,7 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/products'
     | '/v2'
+    | '/$owner/$repo/branches'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -1129,6 +1151,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
     | '/dashboard/streams'
@@ -1143,6 +1166,7 @@ export interface FileRouteTypes {
     | '/dashboard/'
     | '/products/'
     | '/v2/'
+    | '/$owner/$repo/branches'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -1230,6 +1254,7 @@ export interface RootRouteChildren {
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
+  DashboardInboxRoute: typeof DashboardInboxRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
   DashboardPeopleRoute: typeof DashboardPeopleRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
@@ -1384,6 +1409,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardDeployRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/inbox': {
+      id: '/dashboard/inbox'
+      path: '/dashboard/inbox'
+      fullPath: '/dashboard/inbox'
+      preLoaderRoute: typeof DashboardInboxRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/invites': {
       id: '/dashboard/invites'
       path: '/dashboard/invites'
@@ -1473,6 +1505,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/$owner/$repo/'
       preLoaderRoute: typeof OwnerRepoIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/branches': {
+      id: '/$owner/$repo/branches'
+      path: '/branches'
+      fullPath: '/$owner/$repo/branches'
+      preLoaderRoute: typeof OwnerRepoBranchesRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/git-receive-pack': {
@@ -1990,6 +2029,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface OwnerRepoRouteRouteChildren {
+  OwnerRepoBranchesRoute: typeof OwnerRepoBranchesRoute
   OwnerRepoGitReceivePackRoute: typeof OwnerRepoGitReceivePackRoute
   OwnerRepoGitUploadPackRoute: typeof OwnerRepoGitUploadPackRoute
   OwnerRepoQueueRoute: typeof OwnerRepoQueueRoute
@@ -2011,6 +2051,7 @@ interface OwnerRepoRouteRouteChildren {
 }
 
 const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
+  OwnerRepoBranchesRoute: OwnerRepoBranchesRoute,
   OwnerRepoGitReceivePackRoute: OwnerRepoGitReceivePackRoute,
   OwnerRepoGitUploadPackRoute: OwnerRepoGitUploadPackRoute,
   OwnerRepoQueueRoute: OwnerRepoQueueRoute,
@@ -2063,6 +2104,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
+  DashboardInboxRoute: DashboardInboxRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,
   DashboardPeopleRoute: DashboardPeopleRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,

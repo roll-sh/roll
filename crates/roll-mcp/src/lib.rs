@@ -1513,7 +1513,7 @@ async fn complete(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, String> {
             if let Some(o) = ctx.upstream_items(ItemKind::Prompt).find(|o| o.name == prompt) {
                 let path = format!("/v1/mcp/upstreams/{}/prompts/{}/complete", segment(&o.upstream), segment(&o.item));
                 let body = json!({ "argument": { "name": arg, "value": typed }, "context": { "arguments": params["context"]["arguments"] } });
-                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true, false).await else { return empty };
+                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true, o).await else { return empty };
                 let (values, more) = gateway::completion_values(&envelope, ctx.lockdown);
                 return Ok(json!({ "completion": { "values": values, "hasMore": more } }));
             }
@@ -2139,8 +2139,9 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// The flow guard's marks a call's answer sets on its grant (docs/mcp.md, "Flow guard"): text
 /// from outside roll (customer data, an outside record, a field anyone can write, anything an
 /// upstream answered, the last three unless lockdown keeps them from the model) and data that isn't public (a product's data, a
-/// revealed value, a read of an upstream that roll signs in to). A person's session is a person,
-/// and the operator holds no grant: neither is marked. Refusals mark nothing.
+/// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
+/// as), with where it came from (roll, or the upstream). A person's session is a person, and the
+/// operator holds no grant: neither is marked. Refusals mark nothing.
 async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
@@ -2157,7 +2158,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
             });
     let private = match from {
         AnswerFrom::Roll(t) => t.private(),
-        AnswerFrom::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
+        AnswerFrom::Upstream(o) => o.private,
         AnswerFrom::Fronted => tools::reads_data(name),
     };
     // An upstream's answer the gateway found sensitive data in is private data, whoever may call
@@ -2174,10 +2175,14 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
     }
+    let source = match from {
+        AnswerFrom::Upstream(o) => roll_access::flow::Mark::Private(&o.upstream),
+        _ => roll_access::flow::Mark::Private(roll_access::flow::ROLL),
+    };
     if let Some(what) = sensitive {
-        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
+        access.mark(&g.id, source, &what).await;
     } else if private {
-        access.mark(&g.id, roll_access::flow::Mark::Private, name).await;
+        access.mark(&g.id, source, name).await;
     }
 }
 
@@ -2564,7 +2569,7 @@ async fn get_upstream_prompt(ctx: &Arc<Ctx>, o: &gateway::OfferedItem, args: &Va
         return Err(json!({ "code": -32602, "message": format!("not sent: {} holds what looks like {}. A credential sent to another server leaks: keep it in roll secrets.", found.at, found.kind) }));
     }
     let path = format!("/v1/mcp/upstreams/{}/prompts/{}/get", segment(&o.upstream), segment(&o.item));
-    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false, false).await?;
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false, o).await?;
     Ok(gateway::prompt_result(envelope, &o.server, ctx.lockdown))
 }
 
@@ -2576,7 +2581,7 @@ async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Valu
     let (server, item, own) = gateway::upstream_uri(uri).ok_or_else(not_found)?;
     let o = ctx.upstream_items(ItemKind::Resource).find(|o| o.server == server && o.item == item).cloned().ok_or_else(not_found)?;
     let path = format!("/v1/mcp/upstreams/{}/resources/{}/read", segment(&o.upstream), segment(&o.item));
-    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false, o.private).await?;
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false, &o).await?;
     Ok(gateway::resource_result(envelope, uri, ctx.lockdown))
 }
 
@@ -2584,9 +2589,8 @@ async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Valu
 /// through the gated router as the caller (the gate decides it and writes its audit row, as for a
 /// call; the operator's is written here), audited as `label`. The route's envelope, or the
 /// JSON-RPC error that says why not (what the upstream said in it withheld under lockdown).
-/// What it answers marks the grant for the flow guard (`mark_upstream_read`); `private`: roll signs
-/// in to the upstream, and what's read is a resource.
-async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool, private: bool) -> Result<Value, Value> {
+/// What it answers marks the grant for the flow guard (`mark_upstream_read`) as `o`'s.
+async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool, o: &gateway::OfferedItem) -> Result<Value, Value> {
     let started = std::time::Instant::now();
     let fail = |e: String| json!({ "code": -32603, "message": e });
     let mut req = Request::builder().method("POST").uri(&path).header(header::CONTENT_TYPE, "application/json");
@@ -2622,14 +2626,14 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     // Sensitive data in what it read is private data, whoever may read the upstream (docs/mcp.md,
     // "Sensitive data in the gateway"). roll's count, taken out before the result is built.
     let sensitive = envelope.as_object_mut().and_then(|e| e.remove("sensitive"));
-    mark_upstream_read(ctx, label, private, sensitive.as_ref()).await;
+    mark_upstream_read(ctx, label, o, sensitive.as_ref()).await;
     Ok(envelope)
 }
 
 /// The flow guard's marks an upstream's prompt, resource or completion sets (docs/mcp.md, "Flow
-/// guard"): its words are from outside roll (unless lockdown withholds them), and a resource read
-/// from an upstream roll signs in to isn't public.
-async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool, sensitive: Option<&Value>) {
+/// guard"): its words are from outside roll (unless lockdown withholds them), and what an upstream
+/// roll signs in to answers isn't public, with the upstream as its source.
+async fn mark_upstream_read(ctx: &Ctx, label: &str, o: &gateway::OfferedItem, sensitive: Option<&Value>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session {
         return;
@@ -2637,10 +2641,11 @@ async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool, sensitive: Op
     if !ctx.lockdown {
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &format!("{label}, an upstream MCP server's answer")).await;
     }
+    let from = roll_access::flow::Mark::Private(&o.upstream);
     if let Some(what) = sensitive_read(label, sensitive) {
-        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
-    } else if private {
-        access.mark(&g.id, roll_access::flow::Mark::Private, label).await;
+        access.mark(&g.id, from, &what).await;
+    } else if o.private {
+        access.mark(&g.id, from, label).await;
     }
 }
 

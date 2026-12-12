@@ -48,14 +48,17 @@ export function saveText(name: string, text: string, type = "text/plain") {
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[]) {
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
   const seq = useRef(0);
-  const reload = useCallback(() => {
+  const read = useCallback((quiet: boolean) => {
     const n = ++seq.current;
-    setState((s) => ({ ...s, loading: true }));
+    if (!quiet) setState((s) => ({ ...s, loading: true }));
     load().then(
       (data) => n === seq.current && setState({ data, error: null, loading: false }),
       (e) => n === seq.current && setState((s) => ({ data: s.data, error: errorText(e), loading: false })),
     );
   }, deps);
+  const reload = useCallback(() => read(false), [read]);
+  /** Read it again behind what's shown (no loading state): a refresh nobody asked for. */
+  const refresh = useCallback(() => read(true), [read]);
   useEffect(() => {
     reload();
     return () => {
@@ -63,7 +66,7 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[]) {
     };
   }, [reload]);
   const set = (data: T) => setState({ data, error: null, loading: false });
-  return { ...state, reload, set };
+  return { ...state, reload, refresh, set };
 }
 
 /** How many rows a long list mounts at first, and adds each time its end nears the view. */

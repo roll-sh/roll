@@ -903,7 +903,9 @@ impl Code {
             source: origin.source,
             external_id: origin.external_id,
         })?;
-        self.db.insert_comment(&new_id("cm"), &id, &r.id, author, &t.body, origin.source, None, origin.outside)?;
+        let mentioned = crate::inbox::mentioned(self, r, &t.body)?;
+        let notify = (origin.source == "roll").then_some(mentioned.as_slice());
+        self.db.insert_comment(&new_id("cm"), &id, &r.id, author, &t.body, origin.source, None, origin.outside, notify)?;
         self.db.thread(&id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))
     }
 
@@ -941,7 +943,9 @@ impl Code {
             return Err(Error::Invalid(format!("a comment is longer than {} KiB", MAX_BODY >> 10)));
         }
         let cid = new_id("cm");
-        self.db.insert_comment(&cid, &th.id, &r.id, author, body, origin.source, origin.external_id, origin.outside)?;
+        let mentioned = crate::inbox::mentioned(self, r, body)?;
+        let notify = (origin.source == "roll").then_some(mentioned.as_slice());
+        self.db.insert_comment(&cid, &th.id, &r.id, author, body, origin.source, origin.external_id, origin.outside, notify)?;
         let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
         self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
         if let Some(cm) = th.comments.iter().find(|x| x.id == cid) {
@@ -1074,6 +1078,40 @@ impl Code {
         self.db.finish_review_requests(&c.id, reviewer, None)?;
         self.emit_change(&self.change_or_404(&c.id)?);
         Ok(())
+    }
+
+    /// What waits on the caller's review (GitHub's `review-requested:@me`): the open changes that
+    /// ask a person (an agent token: its agent) for a review of their current head, newest request
+    /// first, 100 at most, only in repos the caller still reads. Anyone else waits on nothing.
+    pub fn review_requests_for(&self, caller: &Caller) -> Result<Vec<Value>> {
+        let (kind, name) = match caller {
+            Caller::Owner { name, .. } => match caller.agent() {
+                Some(agent) => (ReviewerKind::Agent, agent.to_string()),
+                None => (ReviewerKind::User, name.clone()),
+            },
+            _ => return Ok(vec![]),
+        };
+        let rows = self.db.sql().query(
+            "SELECT rr.change_id, rr.required, rr.requested_at FROM review_requests rr JOIN changes c ON c.id = rr.change_id \
+             WHERE rr.reviewer_kind = ? AND rr.reviewer_name = ? AND rr.reviewer_app = '' AND rr.done_at IS NULL \
+             AND rr.head = c.head AND c.state IN ('open', 'queued', 'conflict') ORDER BY rr.requested_at DESC LIMIT 100",
+            [kind.as_str(), name.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)?)),
+        )?;
+        let mut out = Vec::new();
+        for (id, required, requested_at) in rows {
+            // A repo the caller no longer reads keeps its request, unseen.
+            let Ok((r, c)) = self.readable_change(caller, &id) else { continue };
+            out.push(json!({
+                "repo": r.full_name(),
+                "change": c.id,
+                "number": c.number,
+                "title": c.title,
+                "required": required,
+                "requested_at": requested_at,
+            }));
+        }
+        Ok(out)
     }
 
     pub fn review_requests_view(&self, c: &Change) -> Result<Vec<Value>> {

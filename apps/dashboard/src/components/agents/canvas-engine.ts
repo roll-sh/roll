@@ -38,9 +38,9 @@ export interface SceneEdge {
 }
 
 /**
- * A machine's connection to a way it reaches models (`lib/agents-access.ts`): a curve from the
- * machine's port to the access card, in the accent at low opacity (`uses`), dashed while it's on
- * its way or going (`pending`, `leaving`), in red when it failed; a host's is a dotted grey line.
+ * A machine's connection to a way it reaches models (`lib/agents-access.ts`): a hairline curve
+ * from the machine's port to the access card (`uses`), the accent and dashed only while it's on
+ * its way or going (`pending`, `leaving`), red and dashed when it failed; a host's is dotted.
  */
 export interface SceneLink {
   key: string;
@@ -897,7 +897,7 @@ export class CanvasEngine {
     const phase = (t / PULSE_S) % 1;
 
     // Connections to model access: a curve from the machine's port into the access card, under
-    // everything else, calm (the accent at about a third; firmer under the pointer).
+    // everything else, calm: a hairline in the edges' colour; the accent only while it's busy.
     for (const l of this.links) {
       const a = this.cur.get(l.from);
       const b = this.cur.get(l.to);
@@ -914,11 +914,16 @@ export class CanvasEngine {
         ctx.lineWidth = 1.25;
         ctx.setLineDash([1.5, 4]);
       } else {
-        const color = l.state === "failed" ? this.danger : this.accent;
-        const alpha = l.state === "leaving" ? 0.2 : hot ? 0.85 : l.state === "on" ? 0.38 : 0.6;
-        ctx.strokeStyle = rgba(color, alpha);
-        ctx.lineWidth = hot ? 2 : 1.5;
-        ctx.setLineDash(l.state === "on" ? [] : [4, 4]);
+        if (l.state === "on") {
+          ctx.strokeStyle = hot ? rgba(this.ink, 0.8) : rgba(this.line, 1);
+          ctx.lineWidth = hot ? 1.5 : 1.25;
+          ctx.setLineDash([]);
+        } else {
+          const color = l.state === "failed" ? this.danger : this.accent;
+          ctx.strokeStyle = rgba(color, l.state === "leaving" ? 0.25 : hot ? 0.85 : 0.6);
+          ctx.lineWidth = hot ? 1.5 : 1.25;
+          ctx.setLineDash([4, 4]);
+        }
       }
       ctx.beginPath();
       ctx.moveTo(c[0].x, c[0].y);
