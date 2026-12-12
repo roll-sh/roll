@@ -3094,7 +3094,7 @@ mod projection_tests {
                     let mut all = Vec::new();
                     orders(len, n, &mut Vec::new(), &mut all);
                     for moves in all {
-                        let values: Vec<Value> = (0..len).map(|i| Value::text(&format!("c{i}"))).collect();
+                        let values: Vec<Value> = (0..len).map(|i| Value::text(format!("c{i}").as_str())).collect();
                         let exprs: Vec<_> = moves.iter().map(|&i| col(i as usize)).collect();
                         let want: Vec<_> = moves.iter().map(|&i| values[i as usize].clone()).collect();
                         let (ptr, cap) = (values.as_ptr(), values.capacity());
