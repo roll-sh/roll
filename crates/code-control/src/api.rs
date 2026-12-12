@@ -242,11 +242,18 @@ pub fn router(code: Arc<Code>) -> Router {
         }
         crate::profile::GIT_PERSON.scope(person, next.run(req)).await
     }));
-    let mut all = api.merge(git);
-    // In a cluster every repo-scoped request runs on the repo's owner (crate::cluster).
-    if code.cluster().is_some() {
-        all = all.layer(axum::middleware::from_fn_with_state(code.clone(), crate::cluster::route));
-    }
+    // Include cluster routing in the read worker: even looking up a repo's
+    // owner can wait synchronously for a database connection. Pushes keep
+    // their existing caller context and streaming unpacker.
+    let routed = |router: Router| {
+        if code.cluster().is_some() {
+            router.layer(axum::middleware::from_fn_with_state(code.clone(), crate::cluster::route))
+        } else {
+            router
+        }
+    };
+    let git = routed(git).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
+    let all = routed(api).merge(git);
     // The agents relay calls the rest of the API on a caller's behalf, like MCP tools. It's a
     // request extension on the outer router, so `all` itself never holds it (no cycle).
     let calls = crate::agents::ApiRouter(all.clone(), code.relay_api.clone());

@@ -1445,8 +1445,8 @@ code, and a plain git remote through `code_forge::git`.
 | clone (empty and full), push, fetch, branch create and delete, tags (lightweight, annotated, include-tag) | `code-git/tests/git_cli.rs::clone_push_fetch_branch_delete`, `code-control/tests/git_more.rs::tags_branches_and_merge_commits` |
 | protocol v0 clone and push | `git_cli.rs::protocol_v0_clone_and_push` |
 | v2: capability advertisement, `ls-refs` (`ref-prefix`, `symrefs`, `peel`, `unborn`), fetch acknowledgments | `code-git/tests/http.rs::advertisements`, `http.rs::ls_refs_arguments`, `http.rs::gzip_bodies_and_protocol_errors` |
-| a clone streams progress before planning finishes | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
-| shared clone packs with bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
+| two clones blocked in synchronous planning stream progress while health checks succeed and an excess fetch gets a retryable 503 | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
+| a full clone reuses the verified shared pack byte for byte, bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
 | shallow (depth, deepen, unshallow) and partial clones (`blob:none`, `tree:0`), through the generic walk and through changesets | `git_cli.rs::shallow_and_partial_clones`, `git_more.rs::shallow_partial_and_incremental_fetches` |
 | gzip request bodies, gzip bombs, request size limits | `http.rs::gzip_bodies_and_protocol_errors`, `http.rs::request_limits` |
 | ERR packets: deepen-since, unsupported filter, bad oid, unknown argument, unknown command, garbage | `http.rs::gzip_bodies_and_protocol_errors` |

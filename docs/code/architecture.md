@@ -743,13 +743,24 @@ Upload-pack starts the pack section before planning when the protocol permits. P
 clients that negotiate `sideband-all` can also receive progress before shallow boundaries.
 An idle sideband sends a keepalive every ten seconds. A disconnect drops the producer.
 
+Git reads run on blocking threads, including routing, synchronous SQL, planning,
+prefetch and compression. The HTTP runtime can still serve health checks. Each
+node admits eight negotiations and two pack producers across its routers. A
+full pool answers 503 with Retry-After before a transfer starts. The producer
+combines small storage reads into sideband frames of up to 65,515 data bytes.
+The eight-frame channel bounds read-ahead and stops a slow client from buffering
+the pack in memory.
+
 For a fresh clone, code-store reads the derived commit graph in pages and walks the requested
 tips, then reads unique trees in batches. A depth-one clone skips the graph scan. Lazy blob
 requests check membership in batches and read each blob only when writing the pack. A 32 MiB
 LRU caches object lists by repo id, wants, depth and filter. Incremental fetches still walk
 from wants to haves.
 
-The owner builds disposable clone packs on ref movement, takeover or clone demand.
+The owner schedules disposable clone packs on ref movement, takeover or a clone
+that misses the shared pack. A successful read schedules no work. The builder
+waits to start until transfers are idle, runs off the HTTP runtime and limits
+Git to one thread so a new clone has CPU time on a two-core node.
 A single builder per node coalesces updates for five seconds and refreshes a moving repo
 at most every 15 minutes. It seeds a private bare object database from the previous pack
 and streams missing objects through Git's index-pack. The first build needs temporary
@@ -758,19 +769,23 @@ templates or hooks. The roll code image includes Git. Without Git or enough spac
 live path still works.
 
 The full pack covers the default branch and other advertised branches (default alone
-above 4,096 tips). Git pack-objects uses path hints, a ten-object window, two threads,
+above 4,096 tips). Git pack-objects uses path hints, a ten-object window,
 32 MiB windows and up to 50 levels of REF_DELTA. A separate depth-one snapshot has
 independent entries for lazy checkout and shallow clones. Git verifies both packs
 before publication. Each index records the object id, end offset and earlier base
 position. Immutable generation keys live under `code/<repo>/clone/v1/`. The owner
-conditionally swaps one pointer and sweeps old files on publication after a grace period.
+conditionally swaps one pointer, keeps the preceding generation for readers in
+flight and sweeps older files on publication after a grace period.
 The builder handles 128 to one million objects, up to 100 MiB each. It reserves
 512 MiB plus 192 bytes per object from the git memory budget. A smaller request
 limit can prevent a build. Readers still use a pack another owner prepared.
 
 After authorization and planning, a node selects only wanted entries whose whole
-base chain was also selected. It reads one range from object storage, skips gaps,
-appends new objects and recomputes the count and checksum. Commits and trees come
+base chain was also selected. Large reads use 8 MiB ranges with one range ahead.
+Each GET finishes independently of the client's speed. This reserves 24 MiB
+for two ranges and scratch. Small packs and requests without that much spare
+budget stream one GET. Both paths skip gaps, append new objects and recompute
+the count and checksum. Commits and trees come
 first to keep blobless reads short. A missing pack falls back to live reads, with one
 SQL query per page, 32 concurrent blob reads and one prefetched batch when memory permits.
 
