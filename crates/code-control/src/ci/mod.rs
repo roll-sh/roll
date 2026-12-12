@@ -273,9 +273,9 @@ impl Code {
     /// Post-merge runs check the branch's head and coalesce, so a landing can have no run of its
     /// own: a batch's member under its tip, or a landing a newer one replaced while a run was
     /// going (or while roll retried a check it couldn't run). Such a landing is decided by the heads
-    /// checked after it that contain it, among the newest [`COVERING_RUNS`] records: covered by the
-    /// first that passed (that head is what deploys), held while they failed, pending until one is
-    /// decided.
+    /// checked after it that contain it, among the newest [`COVERING_RUNS`] records, each judged by
+    /// all of its own records: covered by the first that passed (that head is what deploys), held
+    /// while they failed, pending until one is decided.
     pub async fn landed_ci(&self, r: &RepoRow, rev: &str) -> crate::Result<Landed> {
         if self.runner.read().is_none() || self.settings(r).await.declared_checks.is_empty() {
             return Ok(Landed::None);
@@ -309,7 +309,9 @@ impl Code {
             if id == cs {
                 continue;
             }
-            let of: Vec<RunRow> = rows.iter().filter(|row| row.changeset == head).cloned().collect();
+            // Judged by its own records, never the window's slice of them: the oldest head in
+            // the window can have some of its checks past its edge.
+            let of = self.db.ci_runs(&r.id, &RunFilter { changeset: Some(head.to_string()), ..main() })?;
             match main_verdict(&of) {
                 Landed::Passed => return Ok(Landed::Covered(self.store.derive_git(&r.id, &id)?.0.hex())),
                 Landed::Failed(check) => {

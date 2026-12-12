@@ -33,6 +33,8 @@ struct FakeCode {
     statuses: Mutex<Vec<(String, String, String)>>,
     /// What a commit's checks say (CI).
     ci: Mutex<Option<apps_control::integrations::Ci>>,
+    /// What outside CI's commit statuses alone say (a landing off the default branch).
+    outside: Mutex<Option<apps_control::integrations::Ci>>,
     /// `acme/site`'s gitlinks: a path and the commit it pins.
     links: Mutex<BTreeMap<String, String>>,
     /// Its other repos: whether each is public, and its files.
@@ -46,6 +48,10 @@ type OtherRepo = (bool, BTreeMap<String, String>);
 
 impl FakeCode {
     fn push(&self, sha: &str, message: &str, files: &[(&str, &str)]) {
+        self.push_on("main", sha, message, files);
+    }
+
+    fn push_on(&self, branch: &str, sha: &str, message: &str, files: &[(&str, &str)]) {
         self.pushed.lock().insert(sha.to_string(), files.iter().map(|(k, _)| k.to_string()).collect());
         for (k, v) in files {
             self.files.lock().insert(k.to_string(), v.to_string());
@@ -53,7 +59,7 @@ impl FakeCode {
         *self.head.lock() = (sha.to_string(), message.to_string());
         let mut l = self.landings.lock();
         let seq = l.len() as i64 + 1;
-        l.push(Landing { seq, repo: "acme/site".into(), branch: "main".into(), revision: Revision { sha: sha.into(), message: message.into() }, author: Some("Ada Lovelace".into()) });
+        l.push(Landing { seq, repo: "acme/site".into(), branch: branch.into(), revision: Revision { sha: sha.into(), message: message.into() }, author: Some("Ada Lovelace".into()) });
     }
 }
 
@@ -133,6 +139,9 @@ impl Sources for FakeCode {
     }
     async fn ci(&self, _repo: &str, _sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
         Ok(self.ci.lock().clone().unwrap_or(apps_control::integrations::Ci::None))
+    }
+    async fn statuses(&self, _repo: &str, _sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
+        Ok(self.outside.lock().clone().unwrap_or(apps_control::integrations::Ci::None))
     }
     async fn touches(&self, _repo: &str, _from: &str, to: &str, patterns: &[String]) -> anyhow::Result<bool> {
         let changed = self.pushed.lock().get(to).cloned().unwrap_or_default();
@@ -3604,6 +3613,20 @@ async fn deploys_report_on_their_commit_and_can_wait_for_ci() {
     let (_, log) = (0, get_until(&w.api, &format!("{base}/logs"), |l| l.to_string().contains("its check ci/test failed")).await);
     assert!(log.to_string().contains("d2d2d2d2d2d2"));
     assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["revision"], "c1c1c1c1c1c1");
+    // An environment on another branch: roll CI's post-merge run checks only main's landings, so
+    // outside CI's statuses alone decide a landing there (roll CI's verdict, pending, never comes).
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    let (_, env) = call(&w.api, "PUT", &staging, Some(json!({"branch": "staging", "wait_for_ci": true}))).await;
+    assert_eq!((&env["branch"], &env["wait_for_ci"]), (&json!("staging"), &json!(true)), "{env}");
+    *w.code.ci.lock() = Some(Ci::Pending);
+    *w.code.outside.lock() = Some(Ci::Pending);
+    w.code.push_on("staging", "e3e3e3e3e3e3", "on staging", &[("server.js", "v4")]);
+    get_until(&w.api, &staging, |e| e["waiting_for_ci"] == "e3e3e3e3e3e3").await;
+    *w.code.outside.lock() = Some(Ci::Passed);
+    let env = get_until(&w.api, &staging, |e| e["waiting_for_ci"].is_null() && e["active"]["revision"] == "e3e3e3e3e3e3").await;
+    assert_eq!(env["active"]["revision"], "e3e3e3e3e3e3");
+    let (_, log) = call(&w.api, "GET", &format!("{staging}/logs"), None).await;
+    assert!(log.to_string().contains("roll CI checks only main's landings"), "{log}");
 }
 
 /// A volume is backed up to object storage and restored from it, the environment asleep

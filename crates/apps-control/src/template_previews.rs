@@ -66,9 +66,18 @@ impl Apps {
     /// The one refusal of anything that would start or fill a template preview where this node
     /// makes none (a promote, a redeploy, a rollback, a restart, a wake, a restore): it would run a
     /// database without its passwords. A deploy is answered `inactive` instead (`Apps::deploy_as`).
+    /// Fails closed: a read that fails refuses (only a service or environment that isn't there
+    /// passes, for the caller's own 404).
     pub(crate) async fn refuse_template_preview_off(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        if self.cfg.template_previews > 0 {
+            return Ok(());
+        }
         let (sid, e) = (service.to_string(), env.to_string());
-        let Ok((svc, row)) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await else { return Ok(()) };
+        let (svc, row) = match self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await {
+            Ok(both) => both,
+            Err(Error::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         match self.template_preview_off(&svc, &row) {
             true => Err(Error::Conflict(format!("{env} of {} is a preview's database, and this node makes none (ROLL_APPS_TEMPLATE_PREVIEWS=0): nothing of it runs", svc.name))),
             false => Ok(()),
@@ -87,8 +96,11 @@ impl Apps {
 
     /// The lock a restore into `env` of `service` holds from recording its seed to its check after
     /// the write, and a trust drop takes before deleting the environment: one waits for the other.
-    pub(crate) fn seed_lock(&self, service: &str, env: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.seed_locks.lock().entry(format!("{service}/{env}")).or_default().clone()
+    /// Held until the guard drops; the map forgets it then unless another is waiting.
+    pub(crate) async fn seed_lock(&self, service: &str, env: &str) -> SeedHeld<'_> {
+        let key = format!("{service}/{env}");
+        let lock = self.seed_locks.lock().entry(key.clone()).or_default().clone();
+        SeedHeld { apps: self, key, held: Some(lock.lock_owned().await) }
     }
 
     /// A seeded preview environment deleted (its trust dropped), after any restore into it ends.
@@ -99,8 +111,7 @@ impl Apps {
     /// A template's preview environment deleted (instances, then the volume: the delete's own
     /// order), after any restore into it ends.
     async fn drop_preview_env(self: &Arc<Self>, service: &str, env: &str, why: &str) -> Result<()> {
-        let lock = self.seed_lock(service, env);
-        let _held = lock.lock().await;
+        let _held = self.seed_lock(service, env).await;
         let audit = Audit::service("environment.removed", service, env, None, json!({ "why": why }));
         // (Boxed: a delete's future inside its callers' would be past the compiler's depth.)
         let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
@@ -270,28 +281,32 @@ impl Apps {
     /// else kept for its owner's pass.
     async fn on_owner(self: &Arc<Self>, work: &'static str, service: &str, env: &str) -> Result<()> {
         if self.owns(service) {
-            self.template_preview_work(work, service, env).await;
+            let _ = self.template_preview_work(work, service, env).await;
             return Ok(());
         }
         let k = format!("{work}{service}/{env}");
         self.db(move |s| s.set_state(&k, "")).await
     }
 
-    async fn template_preview_work(self: &Arc<Self>, work: &'static str, service: &str, env: &str) {
+    /// The work done: false when a delete failed (its key stays, for the next pass to try again).
+    async fn template_preview_work(self: &Arc<Self>, work: &'static str, service: &str, env: &str) -> bool {
         match work {
             KICK => self.kick(service, env),
             SLEEP => self.live(service, env).sleep().await,
             RESET => {
                 if let Err(err) = self.drop_preview_env(service, env, RESET_WHY).await {
-                    tracing::warn!(service, env, error = %err, "apps: a template preview a data reset empties couldn't be deleted");
+                    tracing::warn!(service, env, error = %err, "apps: a template preview a data reset empties couldn't be deleted; tried again");
+                    return false;
                 }
             }
             _ => {
                 if let Err(err) = self.drop_seeded_env(service, env).await {
-                    tracing::warn!(service, env, error = %err, "apps: a seeded preview environment of an untrusted preview couldn't be deleted");
+                    tracing::warn!(service, env, error = %err, "apps: a seeded preview environment of an untrusted preview couldn't be deleted; tried again");
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// A restore into `env` of `service` is about to write its volume: in a preview, kept so it
@@ -338,6 +353,40 @@ impl Apps {
             // roll previews' next try (15 s on) passes once the owner's pass (10 s) deleted it.
             false => Err(Error::Conflict(format!("{env} holds data seeded while it was the repo's own code: it's being deleted on its owner; ask again in a few seconds"))),
         }
+    }
+
+    /// `service` moved to another project: each of its preview environments seeded with another
+    /// environment's data goes. That data was for its old project's preview of that name; the new
+    /// project's is another one, whose trust it was never checked against (a preview's data is
+    /// made again). One that can't go now, or whose owner is another node, is left to the pass
+    /// ([`DROP`], tried until it goes). The names, none of them to be moved onto the new project.
+    pub(crate) async fn drop_moved_seeded(self: &Arc<Self>, service: &str) -> Vec<String> {
+        let sid = service.to_string();
+        let seeded = self
+            .db(move |s| {
+                let mut out = Vec::new();
+                for e in s.environments(&sid)? {
+                    if e.name.starts_with("pv-") && s.get_state(&format!("{SEEDED}{sid}/{}", e.name))?.is_some() {
+                        out.push(e.name);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
+        for env in &seeded {
+            let gone = self.owns(service) && {
+                let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_preview_env(service, env, "seeded for a preview of the project it moved out of"));
+                drop.await.is_ok()
+            };
+            if !gone {
+                let k = format!("{DROP}{service}/{env}");
+                if let Err(err) = self.db(move |s| s.set_state(&k, "")).await {
+                    tracing::warn!(service, env, error = %err, "apps: a moved service's seeded preview environment stays");
+                }
+            }
+        }
+        seeded
     }
 
     /// A preview's data reset ([`Apps::reset_preview_data`]): each template preview `env` of
@@ -426,8 +475,9 @@ impl Apps {
             let Ok(rows) = self.db(move |s| s.states_from(work)).await else { continue };
             for (k, _) in rows {
                 let Some((service, env)) = k.strip_prefix(work).and_then(|r| r.split_once('/')) else { continue };
-                if self.owns(service) {
-                    self.template_preview_work(work, service, env).await;
+                // A delete that failed keeps its key: it fails closed meanwhile (the preview's PUT
+                // answers 409 while its seed is there).
+                if self.owns(service) && self.template_preview_work(work, service, env).await {
                     let k = k.clone();
                     let _ = self.db(move |s| s.take_state(&k)).await;
                 }
@@ -472,6 +522,28 @@ impl Apps {
             }
             // This key only: a newer one (another made of its name since) stays.
             let _ = self.db(move |s| s.take_state_if(&k, &made)).await;
+        }
+    }
+}
+
+/// [`Apps::seed_lock`] held: dropped, the map forgets the lock unless another caller has it
+/// (waiting, or about to: they cloned it under the map's lock, so the count says so).
+pub(crate) struct SeedHeld<'a> {
+    apps: &'a Apps,
+    key: String,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for SeedHeld<'_> {
+    fn drop(&mut self) {
+        let mut map = self.apps.seed_locks.lock();
+        if let Some(held) = self.held.take() {
+            // The map's and this guard's.
+            let alone = Arc::strong_count(held.mutex()) == 2;
+            drop(held);
+            if alone {
+                map.remove(&self.key);
+            }
         }
     }
 }

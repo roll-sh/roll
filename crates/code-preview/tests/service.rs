@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 const TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\n";
 
-/// Plans one check, `test`. A run fails when the tree's `status` file says `fail`, sleeps for the
+/// Plans one check, `test`, plus `lint` (as below) and each `[checks.wide-<n>]` (passing at once)
+/// roll.toml declares. A `test` run fails when the tree's `status` file says `fail`, sleeps for the
 /// milliseconds in `delay`, and records which change it ran for and the tree's `n` (and, in
 /// `untrusted`, the `n` of trees it was told aren't the repo's own).
 #[derive(Default)]
@@ -43,10 +44,12 @@ impl Runner for FakeRunner {
             return Ok(vec![Check { name: "roll.toml".into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary, started_at: None, finished_at: None, decision: None, diagnosis: None }]);
         }
         let queued = |name: &str| Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+        let toml = read(tree, "roll.toml").await;
         let mut plan = vec![queued("test")];
-        if read(tree, "roll.toml").await.contains("[checks.lint]") {
+        if toml.contains("[checks.lint]") {
             plan.push(queued("lint"));
         }
+        plan.extend(toml.lines().filter_map(|l| l.strip_prefix("[checks.wide-")).map(|n| queued(&format!("wide-{}", n.trim_end_matches(']')))));
         Ok(plan)
     }
 
@@ -59,6 +62,9 @@ impl Runner for FakeRunner {
             if !read(tree, "lint-broken").await.is_empty() {
                 anyhow::bail!("couldn't pull lint's image");
             }
+            return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
+        }
+        if check.name.starts_with("wide-") {
             return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
         }
         // The registry says the check's image doesn't exist: the runner reports `Spec` about it.
@@ -339,6 +345,39 @@ async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     }
     assert_eq!(of(&a, skipped.clone()).await, Landed::Covered(covering), "the head that ran the checks is what deploys");
     assert!(!a.main_runs().contains(&"4".to_string()), "decided with no run of its own: {:?}", a.main_runs());
+
+    // A covering head is judged by all of its own records, never by the part of them inside the
+    // newest 200: the head that failed `test` has that record past the window's edge, under a
+    // newer head's 171, and its passing ones inside it. It still holds the landing, and the newer
+    // head, once it passes, is what deploys.
+    let wide = |n: usize| (0..n).fold(TOML.to_string(), |t, i| format!("{t}[checks.wide-{i:03}]\nimage = \"busybox\"\nrun = \"true\"\n"));
+    let planned = *a.runner.plans.lock();
+    a.land(json!({ "delay": { "content": "1500" }, "n": { "content": "6" } })).await;
+    until("the slow run to start", 10, || (*a.runner.plans.lock() > planned).then_some(())).await;
+    a.land(json!({ "delay": { "content": "0" }, "n": { "content": "7" } })).await;
+    let skipped = head(&a);
+    a.land(json!({ "status": { "content": "fail" }, "roll.toml": { "content": wide(50) }, "n": { "content": "8" } })).await;
+    let failed = head(&a);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while of(&a, failed.clone()).await == Landed::Pending {
+        assert!(Instant::now() < deadline, "the failing head's verdict");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(of(&a, failed).await, Landed::Failed("test".into()));
+    assert!(matches!(of(&a, skipped.clone()).await, Landed::Held(_)), "held by the head that failed");
+    a.land(json!({ "status": { "content": "pass" }, "roll.toml": { "content": wide(170) }, "n": { "content": "9" } })).await;
+    let covering = head(&a);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match of(&a, skipped.clone()).await {
+            Landed::Covered(by) => {
+                assert_eq!(by, covering, "the failed head's passing records alone never cover it");
+                break;
+            }
+            other => assert!(Instant::now() < deadline, "the newer head's verdict: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
