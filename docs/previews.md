@@ -3617,7 +3617,8 @@ service's: "Notes on every preview", below).
     change or the next snapshot has it), and a font a page first loads after a snapshot (the
     next snapshot has it). On roll apps' hosts a team visitor's pages are recorded too (link
     access or a roll person's session, never a share link's guest): apps' proxy hands the
-    upload to `Engine::keep_recording` through its feedback port. A recording made before styles were inlined names its stylesheets by
+    upload to `Engine::keep_recording` through its feedback port, and a roll person's session
+    kept without a note to `Engine::keep_apps_session` ("Sessions kept without a note"). A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
   `preview-replay.test.tsx`.
@@ -3644,9 +3645,25 @@ service's: "Notes on every preview", below).
     anyone, so roll can't say who's there), a share link's guest, a public preview's visitor or the
     CI bypass. Never a fork's preview's pages unless the head they're serving is one a writer
     approved (`trusted`, or the approved head running: roll code's `approve-run`, `…/approve`).
-    Never where roll keeps nothing sealed (no deployment key), nor on roll apps' hosts (their
-    proxy keeps no recordings). The proxy decides this per request, and the upload asks it all
-    again (the rule, the visitor, the head) before it reads a byte.
+    Never where roll keeps nothing sealed (no deployment key). The proxy decides this per
+    request, and the upload asks it all again (the rule, the visitor, the head) before it reads a
+    byte.
+  - **On roll apps' `pv-…` hosts too**, through the port their notes' replays take
+    (`FeedbackNotes`, rolld's `services::Notes`): a person roll apps let in by their own roll
+    session (`signed_in`, its person asked again as apps' sessions are) gets the same script,
+    told the days (`FeedbackNotes::session_days`, previews' `Engine::session_days`: the rule, the
+    deployment key, the head), and their `POST /__roll/session?why=` (from the page's own origin,
+    the rule asked again before a byte is read, read in chunks up to 2 MiB, a 413 past it) is
+    handed to `Engine::keep_apps_session`, which keeps it through `Engine::keep_session`: the
+    same caps, sampling, days, masks, list, search and player. Counted as their note's replays
+    are (`person:<usr_…>` their visit), and named by their roll handle (`Visitors::names_of`:
+    they have no visit of previews' own). A link's visitor, a share link's guest and anyone on
+    an open preview keep none there either (a 404, the page told 0 days). Two things differ:
+    apps' proxy keeps no visitor's requests, so such a session's Network tab is empty (its
+    errors, console lines and page changes are the page's own, as anywhere), and canvases aren't
+    recorded there (apps' script isn't told `replay_canvas`).
+    `api.rs::a_roll_persons_session_is_kept_through_previews_and_nobody_elses`,
+    `visit::tests::a_session_from_roll_apps_is_kept_capped_and_listed_as_the_proxys`.
   - **Told on the page.** While a session can be kept, the toolbar says so: "Session kept for
     your team" next to the feedback button, with what that means on hover and focus ("if
     something goes wrong on this page, roll keeps a replay for the project's members for N days;
@@ -6479,7 +6496,9 @@ beside each recording), the list filters by a funnel of up to five steps and say
 sessions it read reached each, and a project keeps named filters of it. Then a replay's photos
 past 1 MiB, kept shrunk to the size they were shown at (decoded only in roll's browsers image,
 with no network), and other sites' fonts past the recorder's budget, fetched from their sites
-through rolld's guarded client when the recording is kept.
+through rolld's guarded client when the recording is kept. Then sessions on roll apps' `pv-…`
+previews: a roll person's session kept without a note there too, through the port notes' replays
+take.
 
 1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
@@ -6501,11 +6520,10 @@ through rolld's guarded client when the recording is kept.
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
      would start it from other data than main's.
-2. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
-   without a note.
-3. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+2. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
-   first-byte split.
+   first-byte split; and a session kept on a roll apps host has no waterfall at all (apps' proxy
+   keeps no visitor's request lines).
 
 Blocked on other threads or unowned:
 

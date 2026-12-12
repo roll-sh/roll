@@ -2150,6 +2150,17 @@ carries a session replay as on previews' proxy: where roll previews keeps record
 `POST /__roll/recording` from their page is read in chunks up to 2 MiB (a 413 past it) and handed
 to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}` or `{}`; anyone
 else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
+A roll person's session (signed in to roll, the environment's `signed_in`) is also kept without a
+note where roll previews keeps the project's sessions (docs/previews.md, "Sessions kept without a
+note"), as on previews' proxy: their script is told for how many days
+(`FeedbackNotes::session_days`, asked of previews for that preview), and `POST
+/__roll/session?why=` from their page is asked of previews again before a byte is read, read in
+chunks up to 2 MiB (a 413 past it) and handed on (`FeedbackNotes::keep_session`, with their
+`usr_…`, their visit and the page's `why`), answered `201 {"session": …}` or `{}`. Previews keeps
+it as its own proxy keeps one (its caps, days, masks and list); apps' proxy hands it no request
+lines. A link's visitor, a share link's guest, anyone on an open preview, and any other method get
+a 404, and their page is told 0 days
+(`api.rs::a_roll_persons_session_is_kept_through_previews_and_nobody_elses`).
 Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
 sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
 It's taken out of every request to a `pv-` environment before anything else, so the app never
