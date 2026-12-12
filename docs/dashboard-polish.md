@@ -1469,7 +1469,7 @@ the owner's sandboxes, read once, their `machine` to their name), its id under t
 the owner no longer has stays its id. Billing's usage feed carries no names, so the dashboard joins
 them, for the people who see the lines (#2543).
 
-## The twelfth review: releases' leaks and races (#REVIEW12)
+## The twelfth review: releases' leaks and races (#2548)
 
 A Fable subagent read the week's surfaces (releases, cards, served comments, the inbox, reactions,
 archives, billing names) against GitHub's and Linear's. Fixed here, in releases:
