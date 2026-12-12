@@ -146,6 +146,23 @@ pub enum FlowSource {
     Note(String),
 }
 
+/// A flow made from steps instead of a recording (`POST …/flows` with `steps`): a Playwright
+/// test the dashboard read (docs/previews.md, "Made from a Playwright test").
+pub struct Imported {
+    pub name: String,
+    /// The repo its service is in, where the project has that service in more than one.
+    pub repo: Option<String>,
+    pub service: String,
+    pub page: String,
+    /// Its typed steps without values (`null`): they're in `given`.
+    pub steps: Vec<FlowStep>,
+    /// The values given to its typed steps, by the step's number (1 on): one of their own, kept
+    /// sealed, or `$NAME`, a variable of the preview's read at each run.
+    pub given: std::collections::BTreeMap<String, String>,
+    /// The test file's name (`checkout.spec.ts`).
+    pub spec: Option<String>,
+}
+
 impl Engine {
     /// `POST …/projects/{project}/flows`: a flow named `name`, derived on the server from a team
     /// member's recording on `preview` (a kept session, or a note's replay a team visitor's page
@@ -166,14 +183,14 @@ impl Engine {
         let (json, service, mut from) = match source {
             FlowSource::Session(s) => {
                 let (json, service) = self.kept_session(preview, &s).await?;
-                (json, service, FlowFrom { preview: preview.to_string(), repo: None, service: None, session: Some(s), note: None })
+                (json, service, FlowFrom { preview: preview.to_string(), repo: None, service: None, session: Some(s), note: None, spec: None })
             }
             FlowSource::Note(n) => {
                 let (json, service, owner) = self.kept_recording(preview, &n).await?;
                 if owner != "team" {
                     return Err(Error::BadRequest("a share link's guest's recording makes no flow: only a team member's".into()));
                 }
-                (json, service, FlowFrom { preview: preview.to_string(), repo: None, service: None, session: None, note: Some(n) })
+                (json, service, FlowFrom { preview: preview.to_string(), repo: None, service: None, session: None, note: Some(n), spec: None })
             }
         };
         if !self.store.services(preview)?.iter().any(|s| s.name == service) {
@@ -185,6 +202,62 @@ impl Engine {
         let flow = self.store.create_flow(project, name, &d.page, &d.steps, &from, by)?;
         self.flows_changed(project).await;
         Ok((flow, d.said))
+    }
+
+    /// `POST …/projects/{project}/flows` with steps: a flow made from a Playwright test, its steps
+    /// held to what a recorded one's are ([`crate::flows::check_steps`]: roll's grammar, the
+    /// recorder's selectors, 30 steps, 1 to 5 checkpoints; the page a path from `/`; the
+    /// project's checkpoints, a 409 past them). It runs where its service is: that repo's previews,
+    /// on that service, found on the project's trusted previews (the repo named where the service
+    /// is in more than one). Its given values are sealed and masked as an edit's are, and an edit
+    /// is held to its steps as one of a recorded flow is to its recording's.
+    pub async fn import_flow(&self, project: &str, f: Imported, by: &str) -> Result<Flow> {
+        if !crate::settings::state_name_ok(&f.name) {
+            return Err(Error::BadRequest("name: 1 to 40 of a-z, 0-9 and -".into()));
+        }
+        if !crate::flows::page_ok(&f.page) {
+            return Err(Error::BadRequest("page: a path from / (no query)".into()));
+        }
+        if f.spec.as_deref().is_some_and(|s| s.is_empty() || s.len() > 100 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))) {
+            return Err(Error::BadRequest("spec: the test file's name (1 to 100 of a-z, 0-9, ., - and _)".into()));
+        }
+        let mut steps = f.steps;
+        if steps.iter().any(|s| matches!(s, FlowStep::Type(_, Some(_)))) {
+            return Err(Error::BadRequest("steps: a typed step's value goes in given, by its step's number, never in steps".into()));
+        }
+        for (n, value) in f.given {
+            let at = n.parse::<usize>().ok().filter(|n| *n >= 1).and_then(|n| steps.get_mut(n - 1));
+            let Some(FlowStep::Type(_, v)) = at else {
+                return Err(Error::BadRequest(format!("given: {n} isn't the number of one of its typed steps (1 on)")));
+            };
+            *v = Some(value);
+        }
+        crate::flows::check_steps(&steps).map_err(Error::BadRequest)?;
+        if steps.iter().any(|s| matches!(s, FlowStep::Type(_, Some(v)) if v.is_empty())) {
+            return Err(Error::BadRequest("given: a value is something (leave a step out of given to give it later)".into()));
+        }
+        // Where it runs: the repo whose previews have the service (main's preview first, as the
+        // one its export reads the address of).
+        let mut found: Vec<(String, String, bool)> = Vec::new();
+        for r in self.store.rows(Some(project))? {
+            if !r.trusted || f.repo.as_deref().is_some_and(|repo| repo != r.repo) || !self.store.services(&r.id)?.iter().any(|s| s.name == f.service) {
+                continue;
+            }
+            found.push((r.repo.clone(), r.id.clone(), self.is_main(&r).await));
+        }
+        found.sort_by_key(|(.., main)| !*main);
+        let mut repos: Vec<&str> = found.iter().map(|(repo, ..)| repo.as_str()).collect();
+        repos.sort_unstable();
+        repos.dedup();
+        let (repo, preview) = match repos.as_slice() {
+            [] => return Err(Error::BadRequest(format!("service: no preview of the project{} has a service named {}", f.repo.as_deref().map(|r| format!("'s repo {r}")).unwrap_or_default(), f.service))),
+            [_] => (found[0].0.clone(), found[0].1.clone()),
+            many => return Err(Error::BadRequest(format!("repo: the project's repos {} each have a service named {}: say which", many.join(", "), f.service))),
+        };
+        let from = FlowFrom { preview, repo: Some(repo), service: Some(f.service), session: None, note: None, spec: f.spec };
+        let flow = self.store.create_flow(project, &f.name, &f.page, &steps, &from, by)?;
+        self.flows_changed(project).await;
+        Ok(flow)
     }
 
     /// `PUT …/flows/{flow}`: renamed, or its steps replaced within what its recording gave.
@@ -277,19 +350,21 @@ impl Engine {
             logins.insert(svc.name.clone(), login);
         }
         let signs_in = base.login.is_some() || !logins_set.is_empty();
+        let replay = self.flows_with_vars(r, ran).await;
         // Main's Chromium runs say what their flows ran ([`crate::coverage`]), for changes to pick by.
         let main = self.is_main(r).await;
         for svc in services.iter() {
             let of_svc = |f: &FlowRun| f.service.as_deref().unwrap_or(&services[0].name) == svc.name;
             for share in 0..=shares.iter().zip(ran).filter(|(_, f)| of_svc(f)).map(|(s, _)| *s).max().unwrap_or(0) {
                 let flows: Vec<FlowRun> = ran.iter().zip(&shares).filter(|(f, s)| of_svc(f) && **s == share).map(|(f, _)| f.clone()).collect();
+                let replay: Vec<FlowRun> = replay.iter().zip(ran.iter().zip(&shares)).filter(|(_, (f, s))| of_svc(f) && **s == share).map(|(f, _)| f.clone()).collect();
                 if flows.is_empty() {
                     continue;
                 }
                 for engine in std::iter::once(None).chain(engines.iter().map(|e| Some(e.clone()))) {
                     let login = logins.get(&svc.name).and_then(|(l, _)| l.clone());
                     let coverage = main && engine.is_none();
-                    units.push(FlowsUnit { svc: svc.clone(), share, engine, flows: flows.clone(), login, coverage });
+                    units.push(FlowsUnit { svc: svc.clone(), share, engine, flows: flows.clone(), replay: replay.clone(), login, coverage });
                 }
             }
         }
@@ -440,7 +515,7 @@ impl Engine {
     async fn flows_unit(&self, r: &Row, u: &FlowsUnit, base: &crate::ports::ShotOptions, own: &tokio::sync::Mutex<()>, until: std::time::Instant) -> anyhow::Result<UnitTaken> {
         let (svc, flows, engine) = (&u.svc, &u.flows, u.engine.as_deref());
         // Its service's own sign-in (`github.logins`, the first's `github.login`), or none.
-        let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: flows.clone(), hide: base.hide.clone(), login: u.login.clone(), pages_only: true, engine: u.engine.clone(), coverage: u.coverage, ..Default::default() };
+        let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: u.replay.clone(), hide: base.hide.clone(), login: u.login.clone(), pages_only: true, engine: u.engine.clone(), coverage: u.coverage, ..Default::default() };
         let n = crate::flows::run_index(u.share, engine);
         let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false, failed: false, failed_ms: 0, missed: None };
         let started = std::time::Instant::now();
@@ -733,6 +808,47 @@ impl Engine {
         Ok(())
     }
 
+    /// `ran` as its runs replay it: each typed value that names a variable of the preview's
+    /// (`$NAME`, a flow made from a Playwright test's `process.env`) in its place, read from the
+    /// preview's own environment as a sign-in's `$NAME`s are and masked wherever its words are
+    /// kept. A flow whose variable the preview hasn't, or whose variables couldn't be read, stops
+    /// before that step, saying so. Read only where a flow names one.
+    async fn flows_with_vars(&self, r: &Row, ran: &[FlowRun]) -> Vec<FlowRun> {
+        let names = |s: &FlowStep| matches!(s, FlowStep::Type(_, Some(v)) if crate::settings::var_ref(v).is_some());
+        if !ran.iter().any(|f| f.steps.iter().any(names)) {
+            return ran.to_vec();
+        }
+        let vars = self.login_vars(r).await.map_err(|e| format!("{e:#}"));
+        let mut used = Vec::new();
+        let mut out = ran.to_vec();
+        for f in &mut out {
+            for i in 0..f.steps.len() {
+                let (sel, name) = match &f.steps[i] {
+                    FlowStep::Type(sel, Some(v)) => match crate::settings::var_ref(v) {
+                        Some(name) => (sel.clone(), name.to_string()),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                let stop = match vars.as_ref().map(|vars| vars.get(&name)) {
+                    Ok(Some(value)) if FlowStep::Type(sel.clone(), Some(value.clone())).ok() => {
+                        used.push(value.clone());
+                        f.steps[i] = FlowStep::Type(sel.clone(), Some(value.clone()));
+                        continue;
+                    }
+                    Ok(Some(_)) => format!("type {sel}: ${name} isn't a value roll types (one line, 200 characters at most)"),
+                    Ok(None) => format!("type {sel}: ${name} isn't a variable of the preview's"),
+                    Err(e) => format!("type {sel}: the preview's variables couldn't be read: {e}"),
+                };
+                f.steps.truncate(i);
+                f.stop = Some(stop);
+                break;
+            }
+        }
+        self.add_masks(&r.id, used);
+        out
+    }
+
     /// What a screenshot run of `r` replays: every flow of its project recorded on its repo, on
     /// the service it was recorded on (by service, in the preview's order, then by name), each up
     /// to its first step it can't replay; none on a fork's preview at a head nobody approved (its
@@ -798,6 +914,8 @@ struct FlowsUnit {
     /// `None`: Chromium.
     engine: Option<String>,
     flows: Vec<FlowRun>,
+    /// `flows` as its runs replay them: their `$NAME`s in place ([`Engine::flows_with_vars`]).
+    replay: Vec<FlowRun>,
     /// The sign-in its runs take first (`github.logins`, the first service's `github.login`).
     login: Option<crate::ports::Login>,
     /// Main's Chromium run: it says what each flow ran ([`crate::coverage`]).
@@ -810,11 +928,12 @@ impl FlowsUnit {
         format!("{}#{}@{}", self.svc.name, self.share, self.engine.as_deref().unwrap_or("chromium"))
     }
 
-    /// What it starts from, as a digest: its service's build, its engine, its flows whole, and
-    /// the preview's other inputs ([`Engine::flows_inputs`]).
+    /// What it starts from, as a digest: its service's build, its engine, its flows whole (with
+    /// what their `$NAME`s read, as its sign-in's), and the preview's other inputs
+    /// ([`Engine::flows_inputs`]).
     fn fingerprint(&self, inputs: &str) -> String {
         use sha2::Digest as _;
-        let json = serde_json::to_string(&(&self.svc.name, &self.svc.revision, self.share, &self.engine, &self.flows, &self.login, inputs)).unwrap_or_default();
+        let json = serde_json::to_string(&(&self.svc.name, &self.svc.revision, self.share, &self.engine, &self.replay, &self.login, inputs)).unwrap_or_default();
         hex::encode(&sha2::Sha256::digest(json.as_bytes())[..16])
     }
 
@@ -822,7 +941,7 @@ impl FlowsUnit {
     /// [`Engine::flows_inputs`]'s second.
     fn but_its_code(&self, rest: &str) -> String {
         use sha2::Digest as _;
-        let json = serde_json::to_string(&(&self.svc.name, self.share, &self.engine, &self.flows, &self.login, rest)).unwrap_or_default();
+        let json = serde_json::to_string(&(&self.svc.name, self.share, &self.engine, &self.replay, &self.login, rest)).unwrap_or_default();
         hex::encode(&sha2::Sha256::digest(json.as_bytes())[..16])
     }
 }

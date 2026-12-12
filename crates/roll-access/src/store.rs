@@ -1519,6 +1519,9 @@ impl Store {
         // ([`rules_stamp`]) and when.
         db.ensure_schema("CREATE TABLE IF NOT EXISTS checkup_findings (grant_id TEXT PRIMARY KEY, stamp TEXT NOT NULL, narrower INTEGER NOT NULL, computed_at INTEGER NOT NULL) WITHOUT ROWID;")?;
         db.ensure_schema("CREATE TABLE IF NOT EXISTS flow_passes (grant_id TEXT NOT NULL, target TEXT NOT NULL, until INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY (grant_id, target));")?;
+        // When each person was last cut off (`revoke_person`, kept a day): what products hold
+        // open of theirs on any node ends if it was opened before (`Store::cut_offs_since`).
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS person_cut_offs (user_id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         db.ensure_schema(crate::audit_chain::SCHEMA)?;

@@ -1159,20 +1159,22 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   the id counts as not resealed until the sweeper has opened it once. Other products reseal only
   what they write again: the edge's certificates at renewal, roll-access's audit chain head at its
   next row, its digest and MCP Events keys at their scheduled rotation (90 days), and sandboxes at
-  their next start; the rest (apps variables, authenticator seeds, SSO secrets, reviewer keys, chat
+  their next start; the rest (authenticator seeds, SSO secrets, reviewer keys, chat
   tokens, webhooks, search cluster secrets, sinks and MCP upstream credentials, previews'
   variables) stay sealed with the previous key until they're set again. So keep
   `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
   each of those was written again, or when losing what wasn't (people enrol their authenticator
-  again, owners enter their keys again) is the point, as after a leak. roll apps is the exception
-  to "written again": every deployment it keeps holds a sealed copy of its variables as they went
-  live (what a rollback restores), and those are never written again; nor are registry and Git
-  logins, notification targets, link credentials and unsubscribe signatures until someone sets
-  them. Its sealed values carry no key id, so nothing can count what's left. Keep the previous key
-  for as long as roll apps keeps any deployment older than the rotation (its newest 10 per
-  environment, `ROLL_APPS_KEEP_DEPLOYMENTS`) and every one of those other values hasn't been set
-  again: without it, an environment whose variables include one sealed under it fails its
-  listing and its deploys, and every older rollback fails.
+  again, owners enter their keys again) is the point, as after a leak. roll apps reseals its own:
+  its sweep (`crates/apps-control/src/reseal.rs`) seals everything it keeps under the current key
+  again, a few pages of 250 a minute, each page one write that replaces a value only while it's
+  the one it read: variables, every kept deployment's copy of its variables (what a rollback
+  restores), registry and Git logins, notification and drain targets, link credentials, branch
+  and copy sources, tokens, provenance keys, a template preview's passwords, a converge record's
+  source and the SSH host key. `GET /v1/apps/health` (`roll apps health`) reports `"resealed":
+  all` with the current key's id (a hash, never the key) once a pass under it finished and every
+  value opened; before that, how many were sealed again, and how many no key opens. One-click
+  unsubscribe links in mail sent before the rotation are signed, not sealed: they stop working
+  when the previous key goes (each new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart

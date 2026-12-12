@@ -919,6 +919,9 @@ pub enum AppsCmd {
     /// The SSH listener's host key as a `known_hosts` line, to pin before the first `ssh`:
     /// `roll apps ssh-keyscan >> ~/.ssh/known_hosts`.
     SshKeyscan,
+    /// After a deployment key's rotation: whether everything roll apps keeps sealed opens with the
+    /// current key (`resealed: all`), so `ROLL_SECRET_KEY_PREVIOUS` can go.
+    Health,
     /// Sign the nonce your account page shows when you add an SSH key (the proof the key is
     /// yours): runs `ssh-keygen -Y sign` with the key and prints the signature to paste back
     /// there. Without a key file here it prints the command to run where the key is.
@@ -5643,6 +5646,14 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             return Ok(());
         }
         AppsCmd::SshKeySign { nonce, key } => return ssh_key_sign(&nonce, key),
+        AppsCmd::Health => {
+            let h = api.get("/v1/apps/health").await?;
+            match h["resealed"].as_str() {
+                Some("all") => println!("resealed: all (under key {}): ROLL_SECRET_KEY_PREVIOUS isn't needed by roll apps", s(&h["key"])),
+                _ => println!("resealed: {} so far under key {}, {} no key opens: keep ROLL_SECRET_KEY_PREVIOUS", h["resealed"], s(&h["key"]), h["unopened"]),
+            }
+            return Ok(());
+        }
         AppsCmd::SshKeyscan => {
             let info = api.get("/v1/apps/ssh").await?;
             let Some(line) = info["known_hosts"].as_str() else { bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN)") };

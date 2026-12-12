@@ -480,12 +480,21 @@ impl Sources for CodeSources {
             blocking(move || this.repo(&repo)).await?
         };
         let ours = self.0.landed_ci(&r, sha).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        let theirs = self.statuses(r, sha.to_string()).await?;
+        let theirs = self.statuses(r.clone(), sha.to_string()).await?;
         Ok(match (ours, theirs) {
             (Landed::Failed(which), _) => Ci::Failed(which),
             (_, f @ Ci::Failed(_)) => f,
             (Landed::Pending, _) | (_, Ci::Pending) => Ci::Pending,
+            (Landed::Held(why), _) => Ci::Held(why),
+            (_, h @ Ci::Held(_)) => h,
             (Landed::Passed, _) => Ci::Passed,
+            // The covering head's outside statuses decide too.
+            (Landed::Covered(head), _) => match self.statuses(r, head.clone()).await? {
+                Ci::Failed(ctx) => Ci::Held(format!("it has no checks of its own, and the head checked with it ({}) failed {ctx}", &head[..head.len().min(12)])),
+                Ci::Pending => Ci::Pending,
+                h @ Ci::Held(_) => h,
+                _ => Ci::PassedAt(head),
+            },
             (Landed::None, theirs) => theirs,
         })
     }

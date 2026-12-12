@@ -6,7 +6,7 @@ import { FlowResults, Flows, MakeFlow } from "./preview-flows";
 
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
-  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), flow: vi.fn(), updateFlow: vi.fn(), get: vi.fn() } };
+  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), importFlow: vi.fn(), list: vi.fn(), flows: vi.fn(), flow: vi.fn(), updateFlow: vi.fn(), get: vi.fn() } };
 });
 
 const SESSION = `pvs_${"a".repeat(24)}`;
@@ -207,4 +207,24 @@ it("lists failing flows first, and finds a flow among many", async () => {
   expect(screen.getByText("1 failing")).toBeInTheDocument();
   await userEvent.type(screen.getByRole("textbox", { name: "Find a flow" }), "page-3");
   expect(screen.getAllByRole("button", { name: /flow-|checkout/ }).map((b) => b.textContent)).toEqual([expect.stringContaining("flow-3")]);
+});
+
+/** "Import a Playwright test" reads a pasted spec in the browser, says what it didn't import, and
+ * makes the flow on the service picked, a `process.env` value given as the preview's `$X`. */
+it("imports a Playwright test as a flow", async () => {
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [], log: [] });
+  vi.mocked(previewsApi.list).mockResolvedValue([{ repo: "shop", trusted: true, services: [{ name: "web" }] }, { repo: "fork", trusted: false, services: [{ name: "evil" }] }] as unknown as Preview[]);
+  vi.mocked(previewsApi.importFlow).mockResolvedValue({ flow: { ...flow, name: "signup", from: { preview: "pv_1", repo: "shop", service: "web", spec: "x.spec.ts" } }, said: [] });
+  render(<Flows projectId="prj_1" />);
+  await userEvent.click(await screen.findByRole("button", { name: "Import a Playwright test" }));
+  const spec = 'test("Sign up", async ({ page }) => {\n  await page.goto("/signup");\n  await page.getByRole("button").click();\n  await page.fill("#email", process.env.SIGNUP_EMAIL!);\n  await expect(page).toHaveScreenshot();\n});';
+  await userEvent.click(await screen.findByRole("textbox", { name: "The Playwright test" }));
+  await userEvent.paste(spec);
+  expect(screen.getByText("Not imported (1)")).toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: "Value typed into #email" })).toHaveValue("$SIGNUP_EMAIL");
+  expect(screen.queryByRole("option", { name: "evil" })).toBeNull();
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Runs on" }), "web");
+  await userEvent.click(screen.getByRole("button", { name: "Import" }));
+  expect(previewsApi.importFlow).toHaveBeenCalledWith("prj_1", { name: "sign-up", repo: "shop", service: "web", page: "/signup", steps: [{ type: ["#email", null] }, "shot"], given: { "1": "$SIGNUP_EMAIL" } });
+  expect(await screen.findByRole("button", { name: /signup/ })).toBeInTheDocument();
 });
