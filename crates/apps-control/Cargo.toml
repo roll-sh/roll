@@ -36,6 +36,7 @@ croner.workspace = true
 flate2.workspace = true
 futures.workspace = true
 libc.workspace = true
+quick-xml.workspace = true
 zeroize.workspace = true
 crc32fast.workspace = true
 hex.workspace = true

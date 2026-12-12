@@ -41,6 +41,7 @@ pub mod tcp;
 pub mod template;
 pub mod template_previews;
 pub mod template_rotate;
+pub mod template_data;
 pub mod udp;
 pub mod refs;
 pub mod feedback;

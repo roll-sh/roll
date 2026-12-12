@@ -115,6 +115,8 @@ pub struct Fake {
     /// Each command run with values in its environment (`exec_output_env`): the container, the
     /// command, its environment. It answers as `exec_output` does.
     pub commands_env: Mutex<Vec<RunWithEnv>>,
+    /// What a command containing the first part answers instead (a template's client's output).
+    pub exec_answers: Mutex<Vec<(String, super::ExecOutput)>>,
     /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
     exits: Arc<Mutex<HashMap<String, i32>>>,
     /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
@@ -879,6 +881,12 @@ impl Runtime for Fake {
     async fn exec_output(&self, name: &str, command: &str, _timeout: std::time::Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
         anyhow::ensure!(self.instances.lock().get(name).is_some_and(|i| i.state == FakeState::Running), "{name} isn't running");
         self.commands_run.lock().push((name.to_string(), command.to_string()));
+        if let Some((_, o)) = self.exec_answers.lock().iter().find(|(part, _)| command.contains(part.as_str())) {
+            let mut o = o.clone();
+            o.truncated |= o.stdout.len() > max;
+            o.stdout.truncate(max);
+            return Ok(o);
+        }
         let (code, mut stdout) = match command.split_once(' ') {
             Some(("echo", words)) => (0, format!("{words}\n").into_bytes()),
             Some(("exit", n)) => (n.trim().parse().unwrap_or(1), Vec::new()),

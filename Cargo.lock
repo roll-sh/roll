@@ -368,6 +368,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "pg-storage",
+ "quick-xml",
  "rcgen",
  "reqwest",
  "roll-auth",
