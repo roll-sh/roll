@@ -93,8 +93,20 @@ export async function readDirectory(code: CodeApi, repo: string, rev: string, pa
 }
 
 export async function readHome(code: CodeApi, repo: string, rev: string) {
-  const [dir, log] = await Promise.all([readDirectory(code, repo, rev, ""), orNull(code.log(repo, { rev, limit: 8 }))]);
-  return { dir, landings: log?.items ?? [] };
+  const [dir, log, release] = await Promise.all([readDirectory(code, repo, rev, ""), orNull(code.log(repo, { rev, limit: 8 })), orNull(code.latestRelease(repo)).catch(() => null)]);
+  return { dir, landings: log?.items ?? [], release };
+}
+
+/** A page of a repo's releases (`before`: the last one of the page before), newest first. */
+export async function readReleases(code: CodeApi, repo: string, before?: string) {
+  return { releases: await orNull(code.releases(repo, { before, limit: RELEASES_PAGE })), now: nowSeconds() };
+}
+
+/** How many releases a page shows. */
+export const RELEASES_PAGE = 10;
+
+export async function readRelease(code: CodeApi, repo: string, tag: string) {
+  return { release: await orNull(code.releaseByTag(repo, tag)), now: nowSeconds() };
 }
 
 /** `lang` is the highlighter's id; `label` is the language as people write it. */

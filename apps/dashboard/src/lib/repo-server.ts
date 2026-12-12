@@ -8,7 +8,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { serverCode } from "./code-server";
 import type { RunFilter } from "./code-api";
-import { readBlob, readBranches, readChange, readChanges, readChangeset, readCommits, readHome, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
+import { readBlob, readBranches, readChange, readChanges, readChangeset, readCommits, readHome, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
 
 export const loadHome = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
@@ -22,6 +22,14 @@ export const loadBlob = createServerFn({ method: "GET" })
 export const loadCommits = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string; path?: string; cursor?: string }) => d)
   .handler(({ data: { repo, rev, path, cursor } }) => readCommits(serverCode(), repo, rev, path, cursor));
+
+export const loadReleases = createServerFn({ method: "GET" })
+  .validator((d: { repo: string; before?: string }) => d)
+  .handler(({ data: { repo, before } }) => readReleases(serverCode(), repo, before));
+
+export const loadRelease = createServerFn({ method: "GET" })
+  .validator((d: { repo: string; tag: string }) => d)
+  .handler(({ data: { repo, tag } }) => readRelease(serverCode(), repo, tag));
 
 export const loadBranches = createServerFn({ method: "GET" })
   .validator((d: { repo: string }) => d)

@@ -87,6 +87,8 @@ import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/
 import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits/index'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
+import { Route as OwnerRepoReleasesIndexRouteImport } from './routes/$owner/$repo/releases/index'
+import { Route as OwnerRepoReleasesNewRouteImport } from './routes/$owner/$repo/releases/new'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
 import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/work/$number'
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
@@ -104,6 +106,7 @@ import { Route as DashboardStorageChar91Char93ApiRouteImport } from './routes/da
 import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/dashboard/storage/[-]/iam'
 import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
+import { Route as OwnerRepoReleasesTagSplatRouteImport } from './routes/$owner/$repo/releases/tag/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
 import { Route as DashboardBotsOwnerHandleIndexRouteImport } from './routes/dashboard/bots/$owner/$handle/index'
 import { Route as DashboardQueuesQueuesVhostNameRouteImport } from './routes/dashboard/queues/queues/$vhost/$name'
@@ -505,6 +508,16 @@ const OwnerRepoInfoRefsRoute = OwnerRepoInfoRefsRouteImport.update({
   path: '/info/refs',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoReleasesIndexRoute = OwnerRepoReleasesIndexRouteImport.update({
+  id: '/releases/',
+  path: '/releases/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoReleasesNewRoute = OwnerRepoReleasesNewRouteImport.update({
+  id: '/releases/new',
+  path: '/releases/new',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoWorkIndexRoute = OwnerRepoWorkIndexRouteImport.update({
   id: '/work/',
   path: '/work/',
@@ -599,6 +612,12 @@ const OwnerRepoBlobRevSplatRoute = OwnerRepoBlobRevSplatRouteImport.update({
   path: '/blob/$rev/$',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoReleasesTagSplatRoute =
+  OwnerRepoReleasesTagSplatRouteImport.update({
+    id: '/releases/tag/$',
+    path: '/releases/tag/$',
+    getParentRoute: () => OwnerRepoRouteRoute,
+  } as any)
 const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   id: '/tree/$rev/$',
   path: '/tree/$rev/$',
@@ -705,6 +724,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/releases/new': typeof OwnerRepoReleasesNewRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -721,10 +741,12 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
+  '/$owner/$repo/releases/': typeof OwnerRepoReleasesIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
+  '/$owner/$repo/releases/tag/$': typeof OwnerRepoReleasesTagSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
   '/dashboard/bots/$owner/$handle/': typeof DashboardBotsOwnerHandleIndexRoute
@@ -806,6 +828,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/releases/new': typeof OwnerRepoReleasesNewRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -822,10 +845,12 @@ export interface FileRoutesByTo {
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits': typeof OwnerRepoCommitsIndexRoute
+  '/$owner/$repo/releases': typeof OwnerRepoReleasesIndexRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
   '/dashboard/queues/queues': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
+  '/$owner/$repo/releases/tag/$': typeof OwnerRepoReleasesTagSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
   '/dashboard/bots/$owner/$handle': typeof DashboardBotsOwnerHandleIndexRoute
@@ -909,6 +934,7 @@ export interface FileRoutesById {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/releases/new': typeof OwnerRepoReleasesNewRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
@@ -925,10 +951,12 @@ export interface FileRoutesById {
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
+  '/$owner/$repo/releases/': typeof OwnerRepoReleasesIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
+  '/$owner/$repo/releases/tag/$': typeof OwnerRepoReleasesTagSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
   '/dashboard/bots/$owner/$handle/': typeof DashboardBotsOwnerHandleIndexRoute
@@ -1013,6 +1041,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/releases/new'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1029,10 +1058,12 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
     | '/$owner/$repo/commits/'
+    | '/$owner/$repo/releases/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
+    | '/$owner/$repo/releases/tag/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/dashboard/queues/queues/$vhost/$name'
     | '/dashboard/bots/$owner/$handle/'
@@ -1114,6 +1145,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/releases/new'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1130,10 +1162,12 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changes'
     | '/$owner/$repo/ci'
     | '/$owner/$repo/commits'
+    | '/$owner/$repo/releases'
     | '/$owner/$repo/work'
     | '/agents/s/$id'
     | '/dashboard/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
+    | '/$owner/$repo/releases/tag/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/dashboard/queues/queues/$vhost/$name'
     | '/dashboard/bots/$owner/$handle'
@@ -1216,6 +1250,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/releases/new'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
@@ -1232,10 +1267,12 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
     | '/$owner/$repo/commits/'
+    | '/$owner/$repo/releases/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
+    | '/$owner/$repo/releases/tag/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/dashboard/queues/queues/$vhost/$name'
     | '/dashboard/bots/$owner/$handle/'
@@ -1871,6 +1908,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoInfoRefsRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/releases/': {
+      id: '/$owner/$repo/releases/'
+      path: '/releases'
+      fullPath: '/$owner/$repo/releases/'
+      preLoaderRoute: typeof OwnerRepoReleasesIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/releases/new': {
+      id: '/$owner/$repo/releases/new'
+      path: '/releases/new'
+      fullPath: '/$owner/$repo/releases/new'
+      preLoaderRoute: typeof OwnerRepoReleasesNewRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/work/': {
       id: '/$owner/$repo/work/'
       path: '/work'
@@ -1990,6 +2041,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoBlobRevSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/releases/tag/$': {
+      id: '/$owner/$repo/releases/tag/$'
+      path: '/releases/tag/$'
+      fullPath: '/$owner/$repo/releases/tag/$'
+      preLoaderRoute: typeof OwnerRepoReleasesTagSplatRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/tree/$rev/$': {
       id: '/$owner/$repo/tree/$rev/$'
       path: '/tree/$rev/$'
@@ -2041,12 +2099,15 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoCiNumberRoute: typeof OwnerRepoCiNumberRoute
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
+  OwnerRepoReleasesNewRoute: typeof OwnerRepoReleasesNewRoute
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRoute
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
   OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
+  OwnerRepoReleasesIndexRoute: typeof OwnerRepoReleasesIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
+  OwnerRepoReleasesTagSplatRoute: typeof OwnerRepoReleasesTagSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
 }
 
@@ -2063,12 +2124,15 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCiNumberRoute: OwnerRepoCiNumberRoute,
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
+  OwnerRepoReleasesNewRoute: OwnerRepoReleasesNewRoute,
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRoute,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
   OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
+  OwnerRepoReleasesIndexRoute: OwnerRepoReleasesIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
+  OwnerRepoReleasesTagSplatRoute: OwnerRepoReleasesTagSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
 }
 

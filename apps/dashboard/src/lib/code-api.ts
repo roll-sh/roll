@@ -386,6 +386,37 @@ export interface Ref {
   git: string | null;
 }
 
+/** A release (docs/code/http-api.md, "Releases"): a tag with a title and notes; its downloads are its tag's archives. */
+export interface Release {
+  id: string;
+  tag: string;
+  /** Its title: the tag when it has none. */
+  name: string;
+  /** Markdown. */
+  body: string;
+  draft: boolean;
+  prerelease: boolean;
+  /** The newest published release that isn't a prerelease. */
+  latest: boolean;
+  author: { name: string; display_name: string } | null;
+  /** Its tag's changeset now; null once the tag is gone. */
+  changeset: string | null;
+  git: string | null;
+  created_at: number;
+  /** Null for a draft. */
+  published_at: number | null;
+}
+
+export interface NewRelease {
+  tag: string;
+  /** Where a new tag is made (a branch, tag or changeset); the default branch. */
+  target?: string;
+  name?: string;
+  body?: string;
+  draft?: boolean;
+  prerelease?: boolean;
+}
+
 // ── reading code ──
 
 export type EntryKind = "file" | "dir" | "symlink" | "submodule";
@@ -2067,6 +2098,12 @@ export function createCodeApi(
     transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
     refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
+    releases: (repo: string, q: { before?: string; limit?: number } = {}) => call<Release[]>("GET", `${rp(repo)}/releases${qs(q)}`),
+    latestRelease: (repo: string) => call<Release>("GET", `${rp(repo)}/releases/latest`),
+    releaseByTag: (repo: string, tag: string) => call<Release>("GET", `${rp(repo)}/releases/tags/${filePath(tag)}`),
+    createRelease: (repo: string, r: NewRelease) => call<Release>("POST", `${rp(repo)}/releases`, r),
+    updateRelease: (repo: string, id: string, patch: Partial<Pick<Release, "name" | "body" | "draft" | "prerelease">>) => call<Release>("PATCH", `${rp(repo)}/releases/${enc(id)}`, patch),
+    deleteRelease: (repo: string, id: string) => call<null>("DELETE", `${rp(repo)}/releases/${enc(id)}`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
