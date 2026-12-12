@@ -23,6 +23,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"make test\"\npaths = [\"src/**\"]\n";
+/// A check that reads the secrets environment `staging`.
+const STAGING: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"deploy\"\nsecrets = \"staging\"\npaths = [\"src/**\"]\n";
 
 /// roll's side of a check, as `code-preview`'s runner does it: to the repo's runner when it goes
 /// to one, else here ("roll's own runner", counted).
@@ -101,10 +103,12 @@ impl Runner for Via {
     }
 }
 
-/// roll secrets with one environment, `staging`, and how often it was read.
+/// roll secrets with one environment, `staging`, and how often it was read. `usr_ada` lets
+/// runners receive it, while she may reveal it (`revoked` off).
 #[derive(Default)]
 struct Secrets {
     reads: AtomicUsize,
+    revoked: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -119,6 +123,18 @@ impl code_control::SecretEnv for Secrets {
     }
     async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
         Ok(Vec::new())
+    }
+    async fn enable_for_runner(&self, _: &str, environment: &str, _: &code_control::SecretsAsker) -> code_control::Result<String> {
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(code_control::Error::Forbidden(format!("usr_ada may not reveal {environment}")));
+        }
+        Ok("usr_ada".into())
+    }
+    async fn enabler_reveals(&self, _: &str, environment: &str, enabler: &str) -> anyhow::Result<()> {
+        if self.revoked.load(Ordering::SeqCst) || enabler != "usr_ada" {
+            return Err(code_control::Refused(format!("{enabler}, who let it receive {environment}, may no longer reveal it")).into());
+        }
+        Ok(())
     }
 }
 
@@ -387,8 +403,9 @@ async fn output_before_the_log_is_armed_is_refused() {
 
 #[tokio::test]
 async fn secrets_go_only_to_a_runner_allowed_their_environment_and_are_masked() {
-    let w = world("[checks.test]\nimage = \"busybox\"\nrun = \"deploy\"\nsecrets = \"staging\"\npaths = [\"src/**\"]\n").await;
+    let w = world(STAGING).await;
     let secrets = Arc::new(Secrets::default());
+    w.app.code.set_secret_env(secrets.clone());
     let via = Arc::new(Via { here: AtomicUsize::new(0), secrets: Some(secrets.clone()) });
     let token = register(&w, "box").await;
     // Enabled with no environments (the default): staging's values never go to it.
@@ -429,6 +446,35 @@ async fn secrets_go_only_to_a_runner_allowed_their_environment_and_are_masked() 
     assert!(summary.contains("disk full near ***") && !summary.contains("s3cret"), "{summary}");
     let kept: String = w.app.code.db.sql().query_row("SELECT ended_json FROM ci_runner_jobs WHERE id = ?", [&job], |r| r.get(0)).unwrap();
     assert!(!kept.contains("s3cret") && !kept.contains("disk full"), "{kept}");
+}
+
+/// A runner on someone's machine receives an environment only while whoever let it may still
+/// reveal it (docs/code/ci-runners.md, "Secrets"): one who may not can't enable it, and once its
+/// enabler loses reveal the next run gets nothing of it and says why.
+#[tokio::test]
+async fn a_runner_receives_an_environment_only_while_its_enabler_may_reveal_it() {
+    let w = world(STAGING).await;
+    let secrets = Arc::new(Secrets::default());
+    w.app.code.set_secret_env(secrets.clone());
+    let via = Arc::new(Via { here: AtomicUsize::new(0), secrets: Some(secrets.clone()) });
+    let token = register(&w, "box").await;
+    secrets.revoked.store(true, Ordering::SeqCst);
+    let (s, v) = w.app.req("PUT", "/v1/code/repos/acme/web/ci/runners/box", Some(json!({ "environments": ["staging"] })), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    secrets.revoked.store(false, Ordering::SeqCst);
+    enable(&w, "box", json!(["staging"])).await;
+    let mut ws = link(&w, &token).await;
+    // Its enabler may no longer reveal staging: the next start reads nothing and the run says why.
+    secrets.revoked.store(true, Ordering::SeqCst);
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
+    let (s, body) = call(&w, &token, &job_url(&job, attempt, "claim"), claim_body()).await;
+    assert!(s == StatusCode::CONFLICT && !body.to_string().contains("s3cret"), "{s} {body}");
+    let k = the(&checks.await.unwrap()).clone();
+    let summary = k.summary.clone().unwrap_or_default();
+    assert!(k.status == CheckStatus::Failure && summary.contains("no longer receives the secrets environment staging") && summary.contains("usr_ada"), "{k:?}");
+    assert_eq!(secrets.reads.load(Ordering::SeqCst), 0, "nothing was read");
 }
 
 #[tokio::test]

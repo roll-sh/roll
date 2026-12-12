@@ -631,6 +631,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
     ("ci_runners", "link_id", "TEXT"),
+    // From before a runner's environments were bound to who let it receive them: such a row's
+    // environments go nowhere until a manager who may reveal them enables it again.
+    ("ci_runner_repos", "secrets_by", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
