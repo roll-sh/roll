@@ -6370,7 +6370,7 @@ async fn a_rotated_key_reseals_what_access_keeps_so_the_previous_key_can_go() {
     let sealed: Vec<String> = values.iter().map(|(_, _, aad, v)| before.seal(aad, v)).collect();
     d.access
         .store
-        .db
+        .db_for_tests()
         .write(|c| {
             use code_sql::params;
             c.execute("INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, running_until, retry_at, created_at, created_by) VALUES ('snk_1', 'https://siem.example', ?, 0, '', 'ok', 0, 0, 0, 'operator')", [&sealed[0]])?;
@@ -6388,7 +6388,7 @@ async fn a_rotated_key_reseals_what_access_keeps_so_the_previous_key_can_go() {
     // The previous key gone: every value still opens, with the current key alone.
     let after = Sealer::new(new).unwrap();
     for (table, col, aad, value) in &values {
-        let now: String = d.access.store.db.read(|c| c.query_row(&format!("SELECT {col} FROM {table} LIMIT 1"), (), |r| r.get(0))).unwrap();
+        let now: String = d.access.store.db_for_tests().read(|c| c.query_row(&format!("SELECT {col} FROM {table} LIMIT 1"), (), |r| r.get(0))).unwrap();
         assert_eq!(after.open(aad, &now).unwrap(), *value, "{table}.{col}");
     }
     // A person's checkup is their own tokens': the deployment's reseal isn't theirs.

@@ -394,7 +394,8 @@ person's session can't subscribe: roll looks the connection up again at every de
 connection held to some addresses, since its deliveries go elsewhere) names a callback (`https`, a
 public host, through roll-net's guard with no redirects, on a transport of its own:
 `ROLL_MCP_EVENTS_ALLOW_PRIVATE` is for local development, apart from audit sinks' switch) and the
-client's `whsec_` secret (24-64 bytes; sealed to the subscription, never shown again). Subscribing
+client's `whsec_` secret (24-64 bytes; sealed to the subscription, never shown again, and resealed
+under the new key after a deployment-key rotation: permissions.md, "Key rotation"). Subscribing
 reads the feed once as the agent, unattended, so what would refuse or ask a person (the token's
 rules, the policy's `agents_ask`) refuses there, before anything is kept, and nobody is asked. Then the callback proves it wants that
 connection's deliveries: a signed `{"type":"verification","challenge"}` it echoes in a 2xx answer,
@@ -1695,7 +1696,9 @@ roll token is never sent to an upstream. Its value is one of two things:
 
 - **A value.** Set by the operator, or in a project by its admin in their own session. It's sealed
   with `ROLL_SECRET_KEY`, bound to the upstream's id, opened for each request, and never answered,
-  logged or printed; without the key upstreams take no value.
+  logged or printed; without the key upstreams take no value. After a deployment-key rotation it's
+  resealed under the new key, as everything the gateway seals is (OAuth client secrets, people's
+  tokens, bridge bearers, hook secrets, recordings): permissions.md, "Key rotation".
 - **A roll secret** (an upstream in a project only): `"value": "roll://ENV[/folder]/KEY"`, or
   `roll://PROJECT@ENV/KEY` naming the upstream's own project. The credential then lives in roll
   secrets, versioned, rotated and audited there (docs/secrets.md, "Other roll products"):
@@ -3498,7 +3501,7 @@ previews and packages are listed once those products are on.
 | `access_audit_log` | Every request made with a token, every MCP tool call and every change a person made signed in, newest first; `connection` reads one agent session's calls, `user` one person's, `source` one kind, `since` and `before` a time range (unix ms). An allowed or asked request's row names the rule that decided it. | `GET /v1/access/audit` |
 | `access_activity` | How agents used roll's MCP server lately: per tool (calls, refused, failed, average, median, p95 and longest duration, last call), per connection and per day. A person's are their own connections'. | `GET /v1/access/activity` |
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
-| `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix, and `computed_at`: when the hourly scan worked out the narrower ones. A person's are their own. | `GET /v1/access/checkup` |
+| `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix, and `computed_at`: when the hourly scan worked out the narrower ones; to whoever sees every token, `reseal`: whether what roll-access seals still needs the previous deployment key. A person's are their own. | `GET /v1/access/checkup` |
 | `access_who_can` | Who can do one action on one resource: every token, connection, machine client, enterprise app, workload, person (by project role), admin and the operator, allow or ask, with the rule or role that gives it (names only; admin, a person sees their own). | `GET /v1/access/reach` |
 | `access_list_tokens` | Tokens and OAuth connections you may see, a page at a time (rules, expiry, last use; never a secret): `q`, `user`, `status`, `hint`, `org` (inside an org, [its admins' view](permissions.md#org-admins)), `limit`, `after`. | `GET /v1/access/tokens` |
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
