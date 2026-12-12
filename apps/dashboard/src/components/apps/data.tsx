@@ -2,6 +2,7 @@ import { Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { appsApi, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
 import { input, LoadError, Panel, panel, primary } from "../ui";
+import { SkeletonLines } from "../loading";
 import { message } from "./shared";
 
 /** The rows a table opens with. */
@@ -80,7 +81,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
     return (
       <Panel title="Queues" aside={<span className="text-[12px] text-muted">RabbitMQ holds messages, not rows</span>}>
         {!tables ? (
-          <p className="px-5 py-4 text-[13px] text-muted">Reading its queues…</p>
+          <div className="px-5 py-4"><SkeletonLines rows={3} /></div>
         ) : tables.list.length === 0 ? (
           <p className="px-5 py-4 text-[13px] text-muted">No queues in its vhost yet.</p>
         ) : (
