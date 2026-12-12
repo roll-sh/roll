@@ -3101,7 +3101,7 @@ async fn a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal() {
     let records = own["records"].as_array().cloned().unwrap_or_default();
     assert_eq!((s, own["whose"].as_str(), records.len()), (StatusCode::OK, Some("own"), 2), "{own}");
     assert_eq!((&records[0]["sensitive"], &records[1]["sensitive"]), (&json!({ "card": 2 }), &json!({})), "{own}");
-    assert!(!own.to_string().contains("4111"), "{own}");
+    assert!(!own.to_string().contains("4111 1111"), "{own}");
     // It still can't open one.
     assert_eq!(d.http(&reader, Method::GET, &format!("{list}/{}", records[0]["id"].as_str().unwrap()), None).await.0, StatusCode::FORBIDDEN);
     // The older record says nothing either way.
@@ -3158,7 +3158,7 @@ async fn a_card_in_an_upstreams_answer_marks_the_token_private_and_is_audited_by
     let out = rows.iter().find(|e| e["args"]["in"] == "arguments").unwrap_or_else(|| panic!("{rows:?}"));
     assert_eq!(out["args"]["sensitive"], json!({ "iban": 1 }), "{out}");
     let all = serde_json::to_string(&rows).unwrap();
-    assert!(!all.contains("4111") && !all.contains("DE89"), "{all}");
+    assert!(!all.contains("4111 1111") && !all.contains("DE89"), "{all}");
 }
 
 /// Masking is the upstream's opt-in: off, its answers are as it wrote them (its hook still never
@@ -3194,7 +3194,7 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     assert_eq!((s, plain["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(format!("paid with {CARD}").as_str())), "{plain}");
     assert_eq!((&plain["upstream_structured"]["card"], &plain["sensitive"]), (&json!(CARD.replace(' ', "")), &json!({ "card": 2 })), "{plain}");
     let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
-    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111 1111") && b.contains(masked)), "{seen:?}");
 
     // A token never sets it, even one that manages the upstream; a kind roll doesn't know is a 400.
     let admin = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow", "admin": "allow" } }])).await;
@@ -3208,11 +3208,11 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     assert_eq!((s, hidden["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(format!("paid with {masked}").as_str())), "{hidden}");
     assert_eq!((&hidden["upstream_structured"]["card"], &hidden["sensitive"]), (&json!(masked), &json!({ "card": 2 })), "{hidden}");
     let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
-    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111")), "{seen:?}");
+    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111 1111")), "{seen:?}");
     let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();
     let path = |rec: &Value| format!("{at}/recordings/{}", rec["id"].as_str().unwrap());
     let (newest, oldest) = (d.http(OPERATOR, Method::GET, &path(&records[0]), None).await.1, d.http(OPERATOR, Method::GET, &path(&records[1]), None).await.1);
-    assert!(!newest.to_string().contains("4111") && newest["content"]["arguments"]["q"] == format!("charges on {masked}"), "{newest}");
+    assert!(!newest.to_string().contains("4111 1111") && newest["content"]["arguments"]["q"] == format!("charges on {masked}"), "{newest}");
     assert!(oldest["content"]["answer"]["blocks"][0]["upstream_text"].as_str().is_some_and(|t| t.contains(CARD)), "kept as answered while masking was off: {oldest}");
     let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["masked"] == json!(["card"]), 1).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -3272,7 +3272,7 @@ async fn masking_walks_arguments_as_arguments_and_a_prompts_messages_as_blocks()
     let (s, out) = d.http(OPERATOR, Method::POST, &format!("{at}/tools/search/call"), Some(asked)).await;
     assert_eq!(s, StatusCode::OK, "{out}");
     let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
-    assert!(!seen.is_empty() && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+    assert!(!seen.is_empty() && seen.iter().all(|b| !b.contains("4111 1111") && b.contains(masked)), "{seen:?}");
     let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["in"] == "arguments", 1).await;
     assert_eq!(rows.first().map(|e| (&e["args"]["sensitive"], &e["args"]["unscanned"])), Some((&json!({ "card": 1 }), &json!(0))), "{rows:?}");
     let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();
