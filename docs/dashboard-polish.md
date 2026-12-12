@@ -1533,7 +1533,7 @@ id), and the list reads again when the tab comes back, unless an older page is o
 A release holds uploaded files (GitHub's release assets): `POST …/releases/{id}/assets?name=` streams
 the body to object storage as it comes (2 GiB a file, 100 a release, one name each), a download is
 counted, a draft's files are its writers', and deleting the release takes them. The release's card
-lists them above its source code, with an upload for its writers (#ASSETS).
+lists them above its source code, with an upload for its writers (#2577).
 
 ## Next
 
