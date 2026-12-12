@@ -131,6 +131,7 @@ fn what_a_disconnect_stops() {
         (es, "POST", "/i/_search"),
         (es, "POST", "/_async_search"),
         (es, "POST", "/i/_pit?keep_alive=1m"),
+        (os, "POST", "/i/_search/point_in_time?keep_alive=1m"),
         (es, "POST", "/_query"),
         (es, "POST", "/_analyze"),
         (es, "POST", "/_transform/_preview"),
@@ -155,7 +156,6 @@ fn what_a_disconnect_stops() {
         (es, "POST", "/_ingest/pipeline/p/_simulate"),
         (es, "DELETE", "/_search/scroll"),
         (es, "DELETE", "/_pit"),
-        (os, "POST", "/i/_search/point_in_time?keep_alive=1m"),
         (os, "POST", "/_plugins/_ml/models/m/_predict"),
     ];
     for (d, m, uri) in stops {

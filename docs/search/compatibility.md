@@ -1674,7 +1674,7 @@ Checked against Elasticsearch 9.5.5 (captures in
 
   | Request | When its client disconnects |
   | --- | --- |
-  | `_search`, `_msearch`, `_count`, templates, scrolls, `_knn_search`, `_terms_enum`, `_pit` (opening one; OpenSearch's `_search/point_in_time` completes), `_rank_eval`, `_mvt`, ES\|QL, SQL, EQL, `_async_search` submit | stops (task cancelled) |
+  | `_search`, `_msearch`, `_count`, templates, scrolls, `_knn_search`, `_terms_enum`, `_pit` (opening one; OpenSearch's `_search/point_in_time` too, a read by its action), `_rank_eval`, `_mvt`, ES\|QL, SQL, EQL, `_async_search` submit | stops (task cancelled) |
   | `_bulk`, `_doc` ✓, `_create` ✓, `_update` ✓, `DELETE` of a document | completes, the document lands |
   | `_update_by_query` ✓, `_delete_by_query`, `_reindex` (remote too) | completes |
   | index creation, mappings, settings, aliases, `_refresh`, `_flush`, `_forcemerge`, `_open`/`_close`, resizes, rollovers | completes |
