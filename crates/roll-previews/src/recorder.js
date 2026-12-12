@@ -37,9 +37,9 @@
 // private) and loads no stylesheet or font: every stylesheet is its rules as text (another host's
 // fetched where it allows it), with its imports in place and its relative URLs made whole. A font
 // of a family the page loaded stays a URL, made whole, when it's this page's own origin's (roll
-// reads and keeps those itself, once a preview) or another host's the recorder can't read (roll
-// keeps it when that host is one of the preview's; otherwise its text plays in a fallback font);
-// another host's it can read is a data: URL. The budgets, inside the recording's 2 MiB: CSS
+// reads and keeps those itself, once a preview) or another host's the recorder can't read or is
+// past its budget (roll keeps it: from the preview's own host, or fetched from another site's
+// https: URL when the recording is kept); another host's it can read within budget is a data: URL. The budgets, inside the recording's 2 MiB: CSS
 // 256 KiB a stylesheet and 384 KiB a snapshot, data: fonts 96 KiB each and 256 KiB in all (as
 // base64, about a third more), a
 // snapshot with all of it 1.25 MiB, and 640 KiB of events a segment. A sheet whose rules change

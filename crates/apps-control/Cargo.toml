@@ -35,7 +35,6 @@ code-sql.workspace = true
 croner.workspace = true
 flate2.workspace = true
 futures.workspace = true
-getrandom.workspace = true
 libc.workspace = true
 zeroize.workspace = true
 crc32fast.workspace = true

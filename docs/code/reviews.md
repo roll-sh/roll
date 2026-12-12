@@ -119,7 +119,9 @@ repo (409).
     kept where it's syntax.
   - Unknown languages are never comment-only.
 - **A change's paths** are everything since its merge base with the default branch, so a
-  trailing docs commit can't hide a code change.
+  trailing docs commit can't hide a code change. The merge base is the newest commit both have
+  (`git merge-base`): a branch that merged the default branch is compared with what it merged,
+  never with where it was first cut.
 - **CODEOWNERS** is GitHub's syntax, read from the first of `CODEOWNERS`, `.roll/CODEOWNERS`,
   `.github/CODEOWNERS` and `docs/CODEOWNERS`.
   - The last matching line wins, and a line without owners un-owns its paths.

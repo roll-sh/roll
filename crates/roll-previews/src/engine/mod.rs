@@ -272,6 +272,13 @@ pub struct Engine {
     routes_running: std::sync::atomic::AtomicBool,
     routes_masked: Mutex<HashMap<String, HashMap<String, String>>>,
     pub span_reader: std::sync::OnceLock<Arc<dyn crate::ports::SpanReader>>,
+    /// What shrinks a replay's photos past 1 MiB outside rolld (rolld: the runtime, in roll's
+    /// browsers image); unset, such a photo isn't kept, saying so.
+    pub shrinker: std::sync::OnceLock<Arc<dyn crate::ports::Shrinker>>,
+    /// rolld's guarded client (`roll_net::PublicOnly`, no redirects, the literal-host check, a
+    /// bounded read), for the URLs a page names on other sites: a replay's fonts from another
+    /// site. Unset, those aren't kept.
+    pub outside: std::sync::OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
     /// Who may name another environment's keys in the project's rules (rolld: roll secrets);
     /// unset, a rule's reference to one is refused.
     pub reveal: std::sync::OnceLock<Arc<dyn crate::ports::Reveal>>,
@@ -455,6 +462,8 @@ impl Engine {
             routes_running: std::sync::atomic::AtomicBool::new(false),
             routes_masked: Mutex::new(HashMap::new()),
             span_reader: std::sync::OnceLock::new(),
+            shrinker: std::sync::OnceLock::new(),
+            outside: std::sync::OnceLock::new(),
             reveal: std::sync::OnceLock::new(),
             forwards: Mutex::new(HashMap::new()),
             forwards_said: Mutex::new(HashMap::new()),

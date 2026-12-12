@@ -428,6 +428,7 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         author: None,
         opened_by: r.get(19)?,
         duplicate_of: r.get(20)?,
+        blocked: 0,
         assignee_id: r.get(15)?,
         delegate_id: r.get(16)?,
     })
@@ -514,6 +515,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Who opened an issue (its author), and the issue it was closed as a duplicate of (its number).
     ("work_items", "opened_by", "TEXT"),
     ("work_items", "duplicate_of", "INTEGER"),
+    // A draft release's target: where its tag is made when it's published (#2533's review).
+    ("releases", "target", "TEXT"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.
@@ -684,6 +687,7 @@ impl Db {
             crate::stars::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
+            crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,
@@ -1677,6 +1681,12 @@ impl Db {
         w.assignee = w.assignee_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.delegate = w.delegate_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.author = w.opened_by.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
+        // The issues it waits on that are still open: a list marks it blocked without reading each.
+        w.blocked = self.sql.query_row(
+            "SELECT COUNT(*) FROM work_blockers b JOIN work_items o ON o.id = b.blocked_by WHERE b.work_id = ? AND o.state NOT IN ('done', 'closed')",
+            [w.id.as_str()],
+            |r| r.get::<_, i64>(0),
+        )? as u32;
         Ok(w)
     }
 

@@ -2140,9 +2140,15 @@ const HELPER_ROLES: [&str; 4] = ["usage", "backup", "export", "restore"];
 
 /// Whether volume `name` exists: only an answer that lists none says no. Docker failing to answer
 /// (restarting, a timeout) is an error, never "not there".
+/// Whether Docker holds volume `name`. With no `docker` on this machine there's none: a rolld
+/// that never ran a container (no Docker, as the tests start it) still makes environments.
 async fn volume_exists(name: &str) -> anyhow::Result<bool> {
     let only = format!("name=^{}$", regex_escape(name));
-    let out = docker(&["volume", "ls", "-q", "--filter", &only]).await?;
+    let out = match docker(&["volume", "ls", "-q", "--filter", &only]).await {
+        Ok(out) => out,
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(false),
+        Err(e) => return Err(e),
+    };
     Ok(out.lines().any(|l| l.trim() == name))
 }
 

@@ -27,9 +27,6 @@ export async function fetchShare(id: string): Promise<Share | null> {
   return json === null ? null : decode(shareD, json);
 }
 
-/** The link preview (`/agents/s/<id>/opengraph-image`). */
-export const OG_IMAGE = { width: 1200, height: 630, type: "image/png", alt: "A shared roll agents thread" } as const;
-
 export interface ShareCard {
   title: string;
   owner: string;

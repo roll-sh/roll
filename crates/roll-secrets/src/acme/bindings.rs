@@ -185,7 +185,7 @@ impl Secrets {
         };
         let id = names::new_id("eab", 20);
         let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).expect("system randomness");
+        roll_crypto::random(&mut raw);
         let key = Value::new(b64(&raw));
         let sealed = dek.seal(&eab_aad(project, &id), &key);
         let names_json = names.as_ref().map(crate::json);

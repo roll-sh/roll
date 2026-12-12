@@ -11,8 +11,10 @@
 //!   and its check run happen on the repo's owner, retried until GitHub answers.
 //! - **What it reads.** The commits the push brought (reachable from `after`, not from `before`
 //!   or, for a branch other than the default, the default branch), each one's lines new against
-//!   every parent; and for such a branch, everything it adds since its merge base, so the check
-//!   stays failing while the branch still adds a value (a later clean push doesn't hide it).
+//!   every parent; and for such a branch, everything it adds since its merge base (the newest
+//!   commit it shares with the default branch, [`Code::merge_base`]: after merging the default
+//!   branch, what it merged), so the check stays failing while the branch still adds a value (a
+//!   later clean push doesn't hide it). A branch sharing no commit with it is named as unread.
 //! - **Bounded as the pre-receive hook is**: [`COMMITS`] commits, [`BYTES`] read, files up to
 //!   [`FILE`], lines up to [`LINE`], [`CANDIDATES`] candidates (one call of roll secrets' scan).
 //!   What isn't read is named in the check run, and the check fails: never passed unread.
@@ -277,8 +279,12 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
     let main = if default { None } else { code.head(r)? };
     let stops: Vec<ChangesetId> = before.into_iter().chain(main).collect();
     let mut read = Read::default();
-    // The branch since its merge base first: what the check is about.
+    // The branch since its merge base first: what the check is about. A branch that shares no
+    // commit with the default branch (within the walk) has no "since": said, never read as all.
     let mb = if default { None } else { code.merge_base(r, &head)? };
+    if !default && main.is_some() && mb.is_none() {
+        read.unread("the branch since it left the default branch: it shares no commit with it close enough to find".into());
+    }
     if let Some(mb) = mb.filter(|mb| *mb != head) {
         read.branch = true;
         for d in code.store.compare(repo, &mb, &head)? {

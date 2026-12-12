@@ -32,6 +32,7 @@ export const ISSUE_TITLE: Record<Finding["issue"], string> = {
   stored_cloud_key: "Cloud keys kept in roll",
   identity_by_name: "Identities that trust a name",
   identity_any_ref: "Identities that take any branch",
+  ca_public_domain: "CAs for public domains",
   expiring: "Expiring",
   certificate_expiring: "Certificates ending",
   stale: "Stale",

@@ -164,3 +164,36 @@ async fn mcp_event_stream_answers_share_the_callers_slots() {
     // JSON answers don't hold a stream slot.
     assert_eq!(a.send(mcp(ping, false, Some(session))).await.status(), StatusCode::OK);
 }
+
+/// An archive download holds a stream slot while it's built (each holds a blocking thread): a
+/// caller at its limit gets a 429, and a download given up frees its slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_download_takes_a_stream_slot() {
+    let (a, acme) = setup(|c| c.max_streams_per_caller = 1).await;
+    // Past the download's buffer (8 chunks of 256 KiB) even compressed: an unread download stays open.
+    let mut x: u64 = 7;
+    let noise: String = (0..4 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            char::from(b'!' + ((x >> 33) % 90) as u8)
+        })
+        .collect();
+    let (s, v) = a.req("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "big", "files": { "noise.txt": { "content": noise } } })), Some(ROOT)).await;
+    assert!(s.is_success(), "{v}");
+    let get = || Request::builder().uri("/v1/code/repos/acme/api/archive/main.tar.gz").header("authorization", format!("Bearer {acme}")).body(Body::empty()).unwrap();
+    let held = a.send(get()).await;
+    assert_eq!(held.status(), StatusCode::OK);
+    let refused = a.send(get()).await;
+    assert_eq!((refused.status(), &refused.headers()[header::RETRY_AFTER]), (StatusCode::TOO_MANY_REQUESTS, &"5".parse::<axum::http::HeaderValue>().unwrap()));
+    // Given up: its writer stops at its next chunk and the slot frees.
+    drop(held);
+    let mut status = StatusCode::TOO_MANY_REQUESTS;
+    for _ in 0..50 {
+        status = a.send(get()).await.status();
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, StatusCode::OK);
+}

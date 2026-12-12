@@ -1475,6 +1475,8 @@ pub struct WorkItem {
     pub opened_by: Option<String>,
     /// The issue (its number, same repo) it was closed as a duplicate of.
     pub duplicate_of: Option<i64>,
+    /// How many of the issues it waits on aren't done or closed (a list's "blocked" mark).
+    pub blocked: u32,
     /// `assignee` as stored: the person's owner (`own_…`).
     #[serde(skip)]
     pub assignee_id: Option<String>,

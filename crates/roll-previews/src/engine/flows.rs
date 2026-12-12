@@ -376,6 +376,7 @@ impl Engine {
         let mut run: Vec<(FlowsUnit, String)> = Vec::new();
         // (where, the flows, the head whose results they keep, none of their code is in the push)
         let mut kept: Vec<(String, Vec<String>, String, bool)> = Vec::new();
+        let mut shapes = HashMap::new();
         for u in units {
             let fp = u.fingerprint(&inputs);
             let pages: Vec<String> = u.flows.iter().flat_map(|f| f.pages_in(u.engine.as_deref())).collect();
@@ -387,7 +388,7 @@ impl Engine {
                 _ => None,
             };
             let not_its_code = match rebuilt {
-                Some((p, globs)) => match self.code_unreached(r, &u, p, globs).await {
+                Some((p, globs)) => match self.code_unreached(r, &u, p, globs, &mut shapes).await {
                     Ok(()) => Some(p),
                     Err(why) => {
                         let names: Vec<&str> = u.flows.iter().map(|f| f.name.as_str()).collect();
@@ -416,7 +417,7 @@ impl Engine {
         }
         for (on, names, head, coverage) in &kept {
             let why = if *coverage {
-                format!("their code isn't in this change: none of the files it touches since {} is one their scripts ran on main, and roll could see every one", short(head))
+                format!("their code isn't in this change: nothing it changes since {} is code their scripts ran on main, and roll could see all of it", short(head))
             } else {
                 format!("nothing their runs start from changed since {} (the service's build, the release, the data's branches, the flows' steps and the rules)", short(head))
             };
@@ -532,7 +533,7 @@ impl Engine {
             Err(e) if std::time::Instant::now() < until => return Err(e),
             Err(e) => {
                 warn!(preview = %r.id, error = %e, "previews: a flows' run past the flows' time");
-                FlowsShot { shot: None, on_copy: true, own_data: None, late: true }
+                FlowsShot::late()
             }
         };
         (out.on_copy, out.own_data, out.late) = (run.on_copy, run.own_data.clone(), run.late);
@@ -606,22 +607,63 @@ impl Engine {
     /// preview at an earlier revision of `u`'s service, where only the service's code changed
     /// since (docs/previews.md, "Flows picked by what a change's code reaches"): by what main's
     /// replays ran at the change's merge base ([`crate::coverage::pick`]), against every file that
-    /// differs between the two revisions (a revert of a file the run ran, or main's changes a
-    /// rebase brought in, are this run's too), with `globs` the paths only the service's browser
-    /// runs (`github.browser_paths`).
-    async fn code_unreached(&self, r: &Row, u: &FlowsUnit, p: &FlowsPassed, globs: &[String]) -> std::result::Result<(), crate::coverage::Why> {
+    /// differs between the merge base and either revision (main's coverage is the merge base's:
+    /// what the change did before the kept run is that run's code too, and a revert, or main's
+    /// changes a rebase brought in, differ there too), with `globs` the paths only the service's
+    /// browser runs (`github.browser_paths`). `shapes` keeps the files read for one push's runs.
+    async fn code_unreached(&self, r: &Row, u: &FlowsUnit, p: &FlowsPassed, globs: &[String], shapes: &mut HashMap<String, Option<crate::coverage::Shape>>) -> std::result::Result<(), crate::coverage::Why> {
         use crate::coverage::{Covered, Why};
         let (Some(from), Some(to)) = (p.revision.as_deref(), u.svc.revision.as_deref()) else { return Err(Why::PathsUnknown) };
-        let files = self.source.files_between(&u.svc.repo, from, to).await.unwrap_or_else(|e| {
-            warn!(preview = %r.id, error = %e, "previews: reading what a push changed for its flows");
-            None
-        });
-        let at = self.source.merge_base(&u.svc.repo, to).await.ok().flatten();
-        let rows = at.map(|b| self.store.flow_coverage(&r.project_id, &u.svc.name, &b).unwrap_or_default()).unwrap_or_default();
+        let repo = u.svc.repo.as_str();
+        let Some(at) = self.source.merge_base(repo, to).await.ok().flatten() else { return Err(Why::PathsUnknown) };
+        let between = |a: String, b: String| async move {
+            self.source.files_between(repo, &a, &b).await.unwrap_or_else(|e| {
+                warn!(preview = %r.id, error = %e, "previews: reading what a push changed for its flows");
+                None
+            })
+        };
+        let (Some(to_files), Some(from_files)) = (between(at.clone(), to.to_string()).await, between(at.clone(), from.to_string()).await) else { return Err(Why::PathsUnknown) };
+        // Each file once, in place only where it is in both.
+        let mut files: Vec<(String, bool)> = to_files.clone();
+        for (path, in_place) in &from_files {
+            match files.iter_mut().find(|(p, _)| p == path) {
+                Some((_, m)) => *m &= *in_place,
+                None => files.push((path.clone(), *in_place)),
+            }
+        }
+        let rows = self.store.flow_coverage(&r.project_id, &u.svc.name, &at).unwrap_or_default();
         let ran: Vec<(&str, Option<&Covered>)> = u.flows.iter().map(|f| (f.name.as_str(), rows.iter().find(|(n, s, _)| *n == f.name && *s == flows_digest(std::slice::from_ref(f))).map(|(.., c)| c))).collect();
         let seen: Vec<&Covered> = rows.iter().map(|(.., c)| c).collect();
         let browser: Vec<code_control::review::pattern::Pattern> = globs.iter().filter_map(|g| code_control::review::pattern::Pattern::new(g)).collect();
-        crate::coverage::pick(&ran, &seen, files.as_deref(), &browser)
+        let mut read = std::collections::BTreeMap::new();
+        if files.len() <= crate::coverage::MAX_CHANGED {
+            for path in crate::coverage::wanted(&ran, &files, &browser) {
+                let key = format!("{repo}\n{at}\n{from}\n{to}\n{path}");
+                if !shapes.contains_key(&key) {
+                    let at_from = from_files.iter().any(|(p, _)| *p == path);
+                    let shape = self.shape(repo, &at, &path, to, at_from.then_some(from)).await;
+                    shapes.insert(key.clone(), shape);
+                }
+                if let Some(Some(shape)) = shapes.get(&key) {
+                    read.insert(path, shape.clone());
+                }
+            }
+        }
+        crate::coverage::pick(&ran, &seen, Some(&files), &browser, &read)
+    }
+
+    /// File `path` of `repo` read where a push changed it since merge base `at` (to `to`, and to
+    /// `from` where that changed it too) and where its functions are ([`crate::coverage::shape`]):
+    /// none where it can't be read whole, within [`crate::coverage::SHAPE_BYTES`].
+    async fn shape(&self, repo: &str, at: &str, path: &str, to: &str, from: Option<&str>) -> Option<crate::coverage::Shape> {
+        let read = |rev: String| async move { self.source.file_at(repo, &rev, path, crate::coverage::SHAPE_BYTES).await.ok().flatten() };
+        let base = read(at.to_string()).await?;
+        let mut revisions = vec![read(to.to_string()).await?];
+        if let Some(from) = from {
+            revisions.push(read(from.to_string()).await?);
+        }
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || crate::coverage::shape(&path, &base, &revisions.iter().map(Vec::as_slice).collect::<Vec<_>>())).await.ok().flatten()
     }
 
     /// The flows of `shot` (a flows' run on `svc`, in `opts.engine`) that failed on timing,
@@ -705,91 +747,170 @@ impl Engine {
 
     /// One flows' run ([`Engine::flows_shot`]), the `n`th of the preview's
     /// ([`crate::flows::run_index`]), in one of the node's slots: on fresh copies of its own where
-    /// it can, else on the preview's own data (holding `own`, so one at a time there); the run and
-    /// the copies gone after. Within what's left of the flows' time (`until`): none left, it's
-    /// `late` and nothing starts.
+    /// it can (the service run again on roll's runtime, or roll apps' view of it), else on the
+    /// preview's own data (holding `own`, so one at a time there); the run, the view and the
+    /// copies gone after. Within what's left of the flows' time (`until`): none left, it's `late`
+    /// and nothing starts.
     async fn flows_try(&self, r: &Row, svc: &crate::Service, n: usize, opts: &crate::ports::ShotOptions, own: &tokio::sync::Mutex<()>, until: std::time::Instant) -> anyhow::Result<FlowsShot> {
-        let late = || FlowsShot { shot: None, on_copy: true, own_data: None, late: true };
         let _slot = self.flowing.clone().acquire_owned().await?;
         if until.saturating_duration_since(std::time::Instant::now()) < crate::flows::RUN_LEAST {
-            return Ok(late());
+            return Ok(FlowsShot::late());
         }
         let run = format!("{}@{}", svc.name, crate::flows_run(n));
         let mut made: Vec<Copy> = Vec::new();
-        let onto = self.flows_onto_copies(r, svc, n, &run, &mut made).await;
-        let _alone = match &onto {
-            Ok(Some(_)) if opts.engine.is_none() => Some(own.lock().await),
-            _ => None,
+        let onto = self.flows_onto_copies(r, svc, n, &run, &mut made, until).await;
+        let on_copies = match &onto {
+            Ok(Onto::Run) => Some(self.flows_shoot(r, &run, None, opts, until).await),
+            Ok(Onto::View(view)) => Some(self.flows_shoot(r, &svc.name, Some(view), opts, until).await),
+            Ok(Onto::Own(_)) | Err(_) => None,
         };
-        // The browser's run ends by the flows' time, whatever its own budget.
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        let opts = &crate::ports::ShotOptions { within_ms: Some(left.as_millis() as u64), ..opts.clone() };
-        let (service, on_copy, own_data) = match &onto {
-            Ok(None) => (run.as_str(), true, None),
-            // Another engine's replay never runs on the preview's own data.
-            Ok(Some(_)) if opts.engine.is_some() => ("", false, None),
-            Ok(Some(why)) => (svc.name.as_str(), false, Some(why.clone())),
-            Err(_) => ("", false, None),
-        };
-        let shot = match onto {
-            Err(e) => Err(e.context(CopiesFailed)),
-            Ok(_) if service.is_empty() => Ok(None),
-            Ok(_) => self.apps.screenshot(&r.id, service, opts).await,
-        };
-        if on_copy {
-            self.main_runs.lock().remove(&(r.id.clone(), run.clone()));
-            if let Err(e) = self.apps.remove(&r.id, &run).await {
-                warn!(preview = %r.id, error = %e, "previews: stopping the flows' run on a copy");
+        // The run, its view and the copies go, whatever happened.
+        match &onto {
+            Ok(Onto::Run) => {
+                self.main_runs.lock().remove(&(r.id.clone(), run.clone()));
+                if let Err(e) = self.apps.remove(&r.id, &run).await {
+                    warn!(preview = %r.id, error = %e, "previews: stopping the flows' run on a copy");
+                }
             }
+            Ok(Onto::View(view)) => {
+                if let Err(e) = self.apps.delete_view(&r.id, &svc.name, view).await {
+                    warn!(preview = %r.id, error = %e, "previews: deleting the view the flows ran in");
+                }
+            }
+            Ok(Onto::Own(_)) | Err(_) => {}
         }
         for Copy { b, parent, from, r#ref, kept, name } in made {
             if let Err(e) = b.delete_snapshot(&parent, &from, &r#ref, kept.as_deref(), &name).await {
                 warn!(preview = %r.id, error = %e, "previews: deleting the copy the flows ran on");
             }
         }
-        match shot {
-            Err(_) if std::time::Instant::now() >= until => Ok(late()),
-            shot => Ok(FlowsShot { shot: shot?, on_copy, own_data, late: false }),
+        let onto = match onto {
+            Err(_) if std::time::Instant::now() >= until => return Ok(FlowsShot::late()),
+            onto => onto.map_err(|e| e.context(CopiesFailed))?,
+        };
+        let why = match (onto, on_copies) {
+            (Onto::Own(why), _) => why,
+            // A holder that predates views takes none: the preview's own data, as on an older roll apps.
+            (_, Some(Err(e))) if e.is::<crate::ports::NoView>() => format!("{}'s instance is on {e}, so it takes no run in a view on a copy of the data", svc.name),
+            (_, shot) => return FlowsShot::ended(shot.unwrap_or(Ok(None)), true, None, until),
+        };
+        // Another engine's replay never runs on the preview's own data.
+        if opts.engine.is_some() {
+            return Ok(FlowsShot { shot: None, on_copy: false, own_data: None, late: false });
         }
+        let _alone = own.lock().await;
+        FlowsShot::ended(self.flows_shoot(r, &svc.name, None, opts, until).await, false, Some(why), until)
     }
 
-    /// `svc` set to run as `run` on fresh copies of every one of the preview's branches (made
-    /// into `made`): `Ok(None)`. `Ok(Some(why))` where it can't (the flows then run on the
-    /// preview's own data): its service isn't on roll's runtime, or a product can't copy its
-    /// branch. Never some copied and others shared: a run on a copy with the real queue would be
-    /// a second consumer of it, taking what the preview's own service should.
-    async fn flows_onto_copies(&self, r: &Row, svc: &crate::Service, n: usize, run: &str, made: &mut Vec<Copy>) -> anyhow::Result<Option<String>> {
+    /// A flows' run's browser run on `service` (in roll apps' `view` of it, where one is named),
+    /// ending by the flows' time whatever its own budget.
+    async fn flows_shoot(&self, r: &Row, service: &str, view: Option<&str>, opts: &crate::ports::ShotOptions, until: std::time::Instant) -> anyhow::Result<Option<crate::ports::Shot>> {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let opts = crate::ports::ShotOptions { within_ms: Some(left.as_millis() as u64), view: view.map(str::to_string), ..opts.clone() };
+        self.apps.screenshot(&r.id, service, &opts).await
+    }
+
+    /// Where `svc`'s `n`th flows' run goes: on fresh copies of every one of the preview's branches
+    /// (made into `made`), as `run` on roll's runtime ([`Onto::Run`]) or in roll apps' view
+    /// `flows-<n>` of its live deployment, ready ([`Onto::View`]); else on the preview's own
+    /// service and data, saying why ([`Onto::Own`]): roll apps here has no views, a product can't
+    /// copy its branch, or the view couldn't be made or failed. Never some copied and others
+    /// shared: a run on a copy with the real queue would be a second consumer of it, taking what
+    /// the preview's own service should. An `Err`: a copy the product failed to make, or the flows'
+    /// time was up before the view was ready.
+    async fn flows_onto_copies(&self, r: &Row, svc: &crate::Service, n: usize, run: &str, made: &mut Vec<Copy>, until: std::time::Instant) -> anyhow::Result<Onto> {
         let here = self.apps.live_build(&r.id, &svc.name).await.is_none() && self.apps.can_swap(&r.id, &svc.name).await.unwrap_or(false);
-        let Some(rev) = svc.revision.clone().filter(|_| here) else {
-            return Ok(Some(format!("{} runs on roll apps, which takes no run on a copy from roll", svc.name)));
-        };
+        let rev = svc.revision.clone().filter(|_| here);
+        if rev.is_none() && !self.apps.views().await {
+            return Ok(Onto::Own(format!("{} runs on roll apps, which here takes no run on a copy of the data (it predates views)", svc.name)));
+        }
         // Only this run's: another's side by side is on copies of its own.
         let name = flows_copy_name(&r.id, n);
         self.clear_copies(&r.id, &name).await?;
         let mut vars = self.resource_env(&r.id).await?;
+        let mut branches: Vec<crate::ports::BranchVars> = Vec::new();
         for res in self.store.resources(&r.id)? {
             let Some(branch) = &res.r#ref else { continue };
             let b = self.brancher(res.kind)?.clone();
             let copy = match b.snapshot(&res.parent, branch, &name).await {
                 Ok(Some(copy)) => copy,
                 // What was copied goes (the caller deletes `made`): none or all.
-                Ok(None) => return Ok(Some(format!("{}:{} can't be copied", res.kind.as_str(), res.parent))),
+                Ok(None) => return Ok(Onto::Own(format!("{}:{} can't be copied", res.kind.as_str(), res.parent))),
                 Err(e) => anyhow::bail!("copying {}:{} for its flows: {e:#}", res.kind.as_str(), res.parent),
             };
             made.push(Copy { b: b.clone(), parent: res.parent.clone(), from: branch.clone(), r#ref: copy.r#ref.clone(), kept: copy.kept.clone(), name: name.clone() });
             let old = crate::names::with_standard(res.kind, b.connect(&res.parent, branch, res.kept.as_deref()).await?);
-            let new = crate::names::with_standard(res.kind, b.connect(&res.parent, &copy.r#ref, copy.kept.as_deref()).await?);
-            swap(&mut vars, &old, &new);
+            let raw = b.connect(&res.parent, &copy.r#ref, copy.kept.as_deref()).await?;
+            swap(&mut vars, &old, &crate::names::with_standard(res.kind, raw.clone()));
+            branches.push((res.kind, res.parent.clone(), raw));
         }
-        self.main_runs.lock().insert((r.id.clone(), run.to_string()), (rev, vars));
-        Ok(None)
+        if let Some(rev) = rev {
+            self.main_runs.lock().insert((r.id.clone(), run.to_string()), (rev, vars));
+            return Ok(Onto::Run);
+        }
+        let view = flows_view_name(n);
+        Ok(match self.flows_view(r, svc, &view, &vars, &branches, until).await? {
+            Ok(()) => Onto::View(view),
+            Err(why) => Onto::Own(why),
+        })
     }
 
-    /// The copies flows' runs make, every share's, gone where one is left (a crash before they
-    /// went, or a delete that failed), found by their names where each product makes them.
+    /// roll apps' view `name` of `svc` on the copies (`plain` and `branches`: their variables),
+    /// asked for again until it's ready: `Ok(Ok(()))`. `Ok(Err(why))` where it can't be (none
+    /// here, it failed, the environment is at its views' limit): the run goes on the preview's own
+    /// data. `Err`: the flows' time was up first. Gone unless it's ready, and one of that name a
+    /// crash left goes before it's made (the same name on other copies is another view).
+    async fn flows_view(&self, r: &Row, svc: &crate::Service, name: &str, plain: &[(String, String)], branches: &[crate::ports::BranchVars], until: std::time::Instant) -> anyhow::Result<std::result::Result<(), String>> {
+        let couldnt = |e: anyhow::Error| -> anyhow::Result<std::result::Result<(), String>> { Ok(Err(format!("{}'s view on a copy of the data couldn't be made: {e:#}", svc.name))) };
+        let ready = async {
+            if let Err(e) = self.apps.delete_view(&r.id, &svc.name, name).await {
+                return couldnt(e);
+            }
+            loop {
+                match self.apps.view(&r.id, &svc.name, name, plain, branches).await {
+                    Err(e) => return couldnt(e),
+                    Ok(None) => return Ok(Err(format!("{} runs on roll apps, which here takes no run on a copy of the data", svc.name))),
+                    Ok(Some(crate::ports::ViewStatus::Ready(unreached))) => {
+                        // Links with no copy roll apps shuts out of the view (fail-closed), as roll's
+                        // runtime reaches nothing it wasn't given copies of: said, so a flow that
+                        // failed calling one says why.
+                        if !unreached.is_empty() {
+                            self.store.log(&r.id, &format!("{}'s view on the copies reaches none of {} (no copy of theirs), so a page's call through them failed there, as on main's", svc.name, unreached.join(", ")))?;
+                        }
+                        return Ok(Ok(()));
+                    }
+                    Ok(Some(crate::ports::ViewStatus::Failed(why))) => return Ok(Err(format!("{}'s view on a copy of the data failed: {why}", svc.name))),
+                    Ok(Some(crate::ports::ViewStatus::Starting)) => {}
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    anyhow::bail!("{}'s view on a copy of the data wasn't ready within the flows' time", svc.name);
+                }
+                tokio::time::sleep(VIEW_POLL.min(left)).await;
+            }
+        };
+        let out = ready.await;
+        if !matches!(out, Ok(Ok(())))
+            && let Err(e) = self.apps.delete_view(&r.id, &svc.name, name).await
+        {
+            warn!(preview = %r.id, error = %e, "previews: deleting a flows' view that didn't come up");
+        }
+        out
+    }
+
+    /// The copies and views flows' runs make, every share's, gone where one is left (a crash
+    /// before they went, or a delete that failed), found by their names where each product makes
+    /// them.
     pub(super) async fn clear_flow_copies(&self, r: &Row) -> anyhow::Result<()> {
         for n in 0..crate::flows::RUN_TAGS {
             self.clear_copies(&r.id, &flows_copy_name(&r.id, n)).await?;
+        }
+        if self.apps.views().await {
+            for svc in self.store.services(&r.id)? {
+                for n in 0..crate::flows::RUN_TAGS {
+                    self.apps.delete_view(&r.id, &svc.name, &flows_view_name(n)).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -904,6 +1025,40 @@ fn flows_copy_name(id: &str, n: usize) -> String {
     match n {
         0 => format!("{}-f", branch_name(id)),
         n => format!("{}-f{}", branch_name(id), n + 1),
+    }
+}
+
+/// The name of roll apps' view the preview's `n`th flows' run on a service there runs in
+/// ([`Engine::flows_view`]): one a crash left is found by it, as the copies are.
+fn flows_view_name(n: usize) -> String {
+    format!("flows-{n}")
+}
+
+/// How often a flows' view that's starting is asked about again.
+const VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Where a flows' run goes ([`Engine::flows_onto_copies`]).
+enum Onto {
+    /// The service run again on roll's runtime as the run (`web@flows`), on the copies.
+    Run,
+    /// roll apps' view of that name, ready, on the copies.
+    View(String),
+    /// The preview's own service and data, and why.
+    Own(String),
+}
+
+impl FlowsShot {
+    /// The flows' time was up: it didn't run, or didn't finish.
+    fn late() -> FlowsShot {
+        FlowsShot { shot: None, on_copy: true, own_data: None, late: true }
+    }
+
+    /// What a browser run took: an error once the flows' time is up is `late`.
+    fn ended(shot: anyhow::Result<Option<crate::ports::Shot>>, on_copy: bool, own_data: Option<String>, until: std::time::Instant) -> anyhow::Result<FlowsShot> {
+        match shot {
+            Err(_) if std::time::Instant::now() >= until => Ok(FlowsShot::late()),
+            shot => Ok(FlowsShot { shot: shot?, on_copy, own_data, late: false }),
+        }
     }
 }
 

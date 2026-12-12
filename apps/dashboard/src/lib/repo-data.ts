@@ -10,6 +10,7 @@ import { ApiError, createCodeApi, isNotFound, type CodeApi, type Owner, type Rep
 import type { RepoLookup } from "./code-server";
 import { getToken } from "./code-token";
 import { ROLL_API } from "./roll-api";
+import { createReleasesApi, type ReleasesApi } from "./releases-api";
 import * as read from "./repo-read";
 import { hintIn } from "./signed-in-hint";
 
@@ -21,6 +22,8 @@ export function asSomeone(): boolean {
 let browser: CodeApi | null = null;
 /** roll code from the browser, as the viewer; quiet: a 401 here never opens a sign-in prompt. */
 export const viewerCode = () => (browser ??= createCodeApi(ROLL_API, getToken));
+let browserReleases: ReleasesApi | undefined;
+const viewerReleases = () => (browserReleases ??= createReleasesApi(ROLL_API, getToken));
 
 /** Whether a repo's pages read in the browser: only a repo the world can't read. */
 const inBrowser = (repo: Repo) => repo.visibility !== "public" && typeof document !== "undefined";
@@ -61,7 +64,7 @@ export async function findOwner(name: string): Promise<read.OwnerPage> {
 }
 
 export async function home(repo: Repo, rev: string) {
-  if (inBrowser(repo)) return read.readHome(viewerCode(), repo.full_name, rev);
+  if (inBrowser(repo)) return read.readHome(viewerCode(), viewerReleases(), repo.full_name, rev);
   const { loadHome } = await import("./repo-server");
   return loadHome({ data: { repo: repo.full_name, rev } });
 }
@@ -84,8 +87,21 @@ export async function commits(repo: Repo, rev: string, path?: string, cursor?: s
   return loadCommits({ data: { repo: repo.full_name, rev, path, cursor } });
 }
 
+// A release's drafts are its writers': read as the viewer whenever the browser is someone's.
+export async function releases(repo: Repo, before?: string) {
+  if (inBrowser(repo) || asSomeone()) return read.readReleases(viewerReleases(), repo.full_name, before);
+  const { loadReleases } = await import("./repo-server");
+  return loadReleases({ data: { repo: repo.full_name, before } });
+}
+
+export async function release(repo: Repo, tag: string) {
+  if (inBrowser(repo) || asSomeone()) return read.readRelease(viewerReleases(), repo.full_name, tag);
+  const { loadRelease } = await import("./repo-server");
+  return loadRelease({ data: { repo: repo.full_name, tag } });
+}
+
 export async function branches(repo: Repo) {
-  if (inBrowser(repo)) return read.readBranches(viewerCode(), repo.full_name);
+  if (inBrowser(repo)) return read.readBranches(viewerCode(), viewerReleases(), repo.full_name);
   const { loadBranches } = await import("./repo-server");
   return loadBranches({ data: { repo: repo.full_name } });
 }
@@ -127,7 +143,8 @@ export async function work(repo: Repo, tab: read.WorkTab = "active", page: { bef
 }
 
 export async function workItem(repo: Repo, number: number) {
-  if (inBrowser(repo)) return read.readWorkItem(viewerCode(), repo.full_name, number);
+  // A private repo's comments are the conversation's own read, as the viewer.
+  if (inBrowser(repo)) return { ...(await read.readWorkItem(viewerCode(), repo.full_name, number)), comments: null };
   const { loadWorkItem } = await import("./repo-server");
   return loadWorkItem({ data: { repo: repo.full_name, number } });
 }

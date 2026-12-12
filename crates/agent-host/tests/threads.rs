@@ -62,7 +62,7 @@ async fn publishing_in_a_repository_with_no_commits_makes_its_first_commit() {
     };
     let dest = tempfile::tempdir().unwrap();
     let folder = dest.path().join("app");
-    let add = Command::ProjectAdd { path: folder.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let add = Command::ProjectAdd { background: false, path: folder.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
     let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, grant(false, None)).await else { panic!() };
     let project = ProjectId(project);
     let Reply::Created { id: thread } = w.run(thread_in(&project)).await else { panic!() };
@@ -798,20 +798,21 @@ async fn files_are_written_inside_the_threads_workspace_only() {
 async fn projects_are_unique_by_path_and_removal_deletes_their_threads() {
     let fake = FakeProvider::new("codex");
     let w = World::new(vec![fake]).await;
-    let again = w.run(Command::ProjectAdd { path: w.repo.to_string_lossy().into(), name: None, clone: None }).await;
+    let again = w.run(Command::ProjectAdd { background: false, path: w.repo.to_string_lossy().into(), name: None, clone: None }).await;
     assert_eq!(again, Reply::Created { id: w.project.0.clone() });
     let s = w.state().await;
     let Some(Entity::Project(p)) = s.live.get(&(EntityKind::Project, w.project.0.clone())) else { panic!() };
     assert_eq!(p.git.as_ref().unwrap().branch.as_deref(), Some("main"));
     let clone = w
         .run(Command::ProjectAdd {
+            background: false,
             path: "/tmp/x".into(),
             name: None,
             clone: Some(RepoRef { owner: "a".into(), repo: "b".into() }),
         })
         .await;
     assert!(is_err(&clone, ErrorCode::Invalid));
-    assert!(is_err(&w.run(Command::ProjectAdd { path: "/no/such/dir".into(), name: None, clone: None }).await, ErrorCode::Invalid));
+    assert!(is_err(&w.run(Command::ProjectAdd { background: false, path: "/no/such/dir".into(), name: None, clone: None }).await, ErrorCode::Invalid));
 
     let thread = w.thread("codex", Some("hi"), true).await;
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
@@ -833,7 +834,7 @@ async fn a_failed_clone_runs_again_with_the_same_id_and_a_refusal_does_not() {
     let target = dest.path().join("app");
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
     let grant = || CodeGrant { repo: repo.clone(), url: url.to_string_lossy().into(), token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None };
-    let add = Command::ProjectAdd { path: target.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let add = Command::ProjectAdd { background: false, path: target.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
 
     let first = w.host.run_granted("clone-1".into(), "owner".into(), add.clone(), Some(grant())).await;
     assert!(is_err(&first, ErrorCode::Internal), "{first:?}");
@@ -848,7 +849,7 @@ async fn a_failed_clone_runs_again_with_the_same_id_and_a_refusal_does_not() {
     let taken = dest.path().join("taken");
     std::fs::create_dir_all(&taken).unwrap();
     std::fs::write(taken.join("mine.txt"), "x").unwrap();
-    let add = Command::ProjectAdd { path: taken.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let add = Command::ProjectAdd { background: false, path: taken.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
     let refused = w.host.run_granted("clone-2".into(), "owner".into(), add.clone(), Some(grant())).await;
     assert!(is_err(&refused, ErrorCode::Invalid), "{refused:?}");
     std::fs::remove_file(taken.join("mine.txt")).unwrap();
@@ -1372,7 +1373,7 @@ async fn keep_changes_holds_a_published_thread_until_its_change_ends() {
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
     let grant = |write| Some(CodeGrant { repo: repo.clone(), url: url.clone(), token: "rlg_t".into(), write, branch: None, expires_at: u64::MAX, github: None });
     let dest = tempfile::tempdir().unwrap();
-    let add = Command::ProjectAdd { path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let add = Command::ProjectAdd { background: false, path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
     let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, grant(false)).await else { panic!() };
     let project = ProjectId(project);
     let settings = ProjectSettings { auto_settle: AutoSettle { after_days: Some(1), on_land: true, keep_changes: true }, ..ProjectSettings::default() };
@@ -1420,7 +1421,7 @@ async fn publish_to_github_child() {
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
     let dest = tempfile::tempdir().unwrap();
     let clone = CodeGrant { repo: repo.clone(), url: src, token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None };
-    let add = Command::ProjectAdd { path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let add = Command::ProjectAdd { background: false, path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
     let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, Some(clone)).await else { panic!() };
     let create = Command::ThreadCreate {
         project: ProjectId(project),

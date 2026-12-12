@@ -3,7 +3,6 @@ import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-re
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
-import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
 import { BlockerList, ChangeAuthor, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
@@ -15,7 +14,7 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { Change, ReviewStatus } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows, type CheckRow } from "@/lib/ci";
-import { repoHead } from "@/lib/code-meta";
+import { excerpt, repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
@@ -38,13 +37,15 @@ export const Route = createFileRoute("/$owner/$repo/changes/$number")({
   },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
-    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`);
+    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`, { description: c && excerpt(c.body), card: `changes/${number}` });
   },
   component: ChangePage,
   pendingComponent: () => <TableSkeleton />,
 });
 
 const ChangeManage = lazy(() => import("@/components/repo/change-manage"));
+// A preview's panel (its flows, checks and endpoints) loads with a pull request that has one.
+const PreviewEnvironmentView = lazy(() => import("@/components/code/preview-environment").then((m) => ({ default: m.PreviewEnvironmentView })));
 
 function ChangePage() {
   const repo = Route.useRouteContext().repo.full_name;
@@ -197,7 +198,9 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
           <p className="mt-2 text-[12px] text-subtle">No preview for this pull request.</p>
         ) : p.environment ? (
           <div className="mt-2">
-            <PreviewEnvironmentView env={p.environment} compact />
+            <Suspense fallback={<p className="text-[12px] text-subtle">Loading the preview…</p>}>
+              <PreviewEnvironmentView env={p.environment} compact />
+            </Suspense>
           </div>
         ) : (
           <div className="mt-2 space-y-2">
