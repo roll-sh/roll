@@ -1457,7 +1457,7 @@ release keeps its tag. `/{owner}/{repo}/releases` lists them a page at a time, `
 is one (GitHub's addresses), `/releases/new` makes one, and the repo's home shows the latest. Agents
 have `list_releases` and `create_release`. A tag on the Tags tab links its release, or offers its
 writers to make one (#2538). A `release` event (published, a draft created, edited, deleted) goes to
-the repo's stream, its webhooks and automations, promised in the write that made it (#RELEASE_EVENTS).
+the repo's stream, its webhooks and automations, promised in the write that made it (#2540).
 
 Main's pull-request page was at its budget (1,120 KiB), so any new route put it over: the release
 pages are one splat route whose loader loads with them (`lib/releases-load.ts`), their calls a module
