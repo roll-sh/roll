@@ -882,8 +882,9 @@ whole. The environment's log
     is emptied. A seed still under way is cancelled (its job stopped).
   - **Run it again** (`POST …/environments/{env}/preview-seed`, `roll apps seed -e pv-…`,
     `apps_run_preview_seed`; any writer, who may run any job there; Render reruns a deploy hook,
-    Heroku only by recreating the review app): a `failed` or `cancelled` seed is set `due` again,
-    a compare-and-set from what it read, and runs now when the live deployment is the one it
+    Heroku only by recreating the review app): a `failed` or `cancelled` seed (or a `skipped` one
+    that now has a command and no volume) is set `due` again, a compare-and-set from what it read,
+    and runs now when the live deployment is the one it
     would run from (live, awake, none on the way, nothing changed since it went live), else after
     the next deploy goes live. One that succeeded runs again only on fresh data (a reset: 409
     saying so), one under way is a 409, one already `due` a 200 that changes nothing.

@@ -394,8 +394,8 @@ impl Apps {
     }
 
     /// `POST …/environments/{env}/preview-seed` (a person's "run it again"; any writer's, who may
-    /// run any job there): a `failed` or `cancelled` seed (or one skipped for want of a command,
-    /// now that there is one) set `due` again, a compare-and-set from the record it read. It runs
+    /// run any job there): a `failed` or `cancelled` seed (or a `skipped` one, now that it has a
+    /// command and no volume) set `due` again, a compare-and-set from the record it read. It runs
     /// now when the live deployment is the one it would run from (live, awake, nothing on the
     /// way, no change since it went live), else after the next deploy that goes live, as a data
     /// reset's does. One already `due` is left as it is; one that succeeded runs again only on
@@ -425,7 +425,8 @@ impl Apps {
                 let mut moved = Err(None);
                 s.update_state(&k, |old| {
                     let rec = old.and_then(read);
-                    let again = rec.as_ref().is_some_and(|r| matches!(r.status, SeedStatus::Failed | SeedStatus::Cancelled) || (r.status == SeedStatus::Skipped && r.error.is_none()));
+                    // Skipped: for want of a command or for a volume, neither so now (checked above).
+                    let again = rec.as_ref().is_some_and(|r| matches!(r.status, SeedStatus::Failed | SeedStatus::Cancelled | SeedStatus::Skipped));
                     moved = if again { Ok(()) } else { Err(rec) };
                     again.then(|| d.clone())
                 })?;
@@ -433,17 +434,16 @@ impl Apps {
             })
             .await?;
         if let Err(was) = moved {
-            return match was.map(|r| (r.status, r.error)) {
+            return match was.map(|r| r.status) {
                 None => Err(Error::Conflict(format!("nothing has gone live in {env} yet: its seed runs after its first deploy"))),
-                Some((SeedStatus::Due, _)) => Ok(serde_json::json!({ "seed": SeedStatus::Due, "now": false })),
-                Some((SeedStatus::Succeeded, _)) => Err(Error::Conflict(format!("{env}'s seed succeeded: a data reset (roll previews' reset) runs it again, on fresh data"))),
-                Some((SeedStatus::Skipped, why)) => Err(Error::Conflict(format!("{env}'s seed was skipped: {}", why.unwrap_or_default()))),
-                Some((_, _)) => Err(Error::Conflict(format!("{env}'s seed is running: wait for it to end"))),
+                Some(SeedStatus::Due) => Ok(serde_json::json!({ "seed": SeedStatus::Due, "now": false })),
+                Some(SeedStatus::Succeeded) => Err(Error::Conflict(format!("{env}'s seed succeeded: a data reset (roll previews' reset) runs it again, on fresh data"))),
+                Some(_) => Err(Error::Conflict(format!("{env}'s seed is running: wait for it to end"))),
             };
         }
         let now = self.seed_runs_now(&svc, &row).await;
         let log = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
-        log.line(if now { "preview seed due again: it runs now" } else { "preview seed due again: it runs after the next deploy goes live" }.to_string());
+        log.line(if now { "preview seed due again: it runs now" } else { "preview seed due again: it runs after the next deploy goes live" });
         if now {
             let (this, sid, e) = (self.clone(), service.to_string(), env.to_string());
             tokio::spawn(async move { this.preview_seed(&sid, &e).await });
