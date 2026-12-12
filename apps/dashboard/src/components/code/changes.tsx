@@ -433,6 +433,12 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   <ChangeAuthor change={c} className="font-medium text-fg" />{" "}
                   {c.state === "landed" ? "landed this on" : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
                   <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{r.default_branch}</span>
+                  {c.branch && (
+                    <>
+                      {" "}
+                      from <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{c.branch}</span>
+                    </>
+                  )}
                 </span>
                 <span className="text-subtle">·</span>
                 <span>opened {ago(c.created_at)}</span>
