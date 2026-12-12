@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 const TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\n";
 
-/// Plans one check, `test`, plus `lint` (as below) and each `[checks.wide-<n>]` (passing at once)
-/// roll.toml declares. A `test` run fails when the tree's `status` file says `fail`, sleeps for the
+/// Plans one check, `test`, plus `lint` (as below) and as many `wide-<n>` as the tree's `wide` file
+/// says (each passing at once; roll.toml declares at most 32, the runner plans what it plans). A
+/// `test` run fails when the tree's `status` file says `fail`, sleeps for the
 /// milliseconds in `delay`, and records which change it ran for and the tree's `n` (and, in
 /// `untrusted`, the `n` of trees it was told aren't the repo's own).
 #[derive(Default)]
@@ -49,7 +50,8 @@ impl Runner for FakeRunner {
         if toml.contains("[checks.lint]") {
             plan.push(queued("lint"));
         }
-        plan.extend(toml.lines().filter_map(|l| l.strip_prefix("[checks.wide-")).map(|n| queued(&format!("wide-{}", n.trim_end_matches(']')))));
+        let wide = read(tree, "wide").await.parse::<usize>().unwrap_or(0);
+        plan.extend((0..wide).map(|i| queued(&format!("wide-{i:03}"))));
         Ok(plan)
     }
 
@@ -350,13 +352,12 @@ async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     // newest 200: the head that failed `test` has that record past the window's edge, under a
     // newer head's 171, and its passing ones inside it. It still holds the landing, and the newer
     // head, once it passes, is what deploys.
-    let wide = |n: usize| (0..n).fold(TOML.to_string(), |t, i| format!("{t}[checks.wide-{i:03}]\nimage = \"busybox\"\nrun = \"true\"\n"));
     let planned = *a.runner.plans.lock();
     a.land(json!({ "delay": { "content": "1500" }, "n": { "content": "6" } })).await;
     until("the slow run to start", 10, || (*a.runner.plans.lock() > planned).then_some(())).await;
     a.land(json!({ "delay": { "content": "0" }, "n": { "content": "7" } })).await;
     let skipped = head(&a);
-    a.land(json!({ "status": { "content": "fail" }, "roll.toml": { "content": wide(50) }, "n": { "content": "8" } })).await;
+    a.land(json!({ "status": { "content": "fail" }, "wide": { "content": "50" }, "n": { "content": "8" } })).await;
     let failed = head(&a);
     let deadline = Instant::now() + Duration::from_secs(10);
     while of(&a, failed.clone()).await == Landed::Pending {
@@ -365,7 +366,7 @@ async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     }
     assert_eq!(of(&a, failed).await, Landed::Failed("test".into()));
     assert!(matches!(of(&a, skipped.clone()).await, Landed::Held(_)), "held by the head that failed");
-    a.land(json!({ "status": { "content": "pass" }, "roll.toml": { "content": wide(170) }, "n": { "content": "9" } })).await;
+    a.land(json!({ "status": { "content": "pass" }, "wide": { "content": "170" }, "n": { "content": "9" } })).await;
     let covering = head(&a);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
