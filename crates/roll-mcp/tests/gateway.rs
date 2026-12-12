@@ -1808,7 +1808,7 @@ async fn an_upstream_that_needs_more_scope_waits_for_its_person_to_approve_more(
     assert!(refused["error"].as_str().unwrap().contains("connect again") && refused["error"].as_str().unwrap().contains("issues write"), "{refused}");
     let hers = d.connection("usr_alice").await;
     assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), hers["wanted_scopes"].as_str()), (Some("step_up"), Some("issues"), Some("issues write")), "{hers}");
-    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice", "what she approved still works");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"), "what she approved still works");
     assert_eq!(d.http(&alice, Method::POST, &create, Some(json!({}))).await.1["code"], "step_up");
     let asked = {
         let idp = idp.lock().unwrap();
