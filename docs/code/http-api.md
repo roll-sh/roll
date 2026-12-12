@@ -992,6 +992,8 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null,
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
+            author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
+            duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
@@ -1004,7 +1006,7 @@ POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → Wo
 GET   /v1/code/repos/{owner}/{repo}/work/{number} → WorkItem
 GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?,
       duplicate_of?: number | null} → WorkItem    `duplicate_of`: another issue of the repo (closes this one unless `state` is given;
-      reopening drops it). A WorkItem has `author` (the person who opened it through the API, or null) and `duplicate_of`
+      reopening drops it).
       assignee: a person's name who can read the repo, or null (400 otherwise). delegate: a bot (its id,
       handle or owner/handle; 400 `not_a_bot`), or null. Delegating asks the bot as the caller (Bots): in the
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody
