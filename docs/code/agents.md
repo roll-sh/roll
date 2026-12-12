@@ -1008,7 +1008,15 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   existing complete checkout of the same repo at the path is kept; any other non-empty directory
   is refused. The clone is made in a temporary directory next to the path and moved into place
   once complete, so a failed or killed clone leaves nothing there. It goes on as long as git
-  reports progress (two minutes without any give up). The project records `repo`. The command's
+  reports progress (two minutes without any give up). The project records `repo`.
+  The dashboard asks for `background: true`. The daemon stores the project with
+  `clone_status.status = "cloning"` before replying, then mirrors Git's receiving percentage
+  up to four times a second. It fetches depth one, clears the status after the checkout is
+  installed, and fetches the remaining history using the same grant. A failed transfer or a
+  restart before checkout leaves a failed project. Adding it again with a fresh command id
+  retries. Local commands need no credentials to read the files. If the second fetch fails
+  the checkout stays shallow.
+  By default callers such as bots and automations wait for a full checkout. The command's
   30 s reply wait may run out on a big clone; the daemon finishes anyway and a retry with the
   same id gets its receipt. A clone or push that fails on the way (the network, the server, no
   progress) is `internal` and leaves no receipt, so a retry with the same id runs again; a
@@ -1016,7 +1024,7 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
 - Projects report `git.remote` without credentials, a query or a fragment
   (`https://ada:ghp_…@github.com/ada/app.git` is `https://github.com/ada/app.git`).
 - **Starting a repo from the canvas.** `POST /v1/code/agents/{owner}/machines/{machine}/projects
-  {id, repo: {name, description?, visibility?}, path?, name?}` creates the repo through
+  {id, repo: {name, description?, visibility?}, path?, name?, background?}` creates the repo through
   `POST /v1/code/repos` on the caller's behalf (a 409 means a retry, or a repo of that name: it is
   cloned as it is), lands a first commit (a README) when the repo has no history, so worktrees and
   publishing work at once, and sends `project.add` with `clone`, answering its `Reply`. MCP:
@@ -2034,9 +2042,8 @@ The surface has three views:
   workspace's, `services.projects`: those holding a repo of those groups, only those repos kept)
   come first, each with a link to its page: one with a single repo clones it, one with several
   opens to them, and their repos aren't listed again below. A project card whose repo is in exactly one roll project says "In
-  <project>", linking to its page (`roll-projects.ts`). A clone or a create shows its steps with their time (the daemon
-  answers `project.add` when the clone is done; there is no finer progress on the wire). It ends
-  on the project: Start an agent there, Open settings, or Add another. Pull merged changes is
+  <project>", linking to its page (`roll-projects.ts`). A pending project stays on the canvas
+  with its clone progress. Once ready, the dialog offers Start an agent, Open settings or Add another. Pull merged changes is
   offered on the way, on for a clone and off for a folder.
 
   **A machine that can't run an agent** (`readiness` in `lib/agents-setup.ts`, `ProviderSetup` in

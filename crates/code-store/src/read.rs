@@ -129,18 +129,25 @@ impl Store {
     }
 
     pub fn refs(&self, repo: &str) -> anyhow::Result<Vec<RefInfo>> {
-        type Row = (String, Vec<u8>, Option<Vec<u8>>, i64, i64);
-        let rows: Vec<Row> = self.db.query("SELECT name, cs, tag, version, updated_at FROM refs WHERE repo = ? ORDER BY name", [repo], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        type Row = (String, Vec<u8>, Option<Vec<u8>>, i64, i64, i64, Option<Vec<u8>>);
+        let rows: Vec<Row> = self.db.query(
+            "SELECT r.name, r.cs, r.tag, r.version, r.updated_at, c.generation, g.commit_oid
+             FROM refs r JOIN changesets c ON c.repo = r.repo AND c.id = r.cs
+             LEFT JOIN cs_git g ON g.repo = r.repo AND g.cs = r.cs
+             WHERE r.repo = ? ORDER BY r.name", [repo], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })?;
         let mut out = Vec::with_capacity(rows.len());
-        for (name, cs, tag, version, updated_at) in rows {
+        for (name, cs, tag, version, updated_at, generation, git) in rows {
             if crate::is_internal_ref(&name) {
                 continue;
             }
             let Some(cs) = ChangesetId::from_bytes(&cs) else { continue };
-            let generation = self.meta_or_404(repo, &cs)?.generation;
-            let commit = self.derive_git(repo, &cs)?.0;
+            let generation = generation as u64;
+            let commit = match git.and_then(|id| Oid::from_bytes(&id)) {
+                Some(commit) => commit,
+                None => self.derive_git(repo, &cs)?.0,
+            };
             out.push(RefInfo { name, changeset: cs, commit, tag: tag.and_then(|t| Oid::from_bytes(&t)), generation, version, updated_at });
         }
         Ok(out)

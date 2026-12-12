@@ -7,7 +7,7 @@
 //!   options. Rejections carry their reason to the user's terminal, and `remote:` lines carry
 //!   details.
 //!
-//! Packs are streamed undeltified as objects are read, in batches. Pushed packs are unpacked as
+//! Packs are streamed as objects are read, in batches. Pushed packs are unpacked as
 //! they arrive, never buffered whole.
 //!
 //! Every request charges one [`MemoryBudget`] shared by the server for what it holds (see
@@ -86,6 +86,7 @@ impl ServerConfig {
 
 struct Server {
     backend: Arc<dyn GitBackend>,
+    packs: crate::pack_cache::Cache,
     config: ServerConfig,
     budget: MemoryBudget,
 }
@@ -93,7 +94,7 @@ struct Server {
 /// The smart HTTP routes, under `/git/`.
 pub fn router(backend: Arc<dyn GitBackend>, config: ServerConfig) -> Router {
     let budget = config.budget();
-    Router::new().route("/git/{*path}", get(get_handler).post(post_handler)).with_state(Arc::new(Server { backend, config, budget }))
+    Router::new().route("/git/{*path}", get(get_handler).post(post_handler)).with_state(Arc::new(Server { backend, config, budget, packs: crate::pack_cache::Cache::new() }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,7 +217,7 @@ async fn get_handler(
         pktline::write_line(&mut b, "version 2");
         pktline::write_line(&mut b, &format!("agent={}", s.config.agent));
         pktline::write_line(&mut b, "ls-refs=unborn");
-        pktline::write_line(&mut b, "fetch=shallow filter");
+        pktline::write_line(&mut b, "fetch=shallow filter sideband-all");
         pktline::write_line(&mut b, "server-option");
         pktline::write_line(&mut b, "object-format=sha1");
         pktline::flush(&mut b);
@@ -469,9 +470,18 @@ struct FetchArgs {
     no_progress: bool,
     sideband: bool,
     deepen_requested: bool,
+    sideband_all: bool,
 }
 
 impl FetchArgs {
+    fn section(&self, out: &mut BytesMut, line: &str) {
+        if self.sideband_all {
+            pktline::write_band(out, BAND_DATA, format!("{line}\n").as_bytes());
+        } else {
+            pktline::write_line(out, line);
+        }
+    }
+
     /// One fetch argument line (shared by v0 and v2). Returns false if unknown.
     fn arg(&mut self, line: &str) -> Result<bool, UploadError> {
         let (k, v) = line.split_once(' ').unwrap_or((line, ""));
@@ -528,7 +538,9 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
         "command=fetch" => {
             let mut f = FetchArgs { sideband: true, ..Default::default() };
             for a in &args {
-                if !f.arg(a)? {
+                if a == "sideband-all" {
+                    f.sideband_all = true;
+                } else if !f.arg(a)? {
                     return Err(UploadError::Protocol(format!("unexpected fetch argument {a}")));
                 }
             }
@@ -540,22 +552,19 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
                         acks.push(*h);
                     }
                 }
-                pktline::write_line(&mut out, "acknowledgments");
+                f.section(&mut out, "acknowledgments");
                 if acks.is_empty() {
-                    pktline::write_line(&mut out, "NAK");
+                    f.section(&mut out, "NAK");
                     pktline::flush(&mut out);
                     return Ok(Body::from(out.freeze()));
                 }
                 for a in &acks {
-                    pktline::write_line(&mut out, &format!("ACK {a}"));
+                    f.section(&mut out, &format!("ACK {a}"));
                 }
-                pktline::write_line(&mut out, "ready");
+                f.section(&mut out, "ready");
                 pktline::delim(&mut out);
             }
-            let (objects, planned) = plan(s, &repo, &mut f, &mut out, true, lease).await?;
-            pktline::write_line(&mut out, "packfile");
-            let opts = PackStream { sideband: true, progress: !f.no_progress, trailing_flush: true };
-            Ok(stream_pack(s.clone(), repo, out, objects, planned, lease.clone(), opts))
+            Ok(stream_pack(s.clone(), repo, out, f, true, lease.clone()))
         }
         other => Err(UploadError::Protocol(format!("unknown command {other}"))),
     }
@@ -599,7 +608,7 @@ const PLANNED_OBJECT_BYTES: u64 = 64;
 async fn plan(
     s: &Arc<Server>,
     repo: &str,
-    f: &mut FetchArgs,
+    f: &FetchArgs,
     out: &mut BytesMut,
     v2: bool,
     lease: &Arc<Lease>,
@@ -622,13 +631,13 @@ async fn plan(
     }
     if f.deepen_requested || !f.req.client_shallow.is_empty() {
         if v2 {
-            pktline::write_line(out, "shallow-info");
+            f.section(out, "shallow-info");
         }
         for id in &plan.shallow {
-            pktline::write_line(out, &format!("shallow {id}"));
+            f.section(out, &format!("shallow {id}"));
         }
         for id in &plan.unshallow {
-            pktline::write_line(out, &format!("unshallow {id}"));
+            f.section(out, &format!("unshallow {id}"));
         }
         if v2 {
             pktline::delim(out);
@@ -675,26 +684,14 @@ async fn upload_v0(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
         // Without multi_ack the client keeps sending haves until it says `done`; the plan then
         // uses all of them.
         if f.deepen_requested || !f.req.client_shallow.is_empty() {
-            plan(s, &repo, &mut f, &mut out, false, lease).await?;
+            plan(s, &repo, &f, &mut out, false, lease).await?;
         }
         if negotiating {
             pktline::write_line(&mut out, "NAK");
         }
         return Ok(Body::from(out.freeze()));
     }
-    let (objects, planned) = plan(s, &repo, &mut f, &mut out, false, lease).await?;
-    pktline::write_line(&mut out, "NAK");
-    let sideband = f.sideband;
-    let opts = PackStream { sideband, progress: sideband && !f.no_progress, trailing_flush: sideband };
-    Ok(stream_pack(s.clone(), repo, out, objects, planned, lease.clone(), opts))
-}
-
-struct PackStream {
-    /// Side-band-64k framing (otherwise the pack is sent raw).
-    sideband: bool,
-    progress: bool,
-    /// A flush after the pack.
-    trailing_flush: bool,
+    Ok(stream_pack(s.clone(), repo, out, f, false, lease.clone()))
 }
 
 /// Streams `prefix`, then the pack (in side-band packets, or raw), then an optional flush.
@@ -706,18 +703,21 @@ struct PackStream {
 fn stream_pack(
     s: Arc<Server>,
     repo: String,
-    prefix: BytesMut,
-    objects: Vec<ObjectId>,
-    planned: Charge,
+    mut prefix: BytesMut,
+    f: FetchArgs,
+    v2: bool,
     lease: Arc<Lease>,
-    opts: PackStream,
 ) -> Body {
     const FIRST_BATCH: usize = 16;
     const MAX_BATCH: usize = 256;
     const BATCH_BYTES: u64 = 8 << 20;
     const CHUNK: usize = 1 << 16;
     const FRAMES: usize = 8;
-    let PackStream { sideband, progress, trailing_flush } = opts;
+    let sideband = f.sideband;
+    let progress = sideband && !f.no_progress;
+    // Without sideband-all, shallow-info must precede the first multiplexed packet.
+    let shallow = f.deepen_requested || !f.req.client_shallow.is_empty();
+    let early = !shallow || f.sideband_all;
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(FRAMES);
     let frame = move |data: &[u8], band: u8| -> Bytes {
         if sideband {
@@ -732,9 +732,47 @@ fn stream_pack(
     // included) and everything it holds is released.
     let gone = tx.clone();
     let work = async move {
-        let _planned = planned;
-        if tx.send(Ok(prefix.freeze())).await.is_err() {
-            return;
+        let section = if v2 { "packfile" } else { "NAK" };
+        if !shallow {
+            f.section(&mut prefix, section);
+        }
+        if early {
+            if progress {
+                pktline::write_band(&mut prefix, BAND_PROGRESS, b"roll: enumerating objects\n");
+            } else if f.sideband_all && shallow {
+                prefix.extend_from_slice(b"0005\x02");
+            }
+            if tx.send(Ok(prefix.split().freeze())).await.is_err() {
+                return;
+            }
+        }
+        let (mut objects, _planned) = match plan(&s, &repo, &f, &mut prefix, v2, &lease).await {
+            Ok(p) => p,
+            Err(e) => {
+                let message = match e {
+                    UploadError::Protocol(m) => m,
+                    UploadError::Memory(e) => e.to_string(),
+                    UploadError::Git(e) => {
+                        tracing::error!(error = %e, repo, "planning a fetch");
+                        "error planning fetch".into()
+                    }
+                };
+                let error = if early {
+                    fail(sideband, &message)
+                } else {
+                    let mut b = BytesMut::new();
+                    pktline::write_line(&mut b, &format!("ERR {message}"));
+                    b.freeze()
+                };
+                let _ = tx.send(Ok(error)).await;
+                return;
+            }
+        };
+        if shallow {
+            f.section(&mut prefix, section);
+            if tx.send(Ok(prefix.freeze())).await.is_err() {
+                return;
+            }
         }
         let refused = |e: BudgetError| {
             tracing::info!(error = %e, repo, "fetch stopped: memory budget");
@@ -748,13 +786,35 @@ fn stream_pack(
                 return;
             }
         };
-        if progress && sideband {
+        if progress {
             let msg = format!("roll: sending {} objects\n", objects.len());
             let _ = tx.send(Ok(frame(msg.as_bytes(), BAND_PROGRESS))).await;
         }
         let (mut w, header) = pack::Writer::new(objects.len() as u32);
+        if tx.send(Ok(frame(&header, BAND_DATA))).await.is_err() { return; }
+        let (cached, mut fill) = if f.req.haves.is_empty() || f.req.depth == Some(i32::MAX as u32) {
+            s.packs.lookup(&repo, &mut objects).await
+        } else {
+            (None, None)
+        };
+        if let Some(mut file) = cached {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0; CHUNK];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        w.reuse(&buf[..n]);
+                        if tx.send(Ok(frame(&buf[..n], BAND_DATA))).await.is_err() { return; }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                }
+            }
+        }
         let mut buf = BytesMut::with_capacity(CHUNK);
-        buf.extend_from_slice(&header);
         let mut next = 0;
         let mut batch_len = FIRST_BATCH;
         while next < objects.len() {
@@ -782,6 +842,8 @@ fn stream_pack(
             };
             next += batch.len();
             batch_len = (BATCH_BYTES / (bytes / batch.len() as u64).max(1)).clamp(1, MAX_BATCH as u64) as usize;
+            let mut base: Option<Object> = None;
+            let mut depth = 0;
             for (id, o) in batch.iter().zip(read) {
                 let Some(o) = o else {
                     let _ = tx.send(Ok(fail(sideband, &format!("missing object {id}")))).await;
@@ -794,9 +856,21 @@ fn stream_pack(
                         return;
                     }
                 };
-                let entry = w.entry(o.kind, &o.data);
-                held.release(o.data.len() as u64);
-                drop(o);
+                let delta = base.take().and_then(|b| {
+                    let entry = if depth < 16 { w.delta(&b, &o) } else { None };
+                    held.release(b.data.len() as u64);
+                    entry
+                });
+                let entry = match delta {
+                    Some(entry) => { depth += 1; entry }
+                    None => { depth = 0; w.entry(o.kind, &o.data) }
+                };
+                if o.kind == crate::Kind::Blob && o.data.len() <= 2 << 20 {
+                    base = Some(o);
+                } else {
+                    held.release(o.data.len() as u64);
+                    drop(o);
+                }
                 let mut e = &entry[..];
                 while !e.is_empty() {
                     let take = (CHUNK - buf.len()).min(e.len());
@@ -806,6 +880,9 @@ fn stream_pack(
                         if tx.send(Ok(frame(&buf, BAND_DATA))).await.is_err() {
                             return;
                         }
+                        if let Some(cache) = &mut fill && !cache.append(&buf).await {
+                            fill = None;
+                        }
                         buf.clear();
                     }
                 }
@@ -813,9 +890,10 @@ fn stream_pack(
                 drop(entry_charge);
             }
         }
+        if let Some(cache) = fill { cache.finish(&buf).await; }
         buf.extend_from_slice(&w.finish());
         let mut last = BytesMut::from(&frame(&buf, BAND_DATA)[..]);
-        if trailing_flush {
+        if sideband {
             pktline::flush(&mut last);
         }
         let _ = tx.send(Ok(last.freeze())).await;
@@ -826,7 +904,24 @@ fn stream_pack(
             () = gone.closed() => {}
         }
     });
-    Body::from_stream(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    // Keep an idle HTTP connection alive even for --quiet. An empty band 2 is
+    // git's keepalive. Never interleave it with raw pack bytes or shallow-info.
+    let keepalive = if progress {
+        let mut packet = BytesMut::new();
+        pktline::write_band(&mut packet, BAND_PROGRESS, b"roll: preparing pack...\r");
+        packet.freeze()
+    } else {
+        Bytes::from_static(b"0005\x02")
+    };
+    Body::from_stream(futures::stream::unfold((rx, early, keepalive), move |(mut rx, ready, keepalive)| async move {
+        let item = if sideband && ready {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+                .unwrap_or_else(|_| Some(Ok(keepalive.clone())))
+        } else {
+            rx.recv().await
+        };
+        item.map(|item| (item, (rx, true, keepalive)))
+    }))
 }
 
 fn fail(sideband: bool, msg: &str) -> Bytes {

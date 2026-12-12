@@ -84,7 +84,7 @@ async fn advertisements() {
     assert!(r.headers()["cache-control"].to_str().unwrap().contains("no-cache"));
     let l = lines(&r.bytes().await.unwrap());
     assert_eq!(l[0], "# service=git-upload-pack");
-    for want in ["version 2", "ls-refs=unborn", "fetch=shallow filter", "object-format=sha1"] {
+    for want in ["version 2", "ls-refs=unborn", "fetch=shallow filter sideband-all", "object-format=sha1"] {
         assert!(l.iter().any(|x| x == want), "{want} in {l:?}");
     }
     assert!(l.iter().any(|x| x.starts_with("agent=roll-code/")), "{l:?}");
@@ -282,4 +282,27 @@ async fn push_options_and_pusher_reach_the_backend() {
     git(home, &w, &["commit", "-qm", "b"]);
     git(home, &w, &["push", "-q", &format!("{authed}/r.git"), "main"]);
     assert_eq!(mem.pushes.lock().unwrap()[1].1.as_deref(), Some("deploy-bot"), "the authorized identity is the pusher");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_streams_before_the_history_walk_finishes() {
+    let (mem, url, _tmp) = populated().await;
+    let main = mem.ref_of("acme/app", "refs/heads/main").unwrap();
+    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+    *mem.pause_plan.lock().unwrap() = Some(resume.clone());
+    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {main}\n")) + &pkt("done\n") + "0000";
+    let mut response = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut r = reqwest::Client::new().post(format!("{url}/acme/app.git/git-upload-pack"))
+            .header("git-protocol", "version=2").body(body).send().await.unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.contains(&2) {
+            bytes.extend_from_slice(&r.chunk().await.unwrap().unwrap());
+        }
+        assert!(bytes.starts_with(pkt("packfile\n").as_bytes()));
+        r
+    }).await.expect("progress while the planner is blocked");
+    resume.notify_one();
+    let mut pack = Vec::new();
+    while let Some(b) = response.chunk().await.unwrap() { pack.extend_from_slice(&b); }
+    assert!(pack.windows(4).any(|w| w == b"PACK") && pack.ends_with(b"0000"));
 }

@@ -16,7 +16,7 @@
 
 import { ArrowDownToLine, ArrowUpRight, Archive, Check, ChevronLeft, ChevronRight, Cloud, Focus, KeyRound, Pin, PinOff, Plus, Settings2, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { commandId, expectOk, machineState, osName, reachable, type Machine, type Project, type PullOutcome, type RepoRef, type Reply } from "@/lib/agents-api";
+import { cloneLabel, commandId, expectOk, machineState, osName, reachable, type Machine, type Project, type PullOutcome, type RepoRef, type Reply } from "@/lib/agents-api";
 import type { AgentsData } from "@/lib/agents-store";
 import { shelfOf } from "@/lib/agents-inbox";
 import { closeProjectDialog, openProjectDialog, useProjectDialog } from "@/lib/agents-project-dialogs";
@@ -38,7 +38,7 @@ import { showInboxToast } from "./threads-sidebar";
 import { SlidePages } from "./slide-pages";
 import { Dialog, useKept } from "./ui/dialog";
 import { openMachineSettings } from "./provider-setup";
-import { useAgents, type AgentsCtx } from "./use-agents";
+import { useAddedProject, useAgents, type AgentsCtx } from "./use-agents";
 
 /** How many of a project's conversations are settled, snoozed or archived. */
 export function shelvedIn(data: AgentsData, project: string, now = Date.now()): number {
@@ -87,7 +87,7 @@ export function projectActions(env: ProjectActionsEnv, project: Project, opts: {
     }
   };
   const items: (MenuItem | false)[] = [
-    !!startNew && !readOnly && { label: "New agent here", icon: <Plus />, disabled: !canRunAgents(machine), onSelect: () => startNew(project.id) },
+    !!startNew && !project.clone_status && !readOnly && { label: "New agent here", icon: <Plus />, disabled: !canRunAgents(machine), onSelect: () => startNew(project.id) },
     // Online but nothing to run an agent with: the step that fixes it, right under.
     !readOnly && !!machine && (setup.state === "none" || setup.state === "login") && {
       label: setup.state === "none" ? `Set up a provider on ${machine.name}…` : `Log in to a provider on ${machine.name}…`,
@@ -101,7 +101,7 @@ export function projectActions(env: ProjectActionsEnv, project: Project, opts: {
     !!project.repo && !demo && { label: "Open in roll code", icon: <ArrowUpRight />, onSelect: () => window.location.assign(`/${project.repo!.owner}/${project.repo!.repo}`) },
     { label: "Settings", icon: <Settings2 />, onSelect: () => setAgentsView({ kind: "settings", target: `p:${project.id}` }) },
     shelved > 0 && { label: `Settled and archived (${shelved})`, icon: <Archive />, onSelect: () => openShelf(project.id) },
-    !!opts.remove && !readOnly && { label: "Remove from roll", confirm: "Remove? (the folder stays)", icon: <Trash2 />, danger: true, disabled: !online, onSelect: opts.remove },
+    !!opts.remove && !readOnly && { label: "Remove from roll", confirm: "Remove? (the folder stays)", icon: <Trash2 />, danger: true, disabled: !online || project.clone_status?.status === "cloning", onSelect: opts.remove },
   ];
   return items.filter((i): i is MenuItem => !!i);
 }
@@ -178,7 +178,8 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
   // Which kind of run it is: a rented sandbox has a step more.
   const [rented, setRented] = useState(false);
   // The clone's idempotency key: a retry after a timeout gets the daemon's receipt.
-  const [cloneId] = useState(commandId);
+  const cloneId = useRef<string | null>(null);
+  const added = useAddedProject(phase.at === "ready" ? phase.project : null);
   const chosen = list?.sizes.find((s) => s.name === size) ?? list?.sizes[0];
   const full = list ? list.sandboxes.length >= list.max : false;
   const target = "machine" in phase ? phase.machine : undefined;
@@ -201,7 +202,7 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
   const clone = async (m: Machine, step?: number) => {
     show({ at: "cloning", machine: m, since: Date.now() });
     try {
-      const reply = await client.send(m.id, { type: "project.add", path: "", clone: { owner: repo.owner, repo: repo.repo } }, cloneId);
+      const reply = await client.send(m.id, { type: "project.add", path: "", background: true, clone: { owner: repo.owner, repo: repo.repo } }, cloneId.current ??= commandId());
       const created = expectOk<{ type: "created"; id: string }>(reply, "created");
       show({ at: "ready", machine: m, project: created.id });
     } catch (e) {
@@ -364,11 +365,13 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
       : [`Clone ${repo.owner}/${repo.repo}`];
   // Which step it's on (labels.length: all done); a failure stops on its own step.
   const cloneStep = labels.length - 1;
+  const checkout = phase.at === "ready" ? (added ? added.clone_status : { status: "cloning" as const, progress: null }) : undefined;
+  if (checkout) labels[cloneStep] = cloneLabel(checkout);
   const step =
-    phase.at === "renting" ? 0 : phase.at === "starting" ? 1 : phase.at === "cloning" ? (!rented && labels.length === 2 && !online ? 0 : cloneStep) : phase.at === "ready" ? labels.length : Math.min(phase.step, cloneStep);
-  const stateOf = (i: number): StepState => (i < step ? "done" : i > step ? "next" : phase.at === "failed" ? "failed" : "now");
+    phase.at === "renting" ? 0 : phase.at === "starting" ? 1 : phase.at === "cloning" ? (!rented && labels.length === 2 && !online ? 0 : cloneStep) : phase.at === "ready" ? (checkout ? cloneStep : labels.length) : Math.min(phase.step, cloneStep);
+  const stateOf = (i: number): StepState => (i < step ? "done" : i > step ? "next" : phase.at === "failed" || checkout?.status === "failed" ? "failed" : "now");
   const since = phase.at === "starting" || phase.at === "cloning" ? phase.since : undefined;
-  const ready = phase.at === "ready" ? phase : null;
+  const ready = phase.at === "ready" && !checkout ? phase : null;
   const loggedIn = ready?.machine && client.data.machines.get(ready.machine.id)?.value.info?.providers.some((p) => p.installed && p.auth === "ready");
   return page(
     "progress",
@@ -400,6 +403,12 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
             </button>
           )}
         </div>
+      )}
+      {phase.at === "ready" && checkout?.status === "failed" && (
+        <button type="button" className={primary} onClick={() => {
+          cloneId.current = null;
+          void clone(phase.machine);
+        }}>Try again</button>
       )}
       {ready && (
         <div className="fade-in space-y-3">

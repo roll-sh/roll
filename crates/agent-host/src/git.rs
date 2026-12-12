@@ -57,6 +57,7 @@ struct Git<'a> {
     idle: Option<Duration>,
     /// Run no hooks and no fsmonitor: nothing git would start may see this invocation's env.
     sealed: bool,
+    receiving: Option<tokio::sync::watch::Sender<u8>>,
 }
 
 fn git<'a>(cwd: &'a Path, args: &[&str]) -> Git<'a> {
@@ -69,6 +70,7 @@ fn git<'a>(cwd: &'a Path, args: &[&str]) -> Git<'a> {
         allow_fail: false,
         idle: None,
         sealed: false,
+        receiving: None,
     }
 }
 
@@ -189,6 +191,25 @@ impl Git<'_> {
                 }
                 *heard.lock().unwrap() = tokio::time::Instant::now();
                 buf.extend_from_slice(&chunk[..n]);
+                if let Some(tx) = &self.receiving {
+                    // Git redraws with CR. Only mirror a parsed number, never arbitrary
+                    // stderr (server messages, local paths or credential diagnostics).
+                    for line in buf[buf.len().saturating_sub(n + 40)..].rsplit(|b| matches!(b, b'\r' | b'\n')) {
+                        if let Some(percent) = line.strip_prefix(b"Receiving objects:")
+                            .and_then(|s| std::str::from_utf8(s).ok())
+                            .and_then(|s| s.split_once('%'))
+                            .and_then(|(n, _)| n.trim().parse::<u8>().ok())
+                            && percent <= 100
+                        {
+                            tx.send_if_modified(|old| {
+                                let changed = *old < percent;
+                                *old = (*old).max(percent);
+                                changed
+                            });
+                            break;
+                        }
+                    }
+                }
                 if buf.len() > 2 * STDERR_CAP {
                     buf.drain(..buf.len() - STDERR_CAP);
                 }
@@ -805,6 +826,10 @@ pub async fn clone_into(grant: &CodeGrant, dir: &Path) -> anyhow::Result<()> {
 /// directory next to `dir` and moved into place once it is complete, so a clone that fails or
 /// is killed leaves nothing at `dir` (and its temporary directory is removed).
 pub async fn clone_into_within(grant: &CodeGrant, dir: &Path, idle: Duration) -> anyhow::Result<()> {
+    clone_checkout(grant, dir, idle, None).await
+}
+
+pub(crate) async fn clone_checkout(grant: &CodeGrant, dir: &Path, idle: Duration, receiving: Option<tokio::sync::watch::Sender<u8>>) -> anyhow::Result<()> {
     let what = || format!("{}/{}", grant.repo.owner, grant.repo.repo);
     match tokio::fs::read_dir(dir).await {
         Ok(mut entries) => {
@@ -826,14 +851,22 @@ pub async fn clone_into_within(grant: &CodeGrant, dir: &Path, idle: Duration) ->
     tokio::fs::create_dir_all(parent).await.with_context(|| format!("creating {}", parent.display()))?;
     let temp = parent.join(format!(".{name}.roll-clone-{:016x}", rand::random::<u64>()));
     let made = async {
-        git(parent, &["clone", "--progress", "--", &grant.url])
-            .arg(&temp)
+        let mut clone = git(parent, &["-c", "protocol.version=2", "clone", "--progress"]);
+        let shallow = receiving.is_some();
+        if shallow {
+            clone = clone.arg("--depth=1");
+        }
+        clone.receiving = receiving;
+        clone.arg("--").arg(&grant.url).arg(&temp)
             .bearer(&grant.token)
             .patient(idle)
             .run()
             .await
             .map_err(|e| anyhow::Error::new(Network(e)))?;
         git(&temp, &["config", "--local", CLONED_KEY, "true"]).run().await?;
+        if shallow {
+            git(&temp, &["config", "--local", "remote.origin.fetch", ALL_BRANCHES]).run().await?;
+        }
         // Over `dir` when it is an empty directory (rename replaces one), else to a new name.
         tokio::fs::rename(&temp, dir).await.with_context(|| format!("moving the clone to {}", dir.display()))
     };
@@ -842,6 +875,19 @@ pub async fn clone_into_within(grant: &CodeGrant, dir: &Path, idle: Duration) ->
         let _ = tokio::fs::remove_dir_all(&temp).await;
     }
     made
+}
+
+const ALL_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
+
+/// Complete history after the first checkout. Use the same one-repo grant, without
+/// depending on credentials for lazy blob reads by later, offline local operations.
+pub(crate) async fn complete_history(grant: &CodeGrant, dir: &Path) -> anyhow::Result<()> {
+    if git(dir, &["rev-parse", "--is-shallow-repository"]).text().await? != "true" {
+        return Ok(());
+    }
+    git(dir, &["fetch", "--progress", "--unshallow", "--no-write-fetch-head", "--", &grant.url, ALL_BRANCHES])
+        .bearer(&grant.token).patient(NETWORK_IDLE).run().await?;
+    Ok(())
 }
 
 /// One git config value, or `None` when unset.
