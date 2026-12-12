@@ -502,28 +502,31 @@ pub struct Resealed {
 /// Counts what each sealed value becomes as [`each_sealed`] goes over them.
 struct Resealing<'a> {
     sealer: &'a Sealer,
-    resealed: std::cell::Cell<u64>,
-    unopened: std::cell::Cell<u64>,
+    resealed: std::sync::atomic::AtomicU64,
+    unopened: std::sync::atomic::AtomicU64,
 }
 
 impl Resealing<'_> {
     fn one(&self, kind: &str, stored: &mut String) {
         match self.sealer.reseal_text(kind, stored) {
             roll_keyring::Reseal::Current => {}
-            roll_keyring::Reseal::Unopened => self.unopened.set(self.unopened.get() + 1),
+            roll_keyring::Reseal::Unopened => _ = self.unopened.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             roll_keyring::Reseal::New(v) => {
                 *stored = v;
-                self.resealed.set(self.resealed.get() + 1);
+                self.resealed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
 }
 
+/// The records [`each_sealed`] changed (family, id, the new record) and the repositories.
+type Rewritten = (Vec<(&'static str, String, crate::json::Value)>, Vec<(String, crate::meta::snapshots::Repository)>);
+
 /// Goes over every sealed value cluster state `st` keeps, with what it's sealed as, letting `f`
 /// replace it: the records of `st`'s families that `f` changed (family, id, the new record), and
 /// the repositories whose credentials it changed. Every place a value is sealed into a cluster's
 /// state is here; a new one goes here too (docs/search/architecture.md, "Key rotation").
-fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&str, &mut String)) -> (Vec<(&'static str, String, crate::json::Value)>, Vec<(String, crate::meta::snapshots::Repository)>) {
+fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&str, &mut String)) -> Rewritten {
     use crate::json::Value;
     use crate::xpack::{entsearch::connectors, fleet, inference, security, watcher};
     let mut changed: Vec<(&'static str, String, Value)> = Vec::new();
@@ -641,7 +644,7 @@ pub async fn reseal_cluster(cluster: &Cluster) -> EsResult<Resealed> {
     let r = Resealing { sealer: &sealer, resealed: Default::default(), unopened: Default::default() };
     let (changed, repos) = each_sealed(cluster, &cluster.state(), &|k, s| r.one(k, s));
     if changed.is_empty() && repos.is_empty() {
-        return Ok(Resealed { resealed: 0, unopened: r.unopened.get() });
+        return Ok(Resealed { resealed: 0, unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) });
     }
     let r = Resealing { sealer: &sealer, resealed: Default::default(), unopened: Default::default() };
     cluster
@@ -656,7 +659,7 @@ pub async fn reseal_cluster(cluster: &Cluster) -> EsResult<Resealed> {
             Ok(())
         })
         .await?;
-    Ok(Resealed { resealed: r.resealed.get(), unopened: r.unopened.get() })
+    Ok(Resealed { resealed: r.resealed.load(std::sync::atomic::Ordering::Relaxed), unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) })
 }
 
 /// The value of an entry [`seal_value`] made.
@@ -798,11 +801,11 @@ mod tests {
         let count = |c: &Cluster, sealer: &Sealer| {
             let r = Resealing { sealer, resealed: Default::default(), unopened: Default::default() };
             each_sealed(c, &c.state(), &|k, s| r.one(k, s));
-            (r.resealed.get(), r.unopened.get())
+            (r.resealed.load(std::sync::atomic::Ordering::Relaxed), r.unopened.load(std::sync::atomic::Ordering::Relaxed))
         };
         let alone = Sealer::from_secret(new).unwrap();
         let held = open(Sealer::from_secret(old)).await;
-        let n = count(&held, &*alone).1;
+        let n = count(&held, &alone).1;
         assert_eq!(n, 7, "two in the watch, the connector's, Fleet's, the secure setting and two credentials");
         drop(held);
 
@@ -815,9 +818,9 @@ mod tests {
         drop(c);
         // A node with the old key alone (or a value no key opens) counts it, never fails.
         let c = open(Some(alone.clone())).await;
-        assert_eq!(count(&c, &*alone), (0, 0), "every value opens with the new key alone");
+        assert_eq!(count(&c, &alone), (0, 0), "every value opens with the new key alone");
         let got = call(&c, "GET", &format!("/_connector/_secret/{id}"), "").await;
         assert!(String::from_utf8_lossy(&got.body).contains("conn-3"), "{}", String::from_utf8_lossy(&got.body));
-        assert_eq!(count(&c, &*Sealer::from_secret(old).unwrap()).1, n, "and none with the old one");
+        assert_eq!(count(&c, &Sealer::from_secret(old).unwrap()).1, n, "and none with the old one");
     }
 }
