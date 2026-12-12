@@ -151,6 +151,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/files"), get(read_files).put(write_files).layer(DefaultBodyLimit::max(crate::shell::FILES_MAX)))
         .route(&format!("{env}/sleep"), post(sleep))
         .route(&format!("{env}/data/reset"), post(reset_data))
+        .route(&format!("{env}/preview-seed"), post(seed_again))
         .route(&format!("{env}/wake"), post(wake))
         .route(&format!("{env}/variables"), get(variables).patch(change_variables))
         .route(&format!("{env}/diff"), get(env_diff))
@@ -2029,6 +2030,11 @@ async fn sleep(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
 /// previews' reset; [`Apps::reset_preview_data`]).
 async fn reset_data(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.reset_preview_data(&id, &env).await?)
+}
+
+/// `POST …/preview-seed`: a preview's failed or cancelled seed run again ([`Apps::seed_again`]).
+async fn seed_again(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.seed_again(&id, &env).await?)
 }
 
 async fn wake(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

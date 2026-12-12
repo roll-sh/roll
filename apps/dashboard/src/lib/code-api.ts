@@ -386,6 +386,37 @@ export interface Ref {
   git: string | null;
 }
 
+/** A release (docs/code/http-api.md, "Releases"): a tag with a title and notes; its downloads are its tag's archives. */
+export interface Release {
+  id: string;
+  tag: string;
+  /** Its title: the tag when it has none. */
+  name: string;
+  /** Markdown. */
+  body: string;
+  draft: boolean;
+  prerelease: boolean;
+  /** The newest published release that isn't a prerelease. */
+  latest: boolean;
+  author: { name: string; display_name: string } | null;
+  /** Its tag's changeset now; null once the tag is gone. */
+  changeset: string | null;
+  git: string | null;
+  created_at: number;
+  /** Null for a draft. */
+  published_at: number | null;
+}
+
+export interface NewRelease {
+  tag: string;
+  /** Where a new tag is made (a branch, tag or changeset); the default branch. */
+  target?: string;
+  name?: string;
+  body?: string;
+  draft?: boolean;
+  prerelease?: boolean;
+}
+
 // ── reading code ──
 
 export type EntryKind = "file" | "dir" | "symlink" | "submodule";
