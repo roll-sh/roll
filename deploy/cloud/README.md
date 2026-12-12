@@ -75,7 +75,7 @@
   the cause. Which product's p99 it was isn't in the log: `explain` (a failure's issue, `diagnose`)
   now lists the products whose p99 passed `LATENCY_P99_MS` (2000), with those minutes. Letting
   scaling go after the rollback also hit `ConcurrentUpdateException` (an update a moment before
-  still applying); it's tried three times now (#PR_NUMBER). The runs then building and deploying
+  still applying); it's tried three times now (#2581). The runs then building and deploying
   side by side (b9290a0a5's deploy, 11afe77d1's build) can't meet: the build and deploy jobs each
   have their own concurrency group, and a deploy's release pruning keeps the five newest releases,
   a fresh build's among them.
