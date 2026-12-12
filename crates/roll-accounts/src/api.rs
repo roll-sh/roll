@@ -249,10 +249,17 @@ fn signed_in_response(a: &Accounts, user: &str, issued: Issued) -> Result<Respon
 
 // ── public ──
 
-async fn info(State(a): S) -> Json<Value> {
+async fn info(State(a): S, me: Me, op: Op) -> Json<Value> {
     let sso = blocking(&a, |a| a.sso_connections()).await.is_ok_and(|c| !c.is_empty());
     let passkey = a.webauthn_site().is_ok();
-    Json(json!({ "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey } }))
+    let mut out = json!({ "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey } });
+    // The reseal under the current deployment key (docs/accounts.md, "Key rotation"): whether the
+    // previous key can go is an admin's question, so only an admin sees it.
+    if admin(&a, &me, &op).is_ok() {
+        let r = blocking(&a, |a| a.resealed()).await.ok().flatten();
+        out["reseal"] = r.map_or(json!({ "resealed": null }), |r| r.json());
+    }
+    Json(out)
 }
 
 async fn session(State(a): S, me: Me, owed: Owed, headers: HeaderMap) -> Result<Response> {

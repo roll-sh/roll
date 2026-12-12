@@ -368,6 +368,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "pg-storage",
+ "quick-xml",
  "rcgen",
  "reqwest",
  "roll-auth",
@@ -8672,6 +8673,9 @@ dependencies = [
 name = "roll-keyring"
 version = "0.1.0"
 dependencies = [
+ "code-sql",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

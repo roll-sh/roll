@@ -665,6 +665,7 @@ impl Db {
             crate::ai::store::SCHEMA,
             crate::webhooks::SCHEMA,
             crate::leaks::SCHEMA,
+            crate::reseal::SCHEMA,
             crate::github::SCHEMA,
             crate::hosts::SCHEMA,
             crate::broken::SCHEMA,
