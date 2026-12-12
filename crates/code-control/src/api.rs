@@ -294,6 +294,14 @@ async fn info(
     };
     // Who this caller reviews and comments as (so the UI knows which threads are theirs).
     let reviewer = resolved.as_ref().ok().and_then(|c| code.reviewer(c, &headers).ok()).map(|r| json!({ "kind": r.kind, "name": r.name }));
+    // The reseal under the current deployment key (docs/secrets.md, "Key rotation"): whether the
+    // previous key can go is the operator's question, never a scoped token's.
+    let reseal = match &resolved {
+        Ok(Caller::Admin) if roll_auth::Grant::on(&ext).is_none_or(|g| g.kind == roll_auth::GrantKind::Session) => {
+            Some(code.resealed()?.map_or(json!({ "resealed": null }), |r| r.json()))
+        }
+        _ => None,
+    };
     let mut caller = match resolved {
         Ok(Caller::Admin) => json!({ "kind": "admin", "owner": null }),
         Ok(Caller::Owner { name, orgs, .. }) => {
@@ -317,7 +325,7 @@ async fn info(
         Err(_) => json!({ "kind": "invalid", "owner": null }),
     };
     caller["reviewer"] = reviewer.unwrap_or(Value::Null);
-    Ok(Json(json!({
+    let mut out = json!({
         "storage": code.config.storage,
         "git_url": code.config.git_url,
         "repos": code.db.count_repos()?,
@@ -325,7 +333,11 @@ async fn info(
         "github": { "configured": code.github_hub().is_some() },
         // `operator`: rolld's gate found its operator token (ROLL_ADMIN_TOKEN) on this request.
         "auth": { "required": code.config.locked(), "operator": operator.is_some(), "caller": caller },
-    })))
+    });
+    if let Some(r) = reseal {
+        out["reseal"] = r;
+    }
+    Ok(Json(out))
 }
 
 /// Needs no caller: a name check runs before sign-in, often with a stale token in the browser, so a bad

@@ -80,7 +80,19 @@ impl Engine {
         self.take_upload(id, None, visitor)?;
         let origin = self.service_origin(id, service)?;
         let hosts = self.preview_origins(id)?;
-        let handle = self.store.visit_handle(id, user)?;
+        let mut handle = self.store.visit_handle(id, user)?;
+        // A person with no visit of previews' own (roll apps' host let them in by their own
+        // session): named by their roll handle, as a visit names them.
+        if handle == user
+            && let Some(v) = self.visitors.get().cloned()
+        {
+            let u = user.to_string();
+            if let Ok(Ok(names)) = tokio::task::spawn_blocking(move || v.names_of(&u)).await
+                && let Some(h) = names.into_iter().next().filter(|h| !h.is_empty())
+            {
+                handle = h;
+            }
+        }
         let canvas = self.store.settings(&r.project_id)?.replay_canvas;
         let masks = self.masks(id).await.ok();
         let lines: Vec<crate::RequestLine> = match &masks {
@@ -111,6 +123,16 @@ impl Engine {
             self.keep_assets(&id, &sid, &service, json);
             sid
         }))
+    }
+
+    /// A team visitor's session from a roll apps `pv-` host (rolld's `FeedbackNotes` port: apps'
+    /// proxy let `user` in by their roll session and read at most [`crate::recording::MAX`]
+    /// bytes): kept by [`Engine::keep_session`] as previews' own proxy keeps one, so the rule,
+    /// the head, the caps, the masks and the list all apply unchanged. Apps' proxy keeps no
+    /// visitor's request lines, so its timeline has no waterfall.
+    pub async fn keep_apps_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>> {
+        let now = self.store.now_ms()?;
+        self.keep_session(id, user, visitor, service, why, bytes, Vec::new(), now).await
     }
 
     /// The oldest a session may have been kept and still be read (ms): the project's `days` ago.
