@@ -213,9 +213,12 @@ server.
    durable, so its cluster's `max_in_flight` permit stays taken and no unload runs under it.
    While it waits on an endpoint it holds no pool or node slot, as above. What it holds is the
    permit, the task and the endpoint call, and it takes the slots back for the work after.
-   Searches (and an async search's submit) still stop with their client, as on Elasticsearch,
-   and so does a call to an inference endpoint, which stores nothing
-   (`search_es::rest::cancels_with_client`).
+   A call to an inference endpoint completes too, as Elasticsearch lets it answer. Searches (and
+   an async search's submit) still stop with their client, as on Elasticsearch. So does any
+   other request that only reads, known by its action (`indices:data/read/…`, `…:monitor/…`;
+   `search_es::rest::on_disconnect`), since stopping it changes nothing a client can see. A
+   write whose client went away has no connection left, so a graceful stop's HTTP drain doesn't
+   wait for it: `Node::shutdown` does, up to its deadline, then unloads by force.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

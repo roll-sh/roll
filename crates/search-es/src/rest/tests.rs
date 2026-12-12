@@ -121,3 +121,48 @@ fn reads_free_at_a_spend_cap() {
         assert!(!reads_only(d, m, p), "{m} {p}");
     }
 }
+
+/// A disconnect stops a search and anything else that only reads; every write, an inference
+/// call and a `DELETE` of a scroll or a point in time complete, as on Elasticsearch.
+#[test]
+fn what_a_disconnect_stops() {
+    let (es, os) = (Dialect::Elasticsearch, Dialect::OpenSearch);
+    let stops = [
+        (es, "POST", "/i/_search"),
+        (es, "POST", "/_async_search"),
+        (es, "POST", "/i/_pit?keep_alive=1m"),
+        (es, "POST", "/_query"),
+        (es, "POST", "/_analyze"),
+        (es, "POST", "/_transform/_preview"),
+        (es, "POST", "/_ml/datafeeds/d/_preview"),
+        (es, "POST", "/_ml/trained_models/m/_infer"),
+        (es, "POST", "/_sql/translate"),
+        (es, "POST", "/_render/template"),
+        (es, "POST", "/_scripts/painless/_execute"),
+        (es, "POST", "/_security/_query/api_key"),
+    ];
+    let completes = [
+        (es, "PUT", "/i/_doc/1"),
+        (es, "POST", "/i/_update/1"),
+        (es, "DELETE", "/i/_doc/1"),
+        (es, "POST", "/_bulk"),
+        (es, "POST", "/i/_update_by_query"),
+        (es, "PUT", "/i"),
+        (es, "POST", "/i/_flush"),
+        (es, "PUT", "/_inference/text_embedding/e"),
+        (es, "POST", "/_inference/text_embedding/e"),
+        (es, "POST", "/_inference/chat_completion/e/_stream"),
+        (es, "POST", "/_ingest/pipeline/p/_simulate"),
+        (es, "DELETE", "/_search/scroll"),
+        (es, "DELETE", "/_pit"),
+        (os, "POST", "/i/_search/point_in_time?keep_alive=1m"),
+        (os, "POST", "/_plugins/_ml/models/m/_predict"),
+    ];
+    for (d, m, uri) in stops {
+        assert!(on_disconnect(d, m, uri).stops, "{m} {uri} should stop with its client");
+    }
+    for (d, m, uri) in completes {
+        assert!(!on_disconnect(d, m, uri).stops, "{m} {uri} should complete");
+    }
+    assert!(on_disconnect(es, "POST", "/i/_search").searches && !on_disconnect(es, "POST", "/_analyze").searches);
+}

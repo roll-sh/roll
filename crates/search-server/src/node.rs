@@ -601,6 +601,8 @@ pub struct Lease {
     /// A browser key's request: its running slot ([`crate::browser`]), given back when the
     /// lease ends.
     browser: Option<BrowserCharge>,
+    /// The request runs a search ([`search_es::rest::OnDisconnect`], read once).
+    searches: bool,
 }
 
 /// A request's node-wide slots: its running slot and, for a write, its slot of the writes'
@@ -822,27 +824,29 @@ impl Lease {
     /// searches with their connection (`RestCancellableNodeClient`): it runs on a task of its own
     /// that holds the lease, so its cluster stays loaded (its `in_flight` count) and the write is
     /// made durable before the lease goes back. A search is still dropped with its client, which
-    /// cancels it ([`search_es::rest::handle_shared`]), and so is a read, which has nothing to
-    /// finish.
+    /// cancels it ([`search_es::rest::handle_shared`]), and so is anything else that only reads
+    /// ([`search_es::rest::on_disconnect`]).
     pub async fn acquire_and_serve(mut self, req: EsRequest) -> EsResponse {
-        let completes = writes(&req) && !search_es::rest::cancels_with_client(self.loaded.cluster.dialect, &req.method, &req.uri);
+        let on = search_es::rest::on_disconnect(self.loaded.cluster.dialect, &req.method, &req.uri);
+        self.searches = on.searches;
+        if !writes(&req) || on.stops {
+            return self.acquire_then_serve(req).await;
+        }
         let head = EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: Vec::new(), body: bytes::Bytes::new() };
         let dialect = self.dialect;
-        let run = async move {
-            if let Err(r) = self.acquire(&req).await {
-                return search_es::rest::error_response(&r.error, &req, r.dialect);
-            }
-            self.serve(req).await
-        };
-        if !completes {
-            return run.await;
-        }
-        match tokio::spawn(run).await {
+        match tokio::spawn(self.acquire_then_serve(req)).await {
             Ok(resp) => resp,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             // The runtime is shutting down.
             Err(e) => search_es::rest::error_response(&EsError::internal(format!("the request was stopped: {e}")), &head, dialect),
         }
+    }
+
+    async fn acquire_then_serve(mut self, req: EsRequest) -> EsResponse {
+        if let Err(r) = self.acquire(&req).await {
+            return search_es::rest::error_response(&r.error, &req, r.dialect);
+        }
+        self.serve(req).await
     }
 
     /// Runs the request on its cluster ([`Lease::handle`]) and gives the lease back when it's
@@ -944,7 +948,7 @@ impl Lease {
         loaded.requests.fetch_add(1, Ordering::Relaxed);
         let admitted = self.admitted.lock().take();
         let Some(data) = &loaded.data else {
-            return search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted, self.node_slots()).await;
+            return search_es::rest::handle_shared_admitted(&loaded.cluster, req, self.searches, admitted, self.node_slots()).await;
         };
         if let Err(e) = data.ready(&loaded.cluster).await {
             // A shard whose WAL didn't replay must not be read or written yet.
@@ -959,7 +963,7 @@ impl Lease {
             // response needs (no copy on the search path).
             let err_req = reads_async_results(&req.uri)
                 .then(|| EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: req.headers.clone(), body: bytes::Bytes::new() });
-            let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted, self.node_slots()).await;
+            let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, self.searches, admitted, self.node_slots()).await;
             // A read that kept an async result longer (`keep_alive`) or opened a SQL cursor:
             // Elasticsearch answers once the new expiration is stored, so the read is
             // acknowledged like a write, and fails like one when that can't be made durable.
@@ -986,7 +990,7 @@ impl Lease {
             return resp;
         }
         let err_req = EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: req.headers.clone(), body: bytes::Bytes::new() };
-        let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted, self.node_slots()).await;
+        let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, self.searches, admitted, self.node_slots()).await;
         self.end_slots();
         // Async results the request stored go to `.async-search`, acknowledged with it.
         self.sync_async_results().await;
@@ -2989,6 +2993,7 @@ impl Node {
             link: None,
             own_address: false,
             since: None,
+            searches: false,
             browser: None,
         };
         if lease.loaded.closed.load(Ordering::SeqCst) {

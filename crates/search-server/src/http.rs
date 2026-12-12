@@ -34,7 +34,10 @@
 //! connections are gone. A request still running after [`DRAIN_TIMEOUT`] has its task
 //! cancelled ([`Node::cancel_tasks`]: a search without a timeout answers with its
 //! cancellation instead of holding the stop), and the stop goes ahead after as long again. The
-//! caller then shuts the node down ([`Node::shutdown`]), which flushes.
+//! caller then shuts the node down ([`Node::shutdown`]), which flushes. A write whose client went
+//! away runs on with no connection ([`crate::node::Lease::acquire_and_serve`]), so the drain
+//! doesn't wait for it: `Node::shutdown` does, up to its deadline (60 s from search-control),
+//! then unloads its cluster by force (its acknowledged writes are in the WAL).
 //!
 //! A connection that opens with HTTP/2's preface (cleartext with prior knowledge, or TLS with
 //! the `h2` ALPN, which only a client that offers nothing else gets) carries OTLP over gRPC
