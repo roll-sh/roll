@@ -70,7 +70,7 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
           <p className="mt-1.5 text-[13px] text-muted">A release is a tag with notes and its source code to download.{writer ? "" : " Its writers publish them."}</p>
         </div>
       ) : (
-        releases.map((r) => <ReleaseCard key={r.id} repo={full} release={r} now={now} writer={writer} linked onChanged={() => void router.invalidate()} />)
+        releases.map((r) => <ReleaseCard key={r.id} repo={full} open={repo.visibility === "public"} release={r} now={now} writer={writer} linked onChanged={() => void router.invalidate()} />)
       )}
       {(before || (releases.length === RELEASES_PAGE && last)) && (
         <nav className="flex justify-center gap-3 text-[13px]" aria-label="Pages">
@@ -103,6 +103,7 @@ function One({ release, now }: { release: Release; now: number }) {
       </Link>
       <ReleaseCard
         repo={full}
+        open={repo.visibility === "public"}
         release={release}
         now={now}
         writer={writer}

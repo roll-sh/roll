@@ -2015,8 +2015,10 @@ on the watchdog's machine, are folded in):
     - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
-- a `_bulk` whose client disconnects completes, as in Elasticsearch (decided in #2525;
-  `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back`);
+- every write whose client disconnects completes, as in Elasticsearch (`_bulk` in #2525, every
+  other write after it; compatibility.md lists the rules;
+  `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back`,
+  `::a_dropped_doc_write_completes_and_gives_everything_back`);
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
