@@ -1467,7 +1467,7 @@ of their own (`lib/releases-api.ts`), and the pull-request page loads a preview'
 A statement's machine lines name the sandbox each machine runs as (`components/billing/machine-names.ts`:
 the owner's sandboxes, read once, their `machine` to their name), its id under the name; a machine
 the owner no longer has stays its id. Billing's usage feed carries no names, so the dashboard joins
-them, for the people who see the lines (#BILL_NAMES).
+them, for the people who see the lines (#2543).
 
 ## Next
 
