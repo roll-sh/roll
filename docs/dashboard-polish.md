@@ -1491,7 +1491,7 @@ Checked sound by the review: cards gate on a public repo and read anonymously; s
 the inbox's reads and marks, reactions and archives check access first; billing names fall back
 to the id.
 
-## The twelfth review's archives and inbox (#INBOX_ARCHIVES)
+## The twelfth review's archives and inbox (#2551)
 
 Archives are bounded now: at most 8 built at once on a node, each taking one of its caller's stream
 slots (the event streams' limits; a 429 with `Retry-After` past either), and a client that takes
