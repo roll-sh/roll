@@ -615,8 +615,6 @@ struct Slots {
     /// A write: it takes a slot of the writes' share before its running slot.
     writes: bool,
     held: Mutex<HeldSlots>,
-    /// One [`Slots::take`] at a time: a second waits, then finds what the first took.
-    turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -631,11 +629,11 @@ impl Slots {
     /// Takes them as a request is admitted, or again after a remote wait: the writes' share
     /// first, holding no running slot while it waits for one, then the running slot. Each is
     /// kept as soon as it's granted, so a request dropped meanwhile gives back what it took; one
-    /// granted after the end, or while one is there already, goes back. One take at a time, and
-    /// what's held is read again before each acquire, so a request never queues twice.
+    /// granted after the end, or while one is there already, goes back. One take at a time (at
+    /// admission, then search-es's one take-back at a time per request), and what's held is read
+    /// again before each acquire, so a request never queues twice.
     async fn take(&self) {
         let Some(fair) = &self.node.fair else { return };
-        let _turn = self.turn.lock().await;
         let needs = |at: fn(&HeldSlots) -> bool| {
             let h = self.held.lock();
             !h.ended && at(&h)
@@ -1050,7 +1048,7 @@ impl Lease {
         }
         let writes = pool.is_some_and(|p| p.name == search_es::thread_pool::PoolName::Write);
         if self.node.fair.is_some() {
-            let slots = Arc::new(Slots { node: self.node.clone(), cluster: loaded.name.clone(), writes, held: Mutex::new(HeldSlots::default()), turn: tokio::sync::Mutex::new(()) });
+            let slots = Arc::new(Slots { node: self.node.clone(), cluster: loaded.name.clone(), writes, held: Mutex::new(HeldSlots::default()) });
             // Kept before it waits: a request dropped meanwhile gives back what it took.
             self.slots = Some(slots.clone());
             slots.take().await;
