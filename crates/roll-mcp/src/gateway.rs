@@ -1632,9 +1632,9 @@ pub(crate) fn result(mut envelope: Value, locked: bool) -> Value {
     }
     let mut content = Vec::new();
     if !said.is_empty() {
-        let said = said.join("\n\n");
-        // Under lockdown what's left is roll's notice alone.
-        content.push(json!({ "type": "text", "text": if locked { said } else { crate::text::Fence::fresh().upstream(&said) } }));
+        // Under lockdown what's left is roll's notice alone, once however many blocks it stands for.
+        let text = if locked { lockdown::WITHHELD_UPSTREAM.to_string() } else { crate::text::Fence::fresh().upstream(&said.join("\n\n")) };
+        content.push(json!({ "type": "text", "text": text }));
     }
     content.extend(pictures);
     content.extend(notes.into_iter().map(|n| json!({ "type": "text", "text": n })));
