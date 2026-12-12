@@ -301,7 +301,7 @@ its downloads are the archives of its tag (`/archive/{tag}.zip`, `.tar.gz`). Any
 repo reads published releases; its writers also read drafts, and make, change and delete releases
 (a bot never does: `403 bot_release`, as it pushes no tag). Deleting a release keeps its tag. A
 draft makes no tag: it remembers where (`target`) and makes it when it's published, so a draft
-announces nothing. MCP: `list_releases`, `create_release`.
+announces nothing. A tag a release makes (or takes back) is a `push` event, as a git push of it is. MCP: `list_releases`, `create_release`.
 
 ```
 GET    /releases?before=&limit= → Release[] newest first (made); drafts for writers only; `before` the
