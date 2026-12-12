@@ -1234,10 +1234,13 @@ impl Engine {
         let f = self.apps.fetch(id, &svc.name, &svc.url, access.as_deref(), path, false, most).await.ok().flatten().ok_or(false)?;
         let header = |name: &str| f.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         let stated = header("content-length").and_then(|n| n.trim().parse::<usize>().ok());
+        if f.status != 200 {
+            return Err(false);
+        }
         if f.truncated || stated.is_some_and(|n| n > most) {
             return Err(true);
         }
-        if f.status != 200 || header("content-length").is_some_and(|_| stated != Some(f.body.len())) {
+        if header("content-length").is_some_and(|_| stated != Some(f.body.len())) {
             return Err(false);
         }
         Ok((header("content-type").unwrap_or("").to_string(), f.body))
