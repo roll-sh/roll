@@ -15,7 +15,7 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { Change, ReviewStatus } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows, type CheckRow } from "@/lib/ci";
-import { repoHead } from "@/lib/code-meta";
+import { excerpt, repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
@@ -38,7 +38,7 @@ export const Route = createFileRoute("/$owner/$repo/changes/$number")({
   },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
-    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`);
+    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`, { description: c && excerpt(c.body), card: `changes/${number}` });
   },
   component: ChangePage,
   pendingComponent: () => <TableSkeleton />,
