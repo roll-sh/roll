@@ -403,10 +403,23 @@ export interface Release {
   changeset: string | null;
   /** A draft's: the changeset its tag is made at when it's published (the tag doesn't exist yet). */
   target: string | null;
+  /** Its uploaded files, oldest first. */
+  assets: ReleaseAsset[];
   git: string | null;
   created_at: number;
   /** Null for a draft. */
   published_at: number | null;
+}
+
+/** A file uploaded to a release (GitHub's release assets). */
+export interface ReleaseAsset {
+  id: string;
+  name: string;
+  size: number;
+  content_type: string;
+  /** How many times it was downloaded. */
+  downloads: number;
+  created_at: number;
 }
 
 export interface NewRelease {

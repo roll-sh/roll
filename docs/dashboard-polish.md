@@ -1530,13 +1530,18 @@ The inbox is triaged from the keyboard (GitHub's and Linear's: `j`/`k` move, `o`
 `u` read or unread, `m` mute), a read row goes back to unread (`POST /v1/code/inbox/unread`, by
 id), and the list reads again when the tab comes back, unless an older page is open (#2573).
 
+A release holds uploaded files (GitHub's release assets): `POST …/releases/{id}/assets?name=` streams
+the body to object storage as it comes (2 GiB a file, 100 a release, one name each), a download is
+counted, a draft's files are its writers', and deleting the release takes them. The release's card
+lists them above its source code, with an upload for its writers (#ASSETS).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: release assets, generated notes, a tag picker; the inbox live while it's open (it
+   - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
