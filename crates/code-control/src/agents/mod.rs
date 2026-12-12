@@ -350,6 +350,13 @@ impl Agents {
         }
     }
 
+    /// Ask just this daemon to reconnect. Pending commands follow the new link.
+    pub(crate) fn reconnect(&self, machine_id: &str) {
+        if let Some(l) = self.links.lock().get(machine_id) {
+            l.close.kick(Kick::Moved);
+        }
+    }
+
     /// Close a machine's link at once (revoked); commands waiting on it fail.
     pub(crate) fn kick(&self, machine_id: &str) {
         if let Some(l) = self.links.lock().remove(machine_id) {

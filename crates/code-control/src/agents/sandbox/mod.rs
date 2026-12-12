@@ -198,6 +198,9 @@ impl Desired {
 pub struct SandboxConfig {
     /// Where sandboxes run; `None` turns them off (creating one is a 503).
     pub backend: Option<BackendConfig>,
+    /// rolld joins the cluster before it plugs in the workspace. A lease acquired
+    /// that early must wait for the real billing account.
+    pub wait_for_namespaces: bool,
     /// What owners may pick from; the first is the default. `None`: the backend's
     /// ([`default_sizes`], or [`machines_sizes`] on roll's machines).
     pub sizes: Option<Vec<Size>>,
@@ -251,6 +254,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         SandboxConfig {
             backend: None,
+            wait_for_namespaces: false,
             sizes: None,
             rates: None,
             markup: None,
@@ -597,6 +601,11 @@ pub trait SandboxBackend: Send + Sync {
     /// Create sandbox `spec.id` and start it: the backend's id for it. If it exists already (a
     /// create whose answer was lost), its id.
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError>;
+    /// The reconciler already looked for an orphan under the sandbox lock. Backends
+    /// that do the same lookup in create can skip the second round trip.
+    async fn create_missing(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
+        self.create(spec).await
+    }
     /// The backend's id of roll's sandbox `sandbox_id`, if it has one.
     async fn find(&self, sandbox_id: &str) -> Result<Option<String>, BackendError> {
         Ok(self.tagged().await?.into_iter().find(|t| t.sandbox_id == sandbox_id).map(|t| t.backend_id))
@@ -650,6 +659,7 @@ pub struct Sandboxes {
     stopped_links: Mutex<HashMap<String, Option<u64>>>,
     /// Whose namespace owners and projects are (rolld, through `Code::set_sandbox_billing`).
     namespaces: std::sync::OnceLock<Arc<dyn Namespaces>>,
+    namespaces_ready: Notify,
     /// Roll billing, when it's on: spend caps and accounts' quotas.
     billing: std::sync::OnceLock<Arc<roll_billing::Billing>>,
     /// Sandboxes a 429 held back, by id: not tried again before then (ms; its `Retry-After`).
@@ -692,6 +702,7 @@ impl Sandboxes {
             sweeping: AtomicBool::new(false),
             stopped_links: Mutex::default(),
             namespaces: std::sync::OnceLock::new(),
+            namespaces_ready: Notify::new(),
             billing: std::sync::OnceLock::new(),
             held: Mutex::default(),
         })

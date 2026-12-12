@@ -21,7 +21,7 @@ use agent_proto::{DaemonFrame, PROTOCOL, RelayFrame, Reply, Stamped};
 use futures_util::{SinkExt, StreamExt};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest, protocol::WebSocketConfig};
 
@@ -151,6 +151,19 @@ pub async fn check(cfg: &LinkConfig) -> Result<(), LinkError> {
     }
 }
 
+/// A restored checkpoint can have a socket whose peer is long gone and a monotonic
+/// clock that barely advanced. Sample real time locally, without polling the relay.
+/// A long scheduling stall can also cause a reconnect, so only do this in the image.
+async fn resumed() {
+    loop {
+        let before = SystemTime::now();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if before.elapsed().is_ok_and(|gap| gap >= Duration::from_secs(3)) {
+            return;
+        }
+    }
+}
+
 /// Keep the link up until it stops for good or `shutdown` completes (`Ok`). Once `shutdown`
 /// completes (the daemon has stopped its work and stored its last records), the link sends what
 /// the relay doesn't have yet and closes when it's acknowledged, waiting at most [`DRAIN`]: a
@@ -159,6 +172,7 @@ pub async fn check(cfg: &LinkConfig) -> Result<(), LinkError> {
 pub async fn run(daemon: Arc<dyn Daemon>, cfg: LinkConfig, events: mpsc::UnboundedSender<LinkEvent>, shutdown: impl Future<Output = ()>) -> Result<(), LinkError> {
     tokio::pin!(shutdown);
     let (stop, stopping) = watch::channel(false);
+    let sandbox = std::env::var("IS_SANDBOX").as_deref() == Ok("1");
     let mut backoff = BACKOFF_MIN;
     loop {
         let _ = events.send(LinkEvent::Connecting);
@@ -170,7 +184,13 @@ pub async fn run(daemon: Arc<dyn Daemon>, cfg: LinkConfig, events: mpsc::Unbound
         };
         tokio::pin!(attempt);
         let end = tokio::select! {
+            biased;
             e = &mut attempt => e,
+            _ = resumed(), if sandbox => {
+                backoff = BACKOFF_MIN;
+                let _ = events.send(LinkEvent::Disconnected { error: "sandbox resumed".into(), retry: Duration::ZERO });
+                continue;
+            }
             _ = &mut shutdown => {
                 let _ = stop.send(true);
                 let _ = tokio::time::timeout(DRAIN, &mut attempt).await;
@@ -192,6 +212,10 @@ pub async fn run(daemon: Arc<dyn Daemon>, cfg: LinkConfig, events: mpsc::Unbound
         let _ = events.send(LinkEvent::Disconnected { error, retry: wait });
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
+            _ = resumed(), if sandbox => {
+                backoff = BACKOFF_MIN;
+                continue;
+            }
             _ = &mut shutdown => return Ok(()),
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);

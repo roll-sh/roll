@@ -327,13 +327,20 @@ pub async fn unique_branch(dir: &Path, prefix: &str, slug: &str) -> anyhow::Resu
 /// settings to show what publishing commits as when they name nobody.
 pub async fn global_identity() -> (Option<String>, Option<String>) {
     let dir = std::env::temp_dir();
-    let mut found = [None, None];
-    for (slot, key) in found.iter_mut().zip(["user.name", "user.email"]) {
-        if let Ok(Some(out)) = git(&dir, &["config", "--global", "--get", key]).try_run().await {
-            *slot = Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty());
-        }
+    // One process on the path to hello. With --null Git separates each key and
+    // value with a newline and terminates the value with NUL. The last value wins.
+    let args = ["config", "--global", "--null", "--get-regexp", r"^user\.(name|email)$"];
+    let Ok(Some(out)) = git(&dir, &args).try_run().await else { return (None, None) };
+    let (mut name, mut email) = (None, None);
+    for pair in String::from_utf8_lossy(&out.stdout).split_terminator('\0') {
+        let Some((key, value)) = pair.split_once('\n') else { continue };
+        let slot = match key {
+            "user.name" => &mut name,
+            "user.email" => &mut email,
+            _ => continue,
+        };
+        *slot = Some(value.trim().to_string()).filter(|s| !s.is_empty());
     }
-    let [name, email] = found;
     (name, email)
 }
 

@@ -128,10 +128,11 @@ impl PlanLimit {
 impl Code {
     /// Plug in whose namespace owners and projects are, and roll billing when it's on (rolld).
     pub fn set_sandbox_billing(&self, namespaces: Arc<dyn Namespaces>, billing: Option<Arc<roll_billing::Billing>>) {
-        let _ = self.sandboxes.namespaces.set(namespaces);
         if let Some(b) = billing {
             let _ = self.sandboxes.billing.set(b);
         }
+        let _ = self.sandboxes.namespaces.set(namespaces);
+        self.sandboxes.namespaces_ready.notify_waiters();
     }
 
     /// The account a sandbox of owner `owner_id` (made for `project`, if it was) bills now: the
