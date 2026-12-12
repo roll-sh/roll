@@ -794,8 +794,13 @@ mod tests {
         assert_eq!(call(&c, "POST", "/_fleet/secret", r#"{"value":"fleet-4"}"#).await.status, 200);
         let r = call(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.slack.account.ops.secure_url":"https://hooks.example/slack-5"}}"#).await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-        let r = call(&c, "PUT", "/_snapshot/r", r#"{"type":"s3","settings":{"bucket":"b","access_key":"ak-6","secret_key":"sk-7"}}"#).await;
-        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        // A repository's credentials as `PUT _snapshot` keeps them (registering one checks the
+        // bucket, which a test doesn't reach).
+        let sealer = c.config.sealer.clone().unwrap();
+        let kind = crate::api::snapshots::secret_kind("s3");
+        let secrets = [("access_key", "ak-6"), ("secret_key", "sk-7")].into_iter().map(|(k, v)| (k.to_string(), sealer.seal_text(kind, v))).collect();
+        let repo = crate::meta::snapshots::Repository { ty: "s3".into(), settings: Default::default(), secrets, refs_by: None };
+        c.update(move |st| Ok(st.metadata.repositories.insert("r".into(), Arc::new(repo)))).await.unwrap();
         drop(c);
         // What the new key alone opens of the state: nothing yet.
         let count = |c: &Cluster, sealer: &Sealer| {
@@ -806,7 +811,7 @@ mod tests {
         let alone = Sealer::from_secret(new).unwrap();
         let held = open(Sealer::from_secret(old)).await;
         let n = count(&held, &alone).1;
-        assert_eq!(n, 7, "two in the watch, the connector's, Fleet's, the secure setting and two credentials");
+        assert_eq!(n, 8, "the watch's password, header and path, the connector's, Fleet's, the secure setting and two credentials");
         drop(held);
 
         let z = |k: &str| Zeroizing::new(k.to_string());

@@ -10828,9 +10828,16 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
     let secret = v["id"].as_str().unwrap().to_string();
     e.control.shutdown().await.unwrap();
 
-    let start = |sealer| {
+    // Each start is a node of its own on a copy of the catalog (the one before still holds its
+    // home's cache).
+    let start = |from: std::path::PathBuf, to: &str, sealer| {
         let (mut cfg, objects) = (e.cfg.clone(), e.objects.clone());
+        cfg.home = e.home.with_extension(to);
         async move {
+            std::fs::create_dir_all(&cfg.home).unwrap();
+            for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+                let _ = std::fs::copy(from.join(f), cfg.home.join(f));
+            }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             cfg.http_port = listener.local_addr().unwrap().port();
             cfg.sealer = sealer;
@@ -10840,7 +10847,7 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
         }
     };
     let rotated = search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
-    let control = start(rotated).await;
+    let control = start(e.home.clone(), "rotated", rotated).await;
     let before = control.resealed().unwrap();
     assert!(before["resealed"] != "all" && before["clusters"]["pending"] == 1, "{before}");
     while control.store.reseal_page().unwrap() {}
@@ -10853,9 +10860,12 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
     drop(control);
 
     // The previous key gone: the password and the connector secret open.
-    let control = start(search_control::Sealer::from_secret(new)).await;
+    let control = start(e.home.with_extension("rotated"), "new-only", search_control::Sealer::from_secret(new)).await;
     let r = e.http.get(format!("http://127.0.0.1:{}/_connector/_secret/{secret}", control.cfg.http_port)).basic_auth(&user, Some(&pw)).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.json::<Value>().await.unwrap()["value"], "conn-1");
     control.shutdown().await.unwrap();
+    for h in ["rotated", "new-only"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
 }
