@@ -74,6 +74,8 @@ export interface AppsHealth {
   /** Values no key the node has opens. */
   unopened: number;
   finished_at: number | null;
+  /** Preview databases open across every project, and this node's cap on them (an older node leaves it out). */
+  template_previews?: { open: number; cap: number };
 }
 
 /**

@@ -452,6 +452,11 @@ pub struct AppsConfig {
     /// on this node's budget: each runs a database of its own (up to 1 CPU and 1 GiB while awake,
     /// and its volume). 0: none.
     pub template_previews: usize,
+    /// Template previews open at once across every project, on this node's disk
+    /// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`). The catalog doesn't say which node holds a volume
+    /// (a template's owner can move, and the fleet refuses volumes), so the deployment's count is
+    /// held to it: on one node, the node's. 0: every new one is refused.
+    pub template_previews_node: usize,
 }
 
 impl AppsConfig {
@@ -492,6 +497,7 @@ impl AppsConfig {
             keep_deployments: 10,
             keep_recent: Duration::from_secs(24 * 3600),
             template_previews: 5,
+            template_previews_node: 50,
         }
     }
 }
@@ -1484,7 +1490,7 @@ impl Apps {
 
     /// [`Apps::ensure_environment`]; `mark`: a template preview made for the previews that link
     /// it ([`template_previews::MADE`], written in the same write). A new template preview is
-    /// counted against the project's cap in that write too.
+    /// counted against the project's cap and the node's in that write too.
     pub(crate) async fn ensure_environment_as(self: &Arc<Self>, svc: &ServiceRow, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, project_name: &str, mark: bool) -> Result<EnvRow> {
         check_name("an environment name", env)?;
         // `<service>-<project>[-<env>]`, the project left out when it has the service's name
@@ -1516,7 +1522,7 @@ impl Apps {
                 }
             }
         }
-        let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, mark });
+        let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, node: self.cfg.template_previews_node, mark });
         let row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
         // A new environment's secrets have somewhere to go (best effort: none is no secrets).
         if new && !row.ephemeral

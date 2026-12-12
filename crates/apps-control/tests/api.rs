@@ -2913,6 +2913,45 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert!(w.fake.volume(&apps_control::volume_name(&id, "pv-5")).is_none_or(|v| v != b"production's rows"), "production's rows went");
 }
 
+/// Preview databases across every project are held to the node's cap
+/// (`ROLL_APPS_TEMPLATE_PREVIEWS_NODE`): past it a new one is refused before it's made, saying how
+/// many are open and the cap, and `GET /v1/apps/health` counts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_database_past_the_nodes_cap_is_refused() {
+    let w = world_with(|cfg| cfg.template_previews_node = 2).await;
+    let other = w.ws.create("", "beta", "", None).unwrap().id;
+    // roll previews (the operator, in process) makes each template's `pv-<id>` environment.
+    let operator = |path: String| {
+        let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(json!({"ephemeral": true}).to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let pv = |svc: &str, env: &str| format!("/v1/apps/services/{svc}/environments/{env}");
+    let mut dbs = Vec::new();
+    for project in [&w.project, &other] {
+        let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "db", "template": "mysql" }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{db}");
+        dbs.push(db["id"].as_str().unwrap().to_string());
+    }
+    // One in each project: both under the project's cap (5), and the node's two.
+    for id in &dbs {
+        let (st, e) = operator(pv(id, "pv-1")).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+    }
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["template_previews"], json!({"open": 2, "cap": 2}), "{h}");
+    let (st, e) = operator(pv(&dbs[0], "pv-2")).await;
+    assert_eq!((st, &e["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{e}");
+    let said = e["error"].as_str().unwrap_or_default();
+    assert!(said.contains("2 template previews are open") && said.contains("allows 2 (ROLL_APPS_TEMPLATE_PREVIEWS_NODE"), "{e}");
+    assert_eq!(call(&w.api, "GET", &pv(&dbs[0], "pv-2"), None).await.0, StatusCode::NOT_FOUND, "nothing made");
+}
+
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
 /// the template's own `pv-` environment (roll previews makes one for each service) is made, and a
 /// deploy into it is answered `inactive` with nothing started; the linking service goes without

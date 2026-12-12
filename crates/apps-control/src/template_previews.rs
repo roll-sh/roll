@@ -55,6 +55,15 @@ pub(crate) fn template_cap_refusal(open: usize, cap: usize) -> Error {
     }
 }
 
+/// The refusal past the node's cap of template previews (every project's counted: a volume's
+/// node isn't in the catalog, so the deployment's count bounds each node's).
+pub(crate) fn node_cap_refusal(open: usize, cap: usize) -> Error {
+    match cap {
+        0 => Error::Refused(Code::LimitReached, "a preview's database: this node allows no template previews (ROLL_APPS_TEMPLATE_PREVIEWS_NODE=0)".into()),
+        _ => Error::Refused(Code::LimitReached, format!("a preview's database: {open} template previews are open across every project, and this node allows {cap} (ROLL_APPS_TEMPLATE_PREVIEWS_NODE; each keeps its volume on the node's disk): close a preview first")),
+    }
+}
+
 /// Whether `row`'s volume is never backed up, and has no backups to restore: a template's preview
 /// (it goes with the preview), or a preview's environment ever seeded from another environment
 /// (its files would be that environment's data, kept under the preview's name).
@@ -213,22 +222,33 @@ impl Apps {
         .await
     }
 
-    /// Room in `project` for `more` template previews, or the refusal naming the cap: each is a
-    /// database or broker of its own (up to 1 CPU and 1 GiB while awake, and its volume on the
-    /// node's disk). A read before anything is made, so a preview of a service that links some is
-    /// refused whole; the write that makes each one counts again ([`Store::put_environment`]).
-    /// With a cap of 0 none is made, and a linking preview comes up without them.
+    /// Room in `project`, and on this node, for `more` template previews, or the refusal naming
+    /// the cap: each is a database or broker of its own (up to 1 CPU and 1 GiB while awake, and
+    /// its volume on the node's disk). A read before anything is made, so a preview of a service
+    /// that links some is refused whole; the write that makes each one counts again
+    /// ([`Store::put_environment_capped`]). With a project cap of 0 none is made, and a linking
+    /// preview comes up without them.
     pub(crate) async fn template_preview_room(self: &Arc<Self>, project: &str, more: usize) -> Result<()> {
-        let cap = self.cfg.template_previews;
+        let (cap, node) = (self.cfg.template_previews, self.cfg.template_previews_node);
         if more == 0 || cap == 0 {
             return Ok(());
         }
         let p = project.to_string();
-        let open = self.db(move |s| s.template_previews_open(&p)).await?;
-        match open + more <= cap {
-            true => Ok(()),
-            false => Err(template_cap_refusal(open, cap)),
+        let (open, all) = self.db(move |s| Ok((s.template_previews_open(&p)?, s.template_previews_open_all()?))).await?;
+        if open + more > cap {
+            return Err(template_cap_refusal(open, cap));
         }
+        match all + more <= node {
+            true => Ok(()),
+            false => Err(node_cap_refusal(all, node)),
+        }
+    }
+
+    /// `GET /v1/apps/health`'s `template_previews`: how many are open across every project, and
+    /// this node's cap on them.
+    pub(crate) async fn template_previews_health(self: &Arc<Self>) -> Result<serde_json::Value> {
+        let open = self.db(|s| s.template_previews_open_all()).await?;
+        Ok(json!({ "open": open, "cap": self.cfg.template_previews_node }))
     }
 
     /// A template service's preview environment made its own: passwords made for it (sealed),

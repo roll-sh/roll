@@ -230,6 +230,7 @@ GET /v1/code/review-requests                                                    
 GET /v1/code/inbox                                                              a person's own inbox, read by the dashboard; an agent token has none
 GET /v1/code/me/changes                                                         a person's own open pull requests across repos, read by the dashboard; an agent lists changes per repo
 GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
+GET /v1/code/repos/{owner}/{repo}/archive/{*spec}                               a download for a browser (zip or tar.gz); an agent reads files with read_file or clones
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
 DELETE /v1/code/changes/{id}/reactions/{emoji}                                  a person taking back their reaction, in the dashboard
