@@ -17,7 +17,8 @@ type S = State<Arc<Code>>;
 
 pub(crate) const SCHEMA: &str = r#"
 -- A person's reaction (`emoji`, one of GitHub's eight) on a change, an issue or a comment in one's
--- conversation (`subject_kind` 'change' | 'work' | 'comment'). `at` in unix seconds.
+-- conversation (`subject_kind` 'change' | 'work' | 'comment'). `at` in unix milliseconds: a
+-- thing's people in the order they reacted, a second apart or not.
 CREATE TABLE IF NOT EXISTS reactions (
     subject_kind TEXT NOT NULL,
     subject_id TEXT NOT NULL,
@@ -96,7 +97,7 @@ fn set(code: &Code, caller: &Caller, t: Target, emoji: &str, on: bool) -> Result
         if on {
             c.execute(
                 "INSERT INTO reactions (subject_kind, subject_id, owner_id, emoji, repo_id, at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                params![t.kind, t.id, me, emoji, t.repo, crate::db::now()],
+                params![t.kind, t.id, me, emoji, t.repo, code_store::now_ms()],
             )?;
         } else {
             c.execute("DELETE FROM reactions WHERE subject_kind = ? AND subject_id = ? AND owner_id = ? AND emoji = ?", params![t.kind, t.id, me, emoji])?;
@@ -135,10 +136,10 @@ fn list(code: &Code, caller: &Caller, kind: &'static str, id: &str) -> Result<Js
     let (_, sid) = subject(code, caller, kind, id)?;
     let me = crate::inbox::person(code, caller)?;
     let own: Vec<(String, String)> =
-        code.db.sql().query("SELECT emoji, owner_id FROM reactions WHERE subject_kind = ? AND subject_id = ? ORDER BY at", params![kind, sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        code.db.sql().query("SELECT emoji, owner_id FROM reactions WHERE subject_kind = ? AND subject_id = ? ORDER BY at, owner_id", params![kind, sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let on_comments: Vec<(String, String, String)> = code.db.sql().query(
         "SELECT r.subject_id, r.emoji, r.owner_id FROM reactions r JOIN comments c ON c.id = r.subject_id \
-         WHERE r.subject_kind = 'comment' AND c.subject_kind = ? AND c.subject_id = ? ORDER BY r.at",
+         WHERE r.subject_kind = 'comment' AND c.subject_kind = ? AND c.subject_id = ? ORDER BY r.at, r.owner_id",
         params![kind, sid],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
