@@ -262,7 +262,9 @@ GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the fil
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
-     is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one
+     is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
+     429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
+     event stream does); a client that takes nothing for 30 s ends its download
 GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
@@ -781,15 +783,16 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&before=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
-      (a comment @mentioning them; a comment where they commented before, or on an issue assigned to them; roll's own
+      (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
+      issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
       assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
-      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before`:
-      the last row's `cursor` (the next page); `all=true` keeps done rows, `done=true` lists only them. A mention
+      `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
+      the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
       given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller

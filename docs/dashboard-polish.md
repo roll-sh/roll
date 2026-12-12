@@ -1491,19 +1491,27 @@ Checked sound by the review: cards gate on a public repo and read anonymously; s
 the inbox's reads and marks, reactions and archives check access first; billing names fall back
 to the id.
 
+## The twelfth review's archives and inbox (#2551)
+
+Archives are bounded now: at most 8 built at once on a node, each taking one of its caller's stream
+slots (the event streams' limits; a 429 with `Retry-After` past either), and a client that takes
+nothing for 30 s ends its download, so a slow reader never pins a blocking thread for good
+(`streams.rs::an_archive_download_takes_a_stream_slot`). Whoever opened an issue or a pull request
+hears of comments on it, first among the people told (GitHub's and Linear's author subscription).
+The inbox pages on `(updated_at, id)` (`before_id`), so rows of one millisecond are never skipped.
+
+Link-preview cards were drawn from scratch on every request (satori and resvg on the server's loop,
+about 400 ms): what's on a card is still read on every request, so a repo made private goes
+generic at once, but a card drawn lately comes from memory (the last 64, by what's on them) and a
+conditional request whose `ETag` matches is a 304 with nothing drawn (`og-card.tsx`'s `cardFor`;
+13 ms either way against a stub API) (#2552).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
-   - Archives have no concurrency cap or stall timeout: each holds a blocking thread while a slow
-     client reads (`stream_permit` as the event stream has, and drop a writer whose chunk waits).
-   - Whoever opened an issue or a pull request isn't told of comments on it (`inbox::comment`
-     never reads `opened_by`).
-   - Inbox paging cursors on `updated_at` alone: rows of one millisecond across a page are skipped
-     (cursor on `(updated_at, id)`, as releases do); past 5,000 unreadable rows the list ends.
-   - Link-preview cards render on every request (satori and resvg on the SSR loop): memoize the
-     generic card, an LRU and an `ETag`.
+   - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - A tag made from a release sends no `push` event; archives' entry names keep `\` and drive
      letters; a release's source links can't carry a token (private repos by token).
    - Completeness: release assets, generated notes, a tag picker; inbox mute, mark unread, filters,

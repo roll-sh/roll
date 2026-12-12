@@ -1148,8 +1148,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         catalog::Act::Pinned(_) => pin.as_ref().map_or(Action::Read, |p| p.action),
         _ => row.action_with(&ctx.method, &params, json_body.as_ref(), &parts.headers),
     }];
-    if let (Some(more), Some(b)) = (row.needs_too, json_body.as_ref()) {
-        needs.extend(more(b));
+    // Judged on an empty body too: a call that sends none needs what its row says such a call needs.
+    if let Some(more) = row.needs_too {
+        needs.extend(more(json_body.as_ref().unwrap_or(&Value::Null)));
     }
     // A git push: its ref updates come first; the pack after them streams on untouched.
     let mut git_commands: Option<bytes::Bytes> = None;
