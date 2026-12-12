@@ -93,6 +93,7 @@ const PROJECT_PAGES: { label: string; path: string; also?: string }[] = [
 export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }[] = [
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
+  { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
   { label: "MCP and access", href: "/dashboard/access", also: "tokens keys oauth connections" },
   { label: "New token", href: "/dashboard/access/new", also: "api key" },
   { label: "Approvals", href: "/dashboard/access/approvals" },

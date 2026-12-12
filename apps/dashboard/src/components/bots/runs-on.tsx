@@ -1,9 +1,9 @@
-import { Cpu, KeyRound, Users } from "lucide-react";
+import { Cpu, KeyRound, Network, Users } from "lucide-react";
 import { HoverCard } from "@/components/hover";
 import type { BotRequest, Home, TurnCredential } from "@/lib/bots-api";
 import { article, decidedBy, homeText, keyName, providerName, runsOn } from "@/lib/bot-state";
 
-const ICON = { pool: Users, owner_plan: Cpu, asker_plan: Cpu, endpoint: KeyRound } as const;
+const ICON = { pool: Users, owner_plan: Cpu, asker_plan: Cpu, endpoint: KeyRound, gateway: Network } as const;
 
 /**
  * The "runs on" chip (docs/code/bots.md §10.2.6): which credential paid for a turn and where it
@@ -67,6 +67,8 @@ function label(c: TurnCredential): string {
       return "Nothing set for unattended work";
     case "pool":
       return "The org's pool";
+    case "gateway":
+      return "Model gateway";
     case "owner_plan":
     case "asker_plan":
       return `${c.plan_of ? `@${c.plan_of}'s` : (article(providerName(c.provider)) === "an" ? "An" : "A")} ${providerName(c.provider)} plan`;

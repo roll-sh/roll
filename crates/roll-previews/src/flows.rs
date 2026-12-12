@@ -348,6 +348,9 @@ pub struct FlowResult {
     /// starts from changed since, so it keeps the result its checkpoints got at this head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_from: Option<String>,
+    /// Not replayed at this head: why ([`KeptWhy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_why: Option<KeptWhy>,
     /// Needs a sign-in: the service its flows run on signed out (none in `github.logins`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
@@ -355,6 +358,19 @@ pub struct FlowResult {
     /// but never holds the change ([`quarantine`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined: Option<Quarantine>,
+}
+
+/// Why a change's push didn't replay a flow ([`FlowResult::kept_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptWhy {
+    /// Nothing its run starts from changed since it passed whole there (docs/previews.md, "The
+    /// flows a change touches").
+    Unchanged,
+    /// Its service was rebuilt, but none of the files the push touches is one its run's flows ran
+    /// on main, and roll could see every one (docs/previews.md, "Flows picked by what a change's
+    /// code reaches").
+    NotItsCode,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -737,7 +753,7 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
             let retried = checkpoints.iter().find_map(|(_, p)| p.retried.clone());
             // Not replayed at this head: its checkpoints are an earlier head's.
             let kept_from = checkpoints.iter().find_map(|(_, p)| p.kept_from.clone());
-            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone(), sign_in: None, quarantined: None };
+            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone(), kept_why: kept_from.as_ref().map(|_| KeptWhy::Unchanged), sign_in: None, quarantined: None };
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));

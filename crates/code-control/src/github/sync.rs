@@ -87,7 +87,7 @@ pub(crate) fn start_import(code: &Arc<Code>, repo_id: &str) {
         let (code, repo_id) = (code.clone(), repo_id.to_string());
         async move {
             set_import(&code, &repo_id, "importing", 0, None, None);
-            let result = code.while_owner(&repo_id, import(&code, &hub, &repo_id)).await;
+            let result = code.while_owner_yielding(&repo_id, import(&code, &hub, &repo_id)).await;
             hub.imports.lock().remove(&repo_id);
             match result {
                 // The repo moved to another node, which imports it again.

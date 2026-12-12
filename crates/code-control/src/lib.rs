@@ -22,6 +22,7 @@ pub mod kept;
 pub mod leaks;
 pub mod github;
 pub mod hosts;
+pub mod inbox;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;

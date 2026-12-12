@@ -532,7 +532,7 @@ async fn moving_passes_the_sealed_box_from_machine_to_machine() {
 /// gateway still moves, its settings by `gateway.configure`, nothing sealed. The answer names each
 /// key that stayed behind; members join again and the old machine forgets it, as in any move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
+async fn moving_from_a_roll_too_old_to_export_names_what_stayed_and_the_role_follows() {
     let w = Arc::new(world().await);
     let base = "/v1/code/agents/acme/gateway";
     let (old, old_token) = w.machine("model-access").await;
@@ -542,6 +542,12 @@ async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
     let mut n = connect(&w.url, &new_token, hello(2)).await;
     let mut m = connect(&w.url, &member_token, hello(3)).await;
     assert_eq!(w.req("PUT", base, Some(plan(&old, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    // The gateway's role is its host's (docs/code/agents.md, "Roles"), and follows it below.
+    let role = |w: Arc<World>, id: String| async move {
+        let (_, v) = w.req("GET", "/v1/code/agents/acme/machines", None, &w.owner).await;
+        v.as_array().unwrap().iter().find(|m| m["id"] == id.as_str()).unwrap()["appearance"]["role"].clone()
+    };
+    assert_eq!(role(w.clone(), old.clone()).await, "gateway");
     let pending = {
         let w = w.clone();
         let body = json!({ "machine": member });
@@ -588,6 +594,7 @@ async fn moving_from_a_roll_too_old_to_export_names_what_stayed() {
     assert_eq!((v["plan"]["host"].as_str(), v["wiped"].as_bool()), (Some(new.as_str()), Some(true)), "{v}");
     assert_eq!(v["plan"]["members"][0]["client"], "gwc_0000000000000002");
     assert_eq!(v["left"], json!([{ "what": "Anthropic's key", "why": agent_proto::gateway::MOVE_OLD_KEY }]), "the sealed key stayed, and says so");
+    assert_eq!((role(w.clone(), new.clone()).await, role(w.clone(), old.clone()).await), (json!("gateway"), Value::Null), "the role moved with it");
 }
 
 /// A public key's request as the host's gateway would get it: the whole request (head and body)

@@ -368,6 +368,26 @@ impl roll_previews::ports::Apps for RollApps {
         }
     }
 
+    /// Its template previews emptied and `preview_seed` due again (roll apps' `…/data/reset`, its
+    /// #2477): asked again a few times while roll apps answers 409 (its seed is running, or a
+    /// template preview on another node is still being emptied); an older roll apps (404) holds
+    /// nothing previews can reset.
+    async fn reset_data(&self, preview: &str, service: &str) -> anyhow::Result<Option<Vec<String>>> {
+        let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
+        let path = format!("{}/data/reset", Self::env_path(&id, &env));
+        for attempt in 0..6 {
+            match self.api.call(Method::POST, &path, Some(json!({}))).await {
+                Ok(v) => return Ok(Some(v["emptied"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())),
+                Err(e) => match e.downcast_ref::<super::Refused>().map(|r| r.status.as_u16()) {
+                    Some(404) => return Ok(None),
+                    Some(409) if attempt < 5 => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+                    _ => return Err(e),
+                },
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
     /// The `pv-` environment paused (Render's Suspend): a visit gets roll apps' "Paused" page and
     /// wakes nothing until it's resumed.
     async fn hold_down(&self, preview: &str, service: &str, down: bool) -> anyhow::Result<()> {
@@ -1051,6 +1071,10 @@ impl roll_previews::ports::Apps for Services {
 
     async fn hold_down(&self, preview: &str, service: &str, down: bool) -> anyhow::Result<()> {
         if self.local(preview, service) { Ok(()) } else { self.apps.hold_down(preview, service, down).await }
+    }
+
+    async fn reset_data(&self, preview: &str, service: &str) -> anyhow::Result<Option<Vec<String>>> {
+        if self.local(preview, service) { Ok(None) } else { self.apps.reset_data(preview, service).await }
     }
 
     async fn remove(&self, preview: &str, service: &str) -> anyhow::Result<()> {

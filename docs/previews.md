@@ -607,6 +607,28 @@ forward its hosts, and its `sleep`, `wake` and `logs`, to that holder, and a nod
 preview's lease stops its containers. Only the reconciler writes a preview's resources and
 services. The API writes only the desired state (and asks the reconciler to run).
 
+### Seeds
+
+Two seeds fill a preview, one job each:
+
+- **The project's `seed`** (step 4b above) fills roll's branched data: it runs on the fresh
+  branches before any service deploys, in the change's tree, with the preview's secrets as services
+  get them. It reaches what previews branches (Postgres, Redis, search, buckets…).
+- **roll apps' `run.preview_seed`** (`[app.run] preview_seed` in the service's `roll.toml`, read
+  from the default branch's, never the change's; Heroku's `postdeploy`, Render's
+  `initialDeployHook`) is the app's own first-deploy command: it runs in the app's image after
+  the `pv-` environment's first deploy goes live, and reaches what only the app reaches, its
+  template previews (MySQL, MongoDB, RabbitMQ: an empty volume and sealed passwords of their own,
+  never production's). On a fork's preview it runs against those empty template previews only.
+
+So a first run goes: previews' branches, the project's `seed`, the deploy, then
+`run.preview_seed`. A reset of the whole preview's data (asked for all of it, or the project's
+`reset_every_hours`) goes: branched again, roll apps' own data reset (`POST …/environments/pv-…/
+data/reset`: its template previews emptied, `run.preview_seed` due again; asked again while it
+answers 409, nothing on an older roll apps), the project's `seed`, the redeploy, then
+`run.preview_seed` once that deploy is live. A reset of one resource leaves the template previews
+as they are. The activity says what was emptied, or why it wasn't.
+
 ## Branches per product
 
 Branch names are `pv-<preview id>` (a bucket's is `<parent>-pv-<preview id>`, since bucket names
@@ -4150,8 +4172,53 @@ service's: "Notes on every preview", below).
     failure never stays. Main's preview always replays everything, so the baselines stay whole;
     branch previews too. What a run's digest doesn't hold: people's writes to the preview and the
     parent's rows between pushes (what already differs between main's and the change's data), and
-    the values of its secrets (the project's, not the change's). Picking flows by what a change's
-    code reaches (Meticulous's coverage) is in `## Next`.
+    the values of its secrets (the project's, not the change's). A run whose only change is its
+    service's code can be kept too, by what its flows ran on main (below).
+  - **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
+    the code a change touched). Main's preview replays its flows in Chromium with V8's precise
+    coverage on (the DevTools protocol's `Profiler.startPreciseCoverage`, `shot.js`'s `$COVERAGE`;
+    Chromium only): at each of a flow's checkpoints the scripts from the preview's own origin that
+    ran since the flow began are its, each counted whole by the files its source map names
+    (`sourceMappingURL`, else `<script>.map`; fetched only from that origin, no redirects, 16 MiB
+    and 5 s at most, 20 s for a run's maps; a data: URL read in place), read as JSON for its
+    `sources` alone. A bundler's runtime, a virtual module and `node_modules` aren't the repo's;
+    a script with no map roll can read is said by its path (`unmapped`), an inline script by its
+    page's. What a flow that passed ran is kept per flow and per revision of its service main ran
+    (`flow_coverage`, keyed by its steps' digest): file names only, never a script's source or a
+    line, bounded ("Bounds"). A change's push then keeps a flows' run that would replay (its
+    service rebuilt; nothing else it starts from changed but the release's head, whose code is
+    never a browser's) only when every file that differs between the revision its kept result ran
+    and the one the push builds (`files_between`: a revert of a file the run ran, or main's
+    changes a rebase brought in, differ there too, where "since the merge base" alone would miss
+    them) is one roll can see and none is its flows' code, by main's coverage at the change's
+    merge base (`coverage::pick`). Every file must be:
+    - in the service's `github.browser_paths` (gitignore-style, as `paths`): the paths only its
+      browser runs. Coverage is the browser's; code the server runs too (rendered there, an API
+      route, a server component) is never in it, so a project that sets none keeps replaying
+      every run, as before;
+    - changed in place (an added, deleted or renamed file may be found by a glob or a router);
+    - none of what coverage can't see: `roll.toml`, a lockfile or what the build installs, a
+      migration, a stylesheet (or a component with styles of its own), a page template, build or
+      run configuration (`coverage::unseen_kind`);
+    - named by none of the run's flows' scripts, and by some flow's on the service at the merge
+      base: a file no flow's scripts name may have had all its code inlined into another's by the
+      minifier (a constant, a small function), where no map names it, so it always replays.
+    And every flow of the run has coverage of its steps there, with no `unmapped` script (a script
+    roll can't see into could be any file's). Otherwise the run replays, the activity saying why
+    ("its flows checkout, cart on web are replayed: the change touches src/cart.ts, which its flow
+    cart runs"). A run kept so keeps its checkpoints and last runs as one nothing changed for does
+    (`kept_from`), saying why (`visual_review.flows[].kept_why`: `not_its_code`, else
+    `unchanged`), in the activity ("…weren't replayed at this head: their code isn't in this
+    change…"), the sheet and the change's preview panel ("passed at cs_2, not replayed since: its
+    code isn't in this change"). It's a run's, not a flow's: a run's flows go one after another
+    on the same copies, each from what the ones before it left, so one replayed means all of them
+    are. With one run a service (40 checkpoints or fewer), every file is either that run's flows'
+    or named by no flow, so nothing is kept: the gain is for services with several runs, the ones
+    a push waits on longest. Only Chromium's runs are
+    picked: another engine's may run a script Chromium never loads (a polyfill for it), so its
+    runs replay as before. Main's and branch previews always replay everything. Whole scripts, not
+    lines, and maps' `sources`, not their mappings: a coarser set, which only ever replays more.
+    `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`.
   - **Bounds.** 100 flows a project, 30 steps a flow, 5 checkpoints a flow, 40 a run and 200 in
     all (five runs' worth, taken side by side). Picked from a flows' run measured on ai-server (2026-12-09,
     under a load of about 60 from other work; Playwright's image at the run's 1 CPU and 1 GiB,
@@ -4173,7 +4240,18 @@ service's: "Notes on every preview", below).
     measured rate a project at its 200 checkpoints in Chromium is about 375 s of browser at
     1 GiB a push ($0.0015 at $0.0143 a GiB-hour), plus its five `<service>@flows` and their
     copies for about 90 s; each other engine about 200 s more. A run not replayed costs nothing
-    ("The flows a change touches"). `max_usd_month` caps it all, as every run. A replay waits for each step's
+    ("The flows a change touches", "Flows picked by what a change's code reaches"). Main's
+    Chromium runs read their coverage within their own time, charged as theirs: 500 scripts a
+    flow, a map 16 MiB and 5 s, 20 s for all of a run's maps, 4,000 files a flow (`coverage::
+    MAX_SOURCES`, 300 characters each) and 20 scripts without a map, the run's line 4 MiB; past
+    any, the flow keeps no coverage there, so it replays. Kept for each flow's newest 5 revisions
+    of its service on main (`HEADS_KEPT`) and 8 MiB a project (`PROJECT_BYTES`, the oldest going
+    first), both in rolld's database beside the flows; a change reads at most 2,000 files a push
+    (`MAX_CHANGED`; past it, every run replays). Measured on ai-server (2026-12-11, under a load of
+    about 45 from other work; `~/.cache/rpv/cov/measure`): a run of 8 flows and 24 checkpoints
+    whose page runs a 4,000-function script with a 300-file map took 44.3 to 49.6 s without
+    coverage and 45.3 to 47.4 s with it (medians 44.8 and 46.5, three runs each, interleaved):
+    about 1.7 s, 4%, within the load's spread, and its line 72 KiB (8 flows naming 300 files each). `max_usd_month` caps it all, as every run. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
     there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
@@ -4828,7 +4906,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "needs_sign_in" /* fails at a sign-in the same way on main, on a service its flows run signed out on: holds nothing */ | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there): the head whose result and checkpoints it keeps */; sign_in?: string /* needs_sign_in: the service with no sign-in for its flows (github.logins) */; quarantined?: { flaky: number; runs: number } /* in quarantine in its engine (3 or more of main's runs since its last 5 clean ones needed a second try): it runs and reports, never held */ }[]; engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data" }[] /* the other engines the flows didn't replay in at this head, and why: said, never held */ } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "needs_sign_in" /* fails at a sign-in the same way on main, on a service its flows run signed out on: holds nothing */ | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there, or none of its code is in the push): the head whose result and checkpoints it keeps */; kept_why?: "unchanged" | "not_its_code" /* why: nothing its run starts from changed, or its service was rebuilt but none of the files the push touches is one its run's flows ran on main ("Flows picked by what a change's code reaches") */; sign_in?: string /* needs_sign_in: the service with no sign-in for its flows (github.logins) */; quarantined?: { flaky: number; runs: number } /* in quarantine in its engine (3 or more of main's runs since its last 5 clean ones needed a second try): it runs and reports, never held */ }[]; engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data" }[] /* the other engines the flows didn't replay in at this head, and why: said, never held */ } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;
@@ -4873,7 +4951,7 @@ type Settings = {
   max_usd_month: number;              // 0: no cap; once the month's cost reaches it, new previews wait
   secrets: { base: string; allow_production: boolean };      // "development", false
   env: Record<string, string>;        // overrides every service gets
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit" | "webkit-phone")[] /* the flows replayed in these too (webkit-phone: WebKit at a phone's size), each in flows' runs of their own on fresh copies, beside Chromium's: `flow:<name>.<n>@<engine>` pages */; logins?: { [service: string]: {page, steps} } /* each service's sign-in for its flows (10 at most), as login: a type step's text may be "$NAME", any other typed text is sealed at rest and answered as "***", which a write may send back to keep it; replaced whole by a patch; never on a fork's preview */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit" | "webkit-phone")[] /* the flows replayed in these too (webkit-phone: WebKit at a phone's size), each in flows' runs of their own on fresh copies, beside Chromium's: `flow:<name>.<n>@<engine>` pages */; logins?: { [service: string]: {page, steps} } /* each service's sign-in for its flows (10 at most), as login: a type step's text may be "$NAME", any other typed text is sealed at rest and answered as "***", which a write may send back to keep it; replaced whole by a patch; never on a fork's preview */; browser_paths?: { [service: string]: string[] } /* the repo's paths only that service's browser runs (10 services, 50 gitignore-style patterns each, no negation): a change's push whose every file is one of these and none its run's flows' code on main keeps that run's results ("Flows picked by what a change's code reaches"); none: every run replays */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
@@ -6260,17 +6338,26 @@ flow that stops at a sign-in as main's does needs one, and says so, instead of r
 on main), a flow that flakes on main set aside per engine (each engine's history its own, of one
 version of its steps; quarantined after 3 flaky runs since its last 5 clean ones, reporting and
 holding nothing), and the change saying which engine didn't replay its flows at a push and why.
-And sessions: a search reaches what their console said (its masked words, in the sealed summary
+Then flows picked by what a change's code reaches: main's Chromium replays keep which files each
+flow's scripts' source maps name, and a change's push keeps a run none of whose flows' code it
+touches, where every file it touches is one only the browser runs (`github.browser_paths`) and
+one roll can see. And sessions: a search reaches what their console said (its masked words, in the sealed summary
 beside each recording), the list filters by a funnel of up to five steps and says how many of the
 sessions it read reached each, and a project keeps named filters of it.
 
-1. **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
-   the code a change touched): a change's push replays every flow on a service it rebuilt
-   ("The flows a change touches"), since roll knows which service a flow is on, not which of its
-   code a flow runs. Knowing would need coverage from the replays (V8's, per flow, mapped to the
-   repo's paths through the build's source maps) kept per flow and per head; a flow whose covered
-   paths a push didn't touch would then keep its result too. Until then a project's 200
-   checkpoints run side by side, about 90 s a push.
+1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+   left out because roll can't do it soundly today, so those pushes replay:
+   - the server's code: V8 coverage is the browser's, and a service's server (Node's own
+     `NODE_V8_COVERAGE`, another language's) would need its process's coverage kept per flow on
+     main's copies, so every file outside `github.browser_paths` replays its runs;
+   - a file no flow's scripts name (its code may have been inlined into another's by the
+     minifier): reading the maps' `mappings` to tell which files' code is in a script, and the
+     build's own module graph to tell which of a script's files a line came from, would let a
+     service with one run (40 checkpoints or fewer) keep one;
+   - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
+     polyfill only they ask for), so theirs replay;
+   - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
+     would start it from other data than main's.
 2. **Flows made from Playwright tests** (Meticulous, Chromatic's interaction tests): importing a
    spec's steps, selectors and screenshots as a flow. Exporting one is done (since 2026-12-11:
    "Exported as a Playwright test").

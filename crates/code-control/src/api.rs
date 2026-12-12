@@ -186,6 +186,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::agents::api::routes())
         .merge(crate::bots::api::routes())
         .merge(crate::chatops::api::routes())
+        .merge(crate::inbox::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
         // The webhook route sets its own limit.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -970,7 +971,8 @@ async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensi
 
 async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (_, c) = code.writable_change(&caller, &id)?;
-    Ok(Json(code.close_change(&c)?))
+    let by = crate::inbox::person(&code, &caller)?;
+    Ok(Json(code.close_change(&c, by.as_deref())?))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

@@ -384,7 +384,7 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
         (MrState::Closed, Some(c)) => {
             if !matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
                 // Through close_change, so a queued change leaves the queue (and its batch).
-                code.close_change(&c)?;
+                code.close_change(&c, None)?;
             }
             c.id
         }
@@ -535,7 +535,7 @@ pub(crate) async fn apply_push(code: &Code, side: &dyn Side, r: &RepoRow, p: &Pu
         if let Some(c) = code.db.change_by_branch(&r.id, branch)?
             && c.github_pr.is_none()
         {
-            code.close_change(&c)?;
+            code.close_change(&c, None)?;
         }
         return Ok(());
     };

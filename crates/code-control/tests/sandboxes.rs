@@ -264,6 +264,58 @@ async fn a_sandbox_runs_from_create_to_delete() {
     assert!(w.mock.lock().calls.iter().all(|(c, _)| c.contains("/v1/machines")));
 }
 
+/// Temporary machines (docs/code/agents.md, "Roles"): one made temporary with its sandbox is told
+/// about before it goes, then deleted with its sandbox; Keep clears another's lifetime, so it
+/// stays; and a computer hosting the gateway isn't unlinked past its time: it waits, and its
+/// owner is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_machines_expire_keep_or_wait() {
+    let w = world(|_| {}).await;
+    w.a.code.set_expiry_every(Duration::from_millis(50));
+    let soon = || json!({ "at": code_sql::now_ms() + 1500 });
+    let made = w.create(json!({ "name": "scratch", "role": "temporary", "color": "lime", "temporary": soon() })).await;
+    let (gone, gone_machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
+    assert_eq!(made["machine"]["appearance"], json!({ "color": "lime", "role": "temporary" }));
+    assert!(made["machine"]["temporary"]["expires_at"].as_u64().is_some(), "{made}");
+    let kept = w.create(json!({ "name": "kept", "temporary": soon() })).await;
+    let (kept, kept_machine) = (kept["sandbox"]["id"].as_str().unwrap().to_string(), kept["machine"]["id"].as_str().unwrap().to_string());
+    let (s, v) = w.req("PATCH", &format!("/v1/code/agents/acme/machines/{kept_machine}"), Some(json!({ "temporary": null }))).await;
+    assert_eq!((s, v.get("temporary")), (StatusCode::OK, None), "Keep: {v}");
+    let (s, v) = w.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "studio" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let studio = v["machine"]["id"].as_str().unwrap().to_string();
+    let plan = json!({ "host": studio, "urls": [{ "label": "Tailscale", "url": "http://gw.tailnet:8790" }], "fallback": true, "acknowledged_at": 1_700_000_000_000u64 });
+    assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan)).await.0, StatusCode::OK);
+    assert_eq!(w.req("PATCH", &format!("/v1/code/agents/acme/machines/{studio}"), Some(json!({ "temporary": soon() }))).await.0, StatusCode::OK);
+
+    w.until(&gone, "deleted when its time came", |s| s.is_null() || s["status"] == "deleting").await;
+    assert_eq!(w.machine(&gone_machine).await, None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let studio_row = loop {
+        let m = w.machine(&studio).await.expect("a computer hosting the gateway stays");
+        if m["temporary"]["waiting"].is_string() {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "never waited: {m}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(studio_row["temporary"]["waiting"], "it hosts the model gateway");
+    assert!(w.machine(&kept_machine).await.is_some() && w.sandbox(&kept).await.is_some(), "kept");
+    // Each notice is kept after the step it tells of was claimed: wait for them.
+    let wanted = ["scratch goes in an hour", "scratch was deleted", "studio is past its lifetime"];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let titles: Vec<String> = loop {
+        let (_, notices) = w.req("GET", "/v1/code/agents/acme/automations/notices", None).await;
+        let titles: Vec<String> = notices.as_array().unwrap().iter().filter_map(|n| n["title"].as_str().map(str::to_string)).collect();
+        if wanted.iter().all(|t| titles.iter().any(|x| x == t)) {
+            break titles;
+        }
+        assert!(Instant::now() < deadline, "notices: {titles:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert!(!titles.iter().any(|t| t.starts_with("kept")), "{titles:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creates_are_retried_adopted_or_failed_and_limits_hold() {
     let w = world(|c| c.max_per_owner = 3).await;
