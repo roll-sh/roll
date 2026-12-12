@@ -4780,4 +4780,3 @@ mod exposed_tests {
         assert_eq!(super::exposed_port(&[9090, 9100]), Some(9090));
     }
 }
-

@@ -539,7 +539,7 @@ impl Drop for SeedHeld<'_> {
         let mut map = self.apps.seed_locks.lock();
         if let Some(held) = self.held.take() {
             // The map's and this guard's.
-            let alone = Arc::strong_count(held.mutex()) == 2;
+            let alone = Arc::strong_count(tokio::sync::OwnedMutexGuard::mutex(&held)) == 2;
             drop(held);
             if alone {
                 map.remove(&self.key);
