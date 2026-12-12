@@ -30,10 +30,12 @@ SELECT count(*), sum(a.v) FROM a360_sc_a a WHERE EXISTS (SELECT 1 FROM a360_sc_b
 SELECT count(*), sum(a.v) FROM a360_sc_a a WHERE NOT EXISTS (SELECT 1 FROM a360_sc_b b WHERE b.k = a.k AND b.w > a.v);
 
 -- an empty inner side: an inner, semi or right join ends without reading its outer side; a left
--- or anti join reads it (the scans' counters)
+-- or anti join reads it (the rows the scans read; not how many scans: PostgreSQL 18.6 begins no
+-- scan of the outer side of a hash join whose inner side is empty, roll begins one and reads
+-- nothing, and 18.6's anti join here is a nested loop rescanning the empty table for each row)
 SELECT pg_stat_force_next_flush();
 CREATE TEMP TABLE a360_sc_before AS
-  SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a360_sc_%';
+  SELECT relname, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a360_sc_%';
 EXPLAIN (COSTS OFF) SELECT count(*), sum(a.v) FROM a360_sc_a a JOIN a360_sc_e e ON e.k = a.k;
 SELECT count(*), sum(a.v) FROM a360_sc_a a JOIN a360_sc_e e ON e.k = a.k;
 SELECT count(*), sum(a.v) FROM a360_sc_a a WHERE EXISTS (SELECT 1 FROM a360_sc_e e WHERE e.k = a.k);
@@ -41,7 +43,7 @@ SELECT count(*), count(e.id) FROM a360_sc_e e LEFT JOIN a360_sc_a a ON a.k = e.k
 SELECT count(*), count(e.id) FROM a360_sc_a a LEFT JOIN a360_sc_e e ON e.k = a.k;
 SELECT count(*) FROM a360_sc_a a WHERE NOT EXISTS (SELECT 1 FROM a360_sc_e e WHERE e.k = a.k);
 SELECT pg_stat_force_next_flush();
-SELECT s.relname, s.seq_scan - b.seq_scan AS seq_scans, s.seq_tup_read - b.seq_tup_read AS seq_read
+SELECT s.relname, s.seq_tup_read - b.seq_tup_read AS seq_read
 FROM pg_stat_user_tables s JOIN a360_sc_before b USING (relname) ORDER BY s.relname;
 
 -- merge joins: a right or full one's rows made at its start, an inner or left one's outer side
