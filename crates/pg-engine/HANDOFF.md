@@ -31098,6 +31098,70 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (agent 360)
+
+BENCH "Joins under count(*), stage 2C" has the tables. Measured on origin `d99ce8510a` (`cand/a360-19` landed),
+handed in as `cand/a360-20` on `759ea99385`. Between them landed agent 352's index scan's run of equal keys and its
+partial index scan (`exec/scan.rs`, `sql/paths.rs`, `plan.rs`, the binder) and agent 351's DELETE past the model
+(`exec/dml.rs`, `sizing.rs`); none of them changes `HashJoinNode`. It is stage 2C of the Stage 2 plan the coordinator
+approved.
+
+**The two cuts** (`exec/nodes.rs`, `HashJoinNode`), the shares agent 361's chain of twelve joins measured before 2A:
+
+1. *Which inner rows matched* (0.8%). `step` set `self.matched[j]` for every candidate that passed the join's
+   condition, whatever the join; only a right or full join reads it, for its NULL-extended inner rows
+   (`unmatched_right`, with the workers' `shared_matched`). It is now kept for those only (`track`, read once before
+   the candidates' loop), and `build` and `load_batch` allocate it for those only (`matched_rows`).
+2. *Its start, asked at every step* (1.2%). A merge right or full join's rows, the outer side's first row before the
+   build, the probes' stage, the build, an empty table's end and the outer side's restriction to the inner keys were
+   asked again at each of `step`'s calls. They are now `start` (`#[cold]`, `#[inline(never)]`), run until it has run
+   through once (`ready`); the code moved unchanged but for its returns (script-checked). Once through none of it does
+   anything again: the table is never dropped (`next_batch` replaces a batch's), the probes' stage and the restriction
+   are tried once, and an empty inner side is known at the build. A merge right or full join makes all its rows in
+   its start and returns them from there, so it never marks itself ready.
+
+**Measured** (plain dist builds, base / 2C / 2C / base; outputs hashed, equal in every pass): agent 361's chain of
+nine 193.19 -> 176.42 M user instructions a statement (-8.7%), of twelve 546.75 -> 465.64 M (-14.8%), a snowflake of
+seven -3.0%, the stars -0.6% and -0.1%; against PostgreSQL 18.6 (361's 229 and 1,206 M) the chain of nine 0.84x ->
+0.77x, of twelve 0.45x -> 0.39x. Far more than the shares before 2A (2.0% together): after 2A the joins' rows no
+longer go up through the nodes above, so `HashJoinNode::step` is most of what is left (33.7% and 55.4%). The 22
+level (65.121 -> 65.108 G, -0.02%, both orders; q13 +0.20%, inside its spread), TPC-B level (387,204 against 387,694
+in the plan mix's usual mode, +0.13%; 459,299 against 448,058 in its other).
+
+**Correctness.**
+
+- *Golden* `a360_step_cuts`, recorded from PostgreSQL 18.6: right and full joins (hash, several batches, a Merge
+  Full Join, a Parallel Hash Full Join under a Gather) with quals beyond the keys rejecting some hash matches; inner,
+  left, semi and anti joins over the same rows; an empty inner side (the rows the scans read: see "Open" below);
+  merge left joins. Each join's rows are aggregated as well as counted, so 2A's count(*) path stands in for none of
+  them.
+- *Mutants*, each failing the golden: `self.matched` kept for full joins only (every inner row of the right joins
+  came out NULL-extended: sum 4,501,500 against 1,609,208, two counts +2,000 and +1,894); a merge right or full join
+  marked ready at its first step (the Merge Full Join's query fails: the next step reads a table it never built).
+  A FULL JOIN with a qual beyond its keys can't be a merge join (18.6 plans a disabled Hash Full Join), so the
+  golden's merge full join has its keys only; without one the second mutant survived the first form of the golden.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Open: two `pg_stat_user_tables` gaps against PostgreSQL 18.6** (found writing the golden; neither 2C's, both to fix
+later). Checked one query at a time on 18.6, a 20,000-row outer table and an empty inner one; the golden reads only
+`seq_tup_read` around these joins, where the two agree.
+
+1. *A NOT EXISTS planned as a Nested Loop Anti Join over an empty table*: 18.6 rescans the inner seq scan once for
+   each outer row and counts each, `seq_scan` +20,000 for the empty table (20,004 over the golden's five joins);
+   roll counts 1 for that join (5 over the five).
+2. *A hash join whose inner side is empty*: 18.6 begins no scan of the outer side for an inner, semi or right join
+   (`seq_scan` +0: the scan begins at its first fetch, which never comes); roll begins it and reads nothing
+   (`seq_scan` +1 each, `seq_tup_read` +0). In `HashJoinNode::start` the probes' stage asks the outer side's
+   `pipeline` before the build and the empty table's end; that order predates 2C.
+
+**Left.**
+
+- **`project_moving`, next (mine, the coordinator's):** a projection's columns move in place only when their sources
+  increase, so `SELECT id, row_number() OVER (...) r, k` makes a new row each time (agent 361: +7% on 1M rows); any
+  distinct columns in any order, as a permutation applied by cycles. Its own candidate.
+- **2B and Stage 3, parked**: as in stage 2A, below. (Agent 362's ungrouped aggregate, listed there, landed as
+  `cand/a362-34` after this was measured.)
+
 ## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (agent 360)
 
 BENCH "Joins under count(*), stage 2A" has the tables. Measured on origin `c89ab1e66b` (`cand/a360-18` landed),
