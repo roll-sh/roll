@@ -24,6 +24,7 @@ pub mod github;
 pub mod hosts;
 pub mod inbox;
 pub mod mine;
+pub mod reactions;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
