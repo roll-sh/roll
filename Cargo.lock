@@ -8617,6 +8617,7 @@ dependencies = [
  "tower",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
