@@ -1605,7 +1605,11 @@ impl Apps {
             // A view with its own values is never something to put live: no one is told.
             let view = { let did = d.id.clone(); self.db(move |s| s.deploy_overrides(&did)).await?.is_some() };
             self.db(move |s| if view { s.set_ready_quiet(&did) } else { s.set_ready(&did, &sid, &en, &data) }).await?;
-            log.stream(Stream::System).line(format!("ready, not live: its own URL is {url}; roll back to it to put it live"));
+            log.stream(Stream::System).line(match view {
+                // (A rollback to a view puts its source live on the environment's own values.)
+                true => format!("ready, not live: a view on its own values at {url}, never put live"),
+                false => format!("ready, not live: its own URL is {url}; roll back to it to put it live"),
+            });
             return Ok(());
         }
         // A gradual rollout needs something to split: the old deployment running and taking

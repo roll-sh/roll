@@ -7336,6 +7336,16 @@ impl Store {
         Ok(self.db.query_row("SELECT name, source, deployment FROM env_views WHERE service = ? AND env = ? AND name = ?", [service, env, name], view_row).optional()?)
     }
 
+    /// Whether a deployment of one of `project`'s services that isn't a template was made in
+    /// environment `env` at or after `since` ([`crate::template_previews::kept_by_reset`]).
+    pub fn deployed_since(&self, project: &str, env: &str, since: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT 1 FROM deployments d JOIN services s ON s.id = d.service WHERE s.project = ? AND s.template IS NULL AND d.env = ? AND d.created_at >= ? LIMIT 1", params![project, env, since], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some())
+    }
+
     /// The deployments of the service's views (of `env`'s only, with one): their networks go
     /// with them ([`crate::view_network_name`]).
     pub fn view_deployments(&self, service: &str, env: Option<&str>) -> Result<Vec<String>> {

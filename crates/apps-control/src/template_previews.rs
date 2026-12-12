@@ -38,6 +38,12 @@ const DROP: &str = "preview_drop:";
 /// kept for its owner when the reset ran on another node's.
 const RESET: &str = "preview_reset:";
 
+/// `preview_reset_made:<service>/<env>`: a template preview a data reset made again, its
+/// `created_at` the value; gone with the environment. Until a deployment of the project's other
+/// services in that environment takes its new passwords, nothing has written into it: a reset
+/// keeps it ([`kept_by_reset`]).
+pub(crate) const RESET_MADE: &str = "preview_reset_made:";
+
 /// The audit's why for a template preview a data reset deleted.
 const RESET_WHY: &str = "its preview's data was reset: made again empty";
 
@@ -56,7 +62,64 @@ pub(crate) fn never_backed_up(s: &crate::store::Store, svc: &ServiceRow, row: &E
     Ok((row.ephemeral && svc.template.is_some()) || (row.name.starts_with("pv-") && s.get_state(&format!("{SEEDED}{}/{}", svc.id, row.name))?.is_some()))
 }
 
+/// Whether template preview `row` is the one a data reset made and nothing used since: no
+/// deployment of another of its project's services in its environment was made after it (its
+/// passwords are new, and only a deployment made since has them). Another reset keeps it, and a
+/// seed due from that reset counts it as the one to wait on.
+pub(crate) fn kept_by_reset(s: &crate::store::Store, row: &EnvRow) -> Result<bool> {
+    if !reset_made(s, row)? {
+        return Ok(false);
+    }
+    let project = s.service(&row.service)?.project;
+    Ok(!s.deployed_since(&project, &row.name, row.created_at)?)
+}
+
+/// Whether template preview `row` is the incarnation a data reset made (or kept): a reset takes
+/// the mark off one it's about to delete before it sets the seed due, so a seed due from it never
+/// counts the one it deletes.
+pub(crate) fn reset_made(s: &crate::store::Store, row: &EnvRow) -> Result<bool> {
+    Ok(s.get_state(&format!("{RESET_MADE}{}/{}", row.service, row.name))? == Some(row.created_at.to_string()))
+}
+
+/// What a data reset does with each template preview a preview links
+/// ([`Apps::empty_template_previews`]).
+pub(crate) struct ResetPlan {
+    /// Deleted and made again empty.
+    drop: Vec<ServiceRow>,
+    /// Made empty by a reset just before, and unused since: kept as it is.
+    kept: Vec<String>,
+}
+
 impl Apps {
+    /// Which template previews a data reset of `env` empties: each ephemeral one of its name that
+    /// `svc` links, but one [`kept_by_reset`]. Those it will delete stop counting as a reset's
+    /// (their mark goes) before the seed is set due.
+    pub(crate) async fn reset_plan(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<ResetPlan> {
+        let mut plan = ResetPlan { drop: Vec::new(), kept: Vec::new() };
+        if svc.template.is_some() {
+            return Ok(plan);
+        }
+        for (t, _) in self.linked_templates(svc).await? {
+            let (tid, e) = (t.id.clone(), env.name.clone());
+            let kept = self
+                .db(move |s| {
+                    let Some(r) = s.environment_if(&tid, &e)?.filter(|r| r.ephemeral) else { return Ok(None) };
+                    if kept_by_reset(s, &r)? {
+                        return Ok(Some(true));
+                    }
+                    s.take_state(&format!("{RESET_MADE}{tid}/{e}"))?;
+                    Ok(Some(false))
+                })
+                .await?;
+            match kept {
+                Some(true) => plan.kept.push(t.name),
+                Some(false) => plan.drop.push(t),
+                None => {}
+            }
+        }
+        Ok(plan)
+    }
+
     /// Whether `row` of `svc` is a template's preview where this node makes none
     /// (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): it has no passwords, so nothing of it may run.
     pub(crate) fn template_preview_off(&self, svc: &ServiceRow, row: &EnvRow) -> bool {
@@ -360,20 +423,18 @@ impl Apps {
     /// project's is another one, whose trust it was never checked against (a preview's data is
     /// made again). One that can't go now, or whose owner is another node, is left to the pass
     /// ([`DROP`], tried until it goes). The names, none of them to be moved onto the new project.
-    pub(crate) async fn drop_moved_seeded(self: &Arc<Self>, service: &str) -> Vec<String> {
-        let sid = service.to_string();
-        let seeded = self
-            .db(move |s| {
-                let mut out = Vec::new();
-                for e in s.environments(&sid)? {
-                    if e.name.starts_with("pv-") && s.get_state(&format!("{SEEDED}{sid}/{}", e.name))?.is_some() {
-                        out.push(e.name);
-                    }
-                }
-                Ok(out)
-            })
-            .await
-            .unwrap_or_default();
+    /// `envs`: its environments as read before the move. When which were seeded can't be read,
+    /// every `pv-` one goes (a preview's data is made again; a seeded one never moves).
+    pub(crate) async fn drop_moved_seeded(self: &Arc<Self>, service: &str, envs: &[EnvRow]) -> Vec<String> {
+        let (sid, names): (String, Vec<String>) = (service.to_string(), envs.iter().filter(|e| e.name.starts_with("pv-")).map(|e| e.name.clone()).collect());
+        let all = names.clone();
+        let seeded = match self.db(move |s| names.into_iter().filter_map(|e| s.get_state(&format!("{SEEDED}{sid}/{e}")).map(|v| v.map(|_| e)).transpose()).collect::<Result<Vec<_>>>()).await {
+            Ok(seeded) => seeded,
+            Err(err) => {
+                tracing::warn!(service, error = %err, "apps: a moved service's seeded preview environments weren't read: every preview environment of it goes");
+                all
+            }
+        };
         for env in &seeded {
             let gone = self.owns(service) && {
                 let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_preview_env(service, env, "seeded for a preview of the project it moved out of"));
@@ -389,26 +450,20 @@ impl Apps {
         seeded
     }
 
-    /// A preview's data reset ([`Apps::reset_preview_data`]): each template preview `env` of
-    /// `svc` links (a template's ephemeral environment of its name) deleted, its volume with it
-    /// behind the delete's own instance teardown, then made again as a new preview's are
-    /// ([`Apps::template_previews`]: an empty volume, new sealed passwords, deployed). The names
-    /// emptied, and what couldn't be made again, a line each. One whose owner is another node is
-    /// deleted there (its pass, 10 s): a 409 until then, and asking again finishes it.
-    pub(crate) async fn empty_template_previews(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<(Vec<String>, Vec<String>)> {
-        if svc.template.is_some() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let (mut emptied, mut elsewhere) = (Vec::new(), Vec::new());
-        for (t, _) in self.linked_templates(svc).await? {
-            let (tid, e) = (t.id.clone(), env.name.clone());
-            if !self.db(move |s| Ok(s.environment(&tid, &e).is_ok_and(|r| r.ephemeral))).await? {
-                continue;
-            }
+    /// A preview's data reset ([`Apps::reset_preview_data`]): each template preview `plan` drops
+    /// deleted, its volume with it behind the delete's own instance teardown, then made again as a
+    /// new preview's are ([`Apps::template_previews`]: an empty volume, new sealed passwords,
+    /// deployed) and marked a reset's ([`RESET_MADE`]). The names emptied (those `plan` keeps
+    /// too: empty already), and what couldn't be made again, a line each. One whose owner is
+    /// another node is deleted there (its pass, 10 s): a 409 until then, and asking again finishes it.
+    pub(crate) async fn empty_template_previews(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, plan: ResetPlan) -> Result<(Vec<String>, Vec<String>)> {
+        let (mut emptied, mut elsewhere, mut made) = (plan.kept, Vec::new(), Vec::new());
+        for t in plan.drop {
             match self.owns(&t.id) {
                 true => {
                     let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_preview_env(&t.id, &env.name, RESET_WHY));
                     drop.await?;
+                    made.push(t.id.clone());
                     emptied.push(t.name);
                 }
                 false => {
@@ -421,10 +476,19 @@ impl Apps {
         if !elsewhere.is_empty() {
             return Err(Error::Conflict(format!("{} of {}: being emptied on its owner; ask again in a few seconds", elsewhere.join(", "), env.name)));
         }
-        let said = match emptied.is_empty() {
+        let said = match made.is_empty() {
             true => Vec::new(),
             false => self.template_previews(svc, env).await,
         };
+        // Each made again: a reset's, until a deployment takes its passwords.
+        for tid in made {
+            let e = env.name.clone();
+            self.db(move |s| match s.environment_if(&tid, &e)?.filter(|r| r.ephemeral) {
+                Some(r) => s.set_state(&format!("{RESET_MADE}{tid}/{e}"), &r.created_at.to_string()),
+                None => Ok(()),
+            })
+            .await?;
+        }
         Ok((emptied, said))
     }
 

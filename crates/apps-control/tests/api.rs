@@ -2541,7 +2541,8 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
 
 /// A preview's data reset (roll previews' reset, `POST …/data/reset`): each template preview it
 /// links emptied (a fresh volume, new passwords) and its seed due again, run by the next deploy
-/// once the database is back up; safe twice, a 200 with nothing to empty, a preview's only.
+/// once the database is back up; safe twice (a second reset before anything deployed empties it
+/// once), a seed under way cancelled (its job stopped), a 200 with nothing to empty, a preview's only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_previews_data_reset_empties_its_template_previews() {
     let w = world_full(|cfg| cfg.template_previews = 4, true, |_| {}).await;
@@ -2573,10 +2574,24 @@ async fn a_previews_data_reset_empties_its_template_previews() {
     assert!(w.fake.volume(&volume).is_none_or(|v| v != b"the seed's rows"), "emptied");
     let after = password().await;
     assert!(after.is_string() && after != before, "new passwords: {after}");
-    // Safe twice.
+    // Safe twice: before anything deployed (roll previews resets each service that links it) it's
+    // emptied once.
     let (st, r) = call(&w.api, "POST", &reset, None).await;
-    assert_eq!((st, &r["seed"]), (StatusCode::OK, &json!("due")), "{r}");
-    // The next deploy runs the seed again.
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert_eq!(password().await, after, "made again once");
+    // A reset while the seed runs cancels it (its job stopped), and resets all the same.
+    let app_path = format!("/v1/apps/services/{app_id}");
+    assert!(call(&w.api, "PATCH", &app_path, Some(json!({"run": {"preview_seed": "sleep 3600"}}))).await.0.is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &app_id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+    let running = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "running").await;
+    let job = running["preview_seed"]["job"].as_str().unwrap().to_string();
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert_ne!(password().await, after, "a deploy took its passwords: emptied again");
+    get_until(&w.api, &format!("{pv}/jobs/{job}"), |j| j["status"] == "canceled").await;
+    // The next deploy runs the seed again, once.
+    assert!(call(&w.api, "PATCH", &app_path, Some(json!({"run": {"preview_seed": "exit 0"}}))).await.0.is_success());
     deploy().await;
     assert_eq!(w.fake.commands_made.lock().iter().filter(|(c, ..)| c == "exit 0").count(), 2);
     // Nothing to empty: a 200 all the same; a lasting environment's data isn't a preview's.

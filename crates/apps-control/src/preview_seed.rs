@@ -12,7 +12,9 @@
 //! compare-and-set from the record it read: a node that lost the service writes nothing over the
 //! new owner's. A restart or a takeover resumes a `due` one from [`Apps::resume_service`] and
 //! calls one it finds `starting` or `running` interrupted, never running it again. A data reset
-//! ([`Apps::reset_preview_data`]) sets it `due` again, for the next deploy that goes live. A new
+//! ([`Apps::reset_preview_data`]) cancels one under way (`cancelled`, its job stopped) and sets it
+//! `due` again, for the next deploy that goes live, keyed on the reset's time: a seed claimed from
+//! it waits for the template previews the reset makes, never the ones it deletes. A new
 //! environment of the same name is made with a new `created_at`, so it's a new record.
 //!
 //! The command is always the repo's own: the service's settings with `roll.toml` read at the
@@ -45,6 +47,15 @@ pub struct PreviewSeed {
     /// Why it failed, or was skipped, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A data reset's time (the database's clock): a seed due from it counts a template preview
+    /// as up only when it was made since, or it's the one a reset made and this one kept. Kept
+    /// in the record, never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+    /// The claim that started it (random): a record set due again and claimed again is another
+    /// run, never this one's. Kept in the record, never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -60,6 +71,8 @@ pub enum SeedStatus {
     /// Nothing ran: no command at the default branch's head when it went live (not shown), or
     /// one that couldn't reach the data (`error` says why).
     Skipped,
+    /// A data reset stopped it under way (its job too); the reset sets it `due` again.
+    Cancelled,
 }
 
 /// The record's key: one per environment as made.
@@ -75,9 +88,16 @@ pub(crate) fn seeds(env: &EnvRow) -> bool {
 
 impl PreviewSeed {
     fn of(status: SeedStatus, job: Option<String>, error: Option<String>) -> String {
-        serde_json::to_string(&PreviewSeed { status, job, error }).unwrap_or_default()
+        PreviewSeed { status, job, error, ..Default::default() }.value()
+    }
+
+    fn value(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
     }
 }
+
+/// Why a seed a data reset stopped didn't finish.
+const CANCELLED: &str = "cancelled: its preview's data was reset (it runs again after the next deploy)";
 
 /// Why a seed of a service whose data is its own volume doesn't run.
 const VOLUME_SKIP: &str = "a job doesn't mount the volume: a seed fills linked databases only";
@@ -94,13 +114,12 @@ impl Apps {
             return;
         }
         let key = seed_key(service, env, row.created_at);
-        // Due → starting in one write: one caller on one node goes on.
-        let (k, starting) = (key.clone(), PreviewSeed::of(SeedStatus::Starting, None, None));
-        let s2 = starting.clone();
-        let claimed = self.db(move |s| s.update_state(&k, |old| old.and_then(read).filter(|r| r.status == SeedStatus::Due).map(|_| s2.clone()))).await;
-        if !matches!(claimed, Ok(Some(_))) {
-            return;
-        }
+        // Due → starting in one write: one caller on one node goes on. The claim is its own (a
+        // reset's `due` claimed again is another run), and keeps the reset's time to wait on.
+        let (k, claim) = (key.clone(), crate::model::random(12));
+        let claimed = self.db(move |s| s.update_state(&k, |old| old.and_then(read).filter(|r| r.status == SeedStatus::Due).map(|r| PreviewSeed { status: SeedStatus::Starting, after: r.after, claim: Some(claim.clone()), ..Default::default() }.value()))).await;
+        let Ok(Some(starting)) = claimed else { return };
+        let after = read(&starting).and_then(|r| r.after);
         let log = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
         let cmd = match self.seed_command(&svc, &row).await {
             Ok(Some(cmd)) => cmd,
@@ -119,7 +138,7 @@ impl Apps {
             self.changed(service);
             return;
         }
-        if let Err(why) = self.wait_for_templates(&svc, &row, &key, &starting).await {
+        if let Err(why) = self.wait_for_templates(&svc, &row, &key, &starting, after).await {
             if let Some(why) = why {
                 self.seed_failed(service, env, &key, &starting, why).await;
             }
@@ -136,21 +155,33 @@ impl Apps {
                 return;
             }
         };
-        log.line(format!("preview seed: {cmd} (job {})", job.id));
         let running = PreviewSeed::of(SeedStatus::Running, Some(job.id.clone()), None);
-        self.move_seed(service, &key, &starting, running.clone()).await;
+        if !self.move_seed(service, &key, &starting, running.clone()).await {
+            // A data reset cancelled it (or the service moved) as its job started: the job stops
+            // before it writes into what the reset empties.
+            if let Some(t) = self.cancels.lock().get(&job.id) {
+                t.cancel();
+            }
+            log.line(format!("preview seed cancelled before it ran (job {}): its preview's data was reset, or the service moved", job.id));
+            return;
+        }
+        log.line(format!("preview seed: {cmd} (job {})", job.id));
         self.changed(service);
         let (this, sid, en, id) = (self.clone(), service.to_string(), env.to_string(), job.id.clone());
         tokio::spawn(async move {
             let (status, code) = task.await.unwrap_or((RunStatus::Failed, None));
+            // Said only when it's still this run's record: one a reset cancelled was said there.
+            let log = this.logs.sink(format!("env:{sid}/{en}"), Stream::System);
             if status == RunStatus::Succeeded {
-                this.logs.sink(format!("env:{sid}/{en}"), Stream::System).line(format!("preview seed done (job {id})"));
-                this.move_seed(&sid, &key, &running, PreviewSeed::of(SeedStatus::Succeeded, Some(id), None)).await;
+                if this.move_seed(&sid, &key, &running, PreviewSeed::of(SeedStatus::Succeeded, Some(id.clone()), None)).await {
+                    log.line(format!("preview seed done (job {id})"));
+                }
             } else {
                 // The job's own failure is its `job.failed` already: said here, not again.
                 let why = format!("{}{}", status.as_str(), code.map(|c| format!(" (exit {c})")).unwrap_or_default());
-                this.logs.sink(format!("env:{sid}/{en}"), Stream::System).line(format!("preview seed failed: {why} (job {id}); the deployment stays live"));
-                this.move_seed(&sid, &key, &running, PreviewSeed::of(SeedStatus::Failed, Some(id), Some(why))).await;
+                if this.move_seed(&sid, &key, &running, PreviewSeed::of(SeedStatus::Failed, Some(id.clone()), Some(why.clone()))).await {
+                    log.line(format!("preview seed failed: {why} (job {id}); the deployment stays live"));
+                }
             }
             this.changed(&sid);
         });
@@ -158,9 +189,12 @@ impl Apps {
 
     /// Until each template preview `row` links takes connections (its environment of the
     /// preview's name has a deployment live, past its health check, and none on the way), bounded
-    /// by [`WAIT_FOR_TEMPLATES`]. `Err(None)`: the service moved, or the record did; nothing to
-    /// write. `Err(Some(why))`: they didn't come up.
-    async fn wait_for_templates(self: &Arc<Self>, svc: &ServiceRow, row: &EnvRow, key: &str, claimed: &str) -> std::result::Result<(), Option<String>> {
+    /// by [`WAIT_FOR_TEMPLATES`]. After a data reset (`after`) only the incarnation it left counts:
+    /// one made since, or the one an earlier reset made that it kept ([`crate::template_previews::reset_made`]);
+    /// one missing is being made again. With no reset, one missing was left out (the preview came
+    /// up without it). `Err(None)`: the service moved, or the record did (a reset cancelled it);
+    /// nothing to write. `Err(Some(why))`: they didn't come up.
+    async fn wait_for_templates(self: &Arc<Self>, svc: &ServiceRow, row: &EnvRow, key: &str, claimed: &str, after: Option<i64>) -> std::result::Result<(), Option<String>> {
         if self.cfg.template_previews == 0 {
             return Ok(());
         }
@@ -172,8 +206,12 @@ impl Apps {
                 let (tid, e) = (t.id.clone(), row.name.clone());
                 let up = self
                     .db(move |s| {
-                        let Ok(r) = s.environment(&tid, &e) else { return Ok(true) };
-                        Ok(!r.ephemeral || (r.active.is_some() && !s.pending_deployments(&tid)?.iter().any(|d| d.environment == e)))
+                        let Some(r) = s.environment_if(&tid, &e)? else { return Ok(after.is_none()) };
+                        if !r.ephemeral {
+                            return Ok(true);
+                        }
+                        let current = after.is_none_or(|a| r.created_at >= a) || crate::template_previews::reset_made(s, &r)?;
+                        Ok(current && r.active.is_some() && !s.pending_deployments(&tid)?.iter().any(|d| d.environment == e))
                     })
                     .await
                     .unwrap_or(false);
@@ -278,15 +316,17 @@ impl Apps {
         }
         let key = seed_key(&row.service, &row.name, row.created_at);
         let value = self.db(move |s| s.state(&key)).await.ok().flatten()?;
-        read(&value).filter(|r| r.status != SeedStatus::Skipped || r.error.is_some())
+        read(&value).filter(|r| r.status != SeedStatus::Skipped || r.error.is_some()).map(|r| PreviewSeed { after: None, claim: None, ..r })
     }
 
-    /// `POST …/environments/{env}/data/reset` (roll previews' reset, the operator's): a preview's
+    /// `POST …/environments/{env}/data/reset` (roll previews' reset, any writer's): a preview's
     /// template previews emptied ([`Apps::empty_template_previews`]: a fresh empty volume and new
-    /// sealed passwords each, as at their making), and its seed set `due` again, for the next
-    /// deploy that goes live (its variables hold the new passwords only then). Safe twice; with no
-    /// template previews nothing is emptied. A seed still under way is a 409 (ask again once it
-    /// ends).
+    /// sealed passwords each, as at their making; one a reset just made that nothing used is kept,
+    /// so a reset per linking service empties a shared one once), and its seed set `due` again,
+    /// for the next deploy that goes live (its variables hold the new passwords only then). A seed
+    /// under way is cancelled first: its record compare-and-sets to `cancelled` and its job stops.
+    /// Safe twice; with no template previews nothing is emptied. Only a seed whose job another
+    /// process runs (a takeover's, until its settle ends it) is a 409: ask again.
     pub async fn reset_preview_data(self: &Arc<Self>, service: &str, env: &str) -> Result<serde_json::Value> {
         if !env.starts_with("pv-") {
             return Err(Error::BadRequest(format!("{env} isn't a preview's environment (pv-…): only a preview's data is reset")));
@@ -296,25 +336,51 @@ impl Apps {
         if !row.ephemeral {
             return Err(Error::BadRequest(format!("{env} was kept (not ephemeral): its data is its own")));
         }
-        // The seed first: a reset that fails part way leaves it due, and asking again is safe.
+        // Which template previews it empties, decided first: a seed due from here waits for what
+        // the reset leaves, never one it's about to delete.
+        let plan = self.reset_plan(&svc, &row).await?;
+        // The seed next: a reset that fails part way leaves it due, and asking again is safe. One
+        // under way is cancelled (the reset wins: it would run against what's emptied).
         let key = seed_key(service, env, row.created_at);
-        let (k, due) = (key.clone(), PreviewSeed::of(SeedStatus::Due, None, None));
-        let busy = self
+        let now = self.db(|s| s.now()).await?;
+        let due = PreviewSeed { status: SeedStatus::Due, after: Some(now), ..Default::default() }.value();
+        let local: std::collections::HashSet<String> = self.running_jobs.lock().keys().cloned().collect();
+        let (k, d) = (key.clone(), due.clone());
+        let moved = self
             .db(move |s| {
-                let mut busy = false;
+                let mut moved = Ok(None);
                 s.update_state(&k, |old| {
+                    moved = Ok(None);
                     let rec = old.and_then(read)?;
-                    busy = matches!(rec.status, SeedStatus::Starting | SeedStatus::Running);
-                    (!busy && rec.status != SeedStatus::Due).then(|| due.clone())
+                    match rec.status {
+                        SeedStatus::Running if !rec.job.as_ref().is_some_and(|j| local.contains(j)) => {
+                            moved = Err(());
+                            None
+                        }
+                        SeedStatus::Starting | SeedStatus::Running => {
+                            let v = PreviewSeed::of(SeedStatus::Cancelled, rec.job.clone(), Some(CANCELLED.into()));
+                            moved = Ok(Some((v.clone(), rec.job)));
+                            Some(v)
+                        }
+                        _ => Some(d.clone()),
+                    }
                 })?;
-                Ok(busy)
+                Ok(moved)
             })
             .await?;
-        if busy {
-            return Err(Error::Conflict(format!("{env}'s seed is running: ask again once it ends")));
-        }
-        let (emptied, said) = self.empty_template_previews(&svc, &row).await?;
+        let Ok(cancelled) = moved else {
+            return Err(Error::Conflict(format!("{env}'s seed runs in a process that stopped or lost the service: ask again once its new owner ends it")));
+        };
         let log = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
+        if let Some((was, job)) = cancelled {
+            if let Some(t) = job.as_ref().and_then(|j| self.cancels.lock().get(j).cloned()) {
+                t.cancel();
+            }
+            log.line(format!("preview seed {CANCELLED}{}", job.map(|j| format!(" (job {j})")).unwrap_or_default()));
+            let k = key.clone();
+            self.db(move |s| s.swap_state(&k, &was, &due)).await?;
+        }
+        let (emptied, said) = self.empty_template_previews(&svc, &row, plan).await?;
         if !emptied.is_empty() {
             log.line(format!("data reset: {} emptied (a new volume and passwords each); the next deploy picks them up", emptied.join(", ")));
         }
