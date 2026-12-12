@@ -3036,6 +3036,26 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!((list[0]["reason"].as_str(), list[0]["subject"]["kind"].as_str(), list[0]["subject"]["title"].as_str()), (Some("assigned"), Some("work"), Some("flaky test")), "{list}");
     assert_eq!(unread("bo").await, Some(2));
 
+    // An issue ana opened: a comment on it reaches her, though she never commented (its body isn't one).
+    let (s, own) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "docs are stale" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{own}");
+    let (s, _) = w.as_person("bo", "POST", &format!("/v1/code/work/{}/comments", own["id"].as_str().unwrap()), Some(json!({ "body": "which page?" }))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let mine = inbox("ana", "").await.1;
+    assert_eq!((mine[0]["reason"].as_str(), mine[0]["subject"]["title"].as_str()), (Some("reply"), Some("docs are stale")), "{mine}");
+
+    // A page at a time (`before` and `before_id`, the last row's): every row once, none skipped.
+    let all = inbox("bo", "?all=true").await.1;
+    let mut seen = Vec::new();
+    let mut q = String::from("?all=true&limit=1");
+    loop {
+        let page = w.as_person("bo", "GET", &format!("/v1/code/inbox{q}"), None).await.1;
+        let Some(row) = page.as_array().and_then(|p| p.first()) else { break };
+        seen.push(row["id"].clone());
+        q = format!("?all=true&limit=1&before={}&before_id={}", row["cursor"], row["id"].as_str().unwrap());
+    }
+    assert_eq!(seen, all.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>());
+
     // bo loses the org's repos: nothing of acme/web is shown or counted.
     w.reach.by_user.lock().unwrap().remove("usr_bo");
     assert_eq!(inbox("bo", "?all=true").await.1, json!([]));
