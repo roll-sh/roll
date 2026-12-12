@@ -2881,7 +2881,7 @@ and `package-lock.json` beside it), deployed to the function of that name, made 
   as a secret's (`.env*`, keys, `.npmrc`): every upload to it is checked before it's stored, the
   dashboard's, the CLI's or `roll up`'s, and refused with a 400 saying why. Keys go in its
   variables.
-- **Reading it back.** `GET …/environments/{env}/function` (MCP's `apps_function_files`) answers
+- **Reading it back.** `GET …/environments/{env}/function` (MCP's `apps_function_code`) answers
   the files of the environment's newest upload (one still building, else the newest that built),
   which the editor opens; it's `read`, as the service's settings are, since what's there was typed
   into roll and keys can't be (a folder upload's whole tree, `…/deploys/{dep}/source`, stays
