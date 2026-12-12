@@ -496,7 +496,7 @@ impl roll_previews::ports::Apps for RollApps {
         anyhow::ensure!(!set.is_empty(), "its environment has none of the copies' variables");
         let v = self.api.call(Method::PUT, &format!("{path}/views/{}", seg(name)), Some(json!({ "deployment": deployment, "variables": set }))).await?;
         Ok(Some(match v["status"].as_str() {
-            Some("ready") => roll_previews::ports::ViewStatus::Ready,
+            Some("ready") => roll_previews::ports::ViewStatus::Ready(v["unreached"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).take(40).collect()),
             Some("failed") => roll_previews::ports::ViewStatus::Failed(s(&v["error"]).unwrap_or_else(|| "no reason given".into())),
             _ => roll_previews::ports::ViewStatus::Starting,
         }))

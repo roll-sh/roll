@@ -458,6 +458,8 @@ pub struct FakeApps {
     pub views_made: Mutex<Vec<(String, String, String, Vars)>>,
     pub views_live: Mutex<HashMap<(String, String, String), Vars>>,
     pub views_deleted: Mutex<Vec<(String, String, String)>>,
+    /// The link variables a ready view says it reaches none of (roll apps' `unreached`).
+    pub views_unreached: Mutex<Vec<String>>,
     /// The service's holder predates views: a screenshot in one is refused (its hop's 404).
     pub view_holder_old: std::sync::atomic::AtomicBool,
     /// The webhook URLs each service was last deployed with: (path, token SHA-256).
@@ -752,7 +754,7 @@ impl Apps for FakeApps {
         let key = (preview.to_string(), service.to_string(), name.to_string());
         let mut live = self.views_live.lock();
         if live.contains_key(&key) {
-            return Ok(Some(roll_previews::ports::ViewStatus::Ready));
+            return Ok(Some(roll_previews::ports::ViewStatus::Ready(self.views_unreached.lock().clone())));
         }
         live.insert(key.clone(), plain.to_vec());
         self.views_made.lock().push((key.0, key.1, key.2, plain.to_vec()));

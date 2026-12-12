@@ -1015,7 +1015,9 @@ impl std::error::Error for StillDeploying {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewStatus {
     Starting,
-    Ready,
+    /// Up, with the environment's link variables it reaches none of (`unreached`: roll apps relays
+    /// only the links the view's values override, so a call through any other fails there).
+    Ready(Vec<String>),
     /// Why (its deploy's error, or what ended it).
     Failed(String),
 }
