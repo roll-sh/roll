@@ -124,7 +124,7 @@ impl Pkcs11 {
         let s = self.session(&uri.token)?;
         if let Some(k) = Pkcs11::key(&s, &uri.object, ObjectClass::SECRET_KEY, KeyType::AES)? {
             let mut iv = [0u8; 12];
-            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut iv).map_err(|_| "no randomness".to_string())?;
+            roll_crypto::ring::rand::SecureRandom::fill(&roll_crypto::ring::rand::SystemRandom::new(), &mut iv).map_err(|_| "no randomness".to_string())?;
             let ct = {
                 // Some HSMs (CloudHSM) write their own IV into the buffer: it's read back after.
                 let params = GcmParams::new(&mut iv, aad.as_bytes(), 128.into()).map_err(|e| rv(&e))?;

@@ -204,9 +204,9 @@ pub(crate) fn check_limits(c: &Connection, bucket_id: &str, key: &str, size: u64
 pub mod jwt {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hmac::{Hmac, Mac};
+    use roll_crypto::hmac::{Hmac, Mac};
     use serde_json::{Map, Value};
-    use sha2::Sha256;
+    use roll_crypto::sha2::Sha256;
 
     /// Longest token taken.
     pub const MAX_TOKEN: usize = 16 * 1024;
@@ -418,8 +418,8 @@ impl std::fmt::Debug for AuthUpdate {
 const KEY_YEARS: i64 = 10;
 
 fn hmac32(key: &[u8], label: &[u8]) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
-    let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    use roll_crypto::hmac::{Hmac, Mac};
+    let mut m = <Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     m.update(label);
     m.finalize().into_bytes().into()
 }

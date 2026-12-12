@@ -121,6 +121,12 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment_if(&sid, &e)?))).await?;
+        crate::mcp_env::check_env(&svc.name, env)?;
+        // What runs in it is the gateway's upload ([`crate::mcp_env::guard`]), never a hook's,
+        // a push's or a watch's.
+        if env == crate::mcp_env::ENV && by.trigger != Trigger::Upload {
+            return Err(Error::Forbidden(format!("a deploy into the {env} environment is an upload of roll's MCP gateway")));
+        }
         let row = match row {
             Some(r) => r,
             // Deploying into an environment makes it; never a `pv-` one, which is roll previews' own
@@ -333,6 +339,7 @@ impl Apps {
     /// service's current settings (Railway's promotion: staging's tested image to production).
     pub async fn promote(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_mcp_env(service, env).await?;
         self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -2243,7 +2250,7 @@ impl Apps {
         let commit = build_env.iter().position(|(k, _)| k == "ROLL_GIT_COMMIT").map(|i| build_env.remove(i));
         build_env.sort();
         let env_hash = {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             let mut h = Sha256::new();
             for (k, v) in &build_env {
                 h.update(k.as_bytes());
@@ -2341,7 +2348,7 @@ impl Apps {
                 tokio::fs::copy(&own_ignore, dir.join("Dockerfile.isolated.dockerignore")).await?;
             }
             let layers = {
-                use sha2::{Digest, Sha256};
+                use roll_crypto::sha2::{Digest, Sha256};
                 Sha256::digest(format!("layers:{cache_ns}")).iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
             };
             (copy.to_string_lossy().into_owned(), log.redacting(&cache_ns), Some(layers))
@@ -2490,7 +2497,7 @@ impl Apps {
             && let Some(digest) = self.deps.runtime.image_id(&image).await
             && let Ok(dockerfile) = std::fs::read(job.context.join(&job.dockerfile)).or_else(|_| std::fs::read(&job.dockerfile))
         {
-            use sha2::{Digest, Sha256};
+            use roll_crypto::sha2::{Digest, Sha256};
             let built = crate::provenance::Built {
                 image: &image,
                 digest: &digest,
@@ -3613,12 +3620,13 @@ impl Apps {
         if ephemeral { crate::config::preview_defaults(run, file.as_ref()).0 } else { run }
     }
 
-    /// What a commit's checks say: roll code's for a repo service, GitHub's (through roll's
-    /// GitHub App) for a Git URL service connected to it. Anything else has none to read.
-    pub(crate) async fn ci_of(self: &Arc<Self>, svc: &ServiceRow, sha: &str) -> anyhow::Result<crate::integrations::Ci> {
+    /// What a commit's checks say for an environment following `branch`: roll code's for a repo
+    /// service ([`repo_ci`]), GitHub's (through roll's GitHub App) for a Git URL service connected
+    /// to it. Anything else has none to read.
+    pub(crate) async fn ci_of(self: &Arc<Self>, svc: &ServiceRow, branch: Option<&str>, sha: &str) -> anyhow::Result<crate::integrations::Ci> {
         match &svc.source {
             Source::Repo { repo, .. } => match self.deps.sources.clone() {
-                Some(sources) => sources.ci(repo, sha).await,
+                Some(sources) => Ok(repo_ci(&*sources, repo, branch, sha).await?.0),
                 None => anyhow::bail!("roll code isn't on this node"),
             },
             Source::Git { url, .. } => {
@@ -3633,18 +3641,6 @@ impl Apps {
                 }
             }
             _ => Ok(crate::integrations::Ci::None),
-        }
-    }
-
-    /// Whether an environment deploys its repo's default branch (unset, or named so). Any error
-    /// reads as no.
-    async fn follows_default(self: &Arc<Self>, svc: &ServiceRow, env: &str) -> bool {
-        let (Source::Repo { repo, .. }, Some(sources)) = (&svc.source, self.deps.sources.clone()) else { return false };
-        let (sid, e) = (svc.id.clone(), env.to_string());
-        let Ok(row) = self.db(move |s| s.environment(&sid, &e)).await else { return false };
-        match row.branch {
-            None => true,
-            Some(b) => sources.default_branch(repo).await.is_ok_and(|d| d == b),
         }
     }
 
@@ -3677,14 +3673,18 @@ impl Apps {
             let git = matches!(svc.source, Source::Git { .. });
             let log = self.logs.sink(format!("env:{}/{}", w.service, w.env), Stream::System);
             let sha = &w.sha[..w.sha.len().min(12)];
-            let ci = match self.ci_of(&svc, &w.sha).await {
-                // Only the default branch's heads are checked after a landing: a covering head is
-                // the default branch's, never another branch's tree to deploy.
-                Ok(crate::integrations::Ci::PassedAt(head)) if !self.follows_default(&svc, &w.env).await => {
-                    Ok(crate::integrations::Ci::Held(format!("it has no checks of its own, and the head that covers it ({}) is the default branch's", &head[..head.len().min(12)])))
+            // The branch it follows says whose checks decide (gone: so is the wait).
+            let (sid, e) = (w.service.clone(), w.env.clone());
+            let branch = match self.db(move |s| s.environment(&sid, &e)).await {
+                Ok(row) => row.branch,
+                Err(Error::NotFound(_)) => {
+                    let (sid, e, l) = (w.service.clone(), w.env.clone(), w.landing);
+                    let _ = self.db(move |s| s.end_ci_wait(&sid, &e, l)).await;
+                    continue;
                 }
-                ci => ci,
+                Err(_) => continue,
             };
+            let ci = self.ci_of(&svc, branch.as_deref(), &w.sha).await;
             let done = match ci {
                 // GitHub's checks may not have started when the push came: a minute for them to.
                 Ok(crate::integrations::Ci::None) if git && now - since < 60_000 => false,
@@ -3854,19 +3854,28 @@ impl Apps {
                 if e.wait_for_ci {
                     let Source::Repo { repo, .. } = &svc.source else { continue };
                     let sources = self.deps.sources.clone().ok_or_else(|| Error::Internal("roll code isn't on this node".into()))?;
-                    match sources.ci(repo, &l.revision.sha).await {
+                    let log = self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System);
+                    let sha = &l.revision.sha[..l.revision.sha.len().min(12)];
+                    match repo_ci(&*sources, repo, e.branch.as_deref(), &l.revision.sha).await {
                         // (Checked only as part of a later head: the wait's pass deploys that head.)
-                        Ok(crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_) | crate::integrations::Ci::PassedAt(_)) => {
+                        Ok((crate::integrations::Ci::Pending | crate::integrations::Ci::Held(_) | crate::integrations::Ci::PassedAt(_), outside)) => {
                             let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone(), pusher: None };
                             self.db(move |s| s.wait_for_ci(&w)).await?;
-                            self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} waits for its checks", &l.revision.sha[..l.revision.sha.len().min(12)]));
+                            log.line(match outside {
+                                Some(default) => format!("push {sha} waits for its commit statuses (roll CI checks only {default}'s landings: outside statuses decide here)"),
+                                None => format!("push {sha} waits for its checks"),
+                            });
                             continue;
                         }
-                        Ok(crate::integrations::Ci::Failed(which)) => {
-                            self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} not deployed: its check {which} failed", &l.revision.sha[..l.revision.sha.len().min(12)]));
+                        Ok((crate::integrations::Ci::Failed(which), _)) => {
+                            log.line(format!("push {sha} not deployed: its check {which} failed"));
                             continue;
                         }
-                        Ok(crate::integrations::Ci::None | crate::integrations::Ci::Passed) => {}
+                        Ok((crate::integrations::Ci::None | crate::integrations::Ci::Passed, outside)) => {
+                            if let Some(default) = outside {
+                                log.line(format!("push {sha}'s commit statuses pass or there are none (roll CI checks only {default}'s landings: outside statuses decide here)"));
+                            }
+                        }
                         Err(err) => {
                             failed.get_or_insert(Error::Internal(format!("reading {}'s checks: {err}", l.revision.sha)));
                             continue;
@@ -4511,8 +4520,8 @@ pub(crate) struct Serving {
 }
 
 fn ca_digest(pem: &str) -> String {
-    use sha2::Digest;
-    hex::encode(&sha2::Sha256::digest(pem.as_bytes())[..12])
+    use roll_crypto::sha2::Digest;
+    hex::encode(&roll_crypto::sha2::Sha256::digest(pem.as_bytes())[..12])
 }
 
 /// The host's roots (the instance's own may be older or missing) and the interception CA.
@@ -4584,6 +4593,20 @@ impl Held {
         }
         body
     }
+}
+
+/// What a landing's checks say for an environment following `branch` (none: the default), and
+/// the default branch when only the outside commit statuses decided. roll CI's post-merge run
+/// checks only the default branch's landings, so on another branch it has nothing to say: a
+/// landing there is decided by outside CI alone (none at all: it deploys at once).
+pub(crate) async fn repo_ci(sources: &dyn crate::integrations::Sources, repo: &str, branch: Option<&str>, sha: &str) -> anyhow::Result<(crate::integrations::Ci, Option<String>)> {
+    if let Some(b) = branch {
+        let default = sources.default_branch(repo).await?;
+        if default != b {
+            return Ok((sources.statuses(repo, sha).await?, Some(default)));
+        }
+    }
+    Ok((sources.ci(repo, sha).await?, None))
 }
 
 #[cfg(test)]
@@ -4712,7 +4735,7 @@ mod skip_tests {
 /// web service and a worker of one repository share a build; the environment's name
 /// (`ROLL_ENVIRONMENT`) is in, so a preview's build is never production's.
 async fn build_key(job: &BuildJob, dockerfile: &str, builder: &str) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
     let context = job.context.clone();
     let mut h = tokio::task::spawn_blocking(move || -> anyhow::Result<Sha256> {
         let mut h = Sha256::new();

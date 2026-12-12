@@ -64,8 +64,8 @@ impl Credential {
 
 /// SHA-256 of a secret (for [`Credential::hashed`]).
 pub fn secret_hash(secret: &str) -> [u8; 32] {
-    use sha2::Digest;
-    sha2::Sha256::digest(secret.as_bytes()).into()
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(secret.as_bytes()).into()
 }
 
 /// What a node needs to know to serve a cluster.

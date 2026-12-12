@@ -622,7 +622,7 @@ impl Runtime for Fake {
 
     /// A digest of its name: the same image, the same digest.
     async fn image_id(&self, image: &str) -> Option<String> {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         Some(format!("sha256:{}", hex::encode(Sha256::digest(image.as_bytes()))))
     }
 

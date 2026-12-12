@@ -84,8 +84,8 @@ pub(super) fn scopes(s: &str) -> Option<String> {
 /// PKCE's S256 challenge for a verifier.
 pub(super) fn challenge(verifier: &str) -> String {
     use base64::Engine;
-    use sha2::Digest;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(verifier.as_bytes()))
 }
 
 /// A parameter of a `WWW-Authenticate` challenge (`resource_metadata="…"`).

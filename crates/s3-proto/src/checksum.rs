@@ -5,8 +5,7 @@ use crate::error::{Code, S3Error};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use crc_fast::{CrcAlgorithm, Digest as CrcDigest};
-use md5::Digest as _;
-use sha2::Digest as _;
+use roll_crypto::sha2::Digest as _;
 
 /// An `x-amz-checksum-*` algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,16 +146,16 @@ impl ChecksumType {
 #[derive(Clone)]
 pub enum Hasher {
     Crc(Algorithm, CrcDigest),
-    Sha1(sha1::Sha1),
-    Sha256(sha2::Sha256),
+    Sha1(roll_crypto::legacy::Sha1),
+    Sha256(roll_crypto::sha2::Sha256),
 }
 
 impl Hasher {
     pub fn new(a: Algorithm) -> Self {
         match a.crc() {
             Some(c) => Hasher::Crc(a, CrcDigest::new(c)),
-            None if a == Algorithm::Sha1 => Hasher::Sha1(sha1::Sha1::new()),
-            None => Hasher::Sha256(sha2::Sha256::new()),
+            None if a == Algorithm::Sha1 => Hasher::Sha1(roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::S3Sha1)),
+            None => Hasher::Sha256(roll_crypto::sha2::Sha256::new()),
         }
     }
 
@@ -220,9 +219,15 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     B64.decode(s.trim()).ok()
 }
 
-/// Streaming MD5.
-#[derive(Clone, Default)]
-pub struct Md5(md5::Md5);
+/// Streaming MD5 (`Content-MD5`, ETags: [`roll_crypto::legacy::Use::S3Md5`]).
+#[derive(Clone)]
+pub struct Md5(roll_crypto::legacy::Md5);
+
+impl Default for Md5 {
+    fn default() -> Self {
+        Md5(roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::S3Md5))
+    }
+}
 
 impl Md5 {
     pub fn new() -> Self {
@@ -234,9 +239,7 @@ impl Md5 {
     }
 
     pub fn finalize(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out.copy_from_slice(self.0.finalize().as_slice());
-        out
+        self.0.finalize()
     }
 }
 
@@ -247,7 +250,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(sha2::Sha256::digest(data))
+    hex::encode(roll_crypto::sha2::Sha256::digest(data))
 }
 
 /// What a request body hashes to.
@@ -319,13 +322,13 @@ impl BodyDigest {
 pub struct BodyHasher {
     len: u64,
     md5: Md5,
-    sha256: Option<sha2::Sha256>,
+    sha256: Option<roll_crypto::sha2::Sha256>,
     checksum: Option<Hasher>,
 }
 
 impl BodyHasher {
     pub fn new(checksum: Option<Algorithm>, sha256: bool) -> Self {
-        Self { len: 0, md5: Md5::new(), sha256: sha256.then(sha2::Sha256::new), checksum: checksum.map(Hasher::new) }
+        Self { len: 0, md5: Md5::new(), sha256: sha256.then(roll_crypto::sha2::Sha256::new), checksum: checksum.map(Hasher::new) }
     }
 
     pub fn update(&mut self, data: &[u8]) {

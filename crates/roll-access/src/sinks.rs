@@ -254,8 +254,8 @@ fn otlp_logs(rows: &[ChainRow]) -> Value {
 
 /// `sha256=` and the hex HMAC-SHA256 of `"{timestamp}.{body}"`.
 pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
-    use hmac::Mac;
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    use roll_crypto::hmac::Mac;
+    let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);

@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
 anyhow.workspace = true
@@ -16,17 +17,14 @@ bytes.workspace = true
 code-sql.workspace = true
 futures.workspace = true
 getrandom.workspace = true
-hmac.workspace = true
 http-body.workspace = true
 kafka-protocol.workspace = true
-pbkdf2.workspace = true
 pg-storage.workspace = true
 roll-auth.workspace = true
 roll-cluster.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2.workspace = true
 stream-log.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -8,9 +8,9 @@ use crate::error::ForgeError;
 use crate::event::{CommentDraft, Event, Headers, RepositoryChange};
 use crate::forge::{Thread, Verdict};
 use crate::Result;
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 
 /// What roll subscribes a repository's hook to. Data Center has no event for a repository's
 /// deletion, its visibility or its default branch: roll's reconcile reads those.

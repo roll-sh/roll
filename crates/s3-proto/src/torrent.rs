@@ -8,7 +8,6 @@
 //!
 //! Keys are in sorted (raw byte) order, as bencoding requires.
 
-use sha1::{Digest, Sha1};
 
 /// The piece length S3 uses (256 KiB).
 pub const PIECE_LENGTH: u64 = 256 * 1024;
@@ -16,7 +15,7 @@ pub const PIECE_LENGTH: u64 = 256 * 1024;
 /// SHA-1 of each `piece_length` piece of a stream of bytes, fed in any chunks.
 pub struct PieceHasher {
     piece_length: u64,
-    current: Sha1,
+    current: roll_crypto::legacy::Sha1,
     filled: u64,
     pieces: Vec<u8>,
     total: u64,
@@ -25,7 +24,7 @@ pub struct PieceHasher {
 impl PieceHasher {
     pub fn new(piece_length: u64) -> Self {
         assert!(piece_length > 0);
-        Self { piece_length, current: Sha1::new(), filled: 0, pieces: Vec::new(), total: 0 }
+        Self { piece_length, current: roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::S3Sha1), filled: 0, pieces: Vec::new(), total: 0 }
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -37,7 +36,7 @@ impl PieceHasher {
             self.filled += n as u64;
             data = &data[n..];
             if self.filled == self.piece_length {
-                let h = std::mem::replace(&mut self.current, Sha1::new()).finalize();
+                let h = std::mem::replace(&mut self.current, roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::S3Sha1)).finalize();
                 self.pieces.extend_from_slice(&h);
                 self.filled = 0;
             }
@@ -126,7 +125,7 @@ mod tests {
     use super::*;
 
     fn reference(data: &[u8], n: usize) -> Vec<u8> {
-        data.chunks(n).flat_map(|c| Sha1::digest(c).to_vec()).collect()
+        data.chunks(n).flat_map(|c| roll_crypto::legacy::sha1(roll_crypto::legacy::Use::S3Sha1, c).to_vec()).collect()
     }
 
     #[test]

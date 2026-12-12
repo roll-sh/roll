@@ -15,7 +15,7 @@ use crate::rows;
 use crate::store::{Store, find_bucket};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
 /// Kinds of `bucket_config` rows.

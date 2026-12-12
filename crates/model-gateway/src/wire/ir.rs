@@ -17,7 +17,7 @@
 
 use crate::Usage;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 /// The most one translator buffers (text kept for `*.done` events, tool arguments waiting for

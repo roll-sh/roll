@@ -896,8 +896,8 @@ pub struct LiveShare {
 
 /// The SHA-256 (hex) a bypass secret is kept as.
 pub fn bypass_hash(secret: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(secret.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    hex::encode(roll_crypto::sha2::Sha256::digest(secret.as_bytes()))
 }
 
 /// A signed-in visitor's session ([`Store::visit_session`]).
@@ -3647,8 +3647,8 @@ impl Store {
     /// The password of the preview's SMTP sign-in (`SMTP_PASSWORD`, its id the user): a keyed
     /// hash only roll makes, so nothing needs storing and nobody else's code can send as it.
     pub fn mail_password(&self, id: &str) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"smtp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
@@ -3659,8 +3659,8 @@ impl Store {
     /// derives the same one, and no project's says anything of another's. With no deployment key
     /// the store's key is this process's own, so a restart changes it (local development).
     pub fn mask_salt(&self, project: &str) -> Result<crate::mask::Salt> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"mask:");
         m.update(project.as_bytes());
         Ok(crate::mask::Salt::new(hex::encode(m.finalize().into_bytes())))
@@ -3669,8 +3669,8 @@ impl Store {
     /// The token in a preview's OpenTelemetry intake's path (`…/otlp/{token}`), derived as its SMTP
     /// password is (nothing kept; a new signing key changes them all).
     pub fn trace_token(&self, id: &str) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"otlp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
@@ -3685,7 +3685,7 @@ impl Store {
     /// (`egress_forks`): whoever wrote that code could carry the key out in a page a reviewer's
     /// browser leaves with, and then talk to their own code from outside, around the egress rule.
     pub fn service_key(&self, id: &str) -> Result<Option<String>> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let Ok(r) = self.row(id) else { return Ok(None) };
         if r.desired == crate::Desired::Deleted {
             return Ok(None);
@@ -3693,7 +3693,7 @@ impl Store {
         if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
             return Ok(None);
         }
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"service:");
         m.update(id.as_bytes());
         m.update(b":");
@@ -3707,8 +3707,8 @@ impl Store {
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id
     /// and name with the store's key: one service's never gets another's tokens.
     pub fn oidc_token(&self, id: &str, service: &str) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"oidc:");
         m.update(id.as_bytes());
         m.update(b":");
@@ -3719,8 +3719,8 @@ impl Store {
     /// The signature of an unsubscribe link's `parts` (`notes` mail's one-click link), derived
     /// from the store's key as a preview's SMTP password is: every node checks it, nothing kept.
     pub fn unsubscribe_mac(&self, parts: &[&str]) -> Result<String> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         m.update(b"unsubscribe:");
         for p in parts {
             m.update(p.as_bytes());
@@ -4083,7 +4083,7 @@ impl Store {
 
     /// The link to the screenshot taken at `at`.
     fn link_at(&self, id: &str, at: i64, variant: Option<&str>) -> Result<(i64, String)> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let exp = at + SCREENSHOT_LINK_MS;
         Ok((exp, hex::encode(self.link_mac(id, exp, variant)?.finalize().into_bytes())))
     }
@@ -4092,7 +4092,7 @@ impl Store {
     /// screenshot there is now (a link names one screenshot: `exp` is 30 days after it was taken),
     /// and the preview is still public and live.
     pub fn screenshot_link_ok(&self, id: &str, exp: i64, sig: &str, variant: Option<&str>) -> Result<bool> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let Ok(sig) = hex::decode(sig) else { return Ok(false) };
         if exp <= self.now_ms()? || self.link_mac(id, exp, variant)?.verify_slice(&sig).is_err() {
             return Ok(false);
@@ -4104,9 +4104,9 @@ impl Store {
         Ok(row.desired == Desired::Active && self.settings(&row.project_id)?.access == crate::settings::Access::Public)
     }
 
-    fn link_mac(&self, id: &str, exp: i64, variant: Option<&str>) -> Result<hmac::Hmac<sha2::Sha256>> {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+    fn link_mac(&self, id: &str, exp: i64, variant: Option<&str>) -> Result<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
         // A plain screenshot's message is what it always was, so links already posted still work.
         match variant {
             None => m.update(format!("screenshot\n{id}\n{exp}").as_bytes()),
@@ -5070,10 +5070,10 @@ impl Store {
     /// project's [`crate::recording::PROJECT_SESSION_BYTES`] with the sessions (each asset its
     /// sessions show once), and isn't kept past it. Only while `rec` is kept, in the same write.
     pub fn keep_replay_asset(&self, id: &str, rec: &str, slot: &str, kind: &str, bytes: &[u8]) -> Result<AssetKept> {
-        use hmac::Mac as _;
+        use roll_crypto::hmac::Mac as _;
         let Some(sealer) = self.sealer.get() else { return Ok(AssetKept::Gone) };
         let Some(key) = self.replay_asset_key(id)? else { return Ok(AssetKept::Gone) };
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
         mac.update(bytes);
         let digest = hex::encode(mac.finalize().into_bytes());
         let aad = replay_asset_aad(id, &digest);
@@ -6486,7 +6486,7 @@ mod tests {
         assert!(!store.screenshot_link_ok(id, exp, &diff, None).unwrap() && !store.screenshot_link_ok(id, exp, &sig, Some("diff=base")).unwrap());
         let past = store.now_ms().unwrap() - 1;
         let stale = hex::encode({
-            use hmac::Mac;
+            use roll_crypto::hmac::Mac;
             store.link_mac(id, past, None).unwrap().finalize().into_bytes()
         });
         assert!(!store.screenshot_link_ok(id, past, &stale, None).unwrap(), "expired");

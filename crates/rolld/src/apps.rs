@@ -480,7 +480,7 @@ impl Sources for CodeSources {
             blocking(move || this.repo(&repo)).await?
         };
         let ours = self.0.landed_ci(&r, sha).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        let theirs = self.statuses(r.clone(), sha.to_string()).await?;
+        let theirs = self.outside_statuses(r.clone(), sha.to_string()).await?;
         Ok(match (ours, theirs) {
             (Landed::Failed(which), _) => Ci::Failed(which),
             (_, f @ Ci::Failed(_)) => f,
@@ -489,7 +489,7 @@ impl Sources for CodeSources {
             (_, h @ Ci::Held(_)) => h,
             (Landed::Passed, _) => Ci::Passed,
             // The covering head's outside statuses decide too.
-            (Landed::Covered(head), _) => match self.statuses(r, head.clone()).await? {
+            (Landed::Covered(head), _) => match self.outside_statuses(r, head.clone()).await? {
                 Ci::Failed(ctx) => Ci::Held(format!("it has no checks of its own, and the head checked with it ({}) failed {ctx}", &head[..head.len().min(12)])),
                 Ci::Pending => Ci::Pending,
                 h @ Ci::Held(_) => h,
@@ -498,11 +498,21 @@ impl Sources for CodeSources {
             (Landed::None, theirs) => theirs,
         })
     }
+
+    /// Outside CI's commit statuses alone: a landing on a branch roll CI's post-merge run never
+    /// checks (it runs on the default branch's).
+    async fn statuses(&self, repo: &str, sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
+        let r = {
+            let (this, repo) = (self.clone(), repo.to_string());
+            blocking(move || this.repo(&repo)).await?
+        };
+        self.outside_statuses(r, sha.to_string()).await
+    }
 }
 
 impl CodeSources {
     /// What outside CI's commit statuses say of `sha`.
-    async fn statuses(&self, r: code_control::model::RepoRow, sha: String) -> anyhow::Result<apps_control::integrations::Ci> {
+    async fn outside_statuses(&self, r: code_control::model::RepoRow, sha: String) -> anyhow::Result<apps_control::integrations::Ci> {
         use apps_control::integrations::Ci;
         let this = self.clone();
         blocking(move || {
@@ -1838,7 +1848,8 @@ impl apps_control::integrations::SshKeys for AccountsSsh {
 /// roll apps for the MCP gateway's stdio servers (docs/mcp.md, "stdio servers"): apps' own routes
 /// in process as the operator (the gate decided who may register the upstream in its project),
 /// but only the ones `narrow` lets through for that upstream's own service (the registry says
-/// which), and its waking proxy, which reaches a closed instance through apps' ingress.
+/// which), marked as the gateway's (`mcp_env::Gateway`: the only calls that change the `mcp`
+/// environment), and its waking proxy, which reaches a closed instance through apps' ingress.
 pub struct ForMcp {
     apps: Arc<Apps>,
     api: axum::Router,
@@ -1861,6 +1872,7 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
                 Err(refused) => return *refused,
             };
             req.extensions_mut().insert(roll_auth::Operator);
+            req.extensions_mut().insert(apps_control::mcp_env::Gateway);
             api.oneshot(req).await.unwrap_or_else(|e| match e {})
         })
     }
@@ -1879,6 +1891,15 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
         Box::pin(async move {
             let read = tokio::task::spawn_blocking(move || apps.store.services(Some(&project)).map(|all| all.into_iter().map(for_mcp).collect()));
             read.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        })
+    }
+
+    fn live(&self, service: String, env: String) -> roll_mcp::gateway::stdio::BoxFuture<Result<Option<roll_mcp::gateway::stdio::Live>, String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move {
+            let read = tokio::task::spawn_blocking(move || apps.store.live_deployment(&service, &env));
+            let live = read.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(live.map(|(id, key)| roll_mcp::gateway::stdio::Live { id, key }))
         })
     }
 }

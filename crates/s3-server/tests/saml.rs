@@ -122,7 +122,7 @@ async fn assume_role_with_saml() {
     assert_eq!(out.subject_type(), Some("persistent"));
     assert_eq!(out.issuer(), Some(ISSUER));
     assert_eq!(out.audience(), Some(SIGNIN));
-    let nq = STANDARD.encode(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{ISSUER}{acct}/idp").as_bytes()));
+    let nq = STANDARD.encode(roll_crypto::ring::digest::digest(&roll_crypto::ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{ISSUER}{acct}/idp").as_bytes()));
     assert_eq!(out.name_qualifier(), Some(nq.as_str()));
     assert_eq!(out.assumed_role_user().unwrap().arn(), format!("arn:aws:sts::{acct}:assumed-role/fed/alice"));
     let creds = Creds::from_sts(out.credentials().unwrap());

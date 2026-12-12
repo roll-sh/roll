@@ -161,10 +161,10 @@ async fn vertex_trades_a_service_account_jwt_for_a_cached_token() {
             let form: Vec<(String, String)> = url::form_urlencoded::parse(&s.body).into_owned().collect();
             let get = |k: &str| form.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
             assert_eq!(get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
-            let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+            let mut v = roll_crypto::jwt::Validation::new(roll_crypto::jwt::Algorithm::RS256);
             v.set_audience(&[uri.lock().unwrap().clone()]);
-            let key = jsonwebtoken::DecodingKey::from_rsa_pem(public.as_bytes()).unwrap();
-            let Ok(claims) = jsonwebtoken::decode::<Value>(&get("assertion"), &key, &v) else { return status(401) };
+            let key = roll_crypto::jwt::DecodingKey::from_rsa_pem(public.as_bytes()).unwrap();
+            let Ok(claims) = roll_crypto::jwt::decode::<Value>(&get("assertion"), &key, &v) else { return status(401) };
             assert_eq!(claims.claims["iss"], "gateway@p.iam.gserviceaccount.com");
             assert_eq!(claims.claims["scope"], "https://www.googleapis.com/auth/cloud-platform");
             assert_eq!(claims.header.kid.as_deref(), Some("kid-1"));

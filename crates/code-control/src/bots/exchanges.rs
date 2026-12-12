@@ -95,9 +95,9 @@ fn exchange_state(turn_state: &str, reason: Option<&str>) -> &'static str {
 
 /// A message as compared for "the same message to the same bot": its words, case and spacing aside.
 pub(crate) fn hash_of(message: &str) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let norm: Vec<String> = message.split_whitespace().map(str::to_lowercase).collect();
-    hex::encode(sha2::Sha256::digest(norm.join(" ").as_bytes()))
+    hex::encode(roll_crypto::sha2::Sha256::digest(norm.join(" ").as_bytes()))
 }
 
 /// The first lines of a reply, at most [`REPLY_MAX`] characters.

@@ -14,8 +14,10 @@
 //! off.) Sealing needs no I/O, so a write that runs again only seals again. Only a node that seals
 //! with the rotation's new key reseals ([`Sealer::rotating`]: an older key opens, no next key is
 //! set). Once a pass under the current key finishes, every value older than the rotation opens
-//! with it ([`Store::resealed`]); one that found values no key opened runs again when the keys
-//! the node opens with change (a key put back).
+//! with it ([`Store::resealed`]); one that found values no key opened runs again when a node opens
+//! with a key no pass under the current key had (a key put back, or another node's former key
+//! file), with every key the passes had between them: nodes that open with different former keys
+//! each add theirs once, never restarting each other's pass for good.
 
 use super::*;
 
@@ -98,7 +100,8 @@ struct Cursor {
     unopened: u64,
     started_at: i64,
     finished_at: Option<i64>,
-    /// The keys the pass opened with ([`Sealer::opening_ids`]).
+    /// The keys the passes under this key opened with between them ([`Sealer::opening_ids`] of
+    /// each node that started one).
     #[serde(default)]
     opening: Vec<String>,
 }
@@ -143,11 +146,16 @@ impl Store {
             let fresh = || Cursor { key: key.clone(), started_at: now, opening: opening.clone(), ..Default::default() };
             let mut cur = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()).unwrap_or_else(fresh);
             if cur.finished_at.is_some() {
-                // Values no key opened, and a key since put back: once more.
-                if cur.unopened == 0 || cur.opening == opening {
+                // Values no key opened, and a key here no pass had (put back, or this node's own
+                // former key file): once more, counting every key the passes had.
+                let new: Vec<&String> = opening.iter().filter(|k| !cur.opening.contains(k)).collect();
+                if cur.unopened == 0 || new.is_empty() {
                     return Ok(false);
                 }
-                cur = fresh();
+                let mut had = cur.opening.clone();
+                had.extend(new.into_iter().cloned());
+                had.sort();
+                cur = Cursor { opening: had, ..fresh() };
             }
             let Some(column) = COLUMNS.get(cur.column) else {
                 cur.finished_at = Some(now);

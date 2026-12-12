@@ -1185,8 +1185,8 @@ fn set_temp_rules(c: &code_sql::Conn<'_>, id: &str, temp: &str) -> code_sql::Res
 
 /// What `named` holds: which `rules` and `temp_rules` a grant's `grant_names` came from.
 fn names_stamp(rules: &str, temp: Option<&str>) -> String {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
+    use roll_crypto::sha2::Digest;
+    let mut h = roll_crypto::sha2::Sha256::new();
     h.update(rules.as_bytes());
     h.update([0]);
     h.update(temp.unwrap_or("").as_bytes());
@@ -3030,7 +3030,7 @@ impl Store {
     /// The MAC of a registered client's payload, under this deployment's client key (made once,
     /// the same on every node).
     fn client_mac(&self, body: &[u8]) -> Result<Vec<u8>> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let mut mac = self.client_hmac()?;
         mac.update(body);
         Ok(mac.finalize().into_bytes().to_vec())
@@ -3038,14 +3038,14 @@ impl Store {
 
     /// Whether `mac` is `body`'s, compared in constant time.
     fn client_mac_ok(&self, body: &[u8], mac: &[u8]) -> Result<bool> {
-        use hmac::Mac;
+        use roll_crypto::hmac::Mac;
         let mut m = self.client_hmac()?;
         m.update(body);
         Ok(m.verify_slice(mac).is_ok())
     }
 
-    fn client_hmac(&self) -> Result<hmac::Hmac<sha2::Sha256>> {
-        use hmac::Mac;
+    fn client_hmac(&self) -> Result<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
+        use roll_crypto::hmac::Mac;
         let key = match self.setting("oauth_client_key")?.and_then(|v| v.as_str().map(str::to_string)) {
             Some(k) => k,
             None => {
@@ -3058,7 +3058,7 @@ impl Store {
                 self.setting("oauth_client_key")?.and_then(|v| v.as_str().map(str::to_string)).ok_or_else(|| Error::Internal("no client key".into()))?
             }
         };
-        hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).map_err(|e| Error::Internal(e.to_string()))
+        roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key.as_bytes()).map_err(|e| Error::Internal(e.to_string()))
     }
 
     /// A registered client from its signed id, while it may still be consented to (a day).

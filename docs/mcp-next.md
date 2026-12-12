@@ -106,14 +106,16 @@ each page uses those words when it's next touched. Storage's routes are one nest
 rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
 catalogue's.
 
-1. **A stdio server's code changes only through the gateway** (in progress; Docker's gateway verifies
-   an image's signature every start). A token with apps `deploy` on `mcp-<name>` can deploy other code,
-   which receives the credential and the bridge's bearer, and the pins (definitions only) still pass.
-   Decided 2026-12-10 (safest): roll apps refuses every write to the `mcp` environment (deploys,
-   variables, settings, exec, values) unless it comes through the gateway's `ForMcp` path, the operator
-   included (they change a server with `PATCH /v1/mcp/upstreams/{id} {stdio}`, still reviewed); the
-   gateway checks the active deployment is the one it made before each message, and a mismatch holds the
-   upstream's tools.
+1. **The gateway reaches stdio servers another node owns.** `apps::ForMcp::route`
+   (crates/rolld/src/apps.rs:1847) calls apps' router in process with `roll_auth::Operator` and
+   `apps_control::mcp_env::Gateway` as extensions. When another node owns the service,
+   `on_owner` (crates/apps-control/src/api.rs:249) forwards the request. The forward carries only
+   the client, `Decided` and `Acting` (`Carry`, crates/roll-cluster/src/forward.rs:55). The
+   owner's gate then sees no operator, so the call fails there. The mark is decided on the first
+   node (`mcp_env::guard` lets a verified hop through), so the mark itself is safe. Decided
+   2026-12-10: the hop carries the gateway's mark as a signed forward attribute the owner
+   verifies (as cluster forwards already verify), never a header. Until then a stdio upstream's
+   service is placed on the gateway's node.
 2. **A stdio server's dependencies are frozen and their signatures checked** (Docker's catalogue ships
    provenance and signed SBOMs). Builds run `npm install` / `uv tool install` with only the named
    version pinned. Decided 2026-12-10: the first build keeps its lockfile; later builds install exactly
