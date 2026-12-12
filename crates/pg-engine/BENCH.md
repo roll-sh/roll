@@ -6401,6 +6401,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (2026-12-12, agent 360)
+
+HANDOFF "Joins under count(*), stage 2C" has what it means.
+- **Plain dist builds:** **c31b** = origin `d99ce8510a` (`cand/a360-19` landed), **c31n** = + the two cuts in
+  `HashJoinNode::step` (`cand/a360-20`'s code).
+- **The probes:** agent 361's, through `bench/pi.sh` (round "Joins under count(*)" has the method).
+
+### Agent 361's join probes (M user instructions a statement; c31b / c31n / c31n / c31b; outputs hashed, one hash a probe)
+
+| probe | c31b runs | c31n runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 193.19 / 193.19 | 176.42 / 176.42 | -8.68% | 229 | 0.84x -> 0.77x |
+| chain of twelve (20) | 546.75 / 546.76 | 465.64 / 465.64 | -14.84% | 1206 | 0.45x -> 0.39x |
+| snowflake of seven (60) | 88.40 / 88.40 | 85.71 / 85.71 | -3.04% | 32.8 | 2.70x -> 2.61x |
+| star of eight (10) | 99.51 / 99.51 | 98.89 / 98.90 | -0.62% |  |  |
+| star of ten (3) | 760.29 / 760.28 | 759.60 / 759.59 | -0.09% |  |  |
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c31b -> c31n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9125 (-0.00%) | 2 / 2 |
+| q02 | 1.5340 -> 1.5328 (-0.08%) | 2 / 2 |
+| q03 | 3.2214 -> 3.2219 (+0.02%) | 2 / 2 |
+| q04 | 0.9190 -> 0.9192 (+0.02%) | 2 / 2 |
+| q05 | 1.7796 -> 1.7800 (+0.02%) | 2 / 2 |
+| q06 | 2.6920 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1700 -> 2.1701 (+0.00%) | 2 / 2 |
+| q08 | 0.9967 -> 0.9973 (+0.06%) | 2 / 2 |
+| q09 | 6.7789 -> 6.7864 (+0.11%) | 2 / 2 |
+| q10 | 4.2405 -> 4.2370 (-0.08%) | 2 / 2 |
+| q11 | 0.4805 -> 0.4797 (-0.17%) | 2 / 2 |
+| q12 | 5.7033 -> 5.7038 (+0.01%) | 2 / 2 |
+| q13 | 3.5009 -> 3.5078 (+0.20%) | 2 / 2 |
+| q14 | 0.9677 -> 0.9675 (-0.02%) | 2 / 2 |
+| q15 | 1.0557 -> 1.0567 (+0.09%) | 2 / 2 |
+| q16 | 1.9659 -> 1.9612 (-0.24%) | 2 / 2 |
+| q17 | 1.3190 -> 1.3187 (-0.03%) | 2 / 2 |
+| q18 | 13.8716 -> 13.8513 (-0.15%) | 2 / 2 |
+| q19 | 0.3597 -> 0.3595 (-0.05%) | 2 / 2 |
+| q20 | 0.5393 -> 0.5396 (+0.04%) | 2 / 2 |
+| q21 | 4.6678 -> 4.6678 (-0.00%) | 2 / 2 |
+| q22 | 0.4450 -> 0.4451 (+0.01%) | 2 / 2 |
+| sum | 65.121 -> 65.108 (-0.02%) | |
+
+q13 (+0.20%) is the largest increase, q09 (+0.11%) the next; q13's passes on one arm span 0.3% (stage 2A's six
+windows).
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c31b / c31n / c31n / c31b)
+
+| run | c31b | c31n | c31n | c31b |
+|---|---:|---:|---:|---:|
+| iu | 387204 | 387694 | 448058 | 459299 |
+| tps | 5119 | 6049 | 3455 | 3391 |
+
+The first pair is the plan mix's usual mode (387,694 against 387,204, +0.13%), the second its other (tps 3,391 and
+3,455: 448,058 against 459,299, -2.4%), each arm in it once (BENCH's TPC-B notes); TPC-B has no joins.
+
 ## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (2026-12-10, agent 360)
 
 HANDOFF "Joins under count(*), stage 2A" has what it means.
