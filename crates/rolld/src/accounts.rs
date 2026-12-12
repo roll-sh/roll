@@ -54,8 +54,10 @@ pub async fn open(args: &crate::Args, home: &Path, code: Option<Arc<code_control
     );
     let owners = code.map(|c| Arc::new(CodeOwners(c)) as Arc<dyn roll_accounts::Owners>);
     // Opening blocks on the database.
-    let accounts = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(roll_accounts::Accounts::open(&target, pg, config, owners)))?;
-    Ok(Arc::new(accounts))
+    let accounts = Arc::new(tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(roll_accounts::Accounts::open(&target, pg, config, owners)))?);
+    // After a key rotation, what only the previous key opens is sealed again with the current one.
+    accounts.start_reseal();
+    Ok(accounts)
 }
 
 /// roll's accounts, for roll code's chat links (docs/code/chatops.md, "Other products' cards"):

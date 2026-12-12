@@ -13,7 +13,14 @@
 //!   it seals before any node seals with it, so nodes on either side of a rolling restart read each
 //!   other's writes.
 //!
-//! No I/O, and a key is never printed: `Debug` names nothing.
+//! After a rotation each product seals what it keeps again under the current key ([`Resealer`];
+//! the sweep over its tables is [`reseal`], with the `reseal` feature), so the previous key can go.
+//!
+//! No I/O (the sweep's only through the connection it's handed), and a key is never printed:
+//! `Debug` names nothing.
+
+#[cfg(feature = "reseal")]
+pub mod reseal;
 
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -74,7 +81,7 @@ impl DeploymentKeys {
         for k in [self.previous(), self.next()].into_iter().flatten() {
             keys.push(derive(k)?);
         }
-        Ok(Ring(keys))
+        Ok(Ring { keys, previous: self.previous().is_some(), next: self.next().is_some() })
     }
 }
 
@@ -94,7 +101,11 @@ impl From<String> for DeploymentKeys {
 
 /// A product's keys derived from [`DeploymentKeys`]: the first seals, every one opens.
 #[derive(Clone)]
-pub struct Ring<T>(Vec<T>);
+pub struct Ring<T> {
+    keys: Vec<T>,
+    previous: bool,
+    next: bool,
+}
 
 impl<T> std::fmt::Debug for Ring<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,23 +116,71 @@ impl<T> std::fmt::Debug for Ring<T> {
 impl<T> Ring<T> {
     /// One key alone (a product given a single secret, as in tests).
     pub fn of(key: T) -> Ring<T> {
-        Ring(vec![key])
+        Ring { keys: vec![key], previous: false, next: false }
     }
 
     /// The key that seals (and signs or MACs).
     pub fn sealing(&self) -> &T {
-        &self.0[0]
+        &self.keys[0]
     }
 
     /// What the first key that opens it gives.
     pub fn open<R>(&self, mut open: impl FnMut(&T) -> Option<R>) -> Option<R> {
-        self.0.iter().find_map(&mut open)
+        self.keys.iter().find_map(&mut open)
     }
 
     /// Whether any key checks (a MAC made with any of them).
     pub fn any(&self, check: impl FnMut(&T) -> bool) -> bool {
-        self.0.iter().any(check)
+        self.keys.iter().any(check)
     }
+
+    /// Every key, the sealing one first.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.keys.iter()
+    }
+
+    /// Whether what a rotation's previous key sealed is to be sealed again with this one: a
+    /// previous key opens here and no next key is set. A node given a next key hasn't moved yet:
+    /// it reseals nothing, so it never seals a value back under the key about to be the previous.
+    pub fn rotating(&self) -> bool {
+        self.previous && !self.next
+    }
+
+    /// What `sealed` becomes under the sealing key: `open` tries one key, `seal` seals what it gave.
+    pub fn reseal<P>(&self, mut open: impl FnMut(&T) -> Option<P>, seal: impl FnOnce(&T, P) -> String) -> Reseal {
+        if open(self.sealing()).is_some() {
+            return Reseal::Current;
+        }
+        match self.keys[1..].iter().find_map(open) {
+            Some(plain) => Reseal::New(seal(self.sealing(), plain)),
+            None => Reseal::Unopened,
+        }
+    }
+}
+
+/// What one sealed value becomes in a reseal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reseal {
+    /// It opens with the current key already.
+    Current,
+    /// No key opens it (one dropped too soon): it stays as it is.
+    Unopened,
+    /// Sealed again with the current key.
+    New(String),
+}
+
+/// A product's sealer as a reseal sees it ([`reseal::Sweep`]).
+pub trait Resealer {
+    /// Which of the product's keys a column is sealed with (a product with one: `()`).
+    type Which: Copy;
+    /// The current key's id: a hash under the product's own label, never the key.
+    fn key_id(&self) -> String;
+    /// The ids of every key that opens here, the current one first.
+    fn opening_ids(&self) -> Vec<String>;
+    /// Whether this node moves older keys' values onto the current one ([`Ring::rotating`]).
+    fn rotating(&self) -> bool;
+    /// What `sealed`, sealed to `aad` with `which`, becomes.
+    fn reseal(&self, which: Self::Which, aad: &str, sealed: &str) -> Reseal;
 }
 
 #[cfg(test)]
@@ -142,6 +201,15 @@ mod tests {
             assert_eq!(ring.open(|r| (r == k).then_some(1)), Some(1));
         }
         assert_eq!(ring.open(|r| (r == "other").then_some(1)), None);
+        // A value only the previous key opens is sealed again with the current one; a node with a
+        // next key reseals nothing.
+        let rotated = DeploymentKeys::new(z(cur), Some(z(prev)), None).unwrap().ring(|k| Ok::<_, ()>(k.to_string())).unwrap();
+        let seal = |k: &String, p: &str| format!("{k}:{p}");
+        let opens = |v: &'static str| move |k: &String| v.strip_prefix(k.as_str()).and_then(|r| r.strip_prefix(':'));
+        assert!(rotated.rotating() && !ring.rotating() && !Ring::of(1).rotating());
+        assert_eq!(rotated.reseal(opens("fake-previous-key-0123456789abcde:v"), seal), Reseal::New(format!("{cur}:v")));
+        assert_eq!(rotated.reseal(opens("fake-current-key-0123456789abcdef:v"), seal), Reseal::Current);
+        assert_eq!(rotated.reseal(opens("other:v"), seal), Reseal::Unopened);
         assert_eq!(format!("{keys:?} {ring:?}"), "DeploymentKeys(..) Ring(..)");
 
         // Blank is none; short is refused by role, never echoed.

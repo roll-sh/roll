@@ -2,7 +2,8 @@
 //! deployment key (`ROLL_SECRET_KEY`, or a wrapped or sealed one), with the owner's id as
 //! associated data (a ciphertext copied to another owner doesn't decrypt). Stored as `v1:` +
 //! base64(nonce ‖ ciphertext). Sealed with the current deployment key; opened with the previous and
-//! next ones too, while a rotation runs (docs/secrets.md, "Key rotation").
+//! next ones too, while a rotation runs (docs/secrets.md, "Key rotation"), and moved onto the
+//! current key by roll code's reseal (`code_control::reseal`, through [`roll_keyring::Resealer`]).
 
 use roll_crypto::aead::Aes256Gcm;
 use base64::Engine as _;
@@ -10,7 +11,14 @@ use roll_crypto::sha2::{Digest, Sha256};
 
 #[derive(Clone)]
 pub struct Sealer {
-    ciphers: roll_keyring::Ring<Aes256Gcm>,
+    ciphers: roll_keyring::Ring<Key>,
+}
+
+/// One derived key, and its id: a hash under its own label, never the key.
+#[derive(Clone)]
+struct Key {
+    aead: Aes256Gcm,
+    id: String,
 }
 
 impl std::fmt::Debug for Sealer {
@@ -38,12 +46,13 @@ impl Sealer {
         Ok(Sealer { ciphers: keys.ring(Sealer::cipher)? })
     }
 
-    fn cipher(secret: &str) -> Result<Aes256Gcm, SecretError> {
+    fn cipher(secret: &str) -> Result<Key, SecretError> {
         if secret.trim().len() < 32 {
             return Err(SecretError::WeakKey);
         }
         let key = Sha256::digest(format!("roll-review-keys:{}", secret.trim()).as_bytes());
-        Ok(Aes256Gcm::new(&key.into()))
+        let id = Sha256::digest([b"roll-review-key-id:".as_slice(), key.as_slice()].concat());
+        Ok(Key { aead: Aes256Gcm::new(&key.into()), id: id[..6].iter().map(|b| format!("{b:02x}")).collect() })
     }
 
     pub fn seal(&self, owner_id: &str, plaintext: &str) -> String {
@@ -56,14 +65,43 @@ impl Sealer {
 
     /// Bytes sealed as text is: `v1:` + base64(nonce ‖ ciphertext).
     pub fn seal_bytes(&self, owner_id: &str, plain: &[u8]) -> String {
-        let out = self.ciphers.sealing().seal(owner_id.as_bytes(), plain);
+        let out = self.ciphers.sealing().aead.seal(owner_id.as_bytes(), plain);
         format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
     }
 
     pub fn open_bytes(&self, owner_id: &str, sealed: &str) -> Result<Vec<u8>, SecretError> {
-        let raw = sealed.strip_prefix("v1:").ok_or(SecretError::Open)?;
-        let raw = base64::engine::general_purpose::STANDARD.decode(raw).map_err(|_| SecretError::Open)?;
-        self.ciphers.open(|c| c.open(owner_id.as_bytes(), &raw).map(|p| p.to_vec())).ok_or(SecretError::Open)
+        let raw = raw(sealed).ok_or(SecretError::Open)?;
+        self.ciphers.open(|c| c.aead.open(owner_id.as_bytes(), &raw).map(|p| p.to_vec())).ok_or(SecretError::Open)
+    }
+}
+
+fn raw(sealed: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(sealed.strip_prefix("v1:")?).ok()
+}
+
+/// What roll code's reseal moves: anything sealed here is bound to its own associated data
+/// (an owner's id, or a row and field), which is what [`Sealer::open`] calls `owner_id`.
+impl roll_keyring::Resealer for Sealer {
+    type Which = ();
+
+    fn key_id(&self) -> String {
+        self.ciphers.sealing().id.clone()
+    }
+
+    fn opening_ids(&self) -> Vec<String> {
+        self.ciphers.iter().map(|k| k.id.clone()).collect()
+    }
+
+    fn rotating(&self) -> bool {
+        self.ciphers.rotating()
+    }
+
+    fn reseal(&self, _: (), aad: &str, sealed: &str) -> roll_keyring::Reseal {
+        let Some(raw) = raw(sealed) else { return roll_keyring::Reseal::Unopened };
+        self.ciphers.reseal(
+            |k| k.aead.open(aad.as_bytes(), &raw),
+            |k, plain| format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(k.aead.seal(aad.as_bytes(), &plain))),
+        )
     }
 }
 

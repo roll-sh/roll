@@ -33,8 +33,15 @@ pub(crate) fn verify_code(code: &str, hash: &str) -> bool {
 
 /// AES-256-GCM under a key derived from the deployment key, the user's id as associated data (a
 /// seed copied to another user doesn't open). Stored as `v1:` + base64(nonce ‖ ciphertext).
-/// Sealed with the current deployment key; opened with the previous and next ones too.
-pub(crate) struct Sealer(roll_keyring::Ring<Aes256Gcm>);
+/// Sealed with the current deployment key; opened with the previous and next ones too, and moved
+/// onto the current one by the reseal (`reseal.rs`).
+pub(crate) struct Sealer(roll_keyring::Ring<Key>);
+
+/// One derived key, and its id: a hash under its own label, never the key.
+pub(crate) struct Key {
+    aead: Aes256Gcm,
+    id: String,
+}
 
 impl Sealer {
     fn new(keys: &roll_keyring::DeploymentKeys) -> Sealer {
@@ -45,20 +52,42 @@ impl Sealer {
     fn for_purpose(purpose: &str, keys: &roll_keyring::DeploymentKeys) -> Sealer {
         let ring = keys.ring(|secret| {
             let key = Sha256::digest(format!("{purpose}:{}", secret.trim()).as_bytes());
-            Ok::<_, std::convert::Infallible>(Aes256Gcm::new(&key.into()))
+            let id = Sha256::digest([b"roll-accounts-key-id:".as_slice(), key.as_slice()].concat());
+            Ok::<_, std::convert::Infallible>(Key { aead: Aes256Gcm::new(&key.into()), id: id[..6].iter().map(|b| format!("{b:02x}")).collect() })
         });
         Sealer(ring.unwrap_or_else(|e| match e {}))
     }
 
     pub(crate) fn seal(&self, user: &str, plain: &str) -> String {
-        format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(self.0.sealing().seal(user.as_bytes(), plain.as_bytes())))
+        seal_with(self.0.sealing(), user, plain.as_bytes())
     }
 
     pub(crate) fn open(&self, user: &str, sealed: &str) -> Option<zeroize::Zeroizing<String>> {
         let raw = base64::engine::general_purpose::STANDARD.decode(sealed.strip_prefix("v1:")?).ok()?;
-        let plain = self.0.open(|k| k.open(user.as_bytes(), &raw))?;
+        let plain = self.0.open(|k| k.aead.open(user.as_bytes(), &raw))?;
         String::from_utf8(plain.to_vec()).ok().map(zeroize::Zeroizing::new)
     }
+
+    /// The current key's id, and every key's that opens here (the current one first).
+    pub(crate) fn ids(&self) -> Vec<String> {
+        self.0.iter().map(|k| k.id.clone()).collect()
+    }
+
+    pub(crate) fn rotating(&self) -> bool {
+        self.0.rotating()
+    }
+
+    /// What `sealed` (sealed to `bound`) becomes under the current key.
+    pub(crate) fn reseal(&self, bound: &str, sealed: &str) -> roll_keyring::Reseal {
+        let Some(raw) = sealed.strip_prefix("v1:").and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) else {
+            return roll_keyring::Reseal::Unopened;
+        };
+        self.0.reseal(|k| k.aead.open(bound.as_bytes(), &raw), |k, plain| seal_with(k, bound, &plain))
+    }
+}
+
+fn seal_with(k: &Key, bound: &str, plain: &[u8]) -> String {
+    format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(k.aead.seal(bound.as_bytes(), plain)))
 }
 
 /// A new TOTP seed, before it's confirmed.
@@ -82,7 +111,7 @@ fn recovery_hash(code: &str) -> String {
 }
 
 impl Accounts {
-    fn sealer(&self) -> Result<Sealer> {
+    pub(crate) fn sealer(&self) -> Result<Sealer> {
         match &self.config.secret_key {
             Some(k) if k.current().trim().len() >= 32 => Ok(Sealer::new(k)),
             _ => Err(Error::Unavailable("authenticator apps need ROLL_SECRET_KEY (at least 32 characters) on the server".into(), "secret_key")),

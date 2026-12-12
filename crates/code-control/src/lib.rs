@@ -35,6 +35,7 @@ pub mod names;
 pub mod orgs;
 pub mod queue;
 mod reads;
+mod reseal;
 mod render;
 mod revert;
 pub mod review;

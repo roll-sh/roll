@@ -637,6 +637,64 @@ async fn clear_webhooks_are_sealed_and_erased_and_none_is_made_without_a_key() {
     assert_eq!(left_in_files(), Vec::<String>::new(), "nor after a ping");
 }
 
+/// A rotated deployment key (docs/secrets.md, "Key rotation"): what roll code sealed with the old
+/// key (here a webhook's URL and signing secret, and a review app's) is sealed again with the new
+/// one, so the old key can go: the webhook still gets its pings at its whole URL, signed with the
+/// secret it had, and the operator reads `"resealed": "all"` in `GET /v1/code`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
+    let rx = receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (old_key, new_key) = (common::HARNESS_SECRET_KEY, "fake-rotated-deployment-key-0123456789");
+    let keys = |current: &str, previous: Option<&str>| {
+        Some(roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(current.into()), previous.map(|p| zeroize::Zeroizing::new(p.into())), None).unwrap())
+    };
+    // Ends the process before the next one opens the same home.
+    async fn gone(code: std::sync::Weak<code_control::Code>) {
+        for _ in 0..500 {
+            if code.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the old process is still there");
+    }
+    let open = |current: &str, previous: Option<&str>| {
+        let k = keys(current, previous);
+        let code = common::open_in(dir.path(), move |c| c.review.secret_key = k);
+        App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() }
+    };
+    let (hook, secret) = {
+        let a = open(old_key, None);
+        a.repo("acme", "api").await;
+        let created = a.ok("POST", &format!("{P}/webhooks"), Some(json!({ "url": format!("{}/rotated", rx.url) }))).await;
+        a.ok("POST", "/v1/code/owners/acme/review-apps", Some(json!({ "name": "bot", "webhook_url": "https://hooks.example.invalid/T0FAKE/rotated" }))).await;
+        assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], "all", "one key: nothing to reseal");
+        let made = (created["webhook"]["id"].as_str().unwrap().to_string(), created["secret"].as_str().unwrap().to_string());
+        gone(Arc::downgrade(&a.code)).await;
+        made
+    };
+    // Rotated: the new key seals, the old one still opens, and the sweep moves what it sealed.
+    {
+        let a = open(new_key, Some(old_key));
+        assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], 0, "not yet");
+        while a.code.reseal_page().unwrap() {}
+        let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
+        assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+        gone(Arc::downgrade(&a.code)).await;
+    }
+    // The old key gone: everything still opens.
+    let a = open(new_key, None);
+    assert_eq!(a.ok("GET", "/v1/code/owners/acme/review-apps", None).await[0]["webhook_url"], json!("https://hooks.example.invalid"));
+    let ping = a.ok("POST", &format!("{P}/webhooks/{hook}/ping"), None).await;
+    a.code.start_webhooks();
+    let g = rx.wait("ping", |g| g.body["delivery"] == ping["id"]).await;
+    assert_eq!(g.path, "/hook/rotated", "delivered to the whole URL");
+    let ts: i64 = g.headers["x-roll-timestamp"].to_str().unwrap().parse().unwrap();
+    assert_eq!(g.headers["x-roll-signature-256"].to_str().unwrap(), code_control::review::apps::signature(&secret, ts, &g.raw));
+    assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], "all");
+}
+
 /// A delivery queued by a process that stopped before sending it goes out once the next process
 /// starts its webhooks, without waiting for an event of its own to wake the delivery worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

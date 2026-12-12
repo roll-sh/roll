@@ -8672,6 +8672,9 @@ dependencies = [
 name = "roll-keyring"
 version = "0.1.0"
 dependencies = [
+ "code-sql",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

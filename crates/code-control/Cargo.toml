@@ -14,7 +14,7 @@ zeroize.workspace = true
 tempfile.workspace = true
 # A CI runner's tree: the bundle Fargate's tasks get (`ci_runners/api.rs`).
 roll-fetch.workspace = true
-roll-keyring.workspace = true
+roll-keyring = { workspace = true, features = ["reseal"] }
 aho-corasick.workspace = true
 ammonia.workspace = true
 anyhow.workspace = true

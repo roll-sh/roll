@@ -1649,6 +1649,8 @@ async fn start_code(
     }
     // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
     code.start_machine_expiry();
+    // After a key rotation, what only the previous key opens is sealed again with the current one.
+    code.start_reseal();
     // Linear: roll's OAuth app (ROLL_LINEAR_CLIENT_ID, ROLL_LINEAR_CLIENT_SECRET,
     // ROLL_LINEAR_WEBHOOK_SECRET; docs/code/automations.md "Linear"). API keys work without it.
     let linear = code_control::agents::linear::LinearConfig::from_env();

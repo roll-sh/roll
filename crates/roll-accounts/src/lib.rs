@@ -26,6 +26,7 @@ pub mod networks;
 mod places;
 pub mod policy;
 pub mod recovery;
+mod reseal;
 mod sudo;
 pub mod ssh_keys;
 pub mod sshsig;
@@ -574,6 +575,7 @@ impl Accounts {
 
     pub async fn new(db: Db, config: Config, owners: Option<Arc<dyn Owners>>) -> anyhow::Result<Accounts> {
         db.ensure_schema(SCHEMA)?;
+        db.ensure_schema(reseal::SCHEMA)?;
         let mailer = Mailer::new(&config.mail).await?;
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(10)).user_agent("roll").build()?;
         // No proxy: a proxy would resolve names itself, past the private-address guard.
