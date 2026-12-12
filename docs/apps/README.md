@@ -6900,6 +6900,44 @@ unlisted host, and the refusal shows. `api.rs::closed_egress_runs_on_its_own_net
 checks the settings and what instances are made with; `egress.rs`'s unit tests the proxy
 (tunnels, origin-form requests, refusals, private addresses).
 
+## The mcp environment
+
+roll's MCP gateway runs a stdio MCP server as the service `mcp-<upstream>` of its project, in an
+environment of its own, `mcp` (docs/mcp.md, "stdio servers"). roll apps enforces two rules on it
+(`apps_control::mcp_env`). Decided 2026-12-10 (gap review 11, the safest option):
+
+- **Only `mcp-` services run in `mcp`, and an `mcp-` service runs nowhere else.** A deploy, a
+  promote or an environment change that breaks this rule is a 403, whoever asks. Making an
+  `mcp-` service, or renaming a service to one, is the gateway's alone. Why: the `mcp`
+  environment's closed network is shared only by stdio servers, which each take only their own
+  bridge's bearer.
+- **Only the gateway changes an `mcp-` service.** roll apps refuses the following unless the
+  request carries the gateway's mark (`mcp_env::Gateway`):
+  - every write to the service or to its environments: deploys, rollbacks, redeploys,
+    variables, environment settings, domains, links, its source and run settings
+  - a shell, an exec, a tunnel or a session into an instance
+  - reading its files or its variables' values
+
+  The operator is refused too. The answer is a 403 that names `PATCH /v1/mcp/upstreams/{id}`.
+  That route is how anyone changes what a server runs, and the gateway reviews the change.
+  rolld's `apps::ForMcp` sets the mark in process on the gateway's own calls, after
+  `stdio::narrow`. It's a request extension, never a header, so no client can send it. On a
+  fleet, the node that took the request decides, and a verified hop to the service's owner isn't
+  asked again.
+
+  What stays open:
+  - reads (the service, its deploys and logs, the names of its variables)
+  - removing the service, so a server left behind can be cleaned up
+
+  A deploy into `mcp` is an upload, never a hook's, a push's or a watch's. Why: the server holds
+  its upstream's credential and its bridge's bearer, which any code deployed there would get.
+  The gateway's pins hash tool definitions, not behaviour, so a server with the same tools and
+  other code would pass them. As a second line, the gateway sends a message only to a deployment
+  it made (docs/mcp.md, "stdio servers", decision 9).
+
+`api.rs::only_the_mcp_gateway_changes_the_mcp_environment`;
+`roll-mcp/tests/gateway.rs::a_stdio_servers_service_changes_only_through_the_gateway`.
+
 ## A Git URL
 
 A service can build from any Git repository by its URL (a private one with its own login, below) (`{"kind": "git", "url":

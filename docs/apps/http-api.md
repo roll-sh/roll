@@ -19,6 +19,12 @@ feature/roll-mcp. Change them together.
   consoles, sandboxes), and its visitors get a 402 page.
 - `{env}` is an environment name: 1–32 characters of `[a-z0-9-]`, not starting or ending with
   `-`. `production` is the one environment that `deploy` (not `write`) guards.
+- `mcp` is the environment of roll's MCP gateway (README, "The mcp environment"). Only `mcp-`
+  services run there, and they run nowhere else. Only the gateway, in process, writes to an
+  `mcp-` service or to the `mcp` environment, opens a shell, exec or tunnel into it, or reads
+  its files or its variables' values. Anyone else, the operator included, gets a 403 naming
+  `PATCH /v1/mcp/upstreams/{id}`. The same goes for making an `mcp-` service or renaming one to
+  `mcp-`.
 - Live streams are server-sent events (`text/event-stream`): each event is `data: <json>`; the
   stream starts with what is already there (`?tail=N` lines) and follows until the client goes.
 

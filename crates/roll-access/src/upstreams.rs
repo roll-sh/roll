@@ -1389,6 +1389,13 @@ impl Access {
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
     }
 
+    /// [`Self::set_upstream_stdio`]'s `stdio`, only while it's still `from` (a change made
+    /// meanwhile wins): whether it was.
+    pub fn swap_upstream_stdio(&self, id: &str, from: &Value, to: &Value) -> Result<bool> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET stdio = ? WHERE id = ? AND stdio = ?", params![to.to_string(), id, from.to_string()])?))?;
+        Ok(n > 0)
+    }
+
     /// A stdio upstream's bridge's new bearer, sealed; the one it replaces is kept as the previous
     /// until the next.
     pub fn set_upstream_bridge(&self, id: &str, sealed: &str) -> Result<()> {
@@ -1771,6 +1778,37 @@ impl Access {
             connection: None,
             rule: None,
             user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
+        });
+    }
+
+    /// One row of the audit log for a stdio upstream's deployment (source `gateway`): `replaced`,
+    /// a message roll didn't send because what's live in its service (`deployment`) isn't a
+    /// deployment roll's gateway made; `redeployed`, the gateway deploying again on its own an
+    /// upstream registered before it kept its deployment (route `mcp.stdio.<what>`).
+    pub fn stdio_event(&self, what: &str, upstream: &str, service: &str, deployment: Option<&str>) {
+        let (decision, status) = if what == "replaced" { ("refused", 502) } else { (what, 202) };
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: None,
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: format!("mcp.stdio.{what}"),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(upstream.to_string()),
+            decision: decision.into(),
+            approval: None,
+            status,
+            args: Some(serde_json::json!({ "service": service, "deployment": deployment })),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            connection: None,
+            rule: None,
+            user: None,
         });
     }
 
