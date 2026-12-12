@@ -2148,12 +2148,12 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
         assert!(!seen.is_empty() && seen.iter().all(|ok| *ok), "every request carried the bearer: {seen:?}");
     }
 
-    // A new version is deployed again; its credential stays.
-    let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.5.0", "env": "TRACKER_TOKEN", "hosts": [] } });
-    let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(newer)).await;
-    assert_eq!((s, &patched["stdio"]["package"]), (StatusCode::OK, &json!("npm:@acme/tracker-mcp@1.5.0")), "{patched}");
+    // Changed (its arguments and hosts), it's deployed again; its credential stays.
+    let changed = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN", "hosts": [] } });
+    let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(changed)).await;
+    assert_eq!((s, &patched["stdio"]["args"]), (StatusCode::OK, &json!([])), "{patched}");
     d.deployed(&service, 2).await;
-    assert!(fake.built.lock()[1].1.contains("@acme/tracker-mcp@1.5.0"));
+    assert!(fake.built.lock()[1].1.contains(r#""@acme/tracker-mcp@1.4.2"]"#));
     // It runs on its project's credential: it takes no enterprise sign-in, even from the operator.
     let (s, refused) = d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "ema": { "connection": "sso_acme" } }))).await;
     assert!(s == StatusCode::BAD_REQUEST && refused["error"].as_str().unwrap().contains("a stdio server"), "{refused}");
@@ -2207,7 +2207,7 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
 
     // Changed through the gateway: deployed again, and once that's live, the one before it isn't the gateway's any more.
     let first = d.live_in(&service, None).await.expect("its first deployment is live");
-    let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.5.0", "env": "TRACKER_TOKEN" } });
+    let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN", "args": ["--read-only"] } });
     let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(newer)).await;
     assert_eq!(s, StatusCode::OK, "{patched}");
     let second = patched["stdio"]["deployed"]["id"].as_str().expect("the deployment the gateway made").to_string();
@@ -2262,6 +2262,59 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
     }
     assert!(works, "it works again once its new deployment is live");
     assert!(audited("mcp.stdio.redeployed").await, "the redeploy is in the audit log");
+}
+
+/// A stdio server's dependencies are frozen (docs/mcp.md, "stdio servers", decision 10): its
+/// first build's lockfile is kept, and later builds install exactly it even when the registry
+/// moved. `refresh` resolves again: what changed is on the upstream, and its tools are held until
+/// they're reviewed again. A review shows each package and whether it has provenance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_servers_dependencies_are_frozen_until_a_refresh() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let fake = d.apps.as_ref().unwrap().fake.clone();
+    *fake.mcp_resolves.lock() = vec![("zod".into(), "3.25.76".into())];
+    let server = |args: Value, refresh: bool| json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN", "args": args, "refresh": refresh } });
+    let (s, up, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server(json!([]), false)["stdio"], "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    d.deployed(&service, 1).await;
+    let (s, reviewed, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!(s, StatusCode::OK, "{reviewed}");
+    let first = json!([{ "name": "@acme/tracker-mcp", "version": "1.4.2", "provenance": true }, { "name": "zod", "version": "3.25.76", "provenance": false }]);
+    assert_eq!(reviewed["stdio"]["packages"]["installed"], first, "{reviewed}");
+    let call = format!("/v1/mcp/upstreams/{id}/tools/echo/call");
+    let echo = || d.person("usr_ada", Method::POST, &call, Some(json!({ "arguments": { "text": "hello" } })));
+    assert_eq!(echo().await.0, StatusCode::OK);
+    let lock_of = |build: usize| fake.build_files.lock()[build].get("package-lock.json").cloned();
+    let redeploy = async |body: Value, build: usize| {
+        let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{patched}");
+        let made = patched["stdio"]["deployed"]["id"].as_str().expect("the deployment the gateway made").to_string();
+        assert_eq!(d.live_in(&service, Some(&made)).await.as_deref(), Some(made.as_str()));
+        fake.built.lock()[build].1.clone()
+    };
+
+    // The registry moved on, but a change installs exactly the kept lockfile: nothing is held.
+    *fake.mcp_resolves.lock() = vec![("zod".into(), "3.26.0".into())];
+    let dockerfile = redeploy(server(json!(["--read-only"]), false), 1).await;
+    assert!(dockerfile.contains("RUN npm ci") && lock_of(1).is_some_and(|l| l.contains("3.25.76")), "{dockerfile}");
+    assert_eq!(echo().await.0, StatusCode::OK);
+
+    // A refresh resolves again: what changed is shown, and every tool is held until reviewed.
+    let dockerfile = redeploy(server(json!(["--read-only"]), true), 2).await;
+    assert!(dockerfile.contains("npm install") && lock_of(2).is_none(), "{dockerfile}");
+    let (s, out, _) = echo().await;
+    assert!(s == StatusCode::CONFLICT && out["code"] == "held", "{s}: {out}");
+    let (_, view, _) = d.person("usr_ada", Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert_eq!((&view["tools"][0]["state"], &view["tools"][0]["held"]), (&json!("held"), &json!("changed")), "{view}");
+    assert_eq!(view["stdio"]["packages"]["changes"], json!({ "added": [], "removed": [], "changed": [{ "name": "zod", "from": "3.25.76", "to": "3.26.0" }] }), "{view}");
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    assert_eq!(echo().await.0, StatusCode::OK);
+    // What the refresh installed is what the next build installs.
+    let dockerfile = redeploy(server(json!([]), false), 3).await;
+    assert!(dockerfile.contains("RUN npm ci") && lock_of(3).is_some_and(|l| l.contains("3.26.0") && !l.contains("3.25.76")), "{dockerfile}");
 }
 
 /// What a stdio server can't be: the deployment's, a person's own sign-in, unpinned, a URL, or

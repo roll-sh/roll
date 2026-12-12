@@ -1091,12 +1091,10 @@ What was decided, and why (2026-12-02):
    tag, `latest` or a range (400). The Dockerfile is roll's (`apps_build::mcp_stdio`), never the
    operator's: its base images are pinned by digest and pass every build's checks (`check_base`,
    `check_fetches`: no `ADD <url>`); a package is installed in a `RUN` step through the build's
-   egress proxy and run offline (`npx --offline`, `UV_OFFLINE`), so a running server fetches no
-   code (checked on ai-server with real Docker and `--network none`: an npm and a PyPI server
-   answered `initialize` and `tools/list` through the bridge). Only the named package's version is
-   pinned: its dependencies resolve when the image is built, within the ranges it declares. A
-   deployment is immutable after that, so what was reviewed keeps running until the upstream's
-   command changes and the image is built again (when a dependency may have moved). An image
+   egress proxy and run offline (`npx --offline`; a PyPI package from a venv of its own), so a
+   running server fetches no code (checked on ai-server with real Docker and `--network none`:
+   an npm and a PyPI server answered `initialize` and `tools/list` through the bridge, with
+   `uvx` then). Its dependencies are frozen by its first build's lockfile (decision 10). An image
    pinned by digest pins everything. npm's install scripts never run (`--ignore-scripts`, and
    `npm_config_ignore_scripts` for `npx`): MCP servers published to npm need none, and a
    dependency's would run code nobody reviewed. Arguments are at most 32 of 1 KiB,
@@ -1155,13 +1153,60 @@ What was decided, and why (2026-12-02):
    server gets the upstream's credential and the bridge's bearer, and its pins hash definitions,
    so code with the same tools and other behaviour would pass them. Docker's MCP Gateway
    verifies an image's signature each time it starts a server, and this is roll's equivalent.
+10. **A package's dependencies are frozen, and npm's signatures checked** (2026-12-10, gap review
+    11; Docker's catalogue ships provenance and signed SBOMs). Pinning only the named version left
+    every transitive dependency to resolve again at each build, so one could change under a
+    reviewed server. Now (`apps_build::mcp_stdio`, `gateway/stdio.rs`):
+    - **The first build keeps its lockfile.** It resolves the package (npm's `npm install`
+      writing `package-lock.json`; uv's `uv pip compile --generate-hashes`) and writes what it
+      installed to `/opt/roll/packages.json` in the image: the lockfile whole, and which packages
+      have provenance. The bridge reads that file once, before the server's process starts, and
+      answers it on `GET /roll/packages` with the gateway's bearer. Once the deployment is live,
+      the gateway reads it, parses the lockfile itself (the record's word names no package), and
+      keeps the lockfile beside the upstream (`stdio_lock`, never answered: it's not a secret,
+      but it's large). Why the bridge: no builder hands a file out of an image (CodeBuild
+      neither), a build's log can come from its cache with nothing printed, and the bridge is
+      roll's code that runs before any of the server's.
+    - **Later builds install exactly it** (`npm ci`; `uv pip sync --require-hashes`, then the
+      package's own command from that venv, which is what `uvx <name>` ran). A change of
+      arguments or hosts is such a build. Resolving again takes `refresh: true` in the `PATCH …
+      {stdio}` (it isn't kept), a new package or version (the lockfile was another's), or a
+      lockfile that couldn't be kept. A fresh resolve carries the deploy's key in its step, so a
+      builder's cache never answers it with an earlier resolution.
+    - **What it installed is reviewed.** The upstream's `stdio.packages` is `{deployment,
+      digest, installed: [{name, version, provenance}], missing_signatures, changes}`; `changes`
+      is `{added, removed, changed}` against what the deployment before it installed (`error`
+      instead of `digest` when the record couldn't be read). Each tool the gateway lists from a
+      stdio server is marked with that digest (`_meta["roll/packages"]`, never offered to an
+      agent), and a tool's pin hashes it (`roll_access::upstreams::PACKAGES_META`). So a
+      deployment that installed anything else holds every tool as `changed` until it's reviewed
+      again: the same pins, alerts and review as a changed definition, not a second hold. A
+      lockfile installed again installs the same packages, so nothing is held. A version bump
+      resolves again, so it's held too: its code changed.
+    - **npm builds check signatures.** `npm audit signatures --json --include-attestations`
+      runs after the install, and roll's script stops the build on any invalid registry
+      signature or attestation. A missing signature is only counted (`missing_signatures`), and
+      an audit that couldn't run stops the build too (it couldn't say none were invalid). npm
+      itself exits 1 on a missing signature, so roll reads its answer rather than its exit code.
+      It reads npm's signing keys and sigstore's trusted root through sigstore's TUF repository,
+      as npm always does (the build's egress proxy reaches public hosts on 443).
+    - **Provenance is shown, not required.** Most MCP packages have none. npm's comes from the
+      same audit (a verified attestation with a provenance predicate; unknown, `null`, from an
+      npm without `--include-attestations`). PyPI's is a file's PEP 740 `provenance` in the
+      simple index's JSON, the same index uv reads; one that can't be read is `null`.
+
+    Upstreams registered before this have no lockfile: their next build resolves again and keeps
+    one. Their deployments answer 404 for the record, and their tools aren't marked, so they stay
+    as reviewed.
 
 And after it's registered:
 
 - **Changing what runs.** `PATCH /v1/mcp/upstreams/{id} {stdio}` (whole, with the `env` it was
   registered with) sets its hosts and deploys it again: a new version of the package, other
-  arguments. A tool whose definition then changes is held until it's reviewed again, as any
-  upstream's is. This is the only way to change what runs (decision 9).
+  arguments, or `refresh: true` to resolve its dependencies again (decision 10). A tool whose
+  definition then changes is held until it's reviewed again, as any upstream's is, and so is
+  every tool when what it installed changed. This is the only way to change what runs
+  (decision 9).
 - **Removing it** (`DELETE`) removes its service first: if roll apps can't, nothing is removed, so
   no server is left running with its credential.
 - **Who may.** As any upstream in a project: its admins register, change and remove it, and its
@@ -1185,10 +1230,12 @@ And after it's registered:
 
 Its tests: `crates/roll-mcp/tests/gateway.rs` (`a_stdio_server_runs_on_apps_in_its_project`,
 `a_stdio_server_is_pinned_shared_and_in_a_project`,
-`a_stdio_servers_service_changes_only_through_the_gateway`) against roll apps in process with its fake
-runtime, whose instance of an image built with the bridge answers MCP; the bridge's own in
-`crates/roll-mcp-bridge` against a tiny stdio server in Python; the Dockerfile's in
-`apps-build/src/mcp_stdio.rs`.
+`a_stdio_servers_service_changes_only_through_the_gateway`,
+`a_stdio_servers_dependencies_are_frozen_until_a_refresh`) against roll apps in process with its fake
+runtime, whose instance of an image built with the bridge answers MCP and what its build
+installed; the bridge's own in `crates/roll-mcp-bridge` against a tiny stdio server in Python; the
+Dockerfile's, the lockfiles' and roll's npm script's (on recorded `npm audit signatures` answers)
+in `apps-build/src/mcp_stdio.rs`.
 
 ### Pinned definitions
 
@@ -1197,7 +1244,8 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
 
 - A review stores each tool's definition whole and a hash of what a model or a client is shown or
   acts on: its `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`
-  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter).
+  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter), and for
+  a [stdio server](#stdio-servers) the digest of what its deployment installed (decision 10).
 - `tools/list` shows the pinned copy, never what the upstream lists now. Its annotations are the
   ones its action gives it (the pinned one, or the stricter one the operator
   [holds it at](#curating)), so a client's read-only mode and roll's gate agree.
