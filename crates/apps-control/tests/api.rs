@@ -37,6 +37,8 @@ struct FakeCode {
     links: Mutex<BTreeMap<String, String>>,
     /// Its other repos: whether each is public, and its files.
     others: Mutex<BTreeMap<String, OtherRepo>>,
+    /// Changes' commits (not on `main`): the files each has over `main`'s.
+    changes: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 /// Whether a repo is public, and its files.
@@ -71,8 +73,9 @@ impl Sources for FakeCode {
         }
         Ok(Revision { sha: rev.to_string(), message: format!("at {rev}") })
     }
-    async fn read_file(&self, _repo: &str, _revision: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(self.files.lock().get(path).map(|v| v.as_bytes().to_vec()))
+    async fn read_file(&self, _repo: &str, revision: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let changed = self.changes.lock().get(revision).and_then(|f| f.get(path).cloned());
+        Ok(changed.or_else(|| self.files.lock().get(path).cloned()).map(String::into_bytes))
     }
     async fn gitlink(&self, repo: &str, _revision: &str, path: &str) -> anyhow::Result<Option<String>> {
         Ok(self.links.lock().get(path).filter(|_| repo == "acme/site").cloned())
@@ -83,7 +86,7 @@ impl Sources for FakeCode {
     async fn public(&self, repo: &str) -> anyhow::Result<bool> {
         Ok(self.others.lock().get(repo).is_some_and(|(p, _)| *p))
     }
-    async fn materialize(&self, repo: &str, _revision: &str, dir: &Path) -> anyhow::Result<()> {
+    async fn materialize(&self, repo: &str, revision: &str, dir: &Path) -> anyhow::Result<()> {
         if repo != "acme/site" {
             let files = self.others.lock().get(repo).map(|(_, f)| f.clone()).ok_or_else(|| anyhow::anyhow!("no repo {repo}"))?;
             for (k, v) in files {
@@ -95,7 +98,9 @@ impl Sources for FakeCode {
         for p in self.links.lock().keys() {
             std::fs::create_dir_all(dir.join(p))?;
         }
-        for (k, v) in self.files.lock().iter() {
+        let mut files = self.files.lock().clone();
+        files.extend(self.changes.lock().get(revision).cloned().unwrap_or_default());
+        for (k, v) in files.iter() {
             let p = dir.join(k);
             std::fs::create_dir_all(p.parent().unwrap())?;
             match v.strip_prefix("symlink:") {
@@ -2472,6 +2477,108 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
     assert_eq!(all.as_array().unwrap().len(), 1, "production stays");
 }
 
+/// A preview's first-deploy command (Heroku review apps' `postdeploy`): once in a pv- environment
+/// after its first deploy goes live, as a job, never on its later deploys or in production; the
+/// default branch's command, never the change's; a failure said on the preview while its
+/// deployment stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_previews_seed_runs_once_after_its_first_deploy() {
+    let w = world().await;
+    let seed = |cmd: &str| format!("[app.run]\npreview_seed = \"{cmd}\"\n");
+    w.code.push("a1a1a1a1a1a1", "seed previews", &[("roll.toml", &seed("exit 0"))]);
+    // The change being previewed says otherwise: never what runs.
+    w.code.changes.lock().insert("b2b2b2b2b2b2".into(), [("roll.toml".to_string(), seed("exit 7"))].into());
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await["status"], "active");
+    let ran = |c: &str| w.fake.commands_made.lock().iter().filter(|(x, _, _)| x == c).count();
+    let pv = format!("/v1/apps/services/{id}/environments/pv-3");
+    assert_eq!(call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (wr, idr) = (&w, &id);
+    let deploy = |path: String| async move {
+        let (st, d) = call(&wr.api, "POST", &format!("{path}/deploys"), Some(json!({"revision": "b2b2b2b2b2b2"}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        let env = path.rsplit('/').next().unwrap().to_string();
+        settled(wr, idr, &env, d["id"].as_str().unwrap()).await
+    };
+    assert_eq!(deploy(pv.clone()).await["status"], "active");
+    let e = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    let job = e["preview_seed"]["job"].as_str().unwrap();
+    assert_eq!(call(&w.api, "GET", &format!("{pv}/jobs/{job}"), None).await.1["command"], "exit 0");
+    // Its second deploy doesn't run it again.
+    assert_eq!(deploy(pv.clone()).await["status"], "active");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((ran("exit 0"), ran("exit 7")), (1, 0), "once, the default branch's, never production's: {:?}", w.fake.commands_made.lock());
+    assert!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1.get("preview_seed").is_none());
+    // A seed that fails is said on the preview and in its log; its deployment stays live.
+    w.code.push("c3c3c3c3c3c3", "a failing seed", &[("roll.toml", &seed("exit 3"))]);
+    let pv4 = format!("/v1/apps/services/{id}/environments/pv-4");
+    assert_eq!(call(&w.api, "PUT", &pv4, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    assert_eq!(deploy(pv4.clone()).await["status"], "active");
+    let e = get_until(&w.api, &pv4, |e| e["preview_seed"]["status"] == "failed").await;
+    assert!(e["preview_seed"]["error"].as_str().unwrap().contains("exit 3"), "{e}");
+    let log = call(&w.api, "GET", &format!("{pv4}/logs"), None).await.1.to_string();
+    assert!(log.contains("preview seed failed"), "{log}");
+    // A service whose data is its own volume skips it, saying why: a job doesn't mount it.
+    let (vol, _) = image_service(&w, "files", json!({"port": 80, "preview_seed": "exit 0", "volume": {"mount": "/data", "size_gb": 1}})).await;
+    let vid = vol["id"].as_str().unwrap().to_string();
+    let pvv = format!("/v1/apps/services/{vid}/environments/pv-3");
+    assert_eq!(call(&w.api, "PUT", &pvv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (_, d) = call(&w.api, "POST", &format!("{pvv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &vid, "pv-3", d["id"].as_str().unwrap()).await["status"], "active");
+    let e = get_until(&w.api, &pvv, |e| e["preview_seed"]["status"] == "skipped").await;
+    assert!(e["preview_seed"]["error"].as_str().unwrap().contains("doesn't mount the volume"), "{e}");
+}
+
+/// A preview's data reset (roll previews' reset, `POST …/data/reset`): each template preview it
+/// links emptied (a fresh volume, new passwords) and its seed due again, run by the next deploy
+/// once the database is back up; safe twice, a 200 with nothing to empty, a preview's only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_previews_data_reset_empties_its_template_previews() {
+    let w = world_full(|cfg| cfg.template_previews = 4, true, |_| {}).await;
+    let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (app, _) = image_service(&w, "blog", json!({"port": 80, "preview_seed": "exit 0"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    let pv = format!("/v1/apps/services/{app_id}/environments/pv-1");
+    assert_eq!(call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (wr, pvr, appr) = (&w, &pv, &app_id);
+    let deploy = || async move {
+        let (_, d) = call(&wr.api, "POST", &format!("{pvr}/deploys"), Some(json!({}))).await;
+        assert_eq!(settled(wr, appr, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+        get_until(&wr.api, pvr, |e| e["preview_seed"]["status"] == "succeeded").await;
+    };
+    deploy().await;
+    let values = format!("{pv}/variables/values");
+    let vr = &values;
+    let password = || async move { call(&wr.api, "GET", vr, None).await.1["MYSQL_PASSWORD"].clone() };
+    let before = password().await;
+    assert!(before.is_string(), "{before}");
+    let volume = apps_control::volume_name(&id, "pv-1");
+    w.fake.put_volume(&volume, b"the seed's rows");
+    let reset = format!("{pv}/data/reset");
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert!(w.fake.volume(&volume).is_none_or(|v| v != b"the seed's rows"), "emptied");
+    let after = password().await;
+    assert!(after.is_string() && after != before, "new passwords: {after}");
+    // Safe twice.
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["seed"]), (StatusCode::OK, &json!("due")), "{r}");
+    // The next deploy runs the seed again.
+    deploy().await;
+    assert_eq!(w.fake.commands_made.lock().iter().filter(|(c, ..)| c == "exit 0").count(), 2);
+    // Nothing to empty: a 200 all the same; a lasting environment's data isn't a preview's.
+    let (lone, _) = image_service(&w, "lone", json!({"port": 80})).await;
+    let lone = format!("/v1/apps/services/{}/environments", lone["id"].as_str().unwrap());
+    assert_eq!(call(&w.api, "PUT", &format!("{lone}/pv-2"), Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (st, r) = call(&w.api, "POST", &format!("{lone}/pv-2/data/reset"), None).await;
+    assert_eq!((st, &r["emptied"]), (StatusCode::OK, &json!([])), "{r}");
+    assert_eq!(call(&w.api, "POST", &format!("{lone}/production/data/reset"), None).await.0, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_custom_domain_routes_once_its_dns_points_at_roll() {
     let w = world().await;
@@ -2752,7 +2859,14 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert_eq!(call(&w.api, "PUT", &pv(&id, "pv-3"), Some(json!({"ephemeral": false}))).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-3")), Some(json!({"from": "production"}))).await.0, StatusCode::FORBIDDEN);
     // A preview that stops being the repo's own code loses what was seeded into it while it was:
-    // deleted before the answer, and made again empty.
+    // deleted before the answer, and made again empty. While its volume can't be removed
+    // (something still mounts it), the PUT is refused and nothing is made over its files.
+    let pv2_volume = apps_control::volume_name(&id, "pv-2");
+    w.fake.hold_volume(&pv2_volume, true);
+    let (st, e) = operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true, "untrusted": true})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    assert_eq!(call(&w.api, "GET", &pv(&id, "pv-2"), None).await.0, StatusCode::NOT_FOUND, "not made again over production's rows");
+    w.fake.hold_volume(&pv2_volume, false);
     let (st, e) = operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true, "untrusted": true})).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let (_, again) = call(&w.api, "GET", &pv(&id, "pv-2"), None).await;
@@ -4283,6 +4397,68 @@ async fn a_password_lets_visitors_in() {
     // A new password: the old session ends.
     call(&w.api, "PUT", &base, Some(json!({"access": {"password": "battery staple"}}))).await;
     assert_eq!(send("GET", "/docs", Some(session), None, "203.0.113.5").await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// An existing environment the store can't read for a moment (a dropped connection, a timeout) is
+/// never taken for a new one: its PUT fails, and its running instance and its volume stay. Only
+/// "not found" makes an environment, and only a new one's leftover volume is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_the_store_cant_read_keeps_its_instances_and_volume() {
+    let w = world().await;
+    let (_, t) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = t["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", t["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let volume = apps_control::volume_name(&id, "production");
+    w.fake.put_volume(&volume, b"production's rows");
+    let running = w.fake.instances(&id);
+    assert!(!running.is_empty());
+    let raw = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    let sql = |q: &'static str| raw.write(|c| -> code_sql::Result<()> { c.execute(q, ())?; Ok(()) }).unwrap();
+    sql("ALTER TABLE environments RENAME TO environments_away");
+    let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({}))).await;
+    sql("ALTER TABLE environments_away RENAME TO environments");
+    assert!(st.is_server_error(), "{st} {e}");
+    assert_eq!(w.fake.volume(&volume).as_deref(), Some(&b"production's rows"[..]), "its volume stays");
+    assert_eq!(w.fake.instances(&id), running, "and its instance");
+}
+
+/// A rotated deployment key (docs/secrets.md, "Key rotation"): the reseal moves what roll apps
+/// keeps sealed and never writes again (a deployment's variables as it went live, a registry
+/// login) onto the current key, so the previous one can go; health says when.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
+    use roll_keyring::DeploymentKeys;
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"API_KEY": "sk-1"}}))).await.0, StatusCode::OK);
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let dep = d["id"].as_str().unwrap_or_else(|| panic!("{d}")).to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "active");
+    let sid = id.clone();
+    w.apps.db(move |s| s.set_registry(&sid, "ghcr.io", "me", "registry-pw", None)).await.unwrap();
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["resealed"], "all", "one key: nothing to reseal: {h}");
+    let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+    let open = |keys: DeploymentKeys| {
+        let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+        Store::new(db, Sealer::with_keys(&keys).unwrap()).unwrap()
+    };
+    // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing.
+    let unmoved = open(DeploymentKeys::new(zeroize::Zeroizing::new(old.into()), None, Some(zeroize::Zeroizing::new(new.into()))).unwrap());
+    assert!(!unmoved.reseal_page().unwrap(), "never seals back under the key about to be the previous one");
+    let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
+    assert!(!rotated.resealed().unwrap().all, "not yet");
+    while rotated.reseal_page().unwrap() {}
+    let r = rotated.resealed().unwrap();
+    assert!(r.all && r.resealed >= 3 && r.unopened == 0, "{r:?}");
+    // The previous key gone: all of it still opens.
+    let after = open(DeploymentKeys::from(new));
+    assert_eq!(after.variables(&id, "production").unwrap()["API_KEY"], "sk-1");
+    assert_eq!(after.snapshot(&dep).unwrap().expect("its snapshot").vars["API_KEY"], "sk-1", "a rollback to it still restores its variables");
+    assert_eq!(after.registry_login(&id).unwrap().unwrap().1, "registry-pw");
+    assert!(after.resealed().unwrap().all);
 }
 
 /// A deploy freeze (GitLab's freeze periods): a person's deploy is refused with its reason, or
@@ -13446,7 +13622,10 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     assert_eq!(refused, 6, "six refused offers, then the connection ended");
     // A security key on her account signs in when it was touched for the signature, and not when
-    // it wasn't.
+    // it wasn't: each untouched one a failed sign-in (the probing connection's counted first).
+    let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = *keys.1.lock();
     let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
     let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
@@ -13459,6 +13638,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*keys.1.lock(), before + 2, "the two untouched signatures counted as failed sign-ins");
 
     // A key removed from her account mid-connection: the next session is refused and the
     // connection ends.
@@ -13545,8 +13726,15 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (h, _) = connect(ada.clone(), slug.clone()).await;
     assert_eq!(run(&h, "echo back again", None).await.2, Some(0));
-    let at = code_sql::now_ms();
-    w.apps.db(move |s| s.cut_off("usr_ada", at)).await.unwrap();
+    // roll-access's record, as a node without roll apps wrote it.
+    struct Recorded(Vec<(String, i64)>);
+    #[async_trait::async_trait]
+    impl apps_control::integrations::CutOffs for Recorded {
+        async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>> {
+            Ok(self.0.iter().filter(|(_, at)| *at >= since).cloned().collect())
+        }
+    }
+    w.apps.set_cut_offs(Arc::new(Recorded(vec![("usr_ada".into(), code_sql::now_ms())])));
     w.apps.cut_offs_pass().await;
     for _ in 0..100 {
         if closed(&h) {

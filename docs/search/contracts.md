@@ -1268,6 +1268,7 @@ pub struct MemoryStore;                                                         
 pub struct ClusterConfig { pub name, pub dialect: Dialect /* Elasticsearch|OpenSearch */, pub node_name, pub destructive_requires_name: bool,
                           pub node_settings: Vec<(String, String)> /* -E k=v: node.attr.*, node.processors, .. */, pub test_features: bool,
                           pub host_metrics: bool /* false: node stats report synthetic figures (shared nodes must not leak the host) */,
+                          pub write_processors: Option<usize> /* writes the `write` pool runs at once (it reports its usual size); search-server sets all but one of a shared node's write slots */,
                           pub default_repository: Option<String> /* roll's default snapshot repository's name (api::snapshots::install_default_repository) */,
                           pub file_service_tokens: bool /* read <path.conf>/service_tokens; search-server sets it in dev mode or for clusters named in roll.security.service_token_file.clusters */,
                           pub request_memory: Option<Arc<MemoryBudget>> /* the node's budget for what requests hold: the `request` breaker's parent (breaker::Breakers::node), its limit held to roll.breaker.request.max_limit (25% of this by default); search-server passes Node::request_memory */,
@@ -1301,7 +1302,16 @@ impl Cluster { async fn open(ClusterConfig, Arc<dyn MetaStore>) -> Result<Cluste
 //   Rejected::{search_error, write_error, shard_error} (429 es_rejected_execution_exception with the executor text);
 //   pool_of(Api); default_size(Dialect, PoolName, processors); rest::handle_inner takes the API's slot before dispatch
 //   (sizes: ES 9.5.5 formulas for node.processors, thread_pool.<name>.size / .queue_size node settings override);
-//   api::cat::live_thread_pools(&Cluster, processors) -> Vec<(ThreadPool, PoolStats)>
+//   api::cat::live_thread_pools(&Cluster, processors) -> Vec<(ThreadPool, PoolStats)>;
+//   remote(fut).await /* a wait on something outside the node: the request's pool slot and its NodeSlots go back for
+//   it once every branch of the request waits, and are taken again in admission order, one take-back at a time
+//   (inference::http::exchange, jwt key fetches, api::remote's exchange, by-query's throttle delay) */;
+//   join_branches(Vec<F>).await /* branches of one request (by-query slices, embedding waves; nested); every fan-out of a
+//   request that can reach remote() goes through it */; settle().await /* takes back slots a wait dropped before its end
+//   left out: after a select! or timeout that drops a remote wait */; /* an internal call runs inside its caller's slots
+//   (holding reuses the request's Held); one whose request holds a slot of the same pool runs on it (rides_caller) */
+//   trait NodeSlots { give_back(&self), take_back(&self) -> BoxFuture<()> } /* search-server's running slot and write
+//   share; rest::handle_shared_admitted(cluster, req, admitted, Option<Arc<dyn NodeSlots>>) */
 // Metadata the engine reads: meta::ClusterState { version, state_uuid, metadata: Metadata { indices: BTreeMap<String, Arc<IndexMeta>>,
 //   index_templates, component_templates, templates, persistent, transient, scripts, pipelines,
 //   data_streams: BTreeMap<String, Arc<meta::data_streams::DataStream { indices /* write index last */, generation, .. }>>,

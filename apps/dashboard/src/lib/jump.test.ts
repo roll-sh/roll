@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { findJumps, jumpTargets } from "./jump";
+import { findJumps, jumpTargets, orgJumps } from "./jump";
 import type { WorkspaceProject } from "./workspace-api";
 import type { ResourceView } from "./workspace-resources";
 
@@ -59,4 +59,16 @@ it("⌘K finds a page by other words it's known by", () => {
   expect(hrefs("shop flows")).toEqual(["/dashboard/projects/prj_1/previews"]);
   expect(hrefs("alerts")).toEqual(["/dashboard/projects/prj_1?settings=services"]);
   expect(hrefs("organisation")).toEqual(["/dashboard/orgs/new"]);
+});
+
+/** ⌘K reaches an organisation (Linear's Switch workspace): its page, settings, members and billing
+ *  by name, a switch to it, and back to your own from inside it. */
+it("finds an organisation's places and switches context", () => {
+  const orgs = [{ id: "org_1", name: "acme", display_name: "Acme" }];
+  const mine = orgJumps(orgs, "personal");
+  expect(findJumps(mine, "acme").map((j) => j.label)).toEqual(["Acme", "Acme settings", "Acme members", "Acme billing", "Switch to Acme"]);
+  expect(findJumps(mine, "switch")[0]).toMatchObject({ scope: "org_1" });
+  const inside = orgJumps(orgs, "org_1");
+  expect(inside.some((j) => j.label === "Switch to Acme")).toBe(false);
+  expect(findJumps(inside, "switch")[0]).toMatchObject({ label: "Switch to your own", scope: "personal" });
 });

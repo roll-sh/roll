@@ -1,5 +1,5 @@
 import { ArrowRight, CloudDownload, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiError, formatBytes } from "@/lib/roll-api";
 import { esJson, formatCount, indexPath, searchApi, type SearchCluster } from "@/lib/search-api";
 import {
@@ -120,6 +120,7 @@ function PlanSummary({ plan, open }: { plan: SaasPlan; open?: boolean }) {
  */
 export function MigratePanel({ cluster, existing, onClose, onChanged }: { cluster: SearchCluster; existing: string[]; onClose: () => void; onChanged: () => void }) {
   const [form, setForm] = useState<SourceForm>({ kind: "elasticsearch", host: "", appId: "", auth: "api_key", apiKey: "", username: "", password: "" });
+  const whyId = useId();
   /** Algolia, Typesense, Meilisearch: what the picked indices become (a `dry_run`), shown
    * before the copy starts. */
   const [plans, setPlans] = useState<MigrateStarted[] | null>(null);
@@ -518,7 +519,7 @@ export function MigratePanel({ cluster, existing, onClose, onChanged }: { cluste
                       </tr>
                     </thead>
                     <tbody>
-                      {remote.indices.map((i) => {
+                      {remote.indices.map((i, at) => {
                         const p = picks[i.index];
                         const why = problems[i.index];
                         return (
@@ -556,10 +557,11 @@ export function MigratePanel({ cluster, existing, onClose, onChanged }: { cluste
                                 onChange={(e) => setPicks((x) => ({ ...x, [i.index]: { ...x[i.index], dest: e.target.value } }))}
                                 aria-label={`Name of ${i.index}'s copy on roll`}
                                 aria-invalid={!!why}
+                                aria-describedby={why ? `${whyId}-${at}` : undefined}
                                 className={`${input} w-full min-w-28 py-1 font-mono text-[12px] ${why ? "border-danger" : ""}`}
                                 spellCheck={false}
                               />
-                              {why && <span className="mt-1 block text-[11px] text-danger">{why}</span>}
+                              {why && <span id={`${whyId}-${at}`} className="mt-1 block text-[11px] text-danger">{why}</span>}
                             </td>
                           </tr>
                         );

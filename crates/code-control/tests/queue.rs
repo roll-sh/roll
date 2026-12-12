@@ -632,7 +632,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
-            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new() }),
+            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() }),
             notes: Vec::new(),
             issues: Vec::new(),
         }),
@@ -1180,7 +1180,7 @@ async fn a_revert_restores_the_parent_and_keeps_later_work() {
     // As a suggestion, the item keeps its state (it never passes through review).
     let suggested = a.code.revert(&r, &cs, Some(&w.id), "It broke ci.", true).await.unwrap();
     assert_eq!(a.code.work_or_404(&w.id).unwrap().state.as_str(), "open");
-    a.code.close_change(&suggested).unwrap();
+    a.code.close_change(&suggested, None).unwrap();
     let revert = a.code.revert(&r, &cs, Some(&w.id), "It broke ci.", false).await.unwrap();
     assert_eq!(a.code.work_or_404(&w.id).unwrap().state.as_str(), "review", "a revert that will land starts the work");
     assert_eq!(revert.title, "Revert: the culprit");

@@ -19,6 +19,7 @@ fn served(args: &Args) -> Vec<(&'static str, Option<String>)> {
         ("internal-url", args.internal_url.clone()),
         ("kafka-advertised-host", args.kafka_advertised_host.clone()),
         ("code-public-url", args.code_public_url.clone()),
+        ("code-gateway-url", args.code_gateway_url.clone()),
         ("code-git-url", args.code_git_url.clone()),
         ("web-url", Some(args.web_url.clone())),
         ("code-preview-domain", Some(args.code_preview_domain.clone())),

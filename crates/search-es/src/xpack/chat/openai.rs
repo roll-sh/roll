@@ -170,11 +170,7 @@ pub async fn completions(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let id = completion_id();
     let created = ctx.now_ms / 1000;
     if !stream {
-        while let Some(e) = a.next().await {
-            if let Event::Error(e) = e {
-                return Err(e);
-            }
-        }
+        a.read_whole().await?;
         return Reply::ok(obj! {
             "id" => id,
             "object" => "chat.completion",

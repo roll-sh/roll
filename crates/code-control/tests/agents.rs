@@ -1334,6 +1334,7 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         allow_private: false,
         key_ref: Some(r.into()),
         disabled: false,
+        provider: None,
     };
     let configure = |cid: &str, r: &str| {
         let settings = agent_proto::GatewaySettings { upstreams: vec![upstream(r)], ..Default::default() };
@@ -1364,7 +1365,7 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         git_name: None,
         git_email: None,
     };
-    let gateway = agent_proto::GatewayInfo { settings: *settings, keys: vec![], clients: vec![], run: Default::default() };
+    let gateway = agent_proto::GatewayInfo { settings: *settings, keys: vec![], clients: vec![], run: Default::default(), signins: vec![], accounts: vec![] };
     let config = MachineConfig { set: Default::default(), base, providers: vec![], config_path: "/home/me/config.toml".into(), endpoints: vec![], gateway: Some(Box::new(gateway)), registry: None };
     let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: MachineInfo { settings: Some(Box::new(config)), seal_key: Some(seal.public()), ..info() } };
     d.send(&DaemonFrame::Reply { id: "g2".into(), result: Reply::Ok }).await;
@@ -1421,4 +1422,36 @@ async fn pickers_list_the_owners_repos_and_agents() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = w.req("GET", "/v1/code/agents/acme/lookup/code/branches", None, &w.owner).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Roles (docs/code/agents.md, "Roles"): a machine's role, colour and tags are set with its name
+/// (presets by any spelling, anything else a custom role), and Management drives a bot's home: a
+/// bot made with no home follows the role, read fresh (it moves when the role does), while a home
+/// someone chose stays. Agent tokens can't set a role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_management_role_is_a_new_bots_home_read_fresh() {
+    let w = world().await;
+    let (studio, _) = w.machine("studio").await;
+    let (rack, _) = w.machine("rack").await;
+    let patch = |id: &str| format!("/v1/code/agents/acme/machines/{id}");
+    let (s, v) = w.req("PATCH", &patch(&studio), Some(json!({ "role": "Management", "color": "lime", "tags": ["eu", " EU ", "gpu"] })), &w.owner).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["appearance"], json!({ "color": "lime", "role": "management", "tags": ["eu", "gpu"] }));
+    assert_eq!(w.req("PATCH", &patch(&rack), Some(json!({ "role": "eval box" })), &w.owner).await.1["appearance"]["role"], "eval box");
+    assert_eq!(w.req("PATCH", &patch(&rack), Some(json!({ "role": "development" })), &w.agent).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.req("PATCH", &patch(&rack), Some(json!({ "color": "orange" })), &w.owner).await.0, StatusCode::BAD_REQUEST);
+
+    let (s, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "ops", "provider": "claude" })), &w.owner).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!((v["home"]["kind"].as_str(), v["home"]["id"].as_str()), (Some("role"), Some(studio.as_str())), "{v}");
+    let (_, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "pinned", "provider": "claude", "home": { "kind": "sandbox" } })), &w.owner).await;
+    assert_eq!(v["home"]["kind"], "sandbox", "a home someone chose wins: {v}");
+
+    // The role moves: the bot follows it on its next read, the pinned one doesn't.
+    w.req("PATCH", &patch(&studio), Some(json!({ "role": null })), &w.owner).await;
+    w.req("PATCH", &patch(&rack), Some(json!({ "role": "management" })), &w.owner).await;
+    let (_, v) = w.req("GET", "/v1/code/agents/acme/bots/ops", None, &w.owner).await;
+    assert_eq!(v["home"]["id"].as_str(), Some(rack.as_str()), "{v}");
+    let (_, v) = w.req("GET", "/v1/code/agents/acme/bots/pinned", None, &w.owner).await;
+    assert_eq!(v["home"]["kind"], "sandbox", "{v}");
 }

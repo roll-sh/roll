@@ -14,7 +14,7 @@ import { ApiError } from "./code-call";
 import { billingPage } from "./billing-api";
 import { getToken, requestSignIn, withSession } from "./code-token";
 import { array, bool, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
-import { machineD, sandboxPriceD, sandboxTierD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
+import { machineD, sandboxPriceD, sandboxTierD, type Machine, type MachineColor, type MachineLifetime, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
 import type { WorkspaceProject } from "./workspace-api";
 
@@ -101,6 +101,11 @@ export interface NewSandbox {
   env?: Record<string, string>;
   /** A workspace project of the owner's own namespace (`prj_…`): its namespace pays. */
   project?: string;
+  /** Its role, colour, tags and lifetime from the start (docs/code/agents.md, "Roles"). */
+  role?: string;
+  color?: MachineColor;
+  tags?: string[];
+  temporary?: MachineLifetime;
 }
 
 /**
@@ -219,9 +224,9 @@ export function formatHourly(price: SandboxPrice | null | undefined): string {
   return price.running.price_usd > 0 ? `${formatRate(price.running.price_usd)}/h` : "free";
 }
 
-/** What a size's tier means, in a few words. */
+/** What a size's tier means, in a few words: only a dedicated one says anything (never "shared"). */
 export function tierNote(tier: SandboxTier): string {
-  return tier === "vm" ? "dedicated: a machine of its own, Docker runs inside" : "on a shared machine";
+  return tier === "vm" ? "dedicated: a machine of its own, Docker runs inside" : "";
 }
 
 /** What it's charged asleep (stopped or idle), for keeping its disk: `$0.0012/h`, or `null` when nothing. */

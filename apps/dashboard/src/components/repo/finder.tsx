@@ -300,6 +300,12 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
           <Search className="size-4 text-subtle" />
           <input
             autoFocus
+            role="combobox"
+            aria-label={`Find a file in ${repo}`}
+            aria-expanded={!!all && results.length > 0}
+            aria-controls="finder-results"
+            aria-autocomplete="list"
+            aria-activedescendant={results[sel] ? `finder-${sel}` : undefined}
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
@@ -324,19 +330,29 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
         ) : !all ? (
           <div className="px-4 py-3 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the tree…" /></div>
         ) : results.length === 0 ? (
-          <p className="px-4 py-3 text-[13px] text-subtle">No files match.</p>
+          <p role="status" className="px-4 py-3 text-[13px] text-subtle">No files match.</p>
         ) : (
-          <ul ref={listRef} className="max-h-[50vh] overflow-y-auto py-1" role="listbox">
+          <ul ref={listRef} id="finder-results" aria-label="Files" className="max-h-[50vh] overflow-y-auto py-1" role="listbox">
             {results.map((r, i) => {
               const slash = r.path.lastIndexOf("/");
               const dir = slash === -1 ? "" : r.path.slice(0, slash + 1);
               const name = r.path.slice(slash + 1);
               return (
-                <li key={r.path} data-i={i} role="option" aria-selected={i === sel}>
-                  <button
-                    type="button"
-                    onMouseEnter={() => setSel(i)}
-                    onClick={() => go(r.path)}
+                // The option takes the press itself (the field keeps the keyboard: ↑ ↓ and Enter), so
+                // Tab leaves the list instead of walking every result.
+                <li
+                  key={r.path}
+                  id={`finder-${i}`}
+                  data-i={i}
+                  role="option"
+                  aria-selected={i === sel}
+                  aria-label={r.path}
+                  onMouseEnter={() => setSel(i)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => go(r.path)}
+                  className="cursor-pointer"
+                >
+                  <div
                     className={`flex w-full items-center gap-2.5 px-4 py-1.5 text-left font-mono text-[12px] ${
                       i === sel ? "bg-fg/[0.06]" : ""
                     }`}
@@ -348,7 +364,7 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
                         <Highlighted text={name} hits={r.hits.filter((h) => h > slash).map((h) => h - slash - 1)} />
                       </span>
                     </span>
-                  </button>
+                  </div>
                 </li>
               );
             })}

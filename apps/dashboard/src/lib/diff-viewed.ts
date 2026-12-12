@@ -1,0 +1,53 @@
+/**
+ * The files a reviewer marked Viewed in a pull request's diff (GitHub's): kept in this browser per
+ * pull request, each file by its path and a fingerprint of its diff, so a file a new revision
+ * touches again reads "changed since you viewed" instead of staying ticked.
+ */
+
+/** path → the fingerprint of the diff it was viewed at. */
+export type ViewedMap = Record<string, string>;
+export type Viewed = "viewed" | "changed" | null;
+
+const KEY = (scope: string) => `roll.viewed.${scope}`;
+
+/** A file's diff, fingerprinted (FNV-1a over its patch; its counts when there's no patch). */
+export function diffPrint(f: { path: string; patch?: string | null; additions: number; deletions: number }): string {
+  const text = f.patch ?? `${f.path}\n+${f.additions}\n-${f.deletions}`;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
+export function viewedState(map: ViewedMap, f: Parameters<typeof diffPrint>[0]): Viewed {
+  const at = map[f.path];
+  return at === undefined ? null : at === diffPrint(f) ? "viewed" : "changed";
+}
+
+/** Marks `f` viewed at its current diff, or not viewed. */
+export function markViewed(map: ViewedMap, f: Parameters<typeof diffPrint>[0], on: boolean): ViewedMap {
+  const next = { ...map };
+  if (on) next[f.path] = diffPrint(f);
+  else delete next[f.path];
+  return next;
+}
+
+export function readViewed(scope: string): ViewedMap {
+  try {
+    const raw = localStorage.getItem(KEY(scope));
+    return raw ? (JSON.parse(raw) as ViewedMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeViewed(scope: string, map: ViewedMap) {
+  try {
+    if (Object.keys(map).length) localStorage.setItem(KEY(scope), JSON.stringify(map));
+    else localStorage.removeItem(KEY(scope));
+  } catch {
+    // Private mode or a full quota: the marks last as long as the page.
+  }
+}

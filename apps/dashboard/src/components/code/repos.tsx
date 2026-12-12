@@ -1,5 +1,6 @@
 import { ChevronDown, GitPullRequest, Lock, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from "@/lib/code-api";
@@ -15,6 +16,7 @@ import { KindTile } from "../workspace/kind";
 import { openNewProject } from "../workspace/new-project-open";
 import { ProjectIcon } from "../workspace/project-icon";
 import { RepoMark } from "./host-mark";
+import { RetryImport } from "./retry-import";
 import { remoteHost } from "@/lib/hosts";
 import { POLL_MS } from "./shared";
 
@@ -35,21 +37,10 @@ function useRepoList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(refresh, POLL_MS);
 
-  return { info, repos, offline };
+  return { info, repos, offline, refresh };
 }
 
 const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
@@ -66,7 +57,7 @@ const FILTER_FROM = 9;
  */
 export function CodeRepos() {
   const ws = useWorkspace();
-  const { info, repos: listed, offline } = useRepoList();
+  const { info, repos: listed, offline, refresh } = useRepoList();
   const orgs = useOrgs();
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
@@ -165,7 +156,7 @@ export function CodeRepos() {
       ) : (
         <ul className="arrive mt-6 grid grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))] gap-3">
           {repos.map((r) => (
-            <RepoCard key={r.id} repo={r} project={home.get(r.full_name)} projects={ws.projects} onAdd={add} />
+            <RepoCard key={r.id} repo={r} project={home.get(r.full_name)} projects={ws.projects} onAdd={add} onRetried={() => void refresh()} />
           ))}
           {!needle && (
             <li>
@@ -190,12 +181,25 @@ export function CodeRepos() {
 }
 
 /** One repository: what it is on top, how it's doing and whose it is along the bottom. The whole card opens it. */
-function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: WorkspaceProject | undefined; projects: WorkspaceProject[]; onAdd: (r: Repo, p: WorkspaceProject) => void }) {
+function RepoCard({
+  repo: r,
+  project,
+  projects,
+  onAdd,
+  onRetried,
+}: {
+  repo: Repo;
+  project: WorkspaceProject | undefined;
+  projects: WorkspaceProject[];
+  onAdd: (r: Repo, p: WorkspaceProject) => void;
+  onRetried: () => void;
+}) {
   const { copied, copy } = useCopy();
   // What it's written in: the largest language that's code, not its prose or config.
   const shares = languageShares(r.languages);
   const language = (shares.find((l) => !PROSE.has(l.name)) ?? shares[0])?.name;
   const importing = r.import?.state === "importing";
+  const failed = r.import?.state === "error";
   const fact = "flex shrink-0 items-center gap-1.5";
   return (
     <li className="group relative flex min-h-[148px] flex-col rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover">
@@ -225,6 +229,13 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
               {formatCount(r.import!.commits)}
               {r.import!.total ? ` / ${formatCount(r.import!.total)}` : ""}
             </span>
+          </span>
+        ) : failed ? (
+          <span className="relative z-10 flex min-w-0 items-center gap-2">
+            <span className="shrink-0 text-danger" title={r.import!.error ?? undefined}>
+              Import failed
+            </span>
+            <RetryImport repo={r} onDone={onRetried} className="flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-60" />
           </span>
         ) : (
           <>

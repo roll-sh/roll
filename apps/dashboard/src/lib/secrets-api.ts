@@ -135,7 +135,8 @@ export function secretsApi(project: string) {
     secrets: (env: string, path = "/") => req<Secret[]>("GET", `${E(env)}/secrets${qs({ path })}`),
     secret: (env: string, key: string, path = "/", type?: SecretType) => req<Secret>("GET", `${K(env, key)}${qs({ path, type })}`),
     set: (env: string, key: string, body: SetSecret, path = "/") => req<Written>("PUT", `${K(env, key)}${qs({ path })}`, body),
-    remove: (env: string, key: string, path = "/", type?: SecretType) => req<Written>("DELETE", `${K(env, key)}${qs({ path, type })}`),
+    /** `ifVersion`: refused (409 `stale`) when the key moved on since it was read, as a set is. */
+    remove: (env: string, key: string, path = "/", type?: SecretType, ifVersion?: number) => req<Written>("DELETE", `${K(env, key)}${qs({ path, type, if_version: ifVersion })}`),
     /** A decoy key (an admin's): answered as the key, never its value. */
     addDecoy: (env: string, d: NewDecoy) => req<Secret>("POST", `${E(env)}/decoys`, d),
     /** Reveals one value (audited). `resolve` (default true) expands references. */

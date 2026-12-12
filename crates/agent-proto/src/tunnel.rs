@@ -1,6 +1,7 @@
-//! Relay-forwarded streams (docs/code/bots.md §6.3, "the relay-forwarded port"): a byte stream
-//! from a local listener on one machine to the org's pool on another, carried over both daemons'
-//! links as binary WebSocket frames beside the JSON ones.
+//! Relay-forwarded streams (docs/code/bots.md §6.3, "the relay-forwarded port"; docs/code/gateway.md,
+//! "Reachability"): a byte stream from a local listener on one machine to the org's pool, or to
+//! the owner's model gateway, on another, carried over both daemons' links as binary WebSocket
+//! frames beside the JSON ones.
 //!
 //! A frame is a kind byte, a stream id (4 bytes, big-endian) and a payload. Streams have credit:
 //! each side starts with [`tunnel_limits::WINDOW`] bytes per stream, sends `data` only within it,
@@ -26,14 +27,28 @@ pub mod tunnel_limits {
     pub const OPEN_WAIT_S: u64 = 120;
     /// The pool's forward and endpoint on a member's machine.
     pub const POOL_FORWARD: &str = "roll-pool";
+    /// The gateway's forward on a member's machine (its endpoint is `gateway_limits::ENDPOINT_ID`).
+    pub const GATEWAY_FORWARD: &str = "roll-gateway";
 }
 
-/// Where a stream goes. The only target is the opener's org's pool: an `open` names no host and
-/// no port, so nothing else can be reached through it.
+/// Where a stream goes: the opener's org's pool, or its owner's model gateway (on the gateway's
+/// host, the gateway's loopback listener). An `open` names no host and no port, so nothing else
+/// can be reached through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelTarget {
     Pool,
+    Gateway,
+}
+
+impl TunnelTarget {
+    /// What it reaches, for messages ("the org's pool").
+    pub fn label(self) -> &'static str {
+        match self {
+            TunnelTarget::Pool => "the org's pool",
+            TunnelTarget::Gateway => "the gateway",
+        }
+    }
 }
 
 /// An `open`'s payload: from the opener, its target; from the relay to the host, also who opened it.
@@ -147,7 +162,7 @@ impl TunnelFrame {
         Ok(match b[0] {
             OPEN if p.len() <= tunnel_limits::OPEN => match serde_json::from_slice(p) {
                 Ok(open) => TunnelFrame::Open { stream, open },
-                Err(_) => return bad("this stream's target isn't one a daemon can open: the only one is the org's pool"),
+                Err(_) => return bad("this stream's target isn't one a daemon can open: only the org's pool and the owner's gateway"),
             },
             OPEN => return bad("an open is at most 1 KiB"),
             OPENED if p.is_empty() => TunnelFrame::Opened { stream },
@@ -169,6 +184,7 @@ mod tests {
     fn frames_round_trip_and_bad_ones_name_their_stream() {
         let all = [
             TunnelFrame::Open { stream: 7, open: TunnelOpen { target: TunnelTarget::Pool, from: Some(MachineId("mch_a".into())) } },
+            TunnelFrame::Open { stream: 8, open: TunnelOpen { target: TunnelTarget::Gateway, from: None } },
             TunnelFrame::Opened { stream: 7 },
             TunnelFrame::Data { stream: u32::MAX, bytes: b"GET / HTTP/1.1\r\n".to_vec() },
             TunnelFrame::Window { stream: 1, bytes: 4096 },
@@ -179,8 +195,8 @@ mod tests {
             assert_eq!(TunnelFrame::decode(&f.encode()).unwrap(), f);
         }
         assert_eq!(TunnelFrame::decode(&[3, 0, 0]).unwrap_err().stream, None);
-        // A target that isn't the pool, and a host and port, don't make an open.
-        for payload in [&br#"{"target":"tcp","host":"10.0.0.1","port":22}"#[..], br#"{"target":"pool","port":22}"#] {
+        // A target that isn't the pool or the gateway, and a host and port, don't make an open.
+        for payload in [&br#"{"target":"tcp","host":"10.0.0.1","port":22}"#[..], br#"{"target":"pool","port":22}"#, br#"{"target":"gateway","port":8790}"#] {
             let mut open = vec![OPEN, 0, 0, 0, 9];
             open.extend_from_slice(payload);
             assert_eq!(TunnelFrame::decode(&open).unwrap_err().stream, Some(9));

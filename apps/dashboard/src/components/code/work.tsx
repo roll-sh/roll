@@ -1,9 +1,10 @@
-import { Bot, GitPullRequest, Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Bot, ExternalLink, FileText, GitPullRequest, Plus, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { FIND_FROM, found } from "@/lib/find";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
+import { loadIssueTemplates, type IssueTemplate, type IssueTemplates } from "@/lib/repo-templates";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Connecting, input, panel, primary } from "../ui";
 import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
@@ -14,6 +15,9 @@ const COLUMNS: { state: WorkState; label: string; hint: string }[] = [
   { state: "review", label: "Review", hint: "pull request open" },
   { state: "done", label: "Done", hint: "landed" },
 ];
+
+/** A repo with nothing on its default branch has no templates to read. */
+const NO_TEMPLATES: IssueTemplates = { templates: [], blank: true, links: [] };
 
 const PRIORITIES = [
   { value: 0, label: "P0" },
@@ -29,11 +33,26 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
   const [showClosed, setShowClosed] = useState(false);
   const [version, setVersion] = useState(0);
   const now = useNow();
+  // The repo's issue templates, read once the New issue button is near (hover, focus or a click).
+  // Kept per repo: a read that lands after the page moved to another repo files itself under its own.
+  const [templates, setTemplates] = useState<Record<string, IssueTemplates>>({});
+  const asked = useRef(new Set<string>());
+  const readTemplates = () => {
+    const name = repo.full_name;
+    if (!repo.default_branch || asked.current.has(name)) return;
+    asked.current.add(name);
+    void loadIssueTemplates(name, repo.default_branch).then((t) => setTemplates((m) => ({ ...m, [name]: t })));
+  };
+  const repoTemplates = repo.default_branch ? templates[repo.full_name] : NO_TEMPLATES;
+  // A half-written issue belongs to the repo it was started in.
+  useEffect(() => setCreating(false), [repo.full_name]);
 
   useEffect(() => {
     let alive = true;
-    codeApi.work(repo.full_name).then(
-      (w) => alive && (setItems(w), setError(null)),
+    // What's in flight in the board's order, and the newest finished ones (past 500 items the
+    // oldest of every state was what one ask brought).
+    Promise.all([codeApi.work(repo.full_name, { state: "open,claimed,review" }), codeApi.work(repo.full_name, { state: "done,closed", limit: 200 })]).then(
+      ([active, finished]) => alive && (setItems([...active, ...finished]), setError(null)),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
@@ -41,9 +60,11 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
     };
   }, [repo.full_name, tick, version]);
 
-  const act = async (key: string, fn: () => Promise<unknown>) => {
-    await run(key, fn);
+  /** Runs it, reads the list again, and answers what it returned (undefined when it failed). */
+  const act = async <T,>(key: string, fn: () => Promise<T>) => {
+    const out = await run(key, fn);
     setVersion((v) => v + 1);
+    return out;
   };
 
   const [find, setFind] = useState("");
@@ -58,19 +79,29 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           expired lease puts the issue back.{" "}
           {repo.remote && HOSTS[repo.remote.kind]?.issues && `Issues on ${remoteHost(repo.remote)} sync in both directions.`}
         </p>
-        <button onClick={() => setCreating((c) => !c)} className={primary}>
+        <button
+          onClick={() => {
+            readTemplates();
+            setCreating((c) => !c);
+          }}
+          onPointerEnter={readTemplates}
+          onFocus={readTemplates}
+          className={primary}
+        >
           <Plus className="size-3.5" /> New issue
         </button>
       </div>
 
       {creating && (
         <NewWork
+          key={repo.full_name}
           known={[...new Set((items ?? []).flatMap((i) => i.labels))].sort()}
+          templates={repoTemplates}
           busy={busy === "work-create"}
           onCancel={() => setCreating(false)}
           onCreate={async (body) => {
-            await act("work-create", () => codeApi.createWork(repo.full_name, body));
-            setCreating(false);
+            // A save that failed keeps the form and what was typed (the error says why).
+            if (await act("work-create", () => codeApi.createWork(repo.full_name, body))) setCreating(false);
           }}
         />
       )}
@@ -144,7 +175,7 @@ function WorkCard({
   item: WorkItem;
   now: number;
   busy: string | null;
-  act: (key: string, fn: () => Promise<unknown>) => Promise<void>;
+  act: (key: string, fn: () => Promise<unknown>) => Promise<unknown>;
 }) {
   const left = item.lease_until != null ? item.lease_until - now : null;
   return (
@@ -220,12 +251,16 @@ function WorkCard({
 
 function NewWork({
   known,
+  templates,
   busy,
   onCreate,
   onCancel,
 }: {
   /** Labels the repo's work items carry now (picked first; a new one is typed). */
   known: string[];
+  /** The repo's issue templates (undefined while they're read): one fills the form, several (or
+   *  `config.yml`'s links) are offered first. */
+  templates: IssueTemplates | undefined;
   busy: boolean;
   onCreate: (body: { title: string; body: string; labels: string[]; priority: number }) => void;
   onCancel: () => void;
@@ -234,6 +269,75 @@ function NewWork({
   const [body, setBody] = useState("");
   const [labels, setLabels] = useState<string[]>([]);
   const [priority, setPriority] = useState(2);
+  // The template the form started from ("blank": none); typing keeps what's there when templates arrive late.
+  const [from, setFrom] = useState<IssueTemplate | "blank" | null>(null);
+  const [touched, setTouched] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const start = (t: IssueTemplate | "blank") => {
+    setFrom(t);
+    setTitle(t === "blank" ? "" : t.title);
+    setBody(t === "blank" ? "" : t.body);
+    setLabels(t === "blank" ? [] : t.labels);
+    // The caret after a template's title prefix ("[Bug]: "), ready to type.
+    requestAnimationFrame(() => {
+      const el = titleRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+  const options: (IssueTemplate | "blank")[] = templates ? [...templates.templates, ...(templates.blank ? (["blank"] as const) : [])] : [];
+  // GitHub's chooser: more than one way to start, or links elsewhere to show.
+  const chooser = !!templates && (options.length > 1 || templates.links.length > 0);
+  useEffect(() => {
+    if (from || touched || !templates || chooser) return;
+    start(options[0] ?? "blank");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [templates]);
+  const choosing = chooser && !from && !touched;
+  const heading = useId();
+
+  if (choosing) {
+    const row = "flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-fg/[0.04]";
+    return (
+      <section aria-labelledby={heading} className={`${panel} rise p-2`}>
+        <p id={heading} className="px-3 pt-2 pb-1.5 text-[12px] text-muted">
+          Start from one of the repo's templates
+        </p>
+        <ul aria-labelledby={heading}>
+          {options.map((t, n) => (
+            <li key={t === "blank" ? "" : t.path}>
+              {/* Focus lands on the first choice: the chooser can replace a form that just had it. */}
+              <button type="button" autoFocus={n === 0} onClick={() => start(t)} className={row}>
+                <span className="text-[13px] text-fg">{t === "blank" ? "Blank issue" : t.name}</span>
+                <span className="text-[12px] text-muted">{t === "blank" ? "Start with an empty title and description" : t.about || t.path}</span>
+              </button>
+            </li>
+          ))}
+          {templates.links.map((l) => (
+            <li key={l.url}>
+              <a href={l.url} target="_blank" rel="noopener noreferrer" className={row}>
+                <span className="flex items-center gap-1.5 text-[13px] text-fg">
+                  {l.name} <ExternalLink className="size-3.5 text-subtle" strokeWidth={1.5} />
+                </span>
+                {l.about && <span className="text-[12px] text-muted">{l.about}</span>}
+              </a>
+            </li>
+          ))}
+        </ul>
+        <div className="px-3 pt-1 pb-2">
+          <button type="button" onClick={onCancel} className={btn}>
+            Cancel
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  const edit = <T,>(set: (v: T) => void) => (v: T) => {
+    setTouched(true);
+    set(v);
+  };
   return (
     <form
       className={`${panel} rise space-y-3 p-5`}
@@ -248,23 +352,35 @@ function NewWork({
         });
       }}
     >
+      {from && from !== "blank" && (
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
+          <FileText className="size-3.5" strokeWidth={1.5} />
+          <span title={from.path}>{from.name}</span>
+          {!touched && (chooser || templates?.blank) && (
+            <button type="button" onClick={() => (chooser ? setFrom(null) : start("blank"))} className="rounded px-1 text-accent hover:underline">
+              {chooser ? "Choose another" : "Start blank"}
+            </button>
+          )}
+        </p>
+      )}
       <input
+        ref={titleRef}
         autoFocus
         value={title}
-        onChange={(e) => setTitle(e.target.value)}
+        onChange={(e) => edit(setTitle)(e.target.value)}
         placeholder="What needs doing?"
         className={`${input} w-full`}
       />
       <textarea
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => edit(setBody)(e.target.value)}
         placeholder="Context for the agent: acceptance criteria, files, links…"
         rows={4}
         className={`${input} w-full resize-y`}
       />
       <div className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <Field label="Labels" hint="agents can claim by label; type a new one to add it">
-          <Picker label="Labels" multiple value={labels} onChange={setLabels} options={known.map((l) => ({ id: l, label: l, icon: "label" }))} custom placeholder="bug, frontend" recents="code/work-labels" />
+          <Picker label="Labels" multiple value={labels} onChange={edit(setLabels)} options={[...new Set([...known, ...labels])].map((l) => ({ id: l, label: l, icon: "label" }))} custom placeholder="bug, frontend" recents="code/work-labels" />
         </Field>
         <Field label="Priority">
           <select value={priority} onChange={(e) => setPriority(Number(e.target.value))} className={`${input} w-full`}>

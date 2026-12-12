@@ -1,11 +1,13 @@
-import { createFileRoute, notFound, useRouter } from "@tanstack/react-router";
+import { createFileRoute, notFound, redirect, useRouter } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
+import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { Markdown } from "@/components/code/markdown";
+import { EditableBody, EditableTitle, IssueClose, LabelsField, PriorityField } from "@/components/code/edit-in-place";
+import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
@@ -32,11 +34,13 @@ const STATE: Record<WorkItem["state"], { label: string; icon: LucideIcon }> = {
  * labels and its pull requests. Writers hand it to a bot there, or take it back.
  */
 export const Route = createFileRoute("/$owner/$repo/work/$number")({
-  loader: async ({ context: { repo }, params: { number } }) => {
-    const n = Number(number);
+  loader: async ({ context: { repo }, params }) => {
+    const n = Number(params.number);
     if (!Number.isSafeInteger(n) || n < 1) throw notFound();
     const data = await import("@/lib/repo-data");
     const { item, now } = await data.workItem(repo, n);
+    // The pull request with this number, when it isn't an issue (the shared numbers, as above).
+    if (!item && (await data.change(repo, params.number))) throw redirect({ to: "/$owner/$repo/changes/$number", params, statusCode: 308 });
     return { item: or404(item), now };
   },
   head: ({ match, loaderData, params: { number } }) => {
@@ -62,12 +66,20 @@ function IssuePage() {
   // A lead's goal: its strip above the comments, and the lead's comment links to the team view.
   const goal = useGoal(w.id, signedIn && conv.state.status === "ready");
   const { label, icon: Icon } = STATE[w.state];
+  // Its writers change it where it's shown (GitHub's, Linear's), then the page reads it again.
+  const update = async (patch: Parameters<typeof codeApi.updateWork>[1]) => {
+    await codeApi.updateWork(w.id, patch);
+    await router.invalidate();
+  };
+  const open = w.state !== "done" && w.state !== "closed";
   return (
     <div className="space-y-8">
       <header>
-        <h1 className="text-[24px] leading-tight font-semibold tracking-[-0.04em] text-balance">
-          {w.title} <span className="font-normal text-subtle">#{w.number}</span>
-        </h1>
+        <EditableTitle value={w.title} canEdit={writer} onSave={(title) => update({ title })}>
+          <h1 className="text-[24px] leading-tight font-semibold tracking-[-0.04em] text-balance">
+            {w.title} <span className="font-normal text-subtle">#{w.number}</span>
+          </h1>
+        </EditableTitle>
         <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted">
           <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-2 px-2.5 text-[12px] text-fg/85">
             <Icon className="size-3.5" />
@@ -78,13 +90,27 @@ function IssuePage() {
             {w.updated_at - w.created_at > 60 && <> · updated {ago(w.updated_at, now)}</>}
           </span>
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
+          {writer && (
+            <span className="ml-auto">
+              <IssueClose
+                open={open}
+                onState={(state) => update({ state })}
+                onDuplicate={async (n) => {
+                  // The comment says which, its #N a link to it; then it closes as not planned.
+                  const posted = await conv.post(`Duplicate of #${n}`, new Map());
+                  if (posted !== true) throw new Error(typeof posted === "string" ? posted : "The comment didn't post: try again");
+                  await update({ state: "closed" });
+                }}
+              />
+            </span>
+          )}
         </div>
       </header>
 
       <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_17rem]">
         <div className="min-w-0 space-y-8">
           <section className="rounded-xl border border-line bg-panel px-6 py-5">
-            {w.body.trim() ? <Markdown source={w.body} className="text-[14px]" /> : <p className="text-[13px] text-subtle">No description.</p>}
+            <EditableBody repo={w.repo} value={w.body} canEdit={writer} onSave={(body) => update({ body })} className="text-[14px]" />
           </section>
           {goal && <GoalStrip goal={goal} viewer={handle} />}
           <ConversationView
@@ -107,6 +133,8 @@ function IssuePage() {
               delegate={w.delegate ?? null}
               sessions={sessions}
               writer={writer && bots}
+              canAssign={writer}
+              me={handle}
               onChanged={() => {
                 conv.refresh();
                 void router.invalidate();
@@ -114,20 +142,13 @@ function IssuePage() {
             />
           )}
           <Side title="Labels">
-            {w.labels.length ? (
-              <span className="flex flex-wrap gap-1.5">
-                {w.labels.map((l) => (
-                  <span key={l} className="rounded-full border border-line px-2 py-px text-[12px] text-muted">
-                    {l}
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <span className="text-subtle">None</span>
-            )}
+            <LabelsField labels={w.labels} canEdit={writer} onSave={(labels) => update({ labels })} />
           </Side>
           <Side title="Priority">
-            <span className={`font-mono text-[12.5px] ${w.priority === 0 ? "text-danger" : w.priority === 1 ? "text-fg" : "text-muted"}`}>P{w.priority}</span>
+            <PriorityField priority={w.priority} canEdit={writer} onSave={(priority) => update({ priority })} />
+          </Side>
+          <Side title="Blocked by">
+            <BlockedByField work={w.id} number={w.number} repo={repo.full_name} canEdit={writer} />
           </Side>
           <Side title="Pull requests">
             {w.linked?.length ? (

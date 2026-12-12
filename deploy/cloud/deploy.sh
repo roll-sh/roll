@@ -59,6 +59,20 @@ SWAP_TIMEOUT=${SWAP_TIMEOUT:-300}
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
+# Runs a command (args after $2) for at most $1 seconds, then fails it with status 124 and says so,
+# naming it by $2. For calls to the registry, BuildKit and S3 that can stop answering: one did after
+# ea4ccfec4's fetch image was pushed (2026-12-10, 18:04 UTC) and held the build until the step's
+# 75-minute limit, with nothing in the log. GNU timeout (gtimeout on macOS); without it, unbounded.
+bounded() {
+  local secs=$1 what=$2 t rc=0
+  shift 2
+  t=$(command -v timeout || command -v gtimeout || true)
+  [ -n "$t" ] || { "$@"; return; }
+  "$t" -k 30 "$secs" "$@" || rc=$?
+  (( rc != 124 && rc != 137 )) || log "$what: no answer in ${secs}s, stopped"
+  return "$rc"
+}
+
 # ── the stack's outputs ──
 outputs() {
   [ -n "${CLUSTER:-}" ] && return 0
@@ -113,7 +127,7 @@ upload_assets() {
   local tag=$1 tmp name n=0
   tmp=$(mktemp -d)
   printf 'FROM %s AS image\nFROM scratch\nCOPY --from=image /opt/roll/dashboard/dist/client/assets /assets\nCOPY --from=image /opt/roll/dashboard/builds /builds\n' "$REPO:$tag" |
-    docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
+    bounded 600 "$tag's dashboard assets: exporting $REPO:$tag" docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
   mkdir -p "$tmp/own"
   if [ -s "$tmp/image/builds/$tag" ]; then
     while IFS= read -r name; do
@@ -185,8 +199,8 @@ tag_of() { local image; image=$(image_of "$1"); echo "${image##*:}"; }
 # Image tag $1's environment (its config's Env, as JSON).
 image_env() {
   local out
-  out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
-    { ecr_login && out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
+  out=$(bounded 120 "inspecting $REPO:$1" docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
+    { ecr_login && out=$(bounded 120 "inspecting $REPO:$1" docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
   jq -c '(if .config then . else (.["linux/arm64"] // (to_entries[0].value)) end).config.Env // []' <<<"$out"
 }
 
@@ -256,7 +270,7 @@ ensure_release() {
     'COPY --from=image /usr/local/bin/rolld /usr/local/bin/roll-cloud-entrypoint /usr/local/bin/roll-health /usr/local/bin/node /bin/' \
     'COPY --from=image /var/lib/dpkg/status /etc/roll/rds-global-bundle.pem /base/' \
     'COPY --from=image /opt/roll/dashboard /dashboard' |
-    docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
+    bounded 600 "release of $tag: exporting $REPO:$image" docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
   [ -s "$tmp/image/bin/rolld" ] && [ -s "$tmp/image/dashboard/server.mjs" ] || return 1
   protocol=$(LC_ALL=C grep -aoE 'roll-swap-protocol-[0-9]+' "$tmp/image/bin/rolld" | head -n1 || true)
   made=$(jq -r 'map(select(startswith("ROLL_COMMITTED_AT=")))[0] // "" | sub("^ROLL_COMMITTED_AT="; "")' <<<"$env")
@@ -270,10 +284,10 @@ ensure_release() {
     --arg rolld "$(sha256 "$tmp/rolld" | cut -d' ' -f1)" --arg dashboard "$(sha256 "$tmp/dashboard.tar.gz" | cut -d' ' -f1)" \
     '{tag: $tag, committed_at: $made, protocol: $protocol, base: $base, files: {rolld: $rolld, "dashboard.tar.gz": $dashboard}}') || return 1
   if [ -n "$protocol" ]; then
-    aws s3 cp --only-show-errors "$tmp/rolld" "s3://$BUCKET/$RELEASES_PREFIX$tag/rolld" || return 1
-    aws s3 cp --only-show-errors "$tmp/dashboard.tar.gz" "s3://$BUCKET/$RELEASES_PREFIX$tag/dashboard.tar.gz" || return 1
+    bounded 600 "release of $tag: uploading rolld" aws s3 cp --only-show-errors "$tmp/rolld" "s3://$BUCKET/$RELEASES_PREFIX$tag/rolld" || return 1
+    bounded 600 "release of $tag: uploading dashboard.tar.gz" aws s3 cp --only-show-errors "$tmp/dashboard.tar.gz" "s3://$BUCKET/$RELEASES_PREFIX$tag/dashboard.tar.gz" || return 1
   fi
-  printf '%s' "$manifest" | aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" || return 1
+  printf '%s' "$manifest" | bounded 120 "release of $tag: its manifest" aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" || return 1
   rm -rf "$tmp"
   log "release $tag in s3://$BUCKET/$RELEASES_PREFIX$tag/ (protocol ${protocol:-none})"
   printf '%s\n' "$manifest"
@@ -403,6 +417,16 @@ fleet_nodes() {
   aws ecs describe-container-instances --cluster "$CLUSTER" --container-instances $(jq -r '.[][0]' <<<"$json") \
     --query 'containerInstances[].[containerInstanceArn, ec2InstanceId]' --output json |
     jq -r --argjson t "$json" '(map({(.[0]): .[1]}) | add) as $i | $t[] | "\($i[.[0]]) \(.[1])"' | sort
+}
+
+# How many of the node service's running tasks ECS doesn't count HEALTHY (a node failing its health
+# checks, or one still starting).
+sick_nodes() {
+  local tasks
+  tasks=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --query 'taskArns' --output text)
+  [ -n "$tasks" ] && [ "$tasks" != None ] || { echo 0; return; }
+  # shellcheck disable=SC2086 # one ARN per word
+  aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query "length(tasks[?healthStatus!='HEALTHY'])" --output text
 }
 
 # Node $1's report for component $2 (rolld, dashboard), or {}.
@@ -933,6 +957,13 @@ cmd_deploy() {
       [ "$(jq -r '.runningCount' <<<"$s")" -ge "$(jq -r '.desiredCount' <<<"$s")" ] ||
         current="$SERVICE is starting nodes: $(jq -r '"\(.runningCount) of \(.desiredCount) running"' <<<"$s")"
     fi
+    # Every node healthy to ECS, read now (CloudWatch's alarms trail a node going bad by minutes):
+    # e0efe7dee's canary started beside a node already failing its health checks (2026-12-11).
+    if [ -z "$current" ]; then
+      local sick
+      sick=$(sick_nodes)
+      [ "$sick" = 0 ] || current="$sick node(s) of $SERVICE not healthy to ECS"
+    fi
     # A stack update rolls the service itself: never beside one (31692c858's swap and rollback
     # ran into one on 2026-12-10). Pause deploys for an update all the same (README, "Stack updates").
     if [ -z "$current" ]; then
@@ -1301,10 +1332,24 @@ crashes() {
     { echo "  (can't read /aws/events/$STACK/task-failures)"; return 0; }
   jq -r '.events[].message | fromjson | .detail | "  \(.stoppedAt) \(.group) rev \(.taskDefinitionArn | split(":")[-1]) \(.taskArn | split("/")[-1]): \(.stopCode) \(.containers | map("\(.name) exit \(.exitCode // "none")") | join(", "))"' <<<"$events"
   ids=$(jq -r '[.events[].message | fromjson | .detail.taskArn | split("/")[-1]] | unique | .[-3:][]' <<<"$events")
+  # The nodes log JSON (ROLL_LOG_FORMAT=json): their events, as `time level target: msg {fields}`,
+  # without access lines and EMF metrics (`route`, `_aws`; dropping every `{` line printed nothing
+  # at all, 2026-12-11) or Postgres's "already exists, skipping" notices (dozens at every start).
+  # shellcheck disable=SC2016 # a jq program
+  local fmt='[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
+      | select((.msg // "" | test("^NOTICE: .* already exists, skipping")) | not)
+      | "\(.timestamp // "") \(.level // "") \(.target // ""): \(.msg // .message // "") \(del(.timestamp, .level, .target, .msg, .message) | if length > 0 then tojson else "" end)")
+      else . end] | .[-$n:][] | "    \(.[0:400])"'
   for id in $ids; do
+    # What took a node down is usually minutes before its end, which its last lines (a drain, a
+    # child's start) don't reach: its warnings and errors over the whole window, read by level.
+    echo "  warnings and errors of $id since $(iso "$1"):"
+    aws logs filter-log-events --log-group-name "$NODE_LOGS" --log-stream-names "node/rolld/$id" --start-time "$(( $1 * 1000 ))" \
+      --filter-pattern '{ ($.level = "WARN") || ($.level = "ERROR") }' --max-items 2000 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_WARNINGS:-40}" "$fmt" || echo "    (no log stream)"
     echo "  last lines of $id:"
-    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 200 --output json 2>/dev/null |
-      jq -r '[.events[].message | select(startswith("{") | not)] | .[-8:][] | "    \(.[0:300])"' || echo "    (no log stream)"
+    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 10000 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_LINES:-20}" "$fmt" || echo "    (no log stream)"
   done
 }
 

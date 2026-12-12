@@ -64,6 +64,19 @@ export interface Advice {
 }
 
 /**
+ * The reseal under the current deployment key (`GET /v1/apps/health`; docs/secrets.md, "Key
+ * rotation"): `resealed` is `"all"` once nothing roll apps keeps needs the previous key.
+ */
+export interface AppsHealth {
+  /** The current deployment key's id (a hash, never the key). */
+  key: string;
+  resealed: "all" | number;
+  /** Values no key the node has opens. */
+  unopened: number;
+  finished_at: number | null;
+}
+
+/**
  * roll apps' SSH listener (`GET /v1/apps/ssh`; docs/apps/README.md, "Plain SSH, scp and rsync"):
  * where people's own `ssh`, `scp`, `sftp` and `rsync` reach it (`host`, `port`, `known_hosts`: null
  * when it's off), and its host key to pin, the same on every node.
@@ -216,6 +229,8 @@ export interface Run {
   pre_deploy?: string;
   /** Once before a preview environment is deleted (Heroku's `pr-predestroy`). */
   teardown?: string;
+  /** Once in a preview environment after its first deploy goes live (Heroku's `postdeploy`), read from the default branch's head. */
+  preview_seed?: string;
   /** Another service of the project (its name) this one goes live after: a push's deploy waits at `ready` for the leader's release of the same push. */
   release_after?: string;
   /** How long such a deploy waits for its leader (60–21600 s; 1800 when unset). */
@@ -1057,6 +1072,8 @@ export interface Environment extends EnvironmentSummary {
   checks?: UptimeCheck[];
   /** How each check stands on its owner. */
   check_states?: UptimeCheckState[];
+  /** A preview's first-deploy command: where it is (absent: not a preview, or nothing to run). */
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string; error?: string };
   heartbeats?: Heartbeat[];
   heartbeat_states?: HeartbeatState[];
   /** When it's paused by the clock (weekly windows). */
@@ -2203,6 +2220,7 @@ export interface LogQuery {
 export const appsApi = {
   ...servicesApi,
   overview: () => call<Overview>("GET", "/v1/apps"),
+  health: () => call<AppsHealth>("GET", "/v1/apps/health"),
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
   /** The SSH listener's address and host key. */
@@ -2604,7 +2622,7 @@ export function followChanges(service: string, opts: ChangeFollower): () => void
 
 export function followLog(
   kind:
-    | { runtime: { service: string; env: string; http?: boolean } }
+    | { runtime: { service: string; env: string; http?: boolean; narrow?: { instance?: string; deployment?: string; stream?: string; level?: string } } }
     | { build: { service: string; env: string; deployment: string } }
     | { job: { service: string; env: string; job: string } }
     | { run: { service: string; env: string; run: string } },
@@ -2619,7 +2637,10 @@ export function followLog(
           ? `${env(kind.run.service, kind.run.env)}/runs/${encodeURIComponent(kind.run.run)}/logs`
           : `${dep(kind.build.service, kind.build.env, kind.build.deployment)}/logs`;
   const http = "runtime" in kind && kind.runtime.http ? true : undefined;
-  const stop = streamSse(`${ROLL_API}${path}${qs({ follow: true, tail: opts.tail ?? 500, http })}`, {
+  // The environment's log narrowed on the server (followed too): the last 500 lines of what's asked
+  // for, not the last 500 lines thinned here.
+  const narrow = "runtime" in kind ? (kind.runtime.narrow ?? {}) : {};
+  const stop = streamSse(`${ROLL_API}${path}${qs({ follow: true, tail: opts.tail ?? 500, http, instance: narrow.instance || undefined, deployment: narrow.deployment || undefined, stream: narrow.stream || undefined, level: narrow.level || undefined })}`, {
     headers: operatorHeaders,
     onOpen: (open) => {
       if (open) opts.onReset();

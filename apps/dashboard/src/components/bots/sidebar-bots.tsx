@@ -9,6 +9,8 @@ import { putTeamChat, putTeamSession, rosterLine, teamRows, useTeam, type TeamRo
 import { planOf, planProgress, subjectLine } from "@/lib/bot-state";
 import { groupTeams, type Grouped } from "@/lib/bot-together";
 import { useViewer } from "@/lib/viewer";
+import { useOperatorToken } from "@/lib/code-token";
+import { Link } from "@/components/link";
 import { openNewBot } from "./new-bot-open";
 import { BotAvatar } from "./bot-avatar";
 import { colorVars, useBotColor } from "@/lib/bot-color";
@@ -64,6 +66,7 @@ let rosterSeeded = false;
  */
 export function SidebarBots() {
   const viewer = useViewer();
+  const operator = useOperatorToken();
   const team = useTeam();
   const inbox = useInbox(viewer.status === "signed_in");
   const panel = useTeammatePanel();
@@ -74,6 +77,7 @@ export function SidebarBots() {
   const now = Math.floor(Date.now() / 1000);
   // Grown in (its height, then there) the first time the team is read; on later pages it's simply there.
   const ready = team.status === "ready";
+  if (viewer.status === "signed_in" && !viewer.user && operator) return <NotAPerson />;
   if (viewer.status !== "signed_in" || team.status === "absent") return null;
   const sorted = teamRows(team, inbox.items, now, undefined, inbox.status === "ready" ? viewer.handle : null);
   // A manager's team sits under it (bots.md §5.11), folded where the viewer folded it.
@@ -144,6 +148,22 @@ export function SidebarBots() {
         )}
       </div>
     </section>
+  );
+}
+
+/**
+ * The operator's token where the roster would be: bots are a person's, and the token isn't one.
+ * One quiet line to becoming the person who holds the owner (docs/accounts.md, "Claiming an owner").
+ */
+function NotAPerson() {
+  return (
+    <p className="mt-4 px-2 text-[11.5px] leading-snug text-subtle">
+      Bots are a person&apos;s.{" "}
+      <Link href="/dashboard/people?yourself=1" className="text-accent hover:underline">
+        Sign in as yourself
+      </Link>
+      , you stay admin.
+    </p>
   );
 }
 

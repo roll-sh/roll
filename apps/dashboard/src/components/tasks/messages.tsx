@@ -36,6 +36,7 @@ import {
 } from "./ui";
 import { pressable } from "@/components/ui";
 import { confirmAction } from "@/components/confirm-dialog";
+import { showNotice } from "@/lib/notice";
 
 const STATES: { value: MsgState | "all"; label: string }[] = [
   { value: "all", label: "All" },
@@ -86,10 +87,36 @@ export function MessagesTab() {
   // Once the poll catches up with the extra pages, drop the local copy.
   if (more && list.data && list.data.items.length >= more.items.length) setMore(null);
 
+  // Every waiting message the filter names (`POST …/messages/cancel`): those mid-delivery too, never
+  // roll's own. Each can be sent again from Canceled. With no filter it's all of them: typed first.
+  const { run, busy } = useActions();
+  const waiting = state !== "delivered" && state !== "failed" && state !== "canceled" && items.some((m) => m.state === "pending" || m.state === "active");
+  const cancelWaiting = async () => {
+    const lbl = label.trim();
+    const which = queue && lbl ? `in ${queue} labelled ${lbl}` : queue ? `in ${queue}` : lbl ? `labelled ${lbl}` : "";
+    const sure = await confirmAction(
+      `Cancel every waiting message${which ? ` ${which}` : ", in every queue"}? Those being delivered now stop too; each can be sent again from Canceled.`,
+      which ? { action: "Cancel them", keep: "Keep them" } : { action: "Cancel them", keep: "Keep them", word: "cancel" },
+    );
+    if (!sure) return;
+    const out = await run("cancel-many", () => tasks.cancelMessages(which ? { queue: queue || undefined, label: lbl || undefined } : { all: true }));
+    if (out === undefined) return;
+    showNotice({ text: out.canceled === 1 ? "Canceled 1 message." : `Canceled ${out.canceled.toLocaleString("en-US")} messages.` });
+    reset();
+    list.reload();
+  };
+
   return (
     <Panel
       title="Messages"
       meta={list.data ? `${items.length}${cursor ? "+" : ""}` : undefined}
+      actions={
+        waiting && (
+          <button disabled={busy !== null} onClick={() => void cancelWaiting()} className={btn}>
+            <Ban {...ICON} /> {busy === "cancel-many" ? "Canceling…" : "Cancel waiting…"}
+          </button>
+        )
+      }
     >
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
         <Segmented

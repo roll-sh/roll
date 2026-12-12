@@ -23,6 +23,7 @@ pub fn canvas_resource(repo: &str) -> (roll_workspace::Kind, &str) {
 pub mod api;
 pub mod code;
 pub mod cost;
+pub mod coverage;
 pub mod engine;
 pub mod flows;
 /// The intercepting egress step (`roll-intercept`), as previews names it.
@@ -1271,6 +1272,9 @@ pub struct PageCheck {
     /// first failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<crate::flows::FlowFailure>,
+    /// A flow's checkpoint whose replay failed at a page that asked to sign in, signed out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signin: bool,
     /// A page state's slowest click or typing, to the next paint (ms): Interaction to Next
     /// Paint in the lab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1331,6 +1335,11 @@ pub struct PageReport {
     /// second try would send them again, outside the copies, so the flows aren't tried twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent_elsewhere: Vec<String>,
+    /// A flow's checkpoint whose replay failed: the page it failed on asked to sign in (a password
+    /// field shown, or a 401 or 403 answered to the flow's page), as the browser saw it, on a run
+    /// that wasn't signed in (roll drops it from a signed-in run's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signin: bool,
     /// Its slowest step's time to the next paint (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<u32>,
@@ -1422,7 +1431,72 @@ pub struct VisualReview {
     /// checkpoint then under review, in `pages`), broken on main, or stopped by roll.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<crate::flows::FlowResult>,
+    /// The other engines the flows didn't replay in at this head, and why (Percy's "browser not
+    /// captured"): said, never held.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub engines_missed: Vec<EngineMissed>,
 }
+
+/// Another engine than Chromium the flows didn't replay in at a head (on some service, in some
+/// share), and why: best effort, so it holds nothing (docs/previews.md, "Best effort").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct EngineMissed {
+    /// `firefox`, `webkit` or `webkit-phone`.
+    pub engine: String,
+    pub why: MissedWhy,
+}
+
+/// Why another engine's flows' run didn't come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissedWhy {
+    /// A product couldn't make a copy of a branch for its run.
+    Copies,
+    /// Its browser's run broke (a crash, its time a run).
+    Broke,
+    /// The flows' stage of the screenshot run ran out of time before it ran or finished.
+    OutOfTime,
+    /// It came back with none of its checkpoints.
+    NothingBack,
+    /// The service's flows run on the preview's own data, which another engine would write into
+    /// once more.
+    OwnData,
+}
+
+impl MissedWhy {
+    /// Plain words for the sheet, the comment and the activity.
+    pub fn said(self) -> &'static str {
+        match self {
+            MissedWhy::Copies => "copies of the data couldn't be made for its run",
+            MissedWhy::Broke => "its run broke",
+            MissedWhy::OutOfTime => "the flows' 10 minutes ran out first",
+            MissedWhy::NothingBack => "its run brought back none of its checkpoints",
+            MissedWhy::OwnData => "the flows ran on the preview's own data, which another engine would write into again",
+        }
+    }
+}
+
+/// The runtime fact a screenshot run leaves: the other engines its flows didn't replay in, at its
+/// head ([`EngineMissed`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct FlowsMissed {
+    pub head: String,
+    pub missed: Vec<EngineMissed>,
+}
+
+/// [`FlowsMissed`]'s name among a preview's runtime facts.
+pub const FLOWS_MISSED: &str = "flows_missed";
+
+/// The runtime fact a change's screenshot run leaves: the flows it didn't replay at its head
+/// because none of their code is in the push ([`crate::flows::KeptWhy::NotItsCode`]; Chromium's).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct FlowsKept {
+    pub head: String,
+    pub not_its_code: Vec<String>,
+}
+
+/// [`FlowsKept`]'s name among a preview's runtime facts.
+pub const FLOWS_KEPT: &str = "flows_kept";
 
 /// What a masked base's branch is named after (`pvbase-<rules>-<when>`): no preview's name starts so.
 pub const MASK_BASE_PREFIX: &str = "pvbase-";

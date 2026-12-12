@@ -35,6 +35,7 @@ const LOGOS: Record<string, Glyph> = {
 
 export const providerLogo = (id: string): Glyph | undefined => LOGOS[id];
 
+
 /**
  * Two letters for a provider without a mark (T3's `providerInstanceInitials`): the first two words'
  * initials, or a lone word's first two letters, so "Fake echo" and "Fake fake" read FE and FF, not F

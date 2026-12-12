@@ -1,19 +1,21 @@
-import { useEffect, useState } from "react";
-import { type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, inEngine, previewsApi } from "@/lib/previews-api";
+import { Download, Upload } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
+import { flowSignIn, flowSpec, specFileName } from "@/lib/flow-playwright";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { FIND_FROM, found } from "@/lib/find";
 import { errorText, since } from "./previews-common";
 
-const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
-const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
-const NAME = /^[a-z0-9-]{1,40}$/;
+export const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
+export const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+export const NAME = /^[a-z0-9-]{1,40}$/;
 /** A project's flows take 200 checkpoints in all, 5 a flow (roll's `flows::MAX_FLOW_PAGES`: five
  * runs of 40, taken side by side). */
-const MAX_CHECKPOINTS = 200;
+export const MAX_CHECKPOINTS = 200;
 const FLOW_CHECKPOINTS = 5;
 /** The checkpoints `steps` takes, as roll counts them. */
-const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
+export const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
 
 /** A step as a person reads it: `click #pay`, `type #email: (give a value)`, `checkpoint`,
  * `check: text "Order placed" is visible`. */
@@ -121,11 +123,19 @@ export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
     .map(({ f }) => f);
 }
 
-export function Flows({ projectId }: { projectId: string }) {
+/** "Import a Playwright test", loaded when it's opened: the change page shows this module's
+ * `FlowResults`, and the importer is weight only the previews settings need. */
+const ImportFlow = lazy(() => import("./preview-flow-import").then((m) => ({ default: m.ImportFlow })));
+
+/** The project's sign-ins, as its settings answer them: what an exported flow signs in with first. */
+type SignIns = Pick<PreviewSettings["github"], "login" | "logins">;
+
+export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?: SignIns }) {
   const [flows, setFlows] = useState<PreviewFlow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [find, setFind] = useState("");
+  const [importing, setImporting] = useState(false);
   useEffect(() => {
     let live = true;
     previewsApi.flows(projectId).then(
@@ -200,12 +210,12 @@ export function Flows({ projectId }: { projectId: string }) {
                   Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
                 </span>
               )}
-              {open === f.id && <FlowEditor projectId={projectId} flow={f} others={used - checkpoints(f.steps)} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
+              {open === f.id && <FlowEditor projectId={projectId} flow={f} signIns={signIns} others={used - checkpoints(f.steps)} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
             </li>
           ))}
         </ul>
       ) : (
-        flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one.</span>
+        flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one, or import a Playwright test.</span>
       )}
       {ownData && (
         <span role="note" className="mt-1 block text-[11px] text-muted">
@@ -213,14 +223,32 @@ export function Flows({ projectId }: { projectId: string }) {
         </span>
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      {importing ? (
+        <Suspense fallback={<span className="mt-1.5 block text-[11px] text-subtle">Opening the importer…</span>}>
+          <ImportFlow
+            projectId={projectId}
+            others={used}
+            onMade={(f) => {
+              setFlows((all) => [...(all ?? []), f].sort((a, b) => a.name.localeCompare(b.name)));
+              setImporting(false);
+            }}
+            onClose={() => setImporting(false)}
+          />
+        </Suspense>
+      ) : (
+        <button type="button" className={`${btn} mt-1.5 inline-flex items-center gap-1.5`} onClick={() => setImporting(true)}>
+          <Upload size={14} strokeWidth={1.5} aria-hidden />
+          Import a Playwright test
+        </button>
+      )}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 100, with 200 checkpoints in all.
+        Steps a team member took, from their session&apos;s replay or a Playwright test, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 100, with 200 checkpoints in all.
       </span>
     </div>
   );
 }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
@@ -249,7 +277,7 @@ function lastRun(f: PreviewFlow): string {
 /** One flow opened: read again with its typed values (the list only says one is set), which only
  * the project's admins may; roll says so to anyone else. `others`: the checkpoints the project's
  * other flows take. */
-function FlowEditor({ projectId, flow, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+function FlowEditor({ projectId, flow, signIns, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; signIns: SignIns; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [full, setFull] = useState<PreviewFlow | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -264,13 +292,13 @@ function FlowEditor({ projectId, flow, others, onSaved, onDeleted }: { projectId
   }, [projectId, flow.id, flow.version]);
   if (error) return <span role="alert" className="mt-2 block text-[11px] text-danger">{error}</span>;
   if (!full) return <span className="mt-2 block text-[11px] text-subtle">Reading its steps…</span>;
-  return <FlowSteps key={full.version} projectId={projectId} flow={full} others={others} onSaved={onSaved} onDeleted={onDeleted} />;
+  return <FlowSteps key={full.version} projectId={projectId} flow={full} signIns={signIns} others={others} onSaved={onSaved} onDeleted={onDeleted} />;
 }
 
 /** One flow's steps, editable within its recording's: values given, checkpoints (within the
  * project's 200, beside the `others`' checkpoints), checks added anywhere, steps taken out. The step
  * its last run failed at says so. */
-function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; signIns: SignIns; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [name, setName] = useState(flow.name);
   const [steps, setSteps] = useState<FlowStep[]>(flow.steps);
   const [busy, setBusy] = useState(false);
@@ -372,6 +400,10 @@ function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId:
         >
           Delete
         </button>
+        <button type="button" disabled={busy} className={`${btn} inline-flex items-center gap-1.5`} title="Its saved steps as a @playwright/test spec: typed values and sign-in values are read from the environment, never written" onClick={() => act(() => exportFlow(flow, signIns))}>
+          <Download size={14} strokeWidth={1.5} aria-hidden />
+          Export as Playwright test
+        </button>
         {shots < 1 && <span className="text-[11px] text-subtle">A flow takes at least one checkpoint.</span>}
         {(over || (full && shots < FLOW_CHECKPOINTS)) && (
           <span className="text-[11px] text-subtle">
@@ -384,6 +416,22 @@ function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId:
       {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
     </div>
   );
+}
+
+/** Saves a flow's saved steps as `<name>.spec.ts` (`lib/flow-playwright.ts`). Its service's address
+ * and which service is first come from the preview it was recorded on, while that's still there
+ * (its plain URL: never the one carrying the preview's access token). */
+async function exportFlow(flow: PreviewFlow, signIns: SignIns) {
+  const preview = await previewsApi.get(flow.from.preview).catch(() => null);
+  const first = preview?.services[0]?.name;
+  const service = flow.from.service ?? first;
+  const spec = flowSpec(
+    { name: flow.name, page: flow.page, steps: flow.steps, service },
+    { baseUrl: preview?.services.find((s) => s.name === service)?.url ?? null, signIn: flowSignIn(flow.from.service, first, signIns) },
+  );
+  const url = URL.createObjectURL(new Blob([spec], { type: "text/plain;charset=utf-8" }));
+  Object.assign(document.createElement("a"), { href: url, download: specFileName(flow.name) }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** An assertion step in the editor: what it checks, and the words, selector or path. */
@@ -417,15 +465,21 @@ export interface FlowResultLine {
   name: string;
   /** The engine it replayed in, when not Chromium: a result of its own. */
   engine?: FlowEngine | null;
-  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in";
   step?: number | null;
   why?: string | null;
+  /** needs_sign_in: the service its flows run on signed out. */
+  sign_in?: string | null;
+  /** In quarantine in its engine: flaky in `flaky` of main's last `runs` runs there. */
+  quarantined?: { flaky: number; runs: number } | null;
   /** How its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"). */
   retried?: string | null;
   /** Flaky here where main never was: how many of main's runs of its steps there are, none flaky. */
   steady_on_main?: number | null;
   /** Not replayed at this head (nothing its run starts from changed since): the head whose result it keeps. */
   kept_from?: string | null;
+  /** Why: nothing its run starts from changed, or its code isn't in the change (none of the files the push touches is one its run's flows ran on main). */
+  kept_why?: "unchanged" | "not_its_code" | null;
 }
 
 /**
@@ -436,10 +490,15 @@ export interface FlowResultLine {
  * not replayed at this head (nothing its run starts from changed) says whose result it keeps.
  * Nothing when every flow passed at this head.
  */
-export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch: string }) {
-  if (flows.every((f) => f.state === "passed" && !f.kept_from)) return null;
+export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultLine[]; branch: string; missed?: EngineMissed[] }) {
+  if (flows.every((f) => f.state === "passed" && !f.kept_from && !f.quarantined) && missed.length === 0) return null;
   return (
     <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
+      {missed.map((m) => (
+        <li key={`missed:${m.engine}`} className="break-words text-muted">
+          Flows not replayed{inEngine(m.engine)} at this push: {MISSED_WHY[m.why] ?? "its run didn't come back"}. Nothing waits on it.
+        </li>
+      ))}
       {flows.map((f) => (
         <li key={`${f.name}@${f.engine ?? ""}`} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
           <span className="font-mono">{f.name}</span> flow{inEngine(f.engine)}{" "}
@@ -449,12 +508,25 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
               : `failed at step ${f.step}: ${f.why}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
             : f.state === "flaky"
               ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})${f.steady_on_main ? `; ${branch}'s last ${plural(f.steady_on_main, "run")} of these steps never needed a second, so this change may have made it slower` : ""}`
-              : f.state === "broken_on_main"
+              : f.state === "needs_sign_in"
+                ? `stops at a sign-in on ${branch} too (step ${f.step}: ${f.why}): ${f.sign_in ?? "its service"} has no sign-in for its flows, so they run signed out; give it one in the previews settings. It holds nothing`
+                : f.state === "broken_on_main"
                 ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
                 : f.state === "stopped"
                   ? `stopped: ${f.why}`
                   : "passed"}
-          {f.kept_from && <span className="text-subtle"> at {f.kept_from.slice(0, 7)}, not replayed since: nothing its run starts from changed</span>}
+          {f.kept_from && (
+            <span className="text-subtle">
+              {" "}
+              at {f.kept_from.slice(0, 7)}, not replayed since: {f.kept_why === "not_its_code" ? `its code isn't in this change (none of the files it touches is one its flows ran on ${branch})` : "nothing its run starts from changed"}
+            </span>
+          )}
+          {f.quarantined && (
+            <span className="text-subtle">
+              {" "}
+              (in quarantine{inEngine(f.engine)}: flaky in {f.quarantined.flaky} of {branch}'s last {plural(f.quarantined.runs, "run")}, so it holds nothing until {branch} runs it cleanly 5 times in a row)
+            </span>
+          )}
         </li>
       ))}
     </ul>

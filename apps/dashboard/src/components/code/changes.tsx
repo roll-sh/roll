@@ -1,5 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
+import { usePollLoop } from "@/lib/use-poll-loop";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -42,6 +43,10 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
+
+/** `o` without `k`. */
+const omit = (o: Record<string, string>, k: string) => Object.fromEntries(Object.entries(o).filter(([key]) => key !== k));
 
 type Filter = "active" | ChangeState | "all";
 
@@ -156,6 +161,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const [selection, setSelection] = useState<LineSelection | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   const [replying, setReplying] = useState<string | null>(null);
+  // Suggestions picked to apply as one revision: thread → comment.
+  const [batch, setBatch] = useState<Record<string, string>>({});
   const [verdict, setVerdict] = useState<Verdict>("comment");
   const submitRef = useRef<HTMLButtonElement>(null);
   const writer = !!repo && canWrite(info, repo);
@@ -170,19 +177,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     }
   }, [fullName, id]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await load();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [load]);
+  // Every POLL_MS while the tab is shown, at once when it's shown again.
+  usePollLoop(load, POLL_MS);
 
   // Events for this repo (reviews and threads included) refetch right away instead of waiting for the poll.
   const reloadReview = review.reload;
@@ -192,7 +188,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     reloadReview();
     reloadAi();
   }, [load, reloadReview, reloadAi]);
-  useRepoEvents(repo?.full_name ?? null, { onOther: onEvent });
+  useRepoEvents(repo?.full_name ?? null, { onOther: onEvent, rate: false });
 
   const refresh = useCallback(async () => {
     await Promise.all([load(), refreshRepo(), reloadReview(), reloadAi()]);
@@ -270,6 +266,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           reply: (t, body) => run(`reply-${t}`, () => codeApi.reply(t, body)),
           setResolved: (t, resolved) => run(`resolve-${t}`, () => (resolved ? codeApi.resolveThread(t) : codeApi.unresolveThread(t))),
           apply: (t, comment) => run(`apply-${comment}`, () => codeApi.applySuggestion(t, comment)),
+          // One suggestion per thread: picking another of the same thread replaces it.
+          batch: { picked: batch, toggle: (t, comment) => setBatch((b) => (b[t] === comment ? omit(b, t) : { ...b, [t]: comment })) },
           replying,
           onReplyDone: () => setReplying(null),
         };
@@ -417,9 +415,16 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             }
           >
             <header className="min-w-0">
-              <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.035em]">
-                {c.title} <span className="font-normal text-subtle">#{c.number}</span>
-              </h1>
+              <EditableTitle value={c.title} canEdit={writer && c.state !== "landed"} onSave={(title) => codeApi.updateChange(c.id, { title }).then(() => load())}>
+                <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.035em]">
+                  {c.title} <span className="font-normal text-subtle">#{c.number}</span>
+                </h1>
+              </EditableTitle>
+              {((c.labels?.length ?? 0) > 0 || (writer && c.state !== "landed")) && (
+                <div className="mt-2 text-[12.5px]">
+                  <LabelsField inline labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
+                </div>
+              )}
               <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] text-muted">
                 <ChangeStateBadge state={c.state} />
                 {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
@@ -461,17 +466,46 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
             <div className="mt-6 grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_20rem] 2xl:grid-cols-[minmax(0,1fr)_23rem]">
               <div className="min-w-0 space-y-5">
-                {c.body.trim() && (
+                {(c.body.trim() || writer) && (
                   <section className={`${sheet} px-5 py-4`}>
-                    <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap">{c.body}</p>
+                    <EditableBody
+                      repo={r.full_name}
+                      value={c.body}
+                      canEdit={writer && c.state !== "landed"}
+                      onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())}
+                      template={() => import("@/lib/repo-templates").then((m) => m.loadPullRequestTemplate(r.full_name, r.default_branch))}
+                      className="text-[13.5px]"
+                    />
                   </section>
                 )}
                 <RepoConversation repo={r} kind="change" id={c.id} />
+                {Object.keys(batch).length > 0 && writer && (
+                  <div role="status" className={`${sheet} flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 text-[13px]`}>
+                    <span className="min-w-0 flex-1 text-muted">
+                      {Object.keys(batch).length === 1 ? "1 suggestion" : `${Object.keys(batch).length} suggestions`} in a batch, applied as one revision
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void run("apply-batch", () => codeApi.applySuggestions(c.id, Object.entries(batch).map(([thread, comment]) => ({ thread, comment })))).then(
+                          (ok) => ok && setBatch({}),
+                        )
+                      }
+                      disabled={busy !== null}
+                      className={primary}
+                    >
+                      {busy === "apply-batch" ? <span className="shimmer">Applying…</span> : "Apply as one revision"}
+                    </button>
+                    <button type="button" onClick={() => setBatch({})} disabled={busy !== null} className={btn}>
+                      Clear
+                    </button>
+                  </div>
+                )}
                 <section aria-label="Files">
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
-                    <DiffViewer files={diff.files} review={diffReview} />
+                    <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} />
                   ) : (
                     <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
                   )}
@@ -554,7 +588,15 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">
-                    <ReviewStatusView repo={c.repo} summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
+                    <ReviewStatusView
+                      repo={c.repo}
+                      summary={c.review}
+                      status={review.status}
+                      requests={review.requests}
+                      ended={c.state === "landed" || c.state === "closed" ? c.state : undefined}
+                      asking={busy?.startsWith("ask-again:") ? busy.slice("ask-again:".length) : null}
+                      onAskAgain={writer && reviewable ? (who, required) => void run(`ask-again:${who}`, () => codeApi.requestReview(c.id, who, required)) : undefined}
+                    />
                     {writer && reviewable && <RequestReview change={c} busy={busy} run={run} />}
                   </div>
                 </Part>

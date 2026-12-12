@@ -331,6 +331,8 @@ impl roll_edge::http::Observe for EdgeAccess {
             Host::Preview(_) => Some("preview"),
             Host::App(_) => Some("apps"),
             Host::Oci => Some("packages"),
+            // A model gateway's public address: the host names the owner, so only this is logged.
+            Host::Gateway(_) => Some("gateway"),
             Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
         };
         let (route, product) = match (routed, by_host) {

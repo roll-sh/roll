@@ -8,6 +8,7 @@
  * place (`request-card.tsx`). The grouping is `lib/agents-worklog.ts`.
  */
 
+import { copyOrSay } from "@/lib/notice";
 import {
   ArrowRight,
   Check,
@@ -42,7 +43,6 @@ import { StepRow, WorkGroup } from "./work-log";
 import { DeliveredText, elapsed, runStatusLabel, Stat, usageLine } from "./shared";
 import { useAgents } from "./use-agents";
 import { LocalTime } from "./local-time";
-import { copyPlain } from "@/lib/clipboard";
 
 export interface TranscriptActions {
   /** Answer a request (unset when read-only: requests show what they asked). */
@@ -237,9 +237,11 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
   return (
     <button
       onClick={() => {
-        void copyPlain(text).catch(() => {});
-        setDone(true);
-        setTimeout(() => setDone(false), 1200);
+        void copyOrSay(text).then((ok) => {
+          if (!ok) return;
+          setDone(true);
+          setTimeout(() => setDone(false), 1200);
+        });
       }}
       aria-label={label}
       title={label}
