@@ -545,6 +545,8 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["services", "deploys"] => "deploy",
         // Reading what a deployment holds (an upload's files, a static build's): watching, not shipping.
         ["services", "environments", "deploys", "source" | "output"] | ["services", "environments", "function"] => "observe",
+        // A template database's data tab (its tables, a read, the saved reads): looking at data, not configuring.
+        ["services", "environments", "template", "tables" | "query" | "queries", ..] => "observe",
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
             "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
