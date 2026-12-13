@@ -849,11 +849,13 @@
   // A phase from `a` to `b`, as [from, ms] after the request's start `s`; [0, 0] where the browser
   // gave none (0: not timed, or another host's without Timing-Allow-Origin).
   const span = (a, b, s) => (a > 0 && b >= a ? [Math.max(0, Math.round(a - s)), Math.round(b - a)] : [0, 0]);
-  // roll's id of a request's line, where its answer's Server-Timing names one.
+  // roll's id of a request's line, where its answer's Server-Timing names one: the last, which is
+  // roll's own (its proxy drops an app's and appends its own after the app's entries).
   const LINE_ID = /^[0-9a-f]{16}$/;
   const lineId = (r) => {
-    for (const t of r.serverTiming || []) if (t.name === "roll" && LINE_ID.test(t.description)) return t.description;
-    return "";
+    let id = "";
+    for (const t of r.serverTiming || []) if (t.name === "roll" && LINE_ID.test(t.description)) id = t.description;
+    return id;
   };
   // credentials: from (recording.rs's test runs what's between these lines)
   // A segment of another host's path that looks like a credential (recording.rs, `credential_like`):
