@@ -144,18 +144,16 @@ fn parse_scanned(sql: &str, o: super::scs::LexOpts) -> Result<(std::borrow::Cow<
 fn parse_pieces(sql: &str) -> Option<super::literals::Stmts> {
     use super::literals::{Piece, Stmts};
     let ranges = super::literals::split(sql)?;
-    let last = ranges.len() - 1;
     let mut out = Vec::with_capacity(ranges.len());
-    for (i, r) in ranges.into_iter().enumerate() {
+    for r in ranges {
         let stmts = parse_one(&sql[r.clone()]).ok()?;
         match &stmts {
             Stmts::Trees(t) if t.len() == 1 && t[0].stmt.is_some() => {}
             Stmts::Template(_, t) if t.stmts.len() == 1 => {}
             _ => return None,
         }
-        // (The grammar's stmt_len: 0 for a last statement that runs to the string's end.)
-        let len = if i == last && r.end == sql.len() { 0 } else { r.end - r.start };
-        out.push(Piece { at: r.start, end: r.end, len, stmts });
+        // (A piece that runs to the string's end has no `;` of its own.)
+        out.push(Piece { at: r.start, end: r.end, closed: r.end < sql.len(), stmts });
     }
     Some(Stmts::Pieces(out))
 }

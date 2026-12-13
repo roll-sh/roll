@@ -1439,7 +1439,8 @@ impl Session {
                     .into_iter()
                     .map(|p| {
                         // (Where the statement stands, for its text and offset.)
-                        let at = pg_query::protobuf::RawStmt { stmt: None, stmt_location: p.at as i32, stmt_len: p.len as i32 };
+                        let (stmt_location, stmt_len) = p.span();
+                        let at = pg_query::protobuf::RawStmt { stmt: None, stmt_location, stmt_len };
                         if let crate::sql::literals::Stmts::Template(..) = &p.stmts {
                             let crate::sql::literals::Piece { at: base, end, stmts, .. } = p;
                             let crate::sql::literals::Stmts::Template(scan, tpl) = stmts else { unreachable!() };

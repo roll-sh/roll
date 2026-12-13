@@ -2062,6 +2062,37 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The pages record kept with every commit, built and parked (2026-12-13, agent 351)
+
+HANDOFF "Tables past the model: the pages record kept with every commit, built and parked" has what it
+means. Plain dist builds, same day; b43 = origin `bdbdc94b59`; n83 = `17197a2f89` (parts with a trailer,
+in the commit's first record); n84 = `bb22c8fab4` (no trailer, compact rows and xids, the record that
+folds last, fewer whole records); n85 = `b6809c0607` (n84 and a free space map's cursor alone).
+
+**TPC-B-like, 32 clients, 480,000 seeded** (`bench/tpcb.sh`; WHOLE=1: the server cgroup's user
+instructions from the counted window's start to a quiet point after the drain, which came at once each
+time; cmp: compactions into L1 by then):
+
+| pair | b43 whole / cmp | change whole / cmp | |
+|---|---|---|---|
+| m169, n84 | 380.8 / 3, 379.5 / 3, 382.7 / 3, 388.0 / 3 k | 398.9 / 4, 385.3 / 3, 406.7 / 4, 406.3 / 4 k | +16.6k (+4.3%) |
+| m170, n85 | 388.0 / 3, 377.9 / 3, 383.1 / 3, 388.7 / 3 k | 405.6 / 4, 409.2 / 4, 398.8 / 4, 391.1 / 3 k | +16.8k (+4.4%) |
+
+The first two pairs (m167, m168, n83, window only): connection threads +4.5k (+1.7%), flush thread
++11.4k, total +14.8k (+3.8%), bytes written +384 a transaction. From the window's own samples (5M period),
+connection threads: `take_part` 438, `Record::encode` 396, its zstd 292, `take_shard` +333 a transaction;
+zstd decompression +2.3k (the extra compaction's cold blocks).
+
+**The diagnostic runs** (m170, not counted). n85's close: 258,160 parts, 17,809,108 bytes; 2 whole free
+space maps; 31 whole records, 9,851,241 bytes. L0 / L1 of accounts' database every second from its
+MANIFEST (`bench/l0watch.py`), after warm-up: b43's three flushes reach 17.4 MB of files (13.9 MB counted)
+beside a 51.2 MB L1 and merge; n85's reach 22.0 MB beside 40.6 MB and compact; then b43 merges three times
+more before its run ends, n85 compacts twice.
+
+**The bulk script**, B/N/N/B (n85): update_half 9.757 -> 9.803 G (+0.47%), delete_quarter 3.823 -> 3.850
+(+0.71%), vacuum +0.35%, drop_table +12 M (its whole record), the rest level; copy_pk wrote 51.7 -> 87.6
+MB at level instructions.
+
 ## Heap order for UPDATE, DELETE and filtered scans past the model (2026-12-13, agent 351)
 
 HANDOFF "Tables past the model: UPDATE, DELETE and filtered scans in heap order" has the change.
@@ -10581,6 +10612,75 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## Storage format 5, cand/a356-23: a column block's rows run up to another source's head (2026-12-13,
+agent 356)
+
+HANDOFF "Storage format 5: a column block's rows run up to another source's head". Plain dist on
+`a53fbac8ba`: **h30** that head, **r57** the candidate (`86a8a8ea83`). Earlier forms: r55
+(`3135adc086`, both runs inline in `run_into_cols`) and r56 (`fcdc4e8a5a`, the stopping run out of
+line, its stop live through the loop).
+
+**l0probe** (`tools/bench/l0probe.sh`, a copy with `L0P_ENV`; pgbench scale 32, 8 clients; user
+instructions a read, the mean of two alternating pairs, h30 r57 r57 h30, format 5 then format 4):
+
+| state | read | h30 format 4 | r57 format 4 | h30 format 5 | r57 format 5 | format 5 r57/h30 | r57 format 5/4 |
+|---|---|---|---|---|---|---|---|
+| L0 file | range1k | 1,710,980 | 1,710,952 | 1,845,834 | 1,720,196 | -6.81% | +0.54% |
+| L0 file | range100 | 270,632 | 270,829 | 285,544 | 273,590 | -4.19% | +1.02% |
+| L0 file | point | 32,992 | 33,002 | 32,474 | 32,484 | +0.03% | -1.57% |
+| memtable | range1k | 1,755,293 | 1,755,242 | 1,941,149 | 1,844,752 | -4.97% | +5.10% |
+| memtable | range100 | 276,554 | 276,638 | 296,686 | 287,662 | -3.04% | +3.98% |
+| memtable | point | 33,133 | 33,119 | 32,572 | 32,565 | -0.02% | -1.67% |
+| none | range1k | 1,670,505 | 1,670,522 | 1,620,261 | 1,582,720 | -2.32% | -5.26% |
+| none | range100 | 264,159 | 264,076 | 261,698 | 256,908 | -1.83% | -2.71% |
+| none | point | 32,316 | 32,336 | 31,764 | 31,790 | +0.08% | -1.69% |
+| none | point_cold | 41,260 | 41,046 | 40,776 | 39,534 | -3.05% | -3.68% |
+
+**Format 5's TPC-H, exact counts** (`tpch/cnt2.sh`: the query 3 times under perf stat after a warm run,
+user instructions of the server's cgroup, M; two runs each, h30 r57 r57 h30; r56's own pairs for
+comparison):
+
+| query | h30 | r57 | r57 | r56 |
+|---|---|---|---|---|
+| q12 | 10,838.3 / 10,831.9 | 10,868.4 / 10,874.2 | +0.33% | +2.91% |
+| q01 | 11,947.7 / 11,948.4 | 11,965.3 / 11,965.8 | +0.15% | +2.08% |
+| q21 | 12,687.4 / 12,686.5 | 12,704.1 / 12,704.7 | +0.14% | +1.96% |
+| q13 | 10,268.9 / 10,250.6 | 10,172.3 / 10,197.4 | -0.73% | +0.46% |
+| q03 | 9,115.6 / 9,118.8 | 9,121.2 / 9,123.6 | +0.06% | +0.74% |
+
+h30's run-to-run spread: q12 0.06%, q01 0.01%, q21 0.01%, q13 0.18%, q03 0.03%.
+
+Why r56 regressed:
+- Per q12 run, uprobe call counts were equal on h30 and r56: `run_into_cols` 158,588,
+  `fill_batch_cols` 29,952, `decode_lazy` 29,566; `run_rows_col_to` 495 on r56. EXPLAIN ANALYZE and
+  `seq_tup_read` were equal too.
+- The `-c 4000003` profiles put the difference in `run_into_cols` (2,486 -> 2,810 samples), where
+  `run_rows_col_to` had 6.
+- r56's `run_into_cols` loads the block's pointer from the stack before each varint byte of an
+  entry's head (6 such loads); h30 and r57 have none.
+
+r57's q12 profile: `run_into_cols` 2,497 samples against h30's 2,486, totals 9,000 against 8,984
+(+0.18%), no symbol past ±60.
+
+**gate2** (h30 against r57, two alternating pairs; g39):
+- Switch off:
+  - the bulk script level (`create_index` -0.43 / -0.14%, `update_half` +0.38 / +0.01%);
+  - the TPC-H-data reads level (range -0.13 / +0.01%, range1k +0.08 / +0.06%, point -0.07 / -0.05%);
+  - the 22 level, every query within 0.2% except q02 -0.40 / -0.01%, q11 -1.11 / +0.28% and q13
+    -1.24 / -0.06% (the pairs disagree).
+- Format 5:
+  - the 22 -0.12 / -0.14% (57.561 -> 57.490 G, 57.538 -> 57.457 G);
+  - q18 -0.66 / -0.62%, q12 +0.29 / +0.18%, q01 +0.16 / +0.14%, q21 +0.11 / +0.18%, q11 -0.74 /
+    -0.02% (the pairs disagree), the rest within 0.4%;
+  - the bulk script within its spread: `create_index` +0.32 / +1.28%, `update_half` +0.42 / +0.29%,
+    `analyze` -1.06 / +0.00%, the count steps within 0.1%.
+
+**r100 / r1000** (`s344/bench/oltp.sh`, 8 clients, user instructions a read, h30 r57 r57 h30):
+- format 5: r100 275,497 -> 273,316 (-0.8%), r1000 1,682,527 -> 1,638,259 (-2.6%);
+- format 4: r100 279,139 -> 275,291 (-1.4%), r1000 1,756,939 -> 1,764,182 (+0.4%).
+
+Each arm's two runs differ by up to 5.7% (r57 format 5's r1000), so these cells don't decide.
 
 ## Storage format 5, cand/a356-21: a bare count reads a column block's rows from its entries (2026-12-12, agent 356)
 

@@ -54,6 +54,11 @@ pub static LINKED_RUNS: AtomicU64 = AtomicU64::new(0);
 /// (`Scan::fill_count_cols`; tests check which path ran).
 pub static COUNT_COLS: AtomicU64 = AtomicU64::new(0);
 
+/// Column-block runs `Cursor::run_into_cols` took with a stop (another source's head or the
+/// range's end; tests).
+#[cfg(test)]
+static COL_RUN_WITH_STOP: AtomicU64 = AtomicU64::new(0);
+
 /// The table a key is of, for `Store::untouched`: its first 4 bytes, a range deletion's
 /// marker's those of the range's start.
 fn key_table(k: &[u8]) -> u32 {
@@ -4519,8 +4524,35 @@ impl Cursor {
         // (On past the head, pushed already: `push_head_col`.)
         b.step(pos);
         let (whole, end) = (*whole, end.as_slice());
+        // (The rows after the head a run at a time up to another source's head (`bound`, below the
+        // end) or, in a block the end falls in, the end, as `run_into`'s `Block::run_rows` takes
+        // them; no stop where every key of the block is below the other sources' heads. Without
+        // one, a source over the block (an L0 file, the memtable) put each row through here.)
+        let below = bound.is_some_and(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()));
+        match bound {
+            Some(x) if !below => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, x),
+            _ if !whole && !end.is_empty() => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, end),
+            _ => Self::cols_run::<false>(b, pos, whole, end, ts, bound, batch, max, lazy, &[]),
+        }
+    }
+
+    /// `cols_run` with a stop, out of line: a stop (a slice) live through the loop that runs
+    /// without one kept the block's bytes and the key's lengths out of registers there, a reload
+    /// a byte of each entry's head (format 5's TPC-H q12 +2.9%, q01 +2.1% in exact counts).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cols_run_to(b: &Arc<sst::Block>, pos: &mut sst::BlockPos, whole: bool, end: &[u8], ts: u64, bound: Option<&[u8]>, batch: &mut batch::RowBatch, max: usize, lazy: &mut batch::LazyRows, stop: &[u8]) -> (usize, u64) {
+        Self::cols_run::<true>(b, pos, whole, end, ts, bound, batch, max, lazy, stop)
+    }
+
+    /// A column block's rows after the head, as `run_into_cols` takes them: a run at a time
+    /// (`Block::run_rows_col`, with `STOP` up to `stop`: `Block::run_rows_col_to`), a row at a
+    /// time where a run stops.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cols_run<const STOP: bool>(b: &Arc<sst::Block>, pos: &mut sst::BlockPos, whole: bool, end: &[u8], ts: u64, bound: Option<&[u8]>, batch: &mut batch::RowBatch, max: usize, lazy: &mut batch::LazyRows, stop: &[u8]) -> (usize, u64) {
         let (mut n, mut last) = (0, 0);
-        let runs = (whole || end.is_empty()) && bound.is_none();
         let buf = lazy.buf_of(batch, b);
         while n < max && pos.index() < b.len() {
             let k = pos.key();
@@ -4536,8 +4568,13 @@ impl Cursor {
             b.push_col(pos, uk, buf, batch, lazy);
             n += 1;
             last = kts;
-            if runs && n < max {
-                let (m, ver) = b.run_rows_col(pos, ts, max - n, batch, buf, lazy);
+            if n < max {
+                let (m, ver) = match STOP {
+                    false => b.run_rows_col(pos, ts, max - n, batch, buf, lazy),
+                    true => b.run_rows_col_to(pos, ts, max - n, batch, buf, lazy, stop),
+                };
+                #[cfg(test)]
+                COL_RUN_WITH_STOP.fetch_add((STOP && m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
                 if m > 0 {
                     n += m;
                     last = ver;
@@ -9717,6 +9754,110 @@ mod tests {
         check("compacted again", s.visible_ts());
         assert!(passed_some, "rows were passed over by key columns");
         assert!(skipped_some, "blocks without a wanted key were sought past");
+    }
+
+    /// A scan's fills over a table's column blocks with other sources over them (storage format
+    /// 5): newer versions and deletions in an L0 file and in the memtable, over the same blocks.
+    /// Each block's rows run up to the other sources' next head (`Block::run_rows_col`'s stop),
+    /// the overlay's row winning at a key both hold, and come out as a plain scan reads them, in
+    /// fills of every size: deletions inside a run and at the first and last rows of blocks,
+    /// updates at the key a run stops at, a range cut inside blocks, a snapshot before the writes.
+    #[test]
+    fn column_block_runs_stop_at_other_sources() {
+        use crate::types::Value;
+        use std::sync::atomic::Ordering;
+        let key = |i: u32| {
+            let mut k = vec![0, 0, 0, 9, 0, 0, 0, 0];
+            k.extend_from_slice(&(i as u64 * 3).to_be_bytes());
+            k
+        };
+        let row = |i: u32, g: u32| {
+            let vals = vec![Value::Int4(i as i32), Value::Text(format!("row {i} {g}").into()), Value::Int8(i as i64 * 7 + g as i64)];
+            let mut b = vec![row::ROW_HEADER];
+            sst::put_varint(&mut b, 100 + g as u64);
+            b.extend(row::encode_row(&vals));
+            Bytes::from(b)
+        };
+        let n = 6000u32;
+        let dir = tempfile::tempdir().unwrap();
+        let o = StoreOptions { memtable_bytes: 256 << 10, sync: false, background: false, target_file_bytes: 1 << 20, colblocks: true, ..Default::default() };
+        let s = Store::open(dir.path(), o).unwrap();
+        for c in (0..n).collect::<Vec<_>>().chunks(500) {
+            s.commit(c.iter().map(|&i| (key(i), Some(row(i, 0)))).collect(), |_| Ok(())).unwrap();
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        // (The last rows of the table's blocks and the first of the next, for deletions at a
+        // run's ends.)
+        let ends: Vec<u32> = {
+            let v = s.view();
+            let mut e = Vec::new();
+            for f in &v.l1 {
+                for j in 0..f.block_count() {
+                    // (A block's last row, and the next block's first: the rows are consecutive.)
+                    let uk = user_key(f.block_last_key(j));
+                    if uk.len() == 16 {
+                        let i = (u64::from_be_bytes(uk[8..16].try_into().unwrap()) / 3) as u32;
+                        e.extend([i, i + 1].into_iter().filter(|&x| x < n));
+                    }
+                }
+            }
+            e
+        };
+        assert!(ends.len() > 10, "the table's blocks: {}", ends.len());
+        let t0 = s.visible_ts();
+        let ranges = [(key(0), key(n)), (key(17), key(n - 23))];
+        let check = |what: &str, ts: u64| {
+            for (lo, hi) in &ranges {
+                let plain: Vec<(Vec<u8>, Bytes)> = s.scan(lo, hi, ts).map(|e| e.unwrap()).collect();
+                for max in [1usize, 7, 256, 4096] {
+                    let mut sc = s.scan(lo, hi, ts);
+                    let (mut b, mut lazy) = (batch::RowBatch::default(), batch::LazyRows::default());
+                    let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    loop {
+                        b.clear();
+                        lazy.clear();
+                        sc.fill_batch_lazy(&mut b, max, None, &mut lazy).unwrap();
+                        if b.is_empty() {
+                            break;
+                        }
+                        lazy.make_all(&mut b);
+                        for i in 0..b.len() {
+                            let (k, v) = b.get(i);
+                            got.push((k.to_vec(), v.to_vec()));
+                        }
+                    }
+                    assert_eq!(got.len(), plain.len(), "{what}: rows in fills of {max}");
+                    for (g, p) in got.iter().zip(&plain) {
+                        assert_eq!((g.0.as_slice(), g.1.as_slice()), (p.0.as_slice(), &p.1[..]), "{what}: fills of {max}");
+                    }
+                }
+            }
+        };
+        let stopped = COL_RUN_WITH_STOP.load(Ordering::Relaxed);
+        // An L0 file over the blocks: updates (one in seven), deletions (one in eleven, and the
+        // blocks' first and last rows of every other block).
+        let mut w: Vec<(Vec<u8>, Option<Bytes>)> = (0..n).filter(|i| i % 7 == 3).map(|i| (key(i), Some(row(i, 1)))).collect();
+        w.extend((0..n).filter(|i| i % 11 == 5).map(|i| (key(i), None)));
+        w.extend(ends.iter().step_by(2).map(|&i| (key(i), None)));
+        w.sort_by(|a, b| a.0.cmp(&b.0));
+        w.dedup_by(|a, b| a.0 == b.0);
+        s.commit(w, |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        assert!(!s.view().l0.is_empty(), "an L0 file over the blocks");
+        check("an L0 file over the blocks", s.visible_ts());
+        check("an L0 file over the blocks, the snapshot before", t0);
+        // The memtable over both: updates at keys the L0 file holds too (where a run stops),
+        // deletions of the other block ends, and rows written again after their deletion.
+        let mut m: Vec<(Vec<u8>, Option<Bytes>)> = (0..n).filter(|i| i % 7 == 3 && i % 2 == 0).map(|i| (key(i), Some(row(i, 2)))).collect();
+        m.extend(ends.iter().skip(1).step_by(2).map(|&i| (key(i), None)));
+        m.extend((0..n).filter(|i| i % 11 == 5 && i % 3 == 0).map(|i| (key(i), Some(row(i, 3)))));
+        m.sort_by(|a, b| a.0.cmp(&b.0));
+        m.dedup_by(|a, b| a.0 == b.0);
+        s.commit(m, |_| Ok(())).unwrap();
+        check("the memtable and an L0 file over the blocks", s.visible_ts());
+        check("the memtable and an L0 file over the blocks, the snapshot before", t0);
+        assert!(COL_RUN_WITH_STOP.load(Ordering::Relaxed) > stopped, "no column-block run stopped at another source's head");
     }
 
     /// A bare count over a table's column blocks (storage format 5, `Scan::fill_count_cols`)

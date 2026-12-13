@@ -480,17 +480,31 @@ pub enum Stmts {
 
 /// One statement of a query string of several, parsed from its own text.
 pub struct Piece {
-    /// Where its text starts in the string (the RawStmt's stmt_location: just after the `;`
-    /// before it) and ends (its own `;`, or the string's end).
+    /// Where its text starts in the string (just after the `;` before it; 0 for the first)
+    /// and ends (its own `;`, or the string's end).
     pub at: usize,
     pub end: usize,
-    /// The RawStmt's stmt_len: `end - at`, 0 for a last statement no `;` closes.
-    pub len: usize,
+    /// Whether a `;` closes it (the grammar counts a statement's length up to its `;`, and
+    /// gives 0 to a last statement that has none).
+    pub closed: bool,
     /// Its one statement, positions counted from `at`: `Trees` of one, or `Template`.
     pub stmts: Stmts,
 }
 
 impl Piece {
+    /// The grammar's stmt_location and stmt_len of the statement in the whole string: it
+    /// starts at its first token (not at `at`: blanks and comments may lead it), which is
+    /// where the statement parsed on its own starts in the piece's text.
+    pub fn span(&self) -> (i32, i32) {
+        let own = match &self.stmts {
+            Stmts::Trees(t) => t[0].stmt_location,
+            Stmts::Template(_, t) => t.stmts[0].stmt_location,
+            Stmts::Pieces(_) => unreachable!("a piece is one statement"),
+        };
+        let start = own.max(0) as usize + self.at;
+        (start as i32, if self.closed { self.end.saturating_sub(start) as i32 } else { 0 })
+    }
+
     /// Its statement as the grammar reads it in the whole string `sql`: its positions counted
     /// from the string's start.
     pub fn tree(&self, sql: &str) -> RawStmt {
@@ -509,8 +523,7 @@ impl Piece {
         if self.at > 0 {
             nodewalk::shift_raw_stmt(s, self.at as i32);
         }
-        s.stmt_location = self.at as i32;
-        s.stmt_len = self.len as i32;
+        (s.stmt_location, s.stmt_len) = self.span();
     }
 }
 
