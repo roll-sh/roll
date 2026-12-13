@@ -6650,6 +6650,127 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     assert_eq!(api.call(Method::DELETE, &format!("/cas/{}", ca["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
 }
 
+/// One EST request (RFC 7030) through the router: HTTP Basic when given, a base64 body.
+async fn est_call(router: &Router, method: Method, path: &str, basic: Option<(&str, &str)>, body: Option<String>) -> (StatusCode, axum::http::HeaderMap, String) {
+    use base64::Engine;
+    let mut req = Request::builder().method(method).uri(path).header("content-type", "application/pkcs10");
+    if let Some((user, password)) = basic {
+        req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))));
+    }
+    let resp = router.clone().oneshot(req.body(body.map_or(Body::empty(), Body::from)).unwrap()).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8_lossy(&bytes).into())
+}
+
+/// The certificates (DER) in an EST answer: a base64 certs-only CMS SignedData.
+fn est_certs(body: &str) -> Vec<Vec<u8>> {
+    use base64::Engine;
+    // One DER element: its tag, content and what follows it.
+    fn read(b: &[u8]) -> (u8, &[u8], &[u8]) {
+        let (tag, first) = (b[0], b[1] as usize);
+        let (len, at) = if first < 0x80 { (first, 2) } else { (b[2..2 + (first & 0x7f)].iter().fold(0usize, |n, x| n << 8 | *x as usize), 2 + (first & 0x7f)) };
+        (tag, &b[at..at + len], &b[at + len..])
+    }
+    let der = base64::engine::general_purpose::STANDARD.decode(body.split_whitespace().collect::<String>()).unwrap();
+    let (tag, info, _) = read(&der);
+    assert_eq!(tag, 0x30);
+    let (_, oid, rest) = read(info);
+    assert_eq!(oid, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02], "signedData");
+    let (_, explicit, _) = read(rest);
+    let (_, signed, _) = read(explicit);
+    let (_, _version, rest) = read(signed);
+    let (_, _digests, rest) = read(rest);
+    let (_, _content, rest) = read(rest);
+    let (tag, mut certs, rest) = read(rest);
+    assert_eq!(tag, 0xa0, "certificates [0]");
+    assert_eq!(read(rest).0, 0x31, "signerInfos, empty");
+    let mut out = vec![];
+    while !certs.is_empty() {
+        let (_, _, next) = read(certs);
+        out.push(certs[..certs.len() - next.len()].to_vec());
+        certs = next;
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
+    use base64::Engine;
+    use x509_parser::prelude::*;
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "devices", "domains": ["dev.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let ca_der = parse_x509_pem(ca["certificate"].as_str().unwrap().as_bytes()).unwrap().1.contents;
+    let ca_cert = parse_x509_certificate(&ca_der).unwrap().1;
+    let settings = api.ok(Method::GET, &format!("/cas/{id}/est"), None).await;
+    assert_eq!((settings["base"].as_str().unwrap(), settings["well_known"].as_str().unwrap()), (&*format!("https://roll.example/v1/secrets/est/{id}"), &*format!("https://roll.example/.well-known/est/{id}")));
+    let base = format!("/v1/secrets/est/{id}");
+    let well_known = format!("/.well-known/est/{id}");
+
+    // cacerts takes no credential, at the RFC's path too: the CA's certificate, certs-only.
+    let (s, h, body) = est_call(&api.router, Method::GET, &format!("{well_known}/cacerts"), None, None).await;
+    assert_eq!((s, h["content-type"].to_str().unwrap(), h["content-transfer-encoding"].to_str().unwrap()), (StatusCode::OK, "application/pkcs7-mime; smime-type=certs-only", "base64"));
+    assert_eq!(est_certs(&body), [ca_der.clone()]);
+
+    // A binding for the printers on one floor, two enrolments at most.
+    let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "floor-3", "names": ["printers.dev.internal"], "max_uses": 2 }))).await;
+    let (user, password) = (made["username"].as_str().unwrap().to_string(), made["password"].as_str().unwrap().to_string());
+    let me = Some((user.as_str(), password.as_str()));
+    let csr = |key: &rcgen::KeyPair, name: &str| base64::engine::general_purpose::STANDARD.encode(rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().serialize_request(key).unwrap().der());
+    let device = rcgen::KeyPair::generate().unwrap();
+
+    let (s, h, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), None, Some(csr(&device, "p1.printers.dev.internal"))).await;
+    assert_eq!((s, h.get("www-authenticate").is_some()), (StatusCode::UNAUTHORIZED, true), "no credentials");
+    let (s, _, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((&user, "fake-wrong-password")), Some(csr(&device, "p1.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "a wrong password");
+    // A name outside the binding's is refused, and takes no use.
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "laptop.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("printers.dev.internal") && !e.contains(&password), "{s} {e}");
+
+    // Enrolled: the device's own key, its name, signed by the CA.
+    let (s, h, body) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p1.printers.dev.internal"))).await;
+    assert_eq!((s, h["content-type"].to_str().unwrap()), (StatusCode::OK, "application/pkcs7-mime; smime-type=certs-only"), "{body}");
+    let issued = est_certs(&body);
+    let leaf = parse_x509_certificate(&issued[0]).unwrap().1;
+    leaf.verify_signature(Some(ca_cert.public_key())).expect("signed by the project's CA");
+    assert_eq!(leaf.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&device), "the device's own key");
+
+    // Reenrolled with a new key: the same names as a live certificate the binding enrolled, no use
+    // taken. A name it never enrolled isn't a renewal.
+    let rekeyed = rcgen::KeyPair::generate().unwrap();
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{well_known}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let renewed = parse_x509_certificate(&est_certs(&body)[0]).unwrap().1.public_key().subject_public_key.data.to_vec();
+    assert_eq!(renewed, rcgen::PublicKeyData::der_bytes(&rekeyed));
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p9.printers.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("simpleenroll"), "{s} {e}");
+
+    // The cap: a second enrolment, then none.
+    let (s, _, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p2.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p3.printers.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("all 2"), "{s} {e}");
+    let listed = api.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    assert_eq!(listed.as_array().unwrap().iter().filter(|c| c["source"] == "est").count(), 3, "{listed}");
+    assert_eq!(api.ok(Method::GET, &format!("/cas/{id}/est"), None).await["bindings"][0]["uses"], 2, "a reenroll takes no use");
+
+    // Revoked: its next request is refused, a renewal too.
+    assert_eq!(api.call(Method::DELETE, &format!("/cas/{id}/est/bindings/{user}"), None).await.0, StatusCode::NO_CONTENT);
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("revoked"), "{s} {e}");
+
+    // Wrong passwords lock a binding for a while, even against its right one.
+    let other = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "floor-4" }))).await;
+    let (user, password) = (other["username"].as_str().unwrap(), other["password"].as_str().unwrap());
+    for _ in 0..10 {
+        assert_eq!(est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, "fake-wrong-password")), Some(csr(&device, "p4.dev.internal"))).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (s, h, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, password)), Some(csr(&device, "p4.dev.internal"))).await;
+    assert_eq!((s, h.get("retry-after").is_some()), (StatusCode::TOO_MANY_REQUESTS, true));
+}
+
 #[tokio::test]
 async fn an_intermediate_ca_issues_under_the_customers_own_root() {
     use x509_parser::prelude::*;

@@ -27,6 +27,7 @@ for the identity's id, which `identities add` prints.
   Engine](#google-compute-engine), [Azure VMs](#azure-vms), [bare metal](#bare-metal-and-on-premises)
 - [Windows](#windows)
 - [AWS Lambda](#aws-lambda)
+- [Devices on a private network (EST)](#devices-on-a-private-network-est)
 - [Local development](#local-development)
 
 ## CI
@@ -479,6 +480,50 @@ no roll token.
    $AWS_SESSION_TOKEN`.
 
 The extension's API and caching are in ["AWS Lambda"](../secrets.md#aws-lambda).
+
+## Devices on a private network (EST)
+
+Routers, Wi-Fi clients, IoT devices and printers that speak EST (RFC 7030) get certificates from a
+project's CA with an enrolment binding: an id and a password, sent with HTTP Basic. The device keeps
+its private key. The examples use a CA named `devices` for `dev.internal`, whose id is `ca_example`.
+
+1. Make a binding with only the names this batch of devices needs, a cap and an end:
+
+   ```sh
+   roll secrets cas est add devices --name printers.dev.internal --max-uses 20 --days 30 --label floor-3
+   ```
+
+   It prints the EST base, the username (`est_…`) and the password, once.
+
+2. Give the device the base, the username and the password. Most devices take the base
+   `https://roll.example.com/v1/secrets/est/ca_example`. A device that builds RFC 7030's path itself
+   takes the host and the label `ca_example`, and works where rolld serves its host's root
+   (`https://roll.example.com/.well-known/est/ca_example`).
+
+   By hand, with curl and OpenSSL:
+
+   ```sh
+   base=https://roll.example.com/v1/secrets/est/ca_example
+   # The CA's certificate, to trust (no credential).
+   curl -s "$base/cacerts" | openssl base64 -d | openssl pkcs7 -inform DER -print_certs -out ca.pem
+   # The device's key and CSR; only the key and the subjectAltName names are read.
+   openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout p1.key \
+     -subj /CN=p1.printers.dev.internal -addext subjectAltName=DNS:p1.printers.dev.internal \
+     -outform DER | openssl base64 > p1.csr.b64
+   curl -s --user "est_example:$EST_PASSWORD" -H 'Content-Type: application/pkcs10' \
+     --data-binary @p1.csr.b64 "$base/simpleenroll" | openssl base64 -d \
+     | openssl pkcs7 -inform DER -print_certs -out p1.pem
+   openssl verify -CAfile ca.pem p1.pem
+   ```
+
+3. Before the certificate ends (30 days, or the CA's `max_days` if shorter), the device renews it
+   with `simplereenroll`, the same names and the same binding. A renewal takes no use.
+
+4. When the batch is enrolled, or a password leaks, revoke the binding:
+   `roll secrets cas est rm devices est_example`. Certificates it issued stay valid until they end;
+   revoke one with `roll secrets cas revoke devices SERIAL`.
+
+The rules are in ["EST"](../secrets.md#est).
 
 ## Local development
 

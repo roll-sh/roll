@@ -4636,6 +4636,63 @@ lego --server https://api.roll.example/v1/secrets/acme/ca_example/directory --ea
 Clients that check revocation (and TLS to the directory) trust rolld's public address as any HTTPS
 client does; the certificates themselves chain to the CA's certificate (`roll secrets cas cert NAME`).
 
+### EST
+Each CA is an EST server too (Enrollment over Secure Transport, RFC 7030), as step-ca's and EJBCA's
+are: routers and switches (Cisco, Juniper), Wi-Fi and 802.1X clients, IoT devices and printers on a
+private network enrol with it where ACME can't prove a name. The device keeps its private key and
+sends a CSR. Its base is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}` (`roll secrets cas est ls
+NAME`), and the same routes answer at RFC 7030's own path, `/.well-known/est/{ca}`, on rolld's host:
+a client that builds that path itself (libest's `estclient` takes only a host, a port and the
+`{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
+(an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
+- **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?}`, audited; `roll secrets cas est add
+  NAME [--name D…] [--days N] [--max-uses N] [--label L]`): an id (`est_…`, the username) and a
+  password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
+  optionally to narrower `names` (each takes itself and every name under it, within the CA's
+  domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
+  up, never cached: revoking it (`DELETE …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`),
+  its end, its cap, or its maker no longer reaching the project as an admin (`maker_reaches`, as
+  with ACME bindings) stops it at once. A CA has at most 200 live bindings. Give each site or batch
+  of devices its own binding with only its names, a cap and an end: the password is the whole proof.
+- **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
+  ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
+  §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
+  node: after 10 within 15 minutes it refuses every attempt (the right password too) until those 15
+  minutes end (429 with `Retry-After`). Credentials naming no binding of the CA count nothing
+  (there's nothing to lock) and are a 401 like a wrong password.
+- **Enrolling** (`simpleenroll`) goes through the same path as `…/cas/{id}/sign`: the CSR's
+  signature is checked, then only its public key and its subjectAltName names are taken (the
+  subject's CN isn't read), each within the CA's policy and the binding's names (403 naming the
+  names it takes otherwise); usages and lifetime (30 days, or the CA's `max_days` if shorter) are
+  the CA's. It takes one of the binding's uses, in the write that records the certificate (`source:
+  "est"`, `issued_by: "est:<binding>"`: the CA's list, revocation, its CRL and OCSP have it) and the
+  audit row (`ca.est.enroll`, naming the binding and its maker); a binding revoked or spent
+  meanwhile issues nothing.
+- **Reenrolling** (`simplereenroll`) takes the binding too (its cap aside: a renewal takes no use)
+  and renews a certificate that binding enrolled, still valid and unrevoked, with exactly the CSR's
+  names (DNS names and IP addresses, sorted; roll writes the subject from them, so the subject is
+  the same too). The names are checked against the CA's policy and the binding's names again. The
+  CSR may carry the old key or a new one. Without TLS client authentication it can't prove the
+  device holds the old certificate's key: the binding's password is the proof, as for enrolling.
+  The old certificate stays valid until it ends (revoke it to end it sooner). Audited as
+  `ca.est.reenroll`, naming the certificate it renews.
+- **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
+  attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
+  cross the CDN in the clear, and few devices take one encrypted to a key of their own.
+- **Wire formats** are the RFC's: a request is a PKCS#10 CSR, base64 (`application/pkcs10`; PEM is
+  taken too), 64 KiB at most; an answer is a certs-only CMS SignedData, base64
+  (`application/pkcs7-mime; smime-type=certs-only`, `Content-Transfer-Encoding: base64`), with the
+  issued certificate alone, or for `cacerts` the CA's certificate and every one above it (and while
+  a rekeyed root's old one lasts, the old root and both cross-signed certificates: RFC 7030
+  §4.1.3's rollover). Errors are plain text and never hold a password. Every answer is `no-store`.
+- The routes are outside the gate (`/v1/secrets/est` and `/.well-known/est` are public in rolld's
+  auth rules, as ACME is), at both bases: `cacerts` (GET, no credential), `simpleenroll` and
+  `simplereenroll` (POST, HTTP Basic). The project's own routes (`…/cas/{id}/est`) are in the HTTP
+  table.
+
+A device's run is in [the platforms guide](secrets/platforms.md#devices-on-a-private-network-est).
+
 ### Publicly trusted certificates
 
 A project's own CAs are for its own clients. Endpoints that browsers and other people reach need a
@@ -9953,6 +10010,12 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?}` | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
+| `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (locked after wrong passwords) |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate; 403 unless a certificate this binding enrolled, still valid and unrevoked, has exactly the CSR's names; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

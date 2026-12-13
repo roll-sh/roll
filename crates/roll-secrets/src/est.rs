@@ -1,0 +1,643 @@
+//! EST (RFC 7030) on a project's CAs (docs/secrets.md, "EST"): routers, 802.1X clients, IoT
+//! devices and printers on private networks enrol with a CA where ACME can't prove a name.
+//!
+//! - Per CA, at `/v1/secrets/est/{ca}/…` (under rolld's public address, as ACME is) and at the
+//!   RFC's own `/.well-known/est/{ca}/…` (for clients that build that path themselves, where rolld
+//!   serves its host's root): `cacerts` (GET, no credential), `simpleenroll` and `simplereenroll`
+//!   (POST). `csrattrs` and `serverkeygen` aren't served (a 404, which RFC 7030 §4.5.2 allows
+//!   for `csrattrs`): roll asks for no attribute, and a key roll made would cross the CDN that
+//!   ends TLS in front of rolld.
+//! - Wire formats are the RFC's: requests are a PKCS#10 CSR, base64 (`application/pkcs10`);
+//!   answers a certs-only CMS SignedData, base64 (`application/pkcs7-mime`,
+//!   `Content-Transfer-Encoding: base64`); errors plain text that names no secret.
+//! - A client authenticates with HTTP Basic (RFC 7030 §3.2.3): an enrolment binding's id and its
+//!   password, made by an admin of the CA's project (`est_bindings`), shown once and sealed with
+//!   the project's data key. TLS client certificates never reach rolld behind a CDN, so nothing
+//!   relies on them. Every request looks the binding up, never cached: revoked, past its end, its
+//!   uses spent, or its maker no longer reaching the project, and it stops at once. Wrong
+//!   passwords are counted on the binding (only bindings that exist), durably.
+//! - Enrolling signs through the same path as `…/cas/{id}/sign` (`source: "est"`): the CSR's
+//!   signature, then only its key and subjectAltName names, each within the CA's policy and the
+//!   binding's names; the CA's usages and lifetime. Each takes one of the binding's uses.
+//! - Reenrolling takes the binding too, and renews a certificate that binding issued over EST,
+//!   still valid and unrevoked, with exactly the same names (so the same subject, which roll
+//!   writes from the names): no use is taken. Without TLS client authentication it can't prove
+//!   the device holds the old certificate's key; the binding's password is the proof.
+
+use crate::access::{Action, Caller, Scope};
+use crate::pki::{self, Policy};
+use crate::{Error, Result, Secrets, Value, audit, names};
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use code_sql::{Conn, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS est_bindings (
+    id TEXT PRIMARY KEY,
+    ca_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    secret BLOB NOT NULL,
+    label TEXT NOT NULL,
+    names TEXT,
+    expires_at INTEGER,
+    max_uses INTEGER,
+    uses INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    created_by TEXT NOT NULL,
+    revoked_at INTEGER,
+    revoked_by TEXT,
+    used_at INTEGER,
+    failures INTEGER NOT NULL,
+    failures_from INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS est_bindings_ca ON est_bindings (ca_id);
+CREATE TABLE IF NOT EXISTS est_certs (
+    ca_id TEXT NOT NULL,
+    serial TEXT NOT NULL,
+    binding_id TEXT NOT NULL,
+    names TEXT NOT NULL,
+    not_after INTEGER NOT NULL,
+    PRIMARY KEY (ca_id, serial)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS est_certs_binding ON est_certs (binding_id, names);
+";
+
+/// The largest request body read (a CSR, base64).
+const BODY_MAX: usize = 64 * 1024;
+/// Live bindings on one CA, and names in one binding.
+const BINDINGS_MAX: i64 = 200;
+const BINDING_NAMES_MAX: usize = 50;
+/// The most uses a binding may be given.
+const USES_MAX: u32 = 100_000;
+/// Wrong passwords a binding takes within [`LOCK_MS`] before it refuses every attempt until that
+/// window ends.
+const FAILURES_MAX: i64 = 10;
+const LOCK_MS: i64 = 15 * 60_000;
+
+/// An EST enrolment binding: what a client authenticating with it may enrol. Its password is
+/// shown once.
+#[derive(Debug, Serialize)]
+pub struct Binding {
+    /// The Basic username (`est_…`).
+    pub id: String,
+    pub label: String,
+    /// The names it may enrol (each takes itself and every name under it); none: the CA's whole
+    /// policy.
+    pub names: Option<Vec<String>>,
+    pub expires_at: Option<i64>,
+    /// How many enrolments it makes (`simpleenroll`); none: no cap. Reenrolls take none.
+    pub max_uses: Option<i64>,
+    pub uses: i64,
+    pub created_at: i64,
+    pub created_by: String,
+    pub revoked_at: Option<i64>,
+    pub revoked_by: Option<String>,
+    pub used_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewBinding {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+    /// Days until it stops working (none: until revoked).
+    #[serde(default)]
+    pub days: Option<u32>,
+    /// Enrolments it makes (none: no cap).
+    #[serde(default)]
+    pub max_uses: Option<u32>,
+}
+
+/// A new binding and its password, shown this once: what a device's EST settings take.
+#[derive(Debug, Serialize)]
+pub struct NewKey {
+    #[serde(flatten)]
+    pub binding: Binding,
+    /// The Basic username: the binding's id.
+    pub username: String,
+    /// The Basic password: in the answer, never in a `Debug`.
+    pub password: Value,
+    /// The CA's EST base (`…/v1/secrets/est/{ca}`).
+    pub base: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Settings {
+    /// `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`.
+    pub base: String,
+    /// The RFC's path, `/.well-known/est/{ca}`, on rolld's host (where rolld serves its root).
+    pub well_known: String,
+    pub bindings: Vec<Binding>,
+}
+
+pub(crate) fn secret_aad(project: &str, id: &str) -> String {
+    format!("roll-secrets:est-binding:{project}:{id}")
+}
+
+const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at";
+
+fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
+    Ok(Binding {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        names: r.get::<_, Option<String>>(2)?.and_then(|n| serde_json::from_str(&n).ok()),
+        expires_at: r.get(3)?,
+        max_uses: r.get(4)?,
+        uses: r.get(5)?,
+        created_at: r.get(6)?,
+        created_by: r.get(7)?,
+        revoked_at: r.get(8)?,
+        revoked_by: r.get(9)?,
+        used_at: r.get(10)?,
+    })
+}
+
+/// Whether a binding's `names` take `name`: an IP address exactly, a DNS name if it is one of
+/// them or under one (a wildcard by its base).
+fn binding_allows(names: &[String], name: &str) -> bool {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return names.iter().any(|n| n == name);
+    }
+    let bare = name.strip_prefix("*.").unwrap_or(name);
+    names.iter().any(|n| bare == n || bare.ends_with(&format!(".{n}")))
+}
+
+/// Why a device's request was refused: an HTTP status and a plain sentence naming no secret.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    status: u16,
+    message: String,
+    /// 401: ask for Basic credentials.
+    challenge: bool,
+    /// 429: seconds until the binding takes attempts again.
+    retry_after: Option<i64>,
+}
+
+impl Refusal {
+    fn new(status: u16, message: impl Into<String>) -> Refusal {
+        Refusal { status, message: message.into(), challenge: false, retry_after: None }
+    }
+    fn unauthorized(message: impl Into<String>) -> Refusal {
+        Refusal { challenge: true, ..Refusal::new(401, message) }
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(e: Error) -> Refusal {
+        match e {
+            Error::BadRequest(m) => Refusal::new(400, m),
+            Error::NotFound(m) => Refusal::new(404, m),
+            Error::Unauthorized(m) => Refusal::unauthorized(m),
+            Error::Forbidden(m) => Refusal::new(403, m),
+            Error::Conflict(_, m) | Error::TooMany(m) => Refusal::new(409, m),
+            e => {
+                tracing::error!("roll secrets EST: {e}");
+                Refusal::new(500, "roll couldn't answer this request; try again")
+            }
+        }
+    }
+}
+
+impl From<code_sql::Error> for Refusal {
+    fn from(e: code_sql::Error) -> Refusal {
+        Refusal::from(Error::from(e))
+    }
+}
+
+type Est<T> = std::result::Result<T, Refusal>;
+
+/// What a POST asks.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Op {
+    Enroll,
+    Reenroll,
+}
+
+/// A binding that authenticated and may act now.
+struct Live {
+    id: String,
+    project: String,
+    label: String,
+    names: Option<Vec<String>>,
+    created_by: String,
+    policy: Policy,
+    ca_name: String,
+}
+
+impl Live {
+    /// Within the CA's policy and the binding's names.
+    fn takes(&self, name: &str) -> std::result::Result<(), String> {
+        if !self.policy.allows(name) {
+            let ips = if self.policy.allow_ip { " and IP addresses" } else { "" };
+            return Err(format!("{} doesn't sign for {name}: it takes names under {}{ips}", self.ca_name, self.policy.domains.join(", ")));
+        }
+        if let Some(names) = &self.names
+            && !binding_allows(names, name)
+        {
+            return Err(format!("this binding doesn't take {name}: it takes {}", names.join(", ")));
+        }
+        Ok(())
+    }
+}
+
+/// The certificates in `pem`, as DER.
+fn ders(pem: &str) -> Vec<Vec<u8>> {
+    x509_parser::pem::Pem::iter_from_buffer(pem.trim().as_bytes()).filter_map(std::result::Result::ok).filter(|p| p.label == "CERTIFICATE").map(|p| p.contents).collect()
+}
+
+/// A DER element: `tag`, its length, `content`.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let n = content.len();
+    if n < 0x80 {
+        out.push(n as u8);
+    } else {
+        let len = n.to_be_bytes();
+        let skip = len.iter().take_while(|b| **b == 0).count();
+        out.push(0x80 | (len.len() - skip) as u8);
+        out.extend_from_slice(&len[skip..]);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// A certs-only CMS SignedData (RFC 5652, "degenerate": no signers), as RFC 7030 answers with.
+pub(crate) fn certs_only(certs: &[Vec<u8>]) -> Vec<u8> {
+    // id-signedData 1.2.840.113549.1.7.2 and id-data 1.2.840.113549.1.7.1.
+    const SIGNED_DATA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+    const DATA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+    let mut signed = vec![0x02, 0x01, 0x01, 0x31, 0x00];
+    signed.extend(tlv(0x30, DATA));
+    signed.extend(tlv(0xa0, &certs.concat()));
+    signed.extend([0x31, 0x00]);
+    let mut info = SIGNED_DATA.to_vec();
+    info.extend(tlv(0xa0, &tlv(0x30, &signed)));
+    tlv(0x30, &info)
+}
+
+/// Base64 in 64-character lines, as RFC 7030's bodies (and PEM) are.
+fn base64_lines(der: &[u8]) -> String {
+    use base64::Engine;
+    let s = base64::engine::general_purpose::STANDARD.encode(der);
+    s.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).expect("base64")).collect::<Vec<_>>().join("\r\n")
+}
+
+/// A request's CSR as PEM: base64 DER (RFC 7030 §4.2.1; whitespace ignored), or PEM.
+fn csr_pem(body: &[u8]) -> Est<String> {
+    use base64::Engine;
+    let text = std::str::from_utf8(body).map_err(|_| Refusal::new(400, "an EST request is a PKCS#10 CSR, base64"))?;
+    if text.trim_start().starts_with("-----BEGIN") {
+        return Ok(text.to_string());
+    }
+    let packed: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(packed).map_err(|_| Refusal::new(400, "an EST request is a PKCS#10 CSR, base64"))?;
+    let lines = base64_lines(&der).replace("\r\n", "\n");
+    Ok(format!("-----BEGIN CERTIFICATE REQUEST-----\n{lines}\n-----END CERTIFICATE REQUEST-----\n"))
+}
+
+/// HTTP Basic's username and password, from an `Authorization` header.
+fn basic(header: Option<&str>) -> Option<(String, String)> {
+    use base64::Engine;
+    let (scheme, rest) = header?.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD.decode(rest.trim()).ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    let (user, password) = text.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
+}
+
+/// Who an EST request is in the audit log: the binding, and the client's address.
+fn est_caller(binding: &str, ip: &Option<String>) -> Caller {
+    let mut c = Caller::consumer(&format!("est:{binding}"));
+    c.runtime = false;
+    c.ip = ip.clone();
+    c
+}
+
+impl Secrets {
+    /// The CA's project, name and policy; 404 unless it's `project`'s (any project's for none).
+    fn est_ca(&self, project: Option<&str>, ca: &str) -> Result<(String, String, Policy)> {
+        let row: Option<(String, String, String)> = self.db.read(|c| c.query_row("SELECT project_id, name, policy FROM cas WHERE id = ?", [ca], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
+        match row {
+            Some((p, name, policy)) if project.is_none_or(|x| x == p) => Ok((p, name, serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?)),
+            _ => Err(Error::NotFound(format!("no CA {ca}"))),
+        }
+    }
+
+    /// Where EST clients reach a CA, under rolld's public address.
+    fn est_base(&self, ca: &str) -> Result<String> {
+        let api = self.public_api.get().ok_or_else(|| Error::Unavailable("EST needs rolld's public address (ROLL_CODE_PUBLIC_URL)".into()))?;
+        Ok(format!("{}/v1/secrets/est/{ca}", api.trim_end_matches('/')))
+    }
+
+    fn est_well_known(&self, ca: &str) -> Result<String> {
+        let api = self.public_api.get().ok_or_else(|| Error::Unavailable("EST needs rolld's public address (ROLL_CODE_PUBLIC_URL)".into()))?;
+        // The host's root: `/.well-known` is never under a path.
+        let origin = api.find("://").and_then(|i| api[i + 3..].find('/').map(|j| &api[..i + 3 + j])).unwrap_or(api.trim_end_matches('/'));
+        Ok(format!("{origin}/.well-known/est/{ca}"))
+    }
+
+    pub fn est_settings(&self, project: &str, ca: &str, caller: &Caller) -> Result<Settings> {
+        caller.need(Action::Read, &Scope::project(project))?;
+        self.project(project)?;
+        self.est_ca(Some(project), ca)?;
+        let bindings = self.db.read(|c| c.query(&format!("SELECT {BINDING_COLUMNS} FROM est_bindings WHERE ca_id = ? ORDER BY created_at DESC"), [ca], binding_row))?;
+        Ok(Settings { base: self.est_base(ca)?, well_known: self.est_well_known(ca)?, bindings })
+    }
+
+    /// A new binding for `ca` (admin, audited): its id and password, shown once; the password is
+    /// kept sealed with the project's data key, bound to the binding.
+    pub fn add_est_binding(&self, project: &str, ca: &str, n: NewBinding, caller: &Caller) -> Result<NewKey> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        let dek = self.project(project)?;
+        let (_, ca_name, policy) = self.est_ca(Some(project), ca)?;
+        let label = n.label.unwrap_or_default().trim().to_string();
+        if label.chars().count() > 64 || label.chars().any(char::is_control) {
+            return Err(Error::BadRequest("a binding's label is 64 characters at most".into()));
+        }
+        let names = match n.names {
+            None => None,
+            Some(list) => {
+                let list: Vec<String> = list.iter().map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+                if list.is_empty() || list.len() > BINDING_NAMES_MAX {
+                    return Err(Error::BadRequest(format!("a binding's names are 1–{BINDING_NAMES_MAX} DNS names or IP addresses (leave them out for the CA's whole policy)")));
+                }
+                if let Some(bad) = list.iter().find(|s| s.starts_with("*.") || !policy.allows(s)) {
+                    return Err(Error::BadRequest(format!("{ca_name} doesn't sign for {bad}: a binding's names are within {} (each takes itself and every name under it)", policy.domains.join(", "))));
+                }
+                Some(list)
+            }
+        };
+        let now = self.db.now_ms()?;
+        let expires_at = match n.days {
+            Some(d) if !(1..=3650).contains(&d) => return Err(Error::BadRequest("days is 1–3650 (leave it out for a binding that lasts until it's revoked)".into())),
+            Some(d) => Some(now + i64::from(d) * 86_400_000),
+            None => None,
+        };
+        let max_uses = match n.max_uses {
+            Some(u) if !(1..=USES_MAX).contains(&u) => return Err(Error::BadRequest(format!("max_uses is 1–{USES_MAX} (leave it out for no cap)"))),
+            u => u.map(i64::from),
+        };
+        let id = names::new_id("est", 20);
+        let mut raw = [0u8; 32];
+        roll_crypto::random(&mut raw);
+        let password = Value::new({
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        });
+        let sealed = dek.seal(&secret_aad(project, &id), &password);
+        let names_json = names.as_ref().map(crate::json);
+        self.db.write(|c| {
+            let live: i64 = c.query_row("SELECT COUNT(*) FROM est_bindings WHERE ca_id = ? AND revoked_at IS NULL", [ca], |r| r.get(0))?;
+            if live >= BINDINGS_MAX {
+                return Err(Error::Conflict("limit", format!("{ca_name} has {BINDINGS_MAX} EST bindings: revoke one first")));
+            }
+            c.execute(
+                "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0)",
+                params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did()],
+            )?;
+            let scope = names.as_ref().map_or_else(|| "the CA's whole policy".to_string(), |n| n.join(", "));
+            let label = if label.is_empty() { String::new() } else { format!(" ({label})") };
+            let cap = max_uses.map_or_else(String::new, |u| format!(", {u} enrolment{}", if u == 1 { "" } else { "s" }));
+            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: made EST binding {id}{label} for {scope}{cap}"), now)
+        })?;
+        let binding = Binding { id: id.clone(), label, names, expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None };
+        Ok(NewKey { binding, username: id, password, base: self.est_base(ca)? })
+    }
+
+    /// Revoke a binding (admin, audited): its next request is refused.
+    pub fn revoke_est_binding(&self, project: &str, ca: &str, id: &str, caller: &Caller) -> Result<()> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        self.project(project)?;
+        let (_, ca_name, _) = self.est_ca(Some(project), ca)?;
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let revoked: Option<Option<i64>> = c.query_row("SELECT revoked_at FROM est_bindings WHERE id = ? AND ca_id = ?", [id, ca], |r| r.get(0)).optional()?;
+            match revoked {
+                None => Err(Error::NotFound(format!("{ca_name} has no EST binding {id}"))),
+                Some(Some(_)) => Ok(()),
+                Some(None) => {
+                    c.execute("UPDATE est_bindings SET revoked_at = ?, revoked_by = ? WHERE id = ?", params![now, caller.principal, id])?;
+                    audit::record(c, self.keys()?, project, caller, "ca.est.revoke", None, None, &[], &format!("{ca_name}: revoked EST binding {id}; it enrols nothing more"), now)
+                }
+            }
+        })
+    }
+
+    /// `GET …/cacerts`: the CA's certificate and every one above it, and across a rekeyed root's
+    /// rollover the old root and both cross-signed certificates (RFC 7030 §4.1.3). No credential.
+    pub(crate) fn est_cacerts(&self, ca: &str) -> Est<Vec<u8>> {
+        type Row = (String, Option<String>, Option<String>);
+        let now = self.db.now_ms()?;
+        let (row, previous) = self.db.read(|c| {
+            let row: Option<Row> = c.query_row("SELECT certificate, chain, cross_signed FROM cas WHERE id = ?", [ca], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let previous: Vec<(String, Option<String>)> = c.query("SELECT certificate, cross_signed FROM ca_previous WHERE ca_id = ? AND not_after > ? ORDER BY generation DESC", params![ca, now], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok::<_, Error>((row, previous))
+        })?;
+        let (certificate, parents, cross) = row.ok_or_else(|| Refusal::new(404, format!("no CA {ca}")))?;
+        if certificate.is_empty() {
+            return Err(Refusal::new(503, "this CA is an intermediate waiting for its certificate"));
+        }
+        let mut pem = format!("{certificate}{}", parents.unwrap_or_default());
+        for (old, old_cross) in previous {
+            pem.push_str(&old);
+            pem.push_str(&old_cross.unwrap_or_default());
+        }
+        pem.push_str(&cross.unwrap_or_default());
+        Ok(certs_only(&ders(&pem)))
+    }
+
+    /// The binding a request authenticates with, looked up now: a wrong password is counted (on
+    /// a binding that exists), then it must be live, its maker still reaching the project, and
+    /// (for an enrolment) a use left.
+    fn est_live(&self, ca: &str, authorization: Option<&str>, op: Op) -> Est<Live> {
+        let (user, password) = basic(authorization).ok_or_else(|| Refusal::unauthorized("EST here takes HTTP Basic: an enrolment binding's id and password"))?;
+        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64);
+        let row: Option<Row> = self.db.read(|c| {
+            c.query_row(
+                "SELECT b.project_id, b.label, b.names, b.expires_at, b.revoked_at, b.created_by, b.secret, b.max_uses, b.uses, b.failures, b.failures_from, a.policy, a.name,
+                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL)
+                 FROM est_bindings b JOIN cas a ON a.id = b.ca_id WHERE b.id = ? AND b.ca_id = ?",
+                [user.as_str(), ca],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)),
+            )
+            .optional()
+        })?;
+        let wrong = || Refusal::unauthorized("those EST credentials aren't a binding's of this CA");
+        // A binding that doesn't exist counts nothing: there's nothing to lock.
+        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live) = row.ok_or_else(wrong)?;
+        let now = self.db.now_ms()?;
+        if failures >= FAILURES_MAX && failures_from > now - LOCK_MS {
+            let wait = (failures_from + LOCK_MS - now + 999) / 1000;
+            return Err(Refusal { retry_after: Some(wait), ..Refusal::new(429, format!("too many wrong passwords for this binding: try again in {} minutes", (wait + 59) / 60)) });
+        }
+        if live == 0 {
+            return Err(Refusal::new(403, "the CA's project was deleted"));
+        }
+        let dek = self.project(&project).map_err(Refusal::from)?;
+        let stored = dek.open(&secret_aad(&project, &user), &sealed).map_err(|e| Refusal::from(Error::from(e)))?;
+        // Compared as MACs keyed by each, so the comparison takes the same time wherever they differ.
+        const LABEL: &[u8] = b"roll-secrets:est-password";
+        if !roll_crypto::hmac::sha256_verify(stored.expose().as_bytes(), LABEL, &roll_crypto::hmac::sha256(password.as_bytes(), LABEL)) {
+            // One statement: the count and its window move together, whichever node counts.
+            self.db.write(|c| {
+                c.execute(
+                    "UPDATE est_bindings SET failures = CASE WHEN failures_from > ? THEN failures + 1 ELSE 1 END, failures_from = CASE WHEN failures_from > ? THEN failures_from ELSE ? END WHERE id = ?",
+                    params![now - LOCK_MS, now - LOCK_MS, now, user],
+                )
+            })?;
+            return Err(wrong());
+        }
+        if revoked_at.is_some() {
+            return Err(Refusal::new(403, "this EST binding was revoked"));
+        }
+        if expires_at.is_some_and(|t| t <= now) {
+            return Err(Refusal::new(403, "this EST binding has expired"));
+        }
+        // A binding is the project admin's: it works while its maker still is one.
+        if !self.maker_reaches(&created_by, &[(Action::Admin, Scope::whole(&project))])? {
+            return Err(Refusal::new(403, "whoever made this EST binding can no longer reach its project"));
+        }
+        if op == Op::Enroll && max_uses.is_some_and(|m| uses >= m) {
+            return Err(Refusal::new(403, format!("this EST binding has made all {} of its enrolments", max_uses.unwrap_or_default())));
+        }
+        let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
+        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name })
+    }
+
+    /// `POST …/simpleenroll` or `…/simplereenroll`: the binding, the CSR, then the CA's own signing
+    /// path. Answers the certificate as a certs-only SignedData (DER).
+    pub(crate) fn est_enroll(&self, ca: &str, op: Op, authorization: Option<&str>, body: &[u8], ip: Option<String>) -> Est<Vec<u8>> {
+        self.est_ca(None, ca)?;
+        let live = self.est_live(ca, authorization, op)?;
+        let (csr, mut names) = pki::read_csr(&csr_pem(body)?)?;
+        names.sort();
+        names.dedup();
+        for n in &names {
+            live.takes(n).map_err(|m| Refusal::new(403, m))?;
+        }
+        let names_json = crate::json(&names);
+        let now = self.db.now_ms()?;
+        let renews: Option<String> = match op {
+            Op::Enroll => None,
+            Op::Reenroll => {
+                let found: Option<String> = self.db.read(|c| {
+                    c.query_row(
+                        "SELECT e.serial FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial
+                         WHERE e.ca_id = ? AND e.binding_id = ? AND e.names = ? AND e.not_after > ? AND k.revoked_at IS NULL ORDER BY e.not_after DESC LIMIT 1",
+                        params![ca, live.id, names_json, now],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                })?;
+                Some(found.ok_or_else(|| {
+                    Refusal::new(403, format!("simplereenroll renews a certificate this binding enrolled that is still valid and unrevoked, with exactly the same names; none has {}: enrol it with simpleenroll", names.join(", ")))
+                })?)
+            }
+        };
+        let caller = est_caller(&live.id, &ip);
+        let principal = caller.principal.clone();
+        let label = if live.label.is_empty() { String::new() } else { format!(" {}", live.label) };
+        let signed = self.sign_read(&live.project, ca, csr, names, None, "est", &principal, |c, s, at| {
+            // Revoked or spent since it was read: nothing is issued.
+            let took = match op {
+                Op::Enroll => c.execute("UPDATE est_bindings SET uses = uses + 1, used_at = ? WHERE id = ? AND revoked_at IS NULL AND (max_uses IS NULL OR uses < max_uses)", params![at, live.id])?,
+                Op::Reenroll => c.execute("UPDATE est_bindings SET used_at = ? WHERE id = ? AND revoked_at IS NULL", params![at, live.id])?,
+            };
+            if took == 0 {
+                return Err(Error::Forbidden("this EST binding was revoked, or made all its enrolments, meanwhile".into()));
+            }
+            c.execute("INSERT INTO est_certs (ca_id, serial, binding_id, names, not_after) VALUES (?, ?, ?, ?, ?)", params![ca, s.serial, live.id, names_json, s.not_after])?;
+            let (action, what) = match &renews {
+                None => ("ca.est.enroll", "enrolled".to_string()),
+                Some(old) => ("ca.est.reenroll", format!("reenrolled (renewing {old})")),
+            };
+            let summary = format!("{} {what} {} over EST for {} (binding {}{label}, made by {})", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
+            audit::record(c, self.keys()?, &live.project, &caller, action, None, None, &[], &summary, at)
+        })?;
+        let der = ders(&signed.certificate);
+        Ok(certs_only(&der))
+    }
+
+    /// Certificates' rows past their end.
+    pub(crate) fn sweep_est(&self) -> Result<()> {
+        let now = self.db.now_ms()?;
+        self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM est_certs WHERE not_after < ?", [now])?))?;
+        Ok(())
+    }
+}
+
+/// EST's rows for a CA, when the CA goes.
+pub(crate) fn forget_ca(c: &Conn<'_>, ca: &str) -> Result<()> {
+    c.execute("DELETE FROM est_bindings WHERE ca_id = ?", [ca])?;
+    c.execute("DELETE FROM est_certs WHERE ca_id = ?", [ca])?;
+    Ok(())
+}
+
+// ── the routes ──
+
+type S = State<Arc<Secrets>>;
+
+pub(crate) fn routes() -> Router<Arc<Secrets>> {
+    let mut r = Router::new();
+    for base in ["/v1/secrets/est/{ca}", "/.well-known/est/{ca}"] {
+        r = r
+            .route(&format!("{base}/cacerts"), get(cacerts))
+            .route(&format!("{base}/simpleenroll"), post(|State(s): S, Path(ca): Path<String>, req: Request| enroll(s, ca, Op::Enroll, req)))
+            .route(&format!("{base}/simplereenroll"), post(|State(s): S, Path(ca): Path<String>, req: Request| enroll(s, ca, Op::Reenroll, req)));
+    }
+    r
+}
+
+async fn cacerts(State(s): S, Path(ca): Path<String>) -> Response {
+    respond(tokio::task::spawn_blocking(move || s.est_cacerts(&ca)).await)
+}
+
+async fn enroll(s: Arc<Secrets>, ca: String, op: Op, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, BODY_MAX).await else {
+        return respond(Ok(Err(Refusal::new(413, format!("an EST request is {} KiB at most", BODY_MAX / 1024)))));
+    };
+    respond(
+        tokio::task::spawn_blocking(move || {
+            let ip = s.client_ip(&parts);
+            let auth = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+            s.est_enroll(&ca, op, auth, &bytes, ip)
+        })
+        .await,
+    )
+}
+
+fn respond(out: std::result::Result<Est<Vec<u8>>, tokio::task::JoinError>) -> Response {
+    let out = out.unwrap_or_else(|e| Err(Refusal::from(Error::Internal(e.to_string()))));
+    let mut r = match out {
+        Ok(der) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/pkcs7-mime; smime-type=certs-only"), (header::HeaderName::from_static("content-transfer-encoding"), "base64")],
+            format!("{}\r\n", base64_lines(&der)),
+        )
+            .into_response(),
+        Err(f) => {
+            let status = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut r = (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{}\n", f.message)).into_response();
+            if f.challenge {
+                r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"roll EST\", charset=\"UTF-8\""));
+            }
+            if let Some(v) = f.retry_after.and_then(|w| HeaderValue::from_str(&w.to_string()).ok()) {
+                r.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            r
+        }
+    };
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
