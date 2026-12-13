@@ -4,7 +4,8 @@
 //! `ROLL_SECRET_KEY_PREVIOUS` can go. roll apps, roll accounts and roll code each name their
 //! sealed [`Column`]s and run a [`Sweep`] over them.
 //!
-//! A pass goes over the columns in pages of [`PAGE`] rows by their keys. Each page is one write
+//! A pass goes over the columns in pages of [`PAGE`] rows by their keys (fewer where a column
+//! bounds its pages' bytes: [`Column::bytes`]). Each page is one write
 //! (the caller's: [`Sweep::page`] runs inside it): the cursor (a row of the product's `key`/`value`
 //! table per current key, `<prefix>:<key id>`) moves and each value is replaced only while it's
 //! still the one read (a value written meanwhile is the current key's already), so nodes take
@@ -78,12 +79,21 @@ pub struct Column<W> {
     pub inner: Option<&'static str>,
     /// Which of the product's keys seals it.
     pub which: W,
+    /// At most this many bytes of sealed values a page reads, past its first row (a column of big
+    /// values: 250 of them could be hundreds of MB), or none: [`PAGE`] rows whatever their size.
+    pub bytes: Option<i64>,
 }
 
 impl<W: Copy> Column<W> {
     /// The whole value of `col`, every row where it isn't null.
     pub const fn new(table: &'static str, keys: &'static [&'static str], col: &'static str, which: W, aad: fn(&[String]) -> String) -> Column<W> {
-        Column { table, keys, more: &[], col, only: "", aad, inner: None, which }
+        Column { table, keys, more: &[], col, only: "", aad, inner: None, which, bytes: None }
+    }
+
+    /// A page stops before the row that would take its sealed values past `bytes` (its first row
+    /// always fits).
+    pub const fn bytes(self, bytes: i64) -> Column<W> {
+        Column { bytes: Some(bytes), ..self }
     }
 
     /// Only the rows where `only` (SQL) holds.
@@ -218,7 +228,7 @@ impl<R: Resealer> Sweep<'_, R> {
         };
         // A table a product makes only once it's used (roll code's GitHub App's): nothing in it
         // is older than the current key.
-        let rows = if c.has_column(column.table, column.col)? { page(c, column, cur.after.as_deref())? } else { Vec::new() };
+        let (rows, full) = if c.has_column(column.table, column.col)? { page(c, column, cur.after.as_deref())? } else { (Vec::new(), false) };
         for row in &rows {
             let (k, sealed) = (&row[..row.len() - 1], &row[row.len() - 1]);
             match self.resealed_value(column, k, sealed) {
@@ -237,7 +247,7 @@ impl<R: Resealer> Sweep<'_, R> {
             }
         }
         match rows.last() {
-            Some(last) if rows.len() as i64 == PAGE => cur.after = Some(last[..column.keys.len()].to_vec()),
+            Some(last) if full => cur.after = Some(last[..column.keys.len()].to_vec()),
             _ => (cur.column, cur.after) = (cur.column + 1, None),
         }
         self.put(c, &at, &cur)?;
@@ -401,8 +411,9 @@ pub fn backdate_heartbeats(c: &code_sql::Conn<'_>, table: &str, prefix: &str, no
     Ok(())
 }
 
-/// A page of `column` after `after`: each row's keys, its other columns, then the sealed value.
-fn page<W>(c: &code_sql::Conn<'_>, column: &Column<W>, after: Option<&[String]>) -> code_sql::Result<Vec<Vec<String>>> {
+/// A page of `column` after `after`: each row's keys, its other columns, then the sealed value;
+/// and whether rows may follow it.
+fn page<W>(c: &code_sql::Conn<'_>, column: &Column<W>, after: Option<&[String]>) -> code_sql::Result<(Vec<Vec<String>>, bool)> {
     let keys = column.keys.join(", ");
     let cols: Vec<&str> = column.keys.iter().chain(column.more).copied().chain([column.col]).collect();
     let mut wh = vec![format!("{} IS NOT NULL", column.col)];
@@ -413,8 +424,21 @@ fn page<W>(c: &code_sql::Conn<'_>, column: &Column<W>, after: Option<&[String]>)
     if after.is_some() {
         wh.push(format!("({keys}) > ({marks})"));
     }
-    let sql = format!("SELECT {} FROM {} WHERE {} ORDER BY {keys} LIMIT {PAGE}", cols.join(", "), column.table, wh.join(" AND "));
-    let n = cols.len();
+    let (wh, n) = (wh.join(" AND "), cols.len());
     let args: Vec<&dyn code_sql::ToValue> = after.map(|a| a.iter().map(|v| v as &dyn code_sql::ToValue).collect()).unwrap_or_default();
-    c.query(&sql, &args[..], |r| (0..n).map(|i| r.get::<_, String>(i)).collect::<code_sql::Result<Vec<_>>>())
+    // A page's sizes first (small), then only the rows that fit: the same first rows, in one write.
+    let (limit, more) = match column.bytes {
+        None => (PAGE, None),
+        Some(budget) => {
+            let sql = format!("SELECT length({}) FROM {} WHERE {wh} ORDER BY {keys} LIMIT {PAGE}", column.col, column.table);
+            let sizes: Vec<i64> = c.query(&sql, &args[..], |r| r.get(0))?;
+            let mut held = 0;
+            let fit = sizes.iter().take_while(|s| { held += **s; held <= budget || held == **s }).count();
+            (fit as i64, Some(fit < sizes.len() || sizes.len() as i64 == PAGE))
+        }
+    };
+    let sql = format!("SELECT {} FROM {} WHERE {wh} ORDER BY {keys} LIMIT {limit}", cols.join(", "), column.table);
+    let rows = c.query(&sql, &args[..], |r| (0..n).map(|i| r.get::<_, String>(i)).collect::<code_sql::Result<Vec<_>>>())?;
+    let full = more.unwrap_or(rows.len() as i64 == PAGE);
+    Ok((rows, full))
 }
