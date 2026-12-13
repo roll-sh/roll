@@ -290,16 +290,10 @@ export const DISCONNECTED: LinearStatus = {
 /** What the OAuth callback said (`?linear=connected`, or `error` and a reason). */
 export type LinearReturn = { outcome: "connected" } | { outcome: "error"; reason: string };
 
-/**
- * The callback's answer on the page's URL, and the URL without it. The server appends its query
- * to `return_to`, which ends in the agents hash, so it can land after the `#`
- * (`#agents/settings/owner?linear=connected`) as well as before it.
- */
+/** The callback's answer and the page URL without its one-time query parameters. */
 export function linearReturn(href: string): { result: LinearReturn | null; clean: string } {
   const url = new URL(href, "http://x");
-  const [view, ...rest] = url.hash.slice(1).split(/[?&]/);
-  const inHash = new URLSearchParams(rest.join("&"));
-  const get = (k: string) => url.searchParams.get(k) ?? inHash.get(k);
+  const get = (k: string) => url.searchParams.get(k);
   const outcome = get("linear");
   const result: LinearReturn | null =
     outcome === "connected" ? { outcome } : outcome === "error" ? { outcome, reason: get("reason")?.trim() || "Linear didn't connect." } : null;
@@ -310,7 +304,5 @@ export function linearReturn(href: string): { result: LinearReturn | null; clean
       .filter((p) => p && !/^(linear|reason)(=|$)/.test(p))
       .join("&");
   const search = strip(url.search.slice(1));
-  const hashQuery = strip(rest.join("&"));
-  const hash = url.hash ? `#${view}${hashQuery ? `?${hashQuery}` : ""}` : "";
-  return { result, clean: `${url.pathname}${search ? `?${search}` : ""}${hash}` };
+  return { result, clean: `${url.pathname}${search ? `?${search}` : ""}` };
 }

@@ -4180,6 +4180,51 @@
           "services"
         ],
         "x-roll-action": "reveal"
+      },
+      "post": {
+        "description": "Answers `{ status, url, headers: { [name]: string } /* every header of the answer, at most 50, repeated ones joined by \", \" */, body: string /* text, at most 256 KiB */, truncated, took_ms }`: a request of the caller's own (a function's \"Send a request\", Cloud Run's Testing tab), sent as `GET …/fetch` reads a page: through the environment's own proxy in process, past its gates, with `User-Agent: roll-fetch/1.0` unless it names one. Only a path is taken, never a host or a URL: nothing is dialled, so it reaches the environment and nothing else. 400 for another method, a path that isn't one (`//host`, a URL), a header it may not set or a body with GET; 413 for a body over 1 MiB; 30 s at most (503 past it); on the environment's owner.",
+        "operationId": "postServicesIdEnvironmentsEnvFetch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ method?: \"GET\" | \"HEAD\" | \"POST\" | \"PUT\" | \"PATCH\" | \"DELETE\" | \"OPTIONS\" /* GET by default, any case */, path?: string /* on the environment, with its query; / by default */, headers?: { [name: string]: string } /* at most 50, each value ≤ 8 KiB; never Host, Content-Length, a connection header or x-roll-* */, body?: string /* text, at most 1 MiB; none with GET or HEAD */ }`"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ status, url, headers: { [name]: string } /* every header of the answer, at most 50, repeated ones joined by \", \" */, body: string /* text, at most 256 KiB */, truncated, took_ms }`: a request of the caller's own (a function's \"Send a request\", Cloud Run's Testing tab), sent as `GET …/fetch` reads a page: through the environment's own proxy in process, past its gates, with `User-Agent: roll-fetch/1.0` unless it names one. Only a path is taken, never a host or a URL: nothing is dialled, so it reaches the environment and nothing else. 400 for another method, a path that isn't one (`//host`, a URL), a header it may not set or a body with GET; 413 for a body over 1 MiB; 30 s at most (503 past it); on the environment's owner"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Fetch environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "reveal (its answer is read past the gates, and it can change what the app holds, as a visitor past them could)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/files": {
@@ -4401,7 +4446,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/function": {
       "get": {
-        "description": "Answers `{files: {path, text}[], deployment: string | null}`: a function's files as the environment's newest upload has them (one still building, else the newest that built; none before its first), for the dashboard's editor, which saves by uploading them to `…/deploys`; 400 for a service that isn't a function.",
+        "description": "Answers `{files: {path, text}[], deployment: string | null}`: a function's files as the environment's newest upload has them (one still building, else the newest that built; none before its first), for the dashboard's editor, which saves by uploading them to `…/deploys`; no files either when that upload isn't a function's (a service turned into one keeps its older folder uploads; told by its size before it's read); 400 for a service that isn't a function.",
         "operationId": "getServicesIdEnvironmentsEnvFunction",
         "parameters": [
           {
@@ -4423,7 +4468,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`{files: {path, text}[], deployment: string | null}`: a function's files as the environment's newest upload has them (one still building, else the newest that built; none before its first), for the dashboard's editor, which saves by uploading them to `…/deploys`; 400 for a service that isn't a function"
+            "description": "`{files: {path, text}[], deployment: string | null}`: a function's files as the environment's newest upload has them (one still building, else the newest that built; none before its first), for the dashboard's editor, which saves by uploading them to `…/deploys`; no files either when that upload isn't a function's (a service turned into one keeps its older folder uploads; told by its size before it's read); 400 for a service that isn't a function"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

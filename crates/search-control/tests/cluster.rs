@@ -1236,3 +1236,36 @@ async fn a_resume_whose_owner_drains_mid_settle_follows_on_the_next_owner() {
     .await
     .expect("the follower follows on the next owner, caught up");
 }
+
+/// After a key rotation, a node reseals only the sleeping clusters placed on it: another node's
+/// pass leaves a cluster asleep and pending, the node it's placed on wakes it, reseals it and puts
+/// it back to sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reseal_wakes_only_the_clusters_placed_on_the_node() {
+    fn rotated(c: &mut SearchConfig) {
+        let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+        c.sealer = search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(&format!("{SECRET}-new")), Some(z(SECRET)), None).unwrap());
+    }
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("fleet-reseal");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let a = node_with("a", &leases, &objects, &catalog, rotated).await;
+    let b = node_with("b", &leases, &objects, &catalog, rotated).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while a.cluster.nodes().len() != 2 || b.cluster.nodes().len() != 2 {
+        assert!(tokio::time::Instant::now() < deadline, "the nodes never saw each other");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "shop"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let placed_on = a.cluster.preferred(&search_control::cluster::key("shop")).unwrap().id;
+    let (placed, other) = if placed_on == a.cluster.node_id() { (&a, &b) } else { (&b, &a) };
+    let pending = || a.control.resealed().unwrap()["clusters"]["pending"].clone();
+    assert_eq!(pending(), 1);
+    other.control.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert!(a.control.node.loaded().is_empty() && b.control.node.loaded().is_empty(), "not woken by a node it isn't placed on");
+    assert_eq!(pending(), 1);
+    placed.control.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert_eq!(pending(), 0);
+    assert!(placed.control.node.loaded().is_empty(), "asleep again");
+}

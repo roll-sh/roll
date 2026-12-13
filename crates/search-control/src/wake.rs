@@ -251,6 +251,9 @@ impl LifecycleHooks for ControlHooks {
             // Loaded, its scheduler runs its jobs.
             c.note_wake_at(&cluster.name, None).await;
             c.pause_stream_wakes(&cluster.name).await;
+            // After a deployment-key rotation, what the cluster keeps sealed moves onto the new
+            // key here, on the node holding its lease (`crate::reseal`).
+            c.reseal_loaded(cluster).await;
             // A load with `branch_of` marked what the branch inherited (or failed): no later one
             // marks again. Should this fail, the next load finds the marker and leaves it.
             if cluster.config.branch_of.is_some()

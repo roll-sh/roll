@@ -414,7 +414,7 @@ fn invalid(m: impl Into<String>) -> ControlError {
     ControlError::Invalid(m.into())
 }
 
-fn sealed_kind(rule: &str, i: usize) -> String {
+pub(crate) fn sealed_kind(rule: &str, i: usize) -> String {
     format!("search alert webhook secret {rule} {i}")
 }
 

@@ -104,6 +104,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
         // Needs you (and anything else the teammate panel shows) opens beside the page.
         const panel = "href" in j ? panelViewOf(j.href) : null;
         if (panel) openTeammate(panel);
+        else if ("href" in j && j.href === "/dashboard/agents") showAgents({ kind: "canvas" });
         else if ("href" in j) void navigate({ href: j.href });
         else act[j.action]();
       }}

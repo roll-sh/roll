@@ -174,7 +174,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/visit"), post(visit))
         .route(&format!("{env}/visitors"), get(visitors))
         .route(&format!("{env}/visitors/{{visitor}}"), axum::routing::delete(sign_out_visitor))
-        .route(&format!("{env}/fetch"), get(fetch_page))
+        .route(&format!("{env}/fetch"), get(fetch_page).post(send_request))
         .route(&format!("{env}/vitals"), get(vitals))
         .route(&format!("{env}/csp-reports"), get(csp_reports))
         .route(&format!("{env}/app-metrics"), get(app_metrics))
@@ -2382,6 +2382,13 @@ struct FetchQuery {
 /// deployed): `{status, url, headers, body, truncated}`.
 async fn fetch_page(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FetchQuery>) -> R {
     ok(apps.fetch_page(&id, &env, q.path.as_deref().unwrap_or("/"), q.head.unwrap_or(false), q.deployment.as_deref()).await?)
+}
+
+/// A request of the caller's own to the environment (a function's "Send a request"), sent as
+/// `GET …/fetch` reads a page: `{status, url, headers, body, truncated, took_ms}`.
+async fn send_request(State(apps): S, Path((id, env)): Path<(String, String)>, b: Bytes) -> R {
+    let ask: crate::visit::SendAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    ok(apps.send_request(&id, &env, ask).await?)
 }
 
 /// What its last week says about its settings (`advice.rs`).

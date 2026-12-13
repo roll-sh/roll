@@ -1,19 +1,20 @@
 import { HorizonMark, useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { Archive, ArrowLeft, ChevronDown, ChevronUp, MoreHorizontal, PanelRightClose, Pin, PinOff, Plus, RotateCw, Search, Server, Settings, Share2, X, Zap } from "lucide-react";
-import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ShellMenu } from "../shell-context";
 import { Link } from "@/components/link";
 import { isBusy, reachable, type Thread } from "@/lib/agents-api";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { setActiveClient, type AgentsClient } from "@/lib/agents-client";
-import { absorbChildren, collapseUnused, deriveGraph, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
+import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
 import { emptyData, runsOf, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import type { Direction, Size } from "@/lib/agents-layout";
 import { closePalette, noteThreadOpen, openPalette, togglePalette } from "@/lib/agents-palette";
 import { useKeyboard } from "@/lib/keyboard-inset";
 import { lastInputWasKeyboard } from "@/lib/input-modality";
 import type { AgentsServices } from "@/lib/agents-services";
-import { hashFor, isNewAgentKey, newAgentHint, setAgentsView, threadOfView, useAgentsSurface, viewFromHash, writeAgentsUrl, type AgentsView, type AutomationsView } from "@/lib/agents-surface";
+import { hideAgents, isNewAgentKey, newAgentHint, setAgentsView, threadOfView, useAgentsSurface, type AgentsView, type AutomationsView } from "@/lib/agents-surface";
 import { isBuilder } from "@/lib/automations-nav";
 import { ALL, applyDisplay, applyView, deleteView, directionOf, focusOn, isPinned, keepProject, loadFocused, pinKey, setFocused as setFocusedIn, pinnedConversations, pinOf, projectOf, viewStorageKey, withDirection, type Pin as PinRec } from "@/lib/agents-views";
 import { desktop, onDesktopDeepLink, useDesktop } from "@/lib/desktop";
@@ -103,77 +104,48 @@ export function usePhone(): boolean {
   );
 }
 
-/**
- * `/dashboard/agents`: the agents surface filling the window. The desktop app's Agents window
- * shows this page; in a browser the header's popup is the usual way in.
- */
+/** The dashboard page and the desktop app's dedicated Agents window. */
 export function AgentsPage({
   demo = false,
   owner,
   focus,
-  fresh = false,
   integrations,
+  standalone = false,
 }: {
   demo?: boolean;
   owner?: string;
   focus?: string;
-  fresh?: boolean;
-  /** Back from installing Slack or Discord (`?settings=integrations&…`): the settings, on the integrations. */
   integrations?: IntegrationsLink | null;
+  standalone?: boolean;
 }) {
   const { client, services, error, need, admin, retry } = useAgentsConnection({ owner, demo });
-  // The link it opened with, read once: the URL below follows the view, so by a second run of the
-  // effect (React's strict mode runs it twice) it already says the canvas, and a link to the
-  // automations sheet fell back to it.
-  const [linked] = useState(() => (typeof window === "undefined" ? null : viewFromHash(window.location.hash)));
-  // Where the window opens (`?new`, `?focus=t:thr_…`, `?settings=integrations`, or a `#agents/…`
-  // link as the popup takes them), before the first paint.
   useLayoutEffect(() => {
-    if (integrations) {
-      openIntegrations(integrations);
-      // Shown once: a reload or a shared URL doesn't say it again.
-      const url = new URL(window.location.href);
-      for (const k of LINK_PARAMS) url.searchParams.delete(k);
-      window.history.replaceState(window.history.state, "", url);
-    } else if (fresh) setAgentsView({ kind: "new" });
-    else if (focus?.startsWith("t:")) setAgentsView({ kind: "thread", thread: focus.slice(2) });
-    else if (linked) setAgentsView(linked);
-    // Only where it opens; later views are the user's.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  // A `#agents/…` link followed on this page (a notice's, a pasted one).
-  useEffect(() => {
-    const onHash = () => {
-      const v = viewFromHash(window.location.hash);
-      if (v) setAgentsView(v);
-    };
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
-  // The URL says what's open, as the popup's does: a reload or a copied link comes back to it
-  // (after Create, an automation's own page, not `…/new`).
-  // A panel (a conversation, settings, the launcher) is a history entry over the canvas: Back closes it.
-  const { view: shownView } = useAgentsSurface();
-  const depth = shownView.kind === "canvas" ? 0 : 1;
-  const wasDepth = useRef(0);
-  useEffect(() => {
-    const was = wasDepth.current;
-    wasDepth.current = depth;
-    const { hash, pathname, search } = window.location;
-    const want = hashFor(shownView);
-    const shown = viewFromHash(hash);
-    if (shown !== null && hashFor(shown) === want) return;
-    writeAgentsUrl(pathname + search + want, depth, was);
-  }, [shownView, depth]);
-  const mac = typeof window !== "undefined" && desktop()?.window === "agents" && desktop()?.platform === "darwin";
+    if (!integrations) return;
+    openIntegrations(integrations);
+    const url = new URL(window.location.href);
+    for (const k of LINK_PARAMS) url.searchParams.delete(k);
+    window.history.replaceState(window.history.state, "", url);
+  }, [integrations]);
+  const menu = useContext(ShellMenu);
+  const mac = standalone && desktop()?.platform === "darwin";
   return (
-    <div className="h-dvh bg-bg text-fg" data-agents data-desktop={mac ? "agents-mac" : undefined}>
+    <div className={`relative isolate ${standalone ? "h-dvh" : "h-full"} bg-bg text-fg`} data-agents data-desktop={mac ? "agents-mac" : undefined}>
       {client && services ? (
-        <AgentsSurface client={client} services={services} demo={demo} admin={admin} chrome="window" focus={focus && !focus.startsWith("t:") ? focus : undefined} />
+        <AgentsSurface client={client} services={services} demo={demo} admin={admin} chrome={standalone ? "window" : "dashboard"} onClose={standalone ? undefined : hideAgents} focus={focus} />
       ) : (
-        <CenterNote shimmer={!error} action={need === "owner" ? <NoOwner /> : retry ? <Trouble onRetry={retry} /> : error ? <SignIn /> : undefined}>
-          {error ?? "Connecting…"}
-        </CenterNote>
+        <>
+          {!standalone && (
+            <div className="absolute inset-x-2 top-2 z-10 flex items-center">
+              {menu}
+              <span className="ml-auto">
+                <IconButton label="Close" onClick={hideAgents}><X className="size-4" /></IconButton>
+              </span>
+            </div>
+          )}
+          <CenterNote shimmer={!error} action={need === "owner" ? <NoOwner /> : retry ? <Trouble onRetry={retry} /> : error ? <SignIn /> : undefined}>
+            {error ?? "Connecting…"}
+          </CenterNote>
+        </>
       )}
     </div>
   );
@@ -216,8 +188,7 @@ function FirstLoad({ client, error, status, failed }: { client: AgentsClient; er
 
 /**
  * The agents: the canvas of everything, one conversation, or a new agent's composer, as the store
- * says (`lib/agents-surface.ts`). The popup and the full window both show this; `onClose` is the
- * popup's (Escape on the canvas calls it).
+ * says (`lib/agents-surface.ts`). Escape on the canvas returns to the previous dashboard page.
  */
 export function AgentsSurface({
   client,
@@ -231,7 +202,7 @@ export function AgentsSurface({
   client: AgentsClient;
   services: AgentsServices;
   demo: boolean;
-  chrome: "popup" | "window";
+  chrome: "dashboard" | "window";
   onClose?: () => void;
   /** A canvas node to show first (`m:…`, `x:…`). */
   focus?: string;
@@ -245,6 +216,7 @@ export function AgentsSurface({
   }, [client]);
   const snap = useAgentsSnapshot(client)!;
   const data = snap.data;
+  const menu = useContext(ShellMenu);
   const phone = usePhone();
   const sandboxes = useSandboxes(services, client.owner, data);
   const admin = signedInAsAdmin && !demo;
@@ -337,7 +309,7 @@ export function AgentsSurface({
   useEffect(() => {
     const on = (e: FocusEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t && root.current?.contains(t) && !t.closest("[data-panel], [role=dialog]:not([data-surface])")) lastCanvasFocus.current = t;
+      if (t && root.current?.contains(t) && !t.closest("[data-panel], [role=dialog]")) lastCanvasFocus.current = t;
     };
     document.addEventListener("focusin", on);
     return () => document.removeEventListener("focusin", on);
@@ -389,6 +361,7 @@ export function AgentsSurface({
         ? onDesktopDeepLink((link) => {
             if (link.kind === "agents") setAgentsView({ kind: "canvas" });
             else if (link.kind === "new") startNew();
+            else if (link.kind === "settings") setAgentsView({ kind: "settings", target: "owner" });
           })
         : undefined,
     [chrome, startNew],
@@ -447,7 +420,7 @@ export function AgentsSurface({
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat || e.key !== "n") return;
       const el = e.target as HTMLElement | null;
-      if (el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.closest(".xterm, [role=dialog]:not([data-surface]), [role=menu], [role=listbox]"))) return;
+      if (el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.closest(".xterm, [role=dialog], [role=menu], [role=listbox]"))) return;
       e.preventDefault();
       nextNeedsMe();
     };
@@ -498,16 +471,16 @@ export function AgentsSurface({
     [client, startNew, openThread],
   );
 
-  // Escape: back to the canvas, and from the canvas out of the popup. Not while typing, except in
+  // Escape: back to the canvas, and from the canvas back to the previous page. Not while typing, except in
   // an empty composer (it has focus in a conversation, so Escape would never leave otherwise). A
-  // popup opened straight into a conversation (a change page's link) goes back to that page.
+  // page opened straight into a conversation (a change page's link) goes back to that page.
   const enteredAt = useRef(onClose && shown.kind === "thread" ? shown.thread : null);
   if (enteredAt.current && !(shown.kind === "thread" && shown.thread === enteredAt.current)) enteredAt.current = null;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const el = e.target as HTMLElement | null;
-      if (el?.closest(".xterm, [role=dialog]:not([data-surface]), [role=listbox], [role=menu]")) return;
+      if (el?.closest(".xterm, [role=dialog], [role=listbox], [role=menu]")) return;
       // The innermost thing open in a conversation first (a diff, a confirm, a form), even from a field.
       if (closeTopLayer()) {
         e.preventDefault();
@@ -528,7 +501,7 @@ export function AgentsSurface({
   }, [shown, close, onClose]);
 
   // ⌘K: the command palette, while the agents are showing (T3's `commandPalette.toggle`). It
-  // comes first, so the dashboard's own ⌘K ("Ask roll") stays for the page behind. A terminal
+  // comes first, so the dashboard's own ⌘K ("Ask roll") stays for other pages. A terminal
   // keeps Ctrl+K (kill to the end of the line).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -570,7 +543,7 @@ export function AgentsSurface({
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat || e.key.toLowerCase() !== "a") return;
       const el = e.target as HTMLElement | null;
-      if (el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.closest(".xterm, [role=dialog]:not([data-surface]), [role=menu], [role=listbox]"))) return;
+      if (el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.closest(".xterm, [role=dialog], [role=menu], [role=listbox]"))) return;
       e.preventDefault();
       openAutomations();
     };
@@ -633,11 +606,12 @@ export function AgentsSurface({
   return (
     <AgentsLayer><AgentsContext.Provider value={ctx}>
       <div ref={attachRoot} className="relative flex h-full min-h-0 flex-col bg-bg text-fg">
-        {/* The full window drives the logo itself (in the popup, the header already does). */}
+        {/* The full window drives the logo itself (in the dashboard, the shell already does). */}
         {chrome === "window" && <MarkDriver client={client} />}
         <div className="flex min-h-0 flex-1 flex-col">
           <header className="chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region>
             <span className="flex shrink-0 items-center gap-2.5">
+              {menu}
               <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />
               {chrome === "window" ? <WindowHome /> : <HeaderMark />}
               <h2 className="text-[14px] font-[590] tracking-[-0.02em]">Agents</h2>
@@ -883,7 +857,7 @@ function LaunchError({ text }: { text: string }) {
   );
 }
 
-/** The popup's logo: the Horizon mark, following the shared state. */
+/** The dashboard surface's logo: the Horizon mark, following the shared state. */
 function HeaderMark() {
   const state = useMarkStateValue();
   return (
@@ -1125,7 +1099,7 @@ function CanvasViewBody({
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "a") return;
       const el = e.target as HTMLElement | null;
-      if (el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.closest(".xterm, [data-panel], [role=dialog]:not([data-surface]), [role=menu], [role=listbox]"))) return;
+      if (el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.closest(".xterm, [data-panel], [role=dialog], [role=menu], [role=listbox]"))) return;
       e.preventDefault();
       selection.toggleAll(rowsOf(data, { now: Date.now(), showArchived, filter, focused }).map((r) => r.id));
     };
@@ -1142,9 +1116,14 @@ function CanvasViewBody({
   const hidden = useSignInTerminals();
   const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden }), [graphData, showArchived, expanded, docked, hidden]);
   const display = view.display;
+  // An explicit reveal (a deep link, ⌘K) can show a project hidden by Display
+  // without changing the saved view or putting the canvas into single-project mode.
+  const [revealedProject, revealProject] = useState<string | null>(null);
+  useEffect(() => revealProject(null), [view.id, display.hide?.includes("emptyProjects")]);
   const viewed = useMemo(() => {
     const g = applyView(whole, data, { filter, pins: view.pins }, Date.now());
     return applyDisplay(g, display, {
+      keepProject: (id) => id === focused || id === revealedProject || !!filter.projects?.includes(id) || !!data.projects.get(id)?.value.clone_status,
       // Idle: nothing going on and nothing unseen (a finished run you haven't opened stays).
       idle: (id) => {
         const t = data.threads.get(id)?.value;
@@ -1155,7 +1134,7 @@ function CanvasViewBody({
       },
       name: (k) => data.projects.get(k.slice(2))?.value.name ?? k,
     });
-  }, [whole, data, filter, view.pins, display]);
+  }, [whole, data, filter, view.pins, display, focused, revealedProject]);
   const narrowed = useMemo(() => (focused ? focusOn(viewed, `p:${focused}`) : viewed), [viewed, focused]);
   // The canvas at scale (docs/code/agents.md, "Canvas"): the overview shows each project's work
   // that matters now and folds its quiet threads into one card; drilled into a project (its space,
@@ -1225,17 +1204,10 @@ function CanvasViewBody({
     if (t.change && changeTone(t.change.status) === "bad") return true;
     return !!latestInside.current.get(key)?.some((r) => r.status !== "done" && r.status !== "idle");
   }, []);
-  // Projects with nothing on the canvas fold into their machine's "3 more projects", unless pinned
-  // onto the view, focused, or named by its filter.
-  const collapsed = useMemo(() => {
-    if (display.projects === "all") return { graph: folded, unused: new Map<string, readonly string[]>() };
-    const keep = new Set([...(display.keep ?? []), ...(filter.projects ?? []), ...(focused ? [focused] : [])]);
-    return collapseUnused(folded, (p) => keep.has(p) || !!data.projects.get(p)?.value.clone_status);
-  }, [folded, display.projects, display.keep, filter.projects, focused, data.projects]);
   // Kept while its shape is (`sameGraph`): the canvas renders again only when that changes.
   const shaped = useRef<Graph | null>(null);
   // Forks and subagents show on their thread's card, not as cards of their own.
-  const absorbed = useMemo(() => absorbChildren(collapsed.graph), [collapsed.graph]);
+  const absorbed = useMemo(() => absorbChildren(folded), [folded]);
   // Where machines reach models: cards in a column of their own, lines from the machines that use
   // them (`components/agents/access.tsx`). Not inside one project's space.
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
@@ -1250,11 +1222,10 @@ function CanvasViewBody({
   const { setDisplay } = views;
   const projects: CanvasProjects = useMemo(
     () => ({
-      unused: collapsed.unused,
       kept: (p) => !!display.keep?.includes(p),
       keep: readOnly ? undefined : (p, on) => setDisplay(keepProject(display, p, on)),
     }),
-    [collapsed.unused, display, readOnly, setDisplay],
+    [display, readOnly, setDisplay],
   );
   // F on a card focuses its project (again: everything); Escape lets go first.
   useEffect(() => {
@@ -1263,7 +1234,7 @@ function CanvasViewBody({
       if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
       const el = e.target as HTMLElement | null;
       // Only on the canvas: the side panel, fields and popups keep their keys.
-      if (el?.closest?.("input, textarea, [contenteditable], .xterm, [data-panel], [role=dialog]:not([data-surface]), [role=menu], [role=listbox]")) return;
+      if (el?.closest?.("input, textarea, [contenteditable], .xterm, [data-panel], [role=dialog], [role=menu], [role=listbox]")) return;
       if (e.key === "Escape" && focused) {
         e.preventDefault();
         e.stopPropagation();
@@ -1279,7 +1250,7 @@ function CanvasViewBody({
       // Keep the card focused once the canvas has redrawn.
       if (key) setTimeout(() => (document.querySelector<HTMLElement>(`[data-card][data-key="${CSS.escape(key)}"] [data-drag][tabindex='0']`) ?? document.querySelector<HTMLElement>(`[data-card][data-key="${CSS.escape(key)}"]`))?.focus({ preventScroll: true }), 0);
     };
-    // Capture: before Escape closes the popup.
+    // Capture: before Escape leaves the page.
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [visible, focused, viewed, onFocus]);
@@ -1316,11 +1287,9 @@ function CanvasViewBody({
     const k = pendingFocus.current;
     if (!k || !visible) return;
     if (!graph.nodes.has(k)) {
-      // A project without a card: its machine, which lists it.
-      const p = k.startsWith("p:") ? data.projects.get(k.slice(2)) : undefined;
-      if (p && collapsed.unused.get(p.machine)?.includes(p.value.id)) {
-        pendingFocus.current = null;
-        for (const ms of [60, 420]) setTimeout(() => canvasRef.current?.focus(`m:${p.machine}`), ms);
+      // A project hidden by Display still opens when asked for explicitly.
+      if (k.startsWith("p:") && display.hide?.includes("emptyProjects") && whole.nodes.has(k) && revealedProject !== k.slice(2)) {
+        revealProject(k.slice(2));
         return;
       }
       // A quiet thread folded into its project's card: it keeps a card of its own while asked for.
@@ -1383,7 +1352,7 @@ function CanvasViewBody({
             storageKey={viewStorageKey(owner, view.id)}
             order={view.order}
             onOrder={views.setOrder}
-            fitKey={`${JSON.stringify(filter)}|${focused ?? ""}|${display.group ?? ""}|${display.hide?.join() ?? ""}|${display.density ?? ""}|${display.projects ?? ""}`}
+            fitKey={`${JSON.stringify(filter)}|${focused ?? ""}|${display.group ?? ""}|${display.hide?.join() ?? ""}|${display.density ?? ""}`}
             direction={direction}
             onDirection={onDirection}
             density={display.density}

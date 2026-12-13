@@ -471,7 +471,7 @@ export const TEMPLATES: AutomationTemplate[] = [
     steps: ["notify"],
     build: () =>
       spec("Failures", "A notice for every failed thread.", { type: "agent", events: ["thread.failed"] }, [
-        step("tell", "notify", { title: "{{ event.data.thread.title }} failed", body: "{{ event.data.run.error | truncate:200 }}", level: "error", link: "#agents/{{ event.data.thread.id }}" }),
+        step("tell", "notify", { title: "{{ event.data.thread.title }} failed", body: "{{ event.data.run.error | truncate:200 }}", level: "error", link: "/dashboard/agents/{{ event.data.thread.id }}" }),
       ]),
   },
   ...CHATOPS_TEMPLATES,

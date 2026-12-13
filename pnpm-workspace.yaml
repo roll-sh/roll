@@ -8,3 +8,28 @@ allowBuilds:
   sharp: false
   unrs-resolver: false
   workerd: true
+
+# Reuse installed dependency trees between checkouts.
+enableGlobalVirtualStore: true
+
+# Outside the checkout, declarations can't rely on @types hoisted to a
+# common ancestor. Declare the type dependencies they need.
+packageExtensions:
+  'framer-motion':
+    dependencies:
+      '@types/react': ^19
+  '@floating-ui/react-dom':
+    dependencies:
+      '@types/react': ^19
+  '@tanstack/react-router':
+    dependencies:
+      '@types/react': ^19
+  '@tanstack/react-start-client':
+    dependencies:
+      '@types/react': ^19
+  '@tanstack/react-start-server':
+    dependencies:
+      '@types/react': ^19
+  '@testing-library/jest-dom':
+    dependencies:
+      '@types/aria-query': ^5

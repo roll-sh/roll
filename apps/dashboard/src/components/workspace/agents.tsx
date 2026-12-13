@@ -8,8 +8,7 @@ import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
 
 /**
  * The agents where the work is (docs/code/agents.md): the live ones as rows in the sidebar, a
- * project's own agents on its canvas. A row opens its conversation over the page; nothing
- * navigates away.
+ * project's own agents on its canvas. A row opens its conversation on the agents page.
  * A project's agents are the threads in agent projects whose repository the project holds.
  */
 export function useAgents(): AgentsData | null {
@@ -92,7 +91,7 @@ export function liveThreads(data: AgentsData): Thread[] {
 
 /**
  * The sidebar's live agents, under the projects: what's working, waiting or failed right now, each
- * row opening its conversation over the page. Nothing while nothing is live: the nav's Agents row
+ * row opening its conversation. Nothing while nothing is live: the nav's Agents row
  * is the way in.
  */
 export function SidebarAgents() {

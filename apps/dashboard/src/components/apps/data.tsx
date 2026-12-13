@@ -32,7 +32,8 @@ export function cell(v: unknown): string | null {
 /**
  * A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): its tables
  * or collections, each opening on its first rows, and a box for one read of your own. RabbitMQ
- * lists its queues. Every read runs in the live instance (docs/apps/README.md, "Data tab").
+ * lists its queues. Every read runs in the live instance, woken for it as a shell's is, and says so
+ * (docs/apps/README.md, "Data tab").
  */
 export function DataTab({ service, env, template }: { service: string; env: string; template: ServiceTemplate }) {
   const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
@@ -127,7 +128,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
 
   if (template === "rabbitmq")
     return (
-      <Panel title="Queues" aside={<span className="text-[12px] text-muted">RabbitMQ holds messages, not rows</span>}>
+      <Panel title="Queues" aside={<span className="text-[12px] text-muted">RabbitMQ holds messages, not rows; reading them wakes it</span>}>
         {!tables ? (
           <div className="px-5 py-4"><SkeletonLines rows={3} /></div>
         ) : tables.list.length === 0 ? (
@@ -149,7 +150,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
     <div className="grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
       <Panel title={what}>
         {!tables ? (
-          <p className="px-5 py-4 text-[13px] text-muted">Reading its {what.toLowerCase()}…</p>
+          <p className="px-5 py-4 text-[13px] text-muted">Reading its {what.toLowerCase()}, waking it if it&apos;s asleep…</p>
         ) : tables.list.length === 0 ? (
           <p className="px-5 py-4 text-[13px] text-muted">None yet.</p>
         ) : (
@@ -244,7 +245,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
             aria-label="Query"
           />
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance; at most {MOST} rows.</span>
+            <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it&apos;s asleep, as opening this tab wakes it); at most {MOST} rows.</span>
             {naming ? (
               <>
                 <input

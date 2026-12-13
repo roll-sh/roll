@@ -441,6 +441,14 @@ pub fn rebound_watch(cluster: &Cluster, w: &Map, sealer: &crate::seal::Sealer, i
     m
 }
 
+/// A stored watch with each of its requests' secrets as `f` leaves it ([`http::reseal`]).
+pub fn resealed_watch(cluster: &Cluster, w: &Map, f: &dyn Fn(&str, &mut String)) -> Map {
+    match map_requests(&Value::Obj(w.clone()), &|r| http::reseal(cluster, r, f)) {
+        Value::Obj(m) => m,
+        _ => w.clone(),
+    }
+}
+
 /// A stored watch without its secrets ([`http::inherited`]): a branch's copy of its parent's.
 pub fn inherited_watch(w: &Value) -> Value {
     map_requests(w, &http::inherited)

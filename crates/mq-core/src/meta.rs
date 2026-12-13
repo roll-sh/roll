@@ -76,6 +76,12 @@ pub trait MetaStore: Send + Sync {
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>>;
     /// Changes after `version` (deletes included), oldest first, and the latest version.
     async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<Change>, i64)>;
+    /// Bumped when another node may have written a change, for a store that can say so (Postgres:
+    /// `LISTEN`). A follower then reads [`MetaStore::changes_since`] on a bump instead of on a short
+    /// timer. `None`: poll.
+    fn changed(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
     fn describe(&self) -> String;
 }
 

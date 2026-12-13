@@ -54,7 +54,7 @@ pub(super) fn secret_names(ty: &str) -> &'static [&'static str] {
 }
 
 /// What sealed credentials of a type are bound to.
-pub(super) fn secret_kind(ty: &str) -> &'static str {
+pub(crate) fn secret_kind(ty: &str) -> &'static str {
     match ty {
         "gcs" => "gcs repository credential",
         "azure" => "azure repository credential",

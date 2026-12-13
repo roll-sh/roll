@@ -189,7 +189,7 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
         if n == 0 {
             // Cross a storage window even after compression.
             let mut large = vec![0; 9 << 20];
-            getrandom::fill(&mut large).unwrap();
+            roll_crypto::random(&mut large);
             writeln!(input, "M 100644 inline large\ndata {}", large.len()).unwrap();
             input.write_all(&large).unwrap();
             writeln!(input).unwrap();

@@ -355,7 +355,7 @@ fn shown(url: &str) -> String {
 
 /// What a target's headers are sealed for: its cluster and name (the default target's as an
 /// export's were before targets, so those set then still open).
-fn sealed_kind(cluster_id: &str, target: &str) -> String {
+pub(crate) fn sealed_kind(cluster_id: &str, target: &str) -> String {
     if target == DEFAULT_TARGET { format!("search export headers {cluster_id}") } else { format!("search export headers {cluster_id} {target}") }
 }
 

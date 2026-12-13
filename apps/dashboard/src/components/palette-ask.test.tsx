@@ -1,3 +1,5 @@
+import { createMemoryHistory } from "@tanstack/react-router";
+import { bindAgentsHistory } from "@/lib/agents-surface";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,6 +36,8 @@ beforeEach(() => {
 /** What matches no place is said so, and Enter sends it to the agents as a goal (Home's prompt):
  *  never a scripted answer (the palette's "Ask roll" had answered from the landing page's demo). */
 it("says no place matches and sends the line to the agents", async () => {
+  const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
+  bindAgentsHistory(history);
   const onClose = vi.fn();
   show(onClose);
   const box = screen.getByRole("combobox", { name: "Go to or ask" });
@@ -41,6 +45,7 @@ it("says no place matches and sends the line to the agents", async () => {
   expect(await screen.findByText(/No place matches/)).toBeInTheDocument();
   expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("Ask the agents")]);
   await userEvent.keyboard("{Enter}");
+  expect(history.location.href).toBe("/dashboard/agents");
   expect(compose).toHaveBeenCalledWith("ada", "why is checkout slow");
   expect(onClose).toHaveBeenCalled();
   expect(screen.queryByText(/on track for/)).toBeNull();

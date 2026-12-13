@@ -1,5 +1,5 @@
 /**
- * One automation's builder, a level of the automations sheet (`#agents/automations/<id>/edit`):
+ * One automation's builder, a level of the automations sheet (`/dashboard/agents/automations/<id>/edit`):
  * its name, switch and Run in the header, then Build (the builder, with Test) and Settings
  * (concurrency, limits, who it runs as, defaults, secrets). A new one (`…/new`, maybe from a
  * template) is the same page with Create, and opens its overview once created. Edits are a draft
@@ -10,7 +10,7 @@ import { Copy, FlaskConical, Link2, MoreHorizontal, Play, Plus, Trash2, X } from
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Automation, AutomationSpec, Concurrency, RunNow, TestEvent, TestResult } from "@/lib/automations-api";
 import { TEMPLATES } from "@/lib/automation-templates";
-import { setAgentsView, type AutomationsView } from "@/lib/agents-surface";
+import { agentsHref, setAgentsView, type AutomationsView } from "@/lib/agents-surface";
 import { blankSpec, sameSpec, sampleEvent, specOf, triggerInfo, triggerSource, triggerSummary, validate, type Problems, type Schema } from "@/lib/automations-ui";
 import { ApiError } from "@/lib/code-api";
 import { LookupPicker } from "../lookup-picker";
@@ -228,7 +228,7 @@ export function AutomationPanel({ view }: { view: AutomationsView & { open: stri
                     setAgentsView({ kind: "automations", list: view.list, open: saved.automation.id });
                   },
                 },
-                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyPlain(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${automation.id}`).catch(() => {}) },
+                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyPlain(`${window.location.origin}${agentsHref({ kind: "automations", open: automation.id })}`).catch(() => {}) },
                 {
                   label: "Delete",
                   icon: <Trash2 />,

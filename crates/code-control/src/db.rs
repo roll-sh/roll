@@ -1168,9 +1168,13 @@ impl Db {
 
     pub fn delete_repo(&self, id: &str) -> Result<()> {
         self.write(|c| {
-            // People's mutes of its pull requests and issues, while those still name them.
+            // People's mutes of its pull requests and issues and subscriptions to them, while those still name them.
             c.execute(
                 "DELETE FROM inbox_mutes WHERE subject_id IN (SELECT id FROM changes WHERE repo_id = ?) OR subject_id IN (SELECT id FROM work_items WHERE repo_id = ?)",
+                [id, id],
+            )?;
+            c.execute(
+                "DELETE FROM inbox_follows WHERE subject_id IN (SELECT id FROM changes WHERE repo_id = ?) OR subject_id IN (SELECT id FROM work_items WHERE repo_id = ?)",
                 [id, id],
             )?;
             // Its releases and their files' rows (the files' objects go after, `Code::delete_repo`).
