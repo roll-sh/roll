@@ -13,6 +13,9 @@ import { ago } from "@/lib/time";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** A release file's largest (the server's `MAX_ASSET`, GitHub's 2 GiB). */
+const MAX_FILE = 2 * 1024 ** 3;
+
 /** A release's source archives (`…/archive/{tag}.zip`): each part of a tag encoded (it may hold `/`). */
 const archive = (repo: string, tag: string, ext: "zip" | "tar.gz") => `${ROLL_API}/v1/code/repos/${repo}/archive/${tag.split("/").map(encodeURIComponent).join("/")}.${ext}`;
 
@@ -53,24 +56,32 @@ export function ReleaseCard({
   const stop = useRef<AbortController | null>(null);
   // Closing the tab asks first; moving to another page lets it finish (it shows when you're back).
   useLeaveGuard(sending !== null);
+  // Each file goes up in turn; one refused doesn't stop the rest, and the error names each one
+  // that failed. Cancel stops the file going up and those after it.
   const upload = async (files: File[]) => {
     const ctl = new AbortController();
     stop.current = ctl;
     setError(null);
     let sent = 0;
-    try {
-      for (const [i, f] of files.entries()) {
-        setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+    const failed: string[] = [];
+    for (const [i, f] of files.entries()) {
+      if (ctl.signal.aborted) break;
+      if (f.size > MAX_FILE) {
+        failed.push(`${f.name}: over a release file's ${formatBytes(MAX_FILE)}`);
+        continue;
+      }
+      setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+      try {
         await releasesApi.uploadAsset(repo, r.id, f, { signal: ctl.signal, onProgress: (loaded, total) => setSending((s) => s && { ...s, loaded, total }) });
         sent++;
+      } catch (e) {
+        if (!ctl.signal.aborted) failed.push(`${f.name}: ${message(e)}`);
       }
-    } catch (e) {
-      if (!ctl.signal.aborted) setError(message(e));
-    } finally {
-      stop.current = null;
-      setSending(null);
-      if (sent) onChanged(r);
     }
+    stop.current = null;
+    setSending(null);
+    if (failed.length) setError(failed.join(" · "));
+    if (sent) onChanged(r);
   };
   const act = async (f: () => Promise<Release | null>) => {
     setBusy(true);
@@ -108,10 +119,11 @@ export function ReleaseCard({
                 Publish
               </button>
             )}
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("edit")}>
+            {/* Not while files go up: the form would hide their progress, and deleting would drop them. */}
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("edit")}>
               Edit
             </button>
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("delete")}>
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("delete")}>
               Delete
             </button>
           </span>

@@ -2984,6 +2984,32 @@ async fn a_manager_runs_its_team_from_its_chat() {
 /// reaches the people already in the conversation, an assignment reaches the assignee, never the
 /// one who did it. One row per subject comes back unread with its newest cause; read and done are
 /// the person's own, and a repo they can no longer read drops out of the list and the count.
+/// GitHub's "review requested" and a verdict: a person asked for a review hears of it (asking
+/// yourself tells nobody), and whoever opened the change hears of each review given on roll.
+#[tokio::test]
+async fn review_requests_and_verdicts_reach_the_inbox() {
+    let w = world().await;
+    let (s, c) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "fix", "message": "fix", "files": { "f.txt": { "content": "f\n" } } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let change = c["id"].as_str().unwrap().to_string();
+    let inbox = |who: &'static str| {
+        let w = &w;
+        async move { w.as_person(who, "GET", "/v1/code/inbox", None).await.1 }
+    };
+    let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/review-requests"), Some(json!({ "reviewer": "@bo" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let bo = inbox("bo").await;
+    assert_eq!((bo[0]["reason"].as_str(), bo[0]["actor"]["user"].as_str(), bo[0]["subject"]["id"].as_str()), (Some("review_requested"), Some("ana"), Some(change.as_str())), "{bo}");
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/review-requests"), Some(json!({ "reviewer": "@ana" }))).await;
+    assert_eq!(inbox("ana").await, json!([]), "asking yourself tells nobody");
+    // bo's review reaches ana, who opened it; the filter reads the new reasons.
+    let (s, v) = w.as_person("bo", "POST", &format!("/v1/code/changes/{change}/reviews"), Some(json!({ "verdict": "comment", "body": "one question" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let ana = w.as_person("ana", "GET", "/v1/code/inbox?reason=reviewed", None).await.1;
+    assert_eq!((ana[0]["reason"].as_str(), ana[0]["actor"]["user"].as_str()), (Some("reviewed"), Some("bo")), "{ana}");
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox?reason=review_requested", None).await.1.as_array().map(Vec::len), Some(1));
+}
+
 #[tokio::test]
 async fn mentions_replies_and_assignments_reach_the_inbox() {
     let w = world().await;
