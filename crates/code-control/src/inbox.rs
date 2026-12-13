@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     UNIQUE (owner_id, subject_kind, subject_id)
 );
 CREATE INDEX IF NOT EXISTS inbox_owner ON inbox (owner_id, updated_at);
+CREATE INDEX IF NOT EXISTS inbox_owner_repo ON inbox (owner_id, repo_id);
 -- The pull requests and issues a person muted (GitHub's Unsubscribe): only a mention of them
 -- writes their row there now. `at` in unix seconds.
 CREATE TABLE IF NOT EXISTS inbox_mutes (
@@ -197,7 +198,11 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str, by: 
 
 /// The people subscribed to a pull request or issue, earliest first.
 fn followers(c: &Conn<'_>, kind: &str, subject: &str) -> code_sql::Result<Vec<String>> {
-    c.query("SELECT owner_id FROM inbox_follows WHERE subject_kind = ? AND subject_id = ? ORDER BY at, owner_id", params![kind, subject], |r| r.get(0))
+    c.query(
+        "SELECT owner_id FROM inbox_follows WHERE subject_kind = ? AND subject_id = ? ORDER BY at, owner_id LIMIT ?",
+        params![kind, subject, REPLY_MAX as i64],
+        |r| r.get(0),
+    )
 }
 
 /// Who a new comment on a pull request's diff tells, in its own write: the people it mentions
@@ -229,6 +234,8 @@ pub(crate) fn review_comment(c: &Conn<'_>, thread: &str, repo: &str, author: &Re
         |r| r.get(0),
     )?;
     people.extend(c.query("SELECT opened_by FROM changes WHERE id = ?", [change.as_str()], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten());
+    // Those subscribed to the pull request: a comment on its diff is a comment there too.
+    people.extend(followers(c, "change", &change)?);
     for to in people.iter().filter(|p| p.starts_with("own_")).take(REPLY_MAX) {
         if told.insert(to.clone()) {
             put(c, to, "reply", "change", &change, repo, &actor, Some(comment))?;
@@ -421,7 +428,8 @@ fn filter_sql(code: &Code, caller: &Caller, unread: bool, reason: Option<&str>, 
     Ok(filters)
 }
 
-/// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now.
+/// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now (the rest are
+/// never read, so they can't crowd out a page).
 async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Result<Json<Vec<Value>>> {
     let Some(me) = person(&code, &caller)? else { return Ok(Json(Vec::new())) };
     let limit = q.limit.unwrap_or(50).clamp(1, LIST_MAX);
@@ -436,7 +444,16 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
         "AND done_at IS NULL"
     };
     let filters = filter_sql(&code, &caller, q.unread.unwrap_or(false), q.reason.as_deref(), q.repo.as_deref())?;
-    let which = format!("{which}{filters}");
+    // Only the repos the caller reads now, worked out first: rows in a repo they left, however
+    // many, never take the place of the ones after them. Repo ids are roll's own, so they're
+    // written into the SQL as is.
+    let theirs: Vec<String> = code.db.sql().query("SELECT DISTINCT repo_id FROM inbox WHERE owner_id = ?", params![me], |r| r.get(0))?;
+    let reads = readable(&code, &caller, theirs)?;
+    if reads.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let only = reads.keys().map(|id| format!("'{}'", id.replace('\'', ""))).collect::<Vec<_>>().join(", ");
+    let which = format!("{which}{filters} AND repo_id IN ({only})");
     let sql = format!(
         "SELECT id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at, read_at, done_at FROM inbox \
          WHERE owner_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?)) {which} ORDER BY updated_at DESC, id DESC LIMIT ?"
@@ -444,7 +461,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     // Pages of rows until the answer is full: rows in repos the caller can't read now (a repo they
     // left) are skipped, and must never hide the ones after them.
     let mut cursor = (before, before_id);
-    let mut repos: HashMap<String, Option<RepoRow>> = HashMap::new();
+    let mut repos: HashMap<String, Option<RepoRow>> = reads.into_iter().map(|(id, r)| (id, Some(r))).collect();
     let mut out = Vec::new();
     for _ in 0..PAGES {
         let rows: Vec<Row> = code.db.sql().query(&sql, params![me, cursor.0, cursor.0, cursor.1, SCAN as i64], |r| {

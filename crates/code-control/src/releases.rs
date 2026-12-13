@@ -91,7 +91,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads", axum::routing::post(begin_upload))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}", axum::routing::put(put_part))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete", axum::routing::post(complete_upload))
-        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).delete(remove_asset))
+        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).patch(rename_asset).delete(remove_asset))
 }
 
 struct Row {
@@ -476,6 +476,10 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         if action == "published" {
             tell_watchers(c, &told, &r.id, &x.id, by.as_deref())?;
         }
+        // A draft again: its watchers' rows go (readers can't open it).
+        if !was_draft && x.draft {
+            c.execute("DELETE FROM inbox WHERE subject_kind = 'release' AND subject_id = ?", params![x.id])?;
+        }
         let ev = promise(c, &mut promised, &r.id, &x, &s, action)?;
         Ok(Some((promised, ev)))
     });
@@ -499,6 +503,8 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         // As it was when it went (read in the same write), and never the latest any more.
         let Some(was) = one_in(c, &r.id, &id)? else { return Ok::<_, Error>(None) };
         c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])?;
+        // Nothing left to open: its watchers' rows go with it (the count matches the list).
+        c.execute("DELETE FROM inbox WHERE subject_kind = 'release' AND subject_id = ?", params![id])?;
         // Its files go with it: marked 'deleting' here, then each object and its row once this is
         // in (a crash between leaves rows the sweep finishes, never an object nothing names).
         let keys: Vec<(String, String, i64, Option<i64>)> =
@@ -537,7 +543,7 @@ struct NotesFor {
 /// history from the tag, or from where it would be made, back to the previous release's tag),
 /// newest first, who landed each, the people whose first one this is, and the changesets that
 /// landed without one. Writers (it's for making a release); nothing is stored.
-async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<axum::response::Response> {
     let r = code.writable(&caller, &owner, &repo)?;
     let q: NotesFor = parsed(b)?;
     let tag = q.tag.trim().to_string();
@@ -548,41 +554,51 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
         Some(cs) => cs,
         None => code.resolve_rev(&r, q.target.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&r.default_branch))?,
     };
-    let previous = match q.previous.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
-        Some(p) => Some(p),
-        None => code
-            .db
-            .sql()
-            .query_row("SELECT tag FROM releases WHERE repo_id = ? AND draft = 0 AND tag <> ? ORDER BY published_ms DESC, id DESC LIMIT 1", params![r.id, tag], |a| a.get(0))
-            .optional()?,
-    };
-    let start = match &previous {
-        Some(p) => Some(code.store.get_ref(&r.id, &format!("refs/tags/{p}"))?.ok_or_else(|| Error::NotFound(format!("tag {p}")))?),
-        None => None,
-    };
     let log = code.store.log(&r.id, &end, &code_store::LogQuery { limit: NOTES_SCAN, ..Default::default() })?;
-    let mut range = Vec::new();
-    let mut reached = start.is_none();
-    for info in log {
-        if Some(info.id) == start {
-            reached = true;
-            break;
+    // Where the range starts: the tag asked for, which must be in this one's history (a hotfix
+    // branch's release isn't), or the nearest published release that is.
+    let (previous, start) = match q.previous.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let cs = code.store.get_ref(&r.id, &format!("refs/tags/{p}"))?.ok_or_else(|| Error::NotFound(format!("tag {p}")))?;
+            if !log.iter().any(|i| i.id == cs) {
+                return Err(Error::Coded(422, "not_an_ancestor", format!("{p} isn't in {tag}'s history (its newest {NOTES_SCAN} changesets)")));
+            }
+            (Some(p), Some(cs))
         }
-        range.push(info);
-    }
+        None => {
+            let tags: Vec<String> =
+                code.db.sql().query("SELECT tag FROM releases WHERE repo_id = ? AND draft = 0 AND tag <> ? ORDER BY published_ms DESC, id DESC LIMIT 200", params![r.id, tag], |a| a.get(0))?;
+            let mut at: std::collections::HashMap<code_store::ChangesetId, String> = std::collections::HashMap::new();
+            for t in tags {
+                if let Some(cs) = code.store.get_ref(&r.id, &format!("refs/tags/{t}"))? {
+                    at.entry(cs).or_insert(t);
+                }
+            }
+            match log.iter().find_map(|i| at.get(&i.id).map(|t| (t.clone(), i.id))) {
+                Some((t, cs)) => (Some(t), Some(cs)),
+                None => (None, None),
+            }
+        }
+    };
+    let whole = log.len();
+    let range: Vec<code_store::ChangesetInfo> = log.into_iter().take_while(|i| Some(i.id) != start).collect();
     // Every pull request that landed as one of these changesets, by its landing.
     let ids: Vec<String> = range.iter().map(|i| cs_id(&i.id)).collect();
     let mut landed: std::collections::HashMap<String, (i64, String, String, Option<String>)> = std::collections::HashMap::new();
+    // A fork's pull request's title is its author's words: the notes then say so (lockdown).
+    let mut outside = false;
     for chunk in ids.chunks(100) {
         let marks = vec!["?"; chunk.len()].join(", ");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(r.id.clone())];
         args.extend(chunk.iter().map(|c| code_sql::Value::Text(c.clone())));
-        let rows: Vec<(String, i64, String, String, Option<String>)> = code.db.sql().query(
-            &format!("SELECT landed_as, number, title, author, opened_by FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, i64, String, String, Option<String>, bool)> = code.db.sql().query(
+            &format!("SELECT landed_as, number, title, author, opened_by, trusted FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
             args,
-            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?)),
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?, a.get(5)?)),
         )?;
-        for (cs, n, title, author, by) in rows {
+        for (cs, n, title, author, by, trusted) in rows {
+            outside |= !trusted;
             landed.insert(cs, (n, title, author, by));
         }
     }
@@ -634,27 +650,41 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
             body.push_str(&format!("- @{name} made their first contribution in #{n}\n"));
         }
     }
-    // Never cut short without saying so.
-    if !reached {
-        body.push_str(&format!("\n_Only the newest {} changesets: {} is further back._\n", range.len(), previous.as_deref().unwrap_or("the start")));
+    // Never cut short without saying so: no release in this history, and more of it than was read.
+    if start.is_none() && whole == NOTES_SCAN {
+        body.push_str(&format!("\n_Only the newest {NOTES_SCAN} changesets: no earlier release is in this history._\n"));
     }
     if let Some(p) = &previous {
         body.push_str(&format!("\n**Full changelog**: {p}...{tag}\n"));
     }
-    Ok(Json(json!({ "name": tag, "body": body })))
+    let mut res = axum::response::IntoResponse::into_response(Json(json!({ "name": tag, "body": body })));
+    if outside {
+        res.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(res)
 }
 
 /// Most watchers one published release tells (the newest to watch first).
 const WATCH_FANOUT: i64 = 1000;
+/// Most pages of watchers looked through for [`WATCH_FANOUT`] who read the repo.
+const WATCH_PAGES: i64 = 10;
 
 /// Who a release published now tells: the people watching the repo's releases who read it now,
 /// never `by` (who published it). Read before the publishing write.
 fn watchers(code: &Code, r: &crate::model::RepoRow, by: Option<&str>) -> Result<Vec<String>> {
-    let ids: Vec<String> = code.db.sql().query("SELECT owner_id FROM release_watches WHERE repo_id = ? ORDER BY at DESC LIMIT ?", params![r.id, WATCH_FANOUT], |a| a.get(0))?;
     let mut out = Vec::new();
-    for id in ids {
-        if Some(id.as_str()) != by && code.person_caller(&id)?.is_some_and(|c| Code::can_read(&c, r)) {
-            out.push(id);
+    // Page by page until enough of them read it (one who no longer does takes no one's place).
+    for page in 0..WATCH_PAGES {
+        let ids: Vec<String> =
+            code.db.sql().query("SELECT owner_id FROM release_watches WHERE repo_id = ? ORDER BY at DESC, owner_id LIMIT ? OFFSET ?", params![r.id, WATCH_FANOUT, page * WATCH_FANOUT], |a| a.get(0))?;
+        let last = (ids.len() as i64) < WATCH_FANOUT;
+        for id in ids {
+            if (out.len() as i64) < WATCH_FANOUT && Some(id.as_str()) != by && code.person_caller(&id)?.is_some_and(|c| Code::can_read(&c, r)) {
+                out.push(id);
+            }
+        }
+        if last || out.len() as i64 >= WATCH_FANOUT {
+            break;
         }
     }
     Ok(out)
@@ -720,10 +750,20 @@ pub(crate) fn assets_prefix(repo: &str) -> String {
 }
 const TOO_BIG: &str = "over a release asset's limit";
 
-/// A file name a release may hold: 1–255 characters, no `/`, `\`, NUL or control character, not
-/// `.` or `..` (it's a download's name too).
+/// A file name a release may hold: 1–255 characters, no `/`, `\`, `:`, NUL or control character,
+/// not `.` or `..`, a Windows device name or ending in a dot or space (it's a download's name too).
 fn valid_asset_name(n: &str) -> bool {
-    !n.is_empty() && n.chars().count() <= 255 && n != "." && n != ".." && !n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    // A name any machine saves as given: no drive or stream (`:`), none of Windows' devices
+    // (`CON`, `nul.txt`), no trailing dot or space (Windows drops them).
+    let stem = n.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    !n.is_empty()
+        && n.chars().count() <= 255
+        && n != "."
+        && n != ".."
+        && !device
+        && !n.ends_with(['.', ' '])
+        && !n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
 #[derive(Deserialize)]
@@ -935,12 +975,20 @@ async fn bytes_stream(
     Ok(Some(stream))
 }
 
-/// The SHA-256 of a file in parts as far as its parts came in order, on this node (`asset` → the
-/// next part and the hash so far), so finishing it reads nothing again. A part out of order, or
-/// sent again, drops it: finishing then reads the parts once to hash them.
-static PART_HASHES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, Sha256)>>> = std::sync::LazyLock::new(Default::default);
+/// The SHA-256 of a file in parts as far as its parts came in order, on this node, so finishing it
+/// reads nothing again. A part out of order, sent again after it was stored, or sent alongside
+/// another part of the file taints it for good: the stored bytes might not be the hashed ones, so
+/// finishing reads the parts once to hash them. A part that failed leaves it as it was.
+struct Carry {
+    /// The part the hash goes on with.
+    next: u64,
+    hash: Sha256,
+    tainted: bool,
+}
 
-fn part_hashes() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (u64, Sha256)>> {
+static PART_HASHES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Carry>>> = std::sync::LazyLock::new(Default::default);
+
+fn part_hashes() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Carry>> {
     PART_HASHES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -985,13 +1033,14 @@ async fn begin_upload(
     Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": q.size, "part_size": part_size, "parts": part_count(q.size, part_size) }))))
 }
 
-/// A file in parts still going up: (its object key, size, part size).
-fn uploading_in_parts(code: &Code, r: &crate::model::RepoRow, release: &str, asset: &str) -> Result<(String, u64, u64)> {
+/// A file in parts in `state` ('uploading', or 'completing' while it's finished): (its object key,
+/// size, part size).
+fn in_parts(code: &Code, r: &crate::model::RepoRow, release: &str, asset: &str, state: &str) -> Result<(String, u64, u64)> {
     code.db
         .sql()
         .query_row(
-            "SELECT object_key, size, part_size FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state = 'uploading' AND part_size IS NOT NULL",
-            params![asset, release, r.id],
+            "SELECT object_key, size, part_size FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state = ? AND part_size IS NOT NULL",
+            params![asset, release, r.id, state],
             |a| Ok((a.get::<_, String>(0)?, a.get::<_, i64>(1)?.max(0) as u64, a.get::<_, i64>(2)?.max(1) as u64)),
         )
         .optional()?
@@ -1010,7 +1059,11 @@ async fn put_part(
 ) -> Result<StatusCode> {
     let r = code.writable(&caller, &owner, &repo)?;
     refuse_bot(&caller)?;
-    let (key, size, part_size) = uploading_in_parts(&code, &r, &id, &asset)?;
+    // Live before the state is read: finishing the file marks it 'completing' and then looks for a
+    // part going up, so either this sees 'completing' or finishing sees this and waits.
+    let _live = Live::hold(&asset);
+    let alongside = Live::count(&asset) > 1;
+    let (key, size, part_size) = in_parts(&code, &r, &id, &asset, "uploading")?;
     let count = part_count(size, part_size);
     if n >= count {
         return Err(Error::Invalid(format!("{asset} comes in {count} parts, numbered from 0")));
@@ -1024,14 +1077,20 @@ async fn put_part(
         Ok(p) => p,
         Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
     };
-    let _live = Live::hold(&asset);
-    // Hashed on from where the parts before it left off, when they came in order.
+    // Hashed on from where the parts before it left off, when they came in order and alone.
     let carried = {
         let mut hashes = part_hashes();
-        match hashes.remove(&asset) {
-            Some((next, h)) if next == n => Some(h),
-            _ if n == 0 => Some(<Sha256 as Digest>::new()),
-            _ => None,
+        match hashes.get_mut(&asset) {
+            Some(c) if !c.tainted && !alongside && c.next == n => Some(c.hash.clone()),
+            Some(c) => {
+                c.tainted = true;
+                None
+            }
+            None if n == 0 && !alongside => Some(<Sha256 as Digest>::new()),
+            None => {
+                hashes.insert(asset.clone(), Carry { next: 0, hash: <Sha256 as Digest>::new(), tainted: true });
+                None
+            }
         }
     };
     let hasher = carried.map(|h| Arc::new(std::sync::Mutex::new(h)));
@@ -1060,25 +1119,57 @@ async fn put_part(
         Err(e) if format!("{e:#}").contains(TOO_BIG) => return wrong(Error::Invalid(format!("part {n} is {want} bytes"))).await,
         Err(e) => return wrong(Error::Internal(e)).await,
     }
-    // Still going up (not deleted meanwhile): its hour starts again.
+    // Still going up: its hour starts again. A file deleted meanwhile takes this part with it; one
+    // being finished (it saw this part going up and is backing off) keeps it.
     let alive = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET created_ms = ? WHERE id = ? AND state = 'uploading'", params![code_store::now_ms(), asset])?))?;
     if alive == 0 {
-        return wrong(Error::NotFound(format!("upload {asset}"))).await;
+        let state: Option<String> = code.db.sql().query_row("SELECT state FROM release_assets WHERE id = ?", params![asset], |a| a.get(0)).optional()?;
+        if matches!(state.as_deref(), None | Some("deleting")) {
+            return wrong(Error::NotFound(format!("upload {asset}"))).await;
+        }
     }
     if let Some(h) = hasher {
         let h = std::mem::take(&mut *h.lock().unwrap_or_else(|e| e.into_inner()));
-        part_hashes().insert(asset.clone(), (n + 1, h));
+        let mut hashes = part_hashes();
+        let c = hashes.entry(asset.clone()).or_insert(Carry { next: n, hash: <Sha256 as Digest>::new(), tainted: false });
+        if !c.tainted && c.next == n {
+            *c = Carry { next: n + 1, hash: h, tainted: false };
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /releases/{id}/assets/{asset}/complete`: a file in parts is whole: every part there at its
-/// length (409 `parts_missing` naming the ones that aren't), its SHA-256 taken, and it's ready.
+/// length (409 `parts_missing` naming the ones that aren't), none still going up (409
+/// `parts_in_flight`), its SHA-256 taken, and it's ready. It's 'completing' meanwhile: no part is
+/// stored once it is, and any refusal puts it back to 'uploading'.
 async fn complete_upload(State(code): S, caller: Caller, parts: axum::http::request::Parts, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<(StatusCode, Json<Value>)> {
-    use futures::StreamExt;
     let r = code.writable(&caller, &owner, &repo)?;
     refuse_bot(&caller)?;
-    let (key, size, part_size) = uploading_in_parts(&code, &r, &id, &asset)?;
+    let claimed = code.db.sql().write(|c| {
+        Ok::<_, Error>(c.execute(
+            "UPDATE release_assets SET state = 'completing' WHERE id = ? AND release_id = ? AND repo_id = ? AND state = 'uploading' AND part_size IS NOT NULL",
+            params![asset, id, r.id],
+        )?)
+    })?;
+    if claimed == 0 {
+        return Err(Error::NotFound(format!("upload {asset}")));
+    }
+    let _live = Live::hold(&asset);
+    let finished = finish(&code, &caller, &parts, &r, &id, &asset).await;
+    if finished.is_err() {
+        let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET state = 'uploading' WHERE id = ? AND state = 'completing'", params![asset])?));
+    }
+    finished
+}
+
+/// [`complete_upload`]'s work once the file is 'completing'.
+async fn finish(code: &Arc<Code>, caller: &Caller, parts: &axum::http::request::Parts, r: &crate::model::RepoRow, id: &str, asset: &str) -> Result<(StatusCode, Json<Value>)> {
+    use futures::StreamExt;
+    if Live::count(asset) > 1 {
+        return Err(Error::Coded(409, "parts_in_flight", format!("parts of {asset} are still going up; finish it once they're in")));
+    }
+    let (key, size, part_size) = in_parts(code, r, id, asset, "completing")?;
     let count = part_count(size, part_size);
     let mut missing = Vec::new();
     for n in 0..count {
@@ -1090,18 +1181,17 @@ async fn complete_upload(State(code): S, caller: Caller, parts: axum::http::requ
     if !missing.is_empty() {
         return Err(Error::Coded(409, "parts_missing", format!("parts {} aren't there yet", missing.join(", "))));
     }
-    let _live = Live::hold(&asset);
-    let carried = part_hashes().remove(&asset).filter(|(next, _)| *next == count).map(|(_, h)| h);
+    let carried = part_hashes().remove(asset).filter(|c| !c.tainted && c.next == count).map(|c| c.hash);
     let sha256 = match carried {
         Some(h) => hex::encode(h.finalize()),
         None => {
-            // The parts came out of order: read them once, in order, to hash them.
-            let _slot = match code.stream_permit(crate::api::stream_key(&code, &caller, &parts)) {
+            // The parts came out of order, again or together: read them once, in order, to hash them.
+            let _slot = match code.stream_permit(crate::api::stream_key(code, caller, parts)) {
                 Ok(p) => p,
                 Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
             };
             let mut h = <Sha256 as Digest>::new();
-            let mut stream = bytes_stream(&code, &key, size, Some(part_size), 0..size).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("upload {asset}")))?;
+            let mut stream = bytes_stream(code, &key, size, Some(part_size), 0..size).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("upload {asset}")))?;
             while let Some(chunk) = stream.next().await {
                 h.update(&chunk.map_err(Error::Internal)?);
             }
@@ -1113,7 +1203,7 @@ async fn complete_upload(State(code): S, caller: Caller, parts: axum::http::requ
         if held + size as i64 > MAX_REPO_ASSET_BYTES {
             return Err(repo_full());
         }
-        if c.execute("UPDATE release_assets SET sha256 = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![sha256, asset])? == 0 {
+        if c.execute("UPDATE release_assets SET sha256 = ?, state = 'ready' WHERE id = ? AND state = 'completing'", params![sha256, asset])? == 0 {
             return Err(Error::NotFound(format!("upload {asset}")));
         }
         Ok(c.query_row("SELECT name, content_type, created_ms FROM release_assets WHERE id = ?", params![asset], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))?)
@@ -1125,32 +1215,43 @@ async fn complete_upload(State(code): S, caller: Caller, parts: axum::http::requ
 /// sweep takes it (a dropped connection, a crash, the repo moving to another node mid-upload).
 const HALF_DONE_MS: i64 = 60 * 60 * 1000;
 
-/// The uploads whose bytes are streaming in on this node: the sweep leaves their rows alone.
-static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+/// The uploads, parts and finishings of files going on on this node, counted by file: the sweep
+/// leaves their rows alone, and finishing a file waits for its parts.
+static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
 
-/// An upload in [`LIVE`] while it's held.
+/// One of a file's requests in [`LIVE`] while it's held.
 struct Live(String);
 
 impl Live {
     fn hold(asset: &str) -> Self {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(asset.to_string());
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()).entry(asset.to_string()).or_default() += 1;
         Live(asset.to_string())
     }
 
+    fn count(asset: &str) -> usize {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).get(asset).copied().unwrap_or(0)
+    }
+
     fn is(asset: &str) -> bool {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(asset)
+        Self::count(asset) > 0
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = live.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                live.remove(&self.0);
+            }
+        }
     }
 }
 
 /// Take what a repo's uploads or deletions left half done: every 'deleting' row (its delete was
-/// asked for; one that failed is tried again), and 'uploading' rows an hour old that aren't live
-/// here. Each row's object goes, then the row. Runs at an upload, on the repo's owner; a repo's
+/// asked for; one that failed is tried again), and 'uploading' or 'completing' rows an hour old
+/// that aren't live here. Each row's object goes, then the row. Runs at an upload, on the repo's owner; a repo's
 /// deletion takes the rest.
 async fn sweep(code: &Code, repo: &str) {
     let cutoff = code_store::now_ms() - HALF_DONE_MS;
@@ -1158,7 +1259,7 @@ async fn sweep(code: &Code, repo: &str) {
         .db
         .sql()
         .query(
-            "SELECT id, object_key, size, part_size FROM release_assets WHERE repo_id = ? AND (state = 'deleting' OR (state = 'uploading' AND created_ms < ?))",
+            "SELECT id, object_key, size, part_size FROM release_assets WHERE repo_id = ? AND (state = 'deleting' OR (state IN ('uploading', 'completing') AND created_ms < ?))",
             params![repo, cutoff],
             |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?)),
         )
@@ -1358,6 +1459,40 @@ fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops
     Some(Ok(range))
 }
 
+/// `PATCH /releases/{id}/assets/{asset} {name}` → Asset: a release's file renamed (GitHub's asset
+/// `name`): 400 for a name a release can't hold, 409 `asset_exists` for one another of its files
+/// has. Its bytes, digest and downloads stay. Writers, never a bot.
+async fn rename_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
+    let q: AssetName = parsed(b)?;
+    let name = q.name.trim().to_string();
+    if !valid_asset_name(&name) {
+        return Err(Error::Invalid(format!("{name:?} isn't a file name a release holds")));
+    }
+    let row: Value = code.db.sql().write(|c| {
+        let tag: Option<String> = c
+            .query_row(
+                "SELECT r.tag FROM release_assets a JOIN releases r ON r.id = a.release_id WHERE a.id = ? AND a.release_id = ? AND a.repo_id = ? AND a.state = 'ready'",
+                params![asset, id, r.id],
+                |a| a.get(0),
+            )
+            .optional()?;
+        let Some(tag) = tag else { return Err(Error::NotFound(format!("asset {asset}"))) };
+        // Checked first: the name's uniqueness is the table's, and a failed statement ends the write.
+        let taken: i64 = c.query_row("SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ? AND id <> ?", params![id, name, asset], |a| a.get(0))?;
+        if taken > 0 {
+            return Err(Error::Coded(409, "asset_exists", format!("{tag} has a file named {name}")));
+        }
+        c.execute("UPDATE release_assets SET name = ? WHERE id = ?", params![name, asset])?;
+        Ok(c.query_row("SELECT id, name, size, content_type, downloads, created_ms, sha256 FROM release_assets WHERE id = ?", params![asset], |a| {
+            Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?, "content_type": a.get::<_, String>(3)?,
+                "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000, "digest": digest(a.get(6)?) }))
+        })?)
+    })?;
+    Ok(Json(row))
+}
+
 /// `DELETE /releases/{id}/assets/{asset}`: the file goes (its object once its row is gone).
 async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<StatusCode> {
     let r = code.writable(&caller, &owner, &repo)?;
@@ -1368,7 +1503,7 @@ async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, ass
     let key: Option<(String, i64, Option<i64>)> = code.db.sql().write(|c| {
         let key: Option<(String, i64, Option<i64>)> = c
             .query_row(
-                "SELECT object_key, size, part_size FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state IN ('ready', 'uploading')",
+                "SELECT object_key, size, part_size FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state IN ('ready', 'uploading', 'completing')",
                 params![asset, id, r.id],
                 |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)),
             )
@@ -1389,7 +1524,17 @@ async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, ass
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_range, valid_tag};
+    use super::{byte_range, valid_asset_name, valid_tag};
+
+    #[test]
+    fn file_names_any_machine_saves() {
+        for ok in ["tool-linux.zip", "notes v2.txt", "发布说明.pdf", ".env.example", "com10.txt", "console.log"] {
+            assert!(valid_asset_name(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "a/b", "a\\b", "D:evil.exe", "file:stream", "CON", "nul.txt", "Com1", "lpt9.log", "trailing.", "trailing ", "tab\tname"] {
+            assert!(!valid_asset_name(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn byte_ranges_follow_rfc_9110() {

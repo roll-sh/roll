@@ -10,7 +10,7 @@ import { DEFAULT_OWNER_SETTINGS, parseOwnerSettings } from "@/lib/owner-settings
 import { machine, machineConfig, project, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { MarkStateProvider } from "../mark-state";
-import { AgentsControl } from "./agents-control";
+import { AgentsRoute } from "@/test/agents-route";
 import { Composer } from "./composer";
 import { SettingsPanel } from "./settings-panel";
 
@@ -96,7 +96,7 @@ describe("the owner's agents settings", () => {
     conn = { client: h.client, services, error: null };
     renderAgents(
       <MarkStateProvider>
-        <AgentsControl />
+        <AgentsRoute />
       </MarkStateProvider>,
       h,
     );

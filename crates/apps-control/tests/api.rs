@@ -3256,6 +3256,83 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert!(!act.to_string().contains("hunter"), "{act}");
 }
 
+/// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
+/// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised, and a
+/// link that runs it and nothing else until it's revoked or expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() {
+    let w = world().await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    for _ in 0..200 {
+        if w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let base = format!("/v1/apps/services/{id}/environments/production/template");
+    // Kept only once it passes the run's checks; its text sealed.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/queries"), Some(json!({ "name": "oops", "query": "DELETE FROM users" }))).await.0, StatusCode::BAD_REQUEST);
+    let text = "SELECT email, note FROM users WHERE note <> 'hunter2'";
+    let (st, q) = call(&w.api, "POST", &format!("{base}/queries"), Some(json!({ "name": "Signups", "query": text }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{q}");
+    let sq = q["id"].as_str().unwrap().to_string();
+    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
+    assert!(!raw.windows(7).any(|x| x == b"hunter2"), "sealed at rest");
+    let (_, q) = call(&w.api, "PATCH", &format!("{base}/queries/{sq}"), Some(json!({ "name": "Sign-ups" }))).await;
+    assert_eq!(q["name"], "Sign-ups", "{q}");
+    let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
+    assert_eq!((list[0]["id"].as_str(), &list[0]["query"]), (Some(sq.as_str()), &json!(text)), "{list}");
+    // Run by its id: as roll_read, its text in the exec's environment, downloaded as CSV.
+    let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">=HYPERLINK(\"http://x\")</field>\n\t<field name=\"note\" xsi:nil=\"true\" />\n  </row>\n  <row>\n\t<field name=\"email\">a@b.c</field>\n\t<field name=\"note\">say \"hi\", then go</field>\n  </row>\n</resultset>\n";
+    let answer = || vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: xml.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    *w.fake.exec_answers.lock() = answer();
+    let req = Request::builder().method("POST").uri(format!("{base}/query")).header("content-type", "application/json").body(Body::from(json!({ "saved": sq, "format": "csv", "limit": 1 }).to_string())).unwrap();
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!((resp.status(), resp.headers().get("x-roll-cut").map(|v| v.to_str().unwrap().to_string())), (StatusCode::OK, Some("rows".into())));
+    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/csv") && resp.headers()["cache-control"] == "private, no-store");
+    let csv = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert_eq!(csv, "\"email\",\"note\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",\r\n", "a formula cell starts with ', quotes doubled, a null empty");
+    let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
+    assert!(command.contains("-uroll_read") && !command.contains("-uroot") && !command.contains("hunter2"), "{command}");
+    assert_eq!(env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone()), Some(format!("{text}\\0012")), "the saved text, on one line");
+    // A link runs that saved query for whoever holds it, and no other.
+    let (st, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{link}");
+    let path = link["path"].as_str().unwrap().to_string();
+    assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000, "{link}");
+    *w.fake.exec_answers.lock() = answer();
+    let (st, rows) = call(&w.api, "GET", &path, None).await;
+    assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go"])), "{rows}");
+    let ran = w.fake.commands_env.lock().len();
+    for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv"] {
+        assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
+    }
+    let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('a') { 'b' } else { 'a' });
+    assert_eq!(call(&w.api, "GET", &forged, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing else ran");
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
+    assert!(queried.len() == 2 && queried.iter().all(|e| e["data"]["saved"] == sq.as_str()) && queried[0]["data"]["link"] == link["id"], "audited by its id and the link's: {act}");
+    assert!(!act.to_string().contains("hunter2"), "{act}");
+    // Revoked, or expired, it reads nothing; deleting the query takes its links with it.
+    let lid = link["id"].as_str().unwrap();
+    assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
+    let (_, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({ "days": 1 }))).await;
+    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    sqlite.write(|c| -> code_sql::Result<()> { c.execute("UPDATE query_links SET expires_at = 1", ())?; Ok(()) }).unwrap();
+    let (st, e) = call(&w.api, "GET", link["path"].as_str().unwrap(), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{e}");
+    assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}"), None).await.0, StatusCode::NO_CONTENT);
+    let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
+    assert_eq!(list, json!([]));
+    assert_eq!(call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "saved": sq }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing ran after the link's read");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_puts_its_variables_in_the_instances() {
     let w = world().await;
@@ -4680,21 +4757,30 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
         let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
         Store::new(db, Sealer::with_keys(&keys).unwrap()).unwrap()
     };
-    // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing.
+    // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing, but its
+    // heartbeat says it seals with the old key.
     let unmoved = open(DeploymentKeys::new(zeroize::Zeroizing::new(old.into()), None, Some(zeroize::Zeroizing::new(new.into()))).unwrap());
     assert!(!unmoved.reseal_page().unwrap(), "never seals back under the key about to be the previous one");
     let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
     assert!(!rotated.resealed().unwrap().all, "not yet");
-    // The nodes on the old key (this world's, the unmoved one) stopped a while ago.
+    // A pass finishes, but the nodes on the old key (this world's, the unmoved one), none of them
+    // rotating, may still be sealing with it: not "all", and no pass again while they're live.
+    while rotated.reseal_page().unwrap() {}
+    assert!(!rotated.resealed().unwrap().all, "the nodes on the old key may still be sealing with it");
+    assert!(!rotated.reseal_page().unwrap(), "no pass while they may be live");
+    // The unmoved node seals a new login with the old key; then they stop, and a while later a
+    // pass after them moves it.
+    unmoved.set_registry(&id, "ghcr.io", "me", "registry-pw-2", None).unwrap();
+    drop(unmoved);
     rotated.backdate_reseal_heartbeats().unwrap();
     while rotated.reseal_page().unwrap() {}
     let r = rotated.resealed().unwrap();
-    assert!(r.all && r.resealed >= 3 && r.unopened == 0, "{r:?}");
+    assert!(r.all && r.resealed >= 1 && r.unopened == 0, "{r:?}");
     // The previous key gone: all of it still opens.
     let after = open(DeploymentKeys::from(new));
     assert_eq!(after.variables(&id, "production").unwrap()["API_KEY"], "sk-1");
     assert_eq!(after.snapshot(&dep).unwrap().expect("its snapshot").vars["API_KEY"], "sk-1", "a rollback to it still restores its variables");
-    assert_eq!(after.registry_login(&id).unwrap().unwrap().1, "registry-pw");
+    assert_eq!(after.registry_login(&id).unwrap().unwrap().1, "registry-pw-2");
     assert!(after.resealed().unwrap().all);
 }
 

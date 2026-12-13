@@ -39,6 +39,7 @@ const COLUMNS: &[Column<()>] = &[
     Column::new("next_cache_tokens", &["service", "env"], "sealed", (), |v| format!("next-cache:{}:{}", v[0], v[1])),
     Column::new("build_cache_tokens", &["project", "ns"], "sealed", (), |v| format!("build-cache:{}:{}", v[0], v[1])),
     Column::new("provenance_keys", &["project"], "sealed", (), |v| format!("provenance:{}", v[0])),
+    Column::new("saved_queries", &["id"], "sealed", (), |v| format!("saved-query:{}/{}/{}", v[1], v[2], v[0])).more(&["service", "env"]),
     Column::new("form_submissions", &["id"], "fields_sealed", (), |v| format!("form:{}/{}/{}/{}", v[1], v[2], v[3], v[0])).more(&["service", "env", "form"]),
     Column::new("state", &["key"], "value", (), |_| "ssh:host_key".to_string()).only("key = 'ssh_host_key'"),
     // A converge record (`template_rotate.rs`): its source, sealed for its service, environment and id.
@@ -92,7 +93,8 @@ impl Store {
     /// Tests: every node's heartbeat as if it stopped a window ago.
     #[doc(hidden)]
     pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
-        self.write(|c| Ok(roll_keyring::reseal::backdate_heartbeats(c, "state", "apps:reseal")?))
+        let now = self.db.now_ms()?;
+        self.write(|c| Ok(roll_keyring::reseal::backdate_heartbeats(c, "state", "apps:reseal", now)?))
     }
 
     /// The reseal's state under the current key.

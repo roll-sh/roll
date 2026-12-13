@@ -270,6 +270,7 @@ pub(crate) fn append(c: &Conn<'_>, key: &AuditKey, rows: &[(&AuditEvent, Option<
         args.extend([code_sql::Value::Int(seq), code_sql::Value::Text(hash.clone()), digest.map_or(code_sql::Value::Null, |d| code_sql::Value::Text(d.into()))]);
     }
     let marks = format!("({})", vec!["?"; 24].join(", "));
+    c.wake("roll_access_sinks");
     c.execute(&format!("INSERT INTO audit ({}, {CHAIN_COLUMNS}) VALUES {}", crate::store::AUDIT_FIELDS, vec![marks.as_str(); rows.len()].join(", ")), args.as_slice())?;
     let tag = intact.then(|| key.mac(&head_msg(last, &hash, start)));
     c.execute("UPDATE audit_head SET hash = ?, start_seq = ?, mac = ? WHERE id = ?", params![hash, start, tag, CHAIN])?;

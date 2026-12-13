@@ -210,7 +210,8 @@ impl Store {
     /// Tests: every node's reseal heartbeat as if it stopped a window ago.
     #[doc(hidden)]
     pub fn backdate_reseal_heartbeats(&self) -> anyhow::Result<()> {
-        Ok(self.db().write(|c| roll_keyring::reseal::backdate_heartbeats(c, TABLE, PREFIX))?)
+        let now = self.db().now_ms()?;
+        Ok(self.db().write(|c| roll_keyring::reseal::backdate_heartbeats(c, TABLE, PREFIX, now))?)
     }
 
     /// One page of the catalog's reseal: `false` once a pass under the current key is finished

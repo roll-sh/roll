@@ -306,7 +306,7 @@ export function ViewsBar({
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || typing(e.target as Element) || (e.target as Element | null)?.closest?.("[role=dialog]:not([data-surface]), [role=menu]")) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || typing(e.target as Element) || (e.target as Element | null)?.closest?.("[role=dialog], [role=menu]")) return;
       const i = views.findIndex((x) => x.id === v.current.id);
       if (e.altKey && /^Digit[1-9]$/.test(e.code)) {
         const to = views[Number(e.code.slice(5)) - 1];

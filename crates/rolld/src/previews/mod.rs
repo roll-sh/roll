@@ -236,12 +236,13 @@ pub fn start(
     apps: Option<Arc<apps_control::Apps>>,
 ) -> anyhow::Result<Running> {
     let store = open_store(args, home)?;
-    // A preview's own variables sealed at rest with the deployment key (as roll's reviewer keys
-    // are); without one they're kept as written.
+    // What previews keep sealed at rest with the deployment key, as roll's reviewer keys are
+    // (and resealed after a rotation, `roll_previews::store::Resealed`); without one, a
+    // preview's own variables are kept as written.
     if let Some(keys) = args.deployment_key() {
         match code_review::secret::Sealer::with_keys(keys) {
             Ok(s) => {
-                store.set_sealer(Arc::new(VarsSealer(s)))?;
+                store.set_sealer(Arc::new(s))?;
             }
             Err(e) => tracing::warn!(error = %e, "previews: a preview's own variables aren't sealed"),
         }
@@ -374,28 +375,6 @@ pub fn start(
     tracing::info!("roll previews: on");
     let internal = shots.filter(|_| clustered).zip(apps_report).map(|(s, r)| fleet::internal_router(s, r, cluster.clone()));
     Ok(Running { engine, runtime, internal })
-}
-
-/// roll's reviewer's sealer (AES-256-GCM under `ROLL_SECRET_KEY`) for a preview's own variables,
-/// bound to the preview (`preview-vars:<id>`).
-struct VarsSealer(code_review::secret::Sealer);
-
-impl roll_previews::ports::Sealer for VarsSealer {
-    fn seal(&self, aad: &str, plain: &str) -> String {
-        self.0.seal(aad, plain)
-    }
-
-    fn open(&self, aad: &str, sealed: &str) -> Option<String> {
-        self.0.open(aad, sealed).ok()
-    }
-
-    fn seal_bytes(&self, aad: &str, plain: &[u8]) -> String {
-        self.0.seal_bytes(aad, plain)
-    }
-
-    fn open_bytes(&self, aad: &str, sealed: &str) -> Option<Vec<u8>> {
-        self.0.open_bytes(aad, sealed).ok()
-    }
 }
 
 pub fn open_store(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<Store>> {

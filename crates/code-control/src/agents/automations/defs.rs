@@ -268,6 +268,7 @@ pub(crate) async fn create(code: &Code, owner: &OwnerRef, by: &str, checked: Che
             return Ok(Saved::TooMany);
         }
         let cursor = crate::agents::store::take_cursors(c, &owner.id, 1)?;
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO automations (id, owner_id, spec, enabled, source, revision, cursor, created_at, updated_at, created_by, hook_secret, hook_hint, next_at) \
              VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
@@ -329,6 +330,7 @@ pub(crate) async fn update(code: &Code, owner: &OwnerRef, id: &str, checked: Che
             (None, _) => (None, None, None),
         };
         let cursor = crate::agents::store::take_cursors(c, &owner.id, 1)?;
+        c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, source = ?, revision = revision + 1, cursor = ?, updated_at = ?, hook_secret = ?, hook_hint = ?, next_at = ? WHERE id = ?",
             params![spec_json, checked.spec.enabled as i64, checked.spec.trigger.source(), cursor as i64, now, sealed, h, next_at, id],

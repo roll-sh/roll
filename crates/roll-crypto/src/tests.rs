@@ -104,7 +104,7 @@ fn md5_and_sha1_only_through_legacy() {
         }
         for path in sources(&dir.join("src")) {
             let text = std::fs::read_to_string(&path).unwrap();
-            for (n, line) in production(&text).lines().enumerate() {
+            for (n, line) in production(&text).0.lines().enumerate() {
                 let bytes = line.as_bytes();
                 for pat in NAMES {
                     for (at, _) in line.match_indices(pat) {
@@ -123,6 +123,25 @@ fn md5_and_sha1_only_through_legacy() {
     assert!(found.is_empty(), "MD5 or SHA-1 outside roll_crypto::legacy (name the use there; a FIPS build refuses what protects something): {found:#?}");
 }
 
+
+/// roll search's files (under `crates/search-es/src`) that keep `rand`, and what they draw: nothing
+/// there is a credential or names something only its holder may reach. Sampling and scoring draw
+/// per row or per document, where a call into the module each time would cost what a userspace
+/// generator doesn't. A file that starts making a secret leaves this list.
+const SEARCH_NOT_SECRETS: &[(&str, &str)] = &[
+    ("meta/names.rs", "index, cluster and node UUIDs, and the id of every document indexed without one"),
+    ("search/extra.rs", "random_score's seed when the request gives none"),
+    ("xpack/esql/exec.rs", "ES|QL's SAMPLE command, a draw per row"),
+    ("xpack/esql/value.rs", "ES|QL's SAMPLE aggregation: reservoirs and their order"),
+    ("xpack/ml/dfa.rs", "data frame analytics' randomize_seed when the request gives none"),
+    ("xpack/ml/jobs.rs", "a datafeed's default query_delay, random between one and two minutes as Elasticsearch's is"),
+    ("xpack/ilm_targets.rs", "the four characters ILM puts in a shrunk or downsampled index's name"),
+    ("xpack/inference/services/test.rs", "the YAML suites' test inference services: made-up scores and embeddings"),
+    ("opensearch/ism_run.rs", "the job scheduler's jitter"),
+    ("opensearch/ppl/func.rs", "PPL's rand()"),
+    ("opensearch/srw.rs", "which queries a query set samples"),
+    ("engine/source.rs", "a test's documents, from a seeded generator"),
+];
 
 /// The packages a manifest depends on outside tests: every `…dependencies` table (a target's too) but
 /// `dev-dependencies`, and `[dependencies.<name>]` headers.
@@ -162,45 +181,78 @@ fn sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// A file's code before its test module (`#[cfg(test)]` on a `mod`); a `#[cfg(test)]` helper above it
-/// still counts as code.
-fn production(text: &str) -> &str {
+/// A file's code before its test module (`#[cfg(test)]` on a `mod`), and the module; a
+/// `#[cfg(test)]` helper above it still counts as code.
+fn production(text: &str) -> (&str, &str) {
     for (at, pat) in text.match_indices("#[cfg(test)]") {
         if text[at + pat.len()..].trim_start().starts_with("mod ") {
-            return &text[..at];
+            return text.split_at(at);
         }
     }
-    text
+    (text, "")
 }
 
 /// roll secrets' and roll apps' randomness comes from the module in a FIPS build
 /// (`roll_crypto::random`): keys, seeds, nonces, passwords and tokens alike, in every crate and
 /// file that is roll secrets', roll apps' control plane (its templates' passwords), roll's grant
-/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews and S3's
-/// session tokens. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
-/// Tests are out of scope.
+/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews, S3,
+/// roll Postgres's control plane, roll MCP, Redis, the queue, the CLI, the model gateway's
+/// sign-ins and roll search's REST layer (search-es's `src`, but [`SEARCH_NOT_SECRETS`]). What
+/// still takes the system's is listed in docs/secrets.md, "A FIPS build".
+///
+/// Their tests (`tests/` and test modules) take `roll_crypto::random` too: most of these crates
+/// don't depend on `getrandom` or `rand`'s `OsRng` any more, so a test naming one breaks the
+/// build. Test keys for `rsa` may come from `rand`'s thread RNG (`thread_rng`, `rand::random`):
+/// `rsa` wants an `RngCore`, and a test's key protects nothing. A test's generator seeded with a
+/// number (`StdRng::seed_from_u64`) takes nothing from the system: its bytes are test data.
 #[test]
 fn secrets_randomness_through_roll_crypto() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    // Not roll-seal: its v1 (X25519) is compiled out of a FIPS build and v2 draws from aws-lc itself.
-    for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
-        files.extend(sources(&crates.join(dir)));
+    // Whole crates, their tests too. Not roll-seal: its v1 (X25519) is compiled out of a FIPS build
+    // and v2 draws from aws-lc itself. roll secrets'; roll apps, roll-access's grant secrets and
+    // device codes, and what the products below make credentials, keys and tokens with
+    // (docs/secrets.md, "A FIPS build"); Postgres role passwords and decoy salts, S3's (session
+    // tokens, access keys, SSE salts, the API and replication-target keys), roll MCP's hook secrets
+    // and bridge bearers, Redis's ACL GENPASS, the queue's password salts and SCRAM nonces, and the
+    // CLI's (the fallback file's salt, login's PKCE and state, generated values).
+    let whole = [
+        "roll-secrets", "roll-secrets-chain", "roll-secrets-wrap", "roll-keyshares",
+        "apps-control", "roll-access", "roll-accounts", "code-control", "packages-control", "roll-previews",
+        "pg-control", "s3-store", "roll-mcp", "redis-engine", "mq-core", "roll-cli",
+    ];
+    for c in whole {
+        files.extend(sources(&crates.join(c).join("src")).into_iter().map(|f| (f, false)));
+        files.extend(sources(&crates.join(c).join("tests")).into_iter().map(|f| (f, true)));
     }
-    // roll apps, roll-access's grant secrets and device codes, and what the products below make
-    // credentials, keys and tokens with (docs/secrets.md, "A FIPS build").
-    for dir in ["apps-control/src", "roll-access/src", "roll-accounts/src", "code-control/src", "packages-control/src", "roll-previews/src"] {
-        files.extend(sources(&crates.join(dir)));
-    }
-    let single = ["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs", "roll-auth/src/credentials.rs", "roll-auth/src/dpop.rs"];
-    files.extend(single.map(|f| crates.join(f)));
-    // S3's session tokens (AES-256-GCM: master keys and nonces), access keys and local SSE salts.
-    files.extend(["s3-store/src/sts.rs", "s3-store/src/ids.rs", "s3-store/src/backend/local_sse.rs"].map(|f| crates.join(f)));
+    let single = [
+        "rolld/src/secrets.rs", "roll-auth/src/totp.rs", "roll-auth/src/credentials.rs", "roll-auth/src/dpop.rs",
+        // The model gateway's subscription sign-ins: OAuth `state` values and PKCE verifiers.
+        "model-gateway/src/subscription/oauth.rs",
+    ];
+    files.extend(sources(&crates.join("rolld/src/secrets")).into_iter().chain(single.map(|f| crates.join(f))).map(|f| (f, false)));
+    const ANY: &[&str] = &["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"];
+    const IN_TESTS: &[&str] = &["getrandom::", "OsRng", "rand::rng"];
+    const SEEDED: &str = "rand::rngs::StdRng::seed_from_u64";
     let mut found = Vec::new();
-    for path in files {
+    // roll search's REST layer: its tokens, API key and service token secrets, signing secrets,
+    // password and secret salts, and the ids that are all that names a search someone left open
+    // (async search, scroll, point in time). Every file of its `src` but the ones listed as
+    // making nothing that protects anything; a line there that no longer applies fails too.
+    let search = crates.join("search-es/src");
+    files.extend(sources(&search).into_iter().filter(|f| !SEARCH_NOT_SECRETS.iter().any(|(file, _)| *f == search.join(file))).map(|f| (f, false)));
+    for (file, _) in SEARCH_NOT_SECRETS {
+        let text = std::fs::read_to_string(search.join(file)).unwrap_or_default();
+        if !ANY.iter().any(|p| text.contains(p)) {
+            found.push(format!("search-es/src/{file}: listed in SEARCH_NOT_SECRETS, but takes no randomness of its own"));
+        }
+    }
+    for (path, test) in files {
         let text = std::fs::read_to_string(&path).unwrap();
-        for (n, line) in production(&text).lines().enumerate() {
-            if ["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"].iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
+        let (code, tests) = if test { ("", text.as_str()) } else { production(&text) };
+        let lines = code.lines().map(|l| (l.to_string(), ANY)).chain(tests.lines().map(|l| (l.replace(SEEDED, ""), IN_TESTS)));
+        for (n, (line, banned)) in lines.enumerate() {
+            if banned.iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
                 found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
             }
         }

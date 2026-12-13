@@ -1727,16 +1727,108 @@ Mute: to follow a pull request you had to comment on it.
   comment after the conversation's people, within the same 100, and of a pull request landing or
   closing as `subscribed` ("A pull request you subscribe to landed").
 
+## The fifteenth review (#2631)
+
+A read-only review of release files in parts, the release CLI, generated notes, watching
+releases, reviews in the inbox and subscriptions found no authorization leak. It did find these,
+fixed here:
+
+- A part retried while its first try was still arriving could land after the file was finished and
+  delete a part of it, leaving a listed file whose download broke midway. Finishing now marks the
+  file 'completing' and waits while any part is going up (409 `parts_in_flight`), and a part only
+  ever deletes its bytes when the file is gone. The count of a file's requests going on was a set,
+  so two parts at once let the first to finish clear the other's hold; it's a count now.
+- A part sent twice, or two at once, could leave a digest of bytes that aren't the stored ones; one
+  that failed threw the carried hash away, so finishing read 2 GiB again inside Cloudflare's 100
+  seconds. Such parts now taint the carried hash (finishing reads the parts once), and a failed
+  part leaves it as it was.
+- Generated notes started at the newest release by date. A hotfix released from a branch isn't in
+  main's history, so the notes listed up to 1,000 changesets and said the hotfix was "further
+  back". They start at the nearest release in the tag's own history; asking for one outside it is
+  a 422.
+- A release deleted or made a draft again left its watchers' inbox rows: the badge counted rows
+  the list hid. They go with it now.
+- The 1,000 watchers told were the newest 1,000 watch rows, read access checked after: watchers
+  past them, or ones who lost access, crowded out readers. Watchers are paged until 1,000 readers.
+- A release file named `D:evil.exe`, `CON` or `file:stream` was accepted; on Windows a download
+  saved under it could land outside its folder or on a device. Such names are refused.
+- Subscribers heard nothing of comments on the diff (the diff's own thread people did); a person
+  asked for a review heard nothing more after the request. Both hear now: diff comments reach
+  subscribers, and asking subscribes the reviewer unless they muted it.
+
+## Release clients that finish what they start (#2633)
+
+The fifteenth review's client half:
+
+- `roll code release create` with files makes a draft, uploads, then publishes, so watchers,
+  webhooks and `latest/download/<name>` see the release only once its files are there. A failed
+  upload leaves a draft (the error says how to finish it), not a release a rerun can't make.
+  `--generate-notes` puts generated notes after any given, and `roll code release publish`
+  publishes a draft.
+- An upload answered 429, 502, 503 or 504, or that never got an answer, is sent again up to three
+  times, waiting longer each time (`Retry-After` honoured in the CLI), in the dashboard and the
+  CLI, a part or a whole file alike. One busy answer no longer loses a 2 GiB upload.
+
+## Renaming and replacing a release's file (#2637)
+
+GitHub renames a release's file in place and `gh release upload --clobber` replaces one. roll had
+neither: a misnamed file had to be deleted and uploaded again, and a new build of a file of the
+same name was refused.
+
+- `PATCH /releases/{id}/assets/{asset} {name}` renames a file; its bytes, digest and downloads
+  stay, and its link follows the name. The release card renames inline.
+- Choosing files with names the release has asks first (Replace, Skip, Cancel). A replacement
+  goes up under a name of its own while the old file stays downloadable, then the old one goes and
+  the new one takes the name. `roll code release upload --clobber` does the same; without it a
+  name the release has is refused before anything goes up.
+
+## Releases for agents (#2643)
+
+An agent preparing a release could list releases and create one through MCP, but not draft the
+notes or publish a draft: it had to write the notes itself and couldn't finish what it saved.
+
+- `generate_release_notes` (as `POST /releases/notes`) and `update_release` (as `PATCH
+  /releases/{id}`: a draft published, its title, notes or prerelease mark).
+- Generated notes quote each landed pull request's title, a fork's too: the notes route marks such
+  an answer outside, so lockdown withholds it from an agent as it does a fork's change.
+
+## The inbox, live while it's open (#2646)
+
+The inbox read its rows when it opened and when the tab came back: something new that arrived
+while you were looking at it didn't show until you left and came back.
+
+- An open inbox looks at the unread count every 15 seconds while the tab shows (the sidebar's
+  count looks every minute everywhere), and a count that rose reads the list again: the first
+  page only, as coming back does, keeping the row you're on.
+- A stream per person would mean telling it from every write that writes a row, in many places;
+  the count is one cheap read, and GitHub's notifications page doesn't stream either.
+
+## The inbox past rows in repos you left (#2647)
+
+The list read pages of a person's rows and skipped the ones in repos they can't read now. Five
+pages of a thousand was the budget: someone with more than 5,000 rows in repos they had left saw
+an empty or short inbox, whatever was behind them.
+
+- The list now works out first which of the repos among a person's rows they read now (a short
+  list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
+  are never read, so no number of them hides the rest.
+
+## Picking a tag for a release (#2648)
+
+GitHub's release form picks an existing tag or makes a new one. roll's tag field was free text:
+nothing showed which tags there were, and "Made at, when new" asked where to make a tag that
+already existed (it stays where it is).
+
+- The tag field offers the repo's tags as you type, and still takes a new name.
+- "Made at, when new" shows only for a tag that doesn't exist yet.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The fourteenth review's rest**, most harmful first:
-   - Completeness: MCP tools for files; replacing or renaming a file.
-2. **The twelfth review's rest**, most harmful first:
-   - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: a tag picker; the inbox live while it's open (it
-     reads again on coming back to the tab); cards for scripts Geist lacks.
+1. **The twelfth review's rest**, most harmful first:
+   - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
+     draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
@@ -1747,7 +1839,10 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: a published release's watchers are told inside the
+   publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
+   miss the release); a release published, made a draft and published again tells its watchers
+   again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks

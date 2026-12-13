@@ -419,6 +419,21 @@ async fn stats_languages_and_contributors() {
     assert_eq!(r["stats"]["open_work"], 1);
     assert_eq!(r["stats"]["open_changes"], 1);
     assert_eq!(r["generation"], 4);
+
+    // A new head answers with the last counts at once and recounts in the background, joining the
+    // new changesets' authors onto the last count's.
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "d", "author": { "name": "Dee", "email": "dee@x.dev" }, "files": { "src/d.rs": { "content": "fn d() {}\n" } } }))).await;
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        let r = a.ok("GET", p, None).await;
+        if r["stats"]["contributors"] == 4 {
+            seen = r;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen["stats"]["contributors"], 4, "Dee joins Ada, Bob and Cy");
+    assert_eq!(seen["languages"], json!({ "Rust": 30, "TypeScript": 10 }));
 }
 
 /// A preview backend that hands out a URL and records deletes.
@@ -581,14 +596,18 @@ async fn state_survives_a_restart() {
         cid = c["id"].clone();
         a.ok("POST", &format!("/v1/code/changes/{}/checks", cid.as_str().unwrap()), Some(json!({ "name": "t", "status": "success" }))).await;
         a.ok("PATCH", p, Some(json!({ "name": "renamed", "description": "kept" }))).await;
+        assert_eq!(a.ok("GET", "/v1/code/repos/acme/renamed", None).await["languages"], json!({}));
         let App { code, router, dir } = a;
         drop((code, router));
         dir
     };
     let code = open_in(dir.path(), |_| {});
+    // A node that just started answers from the summary the last one saved, without recounting.
+    code.db.sql().execute("UPDATE repo_summaries SET languages = '{\"Saved\":1}'", ()).unwrap();
     let a = App { router: code_control::api::router(code.clone()), code, dir };
     let r = a.ok("GET", "/v1/code/repos/acme/renamed", None).await;
     assert_eq!(r["head"], head);
+    assert_eq!(r["languages"], json!({ "Saved": 1 }));
     assert_eq!(r["description"], "kept");
     let r = a.send(Request::get("/v1/code/repos/acme/x/tree/main").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY, "redirects persist");
@@ -615,7 +634,11 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
     let p = "/v1/code/repos/acme/x";
     a.req("POST", &format!("{p}/land"), Some(json!({ "message": "before v1", "files": { "a.txt": { "content": "1" } } })), root).await;
-    assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.0, StatusCode::CREATED);
+    let v1 = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.1;
+    // A hotfix released from a branch off v1: newer, but not in main's history.
+    let fix = a.req("POST", &format!("{p}/changesets"), Some(json!({ "base": v1["changeset"], "message": "hotfix", "files": { "h.txt": { "content": "h" } } })), root).await.1;
+    let (s, v) = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.1", "target": fix["id"] })), root).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     for (title, file) in [("Add b", "b.txt"), ("Add c", "c.txt")] {
         let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": title, "message": title, "files": { file: { "content": "x" } } })), root).await;
         assert_eq!(s, StatusCode::CREATED, "{c}");
@@ -630,7 +653,10 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     let (c, b) = (body.find("- Add c by @").unwrap(), body.find("- Add b by @").unwrap());
     assert!(c < b && body.contains("in #2") && body.contains("in #1"), "newest first: {body}");
     assert!(body.contains("## Landed without a pull request") && body.contains("- direct fix ("), "{body}");
-    assert!(!body.contains("before v1") && body.contains("**Full changelog**: v1...v2"), "{body}");
+    assert!(!body.contains("before v1") && body.contains("**Full changelog**: v1...v2"), "the nearest release in its history: {body}");
+    assert!(!body.contains("Only the newest") && !body.contains("hotfix"), "{body}");
+    let (s, v) = a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v1.0.1" })), root).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_an_ancestor")), "{v}");
     // A previous tag that isn't one is a 404; a reader can't ask.
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v0" })), root).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), None).await.0, StatusCode::UNAUTHORIZED);
@@ -684,6 +710,26 @@ async fn a_release_file_goes_up_in_parts() {
     }
     let done = a.req("POST", &format!("{p}/releases/{id}/assets/{later}/complete"), None, root).await.1;
     assert_eq!(done["digest"].as_str(), Some("sha256:36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c"), "{done}");
+    // Finishing waits while a part is still going up (a retry racing its first try): nothing of a
+    // finished file is overwritten or deleted after it's ready.
+    let held = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=held.bin&size=4&part_size=4"), None, root).await.1;
+    let hid = held["id"].as_str().unwrap().to_string();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+    let going = a.send(Request::put(format!("{p}/releases/{id}/assets/{hid}/parts/0")).header("authorization", "Bearer root").body(Body::from_stream(stream)).unwrap());
+    let finish_path = format!("{p}/releases/{id}/assets/{hid}/complete");
+    let (put, early) = tokio::join!(going, async {
+        tx.send(Ok(axum::body::Bytes::from_static(b"ab"))).await.unwrap();
+        // Taken only once the part's handler read the first: it's going up now.
+        tx.send(Ok(axum::body::Bytes::from_static(b"cd"))).await.unwrap();
+        let early = a.req("POST", &finish_path, None, root).await;
+        drop(tx);
+        early
+    });
+    assert_eq!((early.0, early.1["code"].as_str()), (StatusCode::CONFLICT, Some("parts_in_flight")), "{}", early.1);
+    assert_eq!(put.status(), StatusCode::NO_CONTENT);
+    assert_eq!(a.req("POST", &finish_path, None, root).await.0, StatusCode::CREATED);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1/held.bin"), None, None).await, (StatusCode::OK, b"abcd".to_vec()));
     // Past a file's limit, or too many parts: refused before a byte.
     assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=huge.iso&size={}", 3u64 << 30), None, root).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=tiny.bin&size=20000&part_size=1"), None, root).await.0, StatusCode::BAD_REQUEST);
@@ -890,7 +936,20 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{aid}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await.0, StatusCode::NOT_FOUND);
     // Its name is free again once it's gone.
-    assert_eq!(upload("tool-linux.zip", b"new", root).await.status(), StatusCode::CREATED);
+    let res = upload("tool-linux.zip", b"new", root).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let again: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    // Renamed (GitHub's asset name): its bytes stay, its link follows the name; a name another file
+    // has, or one a release can't hold, is refused; a reader can't.
+    let rename_path = format!("{p}/releases/{id}/assets/{}", again["id"].as_str().unwrap());
+    let rename = |to: &str, token: Option<&'static str>| a.req("PATCH", &rename_path, Some(json!({ "name": to })), token);
+    let (s, v) = rename("tool-linux-x64.zip", root).await;
+    assert_eq!((s, v["name"].as_str(), v["size"].as_u64()), (StatusCode::OK, Some("tool-linux-x64.zip"), Some(3)), "{v}");
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1.0.0/tool-linux-x64.zip"), None, None).await, (StatusCode::OK, b"new".to_vec()));
+    upload("other.zip", b"o", root).await;
+    assert_eq!(rename("other.zip", root).await.0, StatusCode::CONFLICT);
+    assert_eq!(rename("CON", root).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(rename("x.zip", None).await.0, StatusCode::UNAUTHORIZED);
     // A draft's files are its writers': a reader gets a 404.
     let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
     let did = draft["id"].as_str().unwrap().to_string();

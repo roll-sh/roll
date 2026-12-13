@@ -1,32 +1,28 @@
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentsSurface, resetAgentsSurface, setAgentsView } from "@/lib/agents-surface";
 import { setActiveClient } from "@/lib/agents-client";
 import { approval, mirrored, project, run, thread } from "@/test/agents";
-import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
+import { agentsHistory, agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { MarkStateProvider } from "../mark-state";
-import { AgentsControl, loadSurface } from "./agents-control";
-import { AgentsPage } from "./agents-page";
+import { AgentsRoute } from "@/test/agents-route";
 import { CanvasEngine } from "./canvas-engine";
 import { defaultProject } from "./new-thread";
-
-// The header loads the canvas lazily (agents-control.tsx): have its code in before a test opens it.
-beforeAll(() => loadSurface(), 30_000);
 
 let conn: { client: AgentsHarness["client"] | null; services: ReturnType<typeof fakeServices> | null; error: string | null } = { client: null, services: null, error: null };
 vi.mock("./use-connection", () => ({ useAgentsConnection: () => conn, useDemoParam: () => false }));
 
 const busy = thread({ status: "running", active_run: "run_1", run_count: 1, activity: "Running `cargo test`" });
 const waiting = thread({ id: "thr_2", title: "Upgrade to Next 16.4", status: "waiting", pending_requests: 1, updated_at: 5 });
-const entities = [mirrored("project", project(), 1), mirrored("thread", busy, 2), mirrored("thread", waiting, 3), mirrored("run", run(), 4), mirrored("request", approval({ thread: "thr_2" }), 5)];
+const entities = [mirrored("project", project({ git: { branch: "main", head: "f35f34cf", remote: "git@github.com:ada/roll.git", dirty: false } }), 1), mirrored("thread", busy, 2), mirrored("thread", waiting, 3), mirrored("run", run(), 4), mirrored("request", approval({ thread: "thr_2" }), 5)];
 
 function setup() {
   const h = agentsHarness({ entities, follow: ["thr_1", "thr_2"] });
   conn = { client: h.client, services: fakeServices(), error: null };
   renderAgents(
     <MarkStateProvider>
-      <AgentsControl />
+      <AgentsRoute />
     </MarkStateProvider>,
     h,
   );
@@ -48,9 +44,9 @@ describe("the agents in the header", () => {
     const pill = screen.getByRole("button", { name: "Agents: 1 running, 1 waiting" });
     expect(pill).toHaveTextContent("1 running");
     await userEvent.click(pill);
-    const popup = screen.getByRole("dialog", { name: "Agents" });
-    expect(within(popup).getByRole("region", { name: "Thread Upgrade to Next 16.4" })).toBeInTheDocument();
-    expect(window.location.hash).toBe("#agents/thr_2");
+    const page = screen.getByRole("main");
+    expect(within(page).getByRole("region", { name: "Thread Upgrade to Next 16.4" })).toBeInTheDocument();
+    expect(agentsHistory.location.href).toBe("/dashboard/agents/thr_2");
     // A record that changes what a card says, not the canvas's shape, still reaches the card (each
     // card follows its own inputs; the canvas keeps its graph).
     const card = () => document.querySelector('[data-card][data-key="t:thr_1"]');
@@ -81,12 +77,14 @@ describe("the agents in the header", () => {
     expect(agentsSurface.get().view).toEqual({ kind: "canvas" });
   });
 
-  it("in the desktop app's main window, opens the Agents window instead of the popup", async () => {
+  it("in the desktop app's main window, opens the Agents window", async () => {
     const openAgents = vi.fn();
     window.rollDesktop = { version: "0.1.0", platform: "darwin", window: "main", setStatus: vi.fn(), notify: vi.fn(), onDeepLink: () => () => {}, openAgents };
     setup();
     await userEvent.click(screen.getByRole("button", { name: "New agent" }));
     expect(openAgents).toHaveBeenCalledWith({ kind: "new" });
+    await userEvent.keyboard("{Meta>},{/Meta}");
+    expect(openAgents).toHaveBeenLastCalledWith({ kind: "settings" });
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -185,22 +183,33 @@ describe("the canvas under a trackpad", () => {
 });
 
 describe("the agents page (/dashboard/agents)", () => {
-  it("follows #agents links as the popup does: where it opens, and one followed later", async () => {
-    const h = agentsHarness({ entities, follow: ["thr_1", "thr_2"] });
-    conn = { client: h.client, services: fakeServices(), error: null };
-    window.history.replaceState(null, "", "/dashboard/agents#agents/thr_2");
-    renderAgents(
-      <MarkStateProvider>
-        <AgentsPage />
-      </MarkStateProvider>,
-      h,
-    );
+  it("follows a direct thread link, walks views with Back and Forward and closes to the dashboard", async () => {
+    agentsHistory.replace("/dashboard/agents/thr_2?owner=acme");
+    setup();
     expect(await screen.findByRole("region", { name: "Thread Upgrade to Next 16.4" })).toBeInTheDocument();
-    act(() => {
-      window.location.hash = "#agents/settings/owner";
-      window.dispatchEvent(new HashChangeEvent("hashchange"));
-    });
+    await userEvent.keyboard("{Meta>},{/Meta}");
+    expect(agentsHistory.location.href).toBe("/dashboard/agents/settings/owner?owner=acme");
+    act(() => agentsHistory.back());
+    expect(agentsSurface.get().view).toEqual({ kind: "thread", thread: "thr_2" });
+    act(() => agentsHistory.forward());
     expect(agentsSurface.get().view).toEqual({ kind: "settings", target: "owner" });
+    await userEvent.keyboard("{Meta>}j{/Meta}");
+    expect(agentsHistory.location.href).toBe("/dashboard");
   });
 
+  it("holds a route change for unsaved project settings, then returns to the page that opened agents", async () => {
+    agentsHistory.replace("/dashboard/inbox?demo");
+    setup();
+    await userEvent.keyboard("{Meta>}j{/Meta}");
+    act(() => setAgentsView({ kind: "settings", target: "p:prj_1" }));
+    await userEvent.click(await screen.findByRole("switch", { name: "Pull merged changes automatically" }));
+    act(() => agentsHistory.push("/dashboard/account"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Save or discard your changes first");
+    expect(agentsHistory.location.pathname).toBe("/dashboard/agents/settings/p%3Aprj_1");
+    await userEvent.click(screen.getByRole("button", { name: "Discard" }));
+    expect(agentsHistory.location.pathname).toBe("/dashboard/account");
+    act(() => agentsHistory.back());
+    await userEvent.keyboard("{Meta>}j{/Meta}");
+    expect(agentsHistory.location.href).toBe("/dashboard/inbox?demo");
+  });
 });

@@ -31,7 +31,7 @@ describe("ConnectAgents", () => {
     await userEvent.click(screen.getByRole("button", { name: "Connect machine" }));
     expect(agents.approveLogin).toHaveBeenCalledWith("acme", "WXYZ-2345", "ada-mbp");
     expect(await screen.findByText("Connected")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open your agents" })).toHaveAttribute("href", "#agents");
+    expect(screen.getByRole("link", { name: "Open your agents" })).toHaveAttribute("href", "/dashboard/agents?owner=acme");
   });
 
   it("mints a machine token and shows it once", async () => {

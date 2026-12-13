@@ -8,12 +8,21 @@ use std::sync::atomic::{AtomicI64, Ordering};
 #[test]
 fn pools_to_one_server_share_its_connection_cap() {
     let Some(url) = std::env::var(code_sql::TEST_DATABASE_ENV).ok().filter(|u| !u.is_empty()) else { return };
-    code_sql::limit_connections(&url, 3).unwrap();
+    let cap = code_sql::limit_connections(&url, 3).unwrap();
     let prefix = format!("t_cap_{}", std::process::id());
     // More pools than the cap, each allowed more than the cap on its own.
     let pools: Vec<Db> = (0..5).map(|i| Db::connect(&url, &format!("{prefix}_{i}"), code_sql::PgOptions { max_connections: 4, ..Default::default() }).unwrap()).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let _listening = rt.block_on(async { pools[0].listen("cap_test").unwrap() });
+    // More channels and schemas than slots. All must listen and leave room for writes.
+    let mut listeners: Vec<_> = pools.iter().enumerate().map(|(i, db)| db.listen(&format!("cap_test_{i}")).unwrap()).collect();
+    rt.block_on(async {
+        for rx in &mut listeners {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.changed()).await.unwrap().unwrap();
+        }
+        pools[0].write(|c| c.execute_batch("NOTIFY cap_test_4")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), listeners[4].changed()).await.unwrap().unwrap();
+        assert!(!listeners[0].has_changed().unwrap());
+    });
     for db in &pools {
         db.ensure_schema("CREATE TABLE IF NOT EXISTS n (k INTEGER PRIMARY KEY, v INTEGER NOT NULL)").unwrap();
         db.execute("INSERT INTO n (k, v) VALUES (1, 0)", ()).unwrap();
@@ -37,6 +46,17 @@ fn pools_to_one_server_share_its_connection_cap() {
     assert!((2..=3).contains(&most), "{most} connections open at most (the cap is 3, one of them listening)");
     let total: i64 = pools.iter().map(|db| db.query_row("SELECT v FROM n WHERE k = 1", (), |r| r.get::<_, i64>(0)).unwrap()).sum();
     assert_eq!(total, 200);
+    // With LISTEN and a lease using all the ordinary slots, placement
+    // must still work. Growing lets another product run beside the lease.
+    let placement = Db::connect_membership(&url, &format!("{prefix}_0"), Default::default()).unwrap();
+    pools[0].read::<_, code_sql::Error>(|_| {
+        assert_eq!(placement.query_row("SELECT 1", (), |r| r.get::<_, i64>(0))?, 1);
+        cap.resize(4);
+        assert_eq!(pools[1].query_row("SELECT 1", (), |r| r.get::<_, i64>(0))?, 1);
+        cap.resize(3);
+        Ok(())
+    }).unwrap();
+    drop(placement);
     for (i, db) in pools.iter().enumerate() {
         db.write(|c| c.execute_batch(&format!("DROP SCHEMA {prefix}_{i} CASCADE"))).unwrap();
     }

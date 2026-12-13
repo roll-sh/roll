@@ -6,8 +6,9 @@ use crate::{Error, Result, Row, RowRef, SqliteOptions, ValueRef};
 use parking_lot::{Mutex, MutexGuard};
 use rusqlite::Connection;
 use rusqlite::types::{ToSqlOutput, ValueRef as SqRef};
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// WAL pages (4 KiB) the writer lets build up before it checkpoints inside a commit. The
@@ -19,7 +20,24 @@ pub(crate) struct Sqlite {
     readers: Vec<Mutex<Connection>>,
     pub(crate) wal: WalSync,
     /// In-process wake-ups ([`crate::Db::listen`], [`crate::Db::notify_after_commit`]).
-    listeners: Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    listeners: Arc<Channels>,
+}
+
+type Channels = Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>;
+
+// Independently opened pools on the same file also share committed work.
+fn listeners(path: &Path) -> Arc<Channels> {
+    static FILES: OnceLock<Mutex<HashMap<PathBuf, Weak<Channels>>>> = OnceLock::new();
+    let Ok(path) = path.canonicalize() else { return Arc::default() };
+    let mut files = FILES.get_or_init(Default::default).lock();
+    files.retain(|_, v| v.strong_count() > 0);
+    let entry = files.entry(path).or_default();
+    if let Some(channels) = entry.upgrade() {
+        return channels;
+    }
+    let channels = Arc::default();
+    *entry = Arc::downgrade(&channels);
+    channels
 }
 
 /// SQLite counts every allocation under one process-wide mutex (`SQLITE_CONFIG_MEMSTATUS`, on in
@@ -55,14 +73,23 @@ impl Sqlite {
                 Ok(Mutex::new(r))
             })
             .collect::<Result<_>>()?;
-        let db = Arc::new(Sqlite { writer: Mutex::new(conn), readers, wal: WalSync::new(path), listeners: Mutex::new(Default::default()) });
+        let db = Arc::new(Sqlite { writer: Mutex::new(conn), readers, wal: WalSync::new(path), listeners: listeners(path) });
         crate::durable::spawn_checkpointer(path, Arc::downgrade(&db))?;
         Ok(db)
     }
 
-    /// A wake-up for `notify(channel)` on this handle (any clone of it, in this process).
+    /// A wake-up for `notify(channel)` on this database file in this process.
     pub(crate) fn listen(&self, channel: &str) -> tokio::sync::watch::Receiver<u64> {
         self.listeners.lock().entry(channel.to_string()).or_insert_with(|| tokio::sync::watch::channel(0).0).subscribe()
+    }
+
+    pub(crate) fn with_wakes<T, E>(&self, write: impl FnOnce(&crate::Wakes) -> Result<T, E>) -> Result<T, E> {
+        let wakes = crate::Wakes::default();
+        let value = write(&wakes)?;
+        for channel in wakes.into_inner() {
+            self.notify(channel);
+        }
+        Ok(value)
     }
 
     pub(crate) fn notify(&self, channel: &str) {

@@ -3558,7 +3558,7 @@ fn fill_vars(app: &str, vars: &std::collections::BTreeMap<String, apps_build::pr
             VarSpec::Value(v) => v.clone(),
             VarSpec::Generate(_) => {
                 let mut b = [0u8; 32];
-                getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("{e}"))?;
+                roll_crypto::random(&mut b);
                 b.iter().map(|x| format!("{x:02x}")).collect()
             }
             VarSpec::Ask(q) => {
@@ -4389,12 +4389,24 @@ pub enum DataCmd {
     /// rows tab-separated (NULL for a null), and on stderr what was cut.
     Query {
         /// The statement, or the MongoDB query as JSON.
-        query: String,
+        #[arg(required_unless_present = "saved", conflicts_with = "saved")]
+        query: Option<String>,
+        /// A saved query's id (`roll apps data saved`), run as it was saved.
+        #[arg(long)]
+        saved: Option<String>,
         #[command(flatten)]
         target: Target,
         /// At most this many rows (1-500).
         #[arg(long, default_value_t = 100)]
         limit: u32,
+        /// The rows as CSV (formula-like fields start with '), what was cut on stderr.
+        #[arg(long)]
+        csv: bool,
+    },
+    /// A template service's saved queries (the Data tab's): id, name and text, tab-separated.
+    Saved {
+        #[command(flatten)]
+        target: Target,
     },
 }
 
@@ -4416,9 +4428,38 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        DataCmd::Query { query, target, limit } => {
+        DataCmd::Saved { target } => {
             let svc = service(api, &target).await?;
-            let a = api.post(&format!("{}/template/query", env_path(&svc, &target.env)), json!({ "query": query, "limit": limit })).await?;
+            let l = api.get(&format!("{}/template/queries", env_path(&svc, &target.env))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&l)?);
+                return Ok(());
+            }
+            for q in l.as_array().into_iter().flatten() {
+                println!("{}\t{}\t{}", s(&q["id"]), s(&q["name"]), s(&q["query"]).replace('\n', " "));
+            }
+            return Ok(());
+        }
+        DataCmd::Query { query, saved, target, limit, csv } => {
+            let svc = service(api, &target).await?;
+            let path = format!("{}/template/query", env_path(&svc, &target.env));
+            let mut body = match saved {
+                Some(id) => json!({ "saved": id, "limit": limit }),
+                None => json!({ "query": query, "limit": limit }),
+            };
+            if csv {
+                body["format"] = json!("csv");
+                let res = api.open_post_stream(&path, &body).await?;
+                let cut = res.headers().get("x-roll-cut").and_then(|v| v.to_str().ok()).map(str::to_string);
+                print!("{}", res.text().await?);
+                match cut.as_deref() {
+                    Some("rows") => eprintln!("(the first {limit}: there are more)"),
+                    Some("bytes") => eprintln!("(up to 1 MiB of output: there are more)"),
+                    _ => {}
+                }
+                return Ok(());
+            }
+            let a = api.post(&path, body).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&a)?);
                 return Ok(());
@@ -7561,7 +7602,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
 pub(crate) fn new_token() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect()
 }
 

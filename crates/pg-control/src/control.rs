@@ -994,7 +994,7 @@ impl Control {
         // First in Postgres: this fails for a role that exists, which must never become a decoy.
         self.query(&ep.id, &format!("CREATE ROLE {role} NOLOGIN"), SqlAs::Internal).await?;
         let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("os randomness: {e}"))?;
+        roll_crypto::random(&mut salt);
         use base64::Engine as _;
         if let Err(e) = self.store.insert_decoy_role(project_id, role, &base64::engine::general_purpose::STANDARD.encode(salt)) {
             let _ = self.query(&ep.id, &format!("DROP ROLE IF EXISTS {role}"), SqlAs::Internal).await;

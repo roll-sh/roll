@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio_rustls::rustls;
 
 /// The supervisor's protocol (src/supervise.rs, `PROTOCOL`).
-const PROTOCOL: &str = "roll-swap-protocol-1";
+const PROTOCOL: &str = "roll-swap-protocol-2";
 /// The image's own build: what runs until the fleet's desired release names another.
 const IMAGE: &str = "image";
 
@@ -232,6 +232,103 @@ async fn https_info(port: u16, roots: Arc<rustls::RootCertStore>) -> Result<Stri
     Ok(commit_of(body))
 }
 
+const FLEET: &str = "redis,streams,tasks,storage,nosql,queues,code,search";
+const ADMIN: &str = "swap-test-admin-token-0123456789abcdef";
+
+fn edge_env(certs: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("ROLL_EDGE", "1".to_string()),
+        // Each child's own API (`--cluster-listen`) is on every interface, as on the fleet.
+        ("ROLL_ADMIN_TOKEN", ADMIN.into()),
+        ("ROLL_EDGE_DOMAIN", "roll.localhost".into()),
+        ("ROLL_EDGE_SITE_DOMAIN", "rollsite.test".into()),
+        ("ROLL_EDGE_REGION", "r1".into()),
+        ("ROLL_EDGE_CERT_DIR", certs.display().to_string()),
+        ("ROLL_QUEUES_USER", "roll-admin".into()),
+        ("ROLL_QUEUES_PASSWORD", "swap-test-queues-password".into()),
+    ]
+}
+
+/// A disposable, otherwise empty Postgres 18 database, shared only by these
+/// nodes (deploy/cloud/README.md, "Swaps"). Run explicitly: it locks a table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ROLL_SWAP_TEST_DATABASE"]
+async fn three_swapping_nodes_share_twenty_one_sessions() {
+    let url = std::env::var("ROLL_SWAP_TEST_DATABASE").unwrap();
+    let (db, driver) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(driver);
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let mut nodes = Vec::new();
+    for id in ["a", "b", "c"] {
+        let home = dir.path().join(id);
+        let mut env = edge_env(&home.join("certs"));
+        env.extend([
+            ("ROLL_SYSTEM_DATABASE", url.clone()),
+            ("ROLL_SYSTEM_DB_CONNECTIONS", "7".into()),
+            ("TOKIO_WORKER_THREADS", "2".into()),
+            ("ROLL_EDGE_DRAIN_DELAY", "0".into()),
+        ]);
+        nodes.push(start_node(&home, &source, id, FLEET, ",ROLL_EDGE_HTTPS=127.0.0.1:0", &env).await);
+    }
+    rolld_release(&source, "new");
+    let http = reqwest::Client::builder().pool_max_idle_per_host(0).timeout(Duration::from_secs(3)).build().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let mut probes = Vec::new();
+    for n in &nodes {
+        let (h, url) = (http.clone(), format!("{}/healthz", n.api));
+        probes.push(hammer("healthz", stop.clone(), failures.clone(), move || {
+            let (h, url) = (h.clone(), url.clone());
+            async move { get(&h, url).await }
+        }));
+    }
+    let started = Instant::now();
+    desire(&source, IMAGE, Some("new"));
+    for n in &nodes {
+        n.wait("staged", |r| r["staged_ready"] == true).await;
+    }
+    eprintln!("three children staged in {:?}", started.elapsed());
+    let sessions: i64 = db.query_one("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid()", &[]).await.unwrap().get(0);
+    assert!((12..=21).contains(&sessions), "{sessions} client sessions with six processes live");
+
+    // Stall only the repo listing. Another request on the same control pool
+    // and a fresh health connection must both still be served on every node.
+    db.batch_execute("BEGIN; LOCK TABLE code_control.repo_topics IN ACCESS EXCLUSIVE MODE").await.unwrap();
+    let mut slow = Vec::new();
+    for n in &nodes {
+        let req = reqwest::Client::new().get(format!("{}/v1/code/repos", n.api)).bearer_auth(ADMIN);
+        slow.push(tokio::spawn(req.send()));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = db.query_one("SELECT count(*) FROM pg_locks WHERE relation='code_control.repo_topics'::regclass AND NOT granted", &[]).await.unwrap().get(0);
+        if waiting >= 3 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "only {waiting} blocked listings");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for n in &nodes {
+        http.get(format!("{}/v1/code/owners", n.api)).bearer_auth(ADMIN).send().await.unwrap().error_for_status().unwrap();
+    }
+    db.batch_execute("COMMIT").await.unwrap();
+    for r in slow {
+        r.await.unwrap().unwrap().error_for_status().unwrap();
+    }
+    let mut flipped = json!({});
+    for n in &nodes {
+        flipped[&n.id] = json!("new");
+        record(&source, json!({"image": IMAGE, "serve": IMAGE, "next": "new", "nodes": flipped}));
+        n.wait("switched", |r| r["serving"] == "new" && r["retiring"] == 0).await;
+    }
+    stop.store(true, Ordering::SeqCst);
+    for probe in probes {
+        assert!(!probe.await.unwrap().is_empty());
+    }
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+}
+
 /// A deploy, on a node with the edge on as on the fleet (every product but Postgres): `next`
 /// stages the build beside the one serving, `serve` hands over. Every request made meanwhile,
 /// each on a new connection, is answered: the API's, HTTPS through the edge, and `/healthz` (the
@@ -242,18 +339,7 @@ async fn a_swap_to_another_build_fails_no_request() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let certs = dir.path().join("certs");
-    let edge = [
-        ("ROLL_EDGE", "1".to_string()),
-        // Each child's own API (`--cluster-listen`) is on every interface, as on the fleet.
-        ("ROLL_ADMIN_TOKEN", "swap-test-admin-token-0123456789abcdef".into()),
-        ("ROLL_EDGE_DOMAIN", "roll.localhost".into()),
-        ("ROLL_EDGE_SITE_DOMAIN", "rollsite.test".into()),
-        ("ROLL_EDGE_REGION", "r1".into()),
-        ("ROLL_EDGE_CERT_DIR", certs.display().to_string()),
-        ("ROLL_QUEUES_USER", "roll-admin".into()),
-        ("ROLL_QUEUES_PASSWORD", "swap-test-queues-password".into()),
-    ];
-    let node = start(dir.path(), "redis,streams,tasks,storage,nosql,queues,code,search", ",ROLL_EDGE_HTTPS=127.0.0.1:0", &edge).await;
+    let node = start(dir.path(), FLEET, ",ROLL_EDGE_HTTPS=127.0.0.1:0", &edge_env(&certs)).await;
     assert_eq!(report(&node.source)["serving"], IMAGE);
     let https_port: u16 = node.shared["ROLL_EDGE_HTTPS"].as_str().unwrap().rsplit_once(':').unwrap().1.parse().unwrap();
     let mut roots = rustls::RootCertStore::empty();

@@ -395,6 +395,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# Verifying a 276 MiB clone pack takes almost ten seconds with unoptimised SHA-256.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Image codecs: unoptimised, an AVIF encode or a 12 MP decode takes many seconds in tests.
 [profile.dev.package.rav1e]
 opt-level = 3

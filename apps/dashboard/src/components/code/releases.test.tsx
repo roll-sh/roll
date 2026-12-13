@@ -111,3 +111,65 @@ it("generates notes after what's written", async () => {
   expect(JSON.parse(String(init?.body))).toEqual({ tag: "v2", target: "main" });
   fetched.mockRestore();
 });
+
+const withFile: Release = { ...release, assets: [{ id: "ras_old", name: "a.zip", size: 4, content_type: "application/zip", downloads: 2, created_at: 1, digest: null }] };
+
+/** A file of a name the release has: asked first, then the new one goes up under a name of its
+ *  own, the old one goes and the new one takes its name (no moment without the file). */
+it("replaces a file of the same name once asked", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => (init?.method === "PATCH" ? Response.json({ id: "ras_new", name: "a.zip" }) : new Response(null, { status: 204 })));
+  const changed = vi.fn();
+  const { container } = render(<ReleaseCard repo="acme/x" open release={withFile} now={1_700_000_100_000} writer linked={false} onChanged={changed} />);
+  fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files: [new File(["new!"], "a.zip")] } });
+  expect(await screen.findByText("a.zip is on this release already.")).toBeInTheDocument();
+  expect(FakeXhr.sent).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Replace it" }));
+  const up = await vi.waitFor(() => FakeXhr.sent[0] ?? Promise.reject(new Error("not sent")));
+  expect(up.url).toMatch(/assets\?name=\.a\.zip\.[0-9a-f]+$/);
+  up.answer(201, { id: "ras_new", name: ".a.zip.1", size: 4, content_type: "application/zip", downloads: 0, created_at: 2, digest: null });
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
+  const calls = fetched.mock.calls.map(([url, init]) => `${init?.method} ${String(url).split("/assets/")[1]}`);
+  expect(calls).toEqual(["DELETE ras_old", "PATCH ras_new"]);
+  expect(JSON.parse(String(fetched.mock.calls[1][1]?.body))).toEqual({ name: "a.zip" });
+  fetched.mockRestore();
+});
+
+/** A file renamed in place: its bytes stay, its link follows. */
+it("renames a file", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ id: "ras_old", name: "tool.zip" }));
+  render(<ReleaseCard repo="acme/x" open release={withFile} now={1_700_000_100_000} writer linked={false} onChanged={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "Rename a.zip" }));
+  fireEvent.change(screen.getByLabelText("New name for a.zip"), { target: { value: "tool.zip" } });
+  fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+  await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+  const [url, init] = fetched.mock.calls[0];
+  expect(String(url).endsWith("/releases/rel_1/assets/ras_old")).toBe(true);
+  expect(init?.method).toBe("PATCH");
+  expect(JSON.parse(String(init?.body))).toEqual({ name: "tool.zip" });
+  fetched.mockRestore();
+});
+
+/** A release of a tag there is already (GitHub's tag picker): offered as you type, and no branch
+ *  to make it at, since it stays where it is. */
+it("offers the tags there are, and asks where only for a new one", () => {
+  render(<ReleaseForm repo="acme/x" defaultBranch="main" branches={["main", "dev"]} tags={["v1.0.0", "v1.1.0"]} onCancel={() => {}} onSaved={() => {}} />);
+  const tag = screen.getByRole("combobox", { name: "Tag" });
+  const options = [...document.querySelectorAll(`#${CSS.escape(tag.getAttribute("list") ?? "")} option`)].map((o) => o.getAttribute("value"));
+  expect(options).toEqual(["v1.0.0", "v1.1.0"]);
+  fireEvent.change(tag, { target: { value: "v1.1.0" } });
+  expect(screen.queryByRole("combobox", { name: "Made at, when new" })).toBeNull();
+  fireEvent.change(tag, { target: { value: "v2.0.0" } });
+  expect(screen.getByRole("combobox", { name: "Made at, when new" })).toBeInTheDocument();
+});
+
+/** A release of a tag there is already asks no branch of the server (one behind main would be refused). */
+it("sends no target for a tag there is already", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ ...release, tag: "v1.1.0" }, { status: 201 }));
+  render(<ReleaseForm repo="acme/x" defaultBranch="main" branches={["main"]} tags={["v1.1.0"]} onCancel={() => {}} onSaved={() => {}} />);
+  fireEvent.change(screen.getByRole("combobox", { name: "Tag" }), { target: { value: "v1.1.0" } });
+  fireEvent.click(screen.getByRole("button", { name: "Publish release" }));
+  await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+  expect(JSON.parse(String(fetched.mock.calls[0][1]?.body)).target).toBeUndefined();
+  fetched.mockRestore();
+});
