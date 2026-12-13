@@ -16,6 +16,8 @@ import type {
 } from "@/lib/agents-api";
 import { coming, idleCompactionOf, machineState, reachable } from "@/lib/agents-api";
 import { readyPlan } from "@/lib/agents-plan";
+import { gatewayEndpoint } from "./gateway/shared";
+import { AccountNeeded } from "./model-access";
 import { ContextMeter } from "./context-meter";
 import { compactsOnReturn, formatContextTokens } from "@/lib/agents-context";
 import { runsOf } from "@/lib/agents-store";
@@ -598,6 +600,7 @@ export function Composer({
       }}
       data-nodrag
     >
+      {mode.kind === "new" && gatewayEndpoint(mode.machine) && <AccountNeeded machine={mode.machine} provider={provider} />}
       {asked ? (
         // T3's attached banner: tucked 1rem under the card's top edge (the padding keeps its rows clear), scrolling on its own past 24rem or 40% of the screen.
         <div className="mx-[1.375rem] -mb-4 rounded-t-2xl border border-b-0 border-outline bg-raised pt-3 pb-5 transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none">

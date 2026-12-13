@@ -5,7 +5,7 @@ import { cloneLabel, coming, isBusy, isRunning, machineState, osName, reachable,
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import { hideAgents, setAgentsView } from "@/lib/agents-surface";
-import { btn, primary } from "../ui";
+import { btn } from "../ui";
 import { AutomationChip, useThreadOrigin } from "./automations/chip";
 import { ChangeChip, changeStatusLabel, WorkChip } from "./change";
 import { ContextMeter } from "./context-meter";
@@ -21,7 +21,6 @@ import { MachineIcon, ProjectIcon, tint as tintStyle } from "./identity";
 import { LifetimeLine, RoleChip } from "./machine-role";
 import { machineTint, projectColor, type Tint } from "@/lib/agents-identity";
 import { useAgents } from "./use-agents";
-import { MoreProjects } from "./machine-projects";
 import { useMachineActions } from "./machine-actions";
 import { useProjectActions } from "./project-actions";
 import { openMachineSettings, ProviderSetup } from "./provider-setup";
@@ -320,7 +319,6 @@ export function MachineNode({ machine }: { machine: Machine }) {
         <ViaChips machine={machine} />
         {!setup && <CardAccountNeeded machine={machine} />}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
-        <MoreProjects machine={machine} onAdd={add} />
         {reachable(machine) && projects === 0 && (
           <button data-nodrag onClick={add} className={`${btn} w-full justify-center`}>
             <FolderPlus className="size-3.5" /> Add a project
@@ -350,10 +348,13 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   const home = rollProjectOf(useRollProjects(), project.repo);
   // The same actions everywhere a project shows (its settled and archived conversations among them).
   const actions = useProjectActions(project, { remove: () => void run("remove", () => client.run(machine!.id, { type: "project.remove", project: project.id })) });
-  // A click goes into the project's space (its threads by status), as F does from the keyboard;
-  // Enter keeps opening its settings. Its own buttons, links and menus keep their clicks.
+  // Before the first thread the card does what the project row did: launch here, or
+  // open settings if it can't run. Once there's work, a click drills into it as F does.
   const { drill, drilled } = useCanvasFolds();
-  const enter = drill && drilled !== project.id && stats.threads > 0 ? () => drill(project.id) : undefined;
+  const start = startNew && runnable && !project.clone_status ? () => startNew(project.id) : undefined;
+  const open = !stats.threads ? start ?? (() => setAgentsView({ kind: "settings", target: `p:${project.id}` })) : undefined;
+  const enter = open ?? (drill && drilled !== project.id ? () => drill(project.id) : undefined);
+  const title = open ? (start ? `Start an agent in ${project.name}` : `${project.name} settings`) : `Open ${project.name}: its threads by status (F)`;
   return (
     <div
       onClick={
@@ -366,13 +367,14 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           enter();
         })
       }
-      title={enter ? `Open ${project.name}: its threads by status (F)` : undefined}
+      title={enter ? title : undefined}
       className={enter ? "cursor-pointer" : undefined}
     >
     <Card width={272} tint={projectColor(project)} label={`Project ${project.name}`}>
       <TintedHeader>
         <ProjectIcon project={project} className="size-6" />
         <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{project.name}</span>
+        {!stats.threads && <span className="text-[11.5px] text-subtle">0 threads</span>}
         <HoverActions>
           {startNew && !project.clone_status && (
             <Tool label={runnable ? "New agent here (or drag onto the canvas)" : (notReadyReason(machine) ?? "New agent here")} launch={`p:${project.id}`} disabled={!runnable} onClick={() => startNew(project.id)}>
@@ -428,8 +430,8 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
       )}
       {!project.clone_status && !stats.threads && startNew && online && (
         <div className="px-3 pb-3">
-          {runnable ? (
-            <button data-nodrag onClick={() => startNew(project.id)} className={`${primary} w-full justify-center`}>
+          {start ? (
+            <button data-nodrag onClick={start} className={`${btn} w-full justify-center`}>
               <Plus className="size-3.5" /> Start an agent
             </button>
           ) : (

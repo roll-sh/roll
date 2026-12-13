@@ -227,7 +227,29 @@ export function deriveGraph(data: AgentsData, opts: GraphOptions = {}): Graph {
     if (!n.parent) continue;
     edges.push({ from: n.parent, to: n.key, busy: n.busy, dashed: n.relation === "fork", tint: n.tint });
   }
+  // A project has one checkout and layout parent. Other machines working on that same
+  // project ID get an edge only. Distinct checkouts of the same repo keep their own cards.
+  const shared = new Set<string>();
+  const link = (machine: MachineId, id: ProjectId) => {
+    const p = nodes.get(keyOf.project(id));
+    const from = keyOf.machine(machine);
+    if (!p || p.parent === from || !nodes.has(from)) return;
+    const pair = `${from}>${p.key}`;
+    if (shared.has(pair)) return;
+    shared.add(pair);
+    edges.push({ from, to: p.key, busy: false, dashed: false, tint: p.tint });
+  };
+  for (const r of visible) link(r.machine, r.value.project);
+  for (const r of terminals) if (r.value.project && nodes.has(keyOf.terminal(r.value.id))) link(r.machine, r.value.project);
   return { roots, nodes, edges };
+}
+
+/** Links to a shared project survive rebuilding the tree's edges from its layout parents. */
+export function sharedProjectEdges(graph: Graph): GraphEdge[] {
+  return graph.edges.filter(({ from, to }) => {
+    const target = graph.nodes.get(to);
+    return target?.kind === "project" && target.parent !== from;
+  });
 }
 
 const sameList = <T>(a: readonly T[], b: readonly T[], eq: (x: T, y: T) => boolean = Object.is) => a.length === b.length && a.every((x, i) => eq(x, b[i]));
@@ -296,7 +318,7 @@ export function absorbChildren(graph: Graph): Absorbed {
     nodes.set(n.key, parent === n.parent && busy === n.busy ? { ...n, children: [] } : { ...n, parent, busy, relation: parent === n.parent ? n.relation : null, children: [] });
   }
   for (const n of nodes.values()) if (n.parent) nodes.get(n.parent)?.children.push(n.key);
-  const edges: GraphEdge[] = [];
+  const edges = sharedProjectEdges(graph);
   for (const n of nodes.values()) if (n.parent && nodes.has(n.parent)) edges.push({ from: n.parent, to: n.key, busy: n.busy, dashed: false, tint: n.tint });
   return { graph: { roots: graph.roots.filter((r) => nodes.has(r)), nodes, edges }, inside, host };
 }
@@ -304,40 +326,6 @@ export function absorbChildren(graph: Graph): Absorbed {
 /** Settled, or snoozed (the daemon wakes it): off the canvas, on the sidebar's shelves. */
 export function shelved(t: Thread): boolean {
   return t.inbox.settle?.state === "settled" || t.inbox.snooze !== null;
-}
-
-export interface Collapsed {
-  graph: Graph;
-  /** Per machine id, the projects it lists instead of drawing them (name order). */
-  unused: ReadonlyMap<MachineId, readonly ProjectId[]>;
-}
-
-/**
- * The canvas without the projects that have nothing on it (docs/code/agents.md, "Canvas"): a
- * project card under a machine with no card under it (no thread, terminal or pin in this view,
- * after the display's filters) isn't drawn; its machine lists it instead. `keep` says which stay
- * anyway (pinned, focused, named by the view's filter). Projects as the anchors (grouped by
- * project) aren't under a machine, so they always stay.
- */
-export function collapseUnused(graph: Graph, keep: (project: ProjectId) => boolean): Collapsed {
-  const drop = new Set<string>();
-  const unused = new Map<MachineId, ProjectId[]>();
-  for (const n of graph.nodes.values()) {
-    if (n.kind !== "project" || n.children.length > 0 || keep(n.id)) continue;
-    const parent = n.parent ? graph.nodes.get(n.parent) : undefined;
-    if (parent?.kind !== "machine") continue;
-    drop.add(n.key);
-    const list = unused.get(parent.id);
-    if (list) list.push(n.id);
-    else unused.set(parent.id, [n.id]);
-  }
-  if (!drop.size) return { graph, unused };
-  const nodes = new Map<string, GraphNode>();
-  for (const n of graph.nodes.values()) {
-    if (drop.has(n.key)) continue;
-    nodes.set(n.key, n.children.some((c) => drop.has(c)) ? { ...n, children: n.children.filter((c) => !drop.has(c)) } : n);
-  }
-  return { graph: { roots: graph.roots, nodes, edges: graph.edges.filter((e) => !drop.has(e.to)) }, unused };
 }
 
 /** How many of a project's threads the overview shows before it folds the quiet ones (`foldQuiet`). */
@@ -378,8 +366,7 @@ export interface FoldOptions {
  * A busy project stays readable (docs/code/agents.md, "Canvas"): per container, every thread that
  * matters now keeps its card (working, waiting on you, failed, open beside the canvas, pinned, or
  * with any of that under it), the most recently active of the rest fill up to `shown` cards, and
- * the others fold into one card after them. 2 threads or 200, a project is a few cards, the way
- * unused projects fold into their machine's "3 more projects" (`collapseUnused`).
+ * the others fold into one card after them. 2 threads or 200, a project is a few cards.
  */
 export function foldQuiet(graph: Graph, opts: FoldOptions): Folds {
   const folded = new Map<string, Fold>();

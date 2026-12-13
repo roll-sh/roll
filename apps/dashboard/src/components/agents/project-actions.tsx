@@ -1,6 +1,6 @@
 /**
  * What can be done with a project, the same everywhere it shows (docs/code/agents.md,
- * "Projects"): its card's ⋯, its row under a machine's folded projects, its group in the sidebar
+ * "Projects"): its card's ⋯, its group in the sidebar
  * and ⌘K's "Project: …". `useProjectActions` is the one list; `ProjectDialogs` shows the dialogs
  * they open (one host for the page).
  *

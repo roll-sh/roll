@@ -6,7 +6,7 @@ import { Link } from "@/components/link";
 import { isBusy, reachable, type Thread } from "@/lib/agents-api";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { setActiveClient, type AgentsClient } from "@/lib/agents-client";
-import { absorbChildren, collapseUnused, deriveGraph, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
+import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
 import { emptyData, runsOf, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import type { Direction, Size } from "@/lib/agents-layout";
 import { closePalette, noteThreadOpen, openPalette, togglePalette } from "@/lib/agents-palette";
@@ -1142,9 +1142,14 @@ function CanvasViewBody({
   const hidden = useSignInTerminals();
   const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden }), [graphData, showArchived, expanded, docked, hidden]);
   const display = view.display;
+  // An explicit reveal (a deep link, ⌘K) can show a project hidden by Display
+  // without changing the saved view or putting the canvas into single-project mode.
+  const [revealedProject, revealProject] = useState<string | null>(null);
+  useEffect(() => revealProject(null), [view.id, display.hide?.includes("emptyProjects")]);
   const viewed = useMemo(() => {
     const g = applyView(whole, data, { filter, pins: view.pins }, Date.now());
     return applyDisplay(g, display, {
+      keepProject: (id) => id === focused || id === revealedProject || !!filter.projects?.includes(id) || !!data.projects.get(id)?.value.clone_status,
       // Idle: nothing going on and nothing unseen (a finished run you haven't opened stays).
       idle: (id) => {
         const t = data.threads.get(id)?.value;
@@ -1155,7 +1160,7 @@ function CanvasViewBody({
       },
       name: (k) => data.projects.get(k.slice(2))?.value.name ?? k,
     });
-  }, [whole, data, filter, view.pins, display]);
+  }, [whole, data, filter, view.pins, display, focused, revealedProject]);
   const narrowed = useMemo(() => (focused ? focusOn(viewed, `p:${focused}`) : viewed), [viewed, focused]);
   // The canvas at scale (docs/code/agents.md, "Canvas"): the overview shows each project's work
   // that matters now and folds its quiet threads into one card; drilled into a project (its space,
@@ -1225,17 +1230,10 @@ function CanvasViewBody({
     if (t.change && changeTone(t.change.status) === "bad") return true;
     return !!latestInside.current.get(key)?.some((r) => r.status !== "done" && r.status !== "idle");
   }, []);
-  // Projects with nothing on the canvas fold into their machine's "3 more projects", unless pinned
-  // onto the view, focused, or named by its filter.
-  const collapsed = useMemo(() => {
-    if (display.projects === "all") return { graph: folded, unused: new Map<string, readonly string[]>() };
-    const keep = new Set([...(display.keep ?? []), ...(filter.projects ?? []), ...(focused ? [focused] : [])]);
-    return collapseUnused(folded, (p) => keep.has(p) || !!data.projects.get(p)?.value.clone_status);
-  }, [folded, display.projects, display.keep, filter.projects, focused, data.projects]);
   // Kept while its shape is (`sameGraph`): the canvas renders again only when that changes.
   const shaped = useRef<Graph | null>(null);
   // Forks and subagents show on their thread's card, not as cards of their own.
-  const absorbed = useMemo(() => absorbChildren(collapsed.graph), [collapsed.graph]);
+  const absorbed = useMemo(() => absorbChildren(folded), [folded]);
   // Where machines reach models: cards in a column of their own, lines from the machines that use
   // them (`components/agents/access.tsx`). Not inside one project's space.
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
@@ -1250,11 +1248,10 @@ function CanvasViewBody({
   const { setDisplay } = views;
   const projects: CanvasProjects = useMemo(
     () => ({
-      unused: collapsed.unused,
       kept: (p) => !!display.keep?.includes(p),
       keep: readOnly ? undefined : (p, on) => setDisplay(keepProject(display, p, on)),
     }),
-    [collapsed.unused, display, readOnly, setDisplay],
+    [display, readOnly, setDisplay],
   );
   // F on a card focuses its project (again: everything); Escape lets go first.
   useEffect(() => {
@@ -1316,11 +1313,9 @@ function CanvasViewBody({
     const k = pendingFocus.current;
     if (!k || !visible) return;
     if (!graph.nodes.has(k)) {
-      // A project without a card: its machine, which lists it.
-      const p = k.startsWith("p:") ? data.projects.get(k.slice(2)) : undefined;
-      if (p && collapsed.unused.get(p.machine)?.includes(p.value.id)) {
-        pendingFocus.current = null;
-        for (const ms of [60, 420]) setTimeout(() => canvasRef.current?.focus(`m:${p.machine}`), ms);
+      // A project hidden by Display still opens when asked for explicitly.
+      if (k.startsWith("p:") && display.hide?.includes("emptyProjects") && whole.nodes.has(k) && revealedProject !== k.slice(2)) {
+        revealProject(k.slice(2));
         return;
       }
       // A quiet thread folded into its project's card: it keeps a card of its own while asked for.
@@ -1383,7 +1378,7 @@ function CanvasViewBody({
             storageKey={viewStorageKey(owner, view.id)}
             order={view.order}
             onOrder={views.setOrder}
-            fitKey={`${JSON.stringify(filter)}|${focused ?? ""}|${display.group ?? ""}|${display.hide?.join() ?? ""}|${display.density ?? ""}|${display.projects ?? ""}`}
+            fitKey={`${JSON.stringify(filter)}|${focused ?? ""}|${display.group ?? ""}|${display.hide?.join() ?? ""}|${display.density ?? ""}`}
             direction={direction}
             onDirection={onDirection}
             density={display.density}
