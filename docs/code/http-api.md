@@ -384,6 +384,9 @@ POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at
        (carried part to part when they came in order and one at a time; read once otherwise), and it's listed and
        served (whole, or a range across its parts). It's 'completing' meanwhile, so no part is stored once it's
        ready; a refusal puts it back to going up
+PATCH  /releases/{id}/assets/{asset} {name} → Asset (writers, never a bot): a file renamed (GitHub's asset name); its
+       bytes, digest and downloads stay, its link follows the name; 400 for a name a release can't hold, 409
+       `asset_exists` for one another of its files has
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
        cancelled: its name is free at once)
 
