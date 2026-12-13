@@ -1543,7 +1543,7 @@ async fn serve(code: &Code, x: &Row, column: &str, key: &str, method: &axum::htt
 /// One `Range: bytes=` range of a file `size` bytes long (RFC 9110 §14.1.2): `Some(Ok(range))`
 /// to serve that part, `Some(Err(()))` for one that starts past the end (416), `None` to serve
 /// it whole (no range, several of them, or one that doesn't parse).
-fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops::Range<u64>, ()>> {
+pub(crate) fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops::Range<u64>, ()>> {
     let spec = h?.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None;
