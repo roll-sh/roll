@@ -750,9 +750,26 @@ fleet_key() {
   } | sha256 | cut -d' ' -f1
 }
 
-# The push timestamp includes time spent queued for a hosted runner.
+# The newest commit on main after $1, and so including it, whose image is in ECR. The fleet
+# builder builds main's newest head, so with merges minutes apart it may never build $1 itself.
+newer_image() {
+  local tag=$1 commits found c
+  git -C "$ROOT" fetch -q --no-tags --depth=200 origin refs/heads/main 2>/dev/null || return 1
+  git -C "$ROOT" merge-base --is-ancestor "$tag" FETCH_HEAD 2>/dev/null || return 1
+  mapfile -t commits < <(git -C "$ROOT" rev-list --max-count=100 "$tag..FETCH_HEAD")
+  (( ${#commits[@]} > 0 )) || return 1
+  found=$(AWS_MAX_ATTEMPTS=1 aws ecr batch-get-image --repository-name "${REPO#*/}" --image-ids "${commits[@]/#/imageTag=}" \
+    --query 'images[].imageId.imageTag' --output text 2>/dev/null) || return 1
+  for c in "${commits[@]}"; do
+    [[ $'\t'$found$'\t' == *$'\t'$c$'\t'* ]] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+
+# The push timestamp includes time spent queued for a hosted runner. Prints `tag=<commit>` when
+# it takes a newer main commit's image instead of $1's.
 wait_for_builder() {
-  local tag=$1 pushed=${FLEET_PUSHED_AT:-} now deadline
+  local tag=$1 pushed=${FLEET_PUSHED_AT:-} now deadline newer
   [[ $pushed =~ ^[1-9][0-9]{9}$ ]] || return 1
   now=$(date +%s)
   (( pushed <= now )) || return 1
@@ -760,6 +777,11 @@ wait_for_builder() {
   while :; do
     if AWS_MAX_ATTEMPTS=1 image_exists "$tag"; then
       log "fleet builder published $tag"
+      return 0
+    fi
+    if newer=$(newer_image "$tag"); then
+      log "fleet builder published $newer, which includes $tag: deploying that"
+      echo "tag=$newer"
       return 0
     fi
     now=$(date +%s)

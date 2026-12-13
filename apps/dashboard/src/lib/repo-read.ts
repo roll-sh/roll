@@ -130,13 +130,19 @@ export interface FileData {
 
 /** One file, prepared for the page: only what it shows leaves the reader, never the bytes. */
 export async function readBlob(code: CodeApi, repo: string, rev: string, path: string, plain: boolean): Promise<FileData | null> {
-  const [blob, log] = await Promise.all([orNull(code.blob(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
+  // What it is first (a HEAD): an image shows from its raw address and a file too big to show is
+  // only said to be, so neither is downloaded here (a 1 GB binary is never pulled to be shown).
+  const [head, log] = await Promise.all([orNull(code.blobHead(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
+  if (!head) return null;
+  const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
+  if (IMAGE.test(path)) return { ...at, view: { kind: "image" } };
+  if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
+  const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
   if (!blob) return null;
-  const changeset = blob.changeset ?? log?.items[0]?.id ?? null;
+  const changeset = blob.changeset ?? at.changeset;
   const size = blob.bytes.byteLength;
   const binary = blob.bytes.subarray(0, 8000).includes(0);
-  const base = { changeset, last: log?.items[0] ?? null, now: nowSeconds(), size };
-  if (IMAGE.test(path)) return { ...base, view: { kind: "image" } };
+  const base = { ...at, changeset, size };
   if (binary || size > VIEW_MAX_BYTES) return { ...base, view: { kind: binary ? "binary" : "large" } };
 
   const { highlightFile, HIGHLIGHT_MAX_BYTES, languageFor, languageName } = await import("./highlight");
