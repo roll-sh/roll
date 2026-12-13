@@ -1,0 +1,207 @@
+> CREATE TABLE a361p_t (id int PRIMARY KEY, v int, s text)
+-- CREATE TABLE
+
+> INSERT INTO a361p_t SELECT i, i * 10, 'r' || i FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> ANALYZE a361p_t
+-- ANALYZE
+
+> SELECT v FROM a361p_t WHERE id = 7 ; SELECT v FROM a361p_t WHERE id = 77 ; SELECT v FROM a361p_t WHERE id = 777 ; SELECT v, s FROM a361p_t WHERE id = 1777
+v:int4
+70
+-- SELECT 1
+v:int4
+770
+-- SELECT 1
+v:int4
+7770
+-- SELECT 1
+v:int4 | s:text
+17770 | r1777
+-- SELECT 1
+
+> SELECT v FROM a361p_t WHERE id = 8 ; SELECT v FROM a361p_t WHERE id = 88 ; SELECT v FROM a361p_t WHERE id = 888 ; SELECT v, s FROM a361p_t WHERE id = 1888
+v:int4
+80
+-- SELECT 1
+v:int4
+880
+-- SELECT 1
+v:int4
+8880
+-- SELECT 1
+v:int4 | s:text
+18880 | r1888
+-- SELECT 1
+
+> SELECT v FROM a361p_t WHERE id = 9 ; SELECT v FROM a361p_t WHERE id = 99 ; SELECT v FROM a361p_t WHERE id = 999 ; SELECT v, s FROM a361p_t WHERE id = 1999
+v:int4
+90
+-- SELECT 1
+v:int4
+990
+-- SELECT 1
+v:int4
+9990
+-- SELECT 1
+v:int4 | s:text
+19990 | r1999
+-- SELECT 1
+
+> UPDATE a361p_t SET v = v + 1 WHERE id = 5 ; SELECT v FROM a361p_t WHERE id = 5 ; INSERT INTO a361p_t VALUES (3001, 1, 'new') ; DELETE FROM a361p_t WHERE id = 3001 ; SELECT count(*) FROM a361p_t
+-- UPDATE 1
+v:int4
+51
+-- SELECT 1
+-- INSERT 0 1
+-- DELETE 1
+count:int8
+2000
+-- SELECT 1
+
+> UPDATE a361p_t SET v = v + 2 WHERE id = 6 ; SELECT v FROM a361p_t WHERE id = 6 ; INSERT INTO a361p_t VALUES (3002, 2, 'new') ; DELETE FROM a361p_t WHERE id = 3002 ; SELECT count(*) FROM a361p_t
+-- UPDATE 1
+v:int4
+62
+-- SELECT 1
+-- INSERT 0 1
+-- DELETE 1
+count:int8
+2000
+-- SELECT 1
+
+> BEGIN ; UPDATE a361p_t SET v = v + 1 WHERE id = 10 ; SELECT v FROM a361p_t WHERE id = 10 ; END
+-- BEGIN
+-- UPDATE 1
+v:int4
+101
+-- SELECT 1
+-- COMMIT
+
+> SELECT 1 ; ; 
+>     SELECT 'a;b' AS "x;y" ;
+>   SELECT 3
+?column?:int4
+1
+-- SELECT 1
+x;y:text
+a;b
+-- SELECT 1
+?column?:int4
+3
+-- SELECT 1
+
+> SELECT 11;SELECT 12;SELECT 13
+?column?:int4
+11
+-- SELECT 1
+?column?:int4
+12
+-- SELECT 1
+?column?:int4
+13
+-- SELECT 1
+
+> SELECT $$a;b$$ ; SELECT 22
+?column?:text
+a;b
+-- SELECT 1
+?column?:int4
+22
+-- SELECT 1
+
+> SELECT E'a\';b' ; SELECT 32
+?column?:text
+a';b
+-- SELECT 1
+?column?:int4
+32
+-- SELECT 1
+
+> INSERT INTO a361p_t VALUES (4001, 1, 'not') ; SELEC 2
+ERROR 42601: syntax error at or near "SELEC" (at 47)
+
+> INSERT INTO a361p_t VALUES (4002, 1, 'not') ; SELECT 1 ; SELECT 3 + ; SELECT 4
+ERROR 42601: syntax error at or near ";" (at 69)
+
+> SELECT count(*) FROM a361p_t WHERE id > 4000
+count:int8
+0
+-- SELECT 1
+
+> BEGIN ; INSERT INTO a361p_t VALUES (5002, 1, 'kept') ; COMMIT ; INSERT INTO a361p_t VALUES (5003, 1, 'too') ; SELECT count(*) FROM a361p_t WHERE id > 5000
+-- BEGIN
+-- INSERT 0 1
+-- COMMIT
+-- INSERT 0 1
+count:int8
+2
+-- SELECT 1
+
+> BEGIN ; INSERT INTO a361p_t VALUES (5004, 1, 'undone') ; ROLLBACK ; SELECT count(*) FROM a361p_t WHERE id > 5003
+-- BEGIN
+-- INSERT 0 1
+-- ROLLBACK
+count:int8
+0
+-- SELECT 1
+
+> BEGIN ; INSERT INTO a361p_t VALUES (5005, 1, 'open')
+-- BEGIN
+-- INSERT 0 1
+
+> SELECT count(*) FROM a361p_t WHERE id > 5003
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE TABLE a361p_u (a int, b text) ; INSERT INTO a361p_u VALUES (1, 'one') ; SELECT a, b FROM a361p_u WHERE a = 1
+-- CREATE TABLE
+-- INSERT 0 1
+a:int4 | b:text
+1 | one
+-- SELECT 1
+
+> ALTER TABLE a361p_u ADD COLUMN c int DEFAULT 5 ; SELECT a, c FROM a361p_u WHERE a = 1 ; DROP TABLE a361p_u ; SELECT count(*) FROM pg_class WHERE relname = 'a361p_u'
+-- ALTER TABLE
+a:int4 | c:int4
+1 | 5
+-- SELECT 1
+-- DROP TABLE
+count:int8
+0
+-- SELECT 1
+
+> SET search_path = pg_catalog, public ; SELECT count(*) FROM a361p_t WHERE id = 1 ; RESET search_path
+-- SET
+count:int8
+1
+-- SELECT 1
+-- RESET
+
+> SELECT id, v INTO a361p_c FROM a361p_t WHERE id = 3 ; SELECT v FROM a361p_c WHERE id = 3
+-- SELECT 1
+v:int4
+30
+-- SELECT 1
+
+> PREPARE a361p_p(int) AS SELECT v FROM a361p_t WHERE id = $1 ; EXECUTE a361p_p(4) ; EXECUTE a361p_p(44) ; DEALLOCATE a361p_p
+-- PREPARE
+v:int4
+40
+-- SELECT 1
+v:int4
+440
+-- SELECT 1
+-- DEALLOCATE
+
+> DROP TABLE a361p_c
+-- DROP TABLE
+
+> DROP TABLE a361p_t
+-- DROP TABLE
+

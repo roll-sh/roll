@@ -5958,7 +5958,19 @@ impl Node for UniqueNode {
             });
             let types = std::mem::take(&mut self.types);
             self.sorted = Some(match self.below {
-                None if ordered == self.keys.len() => input,
+                // (Not a key under a nondeterministic collation: the parts group on its bytes.)
+                None if ordered == self.keys.len() => match self.early
+                    || self.counted.is_some()
+                    || self.keys.iter().any(|k| k.using.as_ref().and_then(|f| f.coll.as_ref()).is_some_and(|c| !c.deterministic))
+                {
+                    true => input,
+                    // (Read through the parts path as a grouping, when its input takes it:
+                    // `AggNode::parts_for_distinct`.)
+                    false => match super::agg::AggNode::parts_for_distinct(input, &types, ctx)? {
+                        Ok(grouped) => grouped,
+                        Err(input) => input,
+                    },
+                },
                 Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
                     sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
                 }
