@@ -1073,10 +1073,15 @@ export interface FlowResult {
   kept_from?: string | null;
   /** Why it wasn't replayed: nothing its run starts from changed, or its service was rebuilt but none of the files the push touches is one its run's flows ran on main. */
   kept_why?: KeptWhy | null;
+  /** Replayed at this head, where its code might have been left out of the change: main's replay of its steps kept no coverage, because of its workers. */
+  replayed_why?: CoverageOff | null;
 }
 
 /** Why a change's push didn't replay a flow (docs/previews.md, "Flows picked by what a change's code reaches"). */
 export type KeptWhy = "unchanged" | "not_its_code";
+
+/** Why main's replay of a flow kept no coverage: its workers (docs/previews.md, "Flows picked by what a change's code reaches"). */
+export type CoverageOff = "worker_ended" | "worker_not_attached" | "worker_unmapped" | "too_many_worker_scripts";
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
  * session's or a note's replay, replayed in every screenshot run. `recorded`: what its recording

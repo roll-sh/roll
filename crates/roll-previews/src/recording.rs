@@ -983,9 +983,6 @@ pub fn without_credentials(path: &str) -> String {
     let segments: Vec<&str> = path.split('/').collect();
     let last = segments.len() - 1;
     let masked = segments.iter().enumerate().map(|(n, seg)| {
-        if credential_like(seg) {
-            return MASKED_SEGMENT.to_string();
-        }
         if n == last
             && let Some((stem, ext)) = seg.rsplit_once('.')
             && (1..=8).contains(&ext.len())
@@ -994,25 +991,85 @@ pub fn without_credentials(path: &str) -> String {
         {
             return format!("{MASKED_SEGMENT}.{ext}");
         }
+        if credential_like(seg) {
+            return MASKED_SEGMENT.to_string();
+        }
         seg.to_string()
     });
     masked.collect::<Vec<_>>().join("/")
 }
 
-/// Whether a path's segment looks like a credential: 16 or more of `[A-Za-z0-9_-]` mixing letters
-/// and digits; anything with `--` in it; a JWT's shape (three parts of `[A-Za-z0-9_-]`, the first
-/// two 8 or more each); 12 or more hex digits; or 20 or more of base64's alphabet
-/// (`[A-Za-z0-9+=_-]`) that aren't a lowercase slug (upper and lower case, a digit, `+` or `=`).
+/// Whether a path's segment looks like a credential, read with its percent-escapes decoded, each
+/// of its `:`-joined parts (a signer's `value:time:signature`) on its own: 16 or more of
+/// `[A-Za-z0-9_-]` with a digit and both cases, or 32 or more with a digit and a letter that
+/// aren't a slug ([`slug`]); `--` in it, unless it's between lowercase words (`icons--sprite`); a
+/// JWT's shape (three parts of `[A-Za-z0-9_-]`, the first 8 or more and the second 8 or more or the
+/// last 20 or more, as itsdangerous's), unless every part is a lowercase word
+/// (`react-dom.production.min`); 12 or more hex digits; or 20 or more of base64's alphabets
+/// (`[A-Za-z0-9+/=_-]`) with both cases, a `+`, `/` or `=`, or a digit and not a slug.
 fn credential_like(seg: &str) -> bool {
-    let b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    let has = |f: fn(&u8) -> bool| seg.as_bytes().iter().any(f);
+    percent_decoded(seg).split(|b| *b == b':').any(credential_part)
+}
+
+/// `seg`'s bytes with every `%XX` decoded (the rest as they are).
+fn percent_decoded(seg: &str) -> Vec<u8> {
+    let (b, mut out, mut i) = (seg.as_bytes(), Vec::with_capacity(seg.len()), 0);
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).and_then(|c| hex(*c)), b.get(i + 2).and_then(|c| hex(*c))) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Words and numbers joined by `-` or `_` (`2024-year-in-review`): each part all lowercase
+/// letters or all digits.
+fn slug(s: &[u8]) -> bool {
+    s.split(|b| *b == b'-' || *b == b'_').all(|p| !p.is_empty() && (p.iter().all(u8::is_ascii_lowercase) || p.iter().all(u8::is_ascii_digit)))
+}
+
+/// [`credential_like`] of one `:`-joined part, decoded.
+fn credential_part(s: &[u8]) -> bool {
+    let b64url = |b: &u8| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_';
+    let has = |f: fn(&u8) -> bool| s.iter().any(f);
     let (digit, upper, lower) = (has(u8::is_ascii_digit), has(u8::is_ascii_uppercase), has(u8::is_ascii_lowercase));
-    let parts: Vec<&str> = seg.split('.').collect();
-    (seg.len() >= 16 && seg.bytes().all(b64url) && digit && (upper || lower))
-        || seg.contains("--")
-        || (parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(b64url)) && parts[0].len() >= 8 && parts[1].len() >= 8)
-        || (seg.len() >= 12 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
-        || (seg.len() >= 20 && seg.bytes().all(|b| b64url(b) || b == b'+' || b == b'=') && (digit || (upper && lower) || seg.contains(['+', '='])))
+    // Lowercase letters, digits and `-_.`, with a letter: a word as file names and slugs have them.
+    let word = |p: &[u8]| !p.is_empty() && p.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(b)) && p.iter().any(u8::is_ascii_lowercase);
+    let parts: Vec<&[u8]> = s.split(|b| *b == b'.').collect();
+    let dashes: Vec<&[u8]> = split_on(s, b"--");
+    (s.len() >= 16 && s.iter().all(b64url) && digit && ((upper && lower) || (s.len() >= 32 && !slug(s))))
+        || (dashes.len() > 1 && !dashes.iter().all(|p| word(p)))
+        || (parts.len() == 3
+            && parts.iter().all(|p| !p.is_empty() && p.iter().all(b64url))
+            && !parts.iter().all(|p| p.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(b)))
+            && parts[0].len() >= 8
+            && (parts[1].len() >= 8 || parts[2].len() >= 20))
+        || (s.len() >= 12 && s.iter().all(u8::is_ascii_hexdigit))
+        || (s.len() >= 20 && s.iter().all(|b| b64url(b) || b"+/=".contains(b)) && ((upper && lower) || s.iter().any(|b| b"+/=".contains(b)) || (digit && !slug(s))))
+}
+
+/// `s` split at each `sep`.
+fn split_on<'a>(s: &'a [u8], sep: &[u8]) -> Vec<&'a [u8]> {
+    let (mut out, mut from, mut i) = (Vec::new(), 0, 0);
+    while i + sep.len() <= s.len() {
+        if &s[i..i + sep.len()] == sep {
+            out.push(&s[from..i]);
+            i += sep.len();
+            from = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(&s[from..]);
+    out
 }
 
 /// A request's phases inside its `ms`: each starts within it and ends by its end; none at all
@@ -1947,6 +2004,45 @@ mod tests {
         assert_eq!(res.len(), 1, "{kept}");
         assert_eq!((&res[0]["u"], res[0].get("r")), (&"/api/other".into(), None), "an id roll has no line of joins nothing, and isn't kept");
         assert!(!kept.to_string().contains("/v1/admin"), "a line the page doesn't name isn't its: {kept}");
+    }
+
+    /// Which of another host's path segments are masked: tokens in their encodings and signers'
+    /// shapes are, ordinary paths (slugs, BEM-named sprites, minified file names) stay whole. The
+    /// recorder (`recorder.js`) masks the same, where `node` is here to ask.
+    #[test]
+    fn credential_masking_examples() {
+        const TABLE: &[(&str, &str)] = &[
+            // Masked.
+            ("/image/upload/s--SIG--/p.jpg", "/image/upload/…/p.jpg"),
+            ("/u/abc--Xy9Z--.jpg", "/u/….jpg"),
+            ("/verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.SflKxwRJSMeKKF2QT4fwpM", "/verify/…"),
+            ("/s/eyJ1c2VyIjoiYWRhIn0.Z1vT9A.n3cKqv8xY0dWk2LmP4rS7tU", "/s/…"),
+            ("/files/QUJD%2BREVG%2FR0hJSktM%3D%3D/x", "/files/…/x"),
+            ("/confirm/ada:1r5XyZ:Vb4m1c4K3pX9qRsT7uVwXy2zAb", "/confirm/…"),
+            ("/a/a1B2c3D4e5F6g7H8i9J0.png", "/a/….png"),
+            ("/t/k3j4h5g6f7d8s9a0q1w2e3r4t5y6u7i8o9", "/t/…"),
+            ("/u/9f86d081884c7d65/x", "/u/…/x"),
+            // Kept.
+            ("/blog/2024-year-in-review", "/blog/2024-year-in-review"),
+            ("/blog/2024-the-year-in-review-of-our-company-history", "/blog/2024-the-year-in-review-of-our-company-history"),
+            ("/img/icons--sprite.svg", "/img/icons--sprite.svg"),
+            ("/css/button--primary/x", "/css/button--primary/x"),
+            ("/js/react-dom.production.min.js", "/js/react-dom.production.min.js"),
+            ("/private/user-123.jpg", "/private/user-123.jpg"),
+            ("/docs/getting-started-with-react/v2", "/docs/getting-started-with-react/v2"),
+        ];
+        for (path, kept) in TABLE {
+            assert_eq!(super::without_credentials(path), *kept, "{path}");
+        }
+        // The recorder's own copy of the rule, where node runs.
+        let js = include_str!("recorder.js");
+        let (from, to) = (js.find("  // credentials: from").unwrap(), js.find("  // credentials: to").unwrap());
+        let paths = serde_json::to_string(&TABLE.iter().map(|(p, _)| p).collect::<Vec<_>>()).unwrap();
+        let script = format!("{}\nprocess.stdout.write(JSON.stringify({paths}.map(withoutCredentials)));", &js[from..to]);
+        let Ok(out) = std::process::Command::new("node").args(["-e", &script]).output() else { return eprintln!("skipping the recorder's half: no node") };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(got, TABLE.iter().map(|(_, k)| k.to_string()).collect::<Vec<_>>(), "recorder.js");
     }
 
     /// Another host's path is kept with every segment that looks like a credential as `…` (an

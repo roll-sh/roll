@@ -1,4 +1,5 @@
-import { Check, Copy, History, Link2, WrapText, X } from "lucide-react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { Check, Copy, History, Link2, StepBack, WrapText, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
@@ -7,7 +8,7 @@ import { firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
 import { useCopy } from "../ui";
-import { changesetHref } from "./paths";
+import { blobHref, changesetHref } from "./paths";
 
 type Range = [number, number] | null;
 
@@ -220,6 +221,7 @@ export function CodeLines({
                 blamed={!!bl.rows}
                 row={bl.rows?.[i]}
                 repo={blame?.repo ?? ""}
+                path={blame?.path ?? ""}
                 now={bl.now}
                 select={select}
               />
@@ -261,6 +263,7 @@ const Line = memo(function Line({
   blamed,
   row,
   repo,
+  path,
   now,
   select,
 }: {
@@ -272,12 +275,13 @@ const Line = memo(function Line({
   blamed: boolean;
   row: BlameRow | undefined;
   repo: string;
+  path: string;
   now: number;
   select: (n: number, extend: boolean) => void;
 }) {
   return (
     <tr id={`L${n}`} data-selected={on || undefined} className={`group/line scroll-mt-56 ${on ? "bg-accent/[0.1]" : "hover:bg-fg/[0.035]"}`}>
-      {blamed && <BlameCell row={row} repo={repo} now={now} first={n === 1} />}
+      {blamed && <BlameCell row={row} repo={repo} path={path} now={now} first={n === 1} />}
       <td
         data-n={n}
         className={`w-0 cursor-pointer pr-4 pl-5 text-right align-top text-[12px] leading-[inherit] select-none sm:pl-6 ${pin ? "sticky left-0 z-[1]" : ""} ${
@@ -332,10 +336,18 @@ export interface BlameState {
 
 /**
  * Blame for one file, read when first switched on (and again when the file changes). `b` toggles it
- * unless the user is typing.
+ * unless the user is typing. It's in the address (`?blame=1`, GitHub's blame page): a link or a
+ * reload opens the file with it on.
  */
 export function useBlame(blame: { repo: string; rev: string; path: string } | undefined, lines: number): BlameState {
-  const [on, setOn] = useState(false);
+  const asked = useLocation({ select: (l) => (l.search as Record<string, unknown>).blame === "1" });
+  const [on, setOn] = useState(!!blame && asked);
+  const navigate = useNavigate();
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) return void (first.current = false);
+    void navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, blame: on ? "1" : undefined }), hash: (h?: string) => h ?? "", replace: true, resetScroll: false });
+  }, [on, navigate]);
   const [data, setData] = useState<Blame | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bRepo, bRev, bPath] = [blame?.repo, blame?.rev, blame?.path];
@@ -398,8 +410,11 @@ export function BlameNoteBar({ blame }: { blame: BlameState }) {
   );
 }
 
-/** The gutter cell: the changeset, author and age at the start of each run, in alternating bands. */
-export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined; repo: string; now: number; first: boolean }) {
+/**
+ * The gutter cell: the changeset, author and age at the start of each run, in alternating bands,
+ * and a link to the file's blame just before that changeset (where it didn't add the file).
+ */
+export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | undefined; repo: string; path: string; now: number; first: boolean }) {
   return (
     <td
       data-band={row?.band || undefined}
@@ -409,15 +424,29 @@ export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined
       }`}
     >
       {row?.first && row.range ? (
-        <Link
-          href={changesetHref(repo, row.range.changeset)}
-          title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
-          className="flex items-center gap-2 text-subtle transition hover:text-fg"
-        >
-          <span className="text-muted">{shortId(row.range.changeset)}</span>
-          <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
-          <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
-        </Link>
+        <span className="flex items-center gap-1">
+          <Link
+            href={changesetHref(repo, row.range.changeset)}
+            title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
+            className="flex min-w-0 flex-1 items-center gap-2 text-subtle transition hover:text-fg"
+          >
+            <span className="text-muted">{shortId(row.range.changeset)}</span>
+            <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
+            <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
+          </Link>
+          {row.range.before ? (
+            <Link
+              href={`${blobHref(repo, row.range.before, path)}?blame=1`}
+              aria-label={`Blame before ${shortId(row.range.changeset)}`}
+              title={`Blame the file before ${shortId(row.range.changeset)}`}
+              className="grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
+            >
+              <StepBack className="size-3.5" strokeWidth={1.5} />
+            </Link>
+          ) : (
+            <span className="size-5 shrink-0" />
+          )}
+        </span>
       ) : null}
     </td>
   );
