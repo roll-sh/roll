@@ -10896,15 +10896,86 @@ differs (`1.200000002939596e+18` against `1.2000000029395932e+18`): the order of
 new versions in key order, not in the order 18.6's scan reaches the old ones. That is cand/a351-46.
 
 **Left:**
-- an UPDATE past the model places its new versions in key order (above; cand/a351-46);
+- an UPDATE past the model places its new versions in key order (above; cand/a351-46). (Since
+  then: in heap order, the next section; 362's sum matches 18.6.)
 - a system column in an aggregate's FILTER (`SELECT count(*) FILTER (WHERE (ctid::text::point)[0]
   >= 88) FROM t` fails with "column \"ctid\" does not exist", 18.6 runs it): agent 361's binder
-  fix, cand/a361-27.
+  fix, cand/a361-27. (Since then: landed.)
 
 **Lines replaced** (for the push guard): in `exec/dml.rs` and `exec/sizing.rs`, the bulk DELETE's
 call of `deleted_rows` and its signature, a line each from `0257cd8880` (agent 321, 2026-11-25); in
 `exec/sizing/estpages.rs`, `update_on`'s three as-loaded lines from `6d1921a99a` (agent 331,
 2026-11-26), moved unchanged into `Page::loaded`.
+
+## Tables past the model: UPDATE, DELETE and filtered scans in heap order (agent 351)
+
+`cand/a351-46`: one code commit and this section, on origin's `238347b13c`. BENCH "Heap order for
+UPDATE, DELETE and filtered scans past the model" has the runs. The third and last difference in
+agent 362's float-sum repro (after cand/a351-44's shared ctids and cand/a351-45's DELETE).
+
+**The difference.** Past the model (≈400,000 versions) a table whose rows went in out of key order
+(`EstOrder::Placed`) was read in PostgreSQL 18.6's heap order only by a plain SELECT's serial scan
+(`estimated_rank`). Two other readers took its rows as stored, in key order:
+- an UPDATE's or DELETE's scan: `heap_mode` left out `with_key` scans ("their rows' order isn't
+  seen"). But an UPDATE's order decides where its new versions go, and RETURNING shows it;
+- a filter run by the workers: `start_parallel`'s branch for tables past the model read chunks as
+  stored unless an ordered aggregation ran with workers off.
+
+Probes (3,000 rows, a 1,000-version model, after one UPDATE): `SELECT id ... WHERE id % 1000 IN
+(5, 6, 7)` gave `5,6,7,1005,...` with workers on, 18.6 `1005,...,5,6,7`; the same serially, or with a
+LIKE filter, matched; `UPDATE ... RETURNING id` gave key order. In 362's repro the last UPDATE put the
+rows updated twice back on their pages in key order: the sum read `1.200000002939596e+18`, 18.6
+`1.2000000029395932e+18`.
+
+**What changed** (`exec/scan.rs`, `exec/sizing.rs`):
+1. `heap_mode`: a placed table's UPDATE and DELETE scans stream in heap order as a SELECT's do.
+2. `start_parallel`, past the model: a scan with no aggregation spec whose rows leave it (a filter's,
+   `rows_only`), unless any order serves its reader, stays serial, in heap order, where 18.6 scans
+   serially: workers off, or a table whose estimated pages (`sizing::estimated_pages`) are under the
+   session's `min_parallel_table_scan_size`. Over it, 18.6 plans a Gather when that's cheaper, whose
+   rows come in no fixed order, and the workers read chunks as stored, as before. (1,024 pages by
+   default; SET changes it.)
+3. `each_keyed`: a bulk DELETE of a table past the model streams its rows as stored (`streamed`,
+   as `heap_mode` streamed `with_key` scans before), since its in-place rewrite needs them so. Nothing
+   shows that order: a DELETE places no new versions, and one with RETURNING doesn't take the bulk
+   path. A modelled heap's bulk DELETE reads as before. **The first version was too wide:** it set
+   `any_order` for every table, which changed a modelled heap's DELETE order (golden
+   `subxact_xids_cmin`: two rows' cmin / cmax swapped) and, past the model, still ranked each row
+   (`delete_quarter` +5.1%, by its profile `next_raw_ref` -> `heap_mode` -> `next_plain` a row).
+   `streamed` on unmodelled tables only is complete: it's the route `heap_mode` took for exactly
+   these scans before, and a modelled heap's never changed.
+
+The condition in (2) was cleared with agent 362, whose unbuilt option (A) rewrites the same `if`:
+it's one named `must_order`, so (A) becomes a change inside it.
+
+**Results** (BENCH): with the change, 362's repro gives 18.6's `1.2000000029395932e+18 |
+2850383383546.621 | 420996`. TPC-B 8 and 32, the 22 (same hashes), point selects, the bulk script, a
+filtered seq scan of 1M placed rows with workers on (workers kept: over the size) and aggregates over
+an 811-page placed table: all level.
+
+**Tests** (PostgreSQL 18.6): `big_tables::a_filtered_or_updating_scan_reads_heap_order`, 362's repro
+cut to 3,000 rows under a 1,000-version model: the float sum with workers off; the same rows with
+workers on (`count(*)`, `sum(id)`, `sum(n)`); a filtered scan's order and ctids with workers on and off;
+RETURNING's order; at `min_parallel_table_scan_size` 64 (the table's ~21 pages under it: 18.6's order,
+no parallel scan) and 8 (over: a parallel scan, the same rows). Modelled and past the model. Mutants
+that keep the `with_key` exclusion or drop the spec-less rule fail it. `models_kept`'s crash branch
+(roll's own places after a crash, the pages record empty, not 18.6's): a heap-order UPDATE reaches row
+350's late version after the early pages, so its new version is `(317,24)`, and the rows it reaches
+last, its new versions at the end, are the multiples of 350.
+
+**Left:**
+- aggregate float-sum order over a small placed past-model table with workers on keeps roll's chunk
+  order, not 18.6's heap order. The serial heap-order stream costs x1.5-x4.9 on the m162 aggregate cell
+  (85.4 -> 419.2 M sum, 306.6 -> 469.7 M grouped); lands with 362's (A), which makes ordered
+  aggregation cheap. (With workers off the sum is 18.6's, as before.)
+- 18.6's cost decision for a parallel scan isn't taken: a table a little over
+  `min_parallel_table_scan_size` that 18.6 still scans serially keeps the workers' chunk order in a
+  filtered scan here.
+
+**Lines replaced** (for the push guard): in `exec/scan.rs`, `heap_mode`'s `with_key` line and comment
+and `start_parallel`'s past-the-model condition and comment: nine lines from `3028e9f42f`
+(2026-11-15) and three from `d456b93c0a` (agents 352 and 362, 2026-12-06; cleared with 362);
+`models_kept`'s crash-branch expectation (mine, cand/a351-41b).
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
