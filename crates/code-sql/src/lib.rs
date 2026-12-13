@@ -338,8 +338,8 @@ impl Db {
             Ok(())
         };
         match &*self.0 {
-            Inner::Sqlite(s) => s.write(true, |c| run(&Conn(ConnRef::Sqlite(c), None))),
-            Inner::Pg(p) => p.locked(|c| run(&Conn(ConnRef::Pg(c), None))),
+            Inner::Sqlite(s) => s.with_wakes(|wakes| s.write(true, |c| run(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
+            Inner::Pg(p) => p.locked(|c| run(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
         }
     }
 
@@ -650,6 +650,8 @@ impl Worker {
 
     /// Bound retries for work that's already due but couldn't be claimed.
     pub fn delay(next: Option<i64>, now: i64) -> std::time::Duration {
-        next.map_or(Self::SAFETY, |at| std::time::Duration::from_millis(at.saturating_sub(now).max(0) as u64).max(std::time::Duration::from_millis(250)).min(Self::SAFETY))
+        let Some(at) = next else { return Self::SAFETY };
+        let millis = at.saturating_sub(now).max(250) as u64;
+        std::time::Duration::from_millis(millis).min(Self::SAFETY)
     }
 }
