@@ -2462,7 +2462,7 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
     }
     forget(&mut rf, t);
     db.relfiles.pages.lock().forget(t.oid);
-    estkeep::note(&db);
+    estkeep::note(db);
     let pages = est.pages;
     rf.estimated.insert(t.oid, EstHeap { limit: max_limit(), ..est });
     full_next(db, &mut rf, t.oid);
@@ -4820,7 +4820,7 @@ pub fn truncated(t: &Table, db: &Database) {
     if rf.estimated.remove(&t.oid).is_some() {
         estkeep::gone(db, &mut rf, t.oid);
         db.relfiles.pages.lock().forget(t.oid);
-        estkeep::note(&db);
+        estkeep::note(db);
     }
     for i in t.indexes.iter().chain(&t.pkey_index) {
         rf.est_btrees.remove(i);
@@ -5650,7 +5650,7 @@ pub fn dropped(oids: &[u32], db: &Database) {
         for o in oids {
             if rf.estimated.contains_key(o) {
                 db.relfiles.pages.lock().forget(*o);
-                estkeep::note(&db);
+                estkeep::note(db);
             }
             forget_dropped(&mut rf, o);
         }
