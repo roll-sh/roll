@@ -1529,6 +1529,82 @@ UPDATE {t} SET v = v + 1 WHERE id IN (101, 501, 1501)"
     }
 }
 
+/// A table past the model whose rows went in out of key order is read in heap order by a
+/// filtered scan, workers on or off, and by an UPDATE's scan: the order PostgreSQL 18.6's seq
+/// scan gives, which decides where the UPDATE's new versions go and what a float sum over the
+/// table adds up to with workers off (agent 362's repro, cut down; 18.6's answers below), and
+/// RETURNING's order.
+/// (Past the model an UPDATE's or DELETE's scan, and a filter run by the workers, took the rows
+/// as stored: in key order.)
+#[test]
+fn a_filtered_or_updating_scan_reads_heap_order() {
+    let setup = "CREATE TABLE ou (id int, k int, n int, f float8) WITH (autovacuum_enabled = off);
+INSERT INTO ou SELECT i, i % 90, i % 10, CASE WHEN i % 3 = 0 THEN 0.1 * i ELSE 1e-3 / i END FROM generate_series(1, 3000) i;
+UPDATE ou SET n = n + 50, f = 1e17 WHERE id % 701 = 5;
+UPDATE ou SET n = n + 1 WHERE id BETWEEN 2 AND 40;
+DELETE FROM ou WHERE id % 997 = 0;
+INSERT INTO ou SELECT i, i % 90, i % 10, 0.5 FROM generate_series(3001, 3100) i;
+UPDATE ou SET f = -1e17, n = 7 WHERE id % 1009 = 11;
+UPDATE ou SET n = n + 1 WHERE id % 10 = 3";
+    let order = "1005,2005,5,3005,3,1003,1013,2003,2013,13,3003,3013";
+    let steps: [(&str, String); 4] = [
+        ("SELECT sum(f)::text || ' ' || count(*) FROM ou", "[Text(\"1.0000000000014954e+17 3097\")]".to_string()),
+        ("SELECT string_agg(id::text, ',') FROM (SELECT id FROM ou WHERE id % 1000 IN (3, 5, 13)) s", format!("[Text(\"{order}\")]")),
+        (
+            "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM ou WHERE id IN (3, 5, 13, 1003, 2003, 1011)",
+            "[Text(\"(19,160)=3 (19,60)=5 (21,127)=13 (20,88)=1003 (6,69)=1011 (21,30)=2003\")]".to_string(),
+        ),
+        (
+            "UPDATE ou SET n = n + 1 WHERE id % 1000 IN (3, 5, 13) RETURNING id",
+            order.split(',').map(|i| format!("[Int4({i})]")).collect::<Vec<_>>().join("|"),
+        ),
+    ];
+    for big in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let go = || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, setup);
+            // (The float sum in PostgreSQL's heap order with workers off; with workers on an
+            // aggregation keeps them and adds in its chunks' order, so the same rows only.)
+            let same = "SELECT count(*)::text || ' ' || sum(id) || ' ' || sum(n) FROM ou";
+            let mut rows_were = None;
+            for workers in [2, 0] {
+                run(&mut s, &format!("SET max_parallel_workers_per_gather = {workers}"));
+                for (q, want) in &steps[1..3] {
+                    assert_eq!(rows(&mut s, q).join("|"), *want, "{q}, workers {workers}, too big to model: {big}");
+                }
+                let r = rows(&mut s, same);
+                assert_eq!(*rows_were.get_or_insert_with(|| r.clone()), r, "the same rows, workers {workers}, too big to model: {big}");
+            }
+            let (q, want) = &steps[0];
+            assert_eq!(rows(&mut s, q).join("|"), *want, "{q}, workers off, too big to model: {big}");
+            // (Around min_parallel_table_scan_size, in pages: the table's ~21 under 64 is read
+            // serially, in heap order; over 8 the workers read it, in no fixed order, as
+            // PostgreSQL's Gather would.)
+            let (q, want) = &steps[1];
+            run(&mut s, "SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 64");
+            let started = pg_engine::exec::parscan::started();
+            assert_eq!(rows(&mut s, q).join("|"), *want, "{q}, under the size, too big to model: {big}");
+            if big {
+                assert_eq!(pg_engine::exec::parscan::started(), started, "no parallel scan under the size");
+            }
+            run(&mut s, "SET min_parallel_table_scan_size = 8");
+            let got = rows(&mut s, &q.replace("string_agg(id::text, ',')", "string_agg(id::text, ',' ORDER BY id)"));
+            assert_eq!(got, ["[Text(\"3,5,13,1003,1005,1013,2003,2005,2013,3003,3005,3013\")]"], "over the size, too big to model: {big}");
+            if big {
+                let started = pg_engine::exec::parscan::started();
+                rows(&mut s, q);
+                assert!(pg_engine::exec::parscan::started() > started, "a parallel scan over the size");
+            }
+            run(&mut s, "RESET min_parallel_table_scan_size");
+            let (q, want) = &steps[3];
+            assert_eq!(rows(&mut s, q).join("|"), *want, "{q}, too big to model: {big}");
+        };
+        if big { with_max_versions(1000, go) } else { go() }
+    }
+}
+
 /// A multi-insert COPY into unique indexes empty as it starts (`dml::FreshUnique`: its keys
 /// checked against those it entered) still waits for another transaction writing one of its
 /// keys, then fails when that one commits (a transaction has ended since the COPY began: the

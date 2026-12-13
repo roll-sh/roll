@@ -217,7 +217,11 @@ fn pages_past_the_model_kept_across_a_clean_restart() {
             let (want_ctids, want_tail) = if clean {
                 ("(307,46)=50 (1,66)=70 (2,66)=140 (307,66)=350 (314,47)=20001 (316,16)=20100", "16800,17150,17500,17850,18200,18550,18900,19250,19600,19950")
             } else {
-                ("(307,46)=50 (313,56)=70 (313,57)=140 (313,60)=350 (318,16)=20001 (319,50)=20100", "19320,19390,19460,19530,19600,19670,19740,19810,19880,19950")
+                // (Roll's own places after a crash, the record empty: a heap-order UPDATE
+                // reaches row 350's late version after the early pages, so its new version is
+                // (317,24), and the rows it reaches last, its new versions at the end, are the
+                // multiples of 350 the first UPDATE moved there.)
+                ("(307,46)=50 (313,56)=70 (313,57)=140 (317,24)=350 (318,16)=20001 (319,50)=20100", "16800,17150,17500,17850,18200,18550,18900,19250,19600,19950")
             };
             assert_eq!(ctids, [format!("[Text({want_ctids:?})]")], "clean: {clean}");
             assert_eq!(tail, [format!("[Text({want_tail:?})]")], "clean: {clean}");
