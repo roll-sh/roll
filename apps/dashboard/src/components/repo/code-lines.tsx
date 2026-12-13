@@ -1,13 +1,15 @@
-import { Check, Copy, History, Link2, WrapText, X } from "lucide-react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { Check, Copy, History, Link2, StepBack, WrapText, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
 import { codeApi, type Blame } from "@/lib/code-api";
+import { parseLines, type Lines } from "@/lib/line-spec";
 import { firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
 import { useCopy } from "../ui";
-import { changesetHref } from "./paths";
+import { blobHref, changesetHref } from "./paths";
 
 type Range = [number, number] | null;
 
@@ -60,7 +62,7 @@ const typing = (el: EventTarget | null) => el instanceof HTMLElement && (el.isCo
  * A file with line numbers. Click a number to select a line, shift-click or drag down the numbers
  * for a range; the selection lives in the URL hash (`#L10-L20`) so it can be shared, a bar at the
  * foot of the window copies the lines or their permalink, Escape clears it, and `y` pins the URL to
- * a changeset. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
+ * a changeset, and `l` asks for a line (or a range) to go to. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
  * and where they run off the numbers stay put. Highlighted tokens come from the server; plain text
  * otherwise. With `blame`, a Blame switch (or `b`) adds a gutter naming the changeset that last
  * changed each run of lines.
@@ -96,6 +98,7 @@ export function CodeLines({
   const anchor = useRef<number | null>(null);
   const dragging = useRef(false);
   const { copied, copy } = useCopy();
+  const [jumping, setJumping] = useState(false);
   const wrap = useSyncExternalStore(
     onWrap,
     () => readWrap(prose),
@@ -136,6 +139,9 @@ export function CodeLines({
       if (e.key === "w") {
         e.preventDefault();
         writeWrap(prose, !readWrap(prose));
+      } else if (e.key === "l") {
+        e.preventDefault();
+        setJumping(true);
       } else if (e.key === "Escape" && selected) show(null, true);
     };
     const onUp = () => {
@@ -152,6 +158,18 @@ export function CodeLines({
   }, [prose, selected, show]);
 
   const bl = useBlame(blame, lines.length);
+  const jump = useCallback(
+    ([a, b]: Lines) => {
+      setJumping(false);
+      anchor.current = a;
+      show([a, b], true);
+      const row = document.getElementById(`L${a}`);
+      row?.scrollIntoView({ block: "center" });
+      // The keyboard goes on from the line it asked for.
+      row?.querySelector<HTMLElement>("td[data-n] a")?.focus({ preventScroll: true });
+    },
+    [show],
+  );
   // Numbers that stay put matter only where lines run off, and the blame gutter is left of them.
   const pin = !wrap && !bl.rows;
 
@@ -204,6 +222,7 @@ export function CodeLines({
           {copied === "code" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
           <span className="max-sm:hidden">Copy</span>
         </button>
+        {jumping && <GoToLine max={lines.length} onGo={jump} onClose={() => setJumping(false)} />}
       </div>
       <BlameNoteBar blame={bl} />
       <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
@@ -220,6 +239,7 @@ export function CodeLines({
                 blamed={!!bl.rows}
                 row={bl.rows?.[i]}
                 repo={blame?.repo ?? ""}
+                path={blame?.path ?? ""}
                 now={bl.now}
                 select={select}
               />
@@ -251,6 +271,40 @@ export function CodeLines({
   );
 }
 
+/** `l`: a line or a range to go to (`12`, `12-20`), selected and scrolled to; Escape or leaving closes it. */
+function GoToLine({ max, onGo, onClose }: { max: number; onGo: (r: Lines) => void; onClose: () => void }) {
+  const [typed, setTyped] = useState("");
+  const r = parseLines(typed, max);
+  return (
+    <form
+      role="dialog"
+      aria-label="Go to line"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (r) onGo(r);
+      }}
+      className="pop pop-in absolute top-full right-3 z-20 mt-1.5 flex items-center gap-1 rounded-lg py-1 pr-1 pl-3 text-[12.5px] motion-reduce:animate-none sm:right-4"
+    >
+      <input
+        autoFocus
+        value={typed}
+        onChange={(e) => setTyped(e.target.value)}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+        onBlur={onClose}
+        inputMode="numeric"
+        aria-label={`Line, 1 to ${max}`}
+        placeholder={`Go to line (1–${max.toLocaleString("en-US")})`}
+        spellCheck={false}
+        autoComplete="off"
+        className="w-44 bg-transparent font-mono text-[12px] outline-none placeholder:font-sans placeholder:text-subtle"
+      />
+      <button type="submit" disabled={!r} onMouseDown={(e) => e.preventDefault()} className={`${TOOL} disabled:opacity-40`}>
+        Go
+      </button>
+    </form>
+  );
+}
+
 /** One line: drawn again only when it's selected or unselected, or the view around it changes. */
 const Line = memo(function Line({
   n,
@@ -261,6 +315,7 @@ const Line = memo(function Line({
   blamed,
   row,
   repo,
+  path,
   now,
   select,
 }: {
@@ -272,12 +327,13 @@ const Line = memo(function Line({
   blamed: boolean;
   row: BlameRow | undefined;
   repo: string;
+  path: string;
   now: number;
   select: (n: number, extend: boolean) => void;
 }) {
   return (
     <tr id={`L${n}`} data-selected={on || undefined} className={`group/line scroll-mt-56 ${on ? "bg-accent/[0.1]" : "hover:bg-fg/[0.035]"}`}>
-      {blamed && <BlameCell row={row} repo={repo} now={now} first={n === 1} />}
+      {blamed && <BlameCell row={row} repo={repo} path={path} now={now} first={n === 1} />}
       <td
         data-n={n}
         className={`w-0 cursor-pointer pr-4 pl-5 text-right align-top text-[12px] leading-[inherit] select-none sm:pl-6 ${pin ? "sticky left-0 z-[1]" : ""} ${
@@ -332,10 +388,18 @@ export interface BlameState {
 
 /**
  * Blame for one file, read when first switched on (and again when the file changes). `b` toggles it
- * unless the user is typing.
+ * unless the user is typing. It's in the address (`?blame=1`, GitHub's blame page): a link or a
+ * reload opens the file with it on.
  */
 export function useBlame(blame: { repo: string; rev: string; path: string } | undefined, lines: number): BlameState {
-  const [on, setOn] = useState(false);
+  const asked = useLocation({ select: (l) => (l.search as Record<string, unknown>).blame === "1" });
+  const [on, setOn] = useState(!!blame && asked);
+  const navigate = useNavigate();
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) return void (first.current = false);
+    void navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, blame: on ? "1" : undefined }), hash: (h?: string) => h ?? "", replace: true, resetScroll: false });
+  }, [on, navigate]);
   const [data, setData] = useState<Blame | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bRepo, bRev, bPath] = [blame?.repo, blame?.rev, blame?.path];
@@ -398,8 +462,11 @@ export function BlameNoteBar({ blame }: { blame: BlameState }) {
   );
 }
 
-/** The gutter cell: the changeset, author and age at the start of each run, in alternating bands. */
-export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined; repo: string; now: number; first: boolean }) {
+/**
+ * The gutter cell: the changeset, author and age at the start of each run, in alternating bands,
+ * and a link to the file's blame just before that changeset (where it didn't add the file).
+ */
+export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | undefined; repo: string; path: string; now: number; first: boolean }) {
   return (
     <td
       data-band={row?.band || undefined}
@@ -409,15 +476,29 @@ export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined
       }`}
     >
       {row?.first && row.range ? (
-        <Link
-          href={changesetHref(repo, row.range.changeset)}
-          title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
-          className="flex items-center gap-2 text-subtle transition hover:text-fg"
-        >
-          <span className="text-muted">{shortId(row.range.changeset)}</span>
-          <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
-          <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
-        </Link>
+        <span className="flex items-center gap-1">
+          <Link
+            href={changesetHref(repo, row.range.changeset)}
+            title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
+            className="flex min-w-0 flex-1 items-center gap-2 text-subtle transition hover:text-fg"
+          >
+            <span className="text-muted">{shortId(row.range.changeset)}</span>
+            <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
+            <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
+          </Link>
+          {row.range.before ? (
+            <Link
+              href={`${blobHref(repo, row.range.before, path)}?blame=1`}
+              aria-label={`Blame before ${shortId(row.range.changeset)}`}
+              title={`Blame the file before ${shortId(row.range.changeset)}`}
+              className="grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
+            >
+              <StepBack className="size-3.5" strokeWidth={1.5} />
+            </Link>
+          ) : (
+            <span className="size-5 shrink-0" />
+          )}
+        </span>
       ) : null}
     </td>
   );

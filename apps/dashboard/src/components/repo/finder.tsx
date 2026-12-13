@@ -2,6 +2,7 @@ import { File, Keyboard, Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { codeApi, isNotFound } from "@/lib/code-api";
+import { linesHash, parseLines, splitLine } from "@/lib/line-spec";
 import { useModal } from "../use-modal";
 import { Connecting } from "../ui";
 
@@ -14,7 +15,8 @@ export interface AllPaths {
   truncated: boolean;
 }
 
-/** Read once per `repo@rev`: the finder and the tree's filter ask for the same list. */
+/** Read once per `repo@rev`, `rev` the changeset a page read (a landing reads anew): the finder
+ *  and the tree's filter ask for the same list. */
 const read = new Map<string, Promise<AllPaths>>();
 export function loadPaths(repo: string, rev: string): Promise<AllPaths> {
   const key = `${repo}@${rev}`;
@@ -107,6 +109,8 @@ export function Highlighted({ text, hits }: { text: string; hits: number[] }) {
 interface Target {
   rev: string;
   permalink: string | null;
+  /** The changeset the page read `rev` as: the paths are read at it, so a landing is never stale. */
+  at?: string | null;
 }
 
 const TargetCtx = createContext<(t: Target | null) => void>(() => {});
@@ -118,6 +122,7 @@ const KEYS: [string[], string][] = [
   [["/"], "Search the code"],
   [["."], "Search the code"],
   [["y"], "Pin the URL to this changeset (a permalink)"],
+  [["l"], "Go to a line, on a file (or path:12 in the finder)"],
   [["b"], "Blame, on a file"],
   [["w"], "Wrap long lines, on a file"],
   [["esc"], "Clear the selected lines"],
@@ -136,6 +141,7 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
   const [target, setTarget] = useState<Target | null>(null);
   const rev = target?.rev ?? defaultRev;
   const permalink = target?.permalink ?? null;
+  const at = target?.at ?? null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -154,7 +160,8 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
         // A search box on the page takes `/` itself; elsewhere it opens code search.
         if (document.querySelector("[data-repo-search]")) return;
         e.preventDefault();
-        navigate({ href: `/${repo}/search` });
+        // At the branch you're on (the default branch's search has no `rev`).
+        navigate({ href: rev === defaultRev ? `/${repo}/search` : `/${repo}/search?rev=${encodeURIComponent(rev)}` });
       } else if (e.key === "y" && permalink) {
         e.preventDefault();
         navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false });
@@ -170,12 +177,12 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("roll:finder", onOpen);
     };
-  }, [permalink, navigate, repo]);
+  }, [permalink, navigate, repo, rev, defaultRev]);
 
   return (
     <TargetCtx.Provider value={setTarget}>
       {children}
-      {open && <Finder repo={repo} rev={rev} onClose={() => setOpen(false)} />}
+      {open && <Finder repo={repo} rev={rev} at={at} onClose={() => setOpen(false)} />}
       {help && <KeysSheet onClose={() => setHelp(false)} />}
     </TargetCtx.Provider>
   );
@@ -222,13 +229,14 @@ function KeysSheet({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** Renders nothing; tells <RepoKeys> which revision this page shows and its permalink. */
-export function KeysTarget({ rev, permalink = null }: { rev: string; permalink?: string | null }) {
+/** Renders nothing; tells <RepoKeys> which revision this page shows, its permalink, and the
+ *  changeset it read the revision as (`at`). */
+export function KeysTarget({ rev, permalink = null, at = null }: { rev: string; permalink?: string | null; at?: string | null }) {
   const set = useContext(TargetCtx);
   useEffect(() => {
-    set({ rev, permalink });
+    set({ rev, permalink, at });
     return () => set(null);
-  }, [set, rev, permalink]);
+  }, [set, rev, permalink, at]);
   return null;
 }
 
@@ -248,7 +256,7 @@ export function FinderButton() {
   );
 }
 
-function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: () => void }) {
+function Finder({ repo, rev, at, onClose }: { repo: string; rev: string; at: string | null; onClose: () => void }) {
   const navigate = useNavigate();
   const [all, setAll] = useState<AllPaths | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -258,16 +266,20 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
 
   useEffect(() => {
     let alive = true;
-    loadPaths(repo, rev).then(
+    loadPaths(repo, at ?? rev).then(
       (p) => alive && setAll(p),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [repo, rev]);
+  }, [repo, rev, at]);
 
-  const results = useMemo(() => (all ? matchPaths(all.paths, q) : []), [all, q]);
+  // `path:12` opens the file at line 12, as editors take it (a markdown file in its code view, where lines are).
+  const { query, lines } = splitLine(q);
+  const at12 = lines ? parseLines(lines, Number.MAX_SAFE_INTEGER) : null;
+  const hash = at12 ? linesHash(at12) : "";
+  const results = useMemo(() => (all ? matchPaths(all.paths, query) : []), [all, query]);
 
   useEffect(() => setSel(0), [q]);
   useEffect(() => {
@@ -277,9 +289,9 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
   const go = useCallback(
     (path: string) => {
       onClose();
-      navigate({ href: `/${repo}/blob/${encodeURIComponent(rev)}/${path.split("/").map(encodeURIComponent).join("/")}` });
+      navigate({ href: `/${repo}/blob/${encodeURIComponent(rev)}/${path.split("/").map(encodeURIComponent).join("/")}${hash && /\.(md|markdown|mdx)$/i.test(path) ? "?plain=1" : ""}${hash}` });
     },
-    [onClose, repo, rev, navigate],
+    [onClose, repo, rev, navigate, hash],
   );
 
   const panel = useRef<HTMLDivElement>(null);
@@ -369,6 +381,11 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
               );
             })}
           </ul>
+        )}
+        {at12 && results.length > 0 && (
+          <p className="border-t border-line px-4 py-2 text-[11px] text-subtle">
+            Opens at {at12[0] === at12[1] ? `line ${at12[0]}` : `lines ${at12[0]}–${at12[1]}`}.
+          </p>
         )}
         {all?.truncated && (
           <p className="border-t border-line px-4 py-2 text-[11px] text-subtle">Large tree: showing matches from the first part.</p>

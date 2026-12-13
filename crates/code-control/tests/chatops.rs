@@ -1101,7 +1101,7 @@ async fn a_products_card_is_pressed_by_a_linked_member() {
     tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.expect_err("no press before the account is linked");
     let text = told("UADA").remove(0);
     let link_code = text.split("chat-link?code=").nth(1).expect("a link").split_whitespace().next().unwrap().to_string();
-    let person = |user: &str, session: &str| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: false, code_owner: None, session: session.into() };
+    let person = |user: &str, session: &str| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: session.into() };
     let link_with = |code: &str, who: Option<roll_auth::SignedIn>| {
         let mut req = Request::post("/v1/code/chat/links").header("content-type", "application/json").body(Body::from(json!({ "code": code }).to_string())).unwrap();
         if let Some(who) = who {

@@ -136,7 +136,7 @@ struct People(Mutex<HashMap<String, roll_auth::SignedIn>>);
 impl People {
     fn add(&self, user: &str, admin: bool) {
         let handle = user.trim_start_matches("usr_").to_string();
-        self.0.lock().unwrap().insert(user.into(), roll_auth::SignedIn { user: user.into(), handle, admin, code_owner: None, session: String::new() });
+        self.0.lock().unwrap().insert(user.into(), roll_auth::SignedIn { user: user.into(), handle, admin, code_owner: None, fresh_until: 0, session: String::new() });
     }
 }
 

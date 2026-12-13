@@ -53,6 +53,8 @@ pub(crate) struct EnvRow {
     /// Who may apply a change here without its approvals (people, `group:<id>`, `role:X`);
     /// `None`: the environment's standing admins.
     pub bypass: Option<Vec<String>>,
+    /// Its protection asks a person's session for a recent proof (step-up); only while protected.
+    pub step_up: bool,
 }
 
 impl EnvRow {
@@ -109,7 +111,7 @@ fn sets_branches(caller: &Caller) -> bool {
 
 const ENV_COLUMNS: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at";
 /// What reads select: the columns above, and the ones added since.
-const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass";
+const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0)";
 
 fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
     let kind: String = r.get(5)?;
@@ -133,6 +135,7 @@ fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
         branches: r.get::<_, Option<String>>(16)?.map(|s| from_json(&s)).unwrap_or_default(),
         approval_ttl_days: r.get::<_, Option<i64>>(17)?.unwrap_or(crate::folder_policy::APPROVAL_TTL_DAYS),
         bypass: r.get::<_, Option<String>>(18)?.map(|s| from_json(&s)),
+        step_up: r.get::<_, i64>(19)? != 0,
     })
 }
 
@@ -168,6 +171,10 @@ pub struct Environment {
     /// Who may apply a change here without its approvals; absent: its standing admins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bypass: Option<Vec<String>>,
+    /// A person's session needs a recent proof here (docs/secrets.md, "Step-up"): its protection
+    /// says so, or roll secrets' policy does for every protected environment. Never on an
+    /// unprotected one.
+    pub step_up: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -284,6 +291,11 @@ pub struct Policy {
     /// environment's standing admins, as before; absent keeps it.
     #[serde(default, deserialize_with = "some")]
     pub bypass: Option<Option<Vec<String>>>,
+    /// A person's session needs a recent proof to reveal here, back it up, bypass its approvals,
+    /// purge or delete in it (docs/secrets.md, "Step-up"); absent keeps it. Only on a protected
+    /// environment: unprotecting turns it off.
+    #[serde(default)]
+    pub step_up: Option<bool>,
 }
 
 /// Never the notify URL (a credential).
@@ -296,6 +308,7 @@ impl std::fmt::Debug for Policy {
             .field("notify_url", &self.notify_url.as_ref().map(crate::crypto::redacted))
             .field("approval_ttl_days", &self.approval_ttl_days)
             .field("bypass", &self.bypass)
+            .field("step_up", &self.step_up)
             .finish()
     }
 }
@@ -400,6 +413,7 @@ pub(crate) fn insert(
         branches: vec![],
         approval_ttl_days: crate::folder_policy::APPROVAL_TTL_DAYS,
         bypass: None,
+        step_up: false,
     })
 }
 
@@ -439,6 +453,7 @@ fn view(c: &Conn<'_>, rows: Vec<EnvRow>) -> Result<Vec<Environment>> {
         .into_iter()
         .collect();
     let slugs: HashMap<String, String> = all(c, &first.project_id)?.into_iter().map(|e| (e.id, e.slug)).collect();
+    let floor = crate::guardrails::read(c)?.step_up_protected;
     Ok(rows
         .into_iter()
         .map(|e| Environment {
@@ -461,6 +476,7 @@ fn view(c: &Conn<'_>, rows: Vec<EnvRow>) -> Result<Vec<Environment>> {
             branches: e.branches,
             approval_ttl_days: e.approval_ttl_days,
             bypass: e.bypass,
+            step_up: e.protected && (e.step_up || floor),
         })
         .collect())
 }
@@ -801,6 +817,11 @@ impl Secrets {
         } else if approvers.len() > 50 || approvers.iter().any(|a| a.is_empty() || a.len() > 200) {
             return Err(Error::BadRequest("at most 50 approvers, each a principal".into()));
         }
+        // Loosening a protection that asks for step-up asks for it too: a stale cookie can't turn
+        // it off and then reveal.
+        if !p.protected || p.step_up == Some(false) {
+            caller.need_fresh(project, Some(slug), "unprotecting an environment or turning its step-up off")?;
+        }
         let ttl = p.approval_ttl_days.map(crate::folder_policy::approval_ttl).transpose()?;
         let bypass = p.bypass.map(|b| b.map(bypass_list).transpose()).transpose()?;
         if let Some(Some(u)) = &p.notify_url {
@@ -826,21 +847,36 @@ impl Secrets {
             if env.kind == Kind::Ephemeral && p.protected {
                 return Err(Error::BadRequest("an ephemeral environment can't be protected".into()));
             }
+            let floors = crate::guardrails::read(c)?;
             if slug == crate::PRODUCTION && env.kind == Kind::Standard {
-                crate::guardrails::read(c)?.production(p.protected, approvals)?;
+                floors.production(p.protected, approvals)?;
             }
             // Absent keeps what it is.
             let ttl = ttl.unwrap_or(env.approval_ttl_days);
             let bypass = bypass.clone().unwrap_or_else(|| env.bypass.clone());
+            // Step-up is part of the protection: unprotecting ends it, and only a protected
+            // environment takes it. Turning it off where the policy asks for it is refused.
+            if p.step_up == Some(true) && !p.protected {
+                return Err(Error::BadRequest("step_up is a protected environment's: protect it too (\"protected\": true)".into()));
+            }
+            if p.protected && p.step_up == Some(false) {
+                floors.step_up(false)?;
+            }
+            let step_up = p.protected && p.step_up.unwrap_or(env.step_up);
             c.execute(
-                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ? WHERE id = ?",
-                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), env.id],
+                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ? WHERE id = ?",
+                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, env.id],
             )?;
-            let summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
+            let mut summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
+            if step_up != env.step_up {
+                summary.push_str(if step_up { ", step-up on" } else { ", step-up off" });
+            } else if step_up {
+                summary.push_str(", step-up");
+            }
             // Health's `production_unprotected`, as it starts; otherwise who may change what moved.
             let event = if slug == crate::PRODUCTION && env.protected && !p.protected {
                 Some(crate::events::Event::new(crate::events::Kind::ProductionUnprotected, serde_json::json!({})))
-            } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass) != (p.protected, approvals, &approvers, ttl, &bypass) {
+            } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass, env.step_up) != (p.protected, approvals, &approvers, ttl, &bypass, step_up) {
                 Some(crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "environment", "protected": p.protected, "approvals": approvals })))
             } else {
                 None
@@ -869,6 +905,7 @@ impl Secrets {
     /// its policy or a folder policy in it asks for approvals, opened as a change request.
     pub fn delete_environment(&self, project: &str, slug: &str, confirm: Option<&str>, caller: &Caller) -> Result<crate::deleted_envs::Deletion> {
         caller.need(Action::Delete, &Scope::env(project, slug))?;
+        caller.need_fresh(project, Some(slug), "deleting an environment")?;
         let dek = self.project(project)?;
         let env = self.db.read(|c| by_slug(c, project, slug))?;
         if env.kind == Kind::Ephemeral {

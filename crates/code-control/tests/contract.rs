@@ -333,6 +333,12 @@ async fn writes_binary_content_deletes_and_blob_caching() {
     let etag = r.headers()["etag"].to_str().unwrap().to_string();
     assert_eq!(etag.len(), 40);
     assert_eq!(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec(), png);
+    // A HEAD says what the file is without its bytes: its size, its type, its changeset.
+    let r = a.send(Request::head(format!("{p}/blob/main/logo.png")).body(Body::empty()).unwrap()).await;
+    assert_eq!((r.status(), r.headers()["content-length"].to_str().unwrap()), (StatusCode::OK, png.len().to_string().as_str()));
+    assert_eq!((r.headers()["content-type"].to_str().unwrap(), r.headers()["x-roll-changeset"].to_str().unwrap()), ("image/png", cs_id.as_str()));
+    assert!(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().is_empty());
+    assert_eq!(a.send(Request::head(format!("{p}/blob/main/nope.txt")).body(Body::empty()).unwrap()).await.status(), StatusCode::NOT_FOUND);
     let r = a.send(Request::get(format!("{p}/blob/{cs_id}/logo.png")).body(Body::empty()).unwrap()).await;
     assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable", "a full changeset id never moves");
     assert_eq!(r.headers()["etag"].to_str().unwrap(), etag);

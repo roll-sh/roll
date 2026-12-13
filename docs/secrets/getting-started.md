@@ -10,8 +10,9 @@ The rules behind each step are in the reference, [docs/secrets.md](../secrets.md
 
 You need:
 
-- the address of your roll server. roll has no hosted address yet, so ask whoever runs yours, or
-  start one on your laptop (next section).
+- a roll to use. [roll.sh](https://roll.sh) is the hosted roll, by invite for now: once you're
+  invited, sign in at https://roll.sh with GitHub or a passkey. Or ask whoever runs your roll for
+  its address, or start one on your own machine (next section).
 - an account on it, or a project someone has made you a member of.
 
 ## 0. No server yet?
@@ -32,24 +33,21 @@ to refuse to install without the provenance check:
 curl -fsSL https://roll.sh/install.sh | sh -s -- --with-rolld
 ```
 
-Then start it with a key and an operator token of its own:
+Then start it:
 
 ```sh
-mkdir -p ~/roll-eval && chmod 700 ~/roll-eval
-openssl rand -hex 32 > ~/roll-eval/secrets.key && openssl rand -hex 32 > ~/roll-eval/admin.token
-chmod 600 ~/roll-eval/secrets.key ~/roll-eval/admin.token
-ROLL_SECRET_KEY="$(cat ~/roll-eval/secrets.key)" ROLL_ADMIN_TOKEN="$(cat ~/roll-eval/admin.token)" \
-  ROLL_HOME=~/roll-eval/home ROLL_PRODUCTS=tasks rolld --api 127.0.0.1:7070
+rolld --eval ~/roll-eval
 ```
 
 If `~/.local/bin` isn't on your `PATH` yet, run `~/.local/bin/rolld` instead (the script tells you
 what to add to your profile). On Windows, run rolld in WSL: it has no Windows build. On an Intel
 Mac, build it from a clone (below): it has no Intel macOS build.
 
-And in the shell you'll use the CLI from:
+Once it listens, rolld prints its address and a line to paste into the shell you'll use the CLI
+from:
 
 ```sh
-export ROLL_ADMIN_TOKEN="$(cat ~/roll-eval/admin.token)"
+export ROLL_API_URL=http://127.0.0.1:7070 ROLL_ADMIN_TOKEN=…
 ```
 
 To check a download by hand, as the script does:
@@ -74,22 +72,25 @@ cargo build --release -p rolld -p roll-cli
 and start it with `./target/release/rolld` in place of `rolld` above. The build gives you the CLI
 too (`./target/release/roll`).
 
-- `ROLL_SECRET_KEY` encrypts every value. Keep the file: without it, the values can't be read
-  again.
-- roll secrets is always on. `ROLL_PRODUCTS` must name at least one product, and `tasks` opens no
-  port of its own, so rolld listens on `127.0.0.1:7070` only: no Postgres, no Docker.
-- `ROLL_ADMIN_TOKEN` is the operator's token: every command that carries it runs as the operator.
-  Without one, rolld on `127.0.0.1` is open to every user and process on the machine. It still
-  answers only requests addressed to `localhost`, `127.0.0.1`, `[::1]` or a name under
-  `.localhost` (`api.localhost`, which browsers send to loopback themselves), so a web page can't
-  reach it by pointing a name of its own at your machine. Any other name gets 421 (a proxy,
-  `tailscale serve`, `ssh -R` to a name): set `ROLL_DASHBOARD_ORIGIN` to the URL you open it at,
-  or set the token. Keep the token for anything you import real values into.
+What `--eval` does:
+
+- It makes `~/roll-eval` (mode 0700) and writes a random deployment key (`secrets.key`) and
+  operator token (`admin.token`) into it, each 0600. The key encrypts every value: keep the
+  directory, since without the key the values can't be read again.
+- Run `rolld --eval ~/roll-eval` again to pick up where you left off: it reuses the same key, token
+  and data. It refuses a directory that isn't empty and wasn't made by `--eval`.
+- It runs roll secrets and the access it needs, nothing else: no Postgres, no Docker, no other
+  port. It listens on `127.0.0.1:7070` and refuses any address off loopback (`--api
+  127.0.0.1:<port>` picks another port).
+- The token is the operator's: every command that carries it runs as the operator. rolld prints it
+  only to your terminal. When its output goes anywhere else, the line reads the token from
+  `admin.token` instead.
+- It takes no `ROLL_ADMIN_TOKEN`, `ROLL_SECRET_KEY`, `ROLL_PRODUCTS` or `--home`: it makes its own,
+  and says which one to unset. Without `--eval`, rolld starts as it always has.
 
 You have the CLI already, so skip step 1, and skip step 2 as well: `roll login` signs a person in
-through the dashboard, and this node has no dashboard and no accounts. With no login, the CLI goes
-to a local rolld on `127.0.0.1:7070`, so there's nothing to set. On another port,
-`export ROLL_API_URL=http://127.0.0.1:<port>`.
+through the dashboard, and this node has no dashboard and no accounts. The `export` line is all the
+CLI needs.
 
 Then, in your repository:
 

@@ -1847,7 +1847,7 @@ the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
 - A release of a tag behind main from the form was refused (it sent the default branch as where
   to make it), fixed in #2648 before it landed.
 
-## A file sent again after its answer was lost (#2661)
+## A file sent again after its answer was lost (#UPLOAD_KEY)
 
 The clients send a whole file again when roll didn't answer, or answered 504; when the first try
 had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
@@ -1857,14 +1857,93 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
+## The seventeenth review: browsing code (#2665)
+
+A read-only review of browsing a repo against GitHub's: the repo page, the tree, a file, a
+selection and its permalink, blame, a file's history, branches, a changeset and code search.
+Paths with spaces, `#`, `%`, unicode and branches with `/` round-trip; raw, download, copy path,
+the outline and tags in the picker are there. Fixed here:
+
+- A line selection followed you to the next file: the page is kept across paths and read the
+  address once. `b.ts` came up with `a.ts`'s lines picked, and its permalink carried them. Each
+  file's lines are its own now.
+- A README's links took you to a changeset (`/blob/cs_…/…`) instead of the branch you were on,
+  and every click after stayed on that snapshot. They stay on the branch now.
+- A README's link to a folder (`examples/`) was a 404, as was any `/blob/` address of a folder;
+  a `/tree/` address of a file was too. Each goes to the right page now.
+- A README link written encoded (`my%20file.md`) was encoded again (`my%2520file.md`): a 404.
+- The file tree and `t` never saw a landing until a full reload (they kept what they read per
+  branch name). They read at the changeset the page read, so the next page shows the new files.
+- `/` searched the default branch from any branch; it searches the branch you're on.
+- A file's history rows opened only the whole changeset; each opens the file as it was there too.
+- The repo page loaded the owner's whole repository list (and what it pulls in) to draw one topic
+  pill: 632 KiB, 586 now (its budget 590).
+
+## The tag picker leaves out released tags (#2663)
+
+The tag field offered every tag, including those with a release already; picking one was a 409
+`release_exists` on save. It now leaves out the tags of the newest hundred releases.
+
+## Opening a file asks what it is first (#2670)
+
+Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
+was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
+one), and an image was fetched twice (once to decide, once to show).
+
+- `HEAD /blob/{rev}/{path}` answers a file's size, type and changeset from its tree entry, reading
+  no bytes. The file page asks it first: an image shows from its raw address and a file over the
+  2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
+
+## Two revisions compared (#2675)
+
+The API had a compare (`/compare/base...head`) and nothing showed it: there was no way to see what
+a branch would bring before opening a change, as GitHub's Compare page shows.
+
+- `/$owner/$repo/compare/<base>...<head>` (a splat: branch names hold `/`): a base and a head
+  picked from the repo's branches and tags (or any changeset), a swap, head's changesets since base
+  and their files in the diff viewer. A side that isn't a revision says so instead of a 404, and so
+  does a head with nothing base lacks. The branches page has a Compare link on each other branch.
+- The API compared base's tree with head's (two-dot): on a branch whose base moved on since, every
+  change base made since came back as the branch removing it. It now diffs from the merge base (as
+  `git diff base...head` and GitHub do) and names it (`merge_base`); with no common history it's
+  base's tree, said on the page.
+
+## Blame goes back, and has an address (#2676)
+
+Blame named who last changed each line and stopped there: a line touched by a reformat couldn't be
+followed to the change before it, and blame couldn't be linked to or survive a reload.
+
+- Each run in the gutter has a link to the file's blame just before its changeset (its first
+  parent, from the API's new `before`; none where the changeset added the file, so it never leads
+  to a missing file).
+- Blame is in the address (`?blame=1`, GitHub's blame page): a link or a reload opens it on, and
+  switching it (button or `b`) updates the address in place, keeping the selected lines.
+
+## Going to a line (#2677)
+
+A file couldn't be opened at a line short of scrolling to it, and the finder took no line: a stack
+trace's `src/app.ts:120` meant finding the file, then scrolling.
+
+- `l` on a file opens a small Go to line box in its toolbar: `120` or `120-140` selects those lines
+  (in the address, as a click does), scrolls to them and moves the keyboard to the first.
+- The finder (`t`, ⌘K) takes `path:120` (or `:120-140`) as editors do: it matches the path and opens
+  the file at that line, a markdown file in its code view where lines are. The `?` sheet lists `l`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sixteenth review's rest**, most harmful first:
-   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
-     them as a writer's text.
-   - The tag picker offers tags that have a release already (picking one is a 409 on save).
+1. **The seventeenth review's rest**, most harmful first:
+   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
+     after the table: a roving tab stop, and the bar first.
+   - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
+     window them, as the diff does. A folder past 200 entries leaves its last-change column blank
+     without saying so.
+   - Raw and Download are plain links: a private repo read with a token can't follow them.
+   - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
+   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
+     shown on a file, and renames show as a delete and an add.
+   - The branches page doesn't say how far each branch is ahead of and behind the default one.
 2. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
@@ -1878,7 +1957,9 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: a published release's watchers are told inside the
+5. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+   mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
+   GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
    miss the release); a release published, made a draft and published again tells its watchers
    again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle

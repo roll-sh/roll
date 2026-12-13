@@ -751,7 +751,20 @@ to install. An app moves between it and the Lambda extension unchanged:
   it keeps the folder, to learn it), the agent renews them at two thirds of the soonest one's life
   left (["Renewing leases"](#renewing-leases)), and stops keeping the folder when a renewal fails
   or a fifth of the soonest lease's life is left. Nothing is written to disk
-  but the token file.
+  but the token file, unless `--fallback` asks.
+- **Through an outage.** A folder already kept is answered from memory until its TTL. `--fallback
+  FILE` (`ROLL_AGENT_FALLBACK`; opt-in) also keeps each folder's last good read in `FILE`, encrypted
+  and keyed as `roll run --fallback`'s (["Running through an outage"](#running-through-an-outage):
+  `ROLL_FALLBACK_KEY`, else `roll login`'s kept secret, else `ROLL_TOKEN`; a workload identity
+  needs `ROLL_FALLBACK_KEY`, or the agent refuses to start), rewritten 0600 after each read in which
+  every key resolved. When roll gives no answer (a network error, a 5xx, or nothing in 10 s), a
+  folder not in memory is answered from the file, and the agent says so on stderr; that includes
+  an agent restarted while roll is down (a sidecar, a VM's unit), whose project lookup uses the
+  file's own project too. A folder answered from the file is followed like any other, so the first
+  digest roll answers confirms it or reads it again. A refusal never falls back, and a folder roll
+  refuses leaves the file at once; a folder older than `--fallback-max-age` (7 days) isn't
+  answered. It's off by default because a file on disk outlives a revocation until roll is reached
+  again. Not with `--install-service` yet.
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
 
@@ -905,6 +918,7 @@ machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
 with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
+`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback`,
 `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
 identity login's renewal is `relogin_tests` in `crates/roll-cli/src/secrets.rs`, which the agent
@@ -1014,6 +1028,17 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
   deadline and at least every 45 seconds if a wake is lost. Each item is still claimed in a write
   before its provider is called, so a change of lease holder cannot send two nodes after it.
   Expiry, scheduled rotations and other periodic maintenance run every 30 seconds.
+- **To try it on one's own machine**, `rolld --eval DIR` ([Getting started](secrets/getting-started.md),
+  step 0; `crates/rolld/src/eval.rs`). `DIR` is the home, made 0700. The first start writes a
+  deployment key (`secrets.key`) and an operator token (`admin.token`) into it, 0600, from
+  `roll_crypto::random`, and a later start reuses both. The node runs no product
+  (`Products::resolve`): roll secrets and roll-access are always on and need none. Every listener
+  is refused off loopback (`listen.rs`, where every socket is bound). Once the API listens, rolld
+  prints its address and `export ROLL_API_URL=… ROLL_ADMIN_TOKEN=…`. The token itself goes only to a
+  terminal; when stdout is anything else, the line reads it from `admin.token`. It refuses
+  `ROLL_ADMIN_TOKEN`, any deployment key setting, a sealed start, `--home`, `ROLL_PRODUCTS` and the
+  product switches, `ROLL_EDGE`, and a `DIR` that isn't empty and wasn't made by `--eval`.
+  Without `--eval`, none of this applies.
 
 ## Encryption
 
@@ -1038,7 +1063,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
   did (roll apps and roll search keep keys of their own then, and once given the deployment key
   still open what those sealed, sealing with the deployment key only; the other products go
-  without). A
+  without). `rolld --eval` writes a key file too, but as the deployment key ("Where it runs"). A
   node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
   answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
@@ -5511,8 +5536,16 @@ the file, saying how old it is. A refusal (a revoked token, a 403, an environmen
 exist) never falls back, and neither does a file older than `--fallback-max-age` (default 7 days).
 - The file is AES-256-GCM, with a key derived (HKDF-SHA256, the file's own salt, info
   `roll-fallback-v1`) from `ROLL_FALLBACK_KEY` (at least 32 characters: a copied file can be tried
-  offline), else from the token. A workload identity's tokens change at every login, so it needs
-  `ROLL_FALLBACK_KEY`, and a login that gets no answer goes on to the file.
+  offline), which wins over everything else; else, under `roll login`'s credential, from a
+  secret kept in the login (`fallback_key` in the 0600 `logins.json`, 32 random bytes made at
+  login, or the first time a fallback needs it for a login from before). The login's access token
+  lasts an hour and its refresh needs roll, so a file keyed with it wouldn't open an hour into an
+  outage; the login's secret lasts as long as the login, across refreshes, and `roll logout`
+  forgets it (and with it, what the file holds). A file written under the access token (before
+  this) still opens while that token is valid, and the next good fetch writes it under the
+  login's secret. Else, from the token (`ROLL_TOKEN`). A workload identity's tokens change at
+  every login, so it needs `ROLL_FALLBACK_KEY`, and a login that gets no answer goes on to the
+  file. The secret is never printed, put in an error or passed on a command line.
 - "Can't be reached" is a network error or a 5xx, from the login, the project's lookup or the
   values; a 4xx (a revoked token, a customer's key that refused: 423), a redirect, or an answer
   that isn't roll's never falls back. The 503s of a node with the wrong deployment key
@@ -5528,6 +5561,20 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
 - When the project can only be found by asking rolld (a name, or the token's own), the file's own
   project is used, and checked again when it's opened. `--watch` started from a fallback reloads
   the command once rolld answers.
+- `roll secrets setup -p shop -e production --fallback [FILE]` remembers the fallback for the
+  directory with its project and environment (`--fallback` alone adds it to the directory's own
+  setup): `roll run` there then keeps and uses it without the flag. With no `FILE` it's a file of
+  the directory's own under your config (`~/.config/roll/fallback/`, never the repo). It applies
+  only when the run's project, environment and folder are all the setup's (a file is one
+  folder's); `--fallback` or `ROLL_FALLBACK` names another, and `roll run --no-fallback` uses none
+  for one run.
+- `roll secrets agent --fallback FILE` keeps one too ("A local agent").
+
+Tests: `roll_run_injects_an_environments_secrets_and_refuses_unresolved_references` (a fallback
+under `ROLL_FALLBACK_KEY`, with env files) and
+`a_logins_fallback_outlives_its_access_token_and_setup_remembers_it` (`roll login`'s secret through
+an ended access token, the setup's fallback, `--no-fallback`) in `crates/roll-cli/tests/secrets.rs`;
+the file's format is `fallback.rs`'s unit test.
 
 ### The shell
 
@@ -9134,6 +9181,47 @@ no way for an elevation to approve its own escalations. These are Infisical's ac
 Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
 without a migration.
 
+### Step-up
+
+A protected environment's protection can ask a signed-in person's session for a **recent sign-in**
+before the riskiest things, as AWS's `aws:MultiFactorAuthAge`, Vault's step-up MFA on paths and
+GitHub's sudo mode do: `PUT …/environments/{env}/policy {"protected": true, "step_up": true}`
+(absent keeps it; off by default, so nothing changes for an existing project; `roll secrets envs
+protect production --step-up`, the environment's "Recent sign-in" switch in the dashboard). Recent
+is roll accounts' sudo mode (docs/accounts.md, "Sudo mode"): the session's sign-in, or a
+confirmation since with a passkey, an authenticator app or an email code, in the last two hours.
+rolld's gate resolves the session on every request and carries until when it's fresh
+(`roll_auth::SignedIn::fresh_until`); nothing caches it. roll secrets' policy's
+`step_up_protected` ("Guardrails") asks it of every protected environment.
+
+- **What asks for it there:** every reveal (a value, a folder's values, a version's, a TOTP code,
+  a resolve, a diff, a change request's values, a share made from it, an export, a promote or a
+  reference reading from it, and a value another folder imports from it); a backup of the project
+  and anything else that reveals over the whole project (a transit key's decrypt and data keys, an
+  SSH user certificate, a whole-project share), when any of its environments asks; applying a
+  change request or a rollback without approval; purging a key's history; deleting the
+  environment; a workload identity's rules that would reveal there; and turning step-up off or
+  unprotecting the environment, so a stale cookie can't loosen it first. roll-access asks roll
+  secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
+  connection (a device's too) or approves an OAuth step-up whose rules could reveal there
+  (`Access::step_up_for`, answering 403 `reauth_required` as making a token does: making one from a
+  session asks for a recent sign-in whatever its rules).
+- **Who it asks:** a person's session, theirs or an admin account's (which acts as the operator).
+  Never anything without a session: the operator's token, a roll-access token (`rlt_…`, a project's
+  token, `roll login`'s connection), a workload identity's login, roll's runtimes. A token was
+  made or widened from a fresh session (above), and an `ask` on a protected environment already
+  takes a fresh second factor from whoever approves it (docs/permissions.md, "A fresh second
+  factor").
+- **The refusal:** 403 `step_up_required`, saying what was asked and to confirm it's them
+  (`GET /v1/accounts/me/reauth` says how); never a value. The dashboard opens its "Confirm it's
+  you" dialog and runs the call once more when it's confirmed (`withReauth` in `lib/reauth.ts`,
+  which every secrets call goes through). The CLI says to do it in the dashboard: roll has no
+  reauth in the CLI, and the CLI's own login isn't asked.
+- Setting it takes what setting the protection takes (a standing admin's session, or the
+  operator), is audited with it (`environment.policy`, "step-up on" or "step-up off"), comes back
+  with a restore, and under `step_up_protected` it can't be turned off (403 naming the policy).
+  `Environment.step_up` says whether it's asked there now, by the protection or the policy.
+
 ### Guardrails
 
 Every floor above is a project's own, and each project's admin can lower it. **Guardrails** are
@@ -9176,6 +9264,9 @@ replaces it, and a floor left out has none:
 - `no_breakglass: true`: no project lets a push past its pre-receive hooks ("On the git server: a
   pre-receive hook"). Setting a project's `breakglass` list to anyone is refused, and so is every
   `git push -o breakglass` (audited), whatever a list made before the policy says.
+- `step_up_protected: true`: every protected environment asks a person's session for a recent
+  sign-in, as its protection's `step_up` does ("Step-up"); a protection can't turn it off.
+  Turning the floor off asks the session that does it for a recent sign-in too.
 
 Each write the policy covers reads it in its own transaction, on the request as parsed. A write
 that would go, or stay, below a floor answers 403 naming the policy and the floor: `roll secrets'
@@ -9626,7 +9717,9 @@ with signed digests, so such a change shows:
 
 ## HTTP API
 
-Bodies are JSON and every error is `{"error": string, "code"?: string}`. Paths below are under
+Bodies are JSON and every error is `{"error": string, "code"?: string}`. A signed-in session that
+hasn't confirmed it's them lately gets 403 `step_up_required` from any route below that reveals,
+backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"). Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -9648,7 +9741,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
@@ -9826,9 +9919,9 @@ isn't in the workspace is 404.
 | `DELETE /github-apps/{id}` | | 204; 409 while a key links to it or a lease holds a token (`admin`) |
 | `GET /v1/secrets/oidc/.well-known/openid-configuration` | | roll's issuer's discovery document (public) |
 | `GET /v1/secrets/oidc/jwks` | | roll's issuer's public keys (public; served without clouds too, for the audit log's legacy digests): the key signing, the next one before it signs, the one it replaced until that one's tokens expire |
-| `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
+| `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, step_up_protected: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
 | `GET /v1/secrets/policy/report` | | `{policy: Guardrails, projects: [{project, project_name, findings: Finding[]}], grants: [{id, name, kind: "token" \| "oauth", user: string \| null, created_at, expires_at: number \| null}]}` (the operator's, or an admin account's): each project below a floor (its `off_policy` findings), and grants with a secrets rule that outlive `max_token_days` ("Guardrails") |
-| `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
+| `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?, step_up_protected?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
 | `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list. A `kid` the schedule retired already is only pulled (`kid` and `signs_from` null): off the `legacy` list. 404 for a kid that isn't roll's, 409 for one pulled already |
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |

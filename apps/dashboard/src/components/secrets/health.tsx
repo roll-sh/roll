@@ -305,6 +305,7 @@ function guardrailLines(g: Guardrails): string[] {
   if (g.no_stored_cloud_keys) lines.push("No sync stores a cloud key for AWS, Google or Azure");
   if (g.max_token_days !== null) lines.push(`Tokens with a secrets rule live at most ${g.max_token_days} ${g.max_token_days === 1 ? "day" : "days"}`);
   if (g.no_breakglass) lines.push("No push goes past a pre-receive hook (no break glass)");
+  if (g.step_up_protected) lines.push("Every protected environment asks for a recent sign-in (step-up)");
   return lines;
 }
 
