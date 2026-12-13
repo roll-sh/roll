@@ -2241,6 +2241,13 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
         assert!(!seen.is_empty() && seen.iter().all(|ok| *ok), "every request carried the bearer: {seen:?}");
     }
 
+    // The first build's lockfile is kept once its deployment is live (read through its bridge);
+    // a change before that would resolve again, as a server with no lockfile does.
+    let began = std::time::Instant::now();
+    while d.access.upstream_stdio_lock(&id).unwrap().is_none() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "the first build's lockfile was never kept");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     // Changed (its arguments and hosts), it's deployed again; its credential stays.
     let changed = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN", "hosts": [] } });
     let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(changed)).await;

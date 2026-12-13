@@ -501,39 +501,7 @@ impl Gateway {
         };
         let Some(live) = live else { return Err(Failure::Unreachable(NOT_DEPLOYED.into())) };
         if d.ours(&live) {
-            if d.id.as_deref() == Some(live.id.as_str())
-                && let Some(from) = read.stdio.clone()
-            {
-                let mut to = from.clone();
-                // Its new deployment took over: the one it replaced counts no more.
-                if d.replacing.is_some() || d.redeploying {
-                    to = Deployed { replacing: None, redeploying: false, ..d.clone() }.kept_in(to);
-                }
-                // What it installed, read once from its bridge: the lockfile kept when it resolved again.
-                let mut lock = None;
-                if Packages::due(read, &live.id)
-                    && let Some(run) = from["package"].as_str().and_then(|p| Run::package(p).ok())
-                {
-                    let record = self.stdio_record(up, apps, service, env).await;
-                    if let Err(why) = &record {
-                        tracing::warn!(upstream = %up.id, service = %service, deployment = %live.id, "what a stdio MCP server's build installed couldn't be read: {why}");
-                    }
-                    let (packages, kept) = Packages::kept(&run, &live.id, record, &from["packages"], d.fresh);
-                    to["packages"] = packages;
-                    lock = kept;
-                }
-                if to != from {
-                    let moved = to["packages"]["digest"] != from["packages"]["digest"];
-                    let (a, id) = (self.access.clone(), up.id.clone());
-                    // What this node believes it lists is read again with the new digest.
-                    if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || a.keep_stdio_packages(&id, &from, &to, lock.as_deref())).await
-                        && moved
-                    {
-                        let of = format!("{}\n", up.id);
-                        self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| *k != up.id && !k.starts_with(&of));
-                    }
-                }
-            }
+            self.stdio_took_over(read, &d, &live, apps, service, env).await;
             return Ok(());
         }
         if d.redeploying {
@@ -546,6 +514,43 @@ impl Gateway {
             "its roll apps service runs {}, a deployment roll's MCP gateway didn't make: nothing was sent to it, and its tools are held until what it runs is changed through the gateway (PATCH /v1/mcp/upstreams/{} {{stdio}})",
             live.id, up.id
         )))
+    }
+
+    /// `read` (the upstream as kept) once `live`, the deployment the gateway made last (`d`), is
+    /// what its service runs: the one it replaced counts no more, and what it installed is read
+    /// from its bridge once and kept (with the lockfile, when it resolved again). Anything else
+    /// live (the one it replaces, still answering) changes nothing.
+    async fn stdio_took_over(&self, read: &Upstream, d: &Deployed, live: &Live, apps: &dyn Apps, service: &str, env: &str) {
+        let Some(from) = read.stdio.clone().filter(|_| d.id.as_deref() == Some(live.id.as_str())) else { return };
+        let mut to = from.clone();
+        // Its new deployment took over: the one it replaced counts no more.
+        if d.replacing.is_some() || d.redeploying {
+            to = Deployed { replacing: None, redeploying: false, ..d.clone() }.kept_in(to);
+        }
+        // What it installed, read once from its bridge: the lockfile kept when it resolved again.
+        let mut lock = None;
+        if Packages::due(read, &live.id)
+            && let Some(run) = from["package"].as_str().and_then(|p| Run::package(p).ok())
+        {
+            let record = self.stdio_record(read, apps, service, env).await;
+            if let Err(why) = &record {
+                tracing::warn!(upstream = %read.id, service = %service, deployment = %live.id, "what a stdio MCP server's build installed couldn't be read: {why}");
+            }
+            let (packages, kept) = Packages::kept(&run, &live.id, record, &from["packages"], d.fresh);
+            to["packages"] = packages;
+            lock = kept;
+        }
+        if to != from {
+            let moved = to["packages"]["digest"] != from["packages"]["digest"];
+            let (a, id) = (self.access.clone(), read.id.clone());
+            // What this node believes it lists is read again with the new digest.
+            if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || a.keep_stdio_packages(&id, &from, &to, lock.as_deref())).await
+                && moved
+            {
+                let of = format!("{}\n", read.id);
+                self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| *k != read.id && !k.starts_with(&of));
+            }
+        }
     }
 
     /// What its live deployment's build installed, as its bridge answers it (at most a lockfile's
@@ -574,12 +579,25 @@ impl Gateway {
     }
 
     /// The digest of what `up`'s live deployment installed ([`Packages`]), to mark its listed
-    /// tools with; `None` when it isn't known (an image, a record that couldn't be read).
+    /// tools with; `None` when it isn't known (an image, a record that couldn't be read, a
+    /// deployment the gateway didn't make). A deployment of the gateway's that took over while
+    /// the tools were read (after their messages were checked against the one before it) has its
+    /// record read here: marked with nothing, tools that installed the same would be held.
     pub(super) async fn stdio_digest(&self, up: &Upstream) -> Option<String> {
         let (service, env) = service_of(&up.url)?;
-        let live = self.settings.stdio.as_deref()?.live(service.to_string(), env.to_string()).await.ok().flatten()?;
-        let (a, id) = (self.access.clone(), up.id.clone());
-        let kept = super::blocking(move || a.upstream(&id)).await.ok().flatten()?;
+        let apps = self.settings.stdio.as_deref()?;
+        let live = apps.live(service.to_string(), env.to_string()).await.ok().flatten()?;
+        let read = || {
+            let (a, id) = (self.access.clone(), up.id.clone());
+            async move { super::blocking(move || a.upstream(&id)).await.ok().flatten() }
+        };
+        let mut kept = read().await?;
+        if kept.stdio.as_ref()?["packages"]["deployment"].as_str() != Some(live.id.as_str())
+            && let Some(d) = Deployed::of(&kept)
+        {
+            self.stdio_took_over(&kept, &d, &live, apps, service, env).await;
+            kept = read().await?;
+        }
         let p = &kept.stdio.as_ref()?["packages"];
         if p["deployment"].as_str() != Some(live.id.as_str()) {
             return None;
