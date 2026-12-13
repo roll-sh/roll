@@ -51,6 +51,7 @@ pub mod store;
 pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
+pub mod reseal;
 pub mod upstreams;
 pub mod unusual;
 
@@ -352,6 +353,9 @@ pub struct Config {
     /// What seals MCP Events' webhook signing key, from `ROLL_SECRET_KEY` (events_key.rs); without
     /// it deliveries carry the HMAC only.
     pub events_key: Option<events_key::EventsKey>,
+    /// rolld's deployment-key sealer, which seals sinks', MCP Events webhooks' and the MCP
+    /// gateway's secrets: what the reseal after a key rotation moves them with (`reseal.rs`).
+    pub sealer: Option<code_review::secret::Sealer>,
     /// Tokens each checkup scan checks at most ([`checkup::SCAN_BATCH`]; tests lower it).
     pub checkup_batch: usize,
 }
@@ -374,6 +378,7 @@ impl Default for Config {
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
             events_key: None,
+            sealer: None,
             checkup_batch: checkup::SCAN_BATCH,
         }
     }
@@ -614,6 +619,13 @@ pub fn mail_name(name: &str) -> String {
     if kept.is_empty() { "(unnamed)".into() } else { kept }
 }
 
+/// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
+/// (`catalog::Row::redacts_body`) only as their length. The dashboard reads it whole.
+fn outward(mut a: store::Approval) -> store::Approval {
+    redact::outward(&a.method, &a.route, &a.path, &mut a.args);
+    a
+}
+
 /// Who is mailed about a new approval: the people who can decide it, at most
 /// [`MAX_DECIDERS_MAILED`], never the token's person when someone else must decide.
 /// - No gate (two-person rules, "Two-person approvals"): the token's person, who decides their own
@@ -823,6 +835,8 @@ pub struct Access {
     /// policy, `max_token_days`): for `rules`, the most days and the refusal's words, if capped.
     /// Read on every check, never cached.
     pub lifetime_cap: std::sync::OnceLock<LifetimeCap>,
+    /// This node's reseal heartbeat (`reseal.rs`), while access runs.
+    _reseal_heartbeat: Option<roll_keyring::reseal::Heartbeat>,
     /// Whether a grant with these rules could reveal where a product asks a person's session for
     /// a recent proof (rolld: roll secrets' step-up, docs/secrets.md "Step-up"): such a grant is
     /// made or changed from a session only while it's fresh ([`Access::step_up_for`]). Read on
@@ -852,7 +866,10 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), step_up_reach: Default::default() }))
+        let store = Store::with_audit_key(db, config.audit_key.clone())?;
+        // Every node says which key it seals with, rotating or not.
+        let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1756,7 +1773,7 @@ impl Access {
         let (Some(chat), Some((install, channel))) = (self.chat.get().cloned(), self.chat_target()) else { return };
         let (me, a) = (self.clone(), self.gated(a.clone()));
         tokio::spawn(async move {
-            match chat.post(install.clone(), channel.clone(), a.clone()).await {
+            match chat.post(install.clone(), channel.clone(), outward(a.clone())).await {
                 Ok(ts) => {
                     // A change while the post was on its way found no card to edit ([`Access::changed`]
                     // reads the reference stored here): once it's stored, the card catches up.
@@ -1833,7 +1850,7 @@ impl Access {
             let id = a.id.clone();
             let Ok(Ok(Some(at))) = tokio::task::spawn_blocking(move || me.store.approval_chat(&id)).await else { return };
             let (Some(i), Some(c), Some(ts)) = (at["install"].as_str(), at["channel"].as_str(), at["ts"].as_str()) else { return };
-            if let Err(e) = chat.update(i.into(), c.into(), ts.into(), a).await {
+            if let Err(e) = chat.update(i.into(), c.into(), ts.into(), outward(a)).await {
                 tracing::warn!(error = %e, "editing an approval's chat card");
             }
         });

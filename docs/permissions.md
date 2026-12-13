@@ -2142,6 +2142,11 @@ type AuditEvent = {
   Names that only end in "key" are kept where they aren't secrets (a partition, sort, object or
   primary key, and roll queues' AMQP `routing_key`); a `routing_key` anywhere else is a credential
   (PagerDuty's integration key on an apps notification) and is redacted.
+- A body field a route's catalogue row names as one that can hold a value (`redacts_body`: apps'
+  saved `query` on `…/template/query` and `…/template/queries`) is kept only as its length,
+  `"[redacted, N bytes]"`, in the log, the operator's inspector and an approval's chat card. The
+  approval itself keeps it whole, so the person deciding in the dashboard reads what would run,
+  and its request hash binds the exact text.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
   so a large prune never holds the database's write lock; a chained log is cut only at a signed
   digest, "Tamper evidence" below) and read through `/v1/access/audit`,
@@ -2615,6 +2620,27 @@ from the grants and two counts (networks, machine clients), so a fix shows at on
   background.
 - The access page shows when narrower findings were worked out ("As of 14:05"), and so does `roll
   token checkup`.
+
+#### Key rotation
+
+After a deployment-key rotation (docs/secrets.md, "Key rotation"), what roll-access keeps sealed
+with `ROLL_SECRET_KEY` and never writes again is resealed under the new key, one step towards the
+previous key being dropped (`roll-access/src/reseal.rs`, roll-keyring's shared sweep, as roll
+apps', accounts' and code's): audit sinks' signing secrets and collector headers, MCP Events
+webhooks' signing secrets, MCP tasks' results, and the MCP gateway's sealed values (upstream
+credentials, roll's OAuth client secrets, stdio bridge bearers, hook secrets, people's tokens,
+sign-ins under way, recorded calls). Every node may run it, a few pages of 250 a minute, each value
+a compare-and-swap; only a node that seals with the new key does. Every node, rotating or not, also
+writes a heartbeat each minute saying which key it seals with (`access:reseal:node:…` in
+`reseal_cursors`). The checkup's answer says where it is to whoever sees every token (the operator,
+an admin, a token of neither's): `reseal: {key, resealed: "all" | n, unopened, finished_at}` (`null`
+without a deployment key; left out of a person's own checkup). `resealed: "all"` means a pass that
+began after every node on the old key stopped being live (5 minutes after its last heartbeat) found
+nothing roll-access keeps still under the previous key; `unopened` counts values no key this node
+holds opens. It isn't, on its own, a sign that `ROLL_SECRET_KEY_PREVIOUS` may be dropped:
+roll-access also keeps values it reseals only when they're written again (its audit chain head, its
+digest and MCP Events keys), and other products keep their own. docs/secrets.md, "Key rotation",
+says when that's safe.
 
 ### New networks
 
@@ -3527,7 +3553,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
-| `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}]}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings") |
+| `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}], reseal?}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings"); `reseal` (`{key, resealed: "all" \| n, unopened, finished_at}` or `null`) only to whoever sees every token ("Key rotation") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |

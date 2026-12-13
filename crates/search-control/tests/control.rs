@@ -3085,22 +3085,28 @@ async fn a_filtered_key_reads_only_its_documents_through_every_lookup() {
     }
 
     // A stored result (async search, ES|QL, SQL) is its opener's: anyone else (here another API
-    // key, with the id of the cluster owner's) gets 404 for it, its status and its delete.
+    // key, with the id of the cluster owner's) gets 404 for it and its delete. Its status is
+    // also cluster `monitor`'s, as on Elasticsearch: a `data` key holds it, a `read` key doesn't.
     {
         let key = e.post("/v1/search/clusters/shop/keys", json!({"name": "another", "access": "data"})).await["api_key"].as_str().unwrap().to_string();
+        let reader = e.post("/v1/search/clusters/shop/keys", json!({"name": "reader", "access": "read"})).await["api_key"].as_str().unwrap().to_string();
         let console = |method: &str, p: &str, b: Value| e.post("/v1/search/clusters/shop/request", json!({"method": method, "path": p, "body": b}));
         let search = body(&console("POST", "/products/_async_search?keep_on_completion=true", json!({"query": {"match_all": {}}})).await)["id"].as_str().unwrap().to_string();
         let esql = body(&console("POST", "/_query/async", json!({"query": "FROM products | LIMIT 1", "keep_on_completion": true})).await)["id"].as_str().unwrap().to_string();
         let sql = body(&console("POST", "/_sql?format=json", json!({"query": "SELECT title FROM products", "keep_on_completion": true})).await)["id"].as_str().unwrap().to_string();
         let theirs = [
             (reqwest::Method::GET, format!("/_async_search/{search}")),
-            (reqwest::Method::GET, format!("/_async_search/status/{search}")),
             (reqwest::Method::DELETE, format!("/_async_search/{search}")),
             (reqwest::Method::GET, format!("/_query/async/{esql}")),
             (reqwest::Method::DELETE, format!("/_query/async/{esql}")),
             (reqwest::Method::GET, format!("/_sql/async/{sql}?format=json")),
             (reqwest::Method::DELETE, format!("/_sql/async/delete/{sql}")),
         ];
+        let status = format!("/_async_search/status/{search}");
+        for (k, want) in [(&key, 200), (&reader, 404)] {
+            let (s, v) = as_key(&e, k, reqwest::Method::GET, &status, None).await;
+            assert_eq!(s, want, "GET {status}: {v}");
+        }
         for (m, p) in theirs {
             let (s, v) = as_key(&e, &key, m.clone(), &p, None).await;
             assert_eq!(s, 404, "{m} {p}: {v}");

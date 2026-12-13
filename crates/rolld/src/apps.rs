@@ -1722,6 +1722,7 @@ pub async fn start(
         apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(Arc::new(StorageRoutes(products_for_layers)), endpoint));
     }
     apps.set_dns_writer(Arc::new(CloudflareDns));
+    apps.set_link_makers(Arc::new(LinkMakers(access_slot.clone())));
     // The issuers whose CI tokens open a preview (roll previews' `bypass_issuers`): their keys
     // through the guarded client roll secrets' identities use, as roll previews' runtime's are.
     apps.set_oidc_fetch(crate::secrets::oidc_fetch(args, open));
@@ -2017,6 +2018,29 @@ impl apps_control::integrations::Visitors for AccountsVisitors {
     /// The login is one of the person's live (unexpired, not signed out, not revoked) sessions.
     fn session_live(&self, user: &str, session: &str) -> bool {
         self.0.sessions_of(user, "").is_ok_and(|all| all.iter().any(|s| s.id == session))
+    }
+}
+
+/// Whether a saved query's link's maker may still make it: roll-access decides it as it would the
+/// maker's own request to make a link to that query now (`admin` on the service there, and
+/// `reveal` before it's made, as making one needs), on every read of the link, never cached. A revoked or expired token, a person who can't sign in, or rules
+/// that don't allow it outright any more end the link. Without roll-access, only the operator's.
+struct LinkMakers(Arc<std::sync::OnceLock<Arc<roll_access::Access>>>);
+
+#[async_trait::async_trait]
+impl apps_control::integrations::LinkMakers for LinkMakers {
+    async fn reaches(&self, maker: &apps_control::integrations::Acting, service: &str, env: &str, saved: &str) -> bool {
+        use apps_control::integrations::Acting as A;
+        let (acting, agent) = match maker {
+            A::Operator => return true,
+            A::Person(u) => (u.as_str(), false),
+            A::Grant(g) => (g.as_str(), false),
+            A::Agent(g) => (g.as_str(), true),
+        };
+        let Some(access) = self.0.get().cloned() else { return false };
+        // Ids and environment names are path-safe (`svc_…`, a slug, `sq_…`), as roll apps made them.
+        let path = format!("/v1/apps/services/{service}/environments/{env}/template/queries/{saved}/links");
+        access.acting_may(acting, agent, "POST", &path, None).await
     }
 }
 

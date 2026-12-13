@@ -1363,7 +1363,8 @@ pub fn get_async(ctx: &Ctx) -> EsResult<Reply> {
 pub fn get_async_status(ctx: &Ctx) -> EsResult<Reply> {
     let id = ctx.path_param("id").unwrap_or_default();
     async_results::check_id(id)?;
-    let Some(e) = crate::xpack::async_results::get_own(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    // Also somebody else's, to a caller with cluster `monitor` (`async_results::get_for_status`).
+    let Some(e) = crate::xpack::async_results::get_for_status(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
     Reply::ok(obj! {
         "id" => id, "is_running" => false, "is_partial" => false, "start_time_in_millis" => e.start_ms,
         "expiration_time_in_millis" => e.expiration_ms, "completion_status" => 200,

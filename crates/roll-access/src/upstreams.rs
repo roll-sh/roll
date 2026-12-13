@@ -487,6 +487,26 @@ pub fn hook_bound(upstream: &str) -> String {
     format!("{upstream}\nhook")
 }
 
+/// What a person's tokens are sealed to: them, the upstream, and the issuer of the tokens.
+pub fn tokens_bound(upstream: &str, user: &str, issuer: &str) -> String {
+    format!("connection\n{upstream}\n{user}\n{issuer}")
+}
+
+/// What a sign-in's PKCE verifier is sealed to, while it's under way.
+pub fn verifier_bound(upstream: &str, user: &str) -> String {
+    format!("connect\n{upstream}\n{user}")
+}
+
+/// What roll's client secret at an upstream's authorization server is sealed to.
+pub fn client_bound(upstream: &str) -> String {
+    format!("client\n{upstream}")
+}
+
+/// What a stdio upstream's bridge bearer is sealed to: its id, apart from its credential's.
+pub fn bridge_bound(upstream: &str) -> String {
+    format!("bridge\n{upstream}")
+}
+
 impl Upstream {
     /// Whether it's the deployment's as before projects (registered with no project, and at home
     /// in none): an `oauth` one is offered to every person who signs in to roll, and a `shared`

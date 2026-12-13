@@ -31,12 +31,31 @@ pub struct Mount {
     allow: Vec<String>,
 }
 
-#[derive(clap::ValueEnum, Clone, Copy)]
-enum Format {
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
     /// `KEY=value` lines, quoted where needed.
     Dotenv,
     /// One JSON object of keys to values.
     Json,
+}
+
+/// The dotenv format leaves out names that steer this machine's programs (said once a mount,
+/// on stderr, by name): direnv's `dotenv` and Node's `--env-file` load it into an environment.
+/// JSON is a file a program parses, so it's served whole. `roll secrets agent --write` writes
+/// its file with it too.
+pub(super) fn render(values: &std::collections::BTreeMap<String, String>, format: Format, allow: &[String], told: &std::sync::atomic::AtomicBool) -> String {
+    match format {
+        Format::Dotenv => {
+            let mut kept: Vec<(&String, &String)> = values.iter().collect();
+            if told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                kept.retain(|(k, _)| !crate::sys::steers_here(k) || allow.iter().any(|a| a.eq_ignore_ascii_case(k)));
+            } else {
+                crate::sys::without_steering(&mut kept, |(k, _)| Some(k.as_str()), allow);
+            }
+            kept.iter().map(|(k, v)| format!("{k}={}\n", roll_secrets_ref::dotenv_value(v))).collect()
+        }
+        Format::Json => serde_json::to_string_pretty(values).expect("strings") + "\n",
+    }
 }
 
 #[cfg(not(unix))]
@@ -49,7 +68,7 @@ pub use unix::run;
 
 #[cfg(unix)]
 mod unix {
-    use super::{Format, Mount};
+    use super::{Format, Mount, render};
     use crate::Api;
     use crate::secrets::AtArgs;
     use crate::secrets::local_agent::{Folder, READ_TIMEOUT, Store, refused, unresolved};
@@ -360,24 +379,6 @@ mod unix {
         match format {
             Format::Dotenv => format!("# roll secrets mount: {why}; no values this read\n"),
             Format::Json => "{}\n".to_string(),
-        }
-    }
-
-    /// The dotenv format leaves out names that steer this machine's programs (said once a mount,
-    /// on stderr, by name): direnv's `dotenv` and Node's `--env-file` load it into an environment.
-    /// JSON is a file a program parses, so it's served whole.
-    fn render(values: &std::collections::BTreeMap<String, String>, format: Format, allow: &[String], told: &std::sync::atomic::AtomicBool) -> String {
-        match format {
-            Format::Dotenv => {
-                let mut kept: Vec<(&String, &String)> = values.iter().collect();
-                if told.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    kept.retain(|(k, _)| !crate::sys::steers_here(k) || allow.iter().any(|a| a.eq_ignore_ascii_case(k)));
-                } else {
-                    crate::sys::without_steering(&mut kept, |(k, _)| Some(k.as_str()), allow);
-                }
-                kept.iter().map(|(k, v)| format!("{k}={}\n", roll_secrets_ref::dotenv_value(v))).collect()
-            }
-            Format::Json => serde_json::to_string_pretty(values).expect("strings") + "\n",
         }
     }
 

@@ -39,4 +39,6 @@ edit a class in a namespace could otherwise send those to a URL of their choosin
 
 Tests: `go test -race ./...` here (CI's `sdk-go` job), or without Go installed:
 `docker run --rm -v "$PWD/..":/src -w /src/csi-provider golang:1.24-bookworm go test -race ./...`.
-Built from `sdk/`: `docker build -f csi-provider/Dockerfile .`.
+Built from `sdk/`: `docker build -f csi-provider/Dockerfile .`. Each `cli-v*` release pushes it as
+`ghcr.io/roll-sh/roll-secrets-csi-provider`, for linux/amd64 and linux/arm64, tagged with its version
+and `latest` (`.github/workflows/release-images.yml`); the chart defaults to its `appVersion`'s.

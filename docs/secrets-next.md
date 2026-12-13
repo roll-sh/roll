@@ -17,7 +17,7 @@ Ranked next:
 1. Land step-up reauthentication.
 2. A Kubernetes injector: a mutating webhook that adds the agent beside a pod, as Vault Agent Injector and Infisical's do. The operator and the CSI provider cover synced Secrets and mounted files, but not a sidecar that renews leases and keeps values out of etcd. Size M–L.
 3. EST (RFC 7030) for the private CA, so devices and routers enrol without the CLI. Size M; CMPv2 only if someone asks.
-4. "Key rotation" close-out once MCP/access and the edge's ACME keys reseal: every product's status says "all", with this build on every node, then the previous key goes.
+4. Done: "Key rotation" closed out. roll-access reseals (#2678), the edge's ACME account key does (#2576) and previews' does (#2590), so once every product says "all" the previous key goes.
 5. Multi-region: a read replica per region with writes to one home, as Doppler and AWS Secrets Manager replicate. Size L; design first.
 6. The eighty-second review (cold, read only): #2667, #2668 and step-up read together.
 
