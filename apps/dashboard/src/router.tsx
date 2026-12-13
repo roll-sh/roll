@@ -2,8 +2,8 @@ import { createRouter } from "@tanstack/react-router";
 import { getGlobalStartContext } from "@tanstack/react-start";
 import { RouteError } from "./components/error-page";
 import { NotFound } from "./components/not-found";
-import { bindAgentsHistory } from "./lib/agents-surface";
 import { markBooted } from "./lib/boot-guard";
+import { browserHistory } from "./lib/browser-history";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
 import { routeTree } from "./routeTree.gen";
@@ -19,6 +19,7 @@ function requestNonce(): string | undefined {
 
 export function getRouter() {
   const router = createRouter({
+    history: browserHistory,
     routeTree,
     parseSearch,
     stringifySearch,
@@ -38,10 +39,7 @@ export function getRouter() {
   const destination = () => router.state.location.href;
   installStaleBuildReload(destination);
   // The app runs: from here a chunk that fails is Vite's to report, not the boot guard's.
-  if (typeof window !== "undefined") {
-    bindAgentsHistory(router.history);
-    markBooted();
-  }
+  if (typeof window !== "undefined") markBooted();
   return router;
 }
 

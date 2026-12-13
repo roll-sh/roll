@@ -16,6 +16,10 @@ describe("the route tree", () => {
     expect(route("/acme/web/work")).toBe("/$owner/$repo/work/");
     expect(route("/acme/web/work/12")).toBe("/$owner/$repo/work/$number");
     expect(route("/dashboard")).toBe("/dashboard/");
+    expect(route("/dashboard/agents")).toBe("/dashboard/agents/$");
+    expect(route("/dashboard/agents/automations/aut_1/runs/arn_1")).toBe("/dashboard/agents/$");
+    expect(route("/dashboard/agents/connect")).toBe("/dashboard/agents/connect");
+    expect(route("/dashboard/agents/shares")).toBe("/dashboard/agents/shares");
     expect(route("/acme/web/queue")).toBe("/$owner/$repo/queue");
     expect(route("/acme/web/settings")).toBe("/$owner/$repo/settings");
     expect(route("/acme/web/releases")).toBe("/$owner/$repo/releases/$");

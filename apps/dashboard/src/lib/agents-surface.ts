@@ -1,6 +1,7 @@
 /** The agents page and its shortcuts share the dashboard router's history. */
 import type { RouterHistory } from "@tanstack/react-router";
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { browserHistory } from "./browser-history";
 import { openAgentsWindow, type AgentsTarget } from "./desktop";
 import { parseSearch, stringifySearch } from "./search";
 
@@ -58,7 +59,6 @@ declare module "@tanstack/react-router" {
  * originating automation tab on their history entry, out of shared URLs. */
 export function bindAgentsHistory(h: RouterHistory) {
   history = h;
-  let previous = h.location;
   function read() {
     const location = h.location;
     const parsed = viewFromPath(location.pathname);
@@ -66,8 +66,9 @@ export function bindAgentsHistory(h: RouterHistory) {
     const view = saved && pathFor(saved) === location.pathname ? saved : parsed;
     if (!view) from = undefined;
     else if (location.state.agentsFrom !== undefined) from = location.state.agentsFrom;
-    else if (!state.open && previous.state.__TSR_index < location.state.__TSR_index) from = previous.state.__TSR_index;
-    previous = location;
+    // A plain link can load this module for the first time. Its opener is the
+    // preceding router entry. A direct visit starts at index zero.
+    else if (!state.open && !saved && location.state.__TSR_index > 0) from = location.state.__TSR_index - 1;
     const next: AgentsSurface = { open: !!view, view: view ?? { kind: "canvas" } };
     if (state.open === next.open && sameView(state.view, next.view)) return;
     state = next;
@@ -122,6 +123,8 @@ export const agentsSurface = {
   },
   get: () => state,
 };
+
+if (browserHistory) bindAgentsHistory(browserHistory);
 
 /** In the desktop app's main window the canvas lives in a separate window. */
 export function showAgents(view: AgentsView = state.view) {
