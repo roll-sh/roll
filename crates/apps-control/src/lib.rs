@@ -560,6 +560,9 @@ pub struct Apps {
     capped_refresh: tokio::sync::Mutex<()>,
     /// roll previews' notes for a preview's feedback button ([`Apps::set_feedback_notes`]).
     notes: std::sync::OnceLock<Arc<dyn integrations::FeedbackNotes>>,
+    /// The answers this node's proxy gave session-keeping visitors on `pv-` hosts, for their
+    /// sessions' waterfalls ([`feedback::RequestLog`]).
+    pub(crate) request_log: feedback::RequestLog,
     /// Builds' layer cache in roll storage, which every node reads ([`Apps::set_layer_cache`]).
     pub(crate) layer_cache: std::sync::OnceLock<Arc<layer_cache::LayerCache>>,
     /// roll previews' share links for a preview's host ([`Apps::set_preview_shares`]).
@@ -1119,6 +1122,7 @@ impl Apps {
             capped: Mutex::new(Default::default()),
             capped_refresh: tokio::sync::Mutex::new(()),
             notes: std::sync::OnceLock::new(),
+            request_log: Default::default(),
             layer_cache: std::sync::OnceLock::new(),
             shares: std::sync::OnceLock::new(),
             link_makers: std::sync::OnceLock::new(),

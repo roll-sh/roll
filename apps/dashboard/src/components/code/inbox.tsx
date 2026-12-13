@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { releaseHref } from "@/components/repo/paths";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
 import { useReviewAsks } from "@/lib/home-waiting";
-import { refreshInboxCount, useInboxCount } from "@/lib/inbox-count";
+import { refreshInboxCount, useInboxLatest } from "@/lib/inbox-count";
 import { showNotice } from "@/lib/notice";
 import { CodeShell } from "./shell";
 import { ago, btn, Connecting, ErrorNote } from "../ui";
@@ -74,14 +74,15 @@ export function CodeInbox() {
     document.addEventListener("visibilitychange", back);
     return () => document.removeEventListener("visibilitychange", back);
   }, []);
-  // Live while it's open: the unread count is looked at every 15 s while the tab shows (every
-  // minute elsewhere), and a count that rose reads the list again, as coming back does.
-  const unreadCount = useInboxCount();
-  const counted = useRef(unreadCount);
+  // Live while it's open: the count is looked at every 15 s while the tab shows (every minute
+  // elsewhere), and when its newest row moved (a new row, or a new reply on one unread already)
+  // the list is read again, as coming back does.
+  const latest = useInboxLatest();
+  const counted = useRef(latest);
   useEffect(() => {
-    if (unreadCount > counted.current) setFresh((n) => n + 1);
-    counted.current = unreadCount;
-  }, [unreadCount]);
+    if (latest > counted.current && counted.current > 0) setFresh((n) => n + 1);
+    counted.current = latest;
+  }, [latest]);
   useEffect(() => {
     const timer = setInterval(() => document.visibilityState === "visible" && refreshInboxCount(), LIVE_MS);
     return () => clearInterval(timer);

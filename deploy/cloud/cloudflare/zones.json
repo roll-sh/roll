@@ -45,6 +45,9 @@
         { "name": "*.mq.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "tasks.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false }
       ],
+      "workerRoutes": [
+        { "pattern": "api.roll.sh/v1/code/clone-files/*", "script": "roll-clone-files" }
+      ],
       "cacheRules": [
         {
           "description": "no edge cache in roll.sh but roll.sh's hashed /assets/",

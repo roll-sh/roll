@@ -32,6 +32,19 @@ digest_of() {
     *) return 1 ;;
   esac
 }
+(
+  FLEET_PUSHED_AT=1800000000
+  fixture_time=1800000710
+  date() { echo "$fixture_time"; }
+  sleep() { [[ $1 == 10 ]] || exit 1; fixture_time=$((fixture_time + $1)); }
+  image_exists() { [[ $1 == "$GITHUB_SHA" && $fixture_time == 1800000720 ]]; }
+  cmd_plan | grep -qx reuse=true
+  image_exists() { return 1; }
+  wait_for_builder "$GITHUB_SHA" && exit 1
+  saved=none
+  cmd_plan | grep -qx build=true
+  [[ $fixture_time == 1800000720 ]]
+)
 saved=none
 plan=$(cmd_plan)
 grep -qx build=true <<<"$plan"
@@ -72,6 +85,17 @@ RUSTFLAGS=-Copt-level=1 cmd_plan | grep -qx build=true
     grep -qx "$GITHUB_SHA rust-$saved" tags
     grep -qx "fetch-$GITHUB_SHA fetch-rust-$saved" tags
     rm -rf "$PREBUILT" tags
+  )
+  # A late VM can win both immutable tags while the hosted push is running.
+  (
+    image_exists() { [[ -f published && ( $1 == "$GITHUB_SHA" || $1 == "fetch-$GITHUB_SHA" ) ]]; }
+    docker() {
+      [[ $2 == inspect || $* == *"--target dashboard-assets"* ]] && return 0
+      touch published
+      return 1
+    }
+    cmd_push "$GITHUB_SHA"
+    [[ -f published ]]
   )
   for FAIL in fetch assets; do
     : >builds

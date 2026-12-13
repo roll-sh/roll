@@ -47,7 +47,10 @@ CREATE TABLE IF NOT EXISTS release_watches (
 );
 -- A release's uploaded files (GitHub's release assets): the bytes are one object under
 -- `object_key`, never rewritten; `downloads` counts the ones served. `created_ms` in unix
--- milliseconds. `part_size`: set when the bytes came in parts, each its own object
+-- milliseconds. `upload_key`: the key a client sent with a whole file, so the same request sent
+-- again (its answer lost) gets the file back, not a 409. `replaces`/`takes_name`: a file going up in place of another of the release's
+-- (named by its own id meanwhile): once ready it takes `takes_name` and the other goes, in one
+-- write. `part_size`: set when the bytes came in parts, each its own object
 -- (`<object_key>.p<n>`, `part_size` each, the last what's left); none for one object. `sha256`: the bytes' hex SHA-256, taken as they streamed in (none on rows from
 -- before it was kept). `state`: 'uploading' (the row comes first and holds the name and the limits while
 -- the bytes come), 'ready' (shown and served), 'deleting' (its object goes, then the row): a row
@@ -66,6 +69,9 @@ CREATE TABLE IF NOT EXISTS release_assets (
     state TEXT NOT NULL DEFAULT 'ready',
     sha256 TEXT,
     part_size INTEGER,
+    replaces TEXT,
+    takes_name TEXT,
+    upload_key TEXT,
     UNIQUE (release_id, name)
 );
 "#;
@@ -769,6 +775,13 @@ fn valid_asset_name(n: &str) -> bool {
 #[derive(Deserialize)]
 struct AssetName {
     name: String,
+    /// The release's file (its id) this one takes the place of once its bytes are in.
+    #[serde(default)]
+    replaces: Option<String>,
+    /// The client's own key for this upload (1-100 letters, digits, `-` or `_`): sending it again
+    /// with the same key answers the file it stored.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 /// The release `id` of the repo as `caller` reads it: a draft's only for its writers.
@@ -800,6 +813,28 @@ async fn upload_asset(
         Ok(p) => p,
         Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
     };
+    let key = q.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if let Some(k) = key {
+        if k.len() > 100 || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return Err(Error::Invalid("key is 1-100 letters, digits, - or _".into()));
+        }
+        // Sent again (its answer lost): the file this key stored, not a 409.
+        let stored: Option<Value> = code
+            .db
+            .sql()
+            .query_row(
+                "SELECT id, name, size, content_type, downloads, created_ms, sha256 FROM release_assets WHERE release_id = ? AND upload_key = ? AND name = ? AND state = 'ready'",
+                params![x.id, k, name],
+                |a| {
+                    Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?, "content_type": a.get::<_, String>(3)?,
+                        "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000, "digest": digest(a.get(6)?) }))
+                },
+            )
+            .optional()?;
+        if let Some(stored) = stored {
+            return Ok((StatusCode::CREATED, Json(stored)));
+        }
+    }
     // What earlier uploads or deletions of this repo left half done goes first.
     sweep(&code, &r.id).await;
     let content_type = content_type_of(&headers);
@@ -810,7 +845,7 @@ async fn upload_asset(
         return Err(too_big());
     }
     let by = code.credit(&caller).map(|c| c.owner_id);
-    let (asset, key, now) = reserve(&code, &r, &x, &name, &content_type, declared, None, by.as_deref())?;
+    let (asset, object, now) = reserve(&code, &r, &x, &name, &content_type, declared, None, by.as_deref(), q.replaces.as_deref(), key)?;
     // Live on this node while its bytes come: the sweep never takes it, however long it takes.
     let _live = Live::hold(&asset);
     // Counted and hashed as it streams: past the limit the upload stops, never buffers the rest.
@@ -826,21 +861,23 @@ async fn upload_asset(
         hashing.lock().unwrap_or_else(|e| e.into_inner()).update(&chunk);
         Ok::<_, std::io::Error>(chunk)
     });
-    let uploaded = code.objects.upload(&key, tokio_util::io::StreamReader::new(counted)).await;
+    let uploaded = code.objects.upload(&object, tokio_util::io::StreamReader::new(counted)).await;
     let sha256 = hex::encode(std::mem::take(&mut *hasher.lock().unwrap_or_else(|e| e.into_inner())).finalize());
     let done = match uploaded {
         Ok(size) => code.db.sql().write(|c| {
             // The release (and so this row) may have gone meanwhile; the repo's bytes are counted
-            // again with this file's real size.
+            // again with this file's real size, the one it replaces given up first.
+            let alive: i64 = c.query_row("SELECT COUNT(*) FROM release_assets WHERE id = ? AND state = 'uploading'", params![asset], |a| a.get(0))?;
+            if alive == 0 {
+                return Err(Error::Coded(409, "asset_exists", format!("{} is gone", x.tag)));
+            }
+            let gone = take_place(c, &asset)?;
             let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND id <> ? AND state <> 'deleting'", params![r.id, asset], |a| a.get(0))?;
             if held + size as i64 > MAX_REPO_ASSET_BYTES {
                 return Err(repo_full());
             }
-            let n = c.execute("UPDATE release_assets SET size = ?, sha256 = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![size as i64, sha256, asset])?;
-            if n == 0 {
-                return Err(Error::Coded(409, "asset_exists", format!("{} is gone", x.tag)));
-            }
-            Ok(size)
+            c.execute("UPDATE release_assets SET size = ?, sha256 = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![size as i64, sha256, asset])?;
+            Ok((size, gone))
         }),
         Err(e) => Err(if format!("{e:#}").contains(TOO_BIG) {
             too_big()
@@ -849,15 +886,53 @@ async fn upload_asset(
         }),
     };
     match done {
-        Ok(size) => Ok((
-            StatusCode::CREATED,
-            Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000, "digest": digest(Some(sha256)) })),
-        )),
+        Ok((size, gone)) => {
+            drop_replaced(&code, gone).await;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000, "digest": digest(Some(sha256)) })),
+            ))
+        }
         Err(e) => {
             // Not stored: the object, then its row (a crash in between is the sweep's).
-            let _ = code.objects.delete(&key).await;
+            let _ = code.objects.delete(&object).await;
             let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?));
             Err(e)
+        }
+    }
+}
+
+/// The file a replacement is ready to take the place of, in its finishing write: that one goes to
+/// 'deleting' (giving up its name), and this one takes the name. Returns the one replaced (its id,
+/// object key, size and part size) for its bytes to go after the write. 409 when another file took
+/// the name meanwhile (the one replaced was deleted, then the name used again).
+#[allow(clippy::type_complexity)]
+fn take_place(c: &code_sql::Conn<'_>, asset: &str) -> Result<Option<(String, String, i64, Option<i64>)>> {
+    let (replaces, takes, release): (Option<String>, Option<String>, String) =
+        c.query_row("SELECT replaces, takes_name, release_id FROM release_assets WHERE id = ?", params![asset], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))?;
+    let (Some(old), Some(name)) = (replaces, takes) else { return Ok(None) };
+    let gone: Option<(String, i64, Option<i64>)> = c
+        .query_row("SELECT object_key, size, part_size FROM release_assets WHERE id = ? AND release_id = ? AND state = 'ready'", params![old, release], |a| {
+            Ok((a.get(0)?, a.get(1)?, a.get(2)?))
+        })
+        .optional()?;
+    if gone.is_some() {
+        c.execute("UPDATE release_assets SET state = 'deleting', name = id, created_ms = ? WHERE id = ?", params![code_store::now_ms(), old])?;
+    }
+    let taken: i64 = c.query_row("SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ? AND id <> ?", params![release, name, asset], |a| a.get(0))?;
+    if taken > 0 {
+        return Err(Error::Coded(409, "asset_exists", format!("another file took the name {name}")));
+    }
+    c.execute("UPDATE release_assets SET name = ?, replaces = NULL, takes_name = NULL WHERE id = ?", params![name, asset])?;
+    Ok(gone.map(|(key, size, part_size)| (old, key, size, part_size)))
+}
+
+/// What [`take_place`] replaced: its bytes, then its row (a crash between is the sweep's).
+async fn drop_replaced(code: &Code, gone: Option<(String, String, i64, Option<i64>)>) {
+    if let Some((old, key, size, part_size)) = gone {
+        part_hashes().remove(&old);
+        if delete_bytes(code, &key, size, part_size).await.is_ok() {
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ? AND state = 'deleting'", params![old])?));
         }
     }
 }
@@ -876,7 +951,18 @@ fn content_type_of(headers: &axum::http::HeaderMap) -> String {
 /// limits, and if the bytes never finish (a disconnect, a crash) the sweep finds it and takes its
 /// object(s). One whose bytes come in parts (`part_size`) holds its declared `size` from the start.
 #[allow(clippy::too_many_arguments)]
-fn reserve(code: &Code, r: &crate::model::RepoRow, x: &Row, name: &str, content_type: &str, declared: Option<u64>, part_size: Option<u64>, by: Option<&str>) -> Result<(String, String, i64)> {
+fn reserve(
+    code: &Code,
+    r: &crate::model::RepoRow,
+    x: &Row,
+    name: &str,
+    content_type: &str,
+    declared: Option<u64>,
+    part_size: Option<u64>,
+    by: Option<&str>,
+    replaces: Option<&str>,
+    upload_key: Option<&str>,
+) -> Result<(String, String, i64)> {
     let asset = new_id("ras");
     let key = format!("{}{asset}", assets_prefix(&r.id));
     let now = code_store::now_ms();
@@ -885,11 +971,25 @@ fn reserve(code: &Code, r: &crate::model::RepoRow, x: &Row, name: &str, content_
         if one_in(c, &r.id, &x.id)?.is_none() {
             return Err(Error::NotFound(format!("release {}", x.id)));
         }
+        // A replacement: the file it takes the place of must be the release's, ready, of this name,
+        // and it counts for neither the name nor the limits (it goes when this one's in).
+        let old = match replaces {
+            Some(old) => {
+                let had: Option<String> =
+                    c.query_row("SELECT name FROM release_assets WHERE id = ? AND release_id = ? AND state = 'ready'", params![old, x.id], |a| a.get(0)).optional()?;
+                match had {
+                    Some(n) if n == name => old,
+                    Some(n) => return Err(Error::Invalid(format!("{old} is {n}, not {name}"))),
+                    None => return Err(Error::NotFound(format!("asset {old}"))),
+                }
+            }
+            None => "",
+        };
         let (count, taken, held): (i64, i64, i64) = c.query_row(
-            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND state <> 'deleting'), \
-                    (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ?), \
-                    (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND state <> 'deleting')",
-            params![x.id, x.id, name, r.id],
+            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND state <> 'deleting' AND id <> ?), \
+                    (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ? AND id <> ?), \
+                    (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND state <> 'deleting' AND id <> ?)",
+            params![x.id, old, x.id, name, old, r.id, old],
             |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)),
         )?;
         if taken > 0 {
@@ -901,10 +1001,12 @@ fn reserve(code: &Code, r: &crate::model::RepoRow, x: &Row, name: &str, content_
         if held >= MAX_REPO_ASSET_BYTES || declared.is_some_and(|n| held + n as i64 > MAX_REPO_ASSET_BYTES) {
             return Err(repo_full());
         }
+        // A replacement is named by its own id until it takes the other's place.
+        let (row_name, takes) = if replaces.is_some() { (asset.as_str(), Some(name)) } else { (name, None) };
         c.execute(
-            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms, state, part_size) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?)",
-            params![asset, x.id, r.id, name, held_size, content_type, key, by, now, part_size.map(|p| p as i64)],
+            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms, state, part_size, replaces, takes_name, upload_key) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?)",
+            params![asset, x.id, r.id, row_name, held_size, content_type, key, by, now, part_size.map(|p| p as i64), replaces, takes, upload_key],
         )?;
         Ok(())
     })?;
@@ -999,6 +1101,8 @@ struct NewUpload {
     part_size: Option<u64>,
     /// The file's type (the request has no body to carry it), else the request's.
     content_type: Option<String>,
+    /// The release's file (its id) this one takes the place of once it's finished.
+    replaces: Option<String>,
 }
 
 /// `POST /releases/{id}/assets/uploads?name=&size=&part_size=&content_type=`: a file whose bytes come in parts
@@ -1029,7 +1133,7 @@ async fn begin_upload(
     sweep(&code, &r.id).await;
     let by = code.credit(&caller).map(|c| c.owner_id);
     let content_type = q.content_type.filter(|t| !t.is_empty() && t.len() <= 200).unwrap_or_else(|| content_type_of(&headers));
-    let (asset, _, _) = reserve(&code, &r, &x, &name, &content_type, Some(q.size), Some(part_size), by.as_deref())?;
+    let (asset, _, _) = reserve(&code, &r, &x, &name, &content_type, Some(q.size), Some(part_size), by.as_deref(), q.replaces.as_deref(), None)?;
     Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": q.size, "part_size": part_size, "parts": part_count(q.size, part_size) }))))
 }
 
@@ -1156,11 +1260,27 @@ async fn complete_upload(State(code): S, caller: Caller, parts: axum::http::requ
         return Err(Error::NotFound(format!("upload {asset}")));
     }
     let _live = Live::hold(&asset);
+    // Back to going up unless it's finished: a refusal, or the request cut off midway (the tab
+    // closed, a proxy's time up), never leaves it 'completing' with nothing to finish it.
+    let mut back = Completing { code: &code, asset: &asset, finished: false };
     let finished = finish(&code, &caller, &parts, &r, &id, &asset).await;
-    if finished.is_err() {
-        let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET state = 'uploading' WHERE id = ? AND state = 'completing'", params![asset])?));
-    }
+    back.finished = finished.is_ok();
     finished
+}
+
+/// A file being finished: put back to 'uploading' when dropped unfinished.
+struct Completing<'a> {
+    code: &'a Code,
+    asset: &'a str,
+    finished: bool,
+}
+
+impl Drop for Completing<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET state = 'uploading' WHERE id = ? AND state = 'completing'", params![self.asset])?));
+        }
+    }
 }
 
 /// [`complete_upload`]'s work once the file is 'completing'.
@@ -1198,16 +1318,21 @@ async fn finish(code: &Arc<Code>, caller: &Caller, parts: &axum::http::request::
             hex::encode(h.finalize())
         }
     };
-    let (name, content_type, created): (String, String, i64) = code.db.sql().write(|c| {
+    let (name, content_type, created, gone): (String, String, i64, _) = code.db.sql().write(|c| {
+        let alive: i64 = c.query_row("SELECT COUNT(*) FROM release_assets WHERE id = ? AND state = 'completing'", params![asset], |a| a.get(0))?;
+        if alive == 0 {
+            return Err(Error::NotFound(format!("upload {asset}")));
+        }
+        let gone = take_place(c, asset)?;
         let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND id <> ? AND state <> 'deleting'", params![r.id, asset], |a| a.get(0))?;
         if held + size as i64 > MAX_REPO_ASSET_BYTES {
             return Err(repo_full());
         }
-        if c.execute("UPDATE release_assets SET sha256 = ?, state = 'ready' WHERE id = ? AND state = 'completing'", params![sha256, asset])? == 0 {
-            return Err(Error::NotFound(format!("upload {asset}")));
-        }
-        Ok(c.query_row("SELECT name, content_type, created_ms FROM release_assets WHERE id = ?", params![asset], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))?)
+        c.execute("UPDATE release_assets SET sha256 = ?, state = 'ready' WHERE id = ? AND state = 'completing'", params![sha256, asset])?;
+        let (name, content_type, created) = c.query_row("SELECT name, content_type, created_ms FROM release_assets WHERE id = ?", params![asset], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))?;
+        Ok((name, content_type, created, gone))
     })?;
+    drop_replaced(code, gone).await;
     Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": created / 1000, "digest": digest(Some(sha256)) }))))
 }
 
@@ -1265,6 +1390,20 @@ async fn sweep(code: &Code, repo: &str) {
         )
         .unwrap_or_default();
     for (id, key, size, part_size) in stale.into_iter().filter(|(id, ..)| !Live::is(id)) {
+        // Claimed first: a file finished since it was read keeps its bytes.
+        let claimed = code
+            .db
+            .sql()
+            .write(|c| {
+                Ok::<_, Error>(c.execute(
+                    "UPDATE release_assets SET state = 'deleting', name = id WHERE id = ? AND (state = 'deleting' OR (state IN ('uploading', 'completing') AND created_ms < ?))",
+                    params![id, cutoff],
+                )?)
+            })
+            .unwrap_or(0);
+        if claimed == 0 || Live::is(&id) {
+            continue;
+        }
         part_hashes().remove(&id);
         if delete_bytes(code, &key, size, part_size).await.is_ok() {
             let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ? AND state <> 'ready'", params![id])?));
@@ -1433,7 +1572,7 @@ async fn serve(code: &Code, x: &Row, column: &str, key: &str, method: &axum::htt
 /// One `Range: bytes=` range of a file `size` bytes long (RFC 9110 §14.1.2): `Some(Ok(range))`
 /// to serve that part, `Some(Err(()))` for one that starts past the end (416), `None` to serve
 /// it whole (no range, several of them, or one that doesn't parse).
-fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops::Range<u64>, ()>> {
+pub(crate) fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops::Range<u64>, ()>> {
     let spec = h?.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None;

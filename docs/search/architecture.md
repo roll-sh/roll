@@ -264,12 +264,14 @@ server.
      with more merges in flight (queued or running) than `max_merge_count` (the shard's merge
      threads + 5), its index and delete ops run one at a time until no more than that are left
      (9.5.5 stops there, not one below); replay isn't throttled. Elasticsearch 9.1+ also waits
-     until its merges' I/O rate limit has risen to its maximum before it throttles; roll's
-     merges have no I/O rate limit, so the count alone decides. The shard keeps a clock of it
+     until its merges' I/O rate limit has risen to its maximum before it throttles, while
+     `index.merge.scheduler.auto_throttle` is true (its default; with it false the count alone
+     decides there too); roll's merges have no I/O rate limit, so the count alone decides. The shard keeps a clock of it
      (`Shard::indexing_throttle`): `_stats` and `_nodes/stats` report `indexing.is_throttled`
      for the shard and for every total it is part of, and `throttle_time_in_millis` as the
      wall-clock time the throttle has been on, the running period included, whether or not a
-     write waited (compatibility.md, "Operations"; measured in docs/benchmarks/search.md, "The
+     write waited; a response reads each shard's clock once (`engine::ThrottleReadings`), so
+     its totals are the sums of its shards' also while the clock runs (compatibility.md, "Operations"; measured in docs/benchmarks/search.md, "The
      indexing throttle on a starved shard"). The time is kept with the shard's other indexing
      counters across an unload.
    - **Fairness.** The pool is split evenly, rounding up, at each level of payer → tenant →

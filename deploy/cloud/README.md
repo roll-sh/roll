@@ -370,7 +370,13 @@ In GitHub, set the `production` environment's variable `AWS_DEPLOY_ROLE_ARN` to 
    cd apps/cdn-worker
    pnpm exec wrangler secret put ROLL_CDN_ORIGIN_SECRET --env production   # and the others
    pnpm exec wrangler deploy --env production
+   pnpm exec wrangler deploy --config clones.toml
    ```
+
+   The second command deploys the separate clone Worker on
+   `api.roll.sh/v1/code/clone-files/*`. It needs no secrets. Keep the zone's API
+   cache bypass. The Worker uses a named cache and revalidates every hit with
+   rolld. Without the Worker, downloads stream directly through the API.
 
 2. Plan the zones. This reads Cloudflare and the stack's outputs and changes nothing:
 
@@ -448,6 +454,59 @@ finish first; mail itself turns on with `MailFrom`.
 3. Turn mail on with a stack update that sets `MailFrom` (e.g. `roll <noreply@roll.sh>`).
 
 ## Deploys
+
+### Fleet builder
+
+One reserved x86_64 VM polls the public GitHub main ref every ten seconds.
+It has no GitHub credentials, webhook or job queue. It fetches only main,
+keeps Cargo's target directory across checkouts and checks main again after
+compiling. A newer head supersedes the old one. The fleet profile builds
+rolld and roll-fetch for arm64. Both must run under QEMU and require at most
+trixie's glibc 2.41. BuildKit runs Vite natively and packages the arm64
+dependencies. It pushes `fetch-<sha>` before `<sha>`, then updates dashboard
+asset history. The VM has no deployment permissions.
+
+Set the repository variable `FLEET_BUILDER=true` to let main pushes wait for
+the SHA in ECR for up to twelve minutes from the push, including queue time.
+Existing images win immediately. Manual runs and missing timestamps skip the
+wait. On timeout Actions builds as usual. If both builders push, the first
+immutable tag wins. Unset the variable to skip waiting. Stop the VM as well
+to return all publication to Actions.
+
+#### Recreate the builder
+
+Use Bash, jq, curl and the AWS CLI with profile `roll` in us-east-1. From
+the repo root, after retiring the previous VM and its dedicated IAM user
+`roll-main-builder` (revoke its key first), run
+
+```sh
+bash deploy/cloud/builder/provision.sh create
+```
+
+This returns the machine id. Check that machine alone on machines.roll.sh.
+Once running, stop it and wait until stopped. Then run
+
+```sh
+bash deploy/cloud/builder/provision.sh "$id"
+```
+
+The installer verifies the machine spec and creates a push user for
+roll-cloud and roll-cloud-cache. It passes the key to the controller's
+sealed, write-only boot environment over HTTPS. The boot command writes it
+to a mode 0600 file and removes it from the service environment. The
+compiler mounts that file read-only. Keep tracing off. No pull request
+checkout or runner may share the VM or its Docker socket.
+
+The pinned Alpine image in `builder/machine.json` includes the startup hook
+machined uses for Docker. To rebuild that public base with crane, run
+`AWS_PROFILE=roll AWS_REGION=us-east-1 bash deploy/cloud/builder/base.sh`
+and update the digest. The hook verifies Docker's archive on the home disk.
+That 128 GiB disk also holds Docker data, the compiler container, Cargo and
+the checkout. The VM command restarts the compiler on exit. The loop clears
+the target above 80 GiB or below 16 GiB free and prunes BuildKit to 16 GB
+after publication. Containers use host networking inside this VM.
+
+### Hosted build
 
 The build job checks ECR before installing the Rust build tools. A matching image
 can take another commit tag. When only the web side changed, `deploy.sh plan`
