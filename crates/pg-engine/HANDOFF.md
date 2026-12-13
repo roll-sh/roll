@@ -31643,6 +31643,95 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## A range scan begins at its first read, not at its open (B1) (agent 360)
+
+BENCH "A range scan begins at its first read, not at its open (B1)" has the tables. Measured on origin `8e8de74587`, handed in as
+`cand/a360-22`. The coordinator's choice of the root fix (B) for round 34's empty-inner-side item, over a hash-join-only
+one (A): agent 356's scan code, reviewed by 356 (two changes and a check, applied).
+
+**What was wrong.** `open_node` opens every node of the tree when it builds it, and opening a range scan began it:
+`open_scan_as` -> `bind_scan` counted `seq_scan` / `idx_scan`, charged the modelled blocks' reads and took the SSI
+relation or page locks (`read_relation` / `read_entries`), and a clustered table's pages were pruned. PostgreSQL 18.6 does
+all of that at the scan's first fetch (SeqNext -> table_beginscan -> heap_beginscan: pgstat_count_heap_scan,
+PredicateLockRelation; `_bt_first`: pgstat_count_index_scan and the pages it locks), and counts a rescan at its next fetch.
+So a scan never fetched was counted and locked in roll and not in 18.6: a hash join's outer side over an empty inner side
+(inner, semi, right: `seq_scan` +1 against 0), a nested loop's inner side under an empty outer side; and under
+SERIALIZABLE its lock could close a cycle and fail a transaction with 40001 where 18.6 commits (`roll-scan-begin` below).
+
+**The change** (`exec/scan.rs`; 6 lines of `exec/nodes.rs`).
+
+- `bind_scan` only binds (ranges, kills, skip, what the rows count towards) and returns a `Begin`; `begin_scan` is what
+  it and `open_scan_as` did at open, moved: the scan counted, its modelled blocks charged, a clustered table's pages pruned,
+  its SSI locks. An index-only scan under EXPLAIN ANALYZE marks its ranges' entries (`sizing::index_scanned`) as it begins
+  too (356's point: a model side effect at open).
+- `ScanNode`'s ranges are a `Phase`: `Bound { ranges, begin }` / `Begun(ranges)`. `ScanNode::begin` runs `begin_scan`
+  once and returns `Begun`, a zero-sized proof only it makes; the ranges' bounds are read only with it (`ranges_of`, a
+  field's borrow, so the hot paths keep theirs and copy no key). A path can't reach a row without beginning: the
+  coordinator's "make a missed begin impossible to write". `range_count` serves decisions (`key_order`, `heap_mode`)
+  and never begins; `RangeSize` (a range's bounds that measure, no rows) lets `reads_little` decide a scan's workers before
+  it begins, so one that declines and is never read isn't counted.
+- Every bound read begins first: `open_range`, `probe_point`, `open_kept`, `start_parallel(_index)`, `each_keyed`,
+  `point_probe(_cols)`. A rescan (`rescan_index`, so `restart`) binds again and is begun at its next read; `park` keeps
+  one range's buffer in either phase.
+- `HashJoinNode::start`: an empty table under an inner, semi or right join doesn't start its outer side's pipeline, so
+  that parallel scan isn't begun (356's point: ExecHashJoin begins the probe side after the build).
+- Checked builds assert a scan has begun before it seeks or keeps an iterator, and on drop that one which read (rows
+  returned or not) began.
+
+**Still begun at open (B2, next).** The scans whose index work runs at open and which prefetch into their own fields:
+a bitmap heap scan (`bitmap_rows` runs its bitmap index scans at open; it also takes its SSI page locks there, so the
+40001 exposure stays open for bitmap heap scans until B2), GiST / SP-GiST searched scans (`searched_rows`), KNN
+(`knn_scan`), extension index AMs (`ScanState::open`), keyed and TID scans, `keep_key`'s. They are built `Phase::Begun`.
+
+**Measured** (plain dist builds, alternated). Level everywhere: agent 361's 4,000 primary-key point selects
+54.465 -> 54.530 K user instructions a statement (+0.12%, six runs an arm, each arm's runs 4% apart); the 22 65.087 ->
+65.106 G (+0.03%, hashes equal, no query past 0.27%); TPC-B and pgbench select-only within their spread. The begin is
+one branch on the scan's first read and a match per range read.
+
+**Correctness.**
+
+- *Golden* `a360_scan_begin`, recorded from PostgreSQL 18.6, `pg_stat_user_tables` deltas (seq / idx) around: hash
+  inner, semi and right joins over an empty inner side (the outer table 0 / 0), a left join (1 / 0), a nested loop under
+  an empty outer side (0 / 0), a merge join with an empty side (18.6 reads its outer index scan: 0 / 1), a correlated
+  sub-select's index scan over 40 rows (0 / 40), EXPLAIN without ANALYZE (0 / 0), a point read and a count(*) (1 / 1).
+  The mutant that begins at open again fails it (the empty-inner hash join's outer table 1 against 0).
+- *Isolation spec* `roll-scan-begin`: two SERIALIZABLE sessions in a write-skew cycle that exists only if s1's
+  empty-inner hash join locks sb_a; 18.6 commits both. The mutant fails it: s1's COMMIT fails with 40001 (0 / 2
+  permutations). (pg_isolation exits 0 when only an engine spec differs, the upstream schedule having its own bar; the
+  wrapper that ran it took that for a pass and now fails on any roll-* spec that differs.)
+- *356's check*: the whole isolation suite, the upstream schedule and every roll-* spec, against a verify-checked
+  roll-engine: 1,896 / 1,897 permutations, the one the upstream schedule's known `intra-grant-inplace`; no assertion, no
+  RefCell borrow failure from the SSI locks now taken in the fetch paths.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Open, logged on the way.**
+
+- *The window's extra merge pass on tape* (`cand/a360-21`'s "What is left on tape"), checked on PostgreSQL 18.6
+  (2026-12-13, container, agent 361's a361g_t of 1M rows, work_mem 4MB, serial): the top Sort (ORDER BY r, id) of
+  `SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) r, k` is an external merge of 29,448 kB on disk, of `SELECT
+  id, k, row_number() ... r` 25,456 kB (+15.7%); the window's own Sort (k, id) 17,704 kB in both. So 18.6 pays the wider
+  tuple too (`(int4, int8, int4)` padded before the int8), and roll's extra merge pass on tape (+14.8% instructions,
+  `cand/a360-21`) is PostgreSQL's: nothing to fix there.
+- *An empty Parallel Hash under EXPLAIN ANALYZE* (round 34's item, agent 361's repro), parked by the coordinator on the
+  unowned-gaps list. Tried as c33 (`wip/a360-c33`, 97a0453a11 on bdbdc94b59): `reads_outer_first` false for a
+  parallel-aware join (18.6's ExecHashJoin `parallel` branch, `hj_FirstOuterTupleSlot = NULL`). That alone takes the
+  outer side's rows from 0.33 to 0.00, and the serial case and a left join's outer side match 18.6; the rest is roll's
+  EXPLAIN ANALYZE model of a Parallel Hash part, which has every participant run every node (golden
+  a360_parallel_hash_empty, 30,000 hashed rows all filtered, 60,000 outer, 2 workers):
+
+  | case | line | 18.6 | roll |
+  |---|---|---|---|
+  | empty inner, semi join | the outer Parallel Seq Scan | `(never executed)` | `actual rows=0.00 loops=3` |
+  | empty inner, semi join | Parallel Hash Memory Usage | `0kB` | `8kB` |
+  | inner, semi, left join | the hashed side's Parallel Seq Scan | `loops=1`, Rows Removed 30000 | `loops=3`, 10000 each |
+  | anti join (Parallel Hash Right Anti, swapped) | Parallel Hash Memory Usage | 2912kB | 860kB |
+
+  Five runs on 18.6: the inner join's lines the same each time; the anti join's memory 2912kB four times and 2880kB
+  once. The hashed side's `loops=1` is the participants' timing (the leader scans a small table before the workers
+  attach), so neither it nor the anti join's memory can go in a golden. Left: a part's node that never ran shows
+  `(never executed)` (an empty shared table's outer side when the join doesn't fill it), an empty shared table shows
+  0kB unless filled outer; a golden sized so 18.6 is deterministic (a hashed side all three participants build).
+
 ## A projection moves distinct columns in place in any order (agent 360)
 
 BENCH "A projection moves distinct columns in place in any order" has the tables. Measured on origin `fe60677f35`

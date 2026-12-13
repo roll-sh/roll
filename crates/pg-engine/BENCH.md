@@ -6623,6 +6623,69 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A range scan begins at its first read, not at its open (B1) (2026-12-13, agent 360)
+
+HANDOFF "A range scan begins at its first read, not at its open (B1)" has what it means.
+- **Plain dist builds:** **c34b** = origin `8e8de74587`, **c34n** = + B1 (`cand/a360-22`'s code).
+
+### Point reads: agent 361's `pi-bsel`
+
+4,000 primary-key point selects on one connection over agent 361's `a361b_accounts` (100,000 rows); thousands of user
+instructions a statement, the arms alternated.
+
+| | runs | mean |
+|---|---|---:|
+| c34b | 54.163 / 52.809 / 56.512 / 55.673 / 52.185 / 55.451 | 54.465 |
+| c34n | 52.852 / 53.779 / 54.068 / 55.268 / 56.089 / 55.121 | 54.530 (+0.12%) |
+
+Each arm's runs spread about 4% (the server's other threads in the count); the means are level. pgbench select-only
+(8 clients, `bench/oltp.sh` S8) as a second look, user instructions a read, c34b / c34n / c34n / c34b:
+
+| run | c34b | c34n | c34n | c34b |
+|---|---:|---:|---:|---:|
+| iu | 32,768 | 37,619 | 36,251 | 36,930 |
+| tps | 51,923 | 66,831 | 51,166 | 53,239 |
+
+The first c34b run's 32,768 is that cell's own spread (the other c34b run 36,930): it decides nothing either way.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c34b -> c34n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9124 -> 5.9126 (+0.00%) | 2 / 2 |
+| q02 | 1.5346 -> 1.5329 (-0.11%) | 2 / 2 |
+| q03 | 3.2200 -> 3.2196 (-0.01%) | 2 / 2 |
+| q04 | 0.9197 -> 0.9192 (-0.05%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (-0.00%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.00%) | 2 / 2 |
+| q07 | 2.1697 -> 2.1725 (+0.13%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9970 (+0.03%) | 2 / 2 |
+| q09 | 6.7823 -> 6.7816 (-0.01%) | 2 / 2 |
+| q10 | 4.2169 -> 4.2208 (+0.09%) | 2 / 2 |
+| q11 | 0.4769 -> 0.4766 (-0.07%) | 2 / 2 |
+| q12 | 5.7049 -> 5.7094 (+0.08%) | 2 / 2 |
+| q13 | 3.5035 -> 3.5128 (+0.27%) | 2 / 2 |
+| q14 | 0.9679 -> 0.9675 (-0.05%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0540 (-0.00%) | 2 / 2 |
+| q16 | 1.9631 -> 1.9633 (+0.01%) | 2 / 2 |
+| q17 | 1.3179 -> 1.3182 (+0.02%) | 2 / 2 |
+| q18 | 13.8574 -> 13.8570 (-0.00%) | 2 / 2 |
+| q19 | 0.3598 -> 0.3599 (+0.03%) | 2 / 2 |
+| q20 | 0.5363 -> 0.5367 (+0.08%) | 2 / 2 |
+| q21 | 4.6760 -> 4.6766 (+0.01%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4455 (+0.05%) | 2 / 2 |
+| sum | 65.087 -> 65.106 (+0.03%) | |
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c34b / c34n / c34n / c34b)
+
+| run | c34b | c34n | c34n | c34b |
+|---|---:|---:|---:|---:|
+| iu | 386,724 | 377,542 | 447,471 | 390,549 |
+| tps | 4,311 | 3,114 | 3,099 | 3,707 |
+
+The second c34n run is the plan mix's other mode (BENCH's TPC-B notes); the other three are its usual one (377,542
+against 386,724 and 390,549), level within that mode's spread.
+
 ## A projection moves distinct columns in place in any order (2026-12-12, agent 360)
 
 HANDOFF "A projection moves distinct columns in place in any order" has what it means.
