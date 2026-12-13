@@ -1626,6 +1626,25 @@ session, could be served from the edge to anyone asking the same URL.
   chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
   the watchdog was told.
 
+## The fourteenth review's bugs in release files (#2596)
+
+- The sweep took any upload still streaming after an hour (a 2 GiB file on a slow line) when
+  another upload to the repo ran it: the file failed at its last byte. An upload is live on its
+  node while its bytes come, and the sweep leaves it alone.
+- A delete whose object delete failed kept the file's name and its place in the limits, so the
+  same name couldn't go up again, and nothing tried the delete again unless an hour passed and
+  someone uploaded. A 'deleting' row now gives up its name and place at once, and the next upload
+  finishes it.
+- A HEAD (`curl -I`) and a request for one byte each counted as a download and opened the object.
+  Only a download of the whole file counts, and a HEAD opens nothing.
+- A file too big was refused only after its bytes came (a 3 GiB file uploaded for minutes, then
+  failed as a network error). `Content-Length` is checked first, against the file's limit and the
+  repo's room, and the page refuses a file over 2 GiB before sending it.
+- One refused file stopped the rest of a batch, and the error didn't say which. Each file goes on
+  its own now, and the error names each one that failed. Edit and Delete wait while files go up.
+- Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
+  changes and issues are only deleted with their repo, which deletes its inbox rows.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1633,11 +1652,6 @@ Ranked by what a person notices first. The top item is in progress.
 1. **The fourteenth review's rest**, most harmful first:
    - On roll cloud an upload past 100 MB stops at Cloudflare's request limit, so a release file's
      2 GiB is out of reach: upload in parts, or through a host Cloudflare doesn't proxy.
-   - The sweep takes an upload still streaming after an hour; a failed object delete leaves the
-     file's name and room taken; HEAD and `bytes=0-0` count as downloads; a file too big is refused
-     only after its bytes came (`Content-Length` and the file's size first); Edit and Delete stay
-     enabled while files go up; one failed file stops the rest without naming it; the inbox's
-     unread count counts rows whose subject is gone.
    - Completeness: review requests and verdicts in the inbox; subscribing to a thread, watching a
      repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
