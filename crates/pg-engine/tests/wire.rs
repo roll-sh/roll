@@ -1645,6 +1645,93 @@ fn concurrent_connects_and_closes() {
     s.engine.shutdown();
 }
 
+/// What a simple query string sends back, in order: `row a|b`, `tag N` (a command's row
+/// count), and last, when a statement fails, `error <SQLSTATE> at <position>` (0: none).
+async fn replies(c: &Client, sql: &str) -> Vec<String> {
+    let stream = c.simple_query_raw(sql).await.unwrap();
+    futures::pin_mut!(stream);
+    let mut out = Vec::new();
+    while let Some(m) = stream.next().await {
+        match m {
+            Ok(SimpleQueryMessage::Row(r)) => {
+                out.push(format!("row {}", (0..r.len()).map(|i| r.get(i).unwrap_or("NULL")).collect::<Vec<_>>().join("|")))
+            }
+            Ok(SimpleQueryMessage::CommandComplete(n)) => out.push(format!("tag {n}")),
+            Ok(_) => {}
+            Err(e) => {
+                let d = e.as_db_error().expect("db error");
+                let at = match d.position() {
+                    Some(tokio_postgres::error::ErrorPosition::Original(p)) => *p,
+                    _ => 0,
+                };
+                out.push(format!("error {} at {at}", d.code().code()));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A query string of several statements, where one of them fails: what PostgreSQL 18.6 sends
+/// (recorded from it). The statements before the failing one have answered; the error's
+/// position counts characters from the string's start; the string is one transaction unless a
+/// statement of it ends one; each statement is analyzed as it comes to run. (The statements
+/// are read one at a time through their templates, `sql::parse::parse_pieces`; a statement
+/// read so the second time gives what it gave the first.)
+#[test]
+fn a_failing_statement_of_several() {
+    let s = server(AuthMethod::ScramSha256);
+    runtime().block_on(async {
+        let c = s.connect("postgres").await;
+        c.batch_execute(
+            "CREATE TABLE p_t (id int PRIMARY KEY, v int, s text); \
+             INSERT INTO p_t SELECT i, i * 10, 'r' || i FROM generate_series(1, 2000) i; ANALYZE p_t",
+        )
+        .await
+        .unwrap();
+        let r = |sql: &'static str| replies(&c, sql);
+        // A column that isn't there, in a later statement: twice, other values.
+        assert_eq!(r("SELECT v FROM p_t WHERE id = 1 ; SELECT nosuch FROM p_t WHERE id = 2").await, ["row 10", "tag 1", "error 42703 at 41"]);
+        assert_eq!(r("SELECT v FROM p_t WHERE id = 3 ; SELECT nosuch FROM p_t WHERE id = 4").await, ["row 30", "tag 1", "error 42703 at 41"]);
+        // The same in a statement without a literal (read from the parse cache, not a template).
+        assert_eq!(r("SELECT 1 ; SELECT nosuch FROM p_t").await, ["row 1", "tag 1", "error 42703 at 19"]);
+        // Characters of more than one byte before it.
+        assert_eq!(
+            r("SELECT 'é' ; SELECT 'éé', v FROM p_t WHERE id = 12 ; SELECT v FROM p_t WHERE nosuch = 13").await,
+            ["row é", "tag 1", "row éé|120", "tag 1", "error 42703 at 78"]
+        );
+        // A literal that isn't its type's, as a statement's own and as a key's value.
+        assert_eq!(r("SELECT 1 ; SELECT 'x'::int").await, ["row 1", "tag 1", "error 22P02 at 19"]);
+        assert_eq!(r("SELECT 2 ; SELECT 'y'::int").await, ["row 2", "tag 1", "error 22P02 at 19"]);
+        assert_eq!(r("SELECT v FROM p_t WHERE id = 1 ; SELECT v FROM p_t WHERE id = 'z'").await, ["row 10", "tag 1", "error 22P02 at 63"]);
+        // A syntax error anywhere: nothing of the string runs.
+        assert_eq!(r("INSERT INTO p_t VALUES (4001, 1, 'not') ; SELEC 2").await, ["error 42601 at 43"]);
+        assert_eq!(r("INSERT INTO p_t VALUES (4002, 1, 'not') ; SELECT 1 ; SELECT 3 + ; SELECT 4").await, ["error 42601 at 65"]);
+        assert_eq!(r("SELECT count(*) FROM p_t WHERE id > 4000").await, ["row 0", "tag 1"]);
+        // One transaction: a later statement's error takes the earlier ones' writes with it.
+        assert_eq!(r("INSERT INTO p_t VALUES (5001, 1, 'gone') ; SELECT 1 / 0").await, ["tag 1", "error 22012 at 0"]);
+        assert_eq!(r("SELECT count(*) FROM p_t WHERE id > 5000").await, ["row 0", "tag 1"]);
+        // A COMMIT inside ends it; the statements after are another.
+        assert_eq!(
+            r("INSERT INTO p_t VALUES (5002, 1, 'kept') ; COMMIT ; INSERT INTO p_t VALUES (5003, 1, 'gone') ; SELECT 1 / 0").await,
+            ["tag 1", "tag 0", "tag 1", "error 22012 at 0"]
+        );
+        assert_eq!(r("SELECT id, s FROM p_t WHERE id > 5000 ORDER BY id").await, ["row 5002|kept", "tag 1"]);
+        // What an earlier statement of the string made, changed or dropped is what a later one finds.
+        assert_eq!(
+            r("CREATE TABLE p_u (a int, b text) ; INSERT INTO p_u VALUES (1, 'one') ; SELECT a, b FROM p_u WHERE a = 1").await,
+            ["tag 0", "tag 1", "row 1|one", "tag 1"]
+        );
+        assert_eq!(
+            r("ALTER TABLE p_u ADD COLUMN c int DEFAULT 5 ; SELECT a, c FROM p_u WHERE a = 1 ; DROP TABLE p_u ; SELECT a FROM p_u WHERE a = 1").await,
+            ["tag 0", "row 1|5", "tag 1", "tag 0", "error 42P01 at 112"]
+        );
+        assert_eq!(r("SET search_path = pg_catalog ; SELECT count(*) FROM p_t WHERE id = 1").await, ["tag 0", "error 42P01 at 53"]);
+        assert_eq!(r("SELECT count(*) FROM p_t WHERE id = 1").await, ["row 1", "tag 1"]);
+    });
+    s.engine.shutdown();
+}
+
 /// The rows of a simple query's last result, each as its columns joined by `|`.
 async fn lines(c: &Client, sql: &str) -> Result<Vec<String>, tokio_postgres::Error> {
     let mut out = Vec::new();
