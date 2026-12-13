@@ -986,7 +986,7 @@ throttle or nice either), 2026-12-09:
   at debug logged no "now throttling indexing": with merges going, t1's shard never had more
   than `max_merge_count` (9) in flight. It's there for the starved case of the first version's
   two fast runs; `indexing_is_throttled_while_merges_fall_behind` holds the mechanism, and this
-  harness didn't reproduce that case.
+  harness didn't reproduce that case. "The indexing throttle on a starved shard" below does.
 - **Nothing lost.** Every run's `_count` matched its acknowledged documents, with no errors.
 - **The host.** The 1-minute load was 6-45. The before floods of runs 2-5 had 1.1-3 foreign
   cores and are left out; so is run 4's all-tenants phase.
@@ -1036,6 +1036,54 @@ Raw outputs: `~/.cache/rsearch/t3-e5e62714-writeidle/{work2,work}/` on the machi
 # before: main's search-dev; after: this one's (or -E thread_pool.write.size=1 for one write a cluster)
 RUN=before scripts/bench-search-fairness.sh <main's search-dev> ~/tenants
 RUN=after scripts/bench-search-fairness.sh target/release/search-dev ~/tenants
+```
+
+#### The indexing throttle on a starved shard (2026-12-13)
+
+"Writes on idle CPU" never reached the throttle. This flood does, and `_stats` now reports it
+(`indexing.is_throttled`, `throttle_time_in_millis`: docs/search/compatibility.md, "Operations").
+
+**How.** The same harness with one tenant: `search-dev --tenants 1` pinned to 8 threads, t1
+alone, 8 bulk clients for 60 s into its one-shard index, under lane locks b and c. The starved
+arm passes `--merge-threads 0`: the node lends no merge thread, so the shard merges on its own
+thread only, at nice 10, while three writes run. The harness records each sample's
+`is_throttled` and `throttle_time_in_millis` since this change; a second loop read `_stats` once
+a second. Code `6ba3e02c6e`, release build. One run of the default budget and two of the starved
+one, each about 80 s:
+
+| run | flood docs/s | throttled, of 60 s | first throttled | throttle periods | docs/s in throttled / unthrottled seconds | segments (flood) | after the flood | t1's top-10 p50 / p99 ms | foreign | load |
+| --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: | --- |
+| starved 1 | 63,407 | 37.9 s | at 20.3 s | 6 | 54,700 / 78,300 | 38-108 | off 3.4 s after; 41.1 s in all | 14.7 / 72.5 | **2.70** | 35-38 |
+| starved 2 | 74,752 | 34.8 s | at 18.6 s | 20 | 62,200 / 87,800 | 23-115 | still on 5 s after; 39.8 s by then | 12.4 / 79.4 | **1.98** | 29-37 |
+| default budget | 81,752 | 0.9 s | (two short periods) | 2 | - / 82,700 | 24-90 | off; 0.9 s in all | 12.9 / 49.4 | 0.54 | 29-43 |
+
+- **It engages when merges starve.** On one merge thread the shard's segments grew by 3.5-4.2 a
+  second (13 to 80 in 19 s, 2 to 78 in 18 s). After 19-20 s more than `max_merge_count` (9)
+  merges were in flight and the throttle came on, for 35-38 s of the 40 that were left.
+- **What it does.** Writes run one at a time: 54,700-62,200 docs/s in the seconds that were
+  throttled throughout, against 78,300-87,800 in the same run's unthrottled seconds, about 30%
+  less. The segment count stopped climbing: it stayed between 77 and 118 for those 40 s. It
+  didn't come down during the flood, though: one writer still outruns one merge thread (which
+  keeps up at 20,000 docs/s: the summary table's "sustained indexing"), so the throttle bounds
+  the pile-up and doesn't end it.
+- **It flaps at the boundary.** It stops with exactly `max_merge_count` merges in flight and
+  starts again with one more, as Elasticsearch 9.5.5 does (docs/search/architecture.md, "Priority
+  and throttle"): 6 and 20 periods, some under a second. `throttle_time_in_millis` adds them up.
+- **After the flood** the merges catch up on their one thread: the throttle went off 3.4 s
+  after the last write in one run and was still on 5 s after in the other, with nobody writing
+  and the time still counting (it is the throttle's time, not the writes').
+- **With the default budget** (4 lent merge threads) the same flood was throttled for 0.9 s in
+  two short periods and indexed 81,752 docs/s.
+- **Nothing lost.** Every run's `_count` matched its acknowledged documents, with no errors.
+- **The host.** Both starved runs had 2.0-2.7 foreign cores on the server's 8 threads (other
+  sessions' builds; the server used 4.0-4.5 cores against 7.0 in the default run), so their
+  flood rates aren't comparable with the default run's. The comparisons above are inside one run.
+
+Raw outputs: `~/.cache/rsearch/throttle-stats/bench/` on the machine that ran them.
+
+```sh
+TENANTS=1 ALL_S=5 IDLE_S=5 FLOOD_S=60 EXTRA="--merge-threads 0" RUST_LOG=info,search_index::shard=debug \
+  scripts/bench-search-fairness.sh target/release/search-dev ~/throttle
 ```
 
 #### On S3

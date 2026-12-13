@@ -1,15 +1,18 @@
 import { Bell, BellOff, Check, CircleDot, GitPullRequest, Mail, Tag } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { releaseHref } from "@/components/repo/paths";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
 import { useReviewAsks } from "@/lib/home-waiting";
-import { refreshInboxCount } from "@/lib/inbox-count";
+import { refreshInboxCount, useInboxCount } from "@/lib/inbox-count";
 import { showNotice } from "@/lib/notice";
 import { CodeShell } from "./shell";
 import { ago, btn, Connecting, ErrorNote } from "../ui";
 
 const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
+
+/** How often an open inbox asks whether anything new came in. */
+const LIVE_MS = 15_000;
 
 // The comment that wrote the row, when one did: its page lands on it. A release opens its page.
 const href = (i: InboxItem) =>
@@ -70,6 +73,18 @@ export function CodeInbox() {
     const back = () => document.visibilityState === "visible" && setFresh((n) => n + 1);
     document.addEventListener("visibilitychange", back);
     return () => document.removeEventListener("visibilitychange", back);
+  }, []);
+  // Live while it's open: the unread count is looked at every 15 s while the tab shows (every
+  // minute elsewhere), and a count that rose reads the list again, as coming back does.
+  const unreadCount = useInboxCount();
+  const counted = useRef(unreadCount);
+  useEffect(() => {
+    if (unreadCount > counted.current) setFresh((n) => n + 1);
+    counted.current = unreadCount;
+  }, [unreadCount]);
+  useEffect(() => {
+    const timer = setInterval(() => document.visibilityState === "visible" && refreshInboxCount(), LIVE_MS);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {

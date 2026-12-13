@@ -419,6 +419,21 @@ async fn stats_languages_and_contributors() {
     assert_eq!(r["stats"]["open_work"], 1);
     assert_eq!(r["stats"]["open_changes"], 1);
     assert_eq!(r["generation"], 4);
+
+    // A new head answers with the last counts at once and recounts in the background, joining the
+    // new changesets' authors onto the last count's.
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "d", "author": { "name": "Dee", "email": "dee@x.dev" }, "files": { "src/d.rs": { "content": "fn d() {}\n" } } }))).await;
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        let r = a.ok("GET", p, None).await;
+        if r["stats"]["contributors"] == 4 {
+            seen = r;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen["stats"]["contributors"], 4, "Dee joins Ada, Bob and Cy");
+    assert_eq!(seen["languages"], json!({ "Rust": 30, "TypeScript": 10 }));
 }
 
 /// A preview backend that hands out a URL and records deletes.
@@ -581,14 +596,18 @@ async fn state_survives_a_restart() {
         cid = c["id"].clone();
         a.ok("POST", &format!("/v1/code/changes/{}/checks", cid.as_str().unwrap()), Some(json!({ "name": "t", "status": "success" }))).await;
         a.ok("PATCH", p, Some(json!({ "name": "renamed", "description": "kept" }))).await;
+        assert_eq!(a.ok("GET", "/v1/code/repos/acme/renamed", None).await["languages"], json!({}));
         let App { code, router, dir } = a;
         drop((code, router));
         dir
     };
     let code = open_in(dir.path(), |_| {});
+    // A node that just started answers from the summary the last one saved, without recounting.
+    code.db.sql().execute("UPDATE repo_summaries SET languages = '{\"Saved\":1}'", ()).unwrap();
     let a = App { router: code_control::api::router(code.clone()), code, dir };
     let r = a.ok("GET", "/v1/code/repos/acme/renamed", None).await;
     assert_eq!(r["head"], head);
+    assert_eq!(r["languages"], json!({ "Saved": 1 }));
     assert_eq!(r["description"], "kept");
     let r = a.send(Request::get("/v1/code/repos/acme/x/tree/main").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY, "redirects persist");

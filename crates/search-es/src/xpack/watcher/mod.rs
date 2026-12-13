@@ -490,7 +490,7 @@ pub async fn update_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
 // --- execution ---------------------------------------------------------------------------------
 
 fn uuid_like() -> String {
-    let b: [u8; 16] = rand::random();
+    let b: [u8; 16] = roll_crypto::random_array();
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{}-{}-4{}-{}-{}", &h[0..8], &h[8..12], &h[13..16], &h[16..20], &h[20..32])
 }

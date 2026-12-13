@@ -336,7 +336,7 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub fn insert_ai_job(&self, id: &str, repo_id: &str, change_id: &str, kind: &str, mode: Option<&str>, full: bool, command: Option<&Value>, by: Option<&str>) -> Result<()> {
         let t = now();
-        self.sql().execute(
+        self.sql().execute_waking("roll_ai_jobs",
             "INSERT INTO ai_jobs (id, repo_id, change_id, kind, mode, \"full\", command, state, requested_by, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
             params![id, repo_id, change_id, kind, mode, full as i64, command.map(|c| c.to_string()), by, t, t],
@@ -366,6 +366,7 @@ impl Db {
             if waiting > 0 {
                 return Ok(false);
             }
+            c.wake("roll_ai_jobs");
             c.execute(
                 "INSERT INTO ai_jobs (id, repo_id, change_id, kind, state, requested_by, created_at, updated_at) VALUES (?, ?, ?, 'preview_read', 'queued', ?, ?, ?)",
                 params![id, repo_id, change_id, by, t, t],
@@ -414,6 +415,20 @@ impl Db {
     pub fn renew_ai_job(&self, id: &str, by: &str) -> Result<bool> {
         let until = self.sql().now_ms()? + AI_JOB_LEASE_MS;
         Ok(self.sql().execute("UPDATE ai_jobs SET lease_until = ? WHERE id = ? AND state = 'running' AND claimed_by = ?", params![until, id, by])? == 1)
+    }
+
+    // Don't start a serializable recovery write when there's no expired claim.
+    pub(super) fn lapsed_ai_job(&self) -> Result<bool> {
+        Ok(self.sql().query_row("SELECT EXISTS (SELECT 1 FROM ai_jobs WHERE state = 'running' AND (lease_until IS NULL OR lease_until < ?))", [self.sql().now_ms()?], |r| r.get(0))?)
+    }
+
+    pub(super) fn ai_delay(&self, round_started: i64) -> Result<std::time::Duration> {
+        let now = crate::db::now_ms();
+        let next = self.sql().query_row("SELECT MIN(due) FROM (
+            SELECT MIN(run_at) AS due FROM ai_jobs WHERE state = 'queued' AND run_at > ?
+            UNION ALL SELECT MIN(lease_until) FROM ai_jobs WHERE state = 'running' AND lease_until >= ?
+        ) timers", [round_started, round_started], |r| r.get(0))?;
+        Ok(code_sql::Worker::delay(next, now))
     }
 
     /// Running jobs whose claim lapsed (their node died or lost the database) go back in line:
@@ -472,7 +487,7 @@ impl Db {
 
     /// [`retry_ai_job`](Self::retry_ai_job) by the node holding the claim.
     pub fn retry_ai_job_as(&self, id: &str, by: &str, error: &str, run_at_ms: i64) -> Result<bool> {
-        Ok(self.sql().execute(
+        Ok(self.sql().execute_waking("roll_ai_jobs",
             "UPDATE ai_jobs SET state = 'queued', error = ?, run_at = ?, claimed_by = NULL, lease_until = NULL, updated_at = ? \
              WHERE id = ? AND state = 'running' AND claimed_by = ?",
             params![error, run_at_ms, now(), id, by],
@@ -481,7 +496,7 @@ impl Db {
 
     /// Put a failed attempt back in line, not before `run_at_ms`.
     pub fn retry_ai_job(&self, id: &str, error: &str, run_at_ms: i64) -> Result<()> {
-        self.sql().execute("UPDATE ai_jobs SET state = 'queued', error = ?, run_at = ?, updated_at = ? WHERE id = ?", params![error, run_at_ms, now(), id])?;
+        self.sql().execute_waking("roll_ai_jobs", "UPDATE ai_jobs SET state = 'queued', error = ?, run_at = ?, updated_at = ? WHERE id = ?", params![error, run_at_ms, now(), id])?;
         Ok(())
     }
 

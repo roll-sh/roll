@@ -125,8 +125,10 @@ function New() {
   const navigate = useNavigate();
   const full = repo.full_name;
   const writer = canChange(viewer, repo);
-  // Where a new tag can be made: the branches, the default first.
+  // Where a new tag can be made: the branches, the default first. And the tags there are already
+  // (a release of one keeps it where it is).
   const [branches, setBranches] = useState<string[]>([repo.default_branch]);
+  const [tags, setTags] = useState<string[]>([]);
   useEffect(() => {
     if (!writer) return;
     let live = true;
@@ -134,7 +136,9 @@ function New() {
       .refs(full)
       .then((refs) => {
         const names = refs.map((r) => r.name).filter((n) => !n.startsWith("refs/"));
-        if (live) setBranches([repo.default_branch, ...names.filter((n) => n !== repo.default_branch)]);
+        if (!live) return;
+        setBranches([repo.default_branch, ...names.filter((n) => n !== repo.default_branch)]);
+        setTags(refs.map((r) => r.name).flatMap((n) => (n.startsWith("refs/tags/") ? [n.slice("refs/tags/".length)] : [])));
       })
       .catch(() => {});
     return () => {
@@ -162,6 +166,7 @@ function New() {
         repo={full}
         initialTag={tag}
         branches={branches}
+        tags={tags}
         defaultBranch={repo.default_branch}
         onCancel={() => void navigate({ href: releasesHref(full) })}
         onSaved={(r) => void navigate({ href: releaseHref(full, r.tag) })}
