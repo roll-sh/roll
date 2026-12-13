@@ -41,12 +41,23 @@ pub const MAX_QUERY: usize = 16 << 10;
 /// The most tables (collections, queues) listed.
 pub const MAX_TABLES: usize = 1000;
 
-/// `POST …/template/query`'s body.
+/// `POST …/template/query`'s body: a query, or a saved one's id ([`crate::template_saved`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryAsk {
-    pub query: String,
+    pub query: Option<String>,
+    pub saved: Option<String>,
     pub limit: Option<usize>,
+    /// A download: the answer as a CSV or JSON file (api.rs), with the same caps.
+    pub format: Option<Format>,
+}
+
+/// What a download is.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    Csv,
+    Json,
 }
 
 /// What a query answered: its columns (MongoDB's: every top-level field its documents have, in
@@ -204,23 +215,51 @@ impl Apps {
         Ok(Tables { template: t.name(), tables, cut })
     }
 
-    /// `POST …/template/query`. Every run that reached the server is audited as
-    /// `template.queried` by `actor`, whether it answered or failed (`failed`), never with the
-    /// query or the server's words (they can echo it); one refused before it runs isn't.
+    /// `POST …/template/query`: `query`, or the saved query `saved` (audited by its id). Every
+    /// run that reached the server is audited as `template.queried` by `actor`, whether it
+    /// answered or failed (`failed`), never with the query or the server's words (they can echo
+    /// it); one refused before it runs isn't.
     pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
-        if !(1..=MAX_ROWS).contains(&limit) {
-            return Err(Error::BadRequest(format!("limit is 1–{MAX_ROWS}")));
+        match (ask.query, ask.saved) {
+            (Some(query), None) => self.run_query(service, env, &query, limit, actor, &[]).await,
+            (None, Some(id)) => {
+                let (sid, e) = (service.to_string(), env.to_string());
+                let saved = self.db(move |s| s.saved_query(&sid, &e, &id)).await?;
+                self.run_query(service, env, &saved.query, limit, actor, &[("saved", serde_json::json!(saved.id))]).await
+            }
+            _ => Err(Error::BadRequest("query is the read to run, or saved a saved query's id: one of them".into())),
         }
-        if ask.query.len() > MAX_QUERY {
+    }
+
+    /// `query` checked as a run checks it, as the client gets it (MySQL's on one line): the 400
+    /// for one that doesn't only read, is too long or is for a RabbitMQ.
+    pub(crate) async fn checked_query(self: &Arc<Self>, service: &str, query: &str) -> Result<(Template, String)> {
+        if query.len() > MAX_QUERY {
             return Err(Error::BadRequest(format!("query is at most {} KiB", MAX_QUERY >> 10)));
         }
         let t = self.template_of(service).await?;
-        // Checked before anything wakes.
         let query = match t {
-            Template::Mysql => one_line(&mysql_statement(&ask.query)?),
-            Template::Mongodb => mongo_query(&ask.query)?,
+            Template::Mysql => one_line(&mysql_statement(query)?),
+            Template::Mongodb => mongo_query(query)?,
             Template::Rabbitmq => return Err(Error::BadRequest("RabbitMQ holds messages, not rows: …/template/tables lists its queues, and `roll apps proxy` reaches its management UI".into())),
+        };
+        Ok((t, query))
+    }
+
+    /// One read run in `env`'s live instance as [`READER`], at most `limit` rows, audited with
+    /// `more` beside what it answered.
+    pub(crate) async fn run_query(self: &Arc<Self>, service: &str, env: &str, query: &str, limit: usize, actor: Option<String>, more: &[(&str, Value)]) -> Result<Answer> {
+        if !(1..=MAX_ROWS).contains(&limit) {
+            return Err(Error::BadRequest(format!("limit is 1–{MAX_ROWS}")));
+        }
+        // Checked before anything wakes.
+        let (t, query) = self.checked_query(service, query).await?;
+        let audited = |mut data: Value| {
+            for (k, v) in more {
+                data[*k] = v.clone();
+            }
+            data
         };
         let reader = self.reader(service, env, t).await?;
         let target = self.data_target(service, env).await?;
@@ -229,7 +268,7 @@ impl Apps {
         let ran = match ran {
             Ok(ran) => ran,
             Err(e) => {
-                self.audit("template.queried", service, env, actor, serde_json::json!({ "template": t.name(), "failed": true })).await;
+                self.audit("template.queried", service, env, actor, audited(serde_json::json!({ "template": t.name(), "failed": true }))).await;
                 return Err(e);
             }
         };
@@ -243,7 +282,7 @@ impl Apps {
             _ => None,
         };
         rows.truncate(limit);
-        self.audit("template.queried", service, env, actor, serde_json::json!({ "template": t.name(), "rows": rows.len(), "cut": cut, "failed": false })).await;
+        self.audit("template.queried", service, env, actor, audited(serde_json::json!({ "template": t.name(), "rows": rows.len(), "cut": cut, "failed": false }))).await;
         Ok(Answer { template: t.name(), columns, rows, cut, limit, took_ms: began.elapsed().as_millis() as u64 })
     }
 
@@ -302,6 +341,38 @@ impl Apps {
         out.truncate(MAX_BYTES);
         Ok(Ran { out, over })
     }
+}
+
+/// An answer as CSV (RFC 4180): its columns, then its rows, every field quoted (a null is an
+/// empty field, unquoted; MongoDB's other values their JSON). A field that a spreadsheet would
+/// read as a formula (`=`, `+`, `-`, `@`, a tab or a carriage return first) starts with `'`
+/// (OWASP's CSV injection).
+pub fn csv(a: &Answer) -> String {
+    fn field(out: &mut String, v: &Value) {
+        let text = match v {
+            Value::Null => return,
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out.push('"');
+        if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            out.push('\'');
+        }
+        out.push_str(&text.replace('"', "\"\""));
+        out.push('"');
+    }
+    let mut out = String::new();
+    let header: Vec<Value> = a.columns.iter().map(|c| Value::String(c.clone())).collect();
+    for row in std::iter::once(&header).chain(&a.rows) {
+        for (i, v) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            field(&mut out, v);
+        }
+        out.push_str("\r\n");
+    }
+    out
 }
 
 /// Why the data tab can't read `env` of `name` yet: [`READER`] isn't there.

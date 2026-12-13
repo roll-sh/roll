@@ -2026,8 +2026,8 @@ on the watchdog's machine, are folded in):
     is metered; the merges, conversions and refreshes it causes aren't (below). The throttle
     shows in `_stats` and `_nodes/stats` as in Elasticsearch 9.5.5 (`indexing.is_throttled`,
     and `throttle_time_in_millis` as the time it has been on). On a flood whose merges starve
-    (one merge thread) it came on after 19-20 s and stayed on for 35-38 s of the 60, with
-    writes about 30% slower meanwhile and the segment count held at 77-118 ([benchmarks, "The
+    (one merge thread) it came on after 19-20 s and stayed on for 34-37 s of the 60, with
+    writes at most 30% slower for it meanwhile and the segment count held at 77-118 ([benchmarks, "The
     indexing throttle on a starved shard"](../benchmarks/search.md#the-indexing-throttle-on-a-starved-shard-2026-12-13)).
     Left:
     - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);

@@ -5,6 +5,7 @@
 mod build;
 pub(crate) use build::git;
 mod read;
+mod snapshot;
 
 use crate::{Code, db::now_ms};
 use code_store::Oid;
@@ -101,6 +102,11 @@ impl Code {
                 let Some(code) = weak.upgrade() else { return };
                 match code.refresh_pack(&repo).await {
                     Ok(Some(next)) => delay = next,
+                    // A concurrent transfer can temporarily hold the builder's
+                    // working set. Retry without holding the node's build slot.
+                    Err(e) if matches!(e.downcast_ref(), Some(code_git::budget::BudgetError::Busy)) => {
+                        delay = Duration::from_secs(5);
+                    }
                     result => {
                         if let Err(e) = result {
                             tracing::warn!(repo, error = %e, "preparing clone pack");
@@ -116,9 +122,6 @@ impl Code {
     async fn refresh_pack(self: &Arc<Self>, repo: &str) -> anyhow::Result<Option<Duration>> {
         static BUILDER: Semaphore = Semaphore::const_new(1);
         let slot = BUILDER.acquire().await?;
-        if self.git_budget.fetching() {
-            return Ok(Some(Duration::from_secs(5)));
-        }
         let code = self.clone();
         let repo = repo.to_owned();
         code_git::server::offload(async move {
@@ -157,7 +160,8 @@ impl Code {
                     return Ok(None);
                 }
                 let wait = g.built + INTERVAL - now_ms();
-                if (1..=INTERVAL).contains(&wait) {
+                // Don't throttle the first indexed generation after an upgrade.
+                if g.full.download.is_some() && (1..=INTERVAL).contains(&wait) {
                     return Ok(Some(Duration::from_millis(wait as u64)));
                 }
             }

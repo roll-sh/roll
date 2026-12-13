@@ -965,8 +965,8 @@ mod tests {
         assert_eq!(p.engine.sessions(&p.id).unwrap().len(), 1, "the session stays");
     }
 
-    /// A session roll apps' proxy hands in through rolld's port (`Engine::keep_apps_session`: a
-    /// roll person apps let in by their own session, with no visit of previews') is kept as
+    /// A session roll apps' proxy hands in through rolld's port (`Engine::keep_session`: a roll
+    /// person apps let in by their own session, with no visit of previews') is kept as
     /// previews' proxy keeps one: nothing while the rule is off, then named by its person's
     /// handle, a few samples at most, listed and watched in roll cleaned as any session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -977,7 +977,8 @@ mod tests {
         p.store.put_settings(&project, &rule(false)).unwrap();
         let _ = p.store.sealer.set(Arc::new(Hex));
         let _ = p.engine.visitors.set(Arc::new(Ada { project: AtomicBool::new(true), signed_in: AtomicBool::new(true) }));
-        let keep = |why: &'static str| p.engine.keep_apps_session(&p.id, "usr_ada", "person:usr_ada", "web", why, session_page());
+        let now = p.store.now_ms().unwrap();
+        let keep = |why: &'static str| p.engine.keep_session(&p.id, "usr_ada", "person:usr_ada", "web", why, session_page(), crate::recording::Proxied { received: now, ..Default::default() });
         assert_eq!(keep("error").await.unwrap(), None, "the rule off: none kept");
         p.store.put_settings(&project, &rule(true)).unwrap();
         let session = keep("error,whatever").await.unwrap().expect("kept with the rule on");
@@ -993,6 +994,56 @@ mod tests {
         let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{session}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("Payment failed") && !body.contains("typed.example") && !body.contains("steal()"), "{body}");
+    }
+
+    /// A session from a roll apps host carries apps' proxy's lines of it as previews' own proxy's
+    /// (the port hands them in, each named by the id its answer's `Server-Timing` said): every
+    /// request its browser timed and named joins apps' line of it, one row with apps' status and
+    /// the browser's phases, its path masked; one to the preview's other service shows with that
+    /// service's name; another visitor's line the page doesn't name isn't kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_from_roll_apps_joins_its_requests_to_apps_lines_by_id() {
+        let p = pair();
+        let project = p.store.row(&p.id).unwrap().project_id;
+        p.store.put_settings(&project, &Settings { access: Access::Team, sessions: crate::settings::SessionsRule { on: true, days: 3 }, ..Default::default() }).unwrap();
+        let _ = p.store.sealer.set(Arc::new(Hex));
+        let _ = p.engine.visitors.set(Arc::new(Ada { project: AtomicBool::new(true), signed_in: AtomicBool::new(true) }));
+        p.store.update_vars(&p.id, |v| {
+            v.insert("SHOP_KEY".into(), "sk_live_hidden".into());
+            Ok(())
+        })
+        .unwrap();
+        let api = p.store.want_service(&p.id, "api", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap().url;
+        let (paid, failed, me, bobs) = ("0123456789abcdef", "fedcba9876543210", "00112233445566aa", "1111111111111111");
+        let snap = serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] });
+        let page = serde_json::json!({ "v": 1, "path": "/checkout", "at": 4000, "events": [
+            snap,
+            { "k": "res", "t": 1000, "ms": 80, "u": "/api/pay/sk_live_hidden", "i": "fetch", "r": failed, "p": [[0, 0], [0, 0], [0, 0], [0, 0], [10, 50], [60, 20]] },
+            { "k": "res", "t": 2000, "ms": 40, "u": "/api/pay", "i": "fetch", "r": paid },
+            { "k": "res", "t": 2500, "ms": 30, "u": format!("{api}/v1/me"), "i": "fetch", "r": me },
+        ] })
+        .to_string()
+        .into_bytes();
+        // apps' clock: the upload got at `received`, each line answered `at` (its trip puts the
+        // times out: only the ids say which is which).
+        let received = 1_000_000;
+        let line = |id: &str, service: &str, path: &str, status: u16, at: i64| crate::RequestLine { at, service: service.into(), method: "POST".into(), path: path.into(), status, ms: 70, trace: None, id: Some(id.into()) };
+        let proxied = crate::recording::Proxied {
+            own: vec![line(paid, "web", "/api/pay", 200, received - 500), line(failed, "web", "/api/pay/sk_live_hidden", 502, received - 3_900)],
+            named: vec![line(me, "api", "/v1/me", 401, received - 1_000), line(bobs, "web", "/api/bobs", 500, received - 1_000)],
+            received,
+            ..Default::default()
+        };
+        let session = p.engine.keep_session(&p.id, "usr_ada", "person:usr_ada", "web", "error", page, proxied).await.unwrap().expect("kept");
+        let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{session}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("sk_live_hidden") && !body.contains("/api/bobs"), "masked, and nobody else's: {body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let events = got["recording"]["events"].as_array().unwrap();
+        let reqs: Vec<_> = events.iter().filter(|e| e["k"] == "req").map(|r| (r["t"].as_u64().unwrap(), r["status"].as_u64().unwrap(), r["path"].as_str().unwrap().to_string(), r["sv"].as_str().unwrap_or("").to_string())).collect();
+        assert_eq!(reqs, [(1000, 502, "/api/pay/***".to_string(), String::new()), (2000, 200, "/api/pay".into(), String::new()), (2500, 401, "/v1/me".into(), "api".into())], "{body}");
+        assert_eq!(events.iter().find(|e| e["k"] == "req").unwrap()["p"][4], serde_json::json!([10, 50]), "the browser's phases on apps' line");
+        assert!(events.iter().all(|e| e["k"] != "res"), "each a row of apps' line: {body}");
     }
 
     /// What a canvas draws (a signature, someone's chart) is kept only where the project turned

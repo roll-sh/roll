@@ -3978,6 +3978,10 @@ previews and packages are listed once those products are on.
 | `apps_rotate_template` | A template database's password (MySQL, MongoDB, RabbitMQ) changed in place: the services that link it redeployed with it, the old one revoked once nothing runs with it. | `POST /v1/apps/services/{service}/environments/{env}/template/rotate` |
 | `apps_template_tables` | A template database's tables (MySQL), collections (MongoDB) or queues (RabbitMQ), with their sizes, read in its live instance. | `GET /v1/apps/services/{service}/environments/{env}/template/tables` |
 | `apps_template_query` | One read in a MySQL or MongoDB template's live instance (one statement in a read-only session; a `find` or an `aggregate` without `$out` or `$merge`): columns and rows, cut at 500 and 1 MiB, saying so (reveal; audited, never the query). | `POST /v1/apps/services/{service}/environments/{env}/template/query` |
+| `apps_template_queries` | A template database's saved queries (id, name, text) in an environment; run one with `apps_template_query`'s `saved` (reveal). | `GET /v1/apps/services/{service}/environments/{env}/template/queries` |
+| `apps_save_template_query` | Keep a read under a name, its text sealed, checked as a query is (reveal). | `POST /v1/apps/services/{service}/environments/{env}/template/queries` |
+| `apps_rename_template_query` | Rename a saved query (reveal). | `PATCH /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
+| `apps_delete_template_query` | Delete a saved query and its links (reveal). | `DELETE /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |
 | `apps_profiles` | The merged CPU or heap profile (`run.profiling`), as a flamegraph tree, by deployment. | `GET /v1/apps/services/{service}/environments/{env}/profiles` |

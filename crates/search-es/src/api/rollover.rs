@@ -308,7 +308,7 @@ fn stats_of(cluster: &crate::Cluster, idx: &IndexMeta, now_ms: i64) -> Stats {
             let mut b = Map::new();
             b.insert("docs".into(), obj! { "count" => 0 });
             b.insert("store".into(), obj! { "size_in_bytes" => 0 });
-            shard.stats_into(&mut b);
+            shard.stats_into(&mut b, &Default::default());
             let docs = b.get("docs").and_then(|d| d.get("count")).and_then(Value::as_i64).unwrap_or(0);
             let size = b.get("store").and_then(|d| d.get("size_in_bytes")).and_then(Value::as_i64).unwrap_or(0);
             s.docs += docs;

@@ -2337,7 +2337,7 @@ const PBKDF2_ROUNDS: u32 = 10_000;
 /// Hashes a password (`{PBKDF2}rounds$salt$hash`, base64).
 pub fn hash_password(password: &str) -> String {
     use base64::Engine;
-    let salt: [u8; 32] = rand::random();
+    let salt: [u8; 32] = roll_crypto::random_array();
     let mut out = [0u8; 32];
     roll_crypto::kdf::pbkdf2(roll_crypto::kdf::Prf::Sha512, password.as_bytes(), &salt, PBKDF2_ROUNDS, &mut out);
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -2369,7 +2369,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 /// Salted SHA-256 for high-entropy secrets (API keys, tokens): `{ssha256}salt$hash`.
 pub fn hash_secret(secret: &str) -> String {
     use base64::Engine;
-    let salt: [u8; 16] = rand::random();
+    let salt: [u8; 16] = roll_crypto::random_array();
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut h = Sha256::new();
     h.update(salt);
@@ -2420,7 +2420,8 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 /// Random URL-safe base64 (no padding) of `n` bytes.
 pub fn random_b64url(n: usize) -> String {
     use base64::Engine;
-    let bytes: Vec<u8> = (0..n).map(|_| rand::random::<u8>()).collect();
+    let mut bytes = vec![0u8; n];
+    roll_crypto::random(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
