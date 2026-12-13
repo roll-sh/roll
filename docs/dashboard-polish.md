@@ -1702,7 +1702,7 @@ release, who made each, and first-time contributors. roll's form left the notes 
   looks back at most 1,000 changesets and says so when it stops short. Nothing is stored.
 - The form's Generate notes button puts them after whatever is written already.
 
-## Watching a repo's releases (#WATCH)
+## Watching a repo's releases (#2610)
 
 GitHub's Watch → Releases puts each new release of a repo in your notifications, the way people
 follow a tool they depend on. roll had nothing that told anyone of a release.
