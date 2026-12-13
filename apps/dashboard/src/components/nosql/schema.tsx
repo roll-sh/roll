@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { ChevronDown, ChevronRight, Eye, FileCode, Layers, ListTree, RefreshCw, Rows3, Shapes, SquareTerminal, Table2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { formatBytes } from "@/lib/roll-api";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { isCqlError, nosqlApi, type NosqlDb, type SchemaKeyspace, type SchemaTable, type SchemaView } from "@/lib/nosql-api";
 import { qualified, quoteIdent, selectAll } from "@/lib/nosql-cql";
 import { btn, CopyButton, EmptyPanel, Panel, Stats, useCopy } from "../ui";

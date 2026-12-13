@@ -66,6 +66,11 @@ fn parse(spec: &str) -> Option<(&str, Format)> {
     spec.strip_suffix(".tar.gz").map(|rev| (rev, Format::TarGz))
 }
 
+/// Whether a folder `path` sits in is itself one of the archive's files or symlinks.
+fn under_a_leaf(path: &str, leaves: &std::collections::HashSet<String>) -> bool {
+    path.match_indices('/').any(|(at, _)| leaves.contains(&path[..at]))
+}
+
 /// A path an archive may hold: relative, no empty, `.` or `..` part, no `\` or NUL (Windows'
 /// separator, a C string's end), and no drive letter to start it.
 fn safe(path: &str) -> bool {
@@ -157,6 +162,11 @@ fn list(store: &code_store::Store, repo: &str, cs: &ChangesetId) -> Result<Vec<I
     items.sort_by(|a, b| a.path.cmp(&b.path));
     // A pushed tree can repeat a name: each path once (a zip refuses a second entry of a name).
     items.dedup_by(|a, b| a.path == b.path);
+    // Nothing under a file or a symlink: a tree holding `a` as a symlink and `a/x` too would let an
+    // extractor that follows the link write `x` outside its folder (`Store::materialize` refuses
+    // the same tree).
+    let leaves: std::collections::HashSet<String> = items.iter().map(|i| i.path.clone()).collect();
+    items.retain(|i| !under_a_leaf(&i.path, &leaves));
     Ok(items)
 }
 
@@ -233,7 +243,16 @@ impl Write for Chunks {
 
 #[cfg(test)]
 mod tests {
-    use super::safe;
+    use super::{safe, under_a_leaf};
+
+    /// A symlink `a` and a file `a/x` from one hostile tree: `a/x` stays out, so no extractor
+    /// writes through the link.
+    #[test]
+    fn nothing_under_a_file_or_symlink() {
+        let leaves = ["a", "b/c", "a/x", "b/c/d", "e/f"].iter().map(|s| s.to_string()).collect();
+        let kept: Vec<&str> = ["a", "b/c", "a/x", "b/c/d", "e/f"].into_iter().filter(|p| !under_a_leaf(p, &leaves)).collect();
+        assert_eq!(kept, ["a", "b/c", "e/f"]);
+    }
 
     /// What an extractor could write outside its folder, or read as one, stays out.
     #[test]

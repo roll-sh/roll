@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
 import { storageApi, usd, type StorageCost, type StorageInfo, type StorageUsage } from "@/lib/storage-api";
 import { Connecting, Panel, Stats } from "../ui";

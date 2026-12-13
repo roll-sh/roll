@@ -330,7 +330,9 @@ DELETE /releases/{id} → 204 (writers): the release and its files, never its ta
 POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
        application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
-       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB; 422 `too_many_assets` past 100
+       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB, `repo_assets_full` past 10 GiB of
+       the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
+       the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
 GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
        each one served counts in `downloads`
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
@@ -830,9 +832,11 @@ GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted} | 204    a person's
       Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was. Readers of the
       repo; anyone else (an agent's token) gets `{muted: false}` and 403 on a write
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
 POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
       most 200; done rows stay done)
-POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
+POST  /v1/code/inbox/read {ids?: string[], upto?: number, unread?, reason?, repo?} · /done {…} → 204    without
+      `ids`, only the rows the list's same filters show    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
       aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
