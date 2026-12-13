@@ -1579,7 +1579,7 @@ script had to look the release up first, and a download that broke started over.
 - Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
   against an ETag that is the file's SHA-256. Only downloads from the first byte count.
 
-## Uploads you can watch and stop (#UPLOAD_PROGRESS)
+## Uploads you can watch and stop (#2589)
 
 A release file went up with nothing but "Uploading…" on a disabled button: a 2 GiB file gave no
 sign of how far it was, there was no way to stop it, and closing the tab dropped it silently.
