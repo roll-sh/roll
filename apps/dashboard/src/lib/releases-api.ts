@@ -66,6 +66,8 @@ export function createReleasesApi(base: string, token?: string | (() => string |
       return call<Release[]>("GET", `${rp(repo)}${s ? `?${s}` : ""}`);
     },
     latest: (repo: string) => call<Release>("GET", `${rp(repo)}/latest`),
+    /** Notes as GitHub generates them: what landed since the previous release (nothing stored). */
+    notes: (repo: string, q: { tag: string; target?: string; previous?: string }) => call<{ name: string; body: string }>("POST", `${rp(repo)}/notes`, q),
     byTag: (repo: string, tag: string) => call<Release>("GET", `${rp(repo)}/tags/${tagPath(tag)}`),
     create: (repo: string, r: NewRelease) => call<Release>("POST", rp(repo), r),
     update: (repo: string, id: string, patch: Partial<Pick<Release, "name" | "body" | "draft" | "prerelease">>) => call<Release>("PATCH", `${rp(repo)}/${enc(id)}`, patch),

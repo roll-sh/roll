@@ -324,6 +324,11 @@ GET    /releases?before=&limit= → Release[] newest first (made); drafts for wr
        last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
 GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
 GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; nothing stored): notes as GitHub generates
+       them, in markdown: the pull requests landed in first-parent history from the tag (or where it would be made,
+       `target`, the default branch) back to `previous`'s tag (the latest published release's other than `tag`'s;
+       404 for a tag that isn't one), newest first with who landed each; then what landed without one (at most 50
+       named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so past them
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is

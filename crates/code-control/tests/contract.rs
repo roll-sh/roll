@@ -605,6 +605,37 @@ async fn state_survives_a_restart() {
 
 /// A revision downloads as one archive (GitHub's "Download ZIP" and source archives): every file
 /// under `<repo>-<rev>/`, an executable's mode and a symlink kept, in a zip and a tar.gz alike.
+/// Generated release notes (GitHub's): the pull requests landed since the previous release, newest
+/// first, then what landed without one, and the range; nothing before the previous tag.
+#[tokio::test]
+async fn release_notes_list_what_landed_since_the_last_release() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/x";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "before v1", "files": { "a.txt": { "content": "1" } } })), root).await;
+    assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.0, StatusCode::CREATED);
+    for (title, file) in [("Add b", "b.txt"), ("Add c", "c.txt")] {
+        let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": title, "message": title, "files": { file: { "content": "x" } } })), root).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", c["id"].as_str().unwrap()), None, root).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "direct fix\n\nmore words", "files": { "d.txt": { "content": "d" } } })), root).await;
+    let (s, notes) = a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), root).await;
+    assert_eq!(s, StatusCode::OK, "{notes}");
+    let body = notes["body"].as_str().unwrap();
+    assert_eq!(notes["name"], "v2");
+    let (c, b) = (body.find("- Add c by @").unwrap(), body.find("- Add b by @").unwrap());
+    assert!(c < b && body.contains("in #2") && body.contains("in #1"), "newest first: {body}");
+    assert!(body.contains("## Landed without a pull request") && body.contains("- direct fix ("), "{body}");
+    assert!(!body.contains("before v1") && body.contains("**Full changelog**: v1...v2"), "{body}");
+    // A previous tag that isn't one is a 404; a reader can't ask.
+    assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v0" })), root).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), None).await.0, StatusCode::UNAUTHORIZED);
+}
+
 /// A release file in parts (each its own request, under a proxy's body limit): parts in any order,
 /// one sent again, each exactly its length; finished only once all are there, then served whole
 /// and in ranges across parts, with the whole file's SHA-256. Cancelled, its name is free at once.
