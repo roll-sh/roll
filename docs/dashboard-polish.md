@@ -1979,7 +1979,7 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
 - A Diff link gives the whole compare as one unified diff (the API's `?format=diff`), and a
   branch with an open change links to it (pushing a branch opens one).
 
-## A release links what changed since the one before (#SINCE)
+## A release links what changed since the one before (#2691)
 
 - Each published release links "Changes since v1.2": a compare from the release made before it
   (the next card on the list; a release's own page asks for it after it shows). Three dots, so a
