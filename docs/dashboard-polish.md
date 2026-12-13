@@ -1645,7 +1645,7 @@ session, could be served from the edge to anyone asking the same URL.
 - Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
   changes and issues are only deleted with their repo, which deletes its inbox rows.
 
-## Reviews in the inbox (#INBOX_REVIEWS)
+## Reviews in the inbox (#2602)
 
 The fourteenth review's first completeness gap: GitHub's inbox is where "review requested" and a
 reviewer's verdict arrive, and roll's inbox had neither (the inbox page lists the pull requests
