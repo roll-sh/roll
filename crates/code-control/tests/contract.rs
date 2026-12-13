@@ -605,6 +605,33 @@ async fn state_survives_a_restart() {
 
 /// A revision downloads as one archive (GitHub's "Download ZIP" and source archives): every file
 /// under `<repo>-<rev>/`, an executable's mode and a symlink kept, in a zip and a tar.gz alike.
+/// A private repo's bytes are never a shared cache's: a CDN in front caches by a URL's extension
+/// and keeps no cookie in its key, so whatever a session reads says `private` (an immutable blob
+/// too), and only a public repo's immutable blob is `public`.
+#[tokio::test]
+async fn a_private_repos_bytes_are_never_a_shared_caches() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "secret", "visibility": "private" })), root).await;
+    let p = "/v1/code/repos/acme/secret";
+    let landed = a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "app.js": { "content": "let x = 1;\n" } } })), root).await.1;
+    let cs = landed["changeset"].as_str().unwrap().to_string();
+    let rel = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.1;
+    let res = a.send(Request::post(format!("{p}/releases/{}/assets?name=app.zip", rel["id"].as_str().unwrap())).header("authorization", "Bearer root").body(Body::from(&b"zip"[..])).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let a = &a;
+    let cache = |path: String| async move {
+        let res = a.send(Request::get(&path).header("authorization", "Bearer root").body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        res.headers()["cache-control"].to_str().unwrap().to_string()
+    };
+    assert_eq!(cache(format!("{p}/blob/{cs}/app.js")).await, "private, max-age=31536000, immutable");
+    for path in [format!("{p}/blob/main/app.js"), format!("{p}/blame/main/app.js"), format!("{p}/archive/v1.zip"), format!("{p}/releases/download/v1/app.zip")] {
+        assert_eq!(cache(path.clone()).await, "private, no-cache", "{path}");
+    }
+}
+
 #[tokio::test]
 async fn a_revision_downloads_as_an_archive() {
     use std::io::Read;

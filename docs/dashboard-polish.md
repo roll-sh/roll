@@ -1606,6 +1606,26 @@ sign of how far it was.
   serve token readers alone (sessions stream natively through the plain link). The save logic
   stays a static import: a lazy chunk makes every page heavier on the weight check, not lighter.
 
+## A private repo's bytes stay out of shared caches (#2592, #2594)
+
+The fourteenth review found it. Cloudflare sits in front of api.roll.sh and caches by a URL's
+extension, with no cookie in its key. roll code's answers mostly set no `Cache-Control`, and a blob
+at a full changeset id said `public, max-age=31536000, immutable` whatever the repo. So a private
+repo's `…/archive/v1.zip`, `…/blame/main/app.js`, release file or immutable blob, read once with a
+session, could be served from the edge to anyone asking the same URL.
+
+- Every roll code answer without its own `Cache-Control` now says `private, no-cache` (one layer
+  on the router, so a new route can't forget it).
+- A private repo's blob at a full changeset id is `private, max-age=31536000, immutable`; only a
+  public repo's is `public`.
+- The dashboard's own pages had it too, and that one was live (the watchdog saw a `HIT` on
+  roll.sh): `start.ts` now gives every page and server function `private, no-cache` (#2594). A
+  cached page held no private file: server rendering reads repos anonymously, and a private
+  repo's pages read in the browser. What leaked was the shell, a signed-in hint and the CSP nonce.
+- Other products behind api.roll.sh have the same exposure where a path ends in a name a person
+  chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
+  the watchdog was told.
+
 ## The fourteenth review's bugs in release files (#REVIEW14)
 
 - The sweep took any upload still streaming after an hour (a 2 GiB file on a slow line) when
