@@ -37,6 +37,7 @@ impl Code {
             return;
         }
         let weak = Arc::downgrade(self);
+        let mut landings = self.store.listen_landings().expect("both backends listen");
         tokio::spawn(async move {
             loop {
                 let Some(code) = weak.upgrade() else { return };
@@ -44,7 +45,7 @@ impl Code {
                     tracing::warn!(error = %e, "scanning landings for leaked tokens");
                 }
                 drop(code);
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(45), landings.changed()).await;
             }
         });
     }

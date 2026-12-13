@@ -391,6 +391,7 @@ impl Code {
             d.running.store(false, Ordering::SeqCst);
             return;
         }
+        let mut work = code.db.sql().worker("roll_deliveries");
         let weak = Arc::downgrade(&code);
         drop(code);
         tokio::spawn(async move {
@@ -408,7 +409,7 @@ impl Code {
                 drop(code);
                 tokio::select! {
                     _ = notify.notified() => {}
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = work.wait(wait) => {}
                 }
             }
         });
@@ -451,10 +452,17 @@ impl Code {
         let now = self.db.sql().now_ms()?;
         let until = now + claim.as_millis() as i64;
         let deadline = started + send_window(timeout, claim);
-        let due = self.db.due_deliveries(now, 50, false)?;
+        let shared = self.singleton("review-deliveries");
+        let due = if shared { self.db.due_deliveries(now, 50, false)? } else { Vec::new() };
         // GitHub's go out from each repo's owner (`github::outbox`), with a claim long enough for
         // a few GitHub requests.
         let github = self.db.due_deliveries(now, 50, true)?;
+        // Only one node needs to wake idle repos. Every owner still sends its own deliveries.
+        if shared && !github.is_empty() && self.cluster().is_some() {
+            for repo in crate::github::outbox::due_repos(self, now)?.into_iter().chain(crate::hosts::outbox::due_repos(self, now)?) {
+                if !self.owns_repo(&repo) { self.kick_owner(&repo); }
+            }
+        }
         let full = due.len() == 50 || github.len() == 50;
         let gh_until = now + GITHUB_CLAIM.as_millis() as i64;
         let gh_deadline = started + send_window(GITHUB_TIMEOUT, GITHUB_CLAIM);
@@ -473,14 +481,16 @@ impl Code {
             let (me, client) = (me.clone(), client.clone());
             sends.push(tokio::spawn(async move { me.send_delivery(&client, d, until, deadline).await }));
         }
+        let sent = !sends.is_empty();
         for s in sends {
             let _ = s.await;
         }
-        if full {
+        if full && sent {
             return Ok(Duration::ZERO);
         }
+        // A timer that elapsed while we were sending still needs a pass.
+        let next = self.db.next_delivery_at(self.cluster().map(|_| now), shared)?;
         let now = self.db.sql().now_ms()?;
-        let next = self.db.next_delivery_at(self.cluster().map(|_| now))?;
         Ok(match next {
             Some(at) => Duration::from_millis((at - now).clamp(0, 60_000) as u64),
             None => Duration::from_secs(60),

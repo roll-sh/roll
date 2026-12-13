@@ -514,6 +514,8 @@ async fn any_online_starts_on_the_development_machine() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn webhooks_retry_and_secrets_stay_sealed() {
     let w = world().await;
+    // The parked run's own deadline must resume it, before the safety poll.
+    w.a.code.automations.set_tick(Duration::from_secs(45));
     let m = mock(vec![503]).await;
     let a = w
         .create(json!({

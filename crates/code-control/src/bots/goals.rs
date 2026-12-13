@@ -667,6 +667,7 @@ pub(crate) fn approve_on(
     c.execute("UPDATE work_plans SET approved_by = ?, approved_at = ? WHERE work_id = ? AND rev = ?", params![by, at, w.id, rev])?;
     let (Some(g), Some(lead)) = (goal_of(c, &w.id)?, lead) else { return Ok(Ok(None)) };
     let state = if g.children > 0 { "running" } else { "approved" };
+    c.wake("roll_automations");
     c.execute("UPDATE bot_goals SET state = ?, plan_rev = ?, principal = ?, updated_at = ? WHERE work_id = ?", params![state, rev, by, at, w.id])?;
     let open: Vec<String> = c.query("SELECT id FROM bot_requests WHERE session_id = ? AND kind = 'plan' AND state = 'open'", [g.session_id.as_str()], |r| r.get(0))?;
     c.execute(

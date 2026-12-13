@@ -191,6 +191,7 @@ pub(crate) fn queue_report(c: &Conn<'_>, turn: &str) -> code_sql::Result<()> {
     }
     let now = code_sql::now_ms();
     let payload = json!({ "turn": turn, "channel": channel, "thread": thread }).to_string();
+    c.wake("roll_chat_actions");
     c.execute(
         "INSERT INTO chat_actions (id, key, install_id, kind, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?) ON CONFLICT (key) DO NOTHING",
         params![crate::new_id("cha"), format!("bot-report:{turn}"), install, format!("{platform}.bot_report"), payload, now, now],

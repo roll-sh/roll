@@ -181,6 +181,7 @@ pub(crate) fn insert_event(c: &Conn<'_>, owner_id: &str, e: &NewEvent) -> code_s
          ON CONFLICT (owner_id, key) DO NOTHING",
         params![id.as_str(), owner_id, key, e.source, e.kind, e.automation.as_ref().map(|a| a.as_str()), data, summary, code_sql::now_ms()],
     )?;
+    if n > 0 { c.wake("roll_automations"); }
     Ok((n > 0).then_some(id))
 }
 

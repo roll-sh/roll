@@ -268,6 +268,7 @@ impl Secrets {
             if mine >= MAX_PER_PERSON {
                 return Err(Error::Conflict("conflict", format!("a person has at most {MAX_PER_PERSON} notifications in a project")));
             }
+            c.wake("roll_secrets_notifications");
             c.execute(
                 "INSERT INTO notifications (id, project_id, user_id, kinds, environment, channel, install, target, cursor, state, error, error_at, tries, running_until, retry_at, delivered, delivered_at, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, 0, 0, 0, 0, NULL, ?)",

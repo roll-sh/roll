@@ -250,6 +250,7 @@ fn start_follow(code: &Arc<Code>, install_id: &str, turn: &str) {
 /// Inside a write: the turn's follower, once.
 pub(super) fn queue_follow(c: &Conn<'_>, install_id: &str, turn: &str) -> code_sql::Result<()> {
     let now = code_sql::now_ms();
+    c.wake("roll_chat_actions");
     c.execute(
         "INSERT INTO chat_actions (id, key, install_id, kind, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?) ON CONFLICT (key) DO NOTHING",
         params![crate::new_id("cha"), follow_key(turn), install_id, FOLLOW, json!({ "turn": turn }).to_string(), now, now],

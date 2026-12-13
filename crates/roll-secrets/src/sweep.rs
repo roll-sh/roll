@@ -3,8 +3,7 @@
 //! their schedule, ephemeral environments expire, and old audit rows go. Leaked live links'
 //! rotations, and live rotations whose node stopped midway, are [`Secrets::sweep_rotations`]'.
 //!
-//! Every node sweeps; each item is claimed in a write before its provider is called, so no two
-//! nodes act on one item.
+//! One lease holder sweeps each queue. Claims still protect individual items across a handoff.
 
 use crate::access::{Action, Caller, Scope};
 use crate::envs;
@@ -194,6 +193,83 @@ impl Applied {
             "a rotation of {what}'s credential is still going (roll apps redeploys what runs with it, 15 minutes at most), so this started none of its own: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ends"
         )];
         Applied { change: None, items: vec![], warnings, request: None, pending: Some(p) }
+    }
+}
+
+/// Independent background queues, so a slow delivery never blocks rotation or syncs.
+#[derive(Clone, Copy, Debug)]
+pub enum Sweep {
+    Sinks,
+    Leaks,
+    Certificates,
+    Notifications,
+    Syncs,
+}
+
+impl Sweep {
+    pub fn channel(self) -> &'static str {
+        match self {
+            Self::Sinks => "roll_secrets_sinks",
+            Self::Leaks => "roll_secrets_leaks",
+            Self::Certificates => "roll_secrets_certs",
+            Self::Notifications => "roll_secrets_notifications",
+            Self::Syncs => "roll_secrets_syncs",
+        }
+    }
+}
+
+impl Secrets {
+    pub fn worker(&self, queue: Sweep) -> code_sql::Worker {
+        self.db.worker(queue.channel())
+    }
+
+    /// The next timer after a pass. Claims, backoff and the audit settlement window
+    /// are lower bounds on when another pass can make progress.
+    pub fn sweep_delay(&self, queue: Sweep) -> Result<std::time::Duration> {
+        let next: Option<i64> = match queue {
+            Sweep::Leaks => None,
+            Sweep::Syncs => self.db.query_row(&format!(
+                "SELECT MIN(CASE WHEN retry_at > running_until THEN retry_at ELSE running_until END)
+                 FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL
+                 WHERE s.checked_at IS NULL AND s.paused_at IS NULL AND {}", crate::deleted::live("s.project_id")), (), |r| r.get(0))?,
+            Sweep::Notifications if self.notifier.get().is_some() => self.db.query_row(
+                "SELECT MIN(CASE WHEN n.running_until > n.due_at AND n.running_until > n.retry_at THEN n.running_until
+                         WHEN n.retry_at > n.due_at THEN n.retry_at ELSE n.due_at END)
+                 FROM notifications n JOIN audit_heads h ON h.project_id = n.project_id
+                 WHERE n.state = 'active' AND COALESCE(h.event_seq, h.seq) > n.cursor", (), |r| r.get(0))?,
+            Sweep::Sinks if self.deliver.is_some() => self.db.query_row(
+                "SELECT MIN(CASE WHEN running_until > ready AND running_until > retry_at THEN running_until
+                         WHEN retry_at > ready THEN retry_at ELSE ready END)
+                 FROM (SELECT running_until, retry_at, CASE WHEN stop IS NULL THEN
+                    (SELECT a.at FROM audit a WHERE a.project_id = s.project_id AND a.id > s.cursor ORDER BY a.id LIMIT 1) + ?
+                    WHEN cursor < stop_at AND stop_by > ? THEN 0 END AS ready FROM audit_sinks s) pending",
+                [crate::sinks::SETTLE_MS, code_sql::now_ms()], |r| r.get(0))?,
+            Sweep::Certificates if self.public_ca.get().is_some() => self.db.query_row(&format!(
+                "SELECT MIN(due) FROM (
+                 SELECT MIN(CASE WHEN claimed_until IS NOT NULL THEN claimed_until
+                    WHEN failed_at IS NOT NULL THEN failed_at + ?
+                    WHEN certificate IS NULL OR renew_requested > COALESCE(renew_served, 0) THEN 0
+                    ELSE renew_at END) AS due FROM public_certs WHERE {live}
+                 UNION ALL SELECT MIN(COALESCE(claimed_until, failed_at + ?, 0)) FROM public_cert_revocations
+                    WHERE revoked_at IS NULL AND held IS NULL AND not_after > ? AND {live}) deadlines",
+                    live = crate::deleted::live("project_id")),
+                [crate::public_certs::RETRY_MS, crate::public_certs::REVOKE_RETRY_MS, code_sql::now_ms()], |r| r.get(0))?,
+            _ => None,
+        };
+        Ok(match next {
+            Some(at) => code_sql::Worker::delay(Some(at), self.db.now_ms()?),
+            None => code_sql::Worker::SAFETY,
+        })
+    }
+
+    pub fn sweep_queue(&self, queue: Sweep) -> Result<Swept> {
+        match queue {
+            Sweep::Sinks => self.sweep_sinks(),
+            Sweep::Leaks => self.sweep_leak_rotations(),
+            Sweep::Certificates => self.sweep_public_certs(),
+            Sweep::Notifications => self.sweep_notifications().map(|(synced, failed)| Swept { synced, failed, ..Swept::default() }),
+            Sweep::Syncs => self.sweep_due_syncs().map(|(synced, failed)| Swept { synced, failed, ..Swept::default() }),
+        }
     }
 }
 
@@ -1060,7 +1136,7 @@ impl Secrets {
     }
 
     /// Leaked live links' rotations ([`Secrets::respond`] queues them), oldest first, at most one
-    /// per project in flight: each waits on its product. rolld runs a few of these on each node.
+    /// per project in flight: each waits on its product. rolld runs a few of these concurrently.
     pub fn sweep_leak_rotations(&self) -> Result<Swept> {
         let (rotated, failed) = self.rotate_queued_leaks()?;
         Ok(Swept { rotated, failed, ..Swept::default() })

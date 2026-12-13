@@ -153,7 +153,7 @@ const MAX_NAMES: usize = 100;
 /// How long a node holds an order it claimed: past it, another node may take it over.
 const CLAIM_MS: i64 = 15 * 60_000;
 /// How long a failed order waits before it's tried again (unless asked sooner).
-const RETRY_MS: i64 = 60 * 60_000;
+pub(crate) const RETRY_MS: i64 = 60 * 60_000;
 /// How long another order may hold a registration's Route 53 record sets (or RFC 2136 names)
 /// before that's the registration's problem (`last_error`): an order holds them for minutes.
 const HELD_PROBLEM_MS: i64 = 60 * 60_000;
@@ -176,7 +176,7 @@ const WEEK_MS: i64 = 7 * 86_400_000;
 /// Renewals asked for (leaks' too) a registration may have in a week.
 const WEEKLY_RENEWALS: usize = 3;
 /// How long a revocation the CA didn't take waits before the job asks again.
-const REVOKE_RETRY_MS: i64 = 5 * 60_000;
+pub(crate) const REVOKE_RETRY_MS: i64 = 5 * 60_000;
 
 /// Why a certificate is revoked (RFC 5280's reasons a subscriber may give; Let's Encrypt takes
 /// these five).
@@ -1090,6 +1090,7 @@ impl Secrets {
             if c.query_row("SELECT 1 FROM public_certs WHERE project_id = ? AND name = ?", [project, &n.name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a public certificate named {} exists", n.name)));
             }
+            c.wake("roll_secrets_certs");
             c.execute(
                 "INSERT INTO public_certs (id, project_id, name, directory, domains, dns_provider, dns_credential, aws_role, dns_target, eab_kid, eab_key, rotate_days, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![id, project, n.name, directory, domains_json, dns.as_str(), credential, role, target_json, eab.as_ref().map(|(k, _)| k.clone()), eab_key, n.rotate_days.map(|d| d as i64), now, by],
@@ -1173,12 +1174,14 @@ impl Secrets {
                 changed.push("name");
             }
             if let Some(d) = domains.as_ref().filter(|d| **d != r.domains) {
+                c.wake("roll_secrets_certs");
                 c.execute("UPDATE public_certs SET domains = ?, renew_requested = renew_requested + 1, failed_at = NULL WHERE id = ?", params![crate::json(d), id])?;
                 changed.push("domains");
             }
             let mut moved = String::new();
             if let (Some((sealed, role)), Some(by)) = (&credential, &replacer) {
                 moved = replace_registration_credential(c, Registration::PublicCertDns, id, sealed, by)?;
+                c.wake("roll_secrets_certs");
                 c.execute("UPDATE public_certs SET aws_role = ?, renew_requested = renew_requested + 1, failed_at = NULL WHERE id = ?", params![role, id])?;
                 if let Some(t) = &target {
                     c.execute("UPDATE public_certs SET dns_target = ? WHERE id = ?", params![crate::json(t), id])?;
@@ -1191,6 +1194,7 @@ impl Secrets {
                 }
             }
             if let Some(d) = ch.rotate_days.filter(|d| *d != r.rotate_days) {
+                c.wake("roll_secrets_certs");
                 c.execute("UPDATE public_certs SET rotate_days = ?, renew_at = NULL WHERE id = ?", params![d.map(|d| d as i64), id])?;
                 changed.push("rotate_days");
             }
@@ -1234,6 +1238,7 @@ impl Secrets {
                 return Err(Error::TooMany(format!("public certificate {name}: {why}, and each spends the CA's limit for these names (Let's Encrypt issues 5 a week): ask again after {}", day_time(next))));
             }
             asked.push((now, urgent));
+            c.wake("roll_secrets_certs");
             c.execute("UPDATE public_certs SET renew_requested = renew_requested + 1, failed_at = NULL, asked_renewals = ? WHERE id = ?", params![crate::json(&asked), id])?;
             audit::record(c, self.keys()?, project, caller, "public_cert.renew", None, None, &[], &format!("asked for a new certificate for public certificate {name}"), now)
         })
@@ -1292,6 +1297,7 @@ impl Secrets {
         let by = caller.did().to_string();
         self.db.write(|c| {
             // A held one is sent once someone asks without holding it (an admin's `…/revoke`).
+            c.wake("roll_secrets_certs");
             let n = c.execute(
                 "INSERT INTO public_cert_revocations (cert_id, serial, project_id, directory, certificate, not_after, reason, asked_by, asked_at, held) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (cert_id, serial) DO UPDATE SET held = NULL, reason = excluded.reason, asked_by = excluded.asked_by, asked_at = excluded.asked_at

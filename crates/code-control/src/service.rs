@@ -491,6 +491,9 @@ impl Code {
             r.default_branch = names::branch(b).map_err(Error::Invalid)?;
         }
         self.db.update_repo(&r, topics.as_deref())?;
+        if s("visibility").is_some() || s("default_branch").is_some() {
+            self.schedule_checkout(&r.id);
+        }
         self.repo_by_id(&r.id)
     }
 

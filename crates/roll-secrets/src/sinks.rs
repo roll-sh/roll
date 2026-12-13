@@ -41,14 +41,14 @@ const HOLD_MS: i64 = 2 * 60_000;
 /// How long one sink is drained in a pass while it's behind, and how long a pass runs.
 const TURN: Duration = Duration::from_secs(5);
 const PASS: Duration = Duration::from_secs(20);
-/// Passes rolld runs side by side on each node: one slow endpoint holds up only its own.
+/// Passes rolld runs side by side on the lease holder: one slow endpoint holds up only its own.
 pub const SINK_WORKERS: usize = 4;
 /// How long a deleted or paused sink has to take the rows up to the one that says so.
 const STOP_MS: i64 = 10 * 60_000;
 /// How long a sink fails before health says so (`sink_failing`).
 const FAILING_MS: i64 = 30 * 60_000;
 /// How old an audit row is before a sink gets it (longer than any write transaction).
-const SETTLE_MS: i64 = 30_000;
+pub(crate) const SETTLE_MS: i64 = 30_000;
 /// Sinks per project.
 const SINKS_MAX: i64 = 10;
 
@@ -423,8 +423,7 @@ impl Secrets {
         Ok(())
     }
 
-    /// One pass of the sinks' own task (rolld runs [`SINK_WORKERS`] of them on each node, every
-    /// few seconds): the due sinks, the longest waiting first, each claimed in a write and drained
+    /// One pass of the sinks' own task (rolld runs [`SINK_WORKERS`] of them together): the due sinks, the longest waiting first, each claimed in a write and drained
     /// for up to [`TURN`] while it's behind, the pass for up to [`PASS`]. A failed delivery backs
     /// off ([`backoff`], or longer when the endpoint asked with `Retry-After`) and is sent again; the
     /// cursor only moves past what a sink took.

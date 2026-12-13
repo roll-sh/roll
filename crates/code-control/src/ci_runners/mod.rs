@@ -670,7 +670,22 @@ impl Code {
             }
             let consumer = format!("check:{}#{}@runner:{}", job.repo.full_name(), job.check, runner.id);
             let got = match secrets {
-                Some(s) => s.for_repo(&job.repo.full_name(), environment, &consumer).await,
+                // Only while whoever let the runner receive it may still reveal it, as roll
+                // secrets answers for anything registered (asked at every start).
+                Some(s) => {
+                    let reveals = match e.secrets_by.as_deref() {
+                        Some(by) => s.enabler_reveals(&job.repo.full_name(), environment, by).await,
+                        None => Err(crate::Refused("it was enabled before roll kept who let it receive environments".into()).into()),
+                    };
+                    match reveals {
+                        Ok(()) => s.for_repo(&job.repo.full_name(), environment, &consumer).await,
+                        Err(err) if err.downcast_ref::<crate::Refused>().is_some() => {
+                            let why = format!("runner {} no longer receives the secrets environment {environment}: {err}. A manager of {} who may reveal it enables it again", runner.name, job.repo.full_name());
+                            return Err(Startless::Couldnt(Cause::Spec, Some(About::Secrets), why));
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
                 None => Err(anyhow::anyhow!("roll secrets isn't on this server")),
             };
             match got {
