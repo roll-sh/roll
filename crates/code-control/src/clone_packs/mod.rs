@@ -3,6 +3,7 @@
 //! refresh it: a stale pack is still useful, and fetch always plans independently.
 
 mod build;
+pub(crate) use build::git;
 mod read;
 
 use crate::{Code, db::now_ms};
@@ -15,7 +16,7 @@ use tokio::sync::{Semaphore, broadcast::error::RecvError};
 use tokio::time::{Duration, sleep};
 
 const INTERVAL: i64 = 15 * 60 * 1000;
-const MAX_IDS: usize = 1_000_000;
+pub(crate) const MAX_IDS: usize = 1_000_000;
 const RECORD: usize = 32; // oid, end offset, one-based position of base (zero for a whole object)
 
 #[derive(Serialize, Deserialize)]
@@ -39,11 +40,11 @@ struct Pack {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Download {
-    hash: Oid,
-    sha256: String,
-    idx_bytes: u64,
-    idx_sha256: String,
+pub(crate) struct Download {
+    pub(crate) hash: Oid,
+    pub(crate) sha256: String,
+    pub(crate) idx_bytes: u64,
+    pub(crate) idx_sha256: String,
 }
 
 fn prefix(repo: &str) -> String {

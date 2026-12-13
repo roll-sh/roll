@@ -1475,6 +1475,10 @@ code, and a plain git remote through `code_forge::git`.
 
 | Behaviour | Tests |
 | --- | --- |
+| Prepared default heads, verified ranges and materialization, incremental size, Git indexes, forced rewinds, default-branch changes and corruption | `code-control/tests/checkout.rs::prepared_checkout_is_incremental_and_rewinds_without_unreachable_history` |
+| Prepared roots reject duplicate paths, traversal and Git administrative aliases | `code-control/tests/checkout.rs::hostile_git_trees_cannot_publish_checkout_roots` |
+| A stale lease or ref version cannot publish staged checkout objects | `code-store/tests/checkout.rs::checkout_publication_fences_the_lease_and_ref_in_one_write` |
+| Prepared checkout reader and real-history measurements (opt in with `ROLL_CHECKOUT_BENCH`) | `code-control/tests/git.rs::clone_benchmark` |
 | `checkout_delta` equals a fresh `materialize` both ways across adds, deletes, emptied directories, file↔directory, exec bit, symlink retargets and symlink↔file; same changeset is a no-op | `code-store/tests/checkout.rs::delta_matches_a_fresh_materialize` |
 | a tampered tree (a directory swapped for a symlink, a missing file) fails instead of writing outside; a hostile target tree (duplicate names) never escapes | `checkout.rs::a_tampered_tree_fails_instead_of_writing_outside`, `checkout.rs::a_hostile_target_tree_never_escapes` |
 | leases (concurrent jobs get different trees), reuse and delta moves, no-op at the same changeset, fresh checkout after a failed move, throwaway checkout when all trees are busy (removed after), trees removed with the repo | `code-control/tests/checkout.rs::trees_are_leased_moved_and_replaced` |
@@ -1490,7 +1494,7 @@ code, and a plain git remote through `code_forge::git`.
 | protocol v0 clone and push | `git_cli.rs::protocol_v0_clone_and_push` |
 | v2: capability advertisement, `ls-refs` (`ref-prefix`, `symrefs`, `peel`, `unborn`), fetch acknowledgments | `code-git/tests/http.rs::advertisements`, `http.rs::ls_refs_arguments`, `http.rs::gzip_bodies_and_protocol_errors` |
 | two clones blocked in synchronous planning stream progress while health checks succeed and an excess fetch gets a retryable 503 | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
-| a full clone reuses the verified shared pack byte for byte, bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
+| a full clone reuses the verified shared pack byte for byte, bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck, prepared checkout recovery with the indexed default pack and a gap to HEAD | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
 | shallow (depth, deepen, unshallow) and partial clones (`blob:none`, `tree:0`), through the generic walk and through changesets | `git_cli.rs::shallow_and_partial_clones`, `git_more.rs::shallow_partial_and_incremental_fetches` |
 | gzip request bodies, gzip bombs, request size limits | `http.rs::gzip_bodies_and_protocol_errors`, `http.rs::request_limits` |
 | ERR packets: deepen-since, unsupported filter, bad oid, unknown argument, unknown command, garbage | `http.rs::gzip_bodies_and_protocol_errors` |
