@@ -556,10 +556,12 @@ const workersSeen = new Set();
 const workerUrls = new Set();
 let coverDone = false;
 const WORKER_KINDS = ["worker", "shared_worker", "service_worker"];
-const coverWorker = async ({ sessionId: s, targetInfo: t, waitingForDebugger }) => {
+const coverWorker = async ({ sessionId: s, targetInfo: t, waitingForDebugger }, parent) => {
   const go = () => send("Runtime.runIfWaitingForDebugger", {}, s).catch(() => null);
   if (!covering || workers.has(t.targetId)) return go();
-  const w = { session: s, long: t.type !== "worker", ready: false, frozen: false, gone: false, flows: new Set(), all: false, ran: new Map(), urls: new Set(), whole: true };
+  // A shared worker's own workers outlive pages as it does.
+  const long = t.type !== "worker" || [...workers.values()].some((p) => p.session === parent && p.long);
+  const w = { session: s, long, ready: false, frozen: false, gone: false, flows: new Set(), all: false, ran: new Map(), urls: new Set(), whole: true };
   workers.set(t.targetId, w);
   // One already running when roll attached may have run code roll never saw.
   let ok = waitingForDebugger === true;
@@ -582,7 +584,7 @@ const coverWorker = async ({ sessionId: s, targetInfo: t, waitingForDebugger }) 
 listeners.add((m) => {
   const p = m.params || {};
   if (m.method === "Target.targetCreated" && WORKER_KINDS.includes(p.targetInfo?.type)) workersSeen.add(p.targetInfo.targetId);
-  else if (m.method === "Target.attachedToTarget" && WORKER_KINDS.includes(p.targetInfo?.type)) coverWorker(p);
+  else if (m.method === "Target.attachedToTarget" && WORKER_KINDS.includes(p.targetInfo?.type)) coverWorker(p, m.sessionId);
   else if (m.method === "Target.detachedFromTarget") {
     for (const w of workers.values()) {
       if (w.session !== p.sessionId || w.gone) continue;
