@@ -359,6 +359,10 @@ DELETE /v1/code/changes/{id}/mute
 GET /v1/code/work/{id}/mute
 PUT /v1/code/work/{id}/mute
 DELETE /v1/code/work/{id}/mute
+PUT /v1/code/changes/{id}/subscription
+DELETE /v1/code/changes/{id}/subscription
+PUT /v1/code/work/{id}/subscription
+DELETE /v1/code/work/{id}/subscription
 GET /v1/code/changes/{id}/reactions
 PUT /v1/code/changes/{id}/reactions/{emoji}
 DELETE /v1/code/changes/{id}/reactions/{emoji}

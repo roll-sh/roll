@@ -841,7 +841,7 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
@@ -869,9 +869,14 @@ GET   /v1/code/me/changes → Change[]    a signed-in person's open pull request
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
       My issues)
-GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted} | 204    a person's own mute of a pull request or issue (GitHub's
-      Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was. Readers of the
-      repo; anyone else (an agent's token) gets `{muted: false}` and 403 on a write
+GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
+      issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
+      muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
+      and 403 on a write
+PUT|DELETE /v1/code/{changes|work}/{id}/subscription → 204    a person subscribing to a pull request or issue they read
+      without taking part (GitHub's Subscribe): every comment there writes their row (`reply`, after the conversation's
+      people, within the same 100), and a pull request landing or closing (`subscribed`; the row's state says which).
+      Subscribing unmutes; 403 for a token that isn't a person's
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
 POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
 POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
