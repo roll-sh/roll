@@ -178,8 +178,9 @@ async fn repo_settings(State(code): S, caller: Caller, Path((owner, repo)): Path
 }
 
 /// Enable one of the owner's runners for the repo, with the secrets environments it may receive
-/// (`environments`, default none).
-async fn enable(State(code): S, caller: Caller, Path((owner, repo, runner)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+/// (`environments`, default none). Each is registered with roll secrets as whoever sent them, who
+/// must be able to reveal it: the runner receives it only while they still may (each start asks).
+async fn enable(State(code): S, caller: Caller, ext: axum::http::Extensions, Path((owner, repo, runner)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     code.check_manage(&caller, &r)?;
     let found = store::runner(code.db.sql(), &r.owner_id, &runner)?.ok_or_else(|| Error::NotFound(format!("runner {runner} of {}", r.owner)))?;
@@ -192,8 +193,17 @@ async fn enable(State(code): S, caller: Caller, Path((owner, repo, runner)): Pat
         return Err(Error::Invalid(format!("at most {MAX_ENVIRONMENTS} environments")));
     }
     let by = caller.identity().unwrap_or_else(|| "someone".into());
-    store::enable(code.db.sql(), &r.id, &found.id, &environments, &by)?;
-    code.db.audit(&r.id, &by, "ci_runner_enabled", &json!({ "runner": found.id, "name": found.name, "environments": environments }))?;
+    // One enabler for the list: a request sets it whole, so its sender must reveal every one.
+    let mut secrets_by: Option<String> = None;
+    if !environments.is_empty() {
+        let secrets = code.secret_env.get().cloned().ok_or_else(|| Error::Unprocessable("a runner receives secrets environments only with roll secrets on this server".into()))?;
+        let asker = crate::SecretsAsker::of(&ext);
+        for env in &environments {
+            secrets_by = Some(secrets.enable_for_runner(&r.full_name(), env, &asker).await?);
+        }
+    }
+    store::enable(code.db.sql(), &r.id, &found.id, &environments, &by, secrets_by.as_deref())?;
+    code.db.audit(&r.id, &by, "ci_runner_enabled", &json!({ "runner": found.id, "name": found.name, "environments": environments, "secrets_by": secrets_by }))?;
     Ok(Json(repo_view(&code, &r)?))
 }
 

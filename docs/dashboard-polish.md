@@ -1803,13 +1803,32 @@ while you were looking at it didn't show until you left and came back.
 - A stream per person would mean telling it from every write that writes a row, in many places;
   the count is one cheap read, and GitHub's notifications page doesn't stream either.
 
+## The inbox past rows in repos you left (#2647)
+
+The list read pages of a person's rows and skipped the ones in repos they can't read now. Five
+pages of a thousand was the budget: someone with more than 5,000 rows in repos they had left saw
+an empty or short inbox, whatever was behind them.
+
+- The list now works out first which of the repos among a person's rows they read now (a short
+  list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
+  are never read, so no number of them hides the rest.
+
+## Picking a tag for a release (#2648)
+
+GitHub's release form picks an existing tag or makes a new one. roll's tag field was free text:
+nothing showed which tags there were, and "Made at, when new" asked where to make a tag that
+already existed (it stays where it is).
+
+- The tag field offers the repo's tags as you type, and still takes a new name.
+- "Made at, when new" shows only for a tag that doesn't exist yet.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
-   - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: a tag picker; cards for scripts Geist lacks.
+   - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
+     draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

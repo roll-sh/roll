@@ -88,6 +88,7 @@ pub(crate) fn queue_turn(code: &Code, c: &Conn<'_>, promised: &mut Promises, q: 
         "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
         params![turn, session, seq, q.key, q.origin, q.asked_by, q.principal, q.attended as i64, q.message, q.bot.model, t],
     )?;
+    c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
         params![q.bot.owner_id, q.bot.id, q.key, q.origin, json!({ "session": session, "turn": turn, "subject": { "kind": q.kind, "id": q.subject, "repo": q.repo.id } }).to_string(), t],
@@ -403,6 +404,7 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
         if n == 0 {
             continue;
         }
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'check', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![owner_id, bot_id, key, json!({ "session": session, "turn": turn, "check": name }).to_string(), at],

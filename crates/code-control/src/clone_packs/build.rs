@@ -19,7 +19,7 @@ use tokio::{
     process::{Child, Command},
 };
 
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -114,6 +114,43 @@ impl Code {
     }
 
     async fn pack(&self, dir: &Path, path: &str, name: &str, plan: &ClonePlan) -> anyhow::Result<Pack> {
+        let (mut pack, mut idx, download, ids) = self.verified_pack(dir, name, plan).await?;
+        let key = format!("{path}/{name}");
+        let bytes = pack.metadata().await?.len();
+        let idx_bytes = download.idx_bytes;
+        ensure!(
+            self.objects.upload(&format!("{key}.idx"), &mut idx).await? == idx_bytes,
+            "short index upload"
+        );
+        ensure!(
+            self.objects.upload(&format!("{key}.pack"), &mut pack).await? == bytes,
+            "short upload"
+        );
+        self.objects.put(&format!("{key}.ids"), ids.into()).await?;
+        Ok(Pack {
+            bytes,
+            count: plan.objects.len(),
+            download: Some(download),
+        })
+    }
+
+    /// Build a complete Git pack and v2 index for exactly these ids. This
+    /// works even for a gap with parents in an earlier generation.
+    pub(crate) async fn checkout_pack(&self, repo: &str, plan: &ClonePlan) -> anyhow::Result<(File, File, Download)> {
+        let temp = private_repo().await?;
+        let dir = temp.path();
+        let mut hints = plan.objects.iter().map(|id| (*id, 0u64)).collect::<HashMap<_, _>>();
+        self.seed(dir, repo, &plan.objects, Some(&mut hints)).await?;
+        let mut list = BufWriter::new(File::create(dir.join("all")).await?);
+        for id in &plan.objects {
+            list.write_all(format!("{id} {:016x}\n", hints[id]).as_bytes()).await?;
+        }
+        list.flush().await?;
+        let (pack, idx, download, _) = self.verified_pack(dir, "checkout", plan).await?;
+        Ok((pack, idx, download))
+    }
+
+    async fn verified_pack(&self, dir: &Path, name: &str, plan: &ClonePlan) -> anyhow::Result<(File, File, Download, Vec<u8>)> {
         // REF_DELTA survives omission of unrelated entries. The reader checks
         // that each delta base is present before including a dependent entry.
         let result = pack_objects(dir)
@@ -162,7 +199,6 @@ impl Code {
             offset + 20 == bytes && positions.len() == plan.objects.len() && plan.objects.iter().all(|id| positions.contains_key(id)),
             "clone pack differs from plan"
         );
-        let key = format!("{path}/{name}");
         let mut idx = File::open(dir.join(format!("{file}.idx"))).await?;
         let idx_bytes = idx.metadata().await?.len();
         let download = Download {
@@ -171,20 +207,7 @@ impl Code {
             idx_bytes,
             idx_sha256: digest(&mut idx).await?,
         };
-        ensure!(
-            self.objects.upload(&format!("{key}.idx"), &mut idx).await? == idx_bytes,
-            "short index upload"
-        );
-        ensure!(
-            self.objects.upload(&format!("{key}.pack"), &mut pack).await? == bytes,
-            "short upload"
-        );
-        self.objects.put(&format!("{key}.ids"), ids.into()).await?;
-        Ok(Pack {
-            bytes,
-            count: positions.len(),
-            download: Some(download),
-        })
+        Ok((pack, idx, download, ids))
     }
 }
 

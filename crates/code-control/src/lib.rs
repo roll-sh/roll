@@ -14,6 +14,7 @@ pub mod chatops;
 pub mod checkout;
 pub mod cluster;
 mod clone_packs;
+pub mod prepared;
 pub mod db;
 mod documents;
 pub mod ext;
@@ -127,6 +128,8 @@ pub struct Config {
     pub cluster_single_host: bool,
     /// Memory every git request together may hold: one budget for the whole node.
     pub git_memory_budget_bytes: u64,
+    /// Publish signed checkout roots and report each build. Off unless a sink is installed.
+    pub checkout_roots: Option<fn(prepared::Metrics)>,
     /// Most one git request may hold (`None`: three quarters of the budget).
     pub git_max_request_memory_bytes: Option<u64>,
     /// How long a git request waits for memory before it fails as busy.
@@ -180,6 +183,7 @@ impl std::fmt::Debug for Config {
             cluster_backend,
             cluster_single_host,
             git_memory_budget_bytes,
+            checkout_roots,
             git_max_request_memory_bytes,
             git_memory_wait,
             repo_idle_release,
@@ -213,6 +217,7 @@ impl std::fmt::Debug for Config {
             .field("cluster", cluster)
             .field("cluster_backend", cluster_backend)
             .field("cluster_single_host", cluster_single_host)
+            .field("checkout_roots", &checkout_roots.is_some())
             .field("git_memory_budget_bytes", git_memory_budget_bytes)
             .field("git_max_request_memory_bytes", git_max_request_memory_bytes)
             .field("git_memory_wait", git_memory_wait)
@@ -317,6 +322,7 @@ impl Config {
             cluster_backend: ClusterBackend::default(),
             cluster_single_host: false,
             git_memory_budget_bytes: 1 << 30,
+            checkout_roots: None,
             git_max_request_memory_bytes: None,
             git_memory_wait: std::time::Duration::from_secs(30),
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
@@ -568,8 +574,7 @@ pub struct Code {
     events: broadcast::Sender<model::Event>,
     /// Which change a landing changeset came from, for the `landed` event.
     pub(crate) landing_changes: Cache<(String, ChangesetId), String>,
-    pub(crate) languages: Cache<(String, ChangesetId), Arc<std::collections::BTreeMap<String, u64>>>,
-    pub(crate) contributors: Cache<(String, ChangesetId), u64>,
+    pub(crate) summaries: Arc<reads::Summaries>,
     pub(crate) last_changes: Cache<(String, ChangesetId, String), Arc<HashMap<String, Value>>>,
     pub(crate) readmes: Cache<(String, ChangesetId, String), Option<(String, String)>>,
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
@@ -636,6 +641,7 @@ pub struct Code {
     /// One memory budget for every git request this node serves.
     pub git_budget: code_git::MemoryBudget,
     clone_packs: clone_packs::Jobs,
+    prepared: prepared::Jobs,
     /// roll code agents: connected machines, live event channels, commands in flight.
     pub agents: agents::Agents,
     /// roll-hosted sandboxes: the backend and the owners' reconcilers.
@@ -681,7 +687,7 @@ impl Code {
                 let control = code_sql::Db::connect(&d.url, &d.control_schema, d.options(d.connections))?;
                 // Leases get a small pool of their own, so renewals never queue behind requests.
                 let cluster = match (&config.cluster, &config.cluster_backend) {
-                    (Some(_), ClusterBackend::Database) => Some(code_sql::Db::connect(&d.url, &d.control_schema, d.options(4))?),
+                    (Some(_), ClusterBackend::Database) => Some(code_sql::Db::connect_membership(&d.url, &d.control_schema, d.options(4))?),
                     _ => None,
                 };
                 Code::open_on(config, objects, Databases { store, control, cluster })
@@ -744,8 +750,7 @@ impl Code {
             leak_handler: Default::default(),
             product_pressers: Default::default(),
             chat_accounts: Default::default(),
-            languages: Cache::new(1024),
-            contributors: Cache::new(1024),
+            summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
             blames: Cache::new(512),
@@ -780,6 +785,7 @@ impl Code {
             duties: cluster::Duties::default(),
             git_budget,
             clone_packs: Default::default(),
+            prepared: Default::default(),
             agents: agents::Agents::default(),
             sandboxes,
             automations: agents::automations::Automations::default(),
@@ -793,6 +799,7 @@ impl Code {
         if let Some(cfg) = code.config.cluster.clone() {
             cluster::join(&code, cluster_db, cfg)?;
         }
+        prepared::start(&code)?;
         clone_packs::start(&code);
         hosts::start(&code);
         Ok(code)

@@ -772,7 +772,7 @@ impl Db {
     // ── deliveries ──
 
     pub fn insert_delivery(&self, id: &str, app_id: &str, event: &str, payload: &str) -> Result<()> {
-        self.sql().execute(INSERT_DELIVERY, params![id, app_id, event, payload, code_store::now_ms(), now()])?;
+        self.sql().execute_waking("roll_deliveries", INSERT_DELIVERY, params![id, app_id, event, payload, code_store::now_ms(), now()])?;
         Ok(())
     }
 
@@ -802,9 +802,14 @@ impl Db {
 
     /// When the next pending delivery is due. GitHub's count only from `after_ms` on when
     /// `github_after` is set: those due now belong to repos another node owns.
-    pub fn next_delivery_at(&self, github_after: Option<i64>) -> Result<Option<i64>> {
+    pub fn next_delivery_at(&self, github_after: Option<i64>, shared: bool) -> Result<Option<i64>> {
         Ok(match github_after {
             None => self.sql().query_row("SELECT MIN(next_at) FROM review_deliveries WHERE state = 'pending'", (), |r| r.get(0))?,
+            Some(after) if !shared => self.sql().query_row(
+                "SELECT MIN(next_at) FROM review_deliveries WHERE state = 'pending' AND substr(app_id, 1, 3) IN ('gh_', 'hs_') AND next_at > ?",
+                [after],
+                |r| r.get(0),
+            )?,
             Some(after) => self.sql().query_row(
                 "SELECT MIN(next_at) FROM review_deliveries WHERE state = 'pending' AND (substr(app_id, 1, 3) NOT IN ('gh_', 'hs_') OR next_at > ?)",
                 [after],
@@ -826,7 +831,7 @@ impl Db {
 
     /// Give a claim back unsent: due again at `next_at`. `false` if the claim was gone.
     pub fn unclaim_delivery(&self, id: &str, claimed_until: i64, next_at: i64) -> Result<bool> {
-        Ok(self.sql().execute(
+        Ok(self.sql().execute_waking("roll_deliveries",
             "UPDATE review_deliveries SET next_at = ? WHERE id = ? AND state = 'pending' AND next_at = ?",
             params![next_at, id, claimed_until],
         )? == 1)
@@ -856,7 +861,7 @@ impl Db {
     }
 
     pub fn redeliver(&self, id: &str) -> Result<()> {
-        self.sql().execute(
+        self.sql().execute_waking("roll_deliveries",
             "UPDATE review_deliveries SET state = 'pending', next_at = ? WHERE id = ?",
             params![code_store::now_ms(), id],
         )?;

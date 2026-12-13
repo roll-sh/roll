@@ -97,6 +97,11 @@ pub struct Pull {
 /// roll code repos (GitHub repos are mirrored into roll code, so they come this way too).
 #[async_trait]
 pub trait Sources: Send + Sync {
+    /// A hint to read the durable land log from the stored cursor.
+    fn listen_landings(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
     /// The head of `branch` (the default branch when `None`).
     async fn resolve(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Revision>;
     /// The branch `resolve(repo, None)` follows.

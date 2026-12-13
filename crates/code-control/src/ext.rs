@@ -322,6 +322,23 @@ pub trait SecretEnv: Send + Sync {
         let _ = (by, source);
         Err(Refused("roll secrets can't tell whether its copier still may".into()).into())
     }
+    /// `asker` lets a CI runner on the owner's machines receive `environment` of the project that
+    /// has repo `owner/name` on its canvas (docs/code/ci-runners.md, "Secrets"), registered as
+    /// roll secrets registers anything that acts later: they may reveal it now, and the answer is
+    /// who to keep as its enabler (the person, never their token).
+    /// [`crate::Error::Forbidden`] when they may not.
+    async fn enable_for_runner(&self, repo: &str, environment: &str, asker: &SecretsAsker) -> crate::Result<String> {
+        let _ = (repo, environment, asker);
+        Err(crate::Error::Unprocessable("a runner receives secrets environments only with roll secrets on this server".into()))
+    }
+    /// Whether `enabler` (what [`SecretEnv::enable_for_runner`] answered) may still reveal
+    /// `environment` of repo `owner/name`'s project, as roll secrets answers a registration now:
+    /// asked at each start of a runner's attempt. [`Refused`] when they may not (the runner
+    /// receives nothing of it); any other error leaves the answer open.
+    async fn enabler_reveals(&self, repo: &str, environment: &str, enabler: &str) -> anyhow::Result<()> {
+        let _ = (repo, environment, enabler);
+        Err(Refused("roll secrets can't tell whether the runner's enabler still may".into()).into())
+    }
     /// `environment` of `project` (a [`Revealed`]'s) read again as `by` (its copier) may now, for
     /// `consumer` (`sandbox:<id>`), as code nobody vetted reads it: asked at each create and start
     /// of a sandbox, so a rotated value reaches it. A key that doesn't resolve for that reader (a

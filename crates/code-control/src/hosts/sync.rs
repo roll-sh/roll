@@ -157,6 +157,7 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
         let mut row = r.clone();
         row.default_branch = head.to_string();
         code.db.update_repo_settings(&row)?;
+        code.schedule_checkout(repo_id);
     }
     let r = code.repo_by_id(repo_id)?;
     let remote_head = refs.get(&code_store::full_ref(&r.default_branch)).map(|rf| rf.oid.to_hex());
