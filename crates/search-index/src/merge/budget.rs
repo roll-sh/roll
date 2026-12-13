@@ -259,7 +259,9 @@ impl MergeBudget {
     /// Takes every own thread the node has free and keeps them until the guard is dropped, as
     /// that many shards with a merge running would: no shard starts a merge meanwhile (each
     /// waits its turn, its merges queued), and the drop wakes them. For a test of what a shard
-    /// does while its merges are held up; nothing in the node calls it.
+    /// does while its merges are held up: only with the `test-hooks` feature, which no
+    /// production build has (it would stop every tenant's merges on the node).
+    #[cfg(feature = "test-hooks")]
     pub fn hold_own_threads(self: &Arc<Self>) -> OwnThreads {
         let mut t = self.tree.lock();
         let held = self.limits.own.saturating_sub(t.root.merging);
@@ -295,11 +297,13 @@ impl MergeBudget {
 }
 
 /// The node's free own threads, held ([`MergeBudget::hold_own_threads`]).
+#[cfg(feature = "test-hooks")]
 pub struct OwnThreads {
     budget: Arc<MergeBudget>,
     held: usize,
 }
 
+#[cfg(feature = "test-hooks")]
 impl Drop for OwnThreads {
     fn drop(&mut self) {
         self.budget.tree.lock().root.merging -= self.held;
