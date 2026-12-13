@@ -1,0 +1,8 @@
+# Deploy independently of the storage Worker. No bindings or secrets.
+name = "roll-clone-files"
+main = "src/clones.ts"
+compatibility_date = "2026-07-01"
+workers_dev = false
+routes = [
+  { pattern = "api.roll.sh/v1/code/clone-files/*", zone_name = "roll.sh" },
+]

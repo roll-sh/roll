@@ -703,7 +703,9 @@ const RETRIES: u32 = 3;
 
 impl Client<'_> {
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.api.http.request(method, format!("{}{path}", self.api.base));
+        self.authorize(self.api.http.request(method, format!("{}{path}", self.api.base)))
+    }
+    fn authorize(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(k) = &self.api.key {
             req = req.roll_auth(k);
         }

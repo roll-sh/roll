@@ -1749,3 +1749,49 @@ async fn github_people_routes_follow_the_auth_matrix() {
         assert_eq!(s, StatusCode::FOUND);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_files_recheck_access_before_serving_a_cached_range() {
+    let w = world().await;
+    let a = &w.a;
+    let repo = "/v1/code/repos/acme/pub";
+    let files: Value = (0..150).map(|i| (format!("f{i}"), json!({"content": i.to_string()}))).collect();
+    let (status, _) = a.req("POST", &format!("{repo}/land"), Some(json!({"message":"snapshot","files":files})), Some(ADMIN)).await;
+    assert_eq!(status, OK);
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let s = a.ok("GET", &format!("{repo}/clone-snapshot"), None).await;
+            if !s.is_null() { break s; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+
+    let read = |file: &str, range: &str, cached: bool, token: Option<&str>| {
+        let mut req = Request::get(snapshot[file]["url"].as_str().unwrap()).header("range", range);
+        if cached { req = req.header("if-none-match", format!("\"{}\"", snapshot[file]["sha256"].as_str().unwrap())); }
+        if let Some(t) = token { req = req.header("authorization", format!("Bearer {t}")); }
+        a.send(req.body(Body::empty()).unwrap())
+    };
+    for file in ["pack", "idx"] {
+        let r = read(file, "bytes=0-3", false, None).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers()["content-range"], format!("bytes 0-3/{}", snapshot[file]["bytes"]));
+        assert_eq!(r.headers()["x-roll-clone-public"], "1");
+        assert_eq!(r.headers()["cache-control"], "private, no-store");
+        let body = axum::body::to_bytes(r.into_body(), 4).await.unwrap();
+        assert_eq!(&body[..], if file == "pack" { b"PACK" } else { b"\xfftOc" });
+        assert_eq!(read(file, "bytes=0-3", true, None).await.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(read(file, "bytes=999999999-", false, None).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    assert_eq!(a.req("PATCH", repo, Some(json!({"visibility":"private"})), Some(ADMIN)).await.0, OK);
+    for file in ["pack", "idx"] {
+        for token in [None, Some(w.other.as_str())] {
+            assert_eq!(read(file, "bytes=0-3", true, token).await.status(), NOT_FOUND);
+        }
+        let r = read(file, "bytes=0-3", true, Some(&w.acme)).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(!r.headers().contains_key("x-roll-clone-public"));
+        assert_eq!(r.headers()["cache-control"], "private, no-store");
+        assert_eq!(read(file, "bytes=0-3", true, Some(&w.revoked)).await.status(), UNAUTHORIZED);
+    }
+}

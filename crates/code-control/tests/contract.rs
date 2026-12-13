@@ -692,6 +692,7 @@ async fn a_release_file_goes_up_in_parts() {
     // Not listed until it's whole.
     assert_eq!(a.req("GET", &format!("{p}/releases/tags/v1"), None, None).await.1["assets"], json!([]));
     let (s, done) = complete().await;
+    let big_id = done["id"].as_str().unwrap_or_default().to_string();
     assert_eq!(s, StatusCode::CREATED, "{done}");
     assert_eq!((done["size"].as_u64(), done["digest"].as_str()), (Some(10), Some("sha256:84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882")));
     assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1/big.bin"), None, None).await, (StatusCode::OK, b"0123456789".to_vec()));
@@ -710,6 +711,13 @@ async fn a_release_file_goes_up_in_parts() {
     }
     let done = a.req("POST", &format!("{p}/releases/{id}/assets/{later}/complete"), None, root).await.1;
     assert_eq!(done["digest"].as_str(), Some("sha256:36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c"), "{done}");
+    // In parts in another's place: the same swap when it's finished.
+    let up = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=big.bin&size=2&part_size=4&replaces={big_id}"), None, root).await.1;
+    let rid = up["id"].as_str().unwrap().to_string();
+    assert_eq!(a.send(Request::put(format!("{p}/releases/{id}/assets/{rid}/parts/0")).header("authorization", "Bearer root").body(Body::from(&b"zz"[..])).unwrap()).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1/big.bin"), None, None).await.1, b"0123456789".to_vec(), "the old one meanwhile");
+    assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/{rid}/complete"), None, root).await.0, StatusCode::CREATED);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1/big.bin"), None, None).await, (StatusCode::OK, b"zz".to_vec()));
     // Finishing waits while a part is still going up (a retry racing its first try): nothing of a
     // finished file is overwritten or deleted after it's ready.
     let held = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=held.bin&size=4&part_size=4"), None, root).await.1;
@@ -890,6 +898,19 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     };
     let res = upload("tool-linux.zip", b"zip bytes", root).await;
     assert_eq!(res.status(), StatusCode::CREATED);
+    // Sent again with its key (its answer lost): the file it stored, not a 409.
+    let keyed = |token: &'static str| {
+        a.send(Request::post(format!("{p}/releases/{id}/assets?name=keyed.bin&key=k-123")).header("authorization", format!("Bearer {token}")).body(Body::from(&b"keyed"[..])).unwrap())
+    };
+    let first = keyed("root").await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first: Value = serde_json::from_slice(&axum::body::to_bytes(first.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let again = keyed("root").await;
+    assert_eq!(again.status(), StatusCode::CREATED);
+    let again_v: Value = serde_json::from_slice(&axum::body::to_bytes(again.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(again_v["id"], first["id"]);
+    assert_eq!(upload("keyed.bin", b"other", root).await.status(), StatusCode::CONFLICT, "without the key it's another file of the name");
+    a.req("DELETE", &format!("{p}/releases/{id}/assets/{}", first["id"].as_str().unwrap()), None, root).await;
     let asset: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!((asset["name"].as_str(), asset["size"].as_u64(), asset["content_type"].as_str()), (Some("tool-linux.zip"), Some(9), Some("application/zip")), "{asset}");
     // A reader downloads it (anonymous, a public repo); each download counts.
@@ -946,10 +967,23 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     let (s, v) = rename("tool-linux-x64.zip", root).await;
     assert_eq!((s, v["name"].as_str(), v["size"].as_u64()), (StatusCode::OK, Some("tool-linux-x64.zip"), Some(3)), "{v}");
     assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1.0.0/tool-linux-x64.zip"), None, None).await, (StatusCode::OK, b"new".to_vec()));
-    upload("other.zip", b"o", root).await;
+    let res = upload("other.zip", b"o", root).await;
+    let again_other: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!(rename("other.zip", root).await.0, StatusCode::CONFLICT);
     assert_eq!(rename("CON", root).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(rename("x.zip", None).await.0, StatusCode::UNAUTHORIZED);
+    // Replaced (`replaces`): the new bytes go up while the old stay downloadable, then take their
+    // place in one write; the old file and its bytes go, and the name lists once.
+    let res = a
+        .send(Request::post(format!("{p}/releases/{id}/assets?name=other.zip&replaces={}", again_other["id"].as_str().unwrap())).header("authorization", "Bearer root").body(Body::from(&b"newer"[..])).unwrap())
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let fresh: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!((fresh["name"].as_str(), fresh["size"].as_u64()), (Some("other.zip"), Some(5)), "{fresh}");
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1.0.0/other.zip"), None, None).await, (StatusCode::OK, b"newer".to_vec()));
+    assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{}", again_other["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
+    let listed = a.req("GET", &format!("{p}/releases/tags/v1.0.0"), None, None).await.1;
+    assert_eq!(listed["assets"].as_array().unwrap().iter().filter(|f| f["name"] == "other.zip").count(), 1, "{listed}");
     // A draft's files are its writers': a reader gets a 404.
     let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
     let did = draft["id"].as_str().unwrap().to_string();

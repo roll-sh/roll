@@ -2176,10 +2176,21 @@ note"), as on previews' proxy: their script is told for how many days
 /__roll/session?why=` from their page is asked of previews again before a byte is read, read in
 chunks up to 2 MiB (a 413 past it) and handed on (`FeedbackNotes::keep_session`, with their
 `usr_…`, their visit and the page's `why`), answered `201 {"session": …}` or `{}`. Previews keeps
-it as its own proxy keeps one (its caps, days, masks and list); apps' proxy hands it no request
-lines. A link's visitor, a share link's guest, anyone on an open preview, and any other method get
+it as its own proxy keeps one (its caps, days, masks, list and waterfall). A link's visitor, a share link's guest, anyone on an open preview, and any other method get
 a 404, and their page is told 0 days
 (`api.rs::a_roll_persons_session_is_kept_through_previews_and_nobody_elses`).
+**A waterfall** for such a session, as on previews' proxy (docs/previews.md, "Named in each
+answer"): each answer the app gives that person on a `pv-` host (never roll's own: the gate's,
+`/__roll/…`, its pages) carries `Server-Timing: roll;desc="<id>"` after the app's own and
+`Timing-Allow-Origin` naming only that preview's own hosts after the app's, and its request line
+is kept in the node's memory (`feedback::RequestLog`: the method, the path as it came, no query,
+the status, the time to its answer's head and the id; never a header or a body; 200 a preview a
+node, the preview being its project's `pv-` environment, since the name alone repeats across
+projects; none read older than 2 minutes). Their session's upload hands their lines and the preview's
+others then to previews with it (`FeedbackNotes::keep_session`'s `RequestLines`), which masks and
+joins them by id as its own proxy's. Nobody else's answers carry either header, and nobody else's
+requests are kept
+(`api.rs::a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfall`).
 Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
 sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
 It's taken out of every request to a `pv-` environment before anything else, so the app never
