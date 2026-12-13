@@ -43,8 +43,8 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 /// The swap's contract between the supervisor and its children: the environment above, SIGHUP
-/// and SIGUSR2, the ready and serving files. A release's manifest names the one it was built with.
-pub const PROTOCOL: &str = "roll-swap-protocol-1";
+/// and SIGUSR2, the ready and serving files and the two database shares. A release's manifest names the one it was built with.
+pub const PROTOCOL: &str = "roll-swap-protocol-2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Component {
@@ -778,6 +778,7 @@ async fn spawn(ctx: &Ctx, slots: &mut [Slot], r: &Release, slot: usize, held: bo
             let home = ctx.home(slots[slot].name);
             tokio::fs::create_dir_all(&home).await?;
             let mut cmd = tokio::process::Command::new(&r.path);
+            cmd.env("ROLL_SWAP_DB_DIR", &swap);
             cmd.env("ROLL_HOME", &home).env("ROLL_CLUSTER_LISTEN", format!("0.0.0.0:{}", slots[slot].port));
             if ctx.args.node.as_deref().is_some_and(|n| !n.is_empty()) {
                 cmd.env("ROLL_NODE_ID", format!("{}-{name}", ctx.node));
@@ -854,7 +855,7 @@ impl Supervisor {
 
     /// Whether another child may start now: a free slot, and (rolld) no old child still handing
     /// over. At most two rolld processes on a node, so the system database's connection budget
-    /// (two per node, docs/cloud/README.md) holds through a rollback in the middle of a switch;
+    /// (one split per node, docs/cloud/README.md) holds through a rollback in the middle of a switch;
     /// the drain it waits for takes seconds. The dashboard's spares wait only for a slot.
     fn room(&self) -> bool {
         self.free_slot().is_some() && (self.component() != Component::Rolld || self.retiring == 0)

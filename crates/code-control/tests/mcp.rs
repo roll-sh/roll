@@ -981,6 +981,15 @@ async fn lockdown_withholds_outsiders_text() {
     let (s, v) = a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([{ "repo": "acme/pub", "level": "read" }])), root).await;
     assert!(s.is_success(), "{s} {v}");
     assert!(page(&open.tool("list_comments", json!({ "work": wi })).await).contains(&("on it".to_string(), true)));
+    // Generated release notes quote each landed pull request's title, a fork's too: withheld.
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", fork.id), None, root).await;
+    assert!(s.is_success(), "{v}");
+    let notes = json!({ "name": "generate_release_notes", "arguments": { "repo": "acme/pub", "tag": "v1" } });
+    let body = |v: &Value| v["result"]["structuredContent"]["body"].as_str().unwrap_or_default().to_string();
+    assert!(body(&open.rpc("tools/call", notes.clone()).await).contains("from a fork"));
+    let shut = locked.rpc("tools/call", notes).await;
+    assert_eq!(body(&shut), roll_auth::lockdown::WITHHELD, "{shut}");
+    assert!(!shut["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("from a fork"), "{shut}");
 }
 
 /// Every tool's argument errors: each required argument missing, ill-typed values, and

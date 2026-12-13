@@ -92,6 +92,10 @@ pub const RULES: &[Rule] = &[
     // and registries' webhooks that send no header; anything but a live hook is a 404, and each
     // deploy is in the service's activity with the caller's address (docs/apps/README.md).
     Rule { route: "/v1/apps/hooks", access: Access::Product("roll apps' deploy hooks: the secret in the URL") },
+    // A saved query's link (docs/apps/README.md, "Data tab"): the secret is the URL's last
+    // segment (`rlk_…`, a hash kept), made as admin, expiring and revocable; it runs that saved
+    // query as the read-only account and nothing else, each read audited.
+    Rule { route: "/v1/apps/query-links", access: Access::Product("roll apps' saved query links: the secret in the URL") },
     // A mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
     // Its token is signed for one person and project (HMAC, 90 days); a bad one says only that.
     // A person's own email from a project they're a member of (roll apps is otherwise the

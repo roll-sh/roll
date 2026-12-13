@@ -1881,7 +1881,15 @@ fn pass(r: Api) -> Outcome {
     if !r.ok() {
         return r.error();
     }
-    ok(if r.body.is_array() { json!({ "items": r.body }) } else { r.body })
+    let mut body = if r.body.is_array() { json!({ "items": r.body }) } else { r.body };
+    // A route that said its answer holds an outsider's words (generated release notes quoting a
+    // fork's title): lockdown withholds them like a fork's own record.
+    if r.outside
+        && let Some(o) = body.as_object_mut()
+    {
+        o.insert("outside".into(), Value::Bool(true));
+    }
+    ok(body)
 }
 
 async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outcome, Outcome> {
