@@ -179,7 +179,13 @@ export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string
 /** Two revisions compared: the changesets on head since base, and the files they change; null when
  *  either isn't a revision. */
 export async function readCompare(code: CodeApi, repo: string, base: string, head: string) {
-  return { cmp: await orNull(code.compare(repo, base, head)), now: nowSeconds() };
+  try {
+    return { cmp: await code.compare(repo, base, head), now: nowSeconds(), problem: null };
+  } catch (e) {
+    // A side that isn't a revision (404) or is an ambiguous prefix (400): said on the page.
+    if (isNotFound(e) || (e instanceof ApiError && e.status === 400)) return { cmp: null, now: nowSeconds(), problem: e instanceof Error ? e.message : null };
+    throw e;
+  }
 }
 
 export async function readChangeset(code: CodeApi, repo: string, id: string) {

@@ -10,8 +10,10 @@ roll:
 # The agent's container.
 agent:
   # An image whose entrypoint is roll, with roll on its PATH (the startup probe runs
-  # `roll secrets agent --health`). A pod may pick another with secrets.roll.sh/image.
-  image: ghcr.io/roll-sh/roll:latest
+  # `roll secrets agent --health`). Empty: ghcr.io/roll-sh/roll at the chart's appVersion (the
+  # release's `roll`, .github/workflows/release-images.yml). A pod may pick another with
+  # secrets.roll.sh/image.
+  image: ""
   # Its defaults; a pod overrides each with secrets.roll.sh/cpu-request and the like.
   resources:
     cpuRequest: 10m
