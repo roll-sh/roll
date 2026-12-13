@@ -9335,7 +9335,13 @@ impl HashJoinNode {
                 Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
                 p => p?,
             };
+            // (The stage built the table. An empty one that needs no NULL-extended outer row
+            // ends the join below, before its outer side is read: its parallel scan isn't
+            // started, and so not begun, as ExecHashJoin begins the probe side after the
+            // build: `exec/scan.rs`'s `Phase`.)
+            let ended = !self.merge && matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right) && self.inner_empty();
             if let Some(p) = p
+                && !ended
                 && let Some(l) = self.left.pipeline(vec![p], None, ctx)?
             {
                 self.level = l + 1;
