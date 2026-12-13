@@ -1,7 +1,7 @@
 import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { onDemand } from "@/components/on-demand";
-import { closeTeammate, PanelLinks, isExpandedPage, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
+import { closeTeammate, PanelLinks, useDocked, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
 import { useTeamFollow } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
@@ -63,7 +63,7 @@ function Follow({ handle }: { handle: string | null }) {
 function Frame() {
   const panel = useTeammatePanel();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const docked = panel.open && !!panel.view && !isExpandedPage(pathname);
+  const docked = useDocked(pathname);
   // Mounted while open and while it leaves; `shown` drives the slide (set a frame after mounting, so it slides in).
   const [mounted, setMounted] = useState(docked);
   const [shown, setShown] = useState(docked);

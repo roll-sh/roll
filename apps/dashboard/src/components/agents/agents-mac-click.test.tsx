@@ -40,7 +40,7 @@ const entities = [
 describe("a macOS click", () => {
   it("picks a row in ⌘K with the search field losing focus to nothing", async () => {
     const h = agentsHarness({ entities, follow: ["thr_1", "thr_2"] });
-    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="popup" />, h);
+    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />, h);
     await userEvent.keyboard("{Meta>}k{/Meta}");
     const palette = await screen.findByRole("dialog", { name: "Command palette" });
     await userEvent.type(within(palette).getByRole("combobox"), "upgr");

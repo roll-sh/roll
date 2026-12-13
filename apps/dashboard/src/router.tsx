@@ -3,6 +3,7 @@ import { getGlobalStartContext } from "@tanstack/react-start";
 import { RouteError } from "./components/error-page";
 import { NotFound } from "./components/not-found";
 import { markBooted } from "./lib/boot-guard";
+import { browserHistory } from "./lib/browser-history";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
 import { routeTree } from "./routeTree.gen";
@@ -18,6 +19,7 @@ function requestNonce(): string | undefined {
 
 export function getRouter() {
   const router = createRouter({
+    history: browserHistory,
     routeTree,
     parseSearch,
     stringifySearch,

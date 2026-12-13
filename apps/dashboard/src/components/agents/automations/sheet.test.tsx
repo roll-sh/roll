@@ -14,7 +14,7 @@ const other = thread({ id: "thr_2", title: "Upgrade to Next 16.4" });
 function setup() {
   const api = fakeApi([automation(), automation({ id: "aut_2", name: "Fix a broken main", trigger: { type: "code", events: ["work"], repos: ["acme/roll"] } })], [automationRun()]);
   const h = agentsHarness({ entities: [mirrored("project", project(), 1), mirrored("thread", thread(), 2), mirrored("thread", other, 3)], follow: ["thr_1"] });
-  renderAgents(<AgentsSurface client={h.client} services={fakeServices({ automations: api })} demo={false} chrome="popup" />, h);
+  renderAgents(<AgentsSurface client={h.client} services={fakeServices({ automations: api })} demo={false} chrome="dashboard" />, h);
   return { h, api };
 }
 

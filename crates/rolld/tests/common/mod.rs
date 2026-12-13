@@ -48,6 +48,9 @@ pub fn on_any_port(cmd: &mut Command, listeners: &[&str], dir: &Path) -> Started
     }
     // No metadata probe container a start (apps' own Docker tests cover it).
     cmd.env("ROLL_APPS_METADATA_CHECK", "0");
+    // A test often kills rolld before the three throwaway computes finish.
+    // pg-control's decoy suite exercises eager learning.
+    cmd.env("ROLL_PG_LEARN_AT_START", "0");
     // The subnets roll apps' networks take, as the caller's environment set them: tests clear
     // rolld's environment, and the default (10.252.0.0/16) collides with a dev rolld's networks.
     if let Ok(nets) = std::env::var("ROLL_APPS_NETWORKS") {

@@ -43,7 +43,7 @@ const S = {
 export const LINEAR_SETTINGS: readonly Setting[] = Object.values(S);
 
 /** Where Linear's OAuth sends the browser back to: this page, with these settings open. */
-const returnTo = () => `${window.location.pathname}${window.location.search}#agents/settings/owner`;
+const returnTo = () => `/dashboard/agents/settings/owner${window.location.search}`;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -71,16 +71,11 @@ export function LinearSettingsSection() {
 
   // Back from Linear's OAuth: say how it went once, and take it off the URL.
   useEffect(() => {
-    const read = () => {
-      const { result, clean } = linearReturn(window.location.href);
-      if (!result) return;
-      setNotice(result);
-      window.history.replaceState(window.history.state, "", clean);
-      load();
-    };
-    read();
-    window.addEventListener("hashchange", read);
-    return () => window.removeEventListener("hashchange", read);
+    const { result, clean } = linearReturn(window.location.href);
+    if (!result) return;
+    setNotice(result);
+    window.history.replaceState(window.history.state, "", clean);
+    load();
   }, [load]);
 
   /** Run a change; one that answers the status shows it. */
