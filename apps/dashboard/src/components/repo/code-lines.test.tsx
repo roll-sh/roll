@@ -127,4 +127,17 @@ describe("CodeLines: selecting lines", () => {
     expect(window.location.hash).toBe("");
     expect(screen.queryByRole("toolbar", { name: "Selected lines" })).toBeNull();
   });
+
+  it("goes to the line or range asked for with l, and the keyboard goes on from there", async () => {
+    const u = userEvent.setup();
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} />);
+    await u.keyboard("l");
+    const box = screen.getByRole("textbox", { name: "Line, 1 to 6" });
+    expect(box).toHaveFocus();
+    await u.type(box, "5-3{Enter}");
+    expect(window.location.hash).toBe("#L3-L5");
+    expect(screen.queryByRole("dialog", { name: "Go to line" })).toBeNull();
+    expect(lineCell(3).querySelector("td[data-n] a")).toHaveFocus();
+    expect([2, 3, 4, 5, 6].map((n) => lineCell(n).hasAttribute("data-selected"))).toEqual([false, true, true, true, false]);
+  });
 });

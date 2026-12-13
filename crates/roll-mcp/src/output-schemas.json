@@ -116,6 +116,33 @@
      "null"
     ]
    },
+   "reseal": {
+    "properties": {
+     "finished_at": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "key": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "resealed": {},
+     "unopened": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
    "tokens": {
     "items": {
      "properties": {
