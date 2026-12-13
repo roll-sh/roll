@@ -93,7 +93,8 @@ impl Access {
     /// Tests: every node's heartbeat as if it stopped a window ago.
     #[doc(hidden)]
     pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
-        Ok(self.store.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "access:reseal"))?)
+        let now = self.store.db.now_ms()?;
+        Ok(self.store.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "access:reseal", now))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
