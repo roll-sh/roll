@@ -1280,13 +1280,15 @@ fn implied_conjuncts(s: &ScanPlan) -> Option<Vec<bool>> {
     Some(conjuncts(f).iter().map(|c| quals.iter().any(|q| q.orig.same_as(c) && exact(q))).collect())
 }
 
-/// (Checked builds: a scan that returned rows began first, `Phase`; a path that reached its
-/// rows some other way than its ranges' bounds would have counted and locked nothing.)
+/// (Checked builds: a scan that read, returned rows or not, began first, `Phase`; a path that
+/// reached its rows some other way than its ranges' bounds would have counted and locked
+/// nothing.)
 #[cfg(debug_assertions)]
 impl Drop for ScanNode {
     fn drop(&mut self) {
-        if self.emitted > 0 && matches!(self.phase, Phase::Bound { .. }) && !std::thread::panicking() {
-            panic!("a scan of table {} returned rows without beginning", self.plan.table.oid);
+        let read = self.emitted > 0 || self.cur_range > 0 || self.iter.is_some();
+        if read && matches!(self.phase, Phase::Bound { .. }) && !std::thread::panicking() {
+            panic!("a scan of table {} read rows without beginning", self.plan.table.oid);
         }
     }
 }
@@ -1317,11 +1319,13 @@ enum Phase {
 
 /// What beginning a range scan does besides its ranges (`begin_scan`): `only`, WHERE CURRENT
 /// OF's one key (neither counted nor locked); `prune`, a clustered table's pages pruned as a
-/// sequential scan's are.
+/// sequential scan's are; `ios`, an index-only btree scan under EXPLAIN ANALYZE's entries over
+/// its whole ranges (`ScanNode::ios_entries`, `sizing::index_scanned`, which marks them).
 #[derive(Clone, Copy)]
 struct Begin {
     only: bool,
     prune: bool,
+    ios: bool,
 }
 
 /// Proof that a scan has begun (`ScanNode::begin`): its ranges' bounds are read with it only.
@@ -1444,9 +1448,10 @@ fn bind_scan(
     }
     // A btree index scan marks the dead entries it passes (kill_prior_tuple): as it passes
     // them, or (an index-only scan under EXPLAIN ANALYZE, which counts the heap fetches of
-    // the entries it passes) the whole of its ranges now.
+    // the entries it passes) the whole of its ranges as it begins (`Begin::ios`).
     let ios = matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented();
-    let mut ios_entries = None;
+    let ios_entries = None;
+    let mut ios_begin = false;
     let mut kills = None;
     if let (Some((ix, _)), false) = (&s.index, only)
         && ix.method == "btree"
@@ -1454,8 +1459,7 @@ fn bind_scan(
     {
         let prefix = index_prefix(s.table.oid, ix.id);
         if ios {
-            ios_entries = super::sizing::index_scanned(s.table.oid, ix.oid, &prefix, &ranges, true, ctx)
-                .map(IosEntries::new);
+            ios_begin = true;
         } else {
             kills = super::sizing::Kills::again(last_kills, s.table.oid, ix.oid, &prefix, &ranges, rev, ctx);
         }
@@ -1477,7 +1481,7 @@ fn bind_scan(
             None => StatTarget::Seq(s.table.oid),
         }
     };
-    Ok(Bound { ranges, kills, ios_entries, skip, stat, begin: Begin { only, prune: false } })
+    Ok(Bound { ranges, kills, ios_entries, skip, stat, begin: Begin { only, prune: false, ios: ios_begin } })
 }
 
 /// An index or bitmap heap scan fetched row `key` (stored as `bytes`): PredicateLockTID on
@@ -3784,6 +3788,12 @@ impl ScanNode {
                 self.phase = Phase::Bound { ranges, begin };
                 return Err(e);
             }
+            if begin.ios
+                && let Some((ix, _)) = &self.plan.index
+            {
+                let prefix = index_prefix(self.plan.table.oid, ix.id);
+                self.ios_entries = super::sizing::index_scanned(self.plan.table.oid, ix.oid, &prefix, &ranges, true, ctx).map(IosEntries::new);
+            }
             self.phase = Phase::Begun(ranges);
         }
         Ok(Begun(()))
@@ -3871,6 +3881,7 @@ impl ScanNode {
 
     /// Reads entries `[start, end)` next, in the scan's direction.
     fn seek(&mut self, start: &[u8], end: &[u8], ctx: &ExecCtx) {
+        debug_assert!(matches!(self.phase, Phase::Begun(_)), "a scan read before it began");
         let txn = ctx.txn.borrow();
         let snap = ctx.snapshot();
         // (The last range's iterator read on over this one, when it can be: its sources keep
@@ -5522,6 +5533,7 @@ impl ScanNode {
             }
             _ => it,
         };
+        debug_assert!(matches!(self.phase, Phase::Begun(_)), "a scan read before it began");
         self.iter = Some(StoreIter::Fwd(Box::new(it)));
         self.cur_range = 1;
         HEAP_ORDER_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
