@@ -11,7 +11,84 @@ read and clean status brought the cold median to **286 ms**. There is a tradeoff
 full search took **3.18 s** cold, against **86 ms** on the hardlink clone. Start fetching
 adjacent source chunks as soon as the agent starts scanning.
 
-This is a design and a Linux experiment. No fleet timing or production implementation yet.
+The mount timings below are a Linux experiment. The [roll publisher](#phase-one-in-roll)
+can now run in shadow mode. No sandbox uses its output yet.
+
+## Phase one in roll
+
+Set `ROLL_CODE_CHECKOUT_ROOTS=true` or `--code-checkout-roots` on rolld to enable
+the publisher. It needs Git and the deployment key. The default is off. There is
+no download endpoint, machine grant or mount. The only domain prepared today is
+the repo owner's own sandbox, with just the default branch and its reachable
+history. A personal sandbox reading an org repo will need its own preparation.
+
+An in-process wake after a ref commit starts work on its owner. After a 50 ms
+debounce one worker per node reads the latest unread land record for the repo
+and reconciles the actual default ref. Acquisition resumes this work. A standalone
+daemon also reconciles existing refs when enabled. No idle database polling.
+The store transaction publishes a signed pointer and advances the repo's log
+cursor together. It checks the lease epoch, build attempt, ref version, changeset
+and update time. The owner checks the live lease on both sides of that write.
+Default branch and visibility live in the separate control database. The worker
+rechecks them before publication and the reader checks them again on open and
+on reads. Losing a race leaves unreferenced immutable objects. These can be
+collected by tracing live roots. Phase one has no periodic garbage collector.
+
+Each object under `code/<repo>/checkout/<sandbox-owner>/<repo-owner>/<access-epoch>/v1/`
+has a SHA-256 name over its zstd bytes. The pointer authenticates the domain
+and root digest with HMAC-SHA256. The root binds the changeset, Git commit and
+tree, symbolic HEAD, paged index seed and ordered pack/index pairs. Format 1
+uses raw blobs, canonical Git modes, inert symlink targets and empty gitlink
+directories. There are no checkout filters or submodule fetches. Each directory
+uses at most eight radix levels above 48-entry leaves. Equal Git trees skip
+the whole subtree, even on a rewind. Changed directories reuse unchanged pages
+and extents. A small file shares at most 64 KiB with neighbours in the same
+directory. Changing or deleting one member repacks its group. Large files use
+1 MiB blocks. The reader retries a bad block once and fails closed.
+
+A verified [indexed clone](architecture.md#indexed-checkouts) can seed the
+domain when its tip is on the default first-parent chain. The builder copies
+the exact pair once so clone cache eviction cannot break the root. Otherwise
+it packs the default history. Each gap uses a self-contained pack with a Git
+index. Rewrites discard ineligible history. Background compaction starts at
+32 pairs, with a hard limit of 64. The reader serves verified ranges of up to 8 MiB from those Git files and can write a fresh tree or a
+private Git directory. Git builds the index from the paged names, modes and
+ids and checks its tree id. Prepared roots never lease a CI worktree.
+
+The shadow sample compares the materialized files, permissions and link
+targets with `Store::materialize`, checks the index against Git and runs a
+connectivity check before publication. It samples 1 in 64 commit ids and
+small initial builds. Build logs and rolld metrics report lag, elapsed time,
+compressed bytes submitted, lease losses, coverage and fallback. Average
+`CheckoutCovered` and `CheckoutFallback` over build attempts. They measure
+whether a complete root could be published. Sandbox requests are outside these measurements.
+Ineligible trees, missing objects and build failures leave ordinary clones
+available.
+
+### Local publisher measurements
+
+A development build on an Apple M5 Pro, Git 2.54, SQLite and local object
+storage, with other builds running. The main-only history at `b09d7a7f4` had
+2,522 commits, 67,901 Git objects and 9,277 files (256,184,925 logical bytes).
+Import took 223.75 s and is outside the timings below. The fresh build started
+without an indexed clone. Five successive landings wrote ten deterministic
+8 KiB files each in separate directories. The table gives the single fresh
+run and medians over all five landings.
+
+| Build | Worker time | Lag from ref update | Compressed bytes | Open and resolve HEAD | Through root listing |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh, including Git history | 127.631 s | 127.692 s | 158,783,690 | 0.300 ms | 1.424 ms |
+| Ten files | 134 ms | 191 ms | 110,407 | 0.268 ms | 0.626 ms |
+
+Four incremental builds took 133–139 ms. The fifth ran the full shadow check
+and took 22.034 s. Reader times include local authorization and verification
+with a warm filesystem cache. They exclude installation and any network.
+The final Git directory passed `git fsck --full`.
+
+To repeat, set `ROLL_CLONE_SOURCE` to an absolute path to a main-only local
+clone and run `ROLL_CHECKOUT_BENCH=1 cargo test -p code-control --test git
+clone_benchmark -- --ignored --nocapture`. This test tool prints each build
+and read timing, looks up a file, reads a range and checks Git's object graph.
 
 ## When a checkout is ready
 

@@ -758,6 +758,8 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `list_refs` | same JSON as `GET /refs`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_releases` | same JSON as `GET /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `create_release` | as `POST /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `update_release` | as `PATCH /releases/{id}` (a draft published); auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `generate_release_notes` | as `POST /releases/notes`; auth; outside when a fork's title is quoted | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route`, `mcp.rs::every_tool_says_whether_it_holds_an_outsiders_words` |
 | `create_repo` | a new repo, equal to `GET` of it; another owner's or a token-less call is refused as the route refuses it | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `request_ai_review` | queued job (mode, full) visible in `GET /ai-jobs`; bad mode, malformed/unknown change; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::tool_argument_errors`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_ai_reviews` | the route's jobs (by id); auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
@@ -1473,6 +1475,10 @@ code, and a plain git remote through `code_forge::git`.
 
 | Behaviour | Tests |
 | --- | --- |
+| Prepared default heads, verified ranges and materialization, incremental size, Git indexes, forced rewinds, default-branch changes and corruption | `code-control/tests/checkout.rs::prepared_checkout_is_incremental_and_rewinds_without_unreachable_history` |
+| Prepared roots reject duplicate paths, traversal and Git administrative aliases | `code-control/tests/checkout.rs::hostile_git_trees_cannot_publish_checkout_roots` |
+| A stale lease or ref version cannot publish staged checkout objects | `code-store/tests/checkout.rs::checkout_publication_fences_the_lease_and_ref_in_one_write` |
+| Prepared checkout reader and real-history measurements (opt in with `ROLL_CHECKOUT_BENCH`) | `code-control/tests/git.rs::clone_benchmark` |
 | `checkout_delta` equals a fresh `materialize` both ways across adds, deletes, emptied directories, file↔directory, exec bit, symlink retargets and symlink↔file; same changeset is a no-op | `code-store/tests/checkout.rs::delta_matches_a_fresh_materialize` |
 | a tampered tree (a directory swapped for a symlink, a missing file) fails instead of writing outside; a hostile target tree (duplicate names) never escapes | `checkout.rs::a_tampered_tree_fails_instead_of_writing_outside`, `checkout.rs::a_hostile_target_tree_never_escapes` |
 | leases (concurrent jobs get different trees), reuse and delta moves, no-op at the same changeset, fresh checkout after a failed move, throwaway checkout when all trees are busy (removed after), trees removed with the repo | `code-control/tests/checkout.rs::trees_are_leased_moved_and_replaced` |
@@ -1488,7 +1494,7 @@ code, and a plain git remote through `code_forge::git`.
 | protocol v0 clone and push | `git_cli.rs::protocol_v0_clone_and_push` |
 | v2: capability advertisement, `ls-refs` (`ref-prefix`, `symrefs`, `peel`, `unborn`), fetch acknowledgments | `code-git/tests/http.rs::advertisements`, `http.rs::ls_refs_arguments`, `http.rs::gzip_bodies_and_protocol_errors` |
 | two clones blocked in synchronous planning stream progress while health checks succeed and an excess fetch gets a retryable 503 | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
-| a full clone reuses the verified shared pack byte for byte, bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
+| a full clone reuses the verified shared pack byte for byte, bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck, prepared checkout recovery with the indexed default pack and a gap to HEAD | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
 | shallow (depth, deepen, unshallow) and partial clones (`blob:none`, `tree:0`), through the generic walk and through changesets | `git_cli.rs::shallow_and_partial_clones`, `git_more.rs::shallow_partial_and_incremental_fetches` |
 | gzip request bodies, gzip bombs, request size limits | `http.rs::gzip_bodies_and_protocol_errors`, `http.rs::request_limits` |
 | ERR packets: deepen-since, unsupported filter, bad oid, unknown argument, unknown command, garbage | `http.rs::gzip_bodies_and_protocol_errors` |
@@ -1535,7 +1541,7 @@ database, or on DynamoDB Local with `ROLL_CODE_TEST_CLUSTER_BACKEND=dynamodb`: `
 | an event stream ends as soon as its repo starts moving, without holding the move up | `cluster.rs::an_event_stream_ends_when_its_repo_moves` |
 | an owner's agents run on the holder of `agents:<owner id>`: a machine's link through another node lands there, commands and event streams through a third node reach it; when the lease moves the link closes with 1012 and reconnects to the new holder, resuming from the mirror | `cluster.rs::an_owners_agents_follow_their_lease`, `code-control/src/cluster.rs::repo_scoped_paths_are_classified` |
 | health: 200 with the node's id while it holds its leases, 503 while it can't reach the database, 200 again after | `cluster.rs::health_follows_each_node` |
-| a landing on one node reaches a webhook within well under the 5 s poll when the forwarder runs on another node (Postgres `NOTIFY` in the landing's transaction; in-process on SQLite) | `cluster.rs::landings_on_one_node_wake_the_forwarder_on_another`, `code-sql/tests/backends.rs::listen_wakes_on_notify`, `code-sql/tests/backends.rs::listen_wakes_on_notify_after_commit_in_one_process` |
+| a landing on one node reaches a webhook before the safety poll when the forwarder runs on another node (Postgres `NOTIFY` in the landing's transaction; in-process on SQLite) | `cluster.rs::landings_on_one_node_wake_the_forwarder_on_another`, `code-sql/tests/backends.rs::listen_wakes_on_notify`, `code-sql/tests/backends.rs::listen_wakes_on_notify_after_commit_in_one_process` |
 | losing a repo drops its code index; deleting one (through a non-owner) removes the owner's index and deletes its lease row, which nobody takes back; a 404 takes no lease | `cluster.rs::moving_or_deleting_a_repo_leaves_no_index_or_lease_behind` |
 | an idle repo (no request, stream or work for `repo_idle_release`, no work waiting) is given up and its row deleted; an open stream or waiting work keeps it; the next request takes it again | `cluster.rs::idle_repos_are_released_and_taken_again_on_demand`, `roll-cluster/tests/core.rs::idle_keys_are_released_and_reacquired_on_demand`, `roll-cluster/tests/core.rs::a_retired_key_loses_its_lease_row_and_comes_back_only_on_demand` |
 | indexes left on disk: a single node removes those of deleted repos at startup, a cluster node all of them | `cluster.rs::leftover_indexes_are_removed_at_startup` |
@@ -1991,6 +1997,7 @@ Every code-control test runs on SQLite, and on Postgres with `ROLL_CODE_TEST_DAT
 | tokens made at once on both nodes all work on both; a revoked one stops working on the other node at once | `concurrency.rs::tokens_work_and_revoke_across_nodes` |
 | MCP sessions in control.db: one started through a node works through another and after a restart, ends everywhere when ended on one, lapses when idle; `last_seen` written only when a few seconds old | `mcp.rs::sessions_work_through_any_node` |
 | text with a NUL character is a 400 on Postgres (which can't store it), leaving nothing half-written; SQLite keeps it | `api.rs::nul_in_text_is_a_400_on_postgres` |
+| a queued wake is delivered only after commit, even if the worker is still processing the previous batch | `code-sql/tests/backends.rs::workers_see_only_committed_work_even_during_a_pass` |
 | one SQL dialect on both backends: types, byte-order text, upserts, serializable re-run writes, rollbacks, migrations, columns named like types | `code-sql/tests/backends.rs::writes_are_serializable_and_retried`, `code-sql/tests/backends.rs::failures_roll_back_and_are_never_reported_as_success`, `code-sql/tests/backends.rs::schema_migrations_and_columns`, `code-sql/tests/backends.rs::columns_named_like_types` |
 
 ## Access and MCP (`roll-access`, `roll-mcp`, rolld's `auth.rs`; docs/permissions.md, docs/mcp.md)
