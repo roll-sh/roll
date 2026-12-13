@@ -19,16 +19,55 @@ const rp = (repo: string) => {
 /** Each part of a tag encoded (it may hold `/`). */
 const tagPath = (tag: string) => tag.split("/").map(enc).join("/");
 
+/** A release file's part, at most (the server's `MAX_PART`): under Cloudflare's 100 MB request limit. */
+export const PART_SIZE = 64 * 1024 * 1024;
+
+/** roll couldn't be reached (the request never got an answer): a part is sent again. */
+class Unreachable extends Error {
+  constructor() {
+    super("The upload failed: roll couldn't be reached");
+  }
+}
+
 export type ReleasesApi = ReturnType<typeof createReleasesApi>;
 
 export function createReleasesApi(base: string, token?: string | (() => string | undefined), onUnauthorized?: () => void) {
   const { call, auth } = codeCall(base, token, undefined, onUnauthorized);
+  /** `body` sent to `path` by XHR (fetch can't report an upload's progress), its answer's JSON. */
+  const send = (path: string, method: "POST" | "PUT", body: Blob, type: string, onProgress: (loaded: number) => void, signal?: AbortSignal) =>
+    new Promise<unknown>((resolve, reject) => {
+      const cancelled = () => new DOMException("The upload was cancelled", "AbortError");
+      if (signal?.aborted) return reject(cancelled());
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, `${base}${apiPath(path)}`);
+      const init = withSession({ method, headers: { ...auth(), "content-type": type } });
+      xhr.withCredentials = init.credentials === "include";
+      for (const [k, v] of Object.entries((init.headers ?? {}) as Record<string, string>)) xhr.setRequestHeader(k, v);
+      xhr.upload.onprogress = (e) => onProgress(e.loaded);
+      xhr.onload = () => {
+        let data: unknown = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
+        if (xhr.status === 401) onUnauthorized?.();
+        reject(new ApiError((data as { error?: string } | null)?.error ?? `${xhr.status} ${xhr.statusText}`, xhr.status, data));
+      };
+      xhr.onerror = () => reject(new Unreachable());
+      xhr.onabort = () => reject(cancelled());
+      signal?.addEventListener("abort", () => xhr.abort(), { once: true });
+      xhr.send(body);
+    });
   return {
     list: (repo: string, q: { before?: string; limit?: number } = {}) => {
       const s = new URLSearchParams(Object.entries(q).flatMap(([k, v]) => (v === undefined ? [] : [[k, String(v)]]))).toString();
       return call<Release[]>("GET", `${rp(repo)}${s ? `?${s}` : ""}`);
     },
     latest: (repo: string) => call<Release>("GET", `${rp(repo)}/latest`),
+    /** Notes as GitHub generates them: what landed since the previous release (nothing stored). */
+    notes: (repo: string, q: { tag: string; target?: string; previous?: string }) => call<{ name: string; body: string }>("POST", `${rp(repo)}/notes`, q),
     byTag: (repo: string, tag: string) => call<Release>("GET", `${rp(repo)}/tags/${tagPath(tag)}`),
     create: (repo: string, r: NewRelease) => call<Release>("POST", rp(repo), r),
     update: (repo: string, id: string, patch: Partial<Pick<Release, "name" | "body" | "draft" | "prerelease">>) => call<Release>("PATCH", `${rp(repo)}/${enc(id)}`, patch),
@@ -37,36 +76,44 @@ export function createReleasesApi(base: string, token?: string | (() => string |
      *  link, or `DownloadLink` for a private repo read by token. */
     fileUrl: (repo: string, tag: string, name: string) => `${base}${apiPath(`${rp(repo)}/download/${tagPath(tag)}/${enc(name)}`)}`,
     /**
-     * A file for the release: its bytes as the body (never JSON), streamed by the browser. XHR, not
-     * fetch, which can't report an upload's progress. `signal` stops it (an `AbortError`); the
-     * server drops what it had.
+     * A file for the release. Up to `partSize` (64 MiB) its bytes are one request's body; past it they
+     * go in parts, each its own request under the 100 MB a proxy in front lets through (Cloudflare on
+     * api.roll.sh), each sent again twice if roll couldn't be reached, then finished. Progress is
+     * the whole file's. `signal` stops it (an `AbortError`); a file stopped or failed in parts is
+     * deleted, so its name is free again.
      */
-    uploadAsset: (repo: string, id: string, file: File, { onProgress, signal }: { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal } = {}) =>
-      new Promise<ReleaseAsset>((resolve, reject) => {
-        const cancelled = () => new DOMException("The upload was cancelled", "AbortError");
-        if (signal?.aborted) return reject(cancelled());
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", `${base}${apiPath(`${rp(repo)}/${enc(id)}/assets?name=${enc(file.name)}`)}`);
-        const init = withSession({ method: "POST", headers: { ...auth(), "content-type": file.type || "application/octet-stream" } });
-        xhr.withCredentials = init.credentials === "include";
-        for (const [k, v] of Object.entries((init.headers ?? {}) as Record<string, string>)) xhr.setRequestHeader(k, v);
-        xhr.upload.onprogress = (e) => onProgress?.(e.loaded, e.lengthComputable ? e.total : file.size);
-        xhr.onload = () => {
-          let data: unknown = null;
-          try {
-            data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
-          } catch {
-            data = null;
+    uploadAsset: async (
+      repo: string,
+      id: string,
+      file: File,
+      { onProgress, signal, partSize = PART_SIZE }: { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal; partSize?: number } = {},
+    ): Promise<ReleaseAsset> => {
+      const type = file.type || "application/octet-stream";
+      const assets = `${rp(repo)}/${enc(id)}/assets`;
+      if (file.size <= partSize) return (await send(`${assets}?name=${enc(file.name)}`, "POST", file, type, (loaded) => onProgress?.(loaded, file.size), signal)) as ReleaseAsset;
+      const begun = await call<{ id: string; part_size: number; parts: number }>(
+        "POST",
+        `${assets}/uploads?name=${enc(file.name)}&size=${file.size}&part_size=${partSize}&content_type=${enc(type)}`,
+      );
+      try {
+        for (let n = 0; n < begun.parts; n++) {
+          const from = n * begun.part_size;
+          const part = file.slice(from, Math.min(file.size, from + begun.part_size));
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await send(`${assets}/${enc(begun.id)}/parts/${n}`, "PUT", part, "application/octet-stream", (loaded) => onProgress?.(from + loaded, file.size), signal);
+              break;
+            } catch (e) {
+              if (!(e instanceof Unreachable) || attempt >= 2) throw e;
+            }
           }
-          if (xhr.status >= 200 && xhr.status < 300) return resolve(data as ReleaseAsset);
-          if (xhr.status === 401) onUnauthorized?.();
-          reject(new ApiError((data as { error?: string } | null)?.error ?? `${xhr.status} ${xhr.statusText}`, xhr.status, data));
-        };
-        xhr.onerror = () => reject(new Error("The upload failed: roll couldn't be reached"));
-        xhr.onabort = () => reject(cancelled());
-        signal?.addEventListener("abort", () => xhr.abort(), { once: true });
-        xhr.send(file);
-      }),
+        }
+        return await call<ReleaseAsset>("POST", `${assets}/${enc(begun.id)}/complete`);
+      } catch (e) {
+        void call("DELETE", `${assets}/${enc(begun.id)}`).catch(() => {});
+        throw e;
+      }
+    },
     removeAsset: (repo: string, id: string, asset: string) => call<null>("DELETE", `${rp(repo)}/${enc(id)}/assets/${enc(asset)}`),
   };
 }

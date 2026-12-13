@@ -214,6 +214,15 @@ pub struct Facts {
     pub paths: Vec<String>,
     /// Whether every changed file is comment-only; `None` until known.
     pub comment_only: Option<bool>,
+    /// The paths aren't known ([`super::MergeBase::TooFar`]): no auto-approval applies, and rules
+    /// that read paths block the change ([`super::PATHS_UNKNOWN`]) rather than decide on a part.
+    pub unknown: bool,
+}
+
+impl Facts {
+    pub fn unknown() -> Facts {
+        Facts { paths: Vec::new(), comment_only: Some(false), unknown: true }
+    }
 }
 
 /// A review as the rules see it.
@@ -350,7 +359,7 @@ pub fn evaluate(i: &Input) -> Status {
         g.satisfied = owner_ok.iter().any(|a| g.owners.iter().any(|o| owner_matches(o, &a.reviewer)));
     }
 
-    let auto = rules.auto_approve.iter().find(|a| {
+    let auto = rules.auto_approve.iter().filter(|_| !i.facts.unknown).find(|a| {
         let paths_ok = a.paths.is_empty() || {
             let pats: Vec<Pattern> = a.paths.iter().filter_map(|p| Pattern::new(p)).collect();
             i.facts.paths.iter().all(|p| super::pattern::any_match(&pats, p))
@@ -361,6 +370,11 @@ pub fn evaluate(i: &Input) -> Status {
 
     let counted = approvals.iter().filter(|a| a.counted).count() as u32;
     let mut blockers = Vec::new();
+    // Code owners and auto-approval decide by the paths: unknown ones decide nothing, and the
+    // author is told how to make them known.
+    if i.facts.unknown && ((rules.require_codeowners && !i.codeowners.rules.is_empty()) || !rules.auto_approve.is_empty()) {
+        blockers.push(Blocker::new("paths_unknown", super::PATHS_UNKNOWN));
+    }
     if auto.is_none() {
         if counted < rules.required_approvals {
             blockers.push(Blocker::new(
@@ -397,7 +411,7 @@ pub fn evaluate(i: &Input) -> Status {
         "changes_requested"
     } else if auto.is_some() {
         "auto_approved"
-    } else if blockers.iter().any(|b| b.kind == "needs_approval" || b.kind == "needs_codeowner") {
+    } else if blockers.iter().any(|b| b.kind == "needs_approval" || b.kind == "needs_codeowner" || b.kind == "paths_unknown") {
         "pending"
     } else if counted > 0 || (rules.require_codeowners && groups.iter().any(|g| g.satisfied)) {
         "approved"
@@ -450,7 +464,7 @@ mod tests {
     }
 
     fn eval(rules: &Rules, owners: &Codeowners, paths: &[&str], reviews: &[Rec]) -> Status {
-        let facts = Facts { paths: paths.iter().map(|s| s.to_string()).collect(), comment_only: Some(false) };
+        let facts = Facts { paths: paths.iter().map(|s| s.to_string()).collect(), comment_only: Some(false), unknown: false };
         evaluate(&Input { rules, codeowners: owners, facts: &facts, author: "carol", revision: 2, reviews, unresolved_threads: 0, pending: &[] })
     }
 
@@ -508,10 +522,10 @@ mod tests {
         assert_eq!(s.auto_approved.unwrap()["rule"], "paths: docs/**, **/*.md");
         assert_eq!(kinds(&eval(&rules, &owners, &["docs/a.md", "src/a.rs"], &[])), vec!["needs_approval", "needs_codeowner"]);
         let comments = Rules { auto_approve: vec![AutoApprove { paths: vec![], comment_only: true }], ..rules.clone() };
-        let facts = Facts { paths: vec!["a.rs".into()], comment_only: Some(true) };
+        let facts = Facts { paths: vec!["a.rs".into()], comment_only: Some(true), unknown: false };
         let s = evaluate(&Input { rules: &comments, codeowners: &owners, facts: &facts, author: "x", revision: 1, reviews: &[], unresolved_threads: 0, pending: &[] });
         assert_eq!(s.state, "auto_approved");
-        let unknown = Facts { paths: vec!["a.rs".into()], comment_only: None };
+        let unknown = Facts { paths: vec!["a.rs".into()], comment_only: None, unknown: false };
         let s = evaluate(&Input { rules: &comments, codeowners: &owners, facts: &unknown, author: "x", revision: 1, reviews: &[], unresolved_threads: 0, pending: &[] });
         assert_eq!(s.state, "pending", "not known to be comment-only: not auto-approved");
         // Requested changes still block an auto-approved change.

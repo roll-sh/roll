@@ -119,6 +119,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
     `Product::prefixes`: off products' 404s and the metrics read it. Access lines and EMF metrics
     are `crates/rolld/src/logs.rs`: log route patterns, never a path, query or header.
+    rolld adds `Cache-Control: private, no-cache` to every `/v1` answer (and `/v2` answers to a
+    request with credentials) that sets none (`src/cache.rs`): a CDN caches by file extension and
+    its key holds no cookie. Set `Cache-Control` explicitly only for answers that are truly public.
     rolld's listeners bind through `src/listen.rs`; its tests start it with every listener on port 0
     and read the addresses from `--addr-file` (`tests/common`). Never pick a port for rolld and let
     it go first: another test binary can take it in between.

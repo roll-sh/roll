@@ -520,6 +520,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // A release file's state: 'uploading', 'ready' or 'deleting' (the orphan-safe order).
     ("release_assets", "state", "TEXT NOT NULL DEFAULT 'ready'"),
     ("release_assets", "sha256", "TEXT"),
+    ("release_assets", "part_size", "INTEGER"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.

@@ -8,7 +8,7 @@
 
 use crate::twofactor::Sealer;
 use crate::{Accounts, Result};
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,21 +77,38 @@ impl Accounts {
         Sweep { sealer: s, columns: COLUMNS, table: "reseal_cursors", prefix: "accounts:reseal" }
     }
 
+    /// This node's heartbeat, which says which key it seals with: started where the sealers are,
+    /// on every node, rotating or not, and kept while accounts runs (roll-keyring's "Nodes still
+    /// on the old key"). None without a deployment key.
+    pub(crate) fn start_heartbeat(&self) -> Option<Heartbeat> {
+        let s = self.sealers()?;
+        Some(Heartbeat::start(self.db.clone(), "reseal_cursors", "accounts:reseal", &s))
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        Ok(self.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "accounts:reseal"))?)
+    }
+
     /// The reseal under the current deployment key; none without one.
     pub fn resealed(&self) -> Result<Option<Status>> {
         let Some(s) = self.sealers() else { return Ok(None) };
-        Ok(Some(self.db.read(|c| Accounts::sweep(&s).status(c))?))
+        let now = self.db.now_ms()?;
+        Ok(Some(self.db.read(|c| Accounts::sweep(&s).status_at(c, now))?))
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
-    /// needed). Every node may call it; each page is one write.
+    /// needed, or one waits for nodes on the old key). Every node may call it; each page is one
+    /// write.
     pub fn reseal_page(&self) -> Result<bool> {
         let Some(s) = self.sealers().filter(|s| s.totp.rotating()) else { return Ok(false) };
         let now = self.db.now_ms()?;
         Ok(self.db.write(|c| Accounts::sweep(&s).page(c, now))?)
     }
 
-    /// The reseal, a few pages a minute while a rotation leaves values under another key.
+    /// The reseal, a few pages a minute while a rotation leaves values under another key (a pass
+    /// waiting for nodes on the old key picks up again once they're gone).
     pub fn start_reseal(self: &Arc<Self>) {
         if !self.sealers().is_some_and(|s| s.totp.rotating()) {
             return;
@@ -100,24 +117,19 @@ impl Accounts {
         tokio::spawn(async move {
             loop {
                 let Some(a) = weak.upgrade() else { return };
-                let more = tokio::task::spawn_blocking(move || {
+                let _ = tokio::task::spawn_blocking(move || {
                     for _ in 0..8 {
                         match a.reseal_page() {
                             Ok(true) => {}
-                            Ok(false) => return false,
+                            Ok(false) => return,
                             Err(e) => {
                                 tracing::warn!(error = %e, "accounts: resealing under the current deployment key");
-                                return true;
+                                return;
                             }
                         }
                     }
-                    true
                 })
-                .await
-                .unwrap_or(true);
-                if !more {
-                    return;
-                }
+                .await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });

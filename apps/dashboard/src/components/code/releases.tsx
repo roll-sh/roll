@@ -13,6 +13,9 @@ import { ago } from "@/lib/time";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** A release file's largest (the server's `MAX_ASSET`, GitHub's 2 GiB). */
+const MAX_FILE = 2 * 1024 ** 3;
+
 /** A release's source archives (`…/archive/{tag}.zip`): each part of a tag encoded (it may hold `/`). */
 const archive = (repo: string, tag: string, ext: "zip" | "tar.gz") => `${ROLL_API}/v1/code/repos/${repo}/archive/${tag.split("/").map(encodeURIComponent).join("/")}.${ext}`;
 
@@ -53,24 +56,32 @@ export function ReleaseCard({
   const stop = useRef<AbortController | null>(null);
   // Closing the tab asks first; moving to another page lets it finish (it shows when you're back).
   useLeaveGuard(sending !== null);
+  // Each file goes up in turn; one refused doesn't stop the rest, and the error names each one
+  // that failed. Cancel stops the file going up and those after it.
   const upload = async (files: File[]) => {
     const ctl = new AbortController();
     stop.current = ctl;
     setError(null);
     let sent = 0;
-    try {
-      for (const [i, f] of files.entries()) {
-        setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+    const failed: string[] = [];
+    for (const [i, f] of files.entries()) {
+      if (ctl.signal.aborted) break;
+      if (f.size > MAX_FILE) {
+        failed.push(`${f.name}: over a release file's ${formatBytes(MAX_FILE)}`);
+        continue;
+      }
+      setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+      try {
         await releasesApi.uploadAsset(repo, r.id, f, { signal: ctl.signal, onProgress: (loaded, total) => setSending((s) => s && { ...s, loaded, total }) });
         sent++;
+      } catch (e) {
+        if (!ctl.signal.aborted) failed.push(`${f.name}: ${message(e)}`);
       }
-    } catch (e) {
-      if (!ctl.signal.aborted) setError(message(e));
-    } finally {
-      stop.current = null;
-      setSending(null);
-      if (sent) onChanged(r);
     }
+    stop.current = null;
+    setSending(null);
+    if (failed.length) setError(failed.join(" · "));
+    if (sent) onChanged(r);
   };
   const act = async (f: () => Promise<Release | null>) => {
     setBusy(true);
@@ -108,10 +119,11 @@ export function ReleaseCard({
                 Publish
               </button>
             )}
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("edit")}>
+            {/* Not while files go up: the form would hide their progress, and deleting would drop them. */}
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("edit")}>
               Edit
             </button>
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("delete")}>
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("delete")}>
               Delete
             </button>
           </span>
@@ -272,7 +284,22 @@ export function ReleaseForm({
   const [draft, setDraft] = useDraft(key, () => (release ? { tag: release.tag, target: "", name: release.name === release.tag ? "" : release.name, body: release.body, prerelease: release.prerelease } : fresh));
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // GitHub's Generate release notes: what landed since the previous release, after what's written.
+  const generate = async () => {
+    setGenerating(true);
+    setError(null);
+    try {
+      const n = await releasesApi.notes(repo, { tag: draft.tag.trim(), target: release ? undefined : draft.target || undefined });
+      setDraft((d) => ({ ...d, body: d.body.trim() ? `${d.body.trimEnd()}\n\n${n.body}` : n.body }));
+      setPreview(false);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setGenerating(false);
+    }
+  };
   const dirty = release
     ? draft.body !== release.body || draft.name !== (release.name === release.tag ? "" : release.name) || draft.prerelease !== release.prerelease
     : !!(draft.tag.trim() || draft.name.trim() || draft.body.trim());
@@ -337,17 +364,22 @@ export function ReleaseForm({
         <input className={input} value={draft.name} onChange={(e) => set({ name: e.target.value })} placeholder={draft.tag.trim() || "The tag, when empty"} maxLength={200} />
       </label>
       <div className="rounded-lg border border-line focus-within:border-line-2">
-        <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5" role="tablist" aria-label="Write or preview">
-          {(
-            [
-              ["Write", false],
-              ["Preview", true],
-            ] as const
-          ).map(([label, p]) => (
-            <button key={label} type="button" role="tab" aria-selected={preview === p} onClick={() => setPreview(p)} className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}>
-              {label}
-            </button>
-          ))}
+        <div className="flex items-center border-b border-line px-2 pt-1.5">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Write or preview">
+            {(
+              [
+                ["Write", false],
+                ["Preview", true],
+              ] as const
+            ).map(([label, p]) => (
+              <button key={label} type="button" role="tab" aria-selected={preview === p} onClick={() => setPreview(p)} className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <button type="button" disabled={!draft.tag.trim() || generating} onClick={() => void generate()} className="-mb-px ml-auto h-7 px-2 text-[12px] text-muted hover:text-fg disabled:opacity-40">
+            {generating ? "Generating…" : "Generate notes"}
+          </button>
         </div>
         {preview ? (
           <div className="min-h-40 px-4 py-3" role="tabpanel" aria-label="Preview">

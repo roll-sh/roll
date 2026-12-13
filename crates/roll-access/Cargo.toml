@@ -19,7 +19,6 @@ code-review.workspace = true
 code-sql.workspace = true
 crc32fast.workspace = true
 futures.workspace = true
-getrandom.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 percent-encoding.workspace = true

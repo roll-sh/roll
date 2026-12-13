@@ -605,6 +605,90 @@ async fn state_survives_a_restart() {
 
 /// A revision downloads as one archive (GitHub's "Download ZIP" and source archives): every file
 /// under `<repo>-<rev>/`, an executable's mode and a symlink kept, in a zip and a tar.gz alike.
+/// Generated release notes (GitHub's): the pull requests landed since the previous release, newest
+/// first, then what landed without one, and the range; nothing before the previous tag.
+#[tokio::test]
+async fn release_notes_list_what_landed_since_the_last_release() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/x";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "before v1", "files": { "a.txt": { "content": "1" } } })), root).await;
+    assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.0, StatusCode::CREATED);
+    for (title, file) in [("Add b", "b.txt"), ("Add c", "c.txt")] {
+        let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": title, "message": title, "files": { file: { "content": "x" } } })), root).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", c["id"].as_str().unwrap()), None, root).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "direct fix\n\nmore words", "files": { "d.txt": { "content": "d" } } })), root).await;
+    let (s, notes) = a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), root).await;
+    assert_eq!(s, StatusCode::OK, "{notes}");
+    let body = notes["body"].as_str().unwrap();
+    assert_eq!(notes["name"], "v2");
+    let (c, b) = (body.find("- Add c by @").unwrap(), body.find("- Add b by @").unwrap());
+    assert!(c < b && body.contains("in #2") && body.contains("in #1"), "newest first: {body}");
+    assert!(body.contains("## Landed without a pull request") && body.contains("- direct fix ("), "{body}");
+    assert!(!body.contains("before v1") && body.contains("**Full changelog**: v1...v2"), "{body}");
+    // A previous tag that isn't one is a 404; a reader can't ask.
+    assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v0" })), root).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// A release file in parts (each its own request, under a proxy's body limit): parts in any order,
+/// one sent again, each exactly its length; finished only once all are there, then served whole
+/// and in ranges across parts, with the whole file's SHA-256. Cancelled, its name is free at once.
+#[tokio::test]
+async fn a_release_file_goes_up_in_parts() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/x";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } })), root).await;
+    let id = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.1["id"].as_str().unwrap().to_string();
+    let (s, up) = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=big.bin&size=10&part_size=4"), None, root).await;
+    assert_eq!((s, up["parts"].as_u64()), (StatusCode::CREATED, Some(3)), "{up}");
+    let aid = up["id"].as_str().unwrap().to_string();
+    let put = |n: u64, bytes: &'static [u8]| a.send(Request::put(format!("{p}/releases/{id}/assets/{aid}/parts/{n}")).header("authorization", "Bearer root").body(Body::from(bytes)).unwrap());
+    let done_path = format!("{p}/releases/{id}/assets/{aid}/complete");
+    let complete = || a.req("POST", &done_path, None, root);
+    // Out of order, one sent again, and a part of the wrong length refused.
+    assert_eq!(put(1, b"4567").await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(put(0, b"0123").await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(put(2, b"89x").await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(put(3, b"").await.status(), StatusCode::BAD_REQUEST);
+    let (s, v) = complete().await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("parts_missing")), "{v}");
+    assert_eq!(put(1, b"4567").await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(put(2, b"89").await.status(), StatusCode::NO_CONTENT);
+    // Not listed until it's whole.
+    assert_eq!(a.req("GET", &format!("{p}/releases/tags/v1"), None, None).await.1["assets"], json!([]));
+    let (s, done) = complete().await;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    assert_eq!((done["size"].as_u64(), done["digest"].as_str()), (Some(10), Some("sha256:84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882")));
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1/big.bin"), None, None).await, (StatusCode::OK, b"0123456789".to_vec()));
+    let res = a.send(Request::get(format!("{p}/releases/download/v1/big.bin")).header("range", "bytes=3-8").body(Body::empty()).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()[..], b"345678");
+    // Begun and cancelled: its name is free again at once.
+    let up = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=later.bin&size=5&part_size=4"), None, root).await.1;
+    assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{}", up["id"].as_str().unwrap()), None, root).await.0, StatusCode::NO_CONTENT);
+    // In order, the hash is carried part to part (nothing read again), and comes out the same.
+    let up = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=later.bin&size=5&part_size=4"), None, root).await.1;
+    let later = up["id"].as_str().unwrap().to_string();
+    for (n, bytes) in [(0, &b"abcd"[..]), (1, &b"e"[..])] {
+        let res = a.send(Request::put(format!("{p}/releases/{id}/assets/{later}/parts/{n}")).header("authorization", "Bearer root").body(Body::from(bytes)).unwrap()).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+    let done = a.req("POST", &format!("{p}/releases/{id}/assets/{later}/complete"), None, root).await.1;
+    assert_eq!(done["digest"].as_str(), Some("sha256:36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c"), "{done}");
+    // Past a file's limit, or too many parts: refused before a byte.
+    assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=huge.iso&size={}", 3u64 << 30), None, root).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=tiny.bin&size=20000&part_size=1"), None, root).await.0, StatusCode::BAD_REQUEST);
+}
+
 /// A private repo's bytes are never a shared cache's: a CDN in front caches by a URL's extension
 /// and keeps no cookie in its key, so whatever a session reads says `private` (an immutable blob
 /// too), and only a public repo's immutable blob is `public`.
@@ -785,7 +869,17 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     assert_eq!(etag, format!("\"{}\"", &sha[7..]));
     assert_eq!(get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=9-".into())).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(get(format!("{p}/releases/download/v1.0.0/tool-linux.zip"), ("if-none-match", etag)).await.status(), StatusCode::NOT_MODIFIED);
-    // Only whole downloads (and resumes from byte 0) count.
+    // A HEAD answers the headers alone; neither it nor a part of the file counts.
+    let res = a.send(Request::head(format!("{p}/releases/{id}/assets/{aid}")).body(Body::empty()).unwrap()).await;
+    assert_eq!((res.status(), res.headers()["content-length"].to_str().unwrap()), (StatusCode::OK, "9"));
+    assert!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+    assert_eq!(get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=0-0".into())).await.status(), StatusCode::PARTIAL_CONTENT);
+    // A file that says it's too big is refused before its bytes come.
+    let res = a
+        .send(Request::post(format!("{p}/releases/{id}/assets?name=huge.iso")).header("authorization", "Bearer root").header("content-length", (3u64 << 30).to_string()).body(Body::from(&b"x"[..])).unwrap())
+        .await;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Only whole downloads count.
     let shown = a.req("GET", &format!("{p}/releases/tags/v1.0.0"), None, None).await.1;
     assert_eq!(shown["assets"][0]["downloads"].as_u64(), Some(3), "{shown}");
     // One name a release; only writers upload; a name with a slash is no file name.
