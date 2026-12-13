@@ -1822,12 +1822,51 @@ Checked against Elasticsearch 9.5.5 (captures in
   `_source` without the fields it can't see, and it writes them back so: those fields are
   dropped from the documents (a script reading one gets `null`). A
   stored result (async search, ES|QL, EQL, SQL, and SQL cursors) is its opener's (the API key, or
-  the user and realm): anyone else gets 404 for it, its status and its delete (a cursor: unknown),
+  the user and realm): anyone else gets 404 for it and its delete (a cursor: unknown),
   except that `cancel_task` may delete it. One stored before owners were recorded is the
   cluster's superuser's alone. Its owner gets, stops and deletes it whatever privileges they have,
   as on Elasticsearch. A difference that's stricter, and safe: Elasticsearch's `POST _sql/close`
   closes any cursor it's given (`succeeded: true`), roll only its opener's (`succeeded: false`
   for anyone else's).
+
+  Its status (`GET _async_search/status/{id}`, `_sql/async/status/{id}`,
+  `_eql/search/status/{id}`; ES|QL has no status API, `_query/async/status/{id}` is 400 `no
+  handler found`) follows Elasticsearch 9.5.5 as observed with security on:
+
+  | The caller's roles | `_async_search/status` | `_sql/async/status`, `_eql/search/status` |
+  |---|---|---|
+  | cluster `monitor`, `manage` or `all` (no other built-in cluster privilege), or the superuser | anyone's: 200 | anyone's: 200 |
+  | the API's own action and `cluster:monitor/async_search/status`, both by name | anyone's: 200 | anyone's: 200 |
+  | the API's own action alone (`cluster:monitor/xpack/sql/async/status`, `cluster:monitor/eql/async/status`) | | its own: 200; anyone else's: 404 |
+  | index `read` or `all` on any name, or `indices:data/read/async_search/submit` there | its own: 200; anyone else's: 404 | 403 |
+  | anything else (`cancel_task`, index `write`, `indices:data/read/search` alone, no role) | 403 | 403 |
+
+  So an owner with only an index's `read` reads its async search's status and gets 403 for its
+  SQL or EQL query's (which it still gets and deletes). The action that opens anyone's status
+  is async search's, for the three of them. An id nothing is stored under answers a `monitor`
+  user the 404 somebody else's result answers a caller without it (`resource_not_found_exception`,
+  the id as its reason), and the 403 comes before either, so neither tells more than
+  Elasticsearch does. The results themselves and their deletes stay the opener's: `monitor`
+  gets 404 for `GET _async_search/{id}`, `_sql/async/{id}`, `_eql/search/{id}`,
+  `_query/async/{id}` and for their deletes, as on Elasticsearch (`manage` deletes through its
+  `cancel_task`).
+
+  A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
+  `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`
+  as its four counts (`total`, `successful`, `skipped`, `failed`). Never the search's `error` or
+  its shards' `failures` (they quote the query, a script's source, index names and uuids), for
+  the opener either: those are in the result, which is the opener's. An API key reads what its
+  own descriptors and its owner's roles both allow (`monitor` on one side alone is 403), and a
+  request run as another user (`es-security-runas-user`) what that user may. Differences left:
+  a failed async search's status has no `_shards` or `completion_time_in_millis` (Elasticsearch
+  has both), and SQL's has a `start_time_in_millis` Elasticsearch's hasn't.
+
+  A difference that's stricter, and safe: Elasticsearch applies `keep_alive` of
+  `GET _async_search/status/{id}` and `GET _async_search/{id}` before it checks who asks, so
+  there any caller let in (index `read` somewhere is enough) moves the expiry of somebody
+  else's async search, to a millisecond from now too, while it's answered 404. roll applies a
+  `keep_alive` only on the opener's `GET _async_search/{id}`, and only to extend; on the status
+  call it is checked (400 for a bad one) and changes nothing, for the opener too.
 - Slow logs: `index.search.slowlog.threshold.{query,fetch}.*` and
   `index.indexing.slowlog.threshold.index.*` log a shard's query or fetch phase, or an index
   operation on the primary, that took longer than a threshold (`took > threshold`, the highest

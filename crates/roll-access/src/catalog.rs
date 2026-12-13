@@ -90,6 +90,12 @@ pub struct Row {
     pub path_query: Option<&'static str>,
     /// Fields of the answer that are credentials: replaced unless the grant may `reveal`.
     pub reveals: &'static [&'static str],
+    /// Fields of the request's JSON body (not its answer: that's [`Row::reveals`]) that can hold a
+    /// value (apps' saved `query`): the access audit keeps only their length (`[redacted, N
+    /// bytes]`), and so does every place an approval leaves roll (a chat card); the approval
+    /// itself keeps them whole for the person deciding in the dashboard, and its request hash
+    /// binds the exact text ([`crate::redact`]).
+    pub redacts_body: &'static [&'static str],
     /// Where the request names another environment of the same resource whose values it copies
     /// (apps' `variables_from`, secrets' promote `?from=`): it also needs `reveal` there.
     pub copies_from: Option<CopyFrom>,
@@ -444,7 +450,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -480,6 +486,10 @@ impl Row {
     }
     const fn reveals(mut self, f: &'static [&'static str]) -> Row {
         self.reveals = f;
+        self
+    }
+    const fn redacts_body(mut self, f: &'static [&'static str]) -> Row {
+        self.redacts_body = f;
         self
     }
     const fn path_query(mut self, q: &'static str) -> Row {
@@ -2417,14 +2427,14 @@ static ROWS: &[Row] = &[
     // A template database's data tab: its tables' names and sizes are read; its rows are data, as
     // variables' values are (a query only reads: the server's session is read-only).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Saved queries: their text can hold a value and running one reads rows, so all of it is
     // reveal, as a query is. A link hands one saved query's rows to whoever holds its URL (its
     // path holds its token, `rlk_…`): made, listed and revoked as admin, as a deploy hook is. The
     // link's own URL isn't behind the gate (rolld's `RULES`: the token decides it).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("PATCH", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
+    row("PATCH", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["path"]).needs_too(mints_credential),

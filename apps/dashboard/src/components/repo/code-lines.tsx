@@ -99,24 +99,34 @@ export function CodeLines({
   const dragging = useRef(false);
   const { copied, copy } = useCopy();
   const [jumping, setJumping] = useState(false);
+  /** Where the keyboard was before `l`: it goes back there if nothing was asked for. */
+  const before = useRef<HTMLElement | null>(null);
   const wrap = useSyncExternalStore(
     onWrap,
     () => readWrap(prose),
     () => prose,
   );
 
+  // The selection is the address's: on load, on a typed hash, and on a navigation to this file at a
+  // line (the finder's `path:40` while the file is open), which fires no `hashchange`. Lines past
+  // the end are the last line.
+  const routed = useLocation({ select: (l) => l.hash });
+  const count = plain.length;
   useEffect(() => {
-    const read = (scroll: boolean) => {
-      const r = parseHash(window.location.hash);
+    // The router's hash is ahead of `window.location` when it moves (the effect runs before it lands there).
+    const read = (scroll: boolean, hash = window.location.hash) => {
+      const asked = parseHash(hash);
+      const r: Range = asked && [Math.min(asked[0], count), Math.min(asked[1], count)];
+      if (latest.current && r && latest.current[0] === r[0] && latest.current[1] === r[1]) return;
       latest.current = r;
       setRange(r);
       if (r && scroll) document.getElementById(`L${r[0]}`)?.scrollIntoView({ block: "center" });
     };
-    read(true);
+    read(true, routed ? `#${routed}` : window.location.hash);
     const onHash = () => read(false);
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [routed, count]);
 
   /** The selection, in the address too once it's settled (a drag writes it when it ends). */
   const show = useCallback((r: Range, settled: boolean) => {
@@ -141,6 +151,7 @@ export function CodeLines({
         writeWrap(prose, !readWrap(prose));
       } else if (e.key === "l") {
         e.preventDefault();
+        before.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setJumping(true);
       } else if (e.key === "Escape" && selected) show(null, true);
     };
@@ -247,7 +258,16 @@ export function CodeLines({
           {copied === "code" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
           <span className="max-sm:hidden">Copy</span>
         </button>
-        {jumping && <GoToLine max={lines.length} onGo={jump} onClose={() => setJumping(false)} />}
+        {jumping && (
+          <GoToLine
+            max={lines.length}
+            onGo={jump}
+            onClose={() => {
+              setJumping(false);
+              if (before.current?.isConnected) before.current.focus({ preventScroll: true });
+            }}
+          />
+        )}
       </div>
       <BlameNoteBar blame={bl} />
       {/* Fixed at the window's foot, but first after the toolbar for Tab: a long file's lines don't stand before it. */}
@@ -429,7 +449,7 @@ export function useBlame(blame: { repo: string; rev: string; path: string } | un
   const first = useRef(true);
   useEffect(() => {
     if (first.current) return void (first.current = false);
-    void navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, blame: on ? "1" : undefined }), hash: (h?: string) => h ?? "", replace: true, resetScroll: false });
+    void navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, blame: on ? "1" : undefined }), hash: (h?: string) => h ?? "", replace: true, resetScroll: false, hashScrollIntoView: false });
   }, [on, navigate]);
   const [data, setData] = useState<Blame | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -519,7 +539,8 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
           </Link>
           {row.range.before ? (
             <Link
-              href={`${blobHref(repo, row.range.before, path)}?blame=1`}
+              href={`${blobHref(repo, row.range.before, path)}?blame=1#L${row.range.start}`}
+              rel="nofollow"
               aria-label={`Blame before ${shortId(row.range.changeset)}`}
               title={`Blame the file before ${shortId(row.range.changeset)}`}
               className="grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"

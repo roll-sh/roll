@@ -3983,7 +3983,7 @@ previews and packages are listed once those products are on.
 | `apps_template_query` | One read in a MySQL or MongoDB template's live instance (one statement in a read-only session; a `find` or an `aggregate` without `$out` or `$merge`): columns and rows, cut at 500 and 1 MiB, saying so (reveal; audited, never the query). | `POST /v1/apps/services/{service}/environments/{env}/template/query` |
 | `apps_template_queries` | A template database's saved queries (id, name, text) in an environment; run one with `apps_template_query`'s `saved` (reveal). | `GET /v1/apps/services/{service}/environments/{env}/template/queries` |
 | `apps_save_template_query` | Keep a read under a name, its text sealed, checked as a query is (reveal). | `POST /v1/apps/services/{service}/environments/{env}/template/queries` |
-| `apps_rename_template_query` | Rename a saved query (reveal). | `PATCH /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
+| `apps_update_template_query` | Rename a saved query or change its text, checked and sealed again as a save is; its links run the new text (reveal). | `PATCH /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
 | `apps_delete_template_query` | Delete a saved query and its links (reveal). | `DELETE /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |

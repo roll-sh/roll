@@ -1,6 +1,6 @@
 //! The rest of code-store: the remaining conflict kinds (mode, binary; a repeated deletion is clean), merge commits
 //! that would need a rebase, signatures dropped by a rebase, imports that are idempotent,
-//! blobs, diffs and compares, first-parent ancestry, stats (rates, daily counts, queue depth),
+//! blobs, diffs and compares, first-parent ancestry, where two histories meet, stats (rates, daily counts, queue depth),
 //! the global landing feed, and concurrent landings on different refs.
 
 mod common;
@@ -185,6 +185,37 @@ async fn blobs_diffs_compare_and_ancestry() {
     assert_eq!(store.resolve(REPO, "cs_ffffffffff").unwrap(), None);
     assert_eq!(store.resolve(REPO, "no-such-branch").unwrap(), None);
     assert!(store.resolve_or_404(REPO, "no-such-branch").unwrap_err().downcast_ref::<code_store::NotFound>().is_some());
+}
+
+/// Where two histories meet (`git merge-base`): a branch that merged main meets it at what it
+/// merged, not where it was cut; no shared history meets nowhere; past either limit, it's unknown.
+#[tokio::test]
+async fn where_histories_meet() {
+    let (_d, store, root) = setup().await;
+    let m1 = commit(&store, REPO, Some(root), "m1", vec![write("m", "1\n")]).await;
+    let m2 = commit(&store, REPO, Some(m1), "m2", vec![write("m", "2\n")]).await;
+    let m3 = commit(&store, REPO, Some(m2), "m3", vec![write("m", "3\n")]).await;
+    let b1 = commit(&store, REPO, Some(m1), "b1", vec![write("b", "1\n")]).await;
+    let b2 = store
+        .create_changeset(REPO, NewChangeset { base: Some(b1), other_parents: vec![m2], author: sig(), committer: None, message: "merge main".into(), edits: vec![write("m", "2\n")] })
+        .await
+        .unwrap();
+    let b3 = commit(&store, REPO, Some(b2), "b3", vec![write("b", "3\n")]).await;
+
+    let m = store.meet(REPO, &m3, &b3, 100, 1000).unwrap();
+    assert_eq!((m.base, m.too_far, m.own), (Some(m2), false, 3));
+    assert_eq!([b3, b2, b1].map(|id| m.a_has(&id)), [Some(false); 3], "the branch's own");
+    assert_eq!(m.a_has(&m2), Some(true));
+    assert_eq!(store.meet(REPO, &b3, &m3, 100, 1000).unwrap().base, Some(m2), "either way round");
+    assert_eq!(store.meet(REPO, &m1, &b3, 100, 1000).unwrap().base, Some(m1), "an ancestor is where they meet");
+
+    let alone = commit(&store, REPO, None, "orphan", vec![write("o", "o\n")]).await;
+    let m = store.meet(REPO, &m3, &alone, 100, 1000).unwrap();
+    assert_eq!((m.base, m.too_far), (None, false));
+
+    let m = store.meet(REPO, &m3, &b3, 2, 1000).unwrap();
+    assert_eq!((m.base, m.too_far), (None, true), "more of the branch's own than the walk takes");
+    assert!(store.meet(REPO, &m3, &b3, 100, 3).unwrap().too_far, "more commits in all than the walk reads");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

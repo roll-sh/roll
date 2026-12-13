@@ -4408,6 +4408,33 @@ pub enum DataCmd {
         #[command(flatten)]
         target: Target,
     },
+    /// A saved query's live links: id, made, by, expires, reads, tab-separated.
+    Links {
+        /// The saved query's id (`roll apps data saved`).
+        saved: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// A link that runs a saved query for whoever holds its URL (shown once), while you may still
+    /// make it, until it expires or is revoked. Needs admin on the service.
+    Link {
+        /// The saved query's id (`roll apps data saved`).
+        saved: String,
+        /// How long it lasts (1-90 days).
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Revoke a saved query's link: it reads nothing from now.
+    Unlink {
+        /// The saved query's id.
+        saved: String,
+        /// The link's id (`roll apps data links`).
+        link: String,
+        #[command(flatten)]
+        target: Target,
+    },
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
@@ -4437,6 +4464,41 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             for q in l.as_array().into_iter().flatten() {
                 println!("{}\t{}\t{}", s(&q["id"]), s(&q["name"]), s(&q["query"]).replace('\n', " "));
+            }
+            return Ok(());
+        }
+        DataCmd::Links { saved, target } => {
+            let svc = service(api, &target).await?;
+            let l = api.get(&format!("{}/template/queries/{}/links", env_path(&svc, &target.env), enc(&saved))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&l)?);
+                return Ok(());
+            }
+            let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
+            for x in l.as_array().into_iter().flatten() {
+                println!("{}\t{}\t{}\t{}\t{}", s(&x["id"]), when(&x["created_at"]), s(&x["created_by"]), when(&x["expires_at"]), x["reads"]);
+            }
+            return Ok(());
+        }
+        DataCmd::Link { saved, days, target } => {
+            let svc = service(api, &target).await?;
+            let l = api.post(&format!("{}/template/queries/{}/links", env_path(&svc, &target.env), enc(&saved)), json!({ "days": days })).await?;
+            let url = format!("{}{}", api.base, s(&l["path"]));
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&json!({ "id": l["id"], "url": url, "expires_at": l["expires_at"] }))?);
+                return Ok(());
+            }
+            println!("{url}");
+            eprintln!("shown once: whoever holds it reads the saved query's rows for {days} days (only its hash is kept); `roll apps data unlink {saved} {}` revokes it", s(&l["id"]));
+            return Ok(());
+        }
+        DataCmd::Unlink { saved, link, target } => {
+            let svc = service(api, &target).await?;
+            api.call(reqwest::Method::DELETE, &format!("{}/template/queries/{}/links/{}", env_path(&svc, &target.env), enc(&saved), enc(&link)), None).await?;
+            if json_out {
+                println!("{}", json!({ "revoked": link }));
+            } else {
+                eprintln!("revoked: it reads nothing from now");
             }
             return Ok(());
         }
