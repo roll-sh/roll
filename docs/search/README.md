@@ -2053,7 +2053,7 @@ on the watchdog's machine, are folded in):
   leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); billing an export's CPU and egress
   (waits for the user's call on background CPU). Up to 4 collectors per cluster, and a URL used
   as is per signal with its own headers, are built (#2177), and so is OTLP's protobuf encoding
-  per target (`encoding: protobuf`, #PRNUM), which Datadog's agentless logs intake needs. Left:
+  per target (`encoding: protobuf`, #2664), which Datadog's agentless logs intake needs. Left:
   - a live send to Datadog's logs intake: the guide's steps follow Datadog's documents, and
     roll's protobuf is checked against the official OTLP definitions, not against Datadog;
   - sharing batches between targets: each builds and encodes its own, and reads each audit
