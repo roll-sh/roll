@@ -262,7 +262,14 @@ pub fn router(code: Arc<Code>) -> Router {
             // Requests from other nodes are verified (and their client address kept).
             .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
     }
-    out
+    // Nothing roll code answers is a shared cache's unless its handler says so. A CDN in front
+    // (Cloudflare on api.roll.sh) caches by the URL's extension and keeps no cookie in its key, so
+    // a private repo's `…/archive/v1.zip`, `…/blame/main/app.js` or release file read with a
+    // session would otherwise be served to anyone who asks the same URL.
+    out.layer(axum::middleware::map_response(|mut res: Response| async move {
+        res.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-cache"));
+        res
+    }))
 }
 
 /// `GET /v1/code/health`: 200 while this node can serve (for load balancers), else 503.
@@ -617,11 +624,18 @@ async fn blob(
     if let Ok(v) = HeaderValue::from_str(&file.oid.hex()) {
         h.insert(header::ETAG, v);
     }
-    // A full changeset id never changes what it points at.
+    // A full changeset id never changes what it points at. A private repo's bytes are only ever
+    // the reader's browser's to keep, never a shared cache's (a CDN's key holds no cookie).
     let immutable = rev.trim_start_matches("cs_").len() == 64;
+    let public = r.visibility == crate::model::Visibility::Public;
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }),
+        HeaderValue::from_static(match (public, immutable) {
+            (true, true) => "public, max-age=31536000, immutable",
+            (true, false) => "no-cache",
+            (false, true) => "private, max-age=31536000, immutable",
+            (false, false) => "private, no-cache",
+        }),
     );
     Ok(resp)
 }
