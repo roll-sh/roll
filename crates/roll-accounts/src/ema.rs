@@ -284,7 +284,7 @@ impl Accounts {
             Ok(a.db.write(|db| {
                 let swap = |was: &str| db.execute("UPDATE sessions SET sso_grant = ? WHERE id = ? AND sso_grant = ?", params![new, id, was]);
                 if swap(&old)? == 1 {
-                    return Ok(true);
+                    return Ok::<_, code_sql::Error>(true);
                 }
                 // A key rotation's reseal may have sealed the same grant again meanwhile: the
                 // renewal still replaces it (the provider just retired the refresh token it holds).

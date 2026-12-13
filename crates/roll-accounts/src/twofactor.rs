@@ -172,7 +172,7 @@ impl Accounts {
         let on = self.db.write(|c| {
             let turn_on = |s: &str| c.execute("UPDATE totp SET enabled = 1 WHERE user_id = ? AND enabled = 0 AND seed = ?", [user, s]);
             if turn_on(&seed)? == 1 {
-                return Ok(true);
+                return Ok::<_, code_sql::Error>(true);
             }
             // A key rotation's reseal may have sealed the same seed again meanwhile: that's still
             // the seed shown.
