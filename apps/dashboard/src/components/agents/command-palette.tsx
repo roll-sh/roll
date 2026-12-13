@@ -92,7 +92,7 @@ const ICON = "size-4 text-subtle";
 // The palette renders only on the client, so the platform is known.
 const MOD = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 
-const HIDE_NAMES: Record<Hideable, string> = { idle: "idle threads", terminals: "terminals" };
+const HIDE_NAMES: Record<Hideable, string> = { idle: "idle threads", terminals: "terminals", emptyProjects: "projects without threads" };
 
 /** The Display popover's choices as rows, each saying what it does to the view now (Linear's ⌘K display). */
 function displayItems(host: PaletteHost): PaletteItem[] {
@@ -114,7 +114,6 @@ function displayItems(host: PaletteHost): PaletteItem[] {
       }),
     ),
     { kind: "action", value: "display:group", title: d.group === "project" ? "Group by machine" : "Group by project", icon: <LayoutGrid className={ICON} />, run: set({ group: d.group === "project" ? undefined : "project" }) },
-    { kind: "action", value: "display:projects", title: d.projects === "all" ? "Fold projects with nothing on the canvas" : "Show every project", icon: <Folder className={ICON} />, run: set({ projects: d.projects === "all" ? undefined : "all" }) },
   ];
 }
 

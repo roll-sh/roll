@@ -261,7 +261,7 @@ fn members_machines(code: &Code, machine_owner: &str, machine: &str, r: &RepoRow
 pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, push: Option<&str>, bot_id: Option<&str>) -> Result<CodeGrant> {
     let r = &g.repo;
     let mut b = [0u8; 24];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     let token = format!("{GRANT_PREFIX}{}", hex::encode(b));
     let expires_at = code_sql::now_ms() + GRANT_TTL.as_millis() as i64;
     let push_ref = push.map(code_store::full_ref);

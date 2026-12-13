@@ -108,7 +108,7 @@ fn aad(index: u64, last: bool, seg_len: u64) -> [u8; 17] {
 
 pub(super) fn new_salt() -> String {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     hex::encode(b)
 }
 

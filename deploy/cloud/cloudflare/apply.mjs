@@ -1,16 +1,17 @@
 #!/usr/bin/env node
-// Converges roll cloud's Cloudflare zones on zones.json: DNS records, zone settings and Worker
-// routes. Idempotent: a second run plans nothing. It only changes or deletes records that carry
-// zones.json's `comment` (the ones it made), and Worker routes for patterns it lists or that
-// run a script it lists; everything else in the zones is left alone.
+// Converges roll cloud's Cloudflare zones on zones.json: DNS records, zone settings, Worker
+// routes and cache rules. Idempotent: a second run plans nothing. It only changes or deletes
+// records that carry zones.json's `comment` (the ones it made), Worker routes for patterns it
+// lists or that run a script it lists, and cache rules whose description ends with the comment;
+// everything else in the zones is left alone.
 //
 //   node deploy/cloud/cloudflare/apply.mjs [--dry-run] [--stack roll-cloud]
 //        [--origin-dns <nlb dns name> | --origin-ips <ip,ip,ip>] [--file zones.json] [--region r]
 //
 // `{region}` anywhere in the file is its `region` (or --region): the AWS region of the stack
 // whose NLB the regional names point at. A second region is a copy of the file.
-// CLOUDFLARE_API_TOKEN: Zone Read, DNS Edit, Zone Settings Edit and Workers Routes Edit on both
-// zones. The origin (the NLB) comes from the stack's outputs (`--stack`, through the AWS CLI)
+// CLOUDFLARE_API_TOKEN: Zone Read, DNS Edit, Zone Settings Edit, Workers Routes Edit and Cache
+// Rules Edit on both zones. The origin (the NLB) comes from the stack's outputs (`--stack`, through the AWS CLI)
 // or is given; with Elastic IPs it's A records, else a CNAME. --dry-run reads and prints the
 // plan without changing anything. No dependencies.
 import { execFileSync } from "node:child_process";
@@ -153,6 +154,28 @@ export function planRoutes(wantRoutes, existing) {
   return plan;
 }
 
+/** What PUT of a phase's entrypoint takes of a rule Cloudflare returned (its own fields dropped). */
+function ruleBody(r) {
+  const keep = ["id", "ref", "description", "expression", "action", "action_parameters", "enabled", "logging"];
+  return Object.fromEntries(keep.filter((k) => r[k] !== undefined).map((k) => [k, r[k]]));
+}
+
+/**
+ * Cache rules (the zone's `http_request_cache_settings` phase): zones.json's, their description
+ * marked with `comment`, after every rule it didn't make (kept as they are, in their order): a
+ * later rule's settings override an earlier one's, so the edge never caches what ours bypass. The
+ * phase's whole rule list, or null when it already ends with ours.
+ */
+export function planCacheRules(want, existing, comment) {
+  const mark = ` (${comment})`;
+  const ours = (want ?? []).map((r) => ({ description: r.description + mark, expression: r.expression, action: r.action, action_parameters: r.action_parameters, enabled: r.enabled ?? true }));
+  const isOurs = (r) => (r.description ?? "").endsWith(mark);
+  const others = existing.filter((r) => !isOurs(r));
+  const tail = existing.slice(existing.length - ours.length);
+  const same = existing.filter(isOurs).length === ours.length && tail.length === ours.length && ours.every((w, i) => matches(w, tail[i]));
+  return same ? null : [...others.map(ruleBody), ...ours];
+}
+
 /** `config` with every `{region}` replaced. */
 export function withRegion(config, region) {
   if (!region) {
@@ -235,6 +258,24 @@ export async function apply({ config: raw, region, token, api = DEFAULT_API, ori
         if (!dryRun) await cf("POST", `/zones/${zoneId}/workers/routes`, body(r));
       }
       changes += rp.delete.length + rp.update.length + rp.create.length;
+    }
+
+    // Cache rules.
+    if (zone.cacheRules) {
+      const path = `/zones/${zoneId}/rulesets/phases/http_request_cache_settings/entrypoint`;
+      let existing = [];
+      try {
+        existing = (await cf("GET", path)).result?.rules ?? [];
+      } catch (e) {
+        // No rule in the phase yet: no entrypoint either.
+        if (!/HTTP 404/.test(e.message)) throw e;
+      }
+      const rules = planCacheRules(zone.cacheRules, existing, config.comment);
+      if (rules) {
+        for (const r of zone.cacheRules) say(`~ cache rule: ${r.description}: ${r.expression} ⇒ ${JSON.stringify(r.action_parameters)}`);
+        if (!dryRun) await cf("PUT", path, { rules });
+        changes++;
+      }
     }
   }
   log(changes === 0 ? "nothing to change" : dryRun ? `dry run: ${changes} change(s) planned, none made` : `${changes} change(s) made`);

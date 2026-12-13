@@ -7,7 +7,8 @@
     "type 'origin' is the region's NLB: a CNAME to its DNS name, or one A record per Elastic IP.",
     "*.roll.site also covers chg-<id>.roll.site (previews): the CDN Worker hands chg-* hosts to the origin untouched (ROLL_PASS_HOSTS in apps/cdn-worker/wrangler.toml). Every other <bucket>.roll.site is the bucket (ROLL_BUCKET_DOMAIN), and roll.site itself serves buckets by path (roll.site/<bucket>/<key>); bucket names starting chg- are reserved.",
     "s3.{region}.roll.site and *.s3.{region}.roll.site are DNS only, so the Worker never runs there (a more specific record wins over the wildcard).",
-    "gateway.roll.sh and *.gateway.roll.sh (owners' model gateways' public addresses, docs/code/gateway.md 'The public address') are DNS only, so streams and 32 MiB bodies reach the edge as they are."
+    "gateway.roll.sh and *.gateway.roll.sh (owners' model gateways' public addresses, docs/code/gateway.md 'The public address') are DNS only, so streams and 32 MiB bodies reach the edge as they are.",
+    "cacheRules: Cloudflare caches by file extension when the origin sends no Cache-Control, and its cache key ignores cookies: a private repo's file under roll.sh was served from the edge to anyone (2026-12-13). In roll.sh's zone nothing is cached at the edge but roll.sh's hashed /assets/ (immutable, the same for everyone): the dashboard's pages and every API answer come from the origin."
   ],
   "region": "us-east-1",
   "comment": "managed by roll: deploy/cloud/cloudflare ({region})",
@@ -43,6 +44,14 @@
         { "name": "*.search.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "*.mq.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "tasks.{region}.roll.sh", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false }
+      ],
+      "cacheRules": [
+        {
+          "description": "no edge cache in roll.sh but roll.sh's hashed /assets/",
+          "expression": "not (http.host eq \"roll.sh\" and starts_with(http.request.uri.path, \"/assets/\"))",
+          "action": "set_cache_settings",
+          "action_parameters": { "cache": false }
+        }
       ]
     },
     "roll.site": {

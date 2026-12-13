@@ -541,7 +541,8 @@ impl Source for CodeSource {
     async fn paths(&self, repo: &str, head: &str) -> anyhow::Result<Option<Vec<String>>> {
         let r = self.repo(repo)?;
         let Some(cs) = self.code.store.resolve(&r.id, head)? else { return Ok(None) };
-        Ok(Some(self.code.change_paths(&r, &cs)?))
+        // `None` too when what it changes isn't known (too far from the default branch).
+        Ok(self.code.change_paths(&r, &cs)?)
     }
 
     async fn paths_between(&self, repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<String>>> {

@@ -1099,10 +1099,55 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
         let (api, path) = (w.api.clone(), format!("{env}/template/{path}"));
         async move { call(&api, if body.is_some() { "POST" } else { "GET" }, &path, body, "application/json", None).await }
     };
-    let (st, tables) = data("tables", None).await;
+    // As roll_read, which the deploy going live makes (a 409 until it has).
+    let (mut st, mut tables) = data("tables", None).await;
+    for _ in 0..300 {
+        if st != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (st, tables) = data("tables", None).await;
+    }
     assert!(st == StatusCode::OK && tables["tables"].as_array().unwrap().iter().any(|x| x["name"] == "t"), "{tables}");
-    // Queries are off until they run as a read-only account (review 25).
-    assert_eq!(data("query", Some(json!({ "query": "SELECT 1" }))).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    match template {
+        "mysql" => {
+            let (st, q) = data("query", Some(json!({ "query": "SELECT v, NULL AS n, 'NULL' AS s FROM t\nUNION ALL SELECT 7, NULL, 'x' -- two", "limit": 1 }))).await;
+            assert_eq!((st, &q["columns"], &q["rows"], &q["cut"]), (StatusCode::OK, &json!(["v", "n", "s"]), &json!([["42", null, "NULL"]]), &json!("rows")), "{q}");
+            let (st, e) = data("query", Some(json!({ "query": "WITH x AS (SELECT 1) DELETE FROM t" }))).await;
+            assert!(st == StatusCode::BAD_REQUEST && (e.to_string().contains("READ ONLY") || e.to_string().contains("denied")), "{st}: {e}");
+            // A line break before a digit stays one (review 25, finding 4: `\012` then `4` was `T`).
+            let (st, q) = data("query", Some(json!({ "query": "SELECT v FROM t WHERE v IN (1,\n42)" }))).await;
+            assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([["42"]])), "{q}");
+            // Review 25, finding 1: the client read `--\x01` as no comment and ran the rest as root.
+            // Refused, as a plain write is; and roll_read's own grants refuse a write that gets past
+            // every check, with the table as it was.
+            for query in ["SELECT 1 --\u{1} ;SET SESSION TRANSACTION READ WRITE;DROP DATABASE app;", "DROP TABLE t"] {
+                let (st, e) = data("query", Some(json!({ "query": query }))).await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
+            }
+            let reader = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_READ_PASSWORD").expect("the reader's password, sealed");
+            // The instance (`roll-apps-<service>-production-<deployment>-<n>`), not a helper beside it.
+            let db = docker(&["ps", "--format", "{{.Names}}", "--filter", &format!("label=sh.roll.apps={id}")]).await.unwrap();
+            let db = db.lines().find(|n| n.contains("-production-") && n.rsplit_once('-').is_some_and(|(_, i)| i.parse::<u32>().is_ok())).unwrap_or_else(|| panic!("the database runs: {db}")).to_string();
+            let as_reader = |sql: &str| {
+                let o = std::process::Command::new("docker").args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroll_read", "-N", "-e", sql, "app"]).env("MYSQL_PWD", &reader).output().unwrap();
+                (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+            };
+            let (ok, grants) = as_reader("SHOW GRANTS");
+            assert!(ok && grants.trim().lines().count() == 1 && grants.contains("GRANT SELECT, SHOW VIEW ON *.* TO `roll_read`@`localhost`"), "{grants}");
+            for sql in ["SET SESSION TRANSACTION READ WRITE; DROP TABLE t", "SET SESSION TRANSACTION READ WRITE; DELETE FROM t", "SET GLOBAL read_only = ON", "SELECT LOAD_FILE('/etc/passwd') IS NULL"] {
+                let (ok, out) = as_reader(sql);
+                assert!(!ok || out.trim() == "1", "{sql}: {out}");
+            }
+            let (st, q) = data("query", Some(json!({ "query": "SELECT COUNT(*) AS n FROM t" }))).await;
+            assert!(st == StatusCode::OK && q["rows"][0][0].as_str().is_some_and(|n| n != "0"), "the table is as it was: {q}");
+        }
+        "mongodb" => {
+            let (st, q) = data("query", Some(json!({ "query": r#"{"find": "t", "projection": {"_id": 0}}"# }))).await;
+            assert_eq!((st, &q["columns"], &q["rows"][0]), (StatusCode::OK, &json!(["v"]), &json!([42])), "{q}");
+        }
+        _ => assert_eq!(data("query", Some(json!({ "query": "x" }))).await.0, StatusCode::BAD_REQUEST),
+    }
     // Never on the host's public side: no port of its own, only its private name.
     let (_, e) = call(&w.api, "GET", &env, None, "application/json", None).await;
     assert!(e["url"].is_null() && e["tcp"].is_null(), "{e}");

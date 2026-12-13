@@ -68,6 +68,24 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Latency rollbacks were roll code's** (2026-12-13, b8ba8539a and ae7f642bf, issue #2612). Both
+  swapped and were rolled back by `roll-cloud-latency` in the watch; "p99 latency by product"
+  (#2581) named code both times (6.5 s from the swap's minute, then 17-23 s). Its GitHub webhook
+  answered only once the work was done or 8 s passed, which held code's p99 over the 2 s line most
+  hours since 2026-12-12; #2614 answers within 1 s (the inbox has every part persisted before it
+  runs). 045ad4266, with it, deployed green at 07:33 and closed #2612. Both failures raised the
+  issue (the first opened it, the second commented).
+- **Private pages in Cloudflare's cache** (2026-12-13, SECURITY). Cloudflare proxies roll.sh and
+  api.roll.sh, caches by file extension when the origin sends no Cache-Control, and keys on the
+  URL, not cookies: `https://roll.sh/<owner>/<repo>/blob/main/app.js` came back `cf-cache-status:
+  HIT` with `max-age=14400`, a dashboard page served from the edge to anyone. roll code's and the
+  dashboard's answers now say what they are (#2592); `zones.json` adds a cache rule in roll.sh's
+  zone, so nothing there is cached at the edge but roll.sh's hashed `/assets/` (`apply.mjs`
+  converges it, after any rule it didn't make; #2593). Applying `zones.json` isn't part of
+  the pipeline: `CLOUDFLARE_API_TOKEN=… node deploy/cloud/cloudflare/apply.mjs --dry-run --stack
+  roll-cloud`, then without `--dry-run`, with a token that also has Cache Rules Edit, and AWS
+  credentials for the stack's outputs (or `--origin-dns`). What's cached already goes with a purge
+  of both hosts (the fleet's token, `roll-cloud/cloudflare-api-token`, has Cache Purge).
 - **A latency alarm in a swap's watch** (2026-12-12, bfc2822aa, issue #2579). The swap went out
   (23:27 UTC) and `roll-cloud-latency` crossed 2000 ms from the minute it began (23:26, up to 4.5 s
   until 23:30), so it swapped back. No node stopped or failed, and the next deploy, b9290a0a5, with

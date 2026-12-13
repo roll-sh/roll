@@ -144,6 +144,7 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
         external_id: Some(&d.id),
         url: d.url.as_deref(),
         outside: !inside,
+        tells_opener: None,
     })?;
     // A review that's only shown answers nobody's request for one.
     if head == c.head && crate::review::decides(source) {

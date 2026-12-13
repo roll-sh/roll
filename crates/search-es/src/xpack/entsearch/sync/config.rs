@@ -231,6 +231,22 @@ fn kind_of(cluster: &str, connector: &str, field: &str) -> String {
     format!("{SECRET_KIND}:{cluster}:{connector}:{field}")
 }
 
+/// Every sensitive value connector `m` holds as text, with what it's sealed as (`cluster`: the
+/// cluster's catalog id), for `f` to leave or replace (a reseal, [`crate::seal::reseal_cluster`]).
+pub(crate) fn each_sealed(m: &mut Map, cluster: &str, f: &dyn Fn(&str, &mut String)) {
+    let id = m.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let service = run_service(&Value::Obj(m.clone()));
+    let Some(Value::Obj(cfg)) = m.get_mut("configuration") else { return };
+    for (k, entry) in cfg.iter_mut() {
+        if !secret_field(service.as_deref(), k, entry) {
+            continue;
+        }
+        if let Some(Value::Str(s)) = entry.as_object_mut().and_then(|e| e.get_mut("value")) {
+            f(&kind_of(cluster, &id, k), s);
+        }
+    }
+}
+
 /// Whether connector `c` (one roll runs) holds a sensitive value in the clear: written before
 /// roll ran syncs, when they were stored as given, or by an earlier build that let a writer mark
 /// a password not sensitive.

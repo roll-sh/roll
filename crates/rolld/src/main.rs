@@ -25,6 +25,7 @@ mod code;
 mod edge;
 mod isolation;
 mod listen;
+mod cache;
 mod logs;
 mod nosql;
 mod intercept;
@@ -1212,7 +1213,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // preflight for `If-None-Match` too), so they sit outside the dashboard's, which would answer
     // that preflight for the dashboard's origins only. `/v1/mcp` itself keeps the dashboard's.
     let card = roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone()));
-    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(logs::access));
+    // Private unless a product says otherwise (cache.rs): a CDN must never keep a session's answer.
+    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(cache::private_by_default)).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {
         router = c.router(router);
     }

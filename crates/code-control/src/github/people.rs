@@ -194,7 +194,7 @@ fn forget_tokens(code: &Code, owner_id: &str) -> Result<()> {
 fn random_b64(bytes: usize) -> String {
     use base64::Engine as _;
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 

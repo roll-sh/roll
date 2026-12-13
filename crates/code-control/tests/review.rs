@@ -334,6 +334,28 @@ async fn threads_suggestions_and_carry_forward() {
     assert_eq!(String::from_utf8(blob).unwrap(), "1\ntwo\n3\nfour\nfour and a half\nfive\n6\n");
 }
 
+/// A change too far from the default branch to find its merge base (here a walk of 3 commits):
+/// its paths aren't known, so a docs-only auto-approval can't pass a code change hidden behind
+/// docs commits, and the author is told to merge the default branch.
+#[tokio::test]
+async fn a_change_too_far_from_main_has_unknown_paths_and_is_blocked() {
+    let t = setup_with(|c| c.merge_base_walk = 3).await;
+    land_admin(&t, "rules", json!({ ".roll/review.yaml": { "content": "auto_approve:\n  - paths: [\"docs/**\"]\n" } })).await;
+    settings(&t, json!({ "required_approvals": 1 })).await;
+    let c = change(&t, "auth", "alice", json!({ "src/util.rs": { "content": "pub fn one() -> u32 {\n    7\n}\n" } })).await;
+    let id = c["id"].as_str().unwrap();
+    let mut head = c["head"].clone();
+    for n in 1..=3 {
+        let v = ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": head, "message": format!("docs {n}"), "files": { "docs/guide.md": { "content": format!("# Guide {n}\n") } } })), Some(ROOT), &[]).await;
+        head = v["head"].clone();
+    }
+    let st = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None, Some(ROOT), &[]).await;
+    assert!(st["auto_approved"].is_null(), "{st}");
+    let unknown = st["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "paths_unknown").unwrap_or_else(|| panic!("{st}"));
+    assert!(unknown["message"].as_str().unwrap().contains("merge the default branch into it"), "{unknown}");
+    assert!(kinds(&get_change(&t, id).await).contains(&"paths_unknown".to_string()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_landings_and_pushes_need_review() {
     let t = setup().await;
@@ -435,11 +457,11 @@ async fn review_requests_and_pending_reviews() {
     assert!(v[0]["done_at"].is_number());
     // A request for a new head starts pending again; finishing it by hand clears it.
     let cv = t.a.code.change_or_404(id).unwrap();
-    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true).unwrap();
+    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true, None).unwrap();
     ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": "main", "message": "r2", "files": { "src/util.rs": { "content": "r2\n" } } })), Some(ROOT), &[]).await;
     assert!(kinds(&get_change(&t, id).await).is_empty(), "a request is for the head it was made for");
     let cv = t.a.code.change_or_404(id).unwrap();
-    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true).unwrap();
+    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true, None).unwrap();
     assert_eq!(kinds(&get_change(&t, id).await), vec!["review_pending"]);
     t.a.code.finish_review_request(&cv, &Reviewer::roll()).unwrap();
     assert!(kinds(&get_change(&t, id).await).is_empty());

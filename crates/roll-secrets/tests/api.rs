@@ -6823,6 +6823,9 @@ async fn a_renewed_root_keeps_its_old_leaves_verifying() {
     api.db.write(move |c| c.execute("UPDATE ca_previous SET private_key = ? WHERE ca_id = ?", code_sql::params![b"not a sealed key".to_vec(), damaged])).unwrap();
     let still = sign().await;
     assert!(verifies(still["certificate"].as_str().unwrap(), &new_root, ""), "the current key signs on: {still}");
+    // And health says which key doesn't open, so someone renews with a new key.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "ca_key_unopened" && f["key"] == "mesh" && f["detail"].as_str().unwrap().contains("key 1")), "{health}");
 }
 
 #[tokio::test]

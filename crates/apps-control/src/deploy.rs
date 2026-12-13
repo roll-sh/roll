@@ -158,6 +158,7 @@ impl Apps {
         let (revision, image, trigger) = match (&svc.source, upload.is_some(), image) {
             // An upload from a git checkout names its commit (for the list; nothing reads it).
             (_, true, _) => (revision.clone(), None, Trigger::Upload),
+            (Source::Upload { function: true }, false, Some(_)) => return Err(Error::BadRequest(crate::function::NOT_AN_IMAGE.into())),
             (_, false, Some(img)) => {
                 Source::Image { image: img.clone() }.check_for(self.roll_registry_host().as_deref())?;
                 (None, Some(img), trigger)
@@ -1709,6 +1710,11 @@ impl Apps {
         if matches!(svc.template.as_deref(), Some("mongodb" | "rabbitmq")) {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
             tokio::spawn(async move { this.template_app_user(&sid, &e).await });
+        }
+        // A MySQL or MongoDB template's read-only account, which the data tab reads as.
+        if matches!(svc.template.as_deref(), Some("mysql" | "mongodb")) {
+            let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
+            tokio::spawn(async move { this.template_reader(&sid, &e).await });
         }
         // A preview's seed, now that a deployment serves: due after its first, or after a data
         // reset ([`crate::preview_seed`]); the run claims it only while it's due.
