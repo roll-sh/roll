@@ -368,7 +368,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
       // Closing the dialog gives up an endpoint still waiting for its sandbox; say so, quietly.
       const p = pendingRef.current;
       if (dialog && p && cancel.current?.()) {
-        notices?.local({ level: "info", title: `${p.profile.name} wasn't set on ${p.machine.name}`, body: "Apply it from the machine's settings once it's up.", link: `#agents/settings/m:${p.machine.id}` });
+        notices?.local({ level: "info", title: `${p.profile.name} wasn't set on ${p.machine.name}`, body: "Apply it from the machine's settings once it's up.", link: `/dashboard/agents/settings/m:${p.machine.id}` });
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -386,7 +386,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         notices?.local(
           state.state === "done"
             ? { level: "success", title: `${p.name} is set on ${m.name}` }
-            : { level: "warning", title: `${p.name} wasn't set on ${m.name}`, body: state.state === "failed" ? state.error : "It didn't connect in time: apply it from the machine's settings.", link: `#agents/settings/m:${m.id}` },
+            : { level: "warning", title: `${p.name} wasn't set on ${m.name}`, body: state.state === "failed" ? state.error : "It didn't connect in time: apply it from the machine's settings.", link: `/dashboard/agents/settings/m:${m.id}` },
         );
       }
     });

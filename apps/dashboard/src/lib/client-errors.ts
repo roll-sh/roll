@@ -15,7 +15,7 @@
 
 export const REPORT_PATH = "/dashboard/client-errors";
 
-/** Where in the dashboard it broke: a route (loader, code that didn't arrive), a page's own render, the agents popup. */
+/** Where in the dashboard it broke: a route (loader, code that didn't arrive), a page's own render, the agents page. */
 export type ReportKind = "route" | "content" | "agents";
 
 export interface Report {

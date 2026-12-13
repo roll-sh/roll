@@ -3,7 +3,8 @@ import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
-import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
+import { agentsHref, showAgents, viewFromPath } from "@/lib/agents-surface";
+import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
@@ -32,13 +33,12 @@ const row =
  * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
  * no row of its own), the bots as teammates (each one's living head and what it's doing; a bot
  * opens in the teammate panel beside the page), the agents live right now, and the month's spend
- * across everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
- * open theirs is the nav's current row, not the page's under them.
+ * across everything.
  */
 export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const ws = useWorkspace();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const { open: agentsOpen } = useAgentsSurface();
+  const agentsOpen = viewFromPath(pathname) !== null;
   const month = monthOf(new Date());
   const { scope } = useOrgs();
   // The context's month: billing's own figures, else the workspace's estimate of its projects.
@@ -67,14 +67,14 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
       </button>
 
-      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
+      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={pathname === "/dashboard"}>
         Home
       </SideLink>
-      <InboxLink active={!agentsOpen && pathname === "/dashboard/inbox"} />
+      <InboxLink active={pathname === "/dashboard/inbox"} />
       <AgentsLink open={agentsOpen} />
 
-      <Projects pathname={pathname} covered={agentsOpen} />
-      <SidebarShortcuts pathname={agentsOpen ? "" : pathname} />
+      <Projects pathname={pathname} />
+      <SidebarShortcuts pathname={pathname} />
       <SidebarBots />
       <SidebarAgents />
 
@@ -185,7 +185,7 @@ const navRow = (active: boolean) =>
 
 function SideLink({ href, icon, active, children }: { href: string; icon: ReactNode; active: boolean; children: ReactNode }) {
   return (
-    <Link href={href} onClick={() => hideAgents()} className={navRow(active)}>
+    <Link href={href} className={navRow(active)}>
       {icon}
       {children}
     </Link>
@@ -208,17 +208,21 @@ function InboxLink({ active }: { active: boolean }) {
 }
 
 /**
- * The agents' row in the nav: all of them, over the page (⌘J does the same), how many are live
- * (accent when one waits on you), and a new one. Current while the agents are open.
+ * The Agents row opens the canvas (⌘J), shows how many are live and offers a new agent.
+ * It stays current on every view of the agents page.
  */
 function AgentsLink({ open }: { open: boolean }) {
+  const search = useLocation({ select: (l) => l.searchStr });
   const data = useAgents();
   const live = data ? liveThreads(data) : [];
   const waiting = live.filter((t) => t.status === "waiting").length;
   return (
     <div className={`${navRow(open)} pr-1`}>
-      <button
-        onClick={() => showAgents({ kind: "canvas" })}
+      <Link
+        href={agentsHref({ kind: "canvas" }, search)}
+        onClick={(e) => {
+          if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && openAgentsWindow({ kind: "canvas" })) e.preventDefault();
+        }}
         aria-current={open ? "page" : undefined}
         title={waiting ? `${waiting} waiting for you (⌘J)` : live.length ? `${live.length} live (⌘J)` : "All agents (⌘J)"}
         className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
@@ -226,7 +230,7 @@ function AgentsLink({ open }: { open: boolean }) {
         <Bot className="size-3.5" />
         Agents
         {live.length > 0 && <span className={`ml-auto font-mono text-[10.5px] tabular-nums ${waiting ? "text-accent" : "text-subtle"}`}>{live.length}</span>}
-      </button>
+      </Link>
       <button
         onClick={() => showAgents({ kind: "new" })}
         aria-label="New agent"
@@ -250,8 +254,7 @@ export function resourceAt(pathname: string, stream?: string): { kind: ResourceK
   return pathname === "/dashboard/streams" && stream ? { kind: "stream", ref: stream } : null;
 }
 
-/** `covered`: the agents are open over the page, so no project's row is the current one. */
-function Projects({ pathname, covered }: { pathname: string; covered: boolean }) {
+function Projects({ pathname }: { pathname: string }) {
   const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
   const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
@@ -293,7 +296,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
           const base = `/dashboard/projects/${p.id}`;
           // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
           const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
-          const active = !covered && pathname === base;
+          const active = pathname === base;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];
           const waits = needs.get(p.id) ?? NOTHING;
@@ -301,7 +304,6 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
             <Link
               key={p.id}
               href={base}
-              onClick={() => hideAgents()}
               className={`group/proj ${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
             >
               <ProjectIcon project={p} className="size-6" />

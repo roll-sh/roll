@@ -993,7 +993,7 @@ export const AgentsCanvas = memo(forwardRef<
         }
         return;
       }
-      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]:not([data-surface]), [role=menu], [role=listbox], .xterm"))) return;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog], [role=menu], [role=listbox], .xterm"))) return;
       // On a card: the arrows go to the next card that way, Enter opens it.
       const slot = cardAt(el);
       if (slot && !ev.shiftKey) {

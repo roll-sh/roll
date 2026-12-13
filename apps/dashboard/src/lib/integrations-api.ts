@@ -151,7 +151,7 @@ export function parseIntegrations(v: unknown): Integrations {
 
 /**
  * Where Slack or Discord sends the owner after installing:
- * `/dashboard/agents?settings=integrations&integration=slack&connected=Acme` (or `&error=expired`).
+ * `/dashboard/agents/settings/owner?integration=slack&connected=Acme` (or `&error=expired`).
  */
 export interface IntegrationsLink {
   platform: ChatPlatform | null;
@@ -173,10 +173,10 @@ function param(p: Params, k: string): string | null {
   return typeof s === "string" && s.trim() ? s.trim().slice(0, 200) : null;
 }
 
-/** The link's parts; `null` unless it asks for the integrations (`settings=integrations`). */
+/** The link's parts; `null` without an integration. */
 export function parseIntegrationsLink(p: Params): IntegrationsLink | null {
-  if (param(p, "settings") !== "integrations") return null;
   const platform = param(p, "integration");
+  if (!platform) return null;
   const error = param(p, "error");
   return {
     platform: CHAT_PLATFORMS.includes(platform as ChatPlatform) ? (platform as ChatPlatform) : null,
@@ -186,7 +186,7 @@ export function parseIntegrationsLink(p: Params): IntegrationsLink | null {
 }
 
 /** The query keys the link adds, to take off the URL once it's been shown. */
-export const LINK_PARAMS = ["settings", "integration", "connected", "error"] as const;
+export const LINK_PARAMS = ["integration", "connected", "error"] as const;
 
 // ── the client ──
 

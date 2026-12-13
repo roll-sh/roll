@@ -38,7 +38,7 @@ function Canvas() {
   const data = useAgentsSnapshot(client)!.data;
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
   const a = useAccess(machines);
-  // The surface as the agents popup has it: transformed and clipped, which would trap anything inside.
+  // A transformed and clipped surface, which would trap anything inside.
   return (
     <AccessProvider value={a.ctx}>
       <div data-testid="surface" style={{ transform: "scale(0.985)", overflow: "hidden" }}>

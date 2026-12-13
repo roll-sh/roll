@@ -231,7 +231,7 @@ impl Code {
             _ => (format!("{} was {}", m.name, if sandbox { "deleted" } else { "unlinked" }), format!("Its lifetime ended ({}).", lifetime_words(t.lifetime)), NoticeLevel::Info),
         };
         let owner = store::owner_name(self.db.sql(), &m.owner_id).ok().flatten().unwrap_or_default();
-        let link = (step != "gone").then(|| format!("/dashboard/agents?owner={owner}&focus=m:{}", m.id));
+        let link = (step != "gone").then(|| format!("/dashboard/agents/settings/m:{}?owner={owner}", m.id));
         let id = match step {
             "wait" => format!("ntc_exp_{}_{ends}_wait_{}", m.id, if t.waiting.as_deref() == Some(HOSTS_GATEWAY) { "gateway" } else { "threads" }),
             s => format!("ntc_exp_{}_{ends}_{s}", m.id),

@@ -1,12 +1,8 @@
-/**
- * Where the agents surface is and what it shows. Agents have no page of their own in the dashboard:
- * the nav's Agents row opens them as a popup over whatever page is open (in the desktop app's main
- * window, as the separate Agents window instead), and `/dashboard/agents` shows the same surface
- * filling the window. One store for all of it, so the nav, the popup and deep links agree.
- */
-
+/** The agents page and its shortcuts share the dashboard router's history. */
+import type { RouterHistory } from "@tanstack/react-router";
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { openAgentsWindow } from "./desktop";
+import { openAgentsWindow, type AgentsTarget } from "./desktop";
+import { parseSearch, stringifySearch } from "./search";
 
 /**
  * What the surface shows: the canvas alone, the canvas with one conversation or one machine's or
@@ -41,31 +37,49 @@ export function threadOfView(view: AgentsView): string | null {
 }
 
 export interface AgentsSurface {
-  /** The popup is showing (the full-window surface ignores this). */
   open: boolean;
   view: AgentsView;
 }
 
 let state: AgentsSurface = { open: false, view: { kind: "canvas" } };
 const listeners = new Set<() => void>();
-/** Unsaved work in what's shown (`useLeaveGuard`), newest last. */
-const holds: ((resume: () => void) => void)[] = [];
+let history: RouterHistory;
+let from: number | undefined;
 
-function set(next: AgentsSurface) {
-  if (next.open === state.open && sameView(next.view, state.view)) return;
-  // Leaving what's shown (another view, or the popup closing) with unsaved work in it: the work
-  // says so and stays, as its panel's × does; Save or Discard, then go.
-  const hold = holds.at(-1);
-  if (hold && (!next.open || !sameView(next.view, state.view))) return hold(() => set(next));
-  state = next;
-  for (const l of listeners) l();
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    agentsFrom?: number;
+    agentsView?: AgentsView;
+  }
 }
 
-/**
- * While `dirty`, nothing leaves the view that shows it (a card clicked on the canvas, a row in the
- * sidebar, ⌘K, a link): `hold` runs instead, to say why and how to go on. `resume` goes where the
- * user was going, once the work is saved or discarded (it's held again while still dirty).
- */
+/** Subscribe once in the browser. The page changes only after the router accepts a
+ * navigation, including links, Back and Forward. Keep launch coordinates and the
+ * originating automation tab on their history entry, out of shared URLs. */
+export function bindAgentsHistory(h: RouterHistory) {
+  history = h;
+  let previous = h.location;
+  function read() {
+    const location = h.location;
+    const parsed = viewFromPath(location.pathname);
+    const saved = location.state.agentsView;
+    const view = saved && pathFor(saved) === location.pathname ? saved : parsed;
+    if (!view) from = undefined;
+    else if (location.state.agentsFrom !== undefined) from = location.state.agentsFrom;
+    else if (!state.open && previous.state.__TSR_index < location.state.__TSR_index) from = previous.state.__TSR_index;
+    previous = location;
+    const next: AgentsSurface = { open: !!view, view: view ?? { kind: "canvas" } };
+    if (state.open === next.open && sameView(state.view, next.view)) return;
+    state = next;
+    for (const l of listeners) l();
+  }
+  from = undefined;
+  read();
+  return h.subscribe(read);
+}
+
+/** Refuse a navigation immediately so Back restores the editing URL too. Discard
+ * retries the same navigation after the editor releases its guard. */
 export function useLeaveGuard(dirty: boolean, hold: (resume: () => void) => void) {
   const latest = useRef(hold);
   useEffect(() => {
@@ -73,12 +87,16 @@ export function useLeaveGuard(dirty: boolean, hold: (resume: () => void) => void
   });
   useEffect(() => {
     if (!dirty) return;
-    const h = (resume: () => void) => latest.current(resume);
-    holds.push(h);
-    return () => {
-      const i = holds.lastIndexOf(h);
-      if (i >= 0) holds.splice(i, 1);
-    };
+    return history.block({
+      blockerFn: ({ currentLocation, nextLocation, action }) => {
+        latest.current(() => {
+          if (action === "PUSH") history.push(nextLocation.href, nextLocation.state);
+          else if (action === "REPLACE") history.replace(nextLocation.href, nextLocation.state);
+          else history.go(nextLocation.state.__TSR_index - currentLocation.state.__TSR_index);
+        });
+        return true;
+      },
+    });
   }, [dirty]);
 }
 
@@ -105,47 +123,57 @@ export const agentsSurface = {
   get: () => state,
 };
 
-/** Open the agents (on `view`, else where they were). In the desktop app's main window this opens the Agents window. */
-export function showAgents(view?: AgentsView) {
-  const v = view ?? state.view;
-  if (openAgentsWindow(v.kind === "thread" ? { kind: "thread", thread: v.thread } : v.kind === "settings" || v.kind === "automations" ? { kind: "canvas" } : { kind: v.kind })) return;
-  set({ open: true, view: v });
+/** In the desktop app's main window the canvas lives in a separate window. */
+export function showAgents(view: AgentsView = state.view) {
+  const target: AgentsTarget = view.kind === "thread" ? view : { kind: view.kind === "automations" ? "canvas" : view.kind };
+  if (openAgentsWindow(target)) return;
+  setAgentsView(view);
 }
 
 export function hideAgents() {
-  set({ ...state, open: false });
+  const index = history.location.state.__TSR_index;
+  if (from !== undefined && from < index) history.go(from - index);
+  else history.push("/dashboard");
 }
 
-/** Show `view` without opening or closing anything. */
+/** Only the agents' owner and demo options travel between views. */
+export function agentsHref(view: AgentsView, search = history.location.search) {
+  const { demo, still, owner } = parseSearch(search);
+  return pathFor(view) + stringifySearch({ demo, still, owner });
+}
+
 export function setAgentsView(view: AgentsView) {
-  set({ ...state, view });
+  if (state.open && sameView(view, state.view)) return;
+  history.push(agentsHref(view), { agentsView: view, agentsFrom: state.open ? from : history.location.state.__TSR_index });
 }
 
 export function useAgentsSurface(): AgentsSurface {
   return useSyncExternalStore(agentsSurface.subscribe, agentsSurface.get, agentsSurface.get);
 }
 
-/**
- * `#agents`, `#agents/new`, `#agents/thr_…`, `#agents/settings/m:…`, `#agents/automations[/runs |
- * /templates | /new[/<template>] | /<id>[/edit | /settings | /runs[/<run>[/<thread>]]]]`: a link that
- * opens the popup on any dashboard page.
- */
-export function viewFromHash(hash: string): AgentsView | null {
-  // A query after the view (`#agents/settings/owner?linear=connected`: a redirect that appended
-  // one to a path with a hash) is the page's, not the view's.
-  const m = /^#agents(?:\/([^?&]+))?(?:[?&].*)?$/.exec(hash);
+/** Connect and Shares have their own routes alongside the canvas. */
+export function viewFromPath(path: string): AgentsView | null {
+  const m = /^\/dashboard\/agents(?:\/([^?#]*))?$/.exec(path);
   if (!m) return null;
-  const rest = m[1] ? decodeURIComponent(m[1]) : "";
-  if (!rest) return { kind: "canvas" };
-  if (rest === "new") return { kind: "new" };
-  if (rest.startsWith("settings/")) return { kind: "settings", target: rest.slice(9) };
-  if (rest === "automations" || rest.startsWith("automations/")) return automationsFromPath(rest.split("/").slice(1).filter(Boolean));
-  return { kind: "thread", thread: rest };
+  if (!m[1]) return { kind: "canvas" };
+  let parts: string[];
+  try {
+    parts = m[1].split("/").map(decodeURIComponent);
+  } catch {
+    return null;
+  }
+  const [first, target] = parts;
+  if (first === "connect" || first === "shares") return null;
+  if (first === "new") return { kind: "new" };
+  if (first === "settings" && target) return { kind: "settings", target };
+  if (first === "automations") return automationsFromPath(parts.slice(1));
+  return { kind: "thread", thread: first };
 }
 
 function automationsFromPath(p: string[]): AutomationsView {
   const v: AutomationsView = { kind: "automations" };
   if (!p.length) return v;
+  if (p[0] === "runs" && p[1]) return { ...v, list: "runs", tab: "runs", run: p[1], ...(p[2] ? { thread: p[2] } : {}) };
   if (p[0] === "runs" || p[0] === "templates" || p[0] === "notices") return p.length === 1 ? { ...v, list: p[0] } : v;
   if (p[0] === "new") return p[1] ? { ...v, open: "new", template: p[1] } : { ...v, open: "new" };
   const open = { ...v, open: p[0] };
@@ -154,40 +182,27 @@ function automationsFromPath(p: string[]): AutomationsView {
   return open;
 }
 
-export function hashFor(view: AgentsView): string {
+export function pathFor(view: AgentsView): string {
   switch (view.kind) {
     case "canvas":
-      return "#agents";
+      return "/dashboard/agents";
     case "new":
-      return "#agents/new";
+      return "/dashboard/agents/new";
     case "settings":
-      return `#agents/settings/${encodeURIComponent(view.target)}`;
+      return `/dashboard/agents/settings/${encodeURIComponent(view.target)}`;
     case "thread":
-      return `#agents/${encodeURIComponent(view.thread)}`;
+      return `/dashboard/agents/${encodeURIComponent(view.thread)}`;
     case "automations": {
       const e = encodeURIComponent;
-      if (!view.open) return view.list ? `#agents/automations/${view.list}` : "#agents/automations";
-      if (view.open === "new") return view.template ? `#agents/automations/new/${e(view.template)}` : "#agents/automations/new";
-      const base = `#agents/automations/${e(view.open)}`;
+      if (!view.open && view.run) return `/dashboard/agents/automations/runs/${e(view.run)}${view.thread ? `/${e(view.thread)}` : ""}`;
+      if (!view.open) return view.list ? `/dashboard/agents/automations/${view.list}` : "/dashboard/agents/automations";
+      if (view.open === "new") return view.template ? `/dashboard/agents/automations/new/${e(view.template)}` : "/dashboard/agents/automations/new";
+      const base = `/dashboard/agents/automations/${e(view.open)}`;
       if (view.tab === "edit" || view.tab === "settings") return `${base}/${view.tab}`;
       if (view.tab === "runs") return view.run ? `${base}/runs/${e(view.run)}${view.thread ? `/${e(view.thread)}` : ""}` : `${base}/runs`;
       return base;
     }
   }
-}
-
-/**
- * Write what's open into the URL, with a history entry for each level opened (the popup over the
- * page, then a panel over the canvas): Back closes the newest level, as a phone's back gesture
- * should, instead of leaving the dashboard. Closing a level from the UI goes back over the entry it
- * pushed (the hash change that follows sets the view it already has). Same level: replaced.
- */
-export function writeAgentsUrl(url: string, depth: number, wasDepth: number) {
-  const h = window.history;
-  const state = (h.state ?? {}) as Record<string, unknown>;
-  if (depth > wasDepth) h.pushState({ ...state, agentsDepth: depth }, "", url);
-  else if (depth < wasDepth && state.agentsDepth === wasDepth) h.back();
-  else h.replaceState(h.state, "", url);
 }
 
 /** ⌘N or ⌘⇧O (Ctrl elsewhere): a new agent, T3's `chat.new` bindings. */

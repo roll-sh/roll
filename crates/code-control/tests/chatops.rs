@@ -249,6 +249,7 @@ impl World {
         let resp = self.a.send(Request::get(format!("/v1/code/chat/slack/oauth?code=grant-1&state={state}")).body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let to = resp.headers()["location"].to_str().unwrap().to_string();
+        assert!(to.contains("/dashboard/agents/settings/owner?"), "{to}");
         assert!(to.contains("connected=Acme"), "{to}");
         let v = self.a.ok_as("GET", "/v1/code/agents/acme/integrations", &self.owner).await;
         v["slack"]["installs"].as_array().unwrap().iter().find(|i| i["team_id"] == team).unwrap()["id"].as_str().unwrap().to_string()
