@@ -38,7 +38,9 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE INDEX IF NOT EXISTS releases_repo ON releases (repo_id, created_ms);
 -- A release's uploaded files (GitHub's release assets): the bytes are one object under
 -- `object_key`, never rewritten; `downloads` counts the ones served. `created_ms` in unix
--- milliseconds.
+-- milliseconds. `state`: 'uploading' (the row comes first and holds the name and the limits while
+-- the bytes come), 'ready' (shown and served), 'deleting' (its object goes, then the row): a row
+-- left 'uploading' or 'deleting' an hour is swept with its object, so no object outlives its row.
 CREATE TABLE IF NOT EXISTS release_assets (
     id TEXT PRIMARY KEY,
     release_id TEXT NOT NULL,
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS release_assets (
     uploaded_by TEXT,
     downloads INTEGER NOT NULL DEFAULT 0,
     created_ms INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready',
     UNIQUE (release_id, name)
 );
 "#;
@@ -147,7 +150,7 @@ fn seen(code: &Code, r: &crate::model::RepoRow, x: &Row) -> Result<Seen> {
         None => None,
     };
     let assets = code.db.sql().query(
-        "SELECT id, name, size, content_type, downloads, created_ms FROM release_assets WHERE release_id = ? ORDER BY created_ms, id",
+        "SELECT id, name, size, content_type, downloads, created_ms FROM release_assets WHERE release_id = ? AND state = 'ready' ORDER BY created_ms, id",
         params![x.id],
         |a| {
             Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?,
@@ -468,16 +471,19 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         // As it was when it went (read in the same write), and never the latest any more.
         let Some(was) = one_in(c, &r.id, &id)? else { return Ok::<_, Error>(None) };
         c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])?;
-        // Its files go with it: their rows here, their objects once this is in.
-        let keys: Vec<String> = c.query("SELECT object_key FROM release_assets WHERE release_id = ?", params![id], |a| a.get(0))?;
-        c.execute("DELETE FROM release_assets WHERE release_id = ?", params![id])?;
+        // Its files go with it: marked 'deleting' here, then each object and its row once this is
+        // in (a crash between leaves rows the sweep finishes, never an object nothing names).
+        let keys: Vec<(String, String)> = c.query("SELECT id, object_key FROM release_assets WHERE release_id = ?", params![id], |a| Ok((a.get(0)?, a.get(1)?)))?;
+        c.execute("UPDATE release_assets SET state = 'deleting', created_ms = ? WHERE release_id = ?", params![code_store::now_ms(), id])?;
         let ev = event("deleted", shape(&was, &s, false));
         promised.promise(c, &r.id, "release", &id, Some(&ev))?;
         Ok(Some((promised, ev, keys)))
     })?;
     let Some((mut promised, ev, keys)) = gone else { return Err(Error::NotFound(format!("release {id}"))) };
-    for k in keys {
-        let _ = code.objects.delete(&k).await;
+    for (asset, key) in keys {
+        if code.objects.delete(&key).await.is_ok() {
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?));
+        }
     }
     code.emit_kept(&mut promised, &r.id, "release", ev);
     Ok(StatusCode::NO_CONTENT)
@@ -531,26 +537,13 @@ async fn upload_asset(
     if !valid_asset_name(&name) {
         return Err(Error::Invalid(format!("{name:?} isn't a file name a release holds")));
     }
-    let (count, taken): (i64, i64) = code.db.sql().query_row(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN name = ? THEN 1 ELSE 0 END), 0) FROM release_assets WHERE release_id = ?",
-        params![name, x.id],
-        |a| Ok((a.get(0)?, a.get(1)?)),
-    )?;
-    if taken > 0 {
-        return Err(Error::Coded(409, "asset_exists", format!("{} has a file named {name}", x.tag)));
-    }
-    if count >= MAX_ASSETS {
-        return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
-    }
-    let held: i64 = code.db.sql().query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?", params![r.id], |a| a.get(0))?;
-    if held >= MAX_REPO_ASSET_BYTES {
-        return Err(repo_full());
-    }
     // One of the caller's stream slots while the bytes come (the event streams' and archives' limits).
     let _slot = match code.stream_permit(crate::api::stream_key(&code, &caller, &parts)) {
         Ok(p) => p,
         Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
     };
+    // What earlier uploads or deletions of this repo left half done goes first.
+    sweep(&code, &r.id).await;
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -559,6 +552,37 @@ async fn upload_asset(
         .to_string();
     let asset = new_id("ras");
     let key = format!("{}{asset}", assets_prefix(&r.id));
+    let now = code_store::now_ms();
+    let by = code.credit(&caller).map(|c| c.owner_id);
+    // The row first, 'uploading': it holds the name and a place in the limits, and if the bytes
+    // never finish (a disconnect, a crash) the sweep finds it and takes its object.
+    code.db.sql().write(|c| {
+        if one_in(c, &r.id, &x.id)?.is_none() {
+            return Err(Error::NotFound(format!("release {id}")));
+        }
+        let (count, taken, held): (i64, i64, i64) = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ?), \
+                    (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ?), \
+                    (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?)",
+            params![x.id, x.id, name, r.id],
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)),
+        )?;
+        if taken > 0 {
+            return Err(Error::Coded(409, "asset_exists", format!("{} has a file named {name}", x.tag)));
+        }
+        if count >= MAX_ASSETS {
+            return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
+        }
+        if held >= MAX_REPO_ASSET_BYTES {
+            return Err(repo_full());
+        }
+        c.execute(
+            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms, state) \
+             VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'uploading')",
+            params![asset, x.id, r.id, name, content_type, key, by, now],
+        )?;
+        Ok(())
+    })?;
     // Counted as it streams: past the limit the upload stops, never buffers the rest.
     let mut seen = 0u64;
     let counted = futures::StreamExt::map(body.into_data_stream(), move |chunk| {
@@ -569,48 +593,57 @@ async fn upload_asset(
         }
         Ok::<_, std::io::Error>(chunk)
     });
-    let size = match code.objects.upload(&key, tokio_util::io::StreamReader::new(counted)).await {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = code.objects.delete(&key).await;
-            return Err(if format!("{e:#}").contains(TOO_BIG) {
-                Error::Coded(413, "asset_too_large", format!("a release's file is at most {} GiB", MAX_ASSET >> 30))
-            } else {
-                Error::Internal(e)
-            });
-        }
+    let uploaded = code.objects.upload(&key, tokio_util::io::StreamReader::new(counted)).await;
+    let done = match uploaded {
+        Ok(size) => code.db.sql().write(|c| {
+            // The release (and so this row) may have gone meanwhile; the repo's bytes are counted
+            // again with this file's real size.
+            let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND id <> ?", params![r.id, asset], |a| a.get(0))?;
+            if held + size as i64 > MAX_REPO_ASSET_BYTES {
+                return Err(repo_full());
+            }
+            let n = c.execute("UPDATE release_assets SET size = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![size as i64, asset])?;
+            if n == 0 {
+                return Err(Error::Coded(409, "asset_exists", format!("{} is gone", x.tag)));
+            }
+            Ok(size)
+        }),
+        Err(e) => Err(if format!("{e:#}").contains(TOO_BIG) {
+            Error::Coded(413, "asset_too_large", format!("a release's file is at most {} GiB", MAX_ASSET >> 30))
+        } else {
+            Error::Internal(e)
+        }),
     };
-    let now = code_store::now_ms();
-    let by = code.credit(&caller).map(|c| c.owner_id);
-    let stored = code.db.sql().write(|c| {
-        // The release may have gone meanwhile, or another upload taken the name: nothing stored.
-        if one_in(c, &r.id, &x.id)?.is_none() {
-            return Ok::<_, Error>(false);
+    match done {
+        Ok(size) => Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000 })))),
+        Err(e) => {
+            // Not stored: the object, then its row (a crash in between is the sweep's).
+            let _ = code.objects.delete(&key).await;
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?));
+            Err(e)
         }
-        // The limits again, as they stand now: uploads at once each passed the first look.
-        let (count, held): (i64, i64) = c.query_row(
-            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ?), (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?)",
-            params![x.id, r.id],
-            |a| Ok((a.get(0)?, a.get(1)?)),
-        )?;
-        if count >= MAX_ASSETS {
-            return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
-        }
-        if held + size as i64 > MAX_REPO_ASSET_BYTES {
-            return Err(repo_full());
-        }
-        Ok(c.execute(
-            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-            params![asset, x.id, r.id, name, size as i64, content_type, key, by, now],
-        )? == 1)
-    });
-    if !matches!(stored, Ok(true)) {
-        let _ = code.objects.delete(&key).await;
-        stored?;
-        return Err(Error::Coded(409, "asset_exists", format!("{} has a file named {name}, or is gone", x.tag)));
     }
-    Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000 }))))
+}
+
+/// How long a file may stay half uploaded or half deleted before the sweep takes it.
+const HALF_DONE_MS: i64 = 60 * 60 * 1000;
+
+/// Take what a repo's uploads or deletions left half done (an hour or more): each row's object,
+/// then the row. Runs at an upload, on the repo's owner; a repo's deletion takes the rest.
+async fn sweep(code: &Code, repo: &str) {
+    let cutoff = code_store::now_ms() - HALF_DONE_MS;
+    let stale: Vec<(String, String)> = code
+        .db
+        .sql()
+        .query("SELECT id, object_key FROM release_assets WHERE repo_id = ? AND state IN ('uploading', 'deleting') AND created_ms < ?", params![repo, cutoff], |a| {
+            Ok((a.get(0)?, a.get(1)?))
+        })
+        .unwrap_or_default();
+    for (id, key) in stale {
+        if code.objects.delete(&key).await.is_ok() {
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![id])?));
+        }
+    }
 }
 
 fn repo_full() -> Error {
@@ -632,7 +665,7 @@ async fn download_asset(State(code): S, caller: Caller, Path((owner, repo, id, a
     let (name, content_type, key): (String, String, String) = code
         .db
         .sql()
-        .query_row("SELECT name, content_type, object_key FROM release_assets WHERE id = ? AND release_id = ?", params![asset, x.id], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))
+        .query_row("SELECT name, content_type, object_key FROM release_assets WHERE id = ? AND release_id = ? AND state = 'ready'", params![asset, x.id], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))
         .optional()?
         .ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
     let (stream, size) = code.objects.get_stream(&key, None).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
@@ -657,16 +690,21 @@ async fn download_asset(State(code): S, caller: Caller, Path((owner, repo, id, a
 async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<StatusCode> {
     let r = code.writable(&caller, &owner, &repo)?;
     refuse_bot(&caller)?;
+    // Marked 'deleting' (gone from view at once), then its object, then its row: a crash between
+    // leaves a row the sweep finishes, never an object nothing names.
     let key: Option<String> = code.db.sql().write(|c| {
-        let key: Option<String> =
-            c.query_row("SELECT object_key FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ?", params![asset, id, r.id], |a| a.get(0)).optional()?;
+        let key: Option<String> = c
+            .query_row("SELECT object_key FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state = 'ready'", params![asset, id, r.id], |a| a.get(0))
+            .optional()?;
         if key.is_some() {
-            c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?;
+            c.execute("UPDATE release_assets SET state = 'deleting', created_ms = ? WHERE id = ?", params![code_store::now_ms(), asset])?;
         }
         Ok::<_, Error>(key)
     })?;
     let key = key.ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
-    let _ = code.objects.delete(&key).await;
+    if code.objects.delete(&key).await.is_ok() {
+        code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?))?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
