@@ -76,7 +76,7 @@ export function Directory({ repo, rev, path, data: { tree, last, readme, now }, 
   const full = repo.full_name;
   return (
     <div className={flat ? "flex min-w-0 flex-1 flex-col" : "space-y-6"}>
-      <KeysTarget rev={rev} permalink={treeHref(full, tree.changeset, path)} />
+      <KeysTarget rev={rev} permalink={treeHref(full, tree.changeset, path)} at={tree.changeset} />
       <FileTable
         repo={full}
         rev={rev}

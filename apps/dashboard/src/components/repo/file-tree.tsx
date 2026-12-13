@@ -8,7 +8,8 @@ import { byKindThenName, EntryIcon } from "./entry-icon";
 import { Highlighted, loadPaths, matchPaths, type AllPaths } from "./finder";
 import { blobHref, treeHref } from "./paths";
 
-/** Directories read so far, by `repo@rev:path`: going from file to file never asks twice, and a tree drawn again has them at once. */
+/** Directories read so far, by `repo@rev:path`, `rev` the changeset the page read (a landing reads
+ *  anew): going from file to file never asks twice, and a tree drawn again has them at once. */
 const reading = new Map<string, Promise<TreeEntry[]>>();
 const listed = new Map<string, TreeEntry[]>();
 function list(repo: string, rev: string, path: string) {
@@ -69,6 +70,8 @@ const ancestors = (path: string, dir: boolean) => {
 interface TreeState {
   repo: string;
   rev: string;
+  /** The changeset the page read `rev` as: what's listed is read at it (links keep `rev`). */
+  at: string;
   /** The entry the page shows, or the one a click is on its way to. */
   current: string;
   /** Clicked and still loading: somewhere other than the page. */
@@ -89,6 +92,7 @@ const Tree = createContext<TreeState | null>(null);
 export function TreePanel({
   repo,
   rev,
+  at,
   path,
   dir,
   action,
@@ -97,6 +101,8 @@ export function TreePanel({
 }: {
   repo: string;
   rev: string;
+  /** The changeset the page read `rev` as (the tree lists at it). */
+  at?: string;
   path: string;
   dir: boolean;
   action?: ReactNode;
@@ -134,6 +140,7 @@ export function TreePanel({
     () => ({
       repo,
       rev,
+      at: at || rev,
       current: going ?? path,
       going: going === path ? null : going,
       go: setGoing,
@@ -144,7 +151,7 @@ export function TreePanel({
         redraw();
       },
     }),
-    [repo, rev, path, going, folders],
+    [repo, rev, at, path, going, folders],
   );
 
   const keys = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -231,14 +238,14 @@ function Matches({ q, best }: { q: string; best: RefObject<string | null> }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
-    loadPaths(t.repo, t.rev).then(
+    loadPaths(t.repo, t.at).then(
       (p) => alive && setAll(p),
       () => alive && setFailed(true),
     );
     return () => {
       alive = false;
     };
-  }, [t.repo, t.rev]);
+  }, [t.repo, t.at]);
   const results = useMemo(() => (all ? matchPaths(all.paths, q, 80) : []), [all, q]);
   useEffect(() => {
     best.current = results[0]?.path ?? null;
@@ -294,21 +301,21 @@ function Matches({ q, best }: { q: string; best: RefObject<string | null> }) {
 }
 
 function Level({ dir }: { dir: string }) {
-  const { repo, rev } = useContext(Tree)!;
-  const key = `${repo}@${rev}:${dir}`;
+  const { repo, at } = useContext(Tree)!;
+  const key = `${repo}@${at}:${dir}`;
   const [entries, setEntries] = useState<TreeEntry[] | null>(() => listed.get(key) ?? null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
     setFailed(false);
-    list(repo, rev, dir).then(
+    list(repo, at, dir).then(
       (e) => alive && setEntries(e),
       () => alive && setFailed(true),
     );
     return () => {
       alive = false;
     };
-  }, [repo, rev, dir]);
+  }, [repo, at, dir]);
   if (failed) return <p className="px-2 py-1 text-[12px] text-subtle">Couldn&apos;t read this folder.</p>;
   if (!entries)
     return (
