@@ -1359,6 +1359,43 @@ async fn a_revoked_logins_local_agent_answers_a_refusal_within_one_poll() {
     assert!(body.contains("refused the agent's login") && !body.contains("fake-"), "{body}");
 }
 
+/// `--write` (the Kubernetes injector's file for an app that reads only a file): the agent's
+/// folder is in the file (0600) before the agent listens, `--health` (the sidecar's exec probe)
+/// says it's ready, a change rewrites the file whole, and roll's refusal removes it. No value is
+/// logged.
+#[tokio::test]
+async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses() {
+    let s = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "production"];
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-hello", "QUOTE=fake it's"]].concat(), None).await;
+    let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "agent", "--for-env", "production"], None).await.trim().to_string();
+    let file = s._dir.path().join("run").join("values.env");
+    let a = local_agent(&s, &[("ROLL_TOKEN", &token)], &["--write", file.to_str().unwrap()]).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "GREETING=fake-hello\nQUOTE=\"fake it's\"\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let port = a.url.rsplit(':').next().unwrap().to_string();
+    ok(&s.api, &[], &["secrets", "agent", "--health", "--port", &port], None).await;
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
+    let started = std::time::Instant::now();
+    while !std::fs::read_to_string(&file).unwrap_or_default().contains("GREETING=fake-two") {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the file wasn't written again: {}", a.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(s.tokens.lock().unwrap().remove(&token).is_some());
+    ok(&s.api, &[], &[&at[..], &["set", "OTHER=fake-three"]].concat(), None).await;
+    let started = std::time::Instant::now();
+    while file.exists() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the file outlived roll's refusal: {}", a.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(roll(&s.api, &[], &["secrets", "agent", "--health", "--port", &port], None).await.code, Some(0), "not ready once the file is gone");
+    assert!(!a.log.lock().unwrap().contains("fake-"), "never a value: {}", a.log.lock().unwrap());
+}
+
 /// A local agent started with `--fallback` keeps answering through an outage: from memory while
 /// it runs, then, restarted while roll is still down, from its file (encrypted, 0600); once roll
 /// is back it follows the folder again and a change reaches it.
