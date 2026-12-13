@@ -364,7 +364,9 @@ async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &
     if size <= part {
         // Read again for each try: a streamed body goes once.
         let bytes = bytes::Bytes::from(tokio::fs::read(file).await?);
-        let path = format!("{assets}?name={}{instead}", enc(name));
+        // One key for every try: one sent again after its answer was lost gets the stored file back.
+        let key: String = roll_crypto::random_array::<16>().iter().map(|b| format!("{b:02x}")).collect();
+        let path = format!("{assets}?name={}{instead}&key={key}", enc(name));
         let res = sent_again(|| {
             Ok(c.request(Method::POST, &path)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")

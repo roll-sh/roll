@@ -119,7 +119,11 @@ export function createReleasesApi(base: string, token?: string | (() => string |
       const assets = `${rp(repo)}/${enc(id)}/assets`;
       // In place of another of the release's files (its id): it takes that one's place once it's in.
       const instead = replaces ? `&replaces=${enc(replaces)}` : "";
-      if (file.size <= partSize) return (await again(() => send(`${assets}?name=${enc(file.name)}${instead}`, "POST", file, type, (loaded) => onProgress?.(loaded, file.size), signal), signal)) as ReleaseAsset;
+      if (file.size <= partSize) {
+        // One key for every try: one sent again after its answer was lost gets the stored file back.
+        const key = crypto.randomUUID();
+        return (await again(() => send(`${assets}?name=${enc(file.name)}${instead}&key=${key}`, "POST", file, type, (loaded) => onProgress?.(loaded, file.size), signal), signal)) as ReleaseAsset;
+      }
       const begun = await call<{ id: string; part_size: number; parts: number }>(
         "POST",
         `${assets}/uploads?name=${enc(file.name)}&size=${file.size}&part_size=${partSize}&content_type=${enc(type)}${instead}`,
