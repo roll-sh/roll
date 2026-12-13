@@ -1,6 +1,6 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Check, Copy, History, Link2, StepBack, WrapText, X } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as KeyEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
 import { codeApi, type Blame } from "@/lib/code-api";
@@ -158,9 +158,34 @@ export function CodeLines({
   }, [prose, selected, show]);
 
   const bl = useBlame(blame, lines.length);
+  // The numbers are one tab stop (a roving one): the selection's first line, else the line the
+  // arrows last moved to, else the first. ↑ ↓ (shift: extend the selection), Page Up/Down, Home and
+  // End move it, Enter selects.
+  const [stop, setStop] = useState(1);
+  const from = range?.[0];
+  useEffect(() => {
+    if (from) setStop(from);
+  }, [from]);
+  const focusLine = (n: number) => document.getElementById(`L${n}`)?.querySelector<HTMLElement>("td[data-n] a")?.focus({ preventScroll: false });
+  const onKeys = (e: KeyEvent<HTMLTableSectionElement>) => {
+    const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
+    if (!cell || e.metaKey || e.ctrlKey || e.altKey) return;
+    const n = Number(cell.dataset.n);
+    const step: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: 20, PageUp: -20, Home: -Infinity, End: Infinity };
+    if (!(e.key in step)) return;
+    e.preventDefault();
+    const next = Math.min(lines.length, Math.max(1, n + step[e.key]));
+    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      if (anchor.current == null || !range) anchor.current = n;
+      select(next, true);
+    }
+    setStop(next);
+    focusLine(next);
+  };
   const jump = useCallback(
     ([a, b]: Lines) => {
       setJumping(false);
+      setStop(a);
       anchor.current = a;
       show([a, b], true);
       const row = document.getElementById(`L${a}`);
@@ -225,28 +250,7 @@ export function CodeLines({
         {jumping && <GoToLine max={lines.length} onGo={jump} onClose={() => setJumping(false)} />}
       </div>
       <BlameNoteBar blame={bl} />
-      <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
-        <table className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]">
-          <tbody onPointerDown={onDown} onPointerOver={onOver}>
-            {lines.map((line, i) => (
-              <Line
-                key={i}
-                n={i + 1}
-                line={line}
-                on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
-                wrap={wrap}
-                pin={pin}
-                blamed={!!bl.rows}
-                row={bl.rows?.[i]}
-                repo={blame?.repo ?? ""}
-                path={blame?.path ?? ""}
-                now={bl.now}
-                select={select}
-              />
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {/* Fixed at the window's foot, but first after the toolbar for Tab: a long file's lines don't stand before it. */}
       {range && (
         <div role="toolbar" aria-label="Selected lines" className="pop pop-in fixed bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-full py-1 pr-1 pl-1 text-[12.5px] motion-reduce:animate-none sm:pl-4">
           <span className="mr-2 font-mono text-[12px] whitespace-nowrap text-muted tabular-nums max-sm:hidden">{range[0] === range[1] ? `Line ${range[0]}` : `Lines ${range[0]}–${range[1]}`}</span>
@@ -267,6 +271,29 @@ export function CodeLines({
           </button>
         </div>
       )}
+      <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
+        <table className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]">
+          <tbody onPointerDown={onDown} onPointerOver={onOver} onKeyDown={onKeys}>
+            {lines.map((line, i) => (
+              <Line
+                key={i}
+                n={i + 1}
+                line={line}
+                on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
+                stop={i + 1 === Math.min(stop, lines.length)}
+                wrap={wrap}
+                pin={pin}
+                blamed={!!bl.rows}
+                row={bl.rows?.[i]}
+                repo={blame?.repo ?? ""}
+                path={blame?.path ?? ""}
+                now={bl.now}
+                select={select}
+              />
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -310,6 +337,7 @@ const Line = memo(function Line({
   n,
   line,
   on,
+  stop,
   wrap,
   pin,
   blamed,
@@ -322,6 +350,8 @@ const Line = memo(function Line({
   n: number;
   line: string | Token[];
   on: boolean;
+  /** The numbers' one tab stop. */
+  stop: boolean;
   wrap: boolean;
   pin: boolean;
   blamed: boolean;
@@ -344,6 +374,7 @@ const Line = memo(function Line({
       >
         <a
           href={`#L${n}`}
+          tabIndex={stop ? 0 : -1}
           onClick={(e) => {
             e.preventDefault();
             // The pointer selected on its way down; the keyboard (Enter on the number) selects here.
