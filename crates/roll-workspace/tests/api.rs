@@ -49,7 +49,7 @@ impl Api {
         let req = Request::builder().method(method).uri(path).header("content-type", "application/json");
         let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
         if let Some(u) = user {
-            let signed_in = roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: false, code_owner: None, session: "ses_test".into() };
+            let signed_in = roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_test".into() };
             req.extensions_mut().insert(signed_in);
             // What rolld's gate adds: the person's memberships as their session's grant, now.
             let scope = roll_auth::roles::session_scope(&self.ws.memberships_of(u).unwrap());
@@ -1089,7 +1089,7 @@ async fn shortcuts_reach_only_whats_in_your_orgs_and_go_when_you_leave() {
 
     // A token never reads or keeps them: they're the person's own.
     let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/shortcuts").body(Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, session: "ses_test".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_test".into() });
     req.extensions_mut().insert(roll_auth::Grant { id: "tok_1".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Default::default()), user: Some("usr_bob".into()), ask_otherwise: false, consented: false });
     assert_eq!(api.router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
 

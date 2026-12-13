@@ -31,7 +31,7 @@ fn server() -> Server {
     let api = rt.block_on(async move {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let ana = roll_auth::SignedIn { user: "usr_ana".into(), handle: "ana".into(), admin: true, code_owner: None, session: "ses_ana".into() };
+        let ana = roll_auth::SignedIn { user: "usr_ana".into(), handle: "ana".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_ana".into() };
         let router = roll_workspace::router(w).layer(axum::Extension(ana));
         tokio::spawn(async move { axum::serve(l, router).await });
         format!("http://{addr}")

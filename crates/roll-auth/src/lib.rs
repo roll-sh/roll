@@ -538,8 +538,21 @@ pub struct SignedIn {
     pub admin: bool,
     /// The user's roll code owner (`own_…`), once it exists.
     pub code_owner: Option<String>,
+    /// Until when (ms) the session counts as having proved who it is lately: sudo mode
+    /// (docs/accounts.md), its sign-in or its last confirmation. Resolved with the session on
+    /// every request, never cached. 0 for anything that isn't a session (a person's token, a
+    /// person looked up off a request): it never counts as fresh, and a product asks for
+    /// freshness only of a session ([`SignedIn::fresh_at`]).
+    pub fresh_until: i64,
     /// The session's public id (`ses_…`).
     pub session: String,
+}
+
+impl SignedIn {
+    /// Whether the session proved who it is lately, at `now` (ms).
+    pub fn fresh_at(&self, now: i64) -> bool {
+        self.fresh_until > now
+    }
 }
 
 /// A session that still owes its second factor, in a request's extensions: only the
