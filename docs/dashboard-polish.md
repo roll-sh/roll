@@ -1579,12 +1579,24 @@ script had to look the release up first, and a download that broke started over.
 - Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
   against an ETag that is the file's SHA-256. Only downloads from the first byte count.
 
+## Uploads you can watch and stop (#UPLOAD_PROGRESS)
+
+A release file went up with nothing but "Uploading…" on a disabled button: a 2 GiB file gave no
+sign of how far it was, there was no way to stop it, and closing the tab dropped it silently.
+
+- Each file shows its name (which of how many), a bar and how many bytes are up; Cancel stops it
+  and the files after it, and keeps the ones already up (the server drops the partial one).
+- Closing the tab while a file goes up asks first. Moving to another page in roll lets it finish:
+  it's on the release when you come back.
+- The upload goes through XHR, which reports progress (fetch can't), with the same session, token
+  and CSRF header as before.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The thirteenth review's rest**: upload progress, cancel and a leave guard; a token reader's
-   large private download streamed, not held in memory.
+1. **The thirteenth review's rest**: a token reader's large private download streamed, not held in
+   memory.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
