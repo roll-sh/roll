@@ -1803,12 +1803,21 @@ while you were looking at it didn't show until you left and came back.
 - A stream per person would mean telling it from every write that writes a row, in many places;
   the count is one cheap read, and GitHub's notifications page doesn't stream either.
 
+## The inbox past rows in repos you left (#2647)
+
+The list read pages of a person's rows and skipped the ones in repos they can't read now. Five
+pages of a thousand was the budget: someone with more than 5,000 rows in repos they had left saw
+an empty or short inbox, whatever was behind them.
+
+- The list now works out first which of the repos among a person's rows they read now (a short
+  list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
+  are never read, so no number of them hides the rest.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
-   - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
