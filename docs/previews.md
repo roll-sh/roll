@@ -1342,8 +1342,10 @@ thirty-fourth review found them in the clear.
 
 **Key rotation** (docs/secrets.md, "Key rotation"). With `ROLL_SECRET_KEY_PREVIOUS` set, what the
 previous key sealed still opens, and previews' leader (the singleton `previews`) seals it again
-with the new key, a few pages of 250 a minute, each value replaced only while it's still the one
-read (`roll_keyring::reseal`, `crates/roll-previews/src/store/reseal.rs`): the rules (each pasted
+with the new key, a few pages a minute (250 rows, and at most 8 MiB of sealed values past a page's
+first row: a recording is up to 2 MiB, so one write stays small), one run of them at a time (a slow
+minute's never overlaps the next), each value replaced only while it's still the one
+read (`roll_keyring::reseal`, `Column::bytes`, `crates/roll-previews/src/store/reseal.rs`): the rules (each pasted
 value, `replay_login`'s body, `github.login`'s and `github.logins`' steps; a project's rules count
 once), a preview's own variables, the screenshot links' key, branches' `kept` (live, earlier
 pushes' and restore points'), the writes a replay sends, notes' recordings and drafts, kept
@@ -3552,14 +3554,18 @@ service's: "Notes on every preview", below).
         `shrink.js`). What comes back is the page's picture: kept only a whole WebP within 1 MiB
         whose header says it's no larger than asked, and only the reasons roll knows.
       - **Bounded on the node, once a preview.** Two of these containers run at once on a node
-        (`SHRINKS_AT_ONCE`), however many recordings send photos: a recording takes the node's
-        slot when it reads its first photo past 1 MiB (each picture is read at 1 MiB first; only
-        one past it is read again up to 16 MiB, holding the slot) and lets go when its shrink
-        ends, so a node holds at most two recordings' photos in memory. Past the recording's 4,
-        a picture past 1 MiB isn't read further. A photo is shrunk once a preview: what its
-        shrinking came to is remembered by the photo's SHA-256 and the size asked (the digest
-        the kept WebP is stored by, or why it wasn't kept), and a later recording showing it
-        keeps that, while the preview keeps it.
+        (`SHRINKS_AT_ONCE`), however many recordings send photos, and one project holds at most
+        one of them (`SHRINKS_A_PROJECT`): each picture is read at 1 MiB first; once the
+        recording's other pictures and fonts are read, it takes the node's slot only around
+        reading its photos past 1 MiB again (up to 16 MiB each) and their shrink, so a node holds
+        at most two recordings' photos in memory. A recording that waits 30 s for a slot
+        (`SLOT_WAIT`) keeps those photos out, saying so. Past the recording's 4, a picture past
+        1 MiB isn't read further. A photo is shrunk once a preview: what its shrinking came to is
+        remembered by the photo's SHA-256 and the size asked (the digest the kept WebP is stored
+        by, or the sandbox's verdict on it: it doesn't decode, it's still past 1 MiB, what it made
+        isn't a WebP within 1 MiB), and a later recording showing it keeps that, while the preview
+        keeps it. A shrinking that broke (all of it, or a page that couldn't draw the photo) isn't
+        a verdict: it's asked again 10 minutes later (`FAILED_FOR`).
       - **Or skipped, saying why.** One that can't be shrunk under 1 MiB (or past 16 MiB, a
         bomb, animated, not decoded, past the 4) isn't kept, and roll keeps why with the
         recording (`replay_asset_skips`, gone with it): its route's 404 says so ("roll didn't
@@ -3573,9 +3579,12 @@ service's: "Notes on every preview", below).
       public addresses only, a private address written out refused before the resolver and a
       name resolving only to private ones by `roll_net::PublicOnly`, no redirects, `https:`,
       15 s, a 2xx), at most 384 KiB (`FONT_MAX`, within the recording's fonts' 1 MiB,
-      `FONT_BYTES`), four at once on a node (`OUTSIDE_AT_ONCE`: rolld's client is blocking, so
-      each fetch holds a thread until it's done, and its slot with it), once a preview a URL
-      (what the first fetch came to, kept or why not, is every later recording's), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
+      `FONT_BYTES`), four at once on a node and two of them one project's (`OUTSIDE_AT_ONCE`,
+      `OUTSIDE_A_PROJECT`: rolld's client is blocking, so each fetch holds a thread until it's
+      done, and its slot with it; one not free within 30 s keeps the font out, saying so), once
+      a preview a URL (what the first fetch came to, kept or not a font, is every later
+      recording's; a fetch that failed, a timeout, the network or the site's error, is tried
+      again 10 minutes later), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
       font, whatever its `Content-Type` said. Kept, sealed and served as the preview's own fonts
       are (`…/fonts/{n}`); one not kept says why there. Private addresses only where roll code's
       webhooks may reach them (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development; an open
@@ -3787,7 +3796,9 @@ service's: "Notes on every preview", below).
         on a preview's host carries `Server-Timing: roll;desc="<id>"`, the id of its request line
         (16 random hex digits, nothing else of the request, kept only in the node's memory with the
         line), appended after any `Server-Timing` of the app's own, which stays as the app sent
-        it; and `Timing-Allow-Origin` naming the preview's own hosts (its services' origins, never
+        it but any `roll` entry of its own (an app could echo another visitor's line's id, and the
+        page show that visitor's line): only roll's reaches the browser, and the recorder takes the
+        last; and `Timing-Allow-Origin` naming the preview's own hosts (its services' origins, never
         `*`, appended to the app's own), so a page on one of them can read that and the phases of
         its requests to the others. roll's own answers (the gate's, its pages) carry neither.
     - **Every request its page made, as its browser timed it** (a browser's network tab,
@@ -3812,12 +3823,17 @@ service's: "Notes on every preview", below).
         recorder's `withoutCredentials`; the Rust side is the rule, since the upload is the page's
         word): a host that isn't one of the preview's own keeps its origin and its path, with every
         segment that looks like a credential as `…` (an image CDN's signature,
-        `/image/upload/s--SIG--/…`; a magic link's `/verify/<token>`). A segment looks like one
-        when it's 16 or more of `[A-Za-z0-9_-]` mixing letters and digits; has `--` in it; has a
-        JWT's shape (three parts of `[A-Za-z0-9_-]`, the first two 8 or more each); is 12 or more
-        hex digits; or is 20 or more of base64's alphabet (`[A-Za-z0-9+=_-]`) that isn't a
-        lowercase slug (it has both cases, a digit, `+` or `=`). A masked last segment keeps its
-        file extension (`….jpg`). Words, slugs and short ids stay (`user-123.jpg`,
+        `/image/upload/s--SIG--/…`; a magic link's `/verify/<token>`). A segment is read with its
+        percent-escapes decoded, each of its `:`-joined parts on its own (a signer's
+        `value:time:signature`), and one looks like a credential when it's 16 or more of
+        `[A-Za-z0-9_-]` with a digit and both cases, or 32 or more with a digit and a letter that
+        aren't a slug (words and numbers joined by `-` or `_`); has `--` in it, unless between
+        lowercase words (`icons--sprite.svg`); has a JWT's shape (three parts of `[A-Za-z0-9_-]`,
+        the first 8 or more and the second 8 or more, or the last 20 or more as itsdangerous's),
+        unless every part is a lowercase word (`react-dom.production.min.js`); is 12 or more hex
+        digits; or is 20 or more of base64's alphabets (`[A-Za-z0-9+/=_-]`) with both cases, a
+        `+`, `/` or `=`, or a digit and not a slug. A masked last segment keeps its file extension
+        (`….jpg`). Words, slugs and short ids stay (`user-123.jpg`, `/blog/2024-year-in-review`,
         `getting-started-with-react`). The preview's own hosts' paths (its services', and a host
         whose answer named roll's line) keep only the masking they had: the preview's values, as
         a page's path. Until 2026-12-12 another site's path was kept whole for the project's
@@ -4255,8 +4271,9 @@ service's: "Notes on every preview", below).
       swaps them for `<service>@flows`, and each link to a branched parent from its copy, as a
       deploy sets them; only names the environment has, never `ROLL_PREVIEW_KEY`). The deployment
       is read once a view and every ask names it, so a push deploying while the view starts
-      doesn't move it; roll apps' 409 (a view of that name of another deployment) fails the run,
-      tried again later, never on the preview's own data. roll asks for it
+      doesn't move it; roll apps' 409 `name_taken` (a view of that name of another deployment)
+      fails the run, tried again later, never on the preview's own data (its other 409s are
+      "Where it can't" below). roll asks for it
       again every 0.5 s until it's `ready` (within the flows' time: past it, the run is `late`),
       then the browser joins that view's instance on the service's holder (`ShotOptions.view`),
       never the live one. A view is shut in whatever the environment's egress, takes no traffic
@@ -4447,7 +4464,11 @@ service's: "Notes on every preview", below).
       browser refused, or one that ended between two takes without roll pausing it first (it
       closed itself, its page called `terminate()`, a flow's own click navigated away, a shared
       worker whose last page went, a service worker replaced): the run's flows keep no coverage at
-      all, so their runs replay. Its scripts may be missing from the files the flows name, not only
+      all, so their runs replay, and a change's flows view says why where one does ("replayed: a
+      worker ended before roll could take its coverage"; `visual_review.flows[].replayed_why`:
+      `worker_ended`, `worker_not_attached`, `too_many_worker_scripts`, from `shot.js`'s `why`
+      through `coverage::Off` and the flow's kept coverage at that head; `worker_unmapped` for the
+      lines only). Its scripts may be missing from the files the flows name, not only
       from their lines, and a file no flow names could otherwise be kept as another run's code.
 
     Measured on ai-server (2026-12-13, under a load of 36 to 53 from other work; the run of 8 flows
@@ -5221,7 +5242,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "needs_sign_in" /* fails at a sign-in the same way on main, on a service its flows run signed out on: holds nothing */ | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there, or none of its code is in the push): the head whose result and checkpoints it keeps */; kept_why?: "unchanged" | "not_its_code" /* why: nothing its run starts from changed, or its service was rebuilt but none of the files the push touches is one its run's flows ran on main ("Flows picked by what a change's code reaches") */; sign_in?: string /* needs_sign_in: the service with no sign-in for its flows (github.logins) */; quarantined?: { flaky: number; runs: number } /* in quarantine in its engine (3 or more of main's runs since its last 5 clean ones needed a second try): it runs and reports, never held */ }[]; engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data" }[] /* the other engines the flows didn't replay in at this head, and why: said, never held */ } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "needs_sign_in" /* fails at a sign-in the same way on main, on a service its flows run signed out on: holds nothing */ | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there, or none of its code is in the push): the head whose result and checkpoints it keeps */; kept_why?: "unchanged" | "not_its_code" /* why: nothing its run starts from changed, or its service was rebuilt but none of the files the push touches is one its run's flows ran on main ("Flows picked by what a change's code reaches") */; replayed_why?: "worker_ended" | "worker_not_attached" | "worker_unmapped" | "too_many_worker_scripts" /* replayed where its code might have been left out of the change: main's replay of its steps kept no coverage, its workers' doing (Chromium's) */; sign_in?: string /* needs_sign_in: the service with no sign-in for its flows (github.logins) */; quarantined?: { flaky: number; runs: number } /* in quarantine in its engine (3 or more of main's runs since its last 5 clean ones needed a second try): it runs and reports, never held */ }[]; engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data" }[] /* the other engines the flows didn't replay in at this head, and why: said, never held */ } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;

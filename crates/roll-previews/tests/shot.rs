@@ -676,7 +676,7 @@ async fn a_flows_coverage_says_the_lines_of_a_worker_it_started() {
 /// Where a worker's coverage can't be taken soundly, the run's flows don't say what it ran: a
 /// worker script with no map leaves every flow's lines unsaid, and a worker that ends between
 /// two of roll's takes (it closed itself after answering: what it ran last was never taken) leaves
-/// the flows no coverage at all, so they replay.
+/// the flows no coverage at all, so they replay; each says why.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_roll_cant_cover_soundly_says_no_lines() {
     if !browser_or_skip() {
@@ -687,10 +687,12 @@ async fn a_worker_roll_cant_cover_soundly_says_no_lines() {
     let ran = covered(worker_page(unmapped, None), &[("work", go())]).await;
     assert_eq!(ran.len(), 1);
     assert!(ran[0].whole, "{ran:?}");
-    assert_eq!(ran[0].covered, roll_previews::coverage::Covered { sources: vec!["src/app.ts".into()], unmapped: vec!["/worker.js".into()], ..Default::default() });
+    use roll_previews::coverage::{Covered, Off};
+    assert_eq!(ran[0].covered, Covered { sources: vec!["src/app.ts".into()], unmapped: vec!["/worker.js".into()], off: Some(Off::WorkerUnmapped), ..Default::default() });
     let closes = "onmessage=(e)=>{postMessage(e.data*2);close()};\n//# sourceMappingURL=worker.js.map\n";
     let map = json!({ "version": 3, "sources": ["webpack://shop/./src/worker.ts"], "names": [], "mappings": "AAAA" }).to_string();
     let ran = covered(worker_page(closes, Some(map)), &[("work", go())]).await;
     assert_eq!(ran.len(), 1);
     assert!(!ran[0].whole, "{ran:?}");
+    assert_eq!(ran[0].covered, Covered { off: Some(Off::WorkerEnded), ..Default::default() });
 }
