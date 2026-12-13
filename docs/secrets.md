@@ -1200,13 +1200,25 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     with `key`, `resealed` and `unopened`, a warning when no key there opens it (`deploy.sh
     diagnose` shows warnings).
 
+  - **roll search** (`crates/search-control/src/reseal.rs`, every node; docs/search/architecture.md,
+    "Key rotation"): clusters' passwords, remotes' credentials, export targets' headers and alert
+    rules' webhook secrets in the catalog, on the shared sweep; and everything a cluster seals
+    into its own state in object storage (watches, connector, Fleet and inference secrets, ML
+    Commons credentials, notification channels and secure settings, realms, browser keys' signing
+    secrets, connectors' configuration, repositories' credentials). Only the cluster's owner may
+    write that state, so every load on a rotating node reseals it and records the cluster, and
+    each node wakes the sleeping clusters placed on it, unbilled, a few a minute
+    (`--search-reseal-wakes-per-minute`). A cluster's record counts by the heartbeats' rule too
+    (made after the last node on another key stopped being live). `GET /v1/search`'s `reseal`, to
+    the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
+    ones kept for restoring too) has a record that counts, with every value opened.
+
   Other products reseal only what they write again: the edge's certificates at renewal,
   roll-access's audit chain head at its next row, its digest and MCP Events keys at their
-  scheduled rotation (90 days); the rest (search
-  cluster secrets, roll-access's audit sinks, MCP Events' webhooks and the MCP gateway's upstream
-  credentials, previews' variables) stay sealed with the previous key until they're set again. So keep
-  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts and code report `"resealed":
-  all`: drop it only once each of those was written again, or when losing what wasn't is the point,
+  scheduled rotation (90 days); the rest (roll-access's audit sinks, MCP Events' webhooks and the
+  MCP gateway's upstream credentials, previews' variables) stay sealed with the previous key until
+  they're set again. So keep `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts,
+  code and search report `"resealed": all`: drop it only once each of those was written again, or when losing what wasn't is the point,
   as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
   sealed: they stop working when the previous key goes (each new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a

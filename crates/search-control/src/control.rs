@@ -1057,8 +1057,8 @@ pub struct Control {
     /// Clusters (by catalog id) a delete or a reset is running on: one at a time ([`Operation`]).
     operations: Mutex<HashMap<String, Ops>>,
     reloader: AtomicBool,
-    /// This node's reseal heartbeat, held for its life (`crate::reseal`).
-    _reseal_beat: roll_keyring::reseal::Heartbeat,
+    /// This node's reseal heartbeat, held until it shuts down (`crate::reseal`).
+    reseal_beat: Mutex<Option<roll_keyring::reseal::Heartbeat>>,
     pub(crate) me: OnceLock<Weak<Control>>,
     /// Health alerts' chat way out, HTTP client and worker flag (`crate::alerts`).
     pub(crate) alerts: crate::alerts::Alerts,
@@ -1191,8 +1191,15 @@ impl Control {
         let alerts = crate::alerts::Alerts::new(cfg.alerts_allow_private);
         let exports = crate::exports::Exports::new(cfg.exports_allow_private);
         let history_windows = (cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64);
-        // Every node, rotating or not, says which key it seals with (`crate::reseal`).
-        let reseal_beat = crate::reseal::start_heartbeat(&store);
+        // Every node, rotating or not, says which key it seals with (`crate::reseal`); first, the
+        // cluster records a node on another key superseded go, before this node's first heartbeat
+        // prunes heartbeats a day old.
+        if let Some(s) = &cfg.sealer
+            && let Err(e) = crate::reseal::forget_superseded(&store, &s.key_id())
+        {
+            tracing::warn!(error = %e, "dropping search clusters' superseded reseal records failed");
+        }
+        let reseal_beat = Mutex::new(Some(crate::reseal::start_heartbeat(&store)));
         let control = Arc::new(Self {
             cfg,
             store,
@@ -1206,7 +1213,7 @@ impl Control {
             reloads: Mutex::new(HashSet::new()),
             operations: Mutex::new(HashMap::new()),
             reloader: AtomicBool::new(false),
-            _reseal_beat: reseal_beat,
+            reseal_beat,
             me: OnceLock::new(),
             alerts,
             exports,
@@ -1426,6 +1433,8 @@ impl Control {
 
     pub async fn shutdown_within(&self, timeout: Duration) -> anyhow::Result<()> {
         let r = self.node.shutdown(timeout).await;
+        // Unloaded everything and loads nothing more: it seals nothing from now on.
+        self.reseal_beat.lock().take();
         if let Err(e) = self.sample().await {
             tracing::warn!(error = %e, "search metering failed");
         }

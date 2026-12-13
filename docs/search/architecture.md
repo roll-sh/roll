@@ -725,17 +725,27 @@ A node counts as live for five minutes after its last heartbeat (`roll_keyring::
   on another key, plus the window. While such a node may be live, sleeping clusters aren't woken
   (what it seals would need doing again). Once none is, every cluster recorded before is resealed
   again: woken, or at its next load.
+- Records made before the window's end are dropped while the heartbeat that superseded them is
+  still there, on every pass and as a node starts. So the rule still holds once that heartbeat is a
+  day old and deleted.
 - This sees only nodes that write heartbeats: deploy a build that has them before rotating.
+- Cluster secrets are sealed into object storage, not into the catalog the heartbeats are in. So
+  a node on another key that comes back from a catalog outage of over five minutes counts as
+  stopped, and can seal into a cluster it loads for up to a minute before its next heartbeat says
+  otherwise. The status can read `"all"` for that minute.
 
 A value that no key opens is counted as `unopened` and left as it is, never an error that stops a
 pass. That includes an SMTP credential whose account was pointed at another server since it was
 set. Each alert rule with such a webhook secret counts once.
 
 `GET /v1/search` shows the operator
-`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending, failing}}`.
+`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending, failing}, waiting_until?}`.
 `"all"` means that the catalog's pass is done by the rule above, that every cluster (deleted ones
 kept for restoring too) has a record that counts, and that every value opened. Otherwise
-`resealed` counts what the passes moved so far. It's about the key in `key` only: a node that
+`resealed` counts what the records that count and the catalog's pass moved so far: it can shrink
+when a node on another key beats again, and grow back once its clusters are redone.
+`waiting_until` is there while a node on another key may still be live. It's when that node stops
+counting as live if it doesn't beat again, and until then `pending` stands still. It's about the key in `key` only: a node that
 isn't rotating reports `"all"` for its own key, so compare `key` with the new key's id. When the
 previous key can go is docs/secrets.md's to say.
 

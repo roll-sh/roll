@@ -89,6 +89,9 @@ export interface SearchInfo {
     unopened: number;
     finished_at: number | null;
     clusters: { pending: number; deleted_pending: number; failing: number };
+    /** While a node on another key may still be live: when it stops counting as live unless it
+     * beats again (ms). Until then `pending` stands still. */
+    waiting_until?: number;
   };
 }
 

@@ -170,6 +170,17 @@ pub(crate) fn start_heartbeat(store: &Store) -> Heartbeat {
     Heartbeat::start(store.db().clone(), TABLE, PREFIX, &Keys::of(store))
 }
 
+/// Drops the cluster records under `key` that a node on another key may have written after, while
+/// its heartbeat still says so (it's deleted once a day old): at the node's start, before its
+/// own first heartbeat prunes old ones, and on every pass.
+pub(crate) fn forget_superseded(store: &Store, key: &str) -> anyhow::Result<Option<i64>> {
+    let live_until = store.old_keys_live_until()?;
+    if let Some(l) = live_until {
+        store.forget_reseals_until(key, l)?;
+    }
+    Ok(live_until)
+}
+
 /// Records made at or before this (ms) don't count: a node on another key may have written after.
 fn counts_after(live_until: Option<i64>) -> i64 {
     live_until.unwrap_or(-1)
@@ -183,8 +194,15 @@ impl Store {
         Ok(self.db().read(|c| Ok::<_, code_sql::Error>((keys.sweep().status_at(c, now)?, keys.sweep().old_keys_live_until(c)?)))?)
     }
 
+    /// Drops the records under key `key` made at or before `until` (the newest heartbeat of a
+    /// node on another key, plus the window): they never count, and so they don't count again
+    /// once that heartbeat is a day old and deleted.
+    pub(crate) fn forget_reseals_until(&self, key: &str, until: i64) -> anyhow::Result<usize> {
+        Ok(self.db().write(|x| x.execute("DELETE FROM search_reseal_clusters WHERE key = ?1 AND at <= ?2", code_sql::params![key, until]))?)
+    }
+
     /// Until when a node on another key may still be live: the newest such heartbeat plus the window.
-    fn old_keys_live_until(&self) -> anyhow::Result<Option<i64>> {
+    pub(crate) fn old_keys_live_until(&self) -> anyhow::Result<Option<i64>> {
         let keys = Keys::of(self);
         Ok(self.db().read(|c| keys.sweep().old_keys_live_until(c))?)
     }
@@ -271,12 +289,14 @@ impl Store {
 impl Control {
     /// The reseal under the current deployment key, as `GET /v1/search` shows the operator:
     /// `{key, resealed: "all" | count, unopened, finished_at, clusters: {pending, deleted_pending,
-    /// failing}}`, about the key in `key`. `"all"` once the catalog's pass is done by roll-keyring's
+    /// failing}, waiting_until?}`, about the key in `key` (`waiting_until`: while a node on another
+    /// key may still be live, when it stops being so if it beats no more). `"all"` once the catalog's pass is done by roll-keyring's
     /// rule (it began after every node on another key stopped being live) and every cluster has a
     /// record made after that too, with every value opened. Whether the previous key can go is
     /// docs/secrets.md's ("Key rotation"), not this answer's alone.
     pub fn resealed(&self) -> anyhow::Result<Value> {
-        let (catalog, live_until) = self.store.catalog_resealed(self.db_now()?)?;
+        let now = self.db_now()?;
+        let (catalog, live_until) = self.store.catalog_resealed(now)?;
         let rotating = self.cfg.sealer.as_ref().is_some_and(|s| s.rotating());
         let mut n = match &self.cfg.sealer {
             Some(s) => self.store.reseal_counts(&s.key_id(), counts_after(live_until))?,
@@ -287,13 +307,18 @@ impl Control {
         }
         let all = catalog.all && n.pending == 0 && n.deleted_pending == 0 && n.unopened == 0;
         let count = if all { json!("all") } else { json!(catalog.resealed as i64 + n.resealed) };
-        Ok(json!({
+        let mut out = json!({
             "key": catalog.key,
             "resealed": count,
             "unopened": catalog.unopened as i64 + n.unopened,
             "finished_at": catalog.finished_at,
             "clusters": { "pending": n.pending, "deleted_pending": n.deleted_pending, "failing": n.failing },
-        }))
+        });
+        // A node on another key may still be live: the passes wait for it (`pending` stands still).
+        if let Some(l) = live_until.filter(|l| rotating && now <= *l) {
+            out["waiting_until"] = json!(l);
+        }
+        Ok(out)
     }
 
     /// Reseals loaded cluster `cluster`'s state under the current key and records it, on a node
@@ -365,7 +390,7 @@ impl Control {
     /// while a node on another key may be live: what it seals would need doing again.
     pub async fn reseal_sleeping(&self, after: &mut String) -> anyhow::Result<()> {
         let Some(key) = self.cfg.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id()) else { return Ok(()) };
-        let (now, live_until) = (self.db_now()?, self.store.old_keys_live_until()?);
+        let (now, live_until) = (self.db_now()?, forget_superseded(&self.store, &key)?);
         if live_until.is_some_and(|l| now <= l) {
             return Ok(());
         }
@@ -428,5 +453,37 @@ impl Control {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A cluster record made before an old-key node's last heartbeat never counts, also once that
+    /// heartbeat is a day old and pruned: the pass (and a node's start) drops such records while
+    /// the heartbeat still says so.
+    #[tokio::test]
+    async fn a_record_from_before_an_old_key_node_s_last_word_never_counts_again() {
+        const DAY: i64 = 86_400_000;
+        let s = crate::store::Store::memory().unwrap();
+        let key = super::Keys::of(&s).sealer.key_id();
+        s.insert(&crate::store::tests::cluster("srch_p", "probe"), crate::store::Caps::NONE).await.unwrap();
+        let now = s.db().now_ms().unwrap();
+        s.db()
+            .write(|x| {
+                // Recorded two days ago by a node on the current key, then a node on the old key
+                // was live a minute after (it could load the cluster and seal into it), and stopped.
+                x.execute("INSERT INTO search_reseal_clusters (cluster_id, key, resealed, unopened, at) VALUES ('srch_p', ?1, 0, 0, ?2)", code_sql::params![key, now - 2 * DAY])?;
+                let beat = format!("{{\"key\":\"an-old-key\",\"at\":{}}}", now - 2 * DAY + 60_000);
+                x.execute("INSERT INTO search_reseal (key, value) VALUES ('search:reseal:node:old', ?1)", code_sql::params![beat])
+            })
+            .unwrap();
+        let pending = |s: &crate::store::Store| s.reseal_counts(&key, super::counts_after(s.old_keys_live_until().unwrap())).unwrap().pending;
+        assert_eq!(pending(&s), 1);
+        // A node starts: it drops what the old heartbeat superseded, then its own first heartbeat
+        // prunes the day-old one.
+        super::forget_superseded(&s, &key).unwrap();
+        let _beat = super::start_heartbeat(&s);
+        assert_eq!(s.old_keys_live_until().unwrap(), None, "the old heartbeat is gone");
+        assert_eq!(pending(&s), 1, "the record from before the old-key node's last word still doesn't count");
     }
 }
