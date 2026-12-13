@@ -15,7 +15,7 @@
  */
 
 import { isRunning, MAX_CANVAS, type Thread } from "./agents-api";
-import { keyOf, type Graph, type GraphNode } from "./agents-graph";
+import { keyOf, sharedProjectEdges, type Graph, type GraphNode } from "./agents-graph";
 import { DIRECTIONS, parseOrder, withOrder, type Direction, type Order } from "./agents-layout";
 import { waitingOnYou, type AgentsData } from "./agents-store";
 
@@ -63,13 +63,8 @@ export interface Display {
   density?: "compact";
   /** `project`: projects are the anchors (no machine cards); by machine when absent. */
   group?: "project";
-  /** What's left off the canvas: threads with nothing going on, terminals. */
+  /** What's left off the canvas: idle threads, terminals, projects without threads. */
   hide?: Hideable[];
-  /**
-   * `all`: every project gets a card. When absent a project with nothing on the canvas isn't
-   * drawn; its machine lists it ("3 more projects", `collapseUnused`).
-   */
-  projects?: "all";
   /** Projects pinned onto this view: they keep their card with nothing under it. */
   keep?: string[];
   /** The same threads as Linear's list or board instead of the canvas (`canvas` when absent). */
@@ -111,9 +106,9 @@ export const sortOf = (d: Display): Sort => d.sort ?? { key: "activity", dir: "d
 /** How many projects a view can pin. */
 export const MAX_KEPT = 64;
 
-/** What the display can leave off: `idle` threads (not working, not waiting, nothing unseen), `terminals`. */
-export type Hideable = "idle" | "terminals";
-export const HIDEABLE: readonly Hideable[] = ["idle", "terminals"];
+/** A view can hide idle threads, terminals and projects with nothing left under them. */
+export type Hideable = "idle" | "terminals" | "emptyProjects";
+export const HIDEABLE: readonly Hideable[] = ["idle", "terminals", "emptyProjects"];
 
 export interface SavedView {
   /** `v_…`. */
@@ -250,7 +245,6 @@ export function parseDisplay(v: unknown): Display {
   if (v.group === "project") out.group = "project";
   const hide = strings(v.hide, HIDEABLE.length).filter((h): h is Hideable => (HIDEABLE as readonly string[]).includes(h));
   if (hide.length) out.hide = hide;
-  if (v.projects === "all") out.projects = "all";
   const keep = strings(v.keep, MAX_KEPT, 64);
   if (keep.length) out.keep = keep;
   if (v.layout === "list" || v.layout === "board") out.layout = v.layout;
@@ -281,7 +275,7 @@ export function keepProject(d: Display, project: string, on: boolean): Display {
  * name order, a machine's own terminals with it), without terminals, without idle threads. An
  * idle thread stays while anything under it isn't (a running fork) or a card of it is pinned.
  */
-export function applyDisplay(graph: Graph, display: Display, opts: { idle: (thread: string) => boolean; name?: (key: string) => string }): Graph {
+export function applyDisplay(graph: Graph, display: Display, opts: { idle: (thread: string) => boolean; keepProject?: (id: string) => boolean; name?: (key: string) => string }): Graph {
   const hide = new Set(display.hide ?? []);
   if (!hide.size && display.group !== "project") return graph;
   const drop = new Set<string>();
@@ -303,6 +297,12 @@ export function applyDisplay(graph: Graph, display: Display, opts: { idle: (thre
       return keep;
     };
     for (const n of graph.nodes.values()) if (n.kind === "thread" && graph.nodes.get(n.parent ?? "")?.kind !== "thread") stays(n.key);
+  }
+  if (hide.has("emptyProjects") && display.group !== "project") {
+    const kept = new Set(display.keep);
+    for (const n of graph.nodes.values()) {
+      if (n.kind === "project" && !kept.has(n.id) && !opts.keepProject?.(n.id) && n.children.every((c) => drop.has(c))) drop.add(n.key);
+    }
   }
   let roots = graph.roots;
   if (display.group === "project") {
@@ -620,6 +620,8 @@ export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "
   }
   for (const p of pins) withAncestors(p.kind === "terminal" ? keyOf.terminal(p.id) : keyOf.thread(p.id));
 
+  const edges = sharedProjectEdges(graph).filter((e) => keep.has(e.to) && machinePicked(data, f, graph.nodes.get(e.from)!.id));
+  for (const e of edges) keep.add(e.from);
   const nodes = new Map<string, GraphNode>();
   for (const n of graph.nodes.values()) if (keep.has(n.key)) nodes.set(n.key, { ...n, children: n.children.filter((c) => keep.has(c)) });
 
@@ -649,7 +651,6 @@ export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "
   }
 
   const roots = graph.roots.filter((r) => nodes.has(r));
-  const edges = [];
   for (const n of nodes.values()) if (n.parent && nodes.has(n.parent)) edges.push({ from: n.parent, to: n.key, busy: n.busy, dashed: n.relation === "fork", tint: n.tint });
   return { roots, nodes, edges };
 }
@@ -663,6 +664,8 @@ export function focusOn(graph: Graph, key: string): Graph {
   if (!graph.nodes.has(key)) return graph;
   const keep = new Set<string>();
   for (let k: string | null = graph.nodes.get(key)!.parent; k && !keep.has(k); k = graph.nodes.get(k)?.parent ?? null) keep.add(k);
+  // A shared project's other machines aren't layout parents.
+  for (const e of sharedProjectEdges(graph)) if (e.to === key) keep.add(e.from);
   const down = [key];
   while (down.length) {
     const k = down.pop()!;

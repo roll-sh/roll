@@ -8771,6 +8771,7 @@ dependencies = [
  "bytes",
  "code-control",
  "code-preview",
+ "code-review",
  "code-sql",
  "code-store",
  "cssparser",
@@ -8795,6 +8796,7 @@ dependencies = [
  "roll-cluster",
  "roll-crypto",
  "roll-intercept",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
@@ -9899,6 +9901,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-keyring",
  "roll-net",
  "roll-otlp",
  "roll-secrets",
@@ -9922,6 +9925,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "zeroize",
 ]
 
 [[package]]

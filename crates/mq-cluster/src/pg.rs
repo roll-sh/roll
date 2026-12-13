@@ -7,19 +7,27 @@
 //! Certificates are always verified, against the system roots plus the CA bundle given to
 //! [`PgMeta::connect_with`] (RDS needs its own bundle) and the URL's `sslrootcert`. A lost
 //! connection (a Postgres restart, a Multi-AZ failover) is re-established on the next call.
+//!
+//! Every write notifies `mq_meta_changed` in its transaction, and the connection listens on it, so
+//! followers read the change log when something changed ([`MetaStore::changed`]) rather than
+//! polling the version row: ten reads a second per node were most of an idle system database's
+//! work.
 
 use async_trait::async_trait;
 use mq_core::meta::{Change, MetaStore};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{Mutex, MutexGuard};
-use tokio_postgres::{Client, NoTls};
+use tokio::sync::{Mutex, MutexGuard, watch};
+use tokio_postgres::{AsyncMessage, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
 pub struct PgMeta {
     client: Mutex<Client>,
+    /// Bumped on every `mq_meta_changed` notification and whenever the connection is re-opened
+    /// (notifications sent while it was down are lost).
+    changed: watch::Sender<u64>,
     config: tokio_postgres::Config,
     tls: Option<MakeRustlsConnect>,
     url: String,
@@ -54,7 +62,8 @@ impl PgMeta {
     /// [`PgMeta::connect`], also trusting the CA certificates in `ca` (PEM).
     pub async fn connect_with(url: &str, ca: Option<&Path>) -> anyhow::Result<Arc<Self>> {
         let (config, tls) = code_sql::pg_config(url, ca)?;
-        let client = open(&config, tls.as_ref()).await?;
+        let (changed, _) = watch::channel(0);
+        let client = open(&config, tls.as_ref(), &changed).await?;
         // Nodes starting together would race their `IF NOT EXISTS` statements (Postgres fails the
         // loser on a catalog unique index): they take turns on a session advisory lock. Writers
         // never take it, so it can't deadlock with them.
@@ -62,14 +71,15 @@ impl PgMeta {
         let created = create_schema(&client).await;
         client.batch_execute(&format!("SELECT pg_advisory_unlock({SCHEMA_LOCK})")).await?;
         created?;
-        Ok(Arc::new(PgMeta { client: Mutex::new(client), config, tls, url: redact(url) }))
+        Ok(Arc::new(PgMeta { client: Mutex::new(client), changed, config, tls, url: redact(url) }))
     }
 
     /// The connection, re-established if it was lost.
     async fn client(&self) -> anyhow::Result<MutexGuard<'_, Client>> {
         let mut c = self.client.lock().await;
         if c.is_closed() {
-            *c = open(&self.config, self.tls.as_ref()).await?;
+            *c = open(&self.config, self.tls.as_ref(), &self.changed).await?;
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
             info!(url = %self.url, "metadata connection re-established");
         }
         Ok(c)
@@ -110,10 +120,15 @@ impl PgMeta {
         if v % 10_000 == 0 {
             tx.execute("DELETE FROM mq.mq_meta_log WHERE version < $1", &[&(v - 200_000)]).await?;
         }
+        // Delivered to every listening node when the transaction commits, never before.
+        tx.batch_execute(&format!("NOTIFY {CHANNEL}")).await?;
         tx.commit().await?;
         Ok(Some(v))
     }
 }
+
+/// What every write notifies and every connection listens on.
+const CHANNEL: &str = "mq_meta_changed";
 
 /// The advisory lock nodes take turns on while they create the schema ("mq" in ASCII).
 const SCHEMA_LOCK: i64 = 0x6d71_5f73_6368;
@@ -130,26 +145,43 @@ async fn create_schema(client: &Client) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn open(config: &tokio_postgres::Config, tls: Option<&MakeRustlsConnect>) -> anyhow::Result<Client> {
-    fn watch<F: std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static>(conn: F) {
+/// Connect, drive the connection (bumping `changed` on each notification) and listen on [`CHANNEL`].
+async fn open(config: &tokio_postgres::Config, tls: Option<&MakeRustlsConnect>, changed: &watch::Sender<u64>) -> anyhow::Result<Client> {
+    fn drive<S, T>(mut conn: tokio_postgres::Connection<S, T>, changed: watch::Sender<u64>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                warn!(error = %e, "metadata connection lost");
+            loop {
+                match futures_util::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                    Some(Ok(AsyncMessage::Notification(_))) => changed.send_modify(|n| *n = n.wrapping_add(1)),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        warn!(error = %e, "metadata connection lost");
+                        break;
+                    }
+                    None => break,
+                }
             }
+            // Whoever waits reads the log (and re-opens the connection) now, not at its next timeout.
+            changed.send_modify(|n| *n = n.wrapping_add(1));
         });
     }
-    Ok(match tls {
+    let client = match tls {
         Some(tls) => {
             let (client, conn) = config.connect(tls.clone()).await?;
-            watch(conn);
+            drive(conn, changed.clone());
             client
         }
         None => {
             let (client, conn) = config.connect(NoTls).await?;
-            watch(conn);
+            drive(conn, changed.clone());
             client
         }
-    })
+    };
+    client.batch_execute(&format!("LISTEN {CHANNEL}")).await?;
+    Ok(client)
 }
 
 fn redact(url: &str) -> String {
@@ -206,6 +238,10 @@ impl MetaStore for PgMeta {
         let changes: Vec<Change> = rows.into_iter().map(|r| Change { version: r.get(0), kind: r.get(1), key: r.get(2), value: r.get(3) }).collect();
         let upto = changes.last().map(|c| c.version).unwrap_or(latest);
         Ok((changes, upto))
+    }
+
+    fn changed(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.changed.subscribe())
     }
 
     fn describe(&self) -> String {

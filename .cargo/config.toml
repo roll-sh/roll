@@ -1,0 +1,26 @@
+# Keep a checkout cheap on machines running several builds. Override with
+# cargo -j / CARGO_BUILD_JOBS and RUST_TEST_THREADS on dedicated builders.
+[build]
+jobs = 4
+
+[env]
+RUST_TEST_THREADS = "4"
+
+# Resolve the same dependency features as the gates, linking only the daemon.
+[alias]
+roll-build = "build --locked -p rolld -p roll-cli --bin rolld"
+
+# Tests inherit dev. Keep assertions and overflow checks, skip debug symbols
+# and incremental object copies. Set CARGO_PROFILE_DEV_DEBUG=line-tables-only
+# for source locations or CARGO_INCREMENTAL=1 for repeated edits in one tree.
+[profile.dev]
+debug = 0
+incremental = false
+
+# Even with debug=0, linked binaries keep a large symbol table. Strip it
+# from the daemon and CLI only. Library test backtraces keep function names.
+[profile.dev.package.rolld]
+strip = "symbols"
+
+[profile.dev.package.roll-cli]
+strip = "symbols"

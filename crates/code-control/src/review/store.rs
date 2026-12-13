@@ -638,6 +638,12 @@ impl Db {
                 && to != by
             {
                 crate::inbox::put(c, to, "review_requested", "change", change_id, repo, by, None)?;
+                // Subscribed to it from then on (GitHub's), unless they muted it.
+                c.execute(
+                    "INSERT INTO inbox_follows (owner_id, subject_kind, subject_id, at) SELECT ?, 'change', ?, ? \
+                     WHERE NOT EXISTS (SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = 'change' AND subject_id = ?) ON CONFLICT DO NOTHING",
+                    params![to, change_id, now(), to, change_id],
+                )?;
             }
             Ok(())
         })

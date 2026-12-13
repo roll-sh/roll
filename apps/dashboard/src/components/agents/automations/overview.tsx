@@ -9,7 +9,7 @@ import { copyOrSay } from "@/lib/notice";
 import { ArrowRight, Copy, Link2, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import type { Automation, Catalog, Step } from "@/lib/automations-api";
-import { setAgentsView, type AutomationsView } from "@/lib/agents-surface";
+import { agentsHref, setAgentsView, type AutomationsView } from "@/lib/agents-surface";
 import { lastRunOf, runLabel, schemaOf, stepInfo, triggerSource, triggerSummary, weekOf } from "@/lib/automations-ui";
 import { Menu } from "../menu";
 import { ago } from "../shared";
@@ -61,7 +61,7 @@ export function Overview({ id, list }: { id: string; list?: AutomationsView["lis
               trigger={<MoreHorizontal className="size-4" />}
               items={[
                 { label: "Duplicate", icon: <Copy />, onSelect: () => void actions.duplicate() },
-                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyOrSay(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${x.id}`) },
+                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyOrSay(`${window.location.origin}${agentsHref({ kind: "automations", open: x.id })}`) },
                 { label: "Delete", icon: <Trash2 />, danger: true, confirm: `Delete ${x.name}?`, onSelect: () => void actions.remove(() => sheet?.back()) },
               ]}
             />

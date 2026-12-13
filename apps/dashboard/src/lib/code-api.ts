@@ -1372,7 +1372,7 @@ export interface Reaction {
 export interface InboxItem {
   id: string;
   /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
-  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "landed" | "closed" | "failed";
+  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed";
   read: boolean;
   done: boolean;
   updated_at: number;
@@ -2247,7 +2247,9 @@ export function createCodeApi(
         `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, unread: q.unread ? "true" : undefined, reason: q.reason, repo: q.repo, before: q.before, before_id: q.before_id, limit: q.limit })}`,
       ),
     /** Whether the signed-in person muted a pull request or issue (false for anyone else). */
-    muted: (kind: "change" | "work", id: string) => call<{ muted: boolean }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
+    muted: (kind: "change" | "work", id: string) => call<{ muted: boolean; subscribed: boolean }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
+    /** Subscribe (`on`) to a pull request or issue without taking part (GitHub's Subscribe): every comment there reaches the person's inbox. */
+    setSubscribed: (kind: "change" | "work", id: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/subscription`),
     /** Mute (`on`) or unmute a pull request or issue in the person's own inbox (GitHub's Unsubscribe): only a mention reaches them there while muted. */
     setMuted: (kind: "change" | "work", id: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
     /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */

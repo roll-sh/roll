@@ -29,6 +29,7 @@ function why(i: InboxItem) {
   if (i.reason === "review_requested") return `${who} asked for your review`;
   if (i.reason === "reviewed") return `${who} reviewed your pull request`;
   if (i.reason === "released") return `${who} published a release you watch`;
+  if (i.reason === "subscribed") return i.subject.state === "landed" ? "A pull request you subscribe to landed" : "A pull request you subscribe to was closed";
   return `${who} replied`;
 }
 

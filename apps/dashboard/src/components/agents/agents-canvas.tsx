@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import { useReducedMotion } from "@roll/brand";
-import type { Graph, GraphNode } from "@/lib/agents-graph";
+import { sharedProjectEdges, type Graph, type GraphNode } from "@/lib/agents-graph";
 import {
   ACCESS_GAP,
   arrange,
@@ -284,14 +284,15 @@ export const AgentsCanvas = memo(forwardRef<
     // The access cards are a column of their own, left of the rest (`placeAccess`): the tree is
     // laid out (and planned for the room it leaves) without them, its idle machines kept left.
     const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
-    const shape: CanvasShape = { direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, left: access.length > 0 };
+    const shared = sharedProjectEdges(graph);
+    const shape: CanvasShape = { shared, direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, left: access.length > 0 };
     // Planning lays the canvas out many ways (~100 ms at 1000 threads): only again when something it
     // reads changed (the tree, a card's size, what matters, the room), not for every streamed record.
     const tree = access.length ? { roots: arranged.roots.filter((k) => !access.includes(k)), nodes: arranged.nodes } : arranged;
     const room = screen.w - (access.length ? ACCESS_ROOM : 0);
     let wraps = NO_WRAPS;
     if (wrap) {
-      const parts = [direction, density ?? "", room, screen.h, overview, access.length > 0, tree.roots.join(",")];
+      const parts = [direction, density ?? "", room, screen.h, overview, access.length > 0, shared.length > 0, tree.roots.join(",")];
       for (const [k, n] of tree.nodes) {
         const s = size(k);
         parts.push(`${k} ${s.w}x${s.h}${important(k) ? "!" : ""}>${n.children.join(",")}`);
@@ -992,7 +993,7 @@ export const AgentsCanvas = memo(forwardRef<
         }
         return;
       }
-      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]:not([data-surface]), [role=menu], [role=listbox], .xterm"))) return;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog], [role=menu], [role=listbox], .xterm"))) return;
       // On a card: the arrows go to the next card that way, Enter opens it.
       const slot = cardAt(el);
       if (slot && !ev.shiftKey) {

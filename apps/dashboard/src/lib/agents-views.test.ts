@@ -235,12 +235,12 @@ describe("display options", () => {
 });
 
 describe("projects pinned onto a view", () => {
-  it("parses `projects` and `keep` (bounded), and pinning isn't a display choice", () => {
-    expect(parseDisplay({ projects: "all", keep: ["prj_1", "prj_1", 7, ""] })).toEqual({ projects: "all", keep: ["prj_1"] });
+  it("treats the old show-all setting as default and bounds pins, and pinning isn't a display choice", () => {
+    expect(parseDisplay({ projects: "all", keep: ["prj_1", "prj_1", 7, ""] })).toEqual({ keep: ["prj_1"] });
     expect(parseDisplay({ projects: "some", keep: Array.from({ length: 100 }, (_, i) => `prj_${i}`) }).keep).toHaveLength(MAX_KEPT);
     expect(isDefaultDisplay({ keep: ["prj_1"] })).toBe(true);
-    expect(isDefaultDisplay({ projects: "all" })).toBe(false);
-    expect(defaultDisplay({ density: "compact", projects: "all", keep: ["prj_1"] })).toEqual({ keep: ["prj_1"] });
+    expect(isDefaultDisplay({ hide: ["emptyProjects"] })).toBe(false);
+    expect(defaultDisplay({ density: "compact", hide: ["emptyProjects"], keep: ["prj_1"] })).toEqual({ keep: ["prj_1"] });
   });
 
 });

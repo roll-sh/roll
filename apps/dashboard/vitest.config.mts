@@ -7,15 +7,15 @@ import { defineConfig } from "vitest/config";
  * jsdom with Testing Library (`*.test.tsx`).
  *
  * vmThreads gives every file a fresh context (no state leaks between files) without setting up a
- * worker and jsdom per file: 18 s instead of 39 s for the suite on 4 cores. More than 12 workers
- * only contend on a big machine. Component tests may take 15 s before they count as hung: on a
- * shared, loaded machine a whole-surface render can pass 5 s.
+ * worker and jsdom per file: 18 s instead of 39 s for the suite on 4 cores. Keep at most four
+ * workers resident alongside the dev server. Component tests get 15 s because rendering
+ * a whole page can take over 5 s on a busy machine.
  */
 export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
     pool: "vmThreads",
-    maxWorkers: Math.min(12, availableParallelism()),
+    maxWorkers: Math.min(4, availableParallelism()),
     projects: [
       { extends: true, test: { name: "node", environment: "node", include: ["src/**/*.test.ts"] } },
       {
