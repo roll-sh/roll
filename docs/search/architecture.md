@@ -1745,4 +1745,5 @@ search and indexing slow logs, in the dashboard's Performance tab and through
 - **Benchmarks**: Rally tracks against both, `scripts/bench-search.sh`.
 
 `scripts/test-search.sh` (`pnpm test:search`) runs all of it and skips itself when nothing
-search-related changed.
+search-related changed. With `--docker` it also runs search-control's suites on Postgres, a
+fleet's catalog (a throwaway `postgres:18-alpine` container; README, "Tests").

@@ -67,7 +67,6 @@ async fn world_with_git(gate: Option<Arc<tokio::sync::Semaphore>>) -> World {
         }
     }));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    a.code.agents.set_follow_every(Duration::from_millis(50));
 
     let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -546,6 +545,15 @@ async fn roll_code_projects_with_auto_pull_follow_their_default_branch() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!dir.join("early.txt").exists());
 
+    // A new worktree fetches even with auto-pull off. It shares the project's
+    // object database and leaves the original checkout untouched.
+    let thread = w.created(json!({ "type":"thread.create", "project":id, "provider":"codex", "worktree":true })).await;
+    let wt = PathBuf::from(w.thread(&thread).await.cwd);
+    assert!(wt.join("early.txt").exists());
+    assert!(!dir.join("early.txt").exists());
+    assert_eq!(git(&dir, &dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        git(&dir, &wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+
     // Turning it on pulls at once, with the relay's grant.
     let (s, v) = w.cmd(json!({ "type": "project.update", "project": id, "settings": { "auto_pull": true } })).await;
     assert_eq!((s, v["type"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
@@ -966,6 +974,9 @@ async fn an_org_repos_grant_follows_its_persons_access_on_every_use() {
     let push = granted_by(&a, &mut d, send(json!({ "type": "thread.publish", "thread": "thr_s", "message": "m" }))).await.expect("a publish's grant");
     assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &fetch.token).await, StatusCode::OK);
     assert_eq!(git_refs(&a, "beta/secret", "git-receive-pack", &push.token).await, StatusCode::OK);
+    let snapshot = "/v1/code/repos/beta/secret/clone-snapshot";
+    assert_eq!(a.req("GET", snapshot, None, Some(&fetch.token)).await.0, StatusCode::OK);
+    assert_eq!(a.req("GET", "/v1/code/repos/beta/other/clone-snapshot", None, Some(&fetch.token)).await.0, StatusCode::NOT_FOUND);
     // Now when something lands on it, the relay pulls it there, on a grant standing on her.
     land(&a, "one").await;
     let pull = pulled(&mut d, Duration::from_secs(9)).await.expect("granted by her clone, it's pulled");
@@ -977,6 +988,7 @@ async fn an_org_repos_grant_follows_its_persons_access_on_every_use() {
     assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &fetch.token).await, StatusCode::OK);
     // Out of beta: the repo is a 404 to every grant.
     beta_access(&reach, &ada, None);
+    assert_eq!(a.req("GET", snapshot, None, Some(&fetch.token)).await.0, StatusCode::NOT_FOUND);
     for g in [&fetch, &push, &pull] {
         assert_eq!(git_refs(&a, "beta/secret", "git-upload-pack", &g.token).await, StatusCode::NOT_FOUND);
     }

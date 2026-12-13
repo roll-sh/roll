@@ -263,7 +263,7 @@ impl Default for SandboxConfig {
             create_timeout: Duration::from_secs(15 * 60),
             sweep_every: Duration::from_secs(10 * 60),
             api_url: None,
-            idle_stop: Duration::from_secs(5 * 60),
+            idle_stop: Duration::from_secs(30 * 60),
             wake_timeout: Duration::from_secs(180),
         }
     }
@@ -352,7 +352,7 @@ impl SandboxConfig {
     ///   hour, tier `shared` or `vm`), `ROLL_SANDBOX_MAX_PER_OWNER`, `ROLL_SANDBOX_API_URL`
     /// - `ROLL_SANDBOX_RATES` (the provider's, [`ResourceRates::parse`]), `ROLL_SANDBOX_MARKUP_PERCENT`
     ///   (`20`); neither (nor a size's cost) on machines, whose prices are roll billing's
-    /// - `ROLL_SANDBOX_IDLE_STOP` (`5m`; `0` keeps sandboxes up), `ROLL_SANDBOX_WAKE_TIMEOUT` (`180s`):
+    /// - `ROLL_SANDBOX_IDLE_STOP` (`30m`; `0` keeps sandboxes up), `ROLL_SANDBOX_WAKE_TIMEOUT` (`180s`):
     ///   seconds, or with `s`, `m` or `h`
     pub fn from_env() -> anyhow::Result<SandboxConfig> {
         Self::from_lookup(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
@@ -860,9 +860,9 @@ mod tests {
         // agent37 is gone: a node still set to it starts, with sandboxes off.
         assert!(SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_BACKEND", "agent37")])).unwrap().backend.is_none());
         assert!(SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_BACKEND", "k8s")])).is_err());
-        // Sleeping: five minutes idle by default, `0` keeps sandboxes up.
+        // Sleeping: thirty minutes idle by default, `0` keeps sandboxes up.
         let c = SandboxConfig::from_lookup(env(&[])).unwrap();
-        assert_eq!((c.idle_stop, c.wake_timeout), (Duration::from_secs(300), Duration::from_secs(180)));
+        assert_eq!((c.idle_stop, c.wake_timeout), (Duration::from_secs(1800), Duration::from_secs(180)));
         let c = SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_IDLE_STOP", "0"), ("ROLL_SANDBOX_WAKE_TIMEOUT", "4m")])).unwrap();
         assert_eq!((c.idle_stop, c.wake_timeout), (Duration::ZERO, Duration::from_secs(240)));
         assert_eq!(SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_IDLE_STOP", "90s")])).unwrap().idle_stop, Duration::from_secs(90));

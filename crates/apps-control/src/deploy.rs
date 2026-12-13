@@ -2794,6 +2794,23 @@ impl Apps {
         let this = self.clone();
         tokio::spawn(async move { this.landings().await });
         let this = self.clone();
+        tokio::spawn(async move {
+            let mut work = this.store.github_worker();
+            loop {
+                // The integration is installed after startup. While a service is changing
+                // owners, keep trying until the new owner has drained the queue.
+                let delay = if this.github.get().is_none() || this.run_github_events().await {
+                    Duration::from_secs(1)
+                } else {
+                    code_sql::Worker::SAFETY
+                };
+                tokio::select! {
+                    _ = work.wait(delay) => {}
+                    _ = this.stop.cancelled() => return,
+                }
+            }
+        });
+        let this = self.clone();
         tokio::spawn(async move { this.domains_loop().await });
         let this = self.clone();
         tokio::spawn(async move { this.notifier().await });
@@ -3480,13 +3497,10 @@ impl Apps {
                     self.note_new_errors(&l).await;
                 }
             }
-            // roll's GitHub App's events for the services here, every second.
-            if self.github.get().is_some() && !self.github_running.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let this = self.clone();
-                tokio::spawn(async move {
-                    this.run_github_events().await;
-                    this.github_running.store(false, std::sync::atomic::Ordering::SeqCst);
-                });
+            if n.is_multiple_of(60) && self.github.get().is_some() && self.deps.cluster.singleton("apps:github-cleanup") {
+                // Expired sessions are already refused on read. Drop unhandled events after an hour.
+                let _ = self.db(|s| s.expire_github_events(code_sql::now_ms() - 3_600_000)).await;
+                let _ = self.db(|s| s.expire_visits(code_sql::now_ms())).await;
             }
             if n.is_multiple_of(crate::flows::EVERY_S) && !self.sampling_flows.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let this = self.clone();
@@ -3590,7 +3604,10 @@ impl Apps {
         // landing, so the ones that did queue aren't queued twice), and passed over only after
         // a few tries: one broken landing never holds up every later push.
         let mut failures: HashMap<i64, u32> = HashMap::new();
+        let mut landed = sources.listen_landings();
+        let mut ci = self.store.ci_worker();
         loop {
+            let mut delay = code_sql::Worker::SAFETY;
             if self.deps.cluster.singleton("apps:landings") {
                 let cursor = match self.db(|s| s.get_state("landings")).await {
                     Ok(Some(c)) => c.parse().unwrap_or(0),
@@ -3628,10 +3645,21 @@ impl Apps {
                         continue;
                     }
                 }
-                self.settle_ci_waits().await;
+                if self.settle_ci_waits().await || !failures.is_empty() || landed.is_none() {
+                    delay = Duration::from_secs(2);
+                }
             }
+            let hint = async {
+                match &mut landed {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                live = hint => {
+                    if !live { landed = None; }
+                }
+                _ = ci.wait(delay) => {}
                 _ = self.stop.cancelled() => return,
             }
         }
@@ -3690,8 +3718,9 @@ impl Apps {
 
     /// Pushes waiting for their checks: deployed once they pass (or there are none), dropped when
     /// one fails or after an hour, each said in its environment's log.
-    pub async fn settle_ci_waits(self: &Arc<Self>) {
-        let Ok(waits) = self.db(|s| s.ci_waits()).await else { return };
+    pub async fn settle_ci_waits(self: &Arc<Self>) -> bool {
+        let Ok(waits) = self.db(|s| s.ci_waits()).await else { return true };
+        let active = !waits.is_empty();
         let now = code_sql::now_ms();
         for (w, since) in waits {
             let Ok(svc) = self.db({
@@ -3778,6 +3807,7 @@ impl Apps {
                 let _ = self.db(move |s| s.end_ci_wait(&sid, &e, l)).await;
             }
         }
+        active
     }
 
     /// `roll.toml` `[app]` at a pushed revision (in the service's root), if it reads.

@@ -14,6 +14,7 @@ pub mod chatops;
 pub mod checkout;
 pub mod cluster;
 mod clone_packs;
+pub mod prepared;
 pub mod db;
 mod documents;
 pub mod ext;
@@ -127,6 +128,8 @@ pub struct Config {
     pub cluster_single_host: bool,
     /// Memory every git request together may hold: one budget for the whole node.
     pub git_memory_budget_bytes: u64,
+    /// Publish signed checkout roots and report each build. Off unless a sink is installed.
+    pub checkout_roots: Option<fn(prepared::Metrics)>,
     /// Most one git request may hold (`None`: three quarters of the budget).
     pub git_max_request_memory_bytes: Option<u64>,
     /// How long a git request waits for memory before it fails as busy.
@@ -180,6 +183,7 @@ impl std::fmt::Debug for Config {
             cluster_backend,
             cluster_single_host,
             git_memory_budget_bytes,
+            checkout_roots,
             git_max_request_memory_bytes,
             git_memory_wait,
             repo_idle_release,
@@ -213,6 +217,7 @@ impl std::fmt::Debug for Config {
             .field("cluster", cluster)
             .field("cluster_backend", cluster_backend)
             .field("cluster_single_host", cluster_single_host)
+            .field("checkout_roots", &checkout_roots.is_some())
             .field("git_memory_budget_bytes", git_memory_budget_bytes)
             .field("git_max_request_memory_bytes", git_max_request_memory_bytes)
             .field("git_memory_wait", git_memory_wait)
@@ -317,6 +322,7 @@ impl Config {
             cluster_backend: ClusterBackend::default(),
             cluster_single_host: false,
             git_memory_budget_bytes: 1 << 30,
+            checkout_roots: None,
             git_max_request_memory_bytes: None,
             git_memory_wait: std::time::Duration::from_secs(30),
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
@@ -636,6 +642,7 @@ pub struct Code {
     /// One memory budget for every git request this node serves.
     pub git_budget: code_git::MemoryBudget,
     clone_packs: clone_packs::Jobs,
+    prepared: prepared::Jobs,
     /// roll code agents: connected machines, live event channels, commands in flight.
     pub agents: agents::Agents,
     /// roll-hosted sandboxes: the backend and the owners' reconcilers.
@@ -780,6 +787,7 @@ impl Code {
             duties: cluster::Duties::default(),
             git_budget,
             clone_packs: Default::default(),
+            prepared: Default::default(),
             agents: agents::Agents::default(),
             sandboxes,
             automations: agents::automations::Automations::default(),
@@ -793,6 +801,7 @@ impl Code {
         if let Some(cfg) = code.config.cluster.clone() {
             cluster::join(&code, cluster_db, cfg)?;
         }
+        prepared::start(&code)?;
         clone_packs::start(&code);
         hosts::start(&code);
         Ok(code)
@@ -890,7 +899,8 @@ impl Code {
     /// the app, even on an open local daemon: apps are scoped to the repos they're installed on.
     pub fn caller(&self, token: Option<&str>) -> Result<Caller> {
         let token = token.map(str::trim).filter(|t| !t.is_empty());
-        // An agent machine's grant only opens git, for its one repo (`agents/code.rs`).
+        // Machine grants open only git and the clone snapshot. Those handlers
+        // check the repo directly via agents::grant, never as a general Caller.
         if token.is_some_and(|t| t.starts_with(agents::GRANT_PREFIX)) {
             return Err(Error::Unauthorized);
         }

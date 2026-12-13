@@ -184,7 +184,9 @@ CREATE TABLE bot_memory (
   source     TEXT NOT NULL,                  -- {"kind":"turn","turn":"btn_…"} | {"kind":"person","user":"usr_…"}
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  edited_by  TEXT                            -- last person to edit it, if any
+  edited_by  TEXT,                           -- last person to edit it, if any
+  untrusted  INTEGER NOT NULL DEFAULT 0,     -- 1 when a turn wrote it while it held untrusted text (§7.8)
+  confirmed_by TEXT                          -- the admin who confirmed it, if any
 );
 
 -- One session per (bot, subject) while it is open. A chat's subject is its person: one chat
@@ -292,7 +294,7 @@ CREATE TABLE bot_audit (
   bot_id   TEXT,
   actor    TEXT NOT NULL,                    -- usr_… | bot_… | roll
   action   TEXT NOT NULL,                    -- created | edited | instructions | memory.add | memory.edit
-                                             -- | memory.delete | access | credential | turn.refused
+                                             -- | memory.confirm | memory.delete | access | credential | turn.refused
                                              -- | stop | estop | pool.account.add | pool.account.remove
                                              -- | pool.settings | settings
   detail   TEXT NOT NULL,                    -- ids and setting names; never text, keys or sign-ins
@@ -1767,7 +1769,7 @@ did. Its last step was: … ." That counts as a protocol violation (§7.5). No t
 
 `bot_audit` records every change to a bot and every refusal, with ids and setting names, never
 text, keys or sign-ins. That includes:
-- created, edited, instructions, memory added/edited/deleted, access,
+- created, edited, instructions, memory added (`untrusted` or not)/edited/confirmed/deleted, access,
 - each turn's credential (its `decided_by`),
 - refused turns,
 - stops, emergency stops,
@@ -1780,7 +1782,7 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 | Layer | Who writes | Where | Loads when |
 | --- | --- | --- | --- |
 | Instructions | people who manage the bot; every edit a revision | `bot_instructions` | every turn (the latest revision) |
-| Memory | the bot (`remember`); people edit and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries |
+| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too), edit, confirm and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
 | Repo rules | the repo, on its default branch | `AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md` at the default branch's head | every turn in that repo |
 
 Every memory entry shows its provenance:
@@ -1790,6 +1792,25 @@ Every memory entry shows its provenance:
 A memory entry is `private = 1` when it was learned in a private repo or a members-only chat.
 **Private memory never loads in a public repo**, and that's checked in `bot.prepare`, not in
 the prompt. Repo-scoped entries load only in their repo.
+
+**A bot's memory can't carry outsiders' words into other repos** (OWASP's memory poisoning;
+decided 2026-12-12). A turn that works a public repo's issue reads an outsider's text, fenced in
+that turn only; a note it remembered used to load in every later turn of every repo as the bot's
+own. So:
+- A turn's note is its turn's repo's only: `remember` with `repo: null` keeps it there, and
+  naming another repo is a 400. An owner-wide note is an admin's: written by hand, or a turn's
+  note an admin confirms as owner-wide (`POST …/memory/{id}/confirm {owner_wide: true}`).
+- A turn holds untrusted text when its prompt carries any (`bot_turns.untrusted`, set before its
+  token exists): a message from someone who can't summon the bot (an unattended one) or from
+  another bot, an outside subject (a fork's change, an issue anyone opened: the `outside` mark), a
+  comment by someone who can't push or by another bot, or an untrusted note it loaded. A turn
+  that goes on in the same conversation (or its recap) as an untrusted turn of its session is
+  untrusted too.
+- A note such a turn remembers is `untrusted`, and every later turn loads it inside the untrusted
+  fence, as an earlier turn's (`<untrusted from="@bot (an earlier turn)" kind="memory">`), never
+  under "your own notes", until an admin confirms it on the bot's Memory page. The `memory.add`
+  audit row says which. Notes turns wrote before this are untrusted, and the owner-wide ones
+  became their turn's repo's.
 
 Each turn records what it loaded in `bot_turns.loaded`:
 
@@ -1845,6 +1866,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `GET …/bots/{handle}/memory?repo=` | member | → `MemoryEntry[]` | 404 | R |
 | `POST …/bots/{handle}/memory` | bot, admin, person | `{text, repo}` → `MemoryEntry` | 400, 413, 429 `memory_full` (500 entries) | W |
 | `PATCH …/bots/{handle}/memory/{id}` | admin, person | `{text}` → `MemoryEntry` | 404 | ADMIN |
+| `POST …/bots/{handle}/memory/{id}/confirm` | admin, person | `{owner_wide?}` → `MemoryEntry` | 400, 404 | ADMIN |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]` | 404 | R |
 | `PUT …/bots/{handle}/access` | admin, person | `BotAccess[]` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
@@ -2121,7 +2143,7 @@ Where the build differs from this design, both here and in `http-api.md`:
     `bot.start`), and a machine an admin puts on the pool keeps one with its `roll-pool` endpoint.
   - A sandbox host doesn't sleep while a pool turn of its org runs on any home (it is busy
     then, as with a running thread); it sleeps an idle window after (`ROLL_SANDBOX_IDLE_STOP`,
-    not §6.3's 30 minutes), and the next pool turn's `pool.status` wakes it. Reading the pool
+    30 minutes like §6.3's), and the next pool turn's `pool.status` wakes it. Reading the pool
     wakes an asleep host only to set the pool up again, not to show a ready one.
   - It runs as the daemon's own user, not a separate `pool` user (the daemon has no root); its
     directory is 0700 and its config 0600, under the daemon's home.
@@ -2403,7 +2425,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 | Rows | Product | Action | Resource |
 | --- | --- | --- | --- |
 | §8.1 reads | agents | R | `owner` from the path |
-| bot create, edit, delete, avatar, instructions, memory edit/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
+| bot create, edit, delete, avatar, instructions, memory edit/confirm/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
 | memory add, sessions, messages, stop, report, estop on | agents | W | `owner` |
 | request answer, undo, `PUT bots/me` | agents | W, `session_only` (naming the inbox, the bot's page, the "You" tab) | `owner` |
 | the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |

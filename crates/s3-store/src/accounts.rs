@@ -65,7 +65,7 @@ fn random_digits(n: usize) -> String {
     let mut out = String::with_capacity(n);
     while out.len() < n {
         let mut x = [0u8; 1];
-        getrandom::fill(&mut x).expect("os randomness");
+        roll_crypto::random(&mut x);
         if x[0] < 250 {
             out.push(char::from(b'0' + x[0] % 10));
         }
@@ -140,7 +140,7 @@ impl Store {
         let email = email.map(normalize_email).transpose()?;
         let now = self.now();
         let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).map_err(|e| StoreError::internal(format!("randomness: {e}")))?;
+        roll_crypto::random(&mut seed);
         let canonical = hex::encode(seed);
         let name = name.trim().to_string();
         let id = self

@@ -804,8 +804,6 @@ cmd_push() {
   docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
-    --cache-from "type=registry,ref=$CACHE:main" \
-    --cache-to "type=registry,ref=$CACHE:main,mode=max,image-manifest=true,oci-mediatypes=true" \
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:$tag" -t "$REPO:$key" --push "$root"
   log "pushed $REPO:$tag"
@@ -821,7 +819,6 @@ cmd_push() {
   # its layers come from the build above.
   docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target fetch \
-    --cache-from "type=registry,ref=$CACHE:main" \
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" &
   fetch_pid=$!
@@ -838,7 +835,6 @@ cmd_push() {
   # pushed: a build that failed never drops the last builds' assets.
   docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
-    --cache-from "type=registry,ref=$CACHE:main" \
     --build-arg "ROLL_COMMIT=$tag" \
     -t "$CACHE:dashboard-assets" --push "$root"
   log "pushed $CACHE:dashboard-assets"

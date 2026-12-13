@@ -15,6 +15,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::prefix::PrefixStore;
+use object_store::signer::{Method, Signer};
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ pub enum StorageConfig {
 #[derive(Clone)]
 pub struct Objects {
     store: Arc<dyn ObjectStore>,
+    signer: Option<Arc<dyn Signer>>,
     pub description: String,
     durable: bool,
     /// A local directory: conditional replaces are emulated ([`Objects::put_if`]).
@@ -90,7 +92,7 @@ impl Objects {
             StorageConfig::Local(dir) => {
                 std::fs::create_dir_all(dir)?;
                 let store = LocalFileSystem::new_with_prefix(dir)?.with_automatic_cleanup(true).with_fsync(fsync);
-                Self { store: Arc::new(store), description: format!("file://{}", dir.display()), durable: fsync, local: true }
+                Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true }
             }
             StorageConfig::S3 { bucket, region, endpoint, prefix } => {
                 let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
@@ -113,13 +115,17 @@ impl Objects {
                     Some(p) => format!("s3://{bucket}/{p}"),
                     None => format!("s3://{bucket}"),
                 };
-                let store: Arc<dyn ObjectStore> = match prefix {
-                    Some(p) => Arc::new(PrefixStore::new(s3, p.as_str())),
-                    None => Arc::new(s3),
-                };
-                Self { store, description, durable: true, local: false }
+                let store = Arc::new(PrefixStore::new(s3, prefix.as_deref().unwrap_or_default()));
+                Self { store: store.clone(), signer: Some(store), description, durable: true, local: false }
             }
         })
+    }
+
+    /// A temporary GET capability for this key, with the same bucket prefix as reads.
+    /// A local directory has no HTTP endpoint.
+    pub async fn signed_get(&self, key: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>> {
+        let Some(signer) = &self.signer else { return Ok(None) };
+        Ok(Some(signer.signed_url(Method::GET, &ObjPath::from(key), ttl).await?.into()))
     }
 
     pub async fn put(&self, key: &str, data: Bytes) -> anyhow::Result<()> {

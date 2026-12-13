@@ -11,6 +11,10 @@ What runs them (README, [Tests](README.md#tests)):
 
 - `pnpm test:search` (`scripts/test-search.sh`) runs every search crate's tests, `rolld`'s and
   `roll-cli`'s, the dashboard's search tests, and the YAML REST suites against `search-dev`.
+- `pnpm test:search --docker` also runs search-control's suites (its unit tests, `cluster.rs` and
+  `control.rs`) on Postgres, a fleet's catalog: a throwaway `postgres:18-alpine` container and
+  `ROLL_CODE_TEST_DATABASE` for that run. The `control.rs` and `cluster.rs` tests in the rows
+  below then run on both catalogs. Without it they run on SQLite only.
 - `pnpm --filter dashboard test` runs the dashboard's vitest suite, the search component tests
   (`apps/dashboard/src/components/search/*.test.tsx`) and logic tests (`src/lib/search-*.test.ts`)
   among it. CI runs it on every pull request.

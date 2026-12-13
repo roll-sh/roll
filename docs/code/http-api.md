@@ -266,6 +266,13 @@ GET    /v1/code/documents/{id} → {id, title, text, url, metadata: {kind, repo,
 ## Reading code
 
 ```
+GET /clone-snapshot → null | {generation, default_branch, head: sha, hash: sha,
+      pack: {url, bytes, sha256}, idx: {url, bytes, sha256}}
+     Read access, including a live one-repo machine grant. Private, no-store. Scoped grants need
+     reveal for the URLs. Each URL signs one GET key for five minutes and accepts byte ranges.
+     hash is the Git pack name without pack- or an extension. Both SHA-256 digests are hex.
+     Seed origin’s default branch at head. Fetch for subsequent changes. null means use
+     smart HTTP (including local storage, no ready generation, deleted or rewritten history).
 GET /refs → [{name /* "main" */, changeset, git: sha | null}]
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
@@ -377,6 +384,9 @@ POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at
        (carried part to part when they came in order and one at a time; read once otherwise), and it's listed and
        served (whole, or a range across its parts). It's 'completing' meanwhile, so no part is stored once it's
        ready; a refusal puts it back to going up
+PATCH  /releases/{id}/assets/{asset} {name} → Asset (writers, never a bot): a file renamed (GitHub's asset name); its
+       bytes, digest and downloads stay, its link follows the name; 400 for a name a release can't hold, 409
+       `asset_exists` for one another of its files has
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
        cancelled: its name is free at once)
 
@@ -476,7 +486,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
-                   | "paths_unknown" /* too far from the default branch (5,000 of its own commits) to know its paths, while code owners or auto-approval are on: merge the default branch into it */ | "changes_requested"
+                   | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
@@ -738,8 +748,13 @@ PATCH  /v1/code/repos/{owner}/{repo}/ci/runners {fallback: bool} → RepoRunners
 PUT    /v1/code/repos/{owner}/{repo}/ci/runners/{runner} {environments?: string[]} → RepoRunners
                                     the repo's managers; one of the owner's runners; environments: the secrets
                                     environments it may receive for the repo's checks (default none; at most 20);
-                                    a protected environment never reaches a check, a runner's included. 404 for a
-                                    runner that isn't the owner's. Audited `ci_runner_enabled`
+                                    a protected environment never reaches a check, a runner's included. Each is
+                                    registered with roll secrets as the sender (the person behind a session or a
+                                    person's own token; a roll code owner token is no one to roll secrets), who must
+                                    be able to reveal it (403 otherwise; 422 without roll secrets or a project
+                                    holding the repo); the runner receives it only while they still may, asked at
+                                    every start (docs/code/ci-runners.md, "Secrets"). 404 for a runner that isn't
+                                    the owner's. Audited `ci_runner_enabled` (with `secrets_by`)
 DELETE /v1/code/repos/{owner}/{repo}/ci/runners/{runner} → 204
                                     the repo's managers; its passes in the repo are void, and what it runs for the
                                     repo now is lost. 404 when it isn't enabled. Audited `ci_runner_disabled`
@@ -1204,7 +1219,8 @@ Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* t
 Instructions = {rev /* 0: none */, text, edited_by, created_at, revisions: {rev, edited_by, created_at}[] /* newest first, 100 */}
 InstructionsRevision = {rev, text, edited_by, created_at}
 MemoryEntry = {id /* bmm_… */, repo: string | null, text, private, source: {kind: "turn", turn, session} | {kind: "person", user},
-               edited_by: string | null, created_at, updated_at}
+               edited_by: string | null, untrusted /* a turn wrote it while it held untrusted text: loads fenced */,
+               confirmed_by: string | null /* the admin who vouched for it */, created_at, updated_at}
 
 GET    /v1/code/agents/{owner}/bots → Bot[]                     member; 404 others (401 anonymous)
 POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others); a bot's turn (bots.md §4.4): its access at most
@@ -1235,10 +1251,15 @@ PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → I
        admin, a bot's turn: a new revision when `base_rev` is the latest (409 `stale_rev` otherwise; the same text adds none). 413 `too_large` (64 KiB).
 GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]             member; newest first (500 at most); `repo` ("owner/name"): that repo's only
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
-       the bot itself with a turn's token (its source is that turn), or an admin (its source is them). `repo` is one the
-       bot has access to (400 otherwise), null for everywhere. Private when it names a private repo, or the bot learned it
-       in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500).
+       the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
+       one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
+       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
+       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
+POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
+       admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
+       non-boolean `owner_wide`, 404.
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
 GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk
@@ -2118,7 +2139,8 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        exist or the caller can't read it; publishing needs write access to it (403); 403 `member_machines`
        when its org keeps its repos to its own machines (docs/code/agents.md, "Agents in roll code"). A
        clone's grant only fetches; a publish's pushes only the thread's worktree branch (400 when that
-       is the repo's default branch; a thread without a worktree gets none). `project.pull`, and
+       is the repo's default branch; a thread without a worktree gets none). New thread and
+       bot worktrees, `project.pull` and
        `project.update` with `settings.auto_pull` (it pulls at once), in a roll code project carry a
        fetch-only grant too (docs/code/agents.md, "Project settings"); `project.pull` answers
        {type: "pulled", at, outcome: {status: "pulled", branch, from, to, commits} | {status:
@@ -2289,7 +2311,7 @@ old image with `image_failed` and `update_available` true. Image names and diges
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
-"stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (5 min;
+"stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (30 min;
 `0` keeps sandboxes up): no thread on it starting or running (a thread waiting on its user is idle),
 no command for it and no terminal output. "starting" is a stopped sandbox on its way up again (a wake,
 or start); its machine comes online once its daemon connects. Asleep, it's billed only its stopped rate.
@@ -2766,7 +2788,8 @@ exposed (`x-roll-changeset`).
   app is installed on (private ones too) and review their changes, nothing else.
 - Agent machine grants (`rlg_…`, minted by the relay inside a command; see Agents) are always
   scoped too: git for one repo, as `agent:<machine name>`, pushing at most one ref (the thread's
-  branch: never the default branch, a tag or a delete), never the API (401).
+  branch: never the default branch, a tag or a delete). The only API route that accepts
+  one is that repo's `GET /clone-snapshot`.
 - When `auth.required` is true, the dashboard shows a sign-in button. It keeps the token in
   localStorage, sends it as `Bearer`, and opens the prompt on any 401. The event stream uses
   `fetch`, not `EventSource`, so it can send the header too.

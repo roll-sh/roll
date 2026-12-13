@@ -262,9 +262,18 @@ impl Store {
 
     /// Files that differ between two changesets' trees.
     pub fn compare(&self, repo: &str, base: &ChangesetId, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
-        let (a, b) = (self.root_tree(repo, base)?, self.root_tree(repo, head)?);
+        self.compare_trees(repo, Some(self.root_tree(repo, base)?), head)
+    }
+
+    /// Every file of a changeset's tree, as added: a compare against the empty tree.
+    pub fn compare_to_empty(&self, repo: &str, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
+        self.compare_trees(repo, None, head)
+    }
+
+    fn compare_trees(&self, repo: &str, base: Option<Oid>, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
+        let b = self.root_tree(repo, head)?;
         Ok(self
-            .diff_trees(repo, Some(a), Some(b), &Overlay::default())?
+            .diff_trees(repo, base, Some(b), &Overlay::default())?
             .into_iter()
             .map(|c| file_diff(c.path, c.old.as_ref(), c.new.as_ref().and_then(|e| e.file_mode().map(|m| (m, e.oid)))))
             .collect())

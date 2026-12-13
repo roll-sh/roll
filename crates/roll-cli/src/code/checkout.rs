@@ -27,7 +27,7 @@ use std::process::{Command, Output, Stdio};
 
 #[derive(Subcommand)]
 pub enum Verb {
-    /// Clone a roll code repository (`owner/repo`), signed in as this CLI.
+    /// Clone the default branch of a roll code repository (`owner/repo`), signed in as this CLI.
     Clone(CloneArgs),
     /// This checkout: its branch, how far it is from what's landed, what's uncommitted, and its
     /// change (state, checks, place in the merge queue).
@@ -374,7 +374,7 @@ impl Here {
 
     /// Fetch origin's `branch`; its head, or `None` when origin has no such branch.
     fn fetch(&self, env: &Env, branch: &str) -> anyhow::Result<Option<String>> {
-        let out = output(&self.top, env, &["fetch", "--quiet", "origin", &format!("refs/heads/{branch}")])?;
+        let out = output(&self.top, env, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")])?;
         if !out.status.success() {
             if String::from_utf8_lossy(&out.stderr).contains("couldn't find remote ref") {
                 return Ok(None);
@@ -432,11 +432,21 @@ async fn clone(c: &Client<'_>, json_out: bool, a: CloneArgs) -> anyhow::Result<(
     let dir = a.dir.unwrap_or_else(|| PathBuf::from(s(&repo["name"])));
     let dir_arg = dir.to_str().with_context(|| format!("{} is not UTF-8", dir.display()))?;
     let env = auth_env(c.api, &url).await?;
-    // git's progress, where someone's watching.
-    let progress = if json_out || !std::io::stderr().is_terminal() { "--quiet" } else { "--progress" };
-    let (cloned, said) = relayed(Path::new("."), &env, &["clone", progress, "--", url.as_str(), dir_arg])?;
-    if !cloned {
-        return Err(net_error(&format!("cloning {}", s(&repo["full_name"])), said.rsplit(|b| *b == b'\n').find(|l| !l.is_empty()).unwrap_or_default()));
+    #[cfg(unix)]
+    let fast = repo["head"].is_string() && !dir.exists() && {
+        use agent_host::git::{NETWORK_IDLE, snapshot};
+        let request = c.request(Method::GET, &format!("{}/clone-snapshot", spec.path()));
+        snapshot::try_clone(request, &url, &dir, snapshot::Auth::Cli(&env), NETWORK_IDLE, None).await
+    };
+    #[cfg(not(unix))]
+    let fast = false;
+    if !fast {
+        // git's progress, where someone's watching.
+        let progress = if json_out || !std::io::stderr().is_terminal() { "--quiet" } else { "--progress" };
+        let (cloned, said) = relayed(Path::new("."), &env, &["clone", "--single-branch", progress, "--", url.as_str(), dir_arg])?;
+        if !cloned {
+            return Err(net_error(&format!("cloning {}", s(&repo["full_name"])), said.rsplit(|b| *b == b'\n').find(|l| !l.is_empty()).unwrap_or_default()));
+        }
     }
     let default = s(&repo["default_branch"]);
     let empty = !repo["head"].is_string();
@@ -731,7 +741,10 @@ fn catch_up(h: &Here, env: &Env, branch: &str, pushed: &str) -> anyhow::Result<O
 /// Any other branch is pushed as it is: roll opens its change, or revises it.
 async fn push_branch(c: &Client<'_>, json_out: bool, h: &Here, branch: &str, head: &str, force: bool, dirty: &str) -> anyhow::Result<()> {
     let refspec = format!("HEAD:refs/heads/{branch}");
-    let mut args = vec!["push", "--porcelain"];
+    // A single-branch clone has no fetch mapping for a new branch. Supply it
+    // for this push so Git reads the right lease and updates origin/<branch>.
+    let mapping = format!("remote.origin.fetch=+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let mut args = vec!["-c", &mapping, "push", "--porcelain"];
     if force {
         args.push("--force-with-lease");
     }

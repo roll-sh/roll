@@ -1928,6 +1928,7 @@ should be billed is a pricing decision that is still open.
 ```sh
 pnpm test:search              # scripts/test-search.sh: skips itself when nothing changed
 scripts/test-search.sh --unit # no Docker
+pnpm test:search --docker     # also search-control's suites on Postgres
 ```
 
 `scripts/test-search.sh` builds and lints every `search-*` crate, `rolld` and `roll-cli`, runs
@@ -1951,6 +1952,19 @@ Raise the minimum whenever the count goes up, so it can't silently go back down.
 differential suite against a real Elasticsearch (`crates/search-server/tests/differential.rs`)
 and the client matrix (`tests/search/clients/run.sh`) run when present. CI:
 `.github/workflows/search.yml`, triggered from `ci.yml` when search code changes.
+
+On a fleet the catalog is Postgres, not SQLite, and the tests above run on SQLite. `--docker`
+runs search-control's suites (its unit tests, `tests/cluster.rs` and `tests/control.rs`) again on
+Postgres 18: the script starts a container of its own (`roll-search-test-pg-<pid>`, on 127.0.0.1
+only, removed when the run ends, fails or is interrupted) and sets `ROLL_CODE_TEST_DATABASE` for
+that run alone; each test makes its own schema. The test binaries are the ones the SQLite run
+built, run by the local gates' runner (`scripts/lib/gate.sh`). The Postgres run has a stamp of
+its own: it runs when `crates/search-control`, `crates/code-sql` or `crates/roll-keyring` changed
+since its last green run, whether or not the rest is due, and with `--unit` too
+(`pnpm test:search --unit --docker` is the unit suite and the Postgres run, no compatibility
+checks). Run it after touching search-control's SQL, code-sql or roll-keyring: a spend cap that
+was never applied on a Postgres catalog reached `main` because nothing ran these suites there
+(#2623).
 
 [test-coverage.md](test-coverage.md) maps search's flows to the tests that guard them: every
 `/v1/search` route, MCP tool, `roll search` command and dashboard flow, with the gaps.

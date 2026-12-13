@@ -169,3 +169,32 @@ async fn a_hostile_target_tree_never_escapes() {
     let _ = store.checkout_delta(REPO, &first, &second, &work).await;
     assert!(!outside.join("evil").exists(), "wrote through a symlink into {}", outside.display());
 }
+
+#[tokio::test]
+async fn checkout_publication_fences_the_lease_and_ref_in_one_write() {
+    use code_store::Expect;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    store.create_repo(REPO).unwrap();
+    let one = commit(&store, REPO, None, "one", vec![write("a", "1")]).await;
+    let two = commit(&store, REPO, Some(one), "two", vec![write("a", "2")]).await;
+    let branch = "refs/heads/main";
+    store.update_ref(REPO, branch, Expect::Absent, Some(one)).await.unwrap();
+    let begin = |lease| store.begin_checkout(REPO, branch, lease).unwrap().unwrap();
+    let stale = begin(1);
+    let winner = begin(2);
+    assert!(!store.publish_checkout(&stale, "old owner", || true).unwrap());
+    assert!(store.begin_checkout(REPO, branch, 1).unwrap().is_none());
+    assert!(!store.publish_checkout(&winner, "lost lease", || false).unwrap());
+    assert!(store.publish_checkout(&winner, "published", || true).unwrap());
+    let attempt = begin(2);
+    let key = "code/repo_checkout/checkout/orphan";
+    let objects = objects(dir.path());
+    objects.put_new(key, Bytes::from_static(b"staged")).await.unwrap().unwrap();
+    store.update_ref(REPO, branch, Expect::Is(one), Some(two)).await.unwrap();
+    store.update_ref(REPO, branch, Expect::Is(two), Some(one)).await.unwrap();
+    assert!(!store.publish_checkout(&attempt, key, || true).unwrap());
+    assert_eq!(store.checkout_root(REPO).unwrap().as_deref(), Some("published"));
+    objects.delete(key).await.unwrap();
+    assert!(objects.get(key).await.unwrap().is_none());
+}

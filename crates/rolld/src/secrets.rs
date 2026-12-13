@@ -697,7 +697,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -794,58 +794,23 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     secrets.watch_workspace();
     // Two sweepers: work in roll (expired leases and environments, due rotations, old audit
     // rows), and deliveries outside it (notices, syncs, backups), so a slow platform holds up neither.
-    sweeper(secrets.clone(), "local", Secrets::sweep_local);
-    sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
-    // Audit sinks: a few tasks of their own, every 5 s, each sink claimed in a write: a slow SIEM
-    // holds up one of them, never notices, syncs, backups or another tenant's sinks.
-    for _ in 0..roll_secrets::sinks::SINK_WORKERS {
-        sweeper_every(secrets.clone(), "audit sinks", Secrets::sweep_sinks, 5);
-    }
-    // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
-    // minutes): tasks of their own, so neither of the others waits for them, and often, so a
-    // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
-    // put back by one that never waits on a product; leaks' rotations run on a few side by side,
-    // each project at most one at a time, so one slow project holds up no other.
-    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_lapsed_rotations, 5);
-    for _ in 0..LEAK_ROTATIONS_PER_NODE {
-        sweeper_every(secrets.clone(), "leak rotations", Secrets::sweep_leak_rotations, 5);
-    }
-    // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
-    // new one or a renewal asked for starts within seconds.
-    sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
-    // People's notifications (docs/secrets.md, "Being told"): one worker on each node, every 5 s;
-    // each subscription is claimed in a write, so two nodes never send one event.
-    let s = secrets.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let s = s.clone();
-            match tokio::task::spawn_blocking(move || s.sweep_notifications()).await {
-                Ok(Ok((_, failed))) if failed > 0 => tracing::info!(failed, "roll secrets: some notifications weren't sent yet"),
-                Ok(Ok(_)) | Ok(Err(Error::Unavailable(_))) => {}
-                Ok(Err(e)) => tracing::warn!("roll secrets: notifying failed: {e}"),
-                Err(e) => tracing::warn!("roll secrets: notifying panicked: {e}"),
-            }
+    sweeper(secrets.clone(), cluster.clone(), "local", Secrets::sweep_local);
+    sweeper(secrets.clone(), cluster.clone(), "outbound", Secrets::sweep_outbound);
+    sweeper(secrets.clone(), cluster.clone(), "rotations", Secrets::sweep_lapsed_rotations);
+    // Keep slow SIEMs and product redeploys independent. Each queue has one
+    // lease holder, with the same concurrent claims as before on that node.
+    use roll_secrets::Sweep;
+    for (queue, workers) in [
+        (Sweep::Sinks, roll_secrets::sinks::SINK_WORKERS),
+        (Sweep::Leaks, LEAK_ROTATIONS_PER_NODE),
+        (Sweep::Certificates, 1),
+        (Sweep::Notifications, 1),
+        (Sweep::Syncs, 1),
+    ] {
+        for _ in 0..workers {
+            queue_worker(secrets.clone(), cluster.clone(), queue);
         }
-    });
-    // Syncs a change marked due, within seconds rather than at the next 30 s sweep.
-    let s = secrets.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let s = s.clone();
-            match tokio::task::spawn_blocking(move || s.sweep_due_syncs()).await {
-                Ok(Ok((_, failed))) if failed > 0 => tracing::warn!(failed, "roll secrets: some syncs failed"),
-                Ok(Ok(_)) | Ok(Err(Error::Unavailable(_))) => {}
-                Ok(Err(e)) => tracing::warn!("roll secrets: syncing failed: {e}"),
-                Err(e) => tracing::warn!("roll secrets: syncing panicked: {e}"),
-            }
-        }
-    });
+    }
     Ok(secrets)
 }
 
@@ -934,16 +899,48 @@ fn issuer_url(args: &crate::Args) -> String {
 /// How many leaked live links' rotations one node runs at once (each waits on its product).
 const LEAK_ROTATIONS_PER_NODE: usize = 4;
 
-fn sweeper(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
-    sweeper_every(s, what, pass, 30)
+fn queue_worker(secrets: Arc<Secrets>, cluster: Arc<roll_cluster::Cluster>, queue: roll_secrets::Sweep) {
+    let mut work = secrets.worker(queue);
+    tokio::spawn(async move {
+        loop {
+            let mut delay = code_sql::Worker::SAFETY;
+            if cluster.singleton(queue.channel()) {
+                let s = secrets.clone();
+                let pass = tokio::task::spawn_blocking(move || {
+                    let swept = s.sweep_queue(queue)?;
+                    if swept.failed > 0 {
+                        tracing::warn!(?queue, ?swept, "roll secrets: some background work failed");
+                    }
+                    s.sweep_delay(queue)
+                }).await;
+                delay = match pass {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(Error::Unavailable(_))) => code_sql::Worker::SAFETY,
+                    Ok(Err(e)) => {
+                        tracing::warn!(?queue, "roll secrets: sweeping failed: {e}");
+                        std::time::Duration::from_secs(5)
+                    }
+                    Err(e) => {
+                        tracing::warn!(?queue, "roll secrets: sweeping panicked: {e}");
+                        std::time::Duration::from_secs(5)
+                    }
+                };
+            }
+            work.wait(delay).await;
+        }
+    });
 }
 
-fn sweeper_every(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>, seconds: u64) {
+fn sweeper(s: Arc<Secrets>, cluster: Arc<roll_cluster::Cluster>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(seconds));
+        let key = format!("secrets:{what}");
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            if !cluster.singleton(&key) {
+                continue;
+            }
             let s = s.clone();
             match tokio::task::spawn_blocking(move || pass(&s)).await {
                 Ok(Ok(w)) if w.failed > 0 => tracing::warn!(?w, what, "roll secrets: some background work failed"),
@@ -3820,6 +3817,18 @@ impl ForCode {
         .await?
     }
 
+    /// The project roll secrets reads repo `owner/name`'s checks from: the first with it on its
+    /// canvas that may reach it. A person's project counts only for their own repositories: anyone
+    /// may put any repository on their canvas, and its checks and previews would get their values.
+    /// [`code_control::Refused`] when there's none.
+    async fn repo_project(&self, repo: &str) -> anyhow::Result<String> {
+        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let r = repo.to_string();
+        tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
+            .await??
+            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")).into())
+    }
+
     fn workspace(&self) -> anyhow::Result<Arc<roll_workspace::Workspace>> {
         Ok(self.0.get().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?.1.clone())
     }
@@ -3865,14 +3874,50 @@ impl code_control::SecretEnv for ForCode {
     }
 
     async fn for_repo(&self, repo: &str, environment: &str, consumer: &str) -> anyhow::Result<Vec<(String, String)>> {
-        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
-        let r = repo.to_string();
-        // A person's project counts only for their own repositories: anyone may put any repository
-        // on their canvas, and its checks and previews would get their values.
-        let project = tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
-            .await??
-            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")))?;
+        let project = self.repo_project(repo).await?;
         Ok(self.resolve(project, environment, consumer, None).await?.1)
+    }
+
+    /// Registered as `asker` (`Secrets::register_reveal`): they may reveal it now, and the maker
+    /// comes back (the person behind a session or a person's token).
+    async fn enable_for_runner(&self, repo: &str, environment: &str, asker: &code_control::SecretsAsker) -> code_control::Result<String> {
+        let secrets = self.secrets()?;
+        let project = self.repo_project(repo).await.map_err(|e| match e.downcast::<code_control::Refused>() {
+            Ok(r) => code_control::Error::Unprocessable(r.0),
+            Err(e) => code_control::Error::Internal(e),
+        })?;
+        let (environment, asker) = (environment.to_string(), asker.clone());
+        tokio::task::spawn_blocking(move || {
+            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref()).map_err(|e| match e {
+                // A roll code owner token is no one to roll secrets.
+                Error::Unauthorized(_) => code_control::Error::Forbidden("a runner's secrets environments are chosen by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal them".into()),
+                e => for_code(e),
+            })?;
+            let (slug, path) = environment.split_once(':').unwrap_or((&environment, "/"));
+            secrets.register_reveal(&caller, &project, slug, path).map_err(|e| match e {
+                // Not seeing the project is not being allowed to reveal it.
+                Error::NotFound(_) => code_control::Error::Forbidden(format!("{} may not reveal {environment}", caller.principal)),
+                e => for_code(e),
+            })
+        })
+        .await
+        .map_err(|e| code_control::Error::Internal(e.into()))?
+    }
+
+    /// As roll secrets answers that registration now (`Secrets::registration_reveals`).
+    async fn enabler_reveals(&self, repo: &str, environment: &str, enabler: &str) -> anyhow::Result<()> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let project = self.repo_project(repo).await?;
+        let (environment, enabler) = (environment.to_string(), enabler.to_string());
+        tokio::task::spawn_blocking(move || {
+            let (slug, path) = environment.split_once(':').unwrap_or((&environment, "/"));
+            secrets.registration_reveals(&enabler, &project, slug, path).map_err(|e| match e {
+                Error::MakerUnreachable(_) => code_control::Refused(format!("{enabler}, who let it receive {environment}, may no longer reveal it or can no longer sign in")).into(),
+                Error::Forbidden(m) | Error::NotFound(m) | Error::BadRequest(m) => code_control::Refused(m).into(),
+                e => anyhow::Error::from(e),
+            })
+        })
+        .await?
     }
 
     async fn for_owner(&self, owner: &str, project: &str, environment: &str, consumer: &str, who: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {

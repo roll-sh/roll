@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createReleasesApi } from "./releases-api";
+import { createReleasesApi, retryWait } from "./releases-api";
 
 /** Each request the client sends by XHR, answered by the next of `script` ("drop": never answered,
  *  as when roll can't be reached; "hold": left open for the test). */
-let script: ("ok" | "drop" | "hold")[] = [];
+let script: ("ok" | "drop" | "hold" | "busy")[] = [];
 const sent: { method: string; url: string; size: number; xhr: FakeXhr }[] = [];
 class FakeXhr {
   upload: { onprogress: ((e: { loaded: number }) => void) | null } = { onprogress: null };
@@ -27,6 +27,11 @@ class FakeXhr {
     if (next === "hold") return;
     queueMicrotask(() => {
       if (next === "drop") return this.onerror?.();
+      if (next === "busy") {
+        this.status = 429;
+        this.responseText = JSON.stringify({ error: "too many streams open; try again shortly" });
+        return this.onload?.();
+      }
       this.upload.onprogress?.({ loaded: body.size });
       this.status = 204;
       this.onload?.();
@@ -36,6 +41,8 @@ class FakeXhr {
     this.onabort?.();
   }
 }
+
+retryWait.ms = 0;
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -58,15 +65,17 @@ function fakeApi() {
 }
 
 /** A file past one request's size goes up in parts (under the proxy's 100 MB), a part roll
- *  couldn't be reached for is sent again, and progress is the whole file's. */
+ *  couldn't be reached for, or that it was too busy to take, is sent again, and progress is the
+ *  whole file's. */
 it("sends a big file in parts, again where one didn't arrive, then finishes it", async () => {
   const { api, calls } = fakeApi();
-  script = ["ok", "drop", "ok", "ok"];
+  script = ["ok", "drop", "busy", "ok", "ok"];
   const progress: number[] = [];
   const file = new File(["0123456789"], "big.bin", { type: "application/zip" });
   const asset = await api.uploadAsset("acme/x", "rel_1", file, { partSize: 4, onProgress: (loaded) => progress.push(loaded) });
   expect(asset.id).toBe("ras_p");
-  expect(sent.map((s) => `${s.url.split("/assets")[1]} ${s.size}`)).toEqual(["/ras_p/parts/0 4", "/ras_p/parts/1 4", "/ras_p/parts/1 4", "/ras_p/parts/2 2"]);
+  // Part 1: roll unreached, then busy (429), then taken.
+  expect(sent.map((s) => `${s.url.split("/assets")[1]} ${s.size}`)).toEqual(["/ras_p/parts/0 4", "/ras_p/parts/1 4", "/ras_p/parts/1 4", "/ras_p/parts/1 4", "/ras_p/parts/2 2"]);
   expect(calls).toEqual(["POST /uploads?name=big.bin&size=10&part_size=4&content_type=application%2Fzip", "POST /ras_p/complete"]);
   expect(progress.at(-1)).toBe(10);
 });
