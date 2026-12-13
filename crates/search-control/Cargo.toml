@@ -12,6 +12,9 @@ chrono.workspace = true
 code-sql.workspace = true
 futures.workspace = true
 roll-auth.workspace = true
+# The reseal sweep over the catalog after a deployment-key rotation (`crate::reseal`).
+roll-keyring = { workspace = true, features = ["reseal"] }
+zeroize.workspace = true
 roll-cluster.workspace = true
 # Only `Reference::parse`: whether a repository setting is a roll secrets reference.
 roll-secrets.workspace = true

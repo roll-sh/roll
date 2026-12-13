@@ -29,6 +29,7 @@ pub mod migrate;
 pub mod openmetrics;
 pub mod pricing;
 pub mod remotes;
+pub mod reseal;
 pub mod saas;
 pub mod saved;
 pub mod secret_refs;

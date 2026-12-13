@@ -2026,6 +2026,38 @@ impl Node {
         !holds_docs
     }
 
+    /// Unloads instance `l` (not a load of its cluster since) if nothing has used it: no request
+    /// since it loaded or in flight, and no work keeping it (a task, a job, a sync, a run). For a
+    /// load roll made for its own work, which must never end anyone's. Whether it unloaded.
+    pub async fn unload_if_unused(&self, l: &Arc<Loaded>) -> bool {
+        for _ in 0..20 {
+            if l.requests() > 0 || l.in_flight() > 0 || l.pinned() {
+                return false;
+            }
+            if self.unload_inner(&l.name, true, Some(l), search_es::tasks::USER_CANCEL_REASON, true).await {
+                return true;
+            }
+            // Unloaded or loaded again meanwhile: nothing of this instance's to do.
+            if !self.get_loaded(&l.name).is_some_and(|x| Arc::ptr_eq(&x, l)) {
+                return false;
+            }
+            // Held for a moment (the load's reconcile, a metering pass): again shortly. An opener
+            // still holding it counts a request once it's in.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Whether a cluster can wake now without unloading another to stay within the node's memory
+    /// budget (always, without one). Roll's own wakes wait for room rather than take it from a
+    /// cluster in use.
+    pub fn wake_fits(&self) -> bool {
+        let Some(budget) = self.cfg.memory_budget else { return true };
+        let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
+        let held: u64 = loaded.iter().map(|l| persist::resident_bytes(&l.cluster) + persist::merge_bytes(&l.cluster)).sum::<u64>() + self.cfg.embedder.as_ref().map_or(0, |e| e.resident_bytes());
+        held.saturating_add(self.request_memory.used()).saturating_add(self.cache_memory.used()).saturating_add(WAKE_ROOM) <= budget
+    }
+
     /// Unloads a cluster unless requests are in flight: commits its shards, detaches them from
     /// the WAL, releases its lease and memory. Returns whether it was unloaded.
     pub async fn unload(&self, name: &str) -> bool {
@@ -2045,6 +2077,12 @@ impl Node {
 
     /// [`Node::unload_with`], the running tasks reporting `why` they were cancelled.
     async fn unload_for(&self, name: &str, flush: bool, only: Option<&Arc<Loaded>>, why: &str) -> bool {
+        self.unload_inner(name, flush, only, why, false).await
+    }
+
+    /// [`Node::unload_for`]; `unused`: only if nothing has used the instance, checked again once it's
+    /// closed (a request since it loaded, work keeping it, or an opener still holding it).
+    async fn unload_inner(&self, name: &str, flush: bool, only: Option<&Arc<Loaded>>, why: &str, unused: bool) -> bool {
         let _t = self.transition(name).await;
         let loaded = {
             let mut map = self.clusters.write();
@@ -2056,6 +2094,12 @@ impl Node {
             // closed, then check in-flight (see the module docs).
             l.closed.store(true, Ordering::SeqCst);
             if flush && l.in_flight() > 0 {
+                l.closed.store(false, Ordering::SeqCst);
+                return false;
+            }
+            // Held by the map's slot, this function and the caller's `only`: anyone else (an
+            // opener that hasn't pinned yet) uses it.
+            if unused && (l.requests() > 0 || l.pinned() || Arc::strong_count(&l) > 3) {
                 l.closed.store(false, Ordering::SeqCst);
                 return false;
             }

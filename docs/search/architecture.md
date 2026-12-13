@@ -672,6 +672,109 @@ node can't open fails that read: the error names the cluster, but neither the va
 `Debug` output of a cluster, a node's credentials and a presented `Authorization` header prints
 `<redacted>` in place of the secret.
 
+### Key rotation
+
+After the deployment key rotates (docs/secrets.md, "Key rotation"), the previous key
+(`ROLL_SECRET_KEY_PREVIOUS`) still opens what it sealed, and search seals all of it again with the
+new key (`search-control` `reseal.rs`). When the previous key can go is docs/secrets.md's to
+say. Only a node that seals with the new key does this: one where an older key opens and no next
+key is set. Search keeps sealed values in two places, and each gets a pass that fits it.
+
+- **The catalog.** Clusters' passwords, remotes' credentials, export targets' headers and alert
+  rules' webhook secrets go through roll-keyring's shared sweep (`roll_keyring::reseal`). It takes
+  pages of 250 rows in one write each, and replaces each value only while it's still the one read.
+  Each write leaves nothing of the values it replaced in the SQLite file (`write_erasing`). It
+  keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single node,
+  values its own former key (`<home>/search/key`) sealed move onto the deployment's key the same
+  way.
+- **Each cluster's state.** Everything a cluster's own APIs seal is in its state in object
+  storage: watches' HTTP secrets, connector, Fleet and inference secrets, ML Commons connectors'
+  credentials, notification channels and secure settings, realms' secrets, browser keys' signing
+  secrets, connectors' sensitive configuration and repositories' credentials (`search-es`
+  `seal::reseal_cluster`, which lists every place). Only the cluster's owner may write that state,
+  through its fenced state updates. So every load on a rotating node reseals the cluster in one
+  state update, before the cluster serves, and records it in `search_reseal_clusters` under the
+  key's id. A load that finds nothing to do on a cluster with a record that counts (below) writes
+  nothing.
+- **Sleeping clusters.** A sleeping cluster's saved state is written only by its owner, so it
+  can't be rewritten without loading it. Every minute each node walks the catalog's live clusters
+  that have no record that counts, by id. It reseals the ones loaded on it, and wakes the ones placed on
+  it, one after the other.
+  - **Pacing.** It wakes at most `--search-reseal-wakes-per-minute` a pass (6 by default). The
+    passes start a minute after the last one ended. So a node with N sleeping clusters placed on
+    it takes at least N / 6 minutes: about 2.8 hours for 1,000, and 2.3 days for 20,000. Slow
+    loads stretch that.
+  - **Room.** A node with a memory budget wakes one only while it has room for it without
+    unloading another cluster. When it has no room or no wakes left, the pass still reseals the
+    loaded clusters further on, and the next pass goes on from the first one it skipped. The pace
+    is at least 1.
+  - **Billing.** These wakes are roll's, never the tenant's. No loaded time is billed unless the
+    cluster does work of its own while it's up. A request, CPU or tokens are billed from the
+    metering pass that counts them, so a request that joined the reseal's load goes unbilled for
+    at most one metering interval (a minute). A task, job, sync or follower that keeps the cluster
+    loaded is billed from the reseal's end. So is a load that roll's own background work (the
+    load's reconcile, lease renewal, a memory-budget pass) holds for more than the 2 s the unload
+    waits: billed until it idles out. A spend-capped cluster is woken too, as managing it is.
+  - **Sleep again.** Each woken cluster is unloaded again (the instance it woke, capped ones
+    included) when nothing used it: no request since it woke or in flight, no task, job, sync,
+    run or follower, and no one else holding it. That's checked again once it's closed. Otherwise
+    it sleeps when idle, as any cluster does. An always-on cluster under no cap is woken billed,
+    and stays loaded.
+  - **Failures.** A cluster whose wake or reseal fails is tried again after a minute, doubling,
+    at most an hour, and counted as `failing`.
+  - **Elsewhere.** A cluster loaded or placed on another node is that node's to do. A cluster
+    whose password no key here opens can't be loaded: it's a failure, tried again later in case a
+    key that opens it comes back. The catalog's pass counts the password unopened once.
+
+**Nodes still on an older key.** During a rolling deploy the old nodes keep serving after their
+replacements started, and a blue/green deploy keeps them until they drain: they still seal with the
+old key. Every node, rotating or not, runs roll-keyring's heartbeat for search's cursors
+(`search_reseal`, prefix `search:reseal`) for as long as it runs, saying which key it seals with.
+A node counts as live for five minutes after its last heartbeat (`roll_keyring::reseal::LIVE_MS`).
+
+- The catalog's pass counts as done only if it began after every node on another key stopped being
+  live. A finished pass that began earlier waits while such a node is live, and begins again once
+  none is (roll-keyring's rule).
+- A cluster's record counts the same way: only if it was made after the newest heartbeat of a node
+  on another key, plus the window. While such a node may be live, sleeping clusters aren't woken
+  (what it seals would need doing again). Once none is, every cluster recorded before is resealed
+  again: woken, or at its next load.
+- Records made before the window's end are dropped while the heartbeat that superseded them is
+  still there, on every pass and as a node starts. So the rule still holds once that heartbeat is a
+  day old and deleted.
+- This sees only nodes that write heartbeats: deploy a build that has them before rotating.
+- Cluster secrets are sealed into object storage, not into the catalog the heartbeats are in. So
+  a node on another key that comes back from a catalog outage of over five minutes counts as
+  stopped, and can seal into a cluster it loads for up to a minute before its next heartbeat says
+  otherwise. The status can read `"all"` for that minute.
+
+A value that no key opens is counted as `unopened` and left as it is, never an error that stops a
+pass. That includes an SMTP credential whose account was pointed at another server since it was
+set. Each alert rule with such a webhook secret counts once.
+
+`GET /v1/search` shows the operator
+`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending, failing}, waiting_until?}`.
+`"all"` means that the catalog's pass is done by the rule above, that every cluster (deleted ones
+kept for restoring too) has a record that counts, and that every value opened. Otherwise
+`resealed` counts what the records that count and the catalog's pass moved so far: it can shrink
+when a node on another key beats again, and grow back once its clusters are redone.
+`waiting_until` is there while a node on another key may still be live. It's when that node stops
+counting as live if it doesn't beat again, and until then `pending` stands still. It's about the key in `key` only: a node that
+isn't rotating reports `"all"` for its own key, so compare `key` with the new key's id. When the
+previous key can go is docs/secrets.md's to say.
+
+What it doesn't cover:
+
+- Deleted clusters kept for restoring aren't loaded, so they count as `deleted_pending` until
+  they're restored (and loaded) or purged.
+- Snapshots and a cluster's older saved states (its point-in-time history) keep what they were
+  taken with. A secret restored from before the rotation opens only while the previous key is
+  set. A restore into a loaded always-on cluster can bring such values back while its record
+  counts.
+- The web crawler's site verification tokens are a MAC under the current key alone, so they
+  change with it, and verified sites are unverified at their next recheck until the new token is
+  published.
+
 ## Who sees a cluster
 
 roll's control plane (`/v1/search`, `search-control` `api.rs`) answers the operator, roll's admin

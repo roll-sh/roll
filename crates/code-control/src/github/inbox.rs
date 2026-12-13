@@ -12,7 +12,7 @@
 //! - **The owner couldn't be reached, or died mid-way**: the rows stay and GitHub gets 202. The
 //!   owner (whoever takes the repo next) handles them: on taking the repo over, when it's woken,
 //!   and every few seconds.
-//! - **Too slow** (past the budget GitHub allows): GitHub gets 202 and the part finishes in the
+//! - **Too slow** (past `WEBHOOK_BUDGET`, 1 s): GitHub gets 202 and the part finishes in the
 //!   background; if it fails then, it's retried with backoff.
 //!
 //! Each attempt holds a claim on its row (`next_at` moved a claim's length ahead on the
