@@ -3311,8 +3311,18 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
     assert!(command.contains("-uroll_read") && !command.contains("-uroot") && !command.contains("hunter2"), "{command}");
     assert_eq!(env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone()), Some(format!("{text}\\0012")), "the saved text, on one line");
-    // A link runs that saved query for whoever holds it, and no other.
-    let (st, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({}))).await;
+    // A link runs that saved query for whoever holds it, and no other. Made by the operator, as
+    // rolld's gate marks it: it reads as them.
+    let make_link = |body: Value| {
+        let mut r = Request::builder().method("POST").uri(format!("{base}/queries/{sq}/links")).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (st, link) = make_link(json!({})).await;
     assert_eq!(st, StatusCode::CREATED, "{link}");
     let path = link["path"].as_str().unwrap().to_string();
     assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000, "{link}");
@@ -3342,11 +3352,11 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
     // Leaked (secret scanning found its token), it's revoked.
-    let (_, leaked) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({}))).await;
+    let (_, leaked) = make_link(json!({})).await;
     let leaked = leaked["path"].as_str().unwrap().to_string();
     assert!(w.apps.revoke_leaked_hook(leaked.rsplit('/').next().unwrap()).is_some());
     assert_eq!(call(&w.api, "GET", &leaked, None).await.0, StatusCode::NOT_FOUND);
-    let (_, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({ "days": 1 }))).await;
+    let (_, link) = make_link(json!({ "days": 1 })).await;
     let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
     sqlite.write(|c| -> code_sql::Result<()> { c.execute("UPDATE query_links SET expires_at = 1", ())?; Ok(()) }).unwrap();
     let (st, e) = call(&w.api, "GET", link["path"].as_str().unwrap(), None).await;
