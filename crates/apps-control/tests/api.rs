@@ -3199,17 +3199,17 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     let id = db["id"].as_str().unwrap().to_string();
     settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     let base = format!("/v1/apps/services/{id}/environments/production/template");
-    // The data tab reads as roll_read, which the deploy going live made (its password sealed).
+    // The data tab reads as roll_read, which the deploy going live made (its password sealed, a
+    // variable of roll apps' own).
     let mut reader = String::new();
     for _ in 0..200 {
-        let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/variables/values"), None).await;
-        reader = v["MYSQL_READ_PASSWORD"].as_str().unwrap_or_default().to_string();
+        reader = w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").cloned().unwrap_or_default();
         if !reader.is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(!reader.is_empty(), "the reader's password was made");
+    assert_eq!(reader.len(), 32, "the reader's password was made");
     // The fake's client answers as `mysql --xml` does.
     let xml = |rows: &[&[(&str, Option<&str>)]]| {
         let mut s = String::from("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n");

@@ -1125,8 +1125,7 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
                 let (st, e) = data("query", Some(json!({ "query": query }))).await;
                 assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
             }
-            let (_, values) = call(&w.api, "GET", &format!("{env}/variables/values"), None, "application/json", None).await;
-            let reader = values["MYSQL_READ_PASSWORD"].as_str().expect("the reader's password, sealed").to_string();
+            let reader = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_READ_PASSWORD").expect("the reader's password, sealed");
             let db = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={id}")]).await.unwrap();
             let db = db.lines().next().expect("the database runs").to_string();
             let as_reader = |sql: &str| {
