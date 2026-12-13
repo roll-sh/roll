@@ -12191,7 +12191,7 @@ Verification:
 **Left on the DELETE** (3.62 G):
 - the index files' marking, about 0.8 (the dead runs, the user's)
 - the rewrite's LZ4 (0.44) and filter (0.14), both fixed at equal bytes
-- the statement's `zip_rows` (0.35; the block arrays, a design for later in round 39)
+- the statement's `zip_rows` (0.35; the block arrays, dropped in round 39: +5.8%)
 - writing the deletion runs (about 0.25)
 
 ## Bulk writes, round 39: where the bulk script stands against pgrust; the UPDATE's per-row index check without a set; two designs for later (agent 351)
@@ -12274,27 +12274,37 @@ Verification:
   length, the moved and stuck flags) are more than the registers hold. The loop loaded and
   stored them from the stack instead of through the slice.
 
-**For later, not built: a merge's blocks decoded into arrays.** Reviewed with agent 352, who
-owns the run loop.
-- **The idea**: for merges only (`zip_rows` and `zip_entries`, two to four sources; compaction's
-  merge through `zip_entries`), decode each side's block once into arrays, then merge over the
-  arrays.
-  - It would decode from the merge's position, in chunks of 64 entries.
-  - It would use `sst::Expanded`'s array form, which exists already, plus a flag for a derived
-    value or a tombstone.
-  - Short keys would go in fixed 32-byte slots, compared as two u128s.
-- **The merge** would run over per-side indices, which fit in registers, by `zip_n`'s rules (the
-  newest version at or before `ts`, older ones passed, the stops). It would hand back
-  `BlockPos` as now.
-- **Scratch**: per call, not in the block cache. Blocks are shared `Arc`s mostly read once.
-- **Not for one-source scans**: `run_rows_to` decodes each entry once into its `RowBatch`
-  already (about 120-145 instructions a row by 352's Intel PT counts). Arrays would store the
-  walk twice.
-- **Not for point lookups**: `Block::seek_from` compares tails without building keys.
-- **Not for column blocks or derived values**: the merge stops at those as it does now.
-- **Expected**: `zip_rows` 0.33 → about 0.15-0.20 G, −4 to −5% of the bulk DELETE and the same
-  per entry for other two-source scans. About 300-400 lines in `sst.rs`, tested by the merge
-  model tests plus a property test against the cursor merge.
+**Dropped: a merge's blocks decoded into arrays** (agent 352, 2026-12-13; reviewed by agents 351
+and 356; measured on `7be0a48a04`; the patch is `~/.cache/a352/patches/a352-l2-zip-arrays-b67cddcafa.patch`).
+- **What it was**: `zip_rows` and `zip_entries` (two to four row-format sources) decoding each
+  side 64 entries at a time into a scratch of fixed-width entries, then merging over per-side
+  indices.
+  - Each entry held its key as two u128 words, a u64 and the length (the key's bytes order), plus
+    its version, block offsets, value length and whether it continues the user key before it.
+  - The merge's state was a place and an end per side.
+  - The scratch (16 KB) was boxed, made at a scan's first zip (`Scan::zscratch`: 8 bytes in a
+    `Scan`) and at a compaction's first.
+  - A property test checked it against a plain merge of the blocks' entries, call after call from
+    the positions it left.
+  - The asmdiff was clean: `run_rows_to`, `run_into_cols` and `cols_run_to` were unchanged, and
+    `fill_batch_rows` / `fill_batch_cols` / `position` differed only in field offsets (+8).
+- **What it gave**: the bulk DELETE **+5.79%** (3.818 → 4.039 G, two pairs, spread under 0.02%).
+  The other cells weren't run.
+- **Why**:
+  - Before: `zip_rows` was 0.42 G, about 281 instructions for each entry it merged (decode,
+    compare, push).
+  - After: `ZDec::fill` alone was 0.37 G and the merge over the arrays 0.24 G (about 157 an
+    entry).
+  - The merge over the arrays isn't cheap. Each step copies an entry, checks it against the key
+    taken last on every side, and rebuilds the key's bytes for `push_key`. That is already more
+    than half of the old per-entry total.
+  - On top of it, filling an entry (decode, masked words, the continuation check, a 64-byte
+    store) costs more than the old side's `step`.
+  - The old two-side merge compares two equal-length keys once and steps the other side past
+    the key without comparing it again. That is about as little as a merge can do per entry.
+- **For whoever looks again**: −4% of the DELETE needs merge plus fill under about 0.27 G. With
+  the merge alone at 0.24 G, no array form of this shape gets there. What's left in `zip_rows` is
+  the spilled side state ("sides in locals" above), not the comparisons.
 
 ## Bulk writes, round 41: an UPDATE that keeps every varlena column doesn't lay out the old version (agent 351)
 
