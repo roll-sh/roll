@@ -2062,6 +2062,44 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Heap order for UPDATE, DELETE and filtered scans past the model (2026-12-13, agent 351)
+
+HANDOFF "Tables past the model: UPDATE, DELETE and filtered scans in heap order" has the change.
+The hand-in sits on origin `238347b13c`. It was measured on `fe60677f35`: the replay onto
+`238347b13c` was clean, and origin's commits since touch none of its files. Plain dist builds,
+same day, B/N/N/B:
+- **b42**: origin `fe60677f35`.
+- **n82**: `80e931555c`, the change on b42 (the code handed in).
+
+| cell | b42 | n82 | |
+|---|---|---|---|
+| TPC-B-like, 8 clients, 480,000 seeded, instructions a transaction (connection threads) | 259,405 / 258,525 | 259,572 / 260,880 | level |
+| TPC-B-like, 32 clients | 261,453 / 261,964 | 266,424 / 261,997 | level (one run high) |
+| the 22 (tpch01, G) | 11.1305 / 11.1322 | 11.1258 / 11.1240 | level, hashes equal |
+| point select over the wire, instructions an op | 44,354 / 45,805 | 44,085 / 44,141 | level |
+| the bulk script, every step (G) | | | level (delete_quarter 3.823 / 3.823 both) |
+| aggregates over an 811-page placed table past a 20,000-version model, workers on (`bench/aggcell.sh`), M | sum 85.4, grouped 306.7 | sum 85.4, grouped 306.3 | level |
+
+362's repro (420,000 rows past the model, its six steps, `probes/ouprobe.sh`) on n82: `1.2000000029395932e+18
+| 2850383383546.621 | 420996`, PostgreSQL 18.6's (before: `1.200000002939596e+18 | ...6274`).
+
+**The filtered seq scan, 1M placed rows past the model** (`bench/fscan.sh`: `SELECT id FROM fs WHERE a %
+97 = 3`, ~10,300 rows, a kernel filter), measured on the build before the aggregation half was
+deferred, b41 = `759ea99385` against n81 (the same spec-less rule as n82): workers on 1,509.3 M on both
+(wall 257 / 332 ms, foreign load ~3 cores): the table is over min_parallel_table_scan_size, so the
+workers stay. Workers off: 2,933.6 M both. A serial heap-order rule for every size would have cost
+workers-on x1.94 instructions, x2-4 wall: why the rule follows PostgreSQL's size.
+
+**The deferred half: aggregations under the size, workers on** (the same build pair, b41 against n81,
+which ordered them serially): `sum(c)` 85.4 -> 419.2 M (x4.9), wall 23 -> 151 ms; `a % 100, sum(c) GROUP
+BY 1` 306.6 -> 469.7 M (x1.5), wall 64 -> 166 ms. The serial heap-order stream, not the ordering itself,
+costs this (agent 362 measured the same with workers off on 1.2M rows: 1.133 -> 3.846 G). Back on
+today's rule in the hand-in (n82: level, above).
+
+The first `each_keyed` fix (`any_order`) on that pair: delete_quarter 3.823 -> 4.018 G (+5.10%), by its
+profile per-row `next_raw_ref` (+61.9 M), `RowBatch::peek` (+46.6 M), `next_plain` (+42.6 M),
+`heap_mode` (+23.3 M), `ExecCtx::filtered` (+15.3 M); `streamed` (n82) takes it back to 3.823.
+
 ## A DELETE's dead tuple past the model (2026-12-12, agent 351)
 
 HANDOFF "Tables past the model: a DELETE's dead tuple, and the update that prunes it and stays" has
@@ -3924,6 +3962,26 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
+## A WITH query's reference count: what looking at every node costs a statement (2026-12-13, agent 361)
+
+cand/a361-28 (HANDOFF "References found wherever they stand"): `binder/select.rs` `count_cte_refs` runs once
+for each statement with a WITH that the binder binds, and is now a search of every node of the statement
+(`sql/nodewalk.rs` `any`) where it walked with pg_query's `nodes()`. The trigger check of the same candidate
+runs at CREATE TRIGGER only.
+
+Builds: verify, v15 = the candidate's tree with origin's `binder/select.rs` (the old walk), v16 = the
+candidate. Lane a (`bench/ptpipe-b.sh`, pgbench -M simple, perf stat of the server's cgroup around each rep),
+user instructions a statement, a group a server start:
+
+| statements | v15, the old walk | v16, the generated walk |
+|---|---|---|
+| `WITH w AS (SELECT abalance FROM a361b_accounts WHERE aid = N) SELECT abalance FROM w` over 100,000 rows, the value in the text, 50 a Query message, 2,000 messages a rep (`pi-with50.pgb`) | 649,276 654,133 648,719 648,351 / 649,143 654,204 648,774 649,090 | 648,137 653,012 647,651 648,118 / 648,221 653,199 647,782 647,193 |
+
+Level; the generated walk reads 0.15% under the old one. (The statement costs 648,000 where the plain point
+select of the section below costs 342,000: the WITH query is bound as a query of its own and then put in
+place. Both are messages of several statements, which are bound and planned each time: HANDOFF's Left of
+"A system column anywhere in a statement".)
 
 ## The walk for a system column: what looking at every node costs a statement (2026-12-12, agent 361)
 
@@ -6479,6 +6537,87 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## A projection moves distinct columns in place in any order (2026-12-12, agent 360)
+
+HANDOFF "A projection moves distinct columns in place in any order" has what it means.
+- **Plain dist builds:** **c32b** = origin `fe60677f35`, **c32n** = + `project_moving`'s permutation.
+- **The probes:** agent 361's window probes (`pi-wperm`, `pi-wplain`, `pi-wmem`, `pi-wtape`; `pi-wpermt` and
+  `pi-wplaint` the first two at `work_mem = 4MB`), two statements each over his `a361g_t` (1M rows, `k = i % 40`),
+  through `bench/pi.sh` on `pi/dataw` (`bench/mkdataw.sh`: `pi/data361` and the table).
+
+### Agent 361's window probes (M user instructions a statement; c32b / c32n / c32n / c32b; outputs hashed, one hash a probe)
+
+| probe | output | work_mem | c32b runs | c32n runs | change |
+|---|---|---|---:|---:|---:|
+| wperm | `id, r, k` | 256MB | 5489.86 / 5490.54 | 5236.04 / 5235.65 | -4.63% |
+| wplain | `id, k, r` | 256MB | 5235.76 / 5235.98 | 5232.49 / 5232.62 | -0.06% |
+| wpermt | `id, r, k` | 4MB | 8428.25 / 8428.33 | 8171.73 / 8171.69 | -3.04% |
+| wplaint | `id, k, r` | 4MB | 7123.79 / 7123.81 | 7120.80 / 7120.79 | -0.04% |
+| wmem | `id, r` | 256MB | 5158.96 / 5159.52 | 5157.48 / 5158.15 | -0.03% |
+| wtape | `id, r` | 4MB | 6950.77 / 6950.77 | 6948.76 / 6948.79 | -0.03% |
+
+### Agent 361's join probes (M user instructions a statement; c32b / c32n / c32n / c32b)
+
+| probe | c32b runs | c32n runs | change |
+|---|---:|---:|---:|
+| chain of nine | 176.43 / 176.42 | 176.43 / 176.43 | +0.00% |
+| chain of twelve | 465.65 / 465.64 | 465.64 / 465.65 | +0.00% |
+| snowflake of seven | 85.71 / 85.70 | 85.71 / 85.70 | +0.00% |
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c32b -> c32n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9123 (-0.00%) | 2 / 2 |
+| q02 | 1.5331 -> 1.5322 (-0.06%) | 2 / 2 |
+| q03 | 3.2217 -> 3.2181 (-0.11%) | 2 / 2 |
+| q04 | 0.9190 -> 0.9190 (+0.00%) | 2 / 2 |
+| q05 | 1.7800 -> 1.7800 (-0.00%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6919 (-0.00%) | 2 / 2 |
+| q07 | 2.1701 -> 2.1706 (+0.02%) | 2 / 2 |
+| q08 | 0.9969 -> 0.9964 (-0.05%) | 2 / 2 |
+| q09 | 6.7804 -> 6.7815 (+0.02%) | 2 / 2 |
+| q10 | 4.2375 -> 4.2152 (-0.53%) | 2 / 2 |
+| q11 | 0.4766 -> 0.4755 (-0.23%) | 2 / 2 |
+| q12 | 5.7029 -> 5.7035 (+0.01%) | 2 / 2 |
+| q13 | 3.4978 -> 3.5083 (+0.30%) | 2 / 2 |
+| q14 | 0.9672 -> 0.9675 (+0.03%) | 2 / 2 |
+| q15 | 1.0539 -> 1.0541 (+0.02%) | 2 / 2 |
+| q16 | 1.9618 -> 1.9627 (+0.05%) | 2 / 2 |
+| q17 | 1.3174 -> 1.3181 (+0.06%) | 2 / 2 |
+| q18 | 13.8491 -> 13.8611 (+0.09%) | 2 / 2 |
+| q19 | 0.3595 -> 0.3596 (+0.03%) | 2 / 2 |
+| q20 | 0.5361 -> 0.5362 (+0.01%) | 2 / 2 |
+| q21 | 4.6700 -> 4.6705 (+0.01%) | 2 / 2 |
+| q22 | 0.4452 -> 0.4453 (+0.02%) | 2 / 2 |
+| sum | 65.081 -> 65.080 (-0.00%) | |
+
+q10 (-0.53%) selects `revenue` between its grouping columns, in another order than its GROUP BY's; q13
+(+0.30%) is inside its spread (stage 2A's six windows).
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c32b / c32n / c32n / c32b)
+
+| run | c32b | c32n | c32n | c32b |
+|---|---:|---:|---:|---:|
+| iu | 457140 | 387237 | 386994 | 388255 |
+| tps | 5151 | 4730 | 3782 | 7936 |
+
+The first c32b run is the plan mix's other mode (BENCH's TPC-B notes); the other three are its usual one (388,255
+against 387,237 and 386,994, -0.3%). TPC-B has no window function.
+
+### The tape difference (c32n, `perf record -c 4000003`, both statements of each probe; samples)
+
+| symbol | `id, r, k` | `id, k, r` | difference |
+|---|---:|---:|---:|
+| `extsort::Merge::next_entry` | 201 | 60 | +141 |
+| `extsort::Merge::pack` | 289 | 186 | +103 |
+| `spill::decode_spilled` | 266 | 181 | +85 |
+| `row::encode_value` | 204 | 133 | +71 |
+| `extsort::ExtSort::finish` | 70 | 0 | +70 |
+| `spill::put_row` | 89 | 40 | +49 |
+| `extsort::TapeSim::read_tuple` | 40 | 0 | +40 |
+| top 60 symbols | 4,025 | 3,498 | +527 |
 
 ## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (2026-12-12, agent 360)
 

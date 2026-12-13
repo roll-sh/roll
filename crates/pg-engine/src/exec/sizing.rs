@@ -6990,6 +6990,14 @@ pub fn estimated_order(t: &Table, ctx: &ExecCtx) -> Option<(EstOrder, u64)> {
     ctx.sess.db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| (e.order, e.writes))
 }
 
+/// The pages of table `t`'s heap by its estimate (too big to model; None: it isn't).
+pub fn estimated_pages(t: &Table, ctx: &ExecCtx) -> Option<u32> {
+    if !is_estimated(t.oid, &ctx.sess.db) {
+        return None;
+    }
+    ctx.sess.db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.pages)
+}
+
 /// A scan in heap order of table `t` (too big to model), begun after `writes` versions were
 /// placed, found its rows in it as stored (`EstOrder::InOrder`), or one without its TID
 /// (`EstOrder::Unplaced`): kept unless a version was placed since.

@@ -10896,15 +10896,86 @@ differs (`1.200000002939596e+18` against `1.2000000029395932e+18`): the order of
 new versions in key order, not in the order 18.6's scan reaches the old ones. That is cand/a351-46.
 
 **Left:**
-- an UPDATE past the model places its new versions in key order (above; cand/a351-46);
+- an UPDATE past the model places its new versions in key order (above; cand/a351-46). (Since
+  then: in heap order, the next section; 362's sum matches 18.6.)
 - a system column in an aggregate's FILTER (`SELECT count(*) FILTER (WHERE (ctid::text::point)[0]
   >= 88) FROM t` fails with "column \"ctid\" does not exist", 18.6 runs it): agent 361's binder
-  fix, cand/a361-27.
+  fix, cand/a361-27. (Since then: landed.)
 
 **Lines replaced** (for the push guard): in `exec/dml.rs` and `exec/sizing.rs`, the bulk DELETE's
 call of `deleted_rows` and its signature, a line each from `0257cd8880` (agent 321, 2026-11-25); in
 `exec/sizing/estpages.rs`, `update_on`'s three as-loaded lines from `6d1921a99a` (agent 331,
 2026-11-26), moved unchanged into `Page::loaded`.
+
+## Tables past the model: UPDATE, DELETE and filtered scans in heap order (agent 351)
+
+`cand/a351-46`: one code commit and this section, on origin's `238347b13c`. BENCH "Heap order for
+UPDATE, DELETE and filtered scans past the model" has the runs. The third and last difference in
+agent 362's float-sum repro (after cand/a351-44's shared ctids and cand/a351-45's DELETE).
+
+**The difference.** Past the model (≈400,000 versions) a table whose rows went in out of key order
+(`EstOrder::Placed`) was read in PostgreSQL 18.6's heap order only by a plain SELECT's serial scan
+(`estimated_rank`). Two other readers took its rows as stored, in key order:
+- an UPDATE's or DELETE's scan: `heap_mode` left out `with_key` scans ("their rows' order isn't
+  seen"). But an UPDATE's order decides where its new versions go, and RETURNING shows it;
+- a filter run by the workers: `start_parallel`'s branch for tables past the model read chunks as
+  stored unless an ordered aggregation ran with workers off.
+
+Probes (3,000 rows, a 1,000-version model, after one UPDATE): `SELECT id ... WHERE id % 1000 IN
+(5, 6, 7)` gave `5,6,7,1005,...` with workers on, 18.6 `1005,...,5,6,7`; the same serially, or with a
+LIKE filter, matched; `UPDATE ... RETURNING id` gave key order. In 362's repro the last UPDATE put the
+rows updated twice back on their pages in key order: the sum read `1.200000002939596e+18`, 18.6
+`1.2000000029395932e+18`.
+
+**What changed** (`exec/scan.rs`, `exec/sizing.rs`):
+1. `heap_mode`: a placed table's UPDATE and DELETE scans stream in heap order as a SELECT's do.
+2. `start_parallel`, past the model: a scan with no aggregation spec whose rows leave it (a filter's,
+   `rows_only`), unless any order serves its reader, stays serial, in heap order, where 18.6 scans
+   serially: workers off, or a table whose estimated pages (`sizing::estimated_pages`) are under the
+   session's `min_parallel_table_scan_size`. Over it, 18.6 plans a Gather when that's cheaper, whose
+   rows come in no fixed order, and the workers read chunks as stored, as before. (1,024 pages by
+   default; SET changes it.)
+3. `each_keyed`: a bulk DELETE of a table past the model streams its rows as stored (`streamed`,
+   as `heap_mode` streamed `with_key` scans before), since its in-place rewrite needs them so. Nothing
+   shows that order: a DELETE places no new versions, and one with RETURNING doesn't take the bulk
+   path. A modelled heap's bulk DELETE reads as before. **The first version was too wide:** it set
+   `any_order` for every table, which changed a modelled heap's DELETE order (golden
+   `subxact_xids_cmin`: two rows' cmin / cmax swapped) and, past the model, still ranked each row
+   (`delete_quarter` +5.1%, by its profile `next_raw_ref` -> `heap_mode` -> `next_plain` a row).
+   `streamed` on unmodelled tables only is complete: it's the route `heap_mode` took for exactly
+   these scans before, and a modelled heap's never changed.
+
+The condition in (2) was cleared with agent 362, whose unbuilt option (A) rewrites the same `if`:
+it's one named `must_order`, so (A) becomes a change inside it.
+
+**Results** (BENCH): with the change, 362's repro gives 18.6's `1.2000000029395932e+18 |
+2850383383546.621 | 420996`. TPC-B 8 and 32, the 22 (same hashes), point selects, the bulk script, a
+filtered seq scan of 1M placed rows with workers on (workers kept: over the size) and aggregates over
+an 811-page placed table: all level.
+
+**Tests** (PostgreSQL 18.6): `big_tables::a_filtered_or_updating_scan_reads_heap_order`, 362's repro
+cut to 3,000 rows under a 1,000-version model: the float sum with workers off; the same rows with
+workers on (`count(*)`, `sum(id)`, `sum(n)`); a filtered scan's order and ctids with workers on and off;
+RETURNING's order; at `min_parallel_table_scan_size` 64 (the table's ~21 pages under it: 18.6's order,
+no parallel scan) and 8 (over: a parallel scan, the same rows). Modelled and past the model. Mutants
+that keep the `with_key` exclusion or drop the spec-less rule fail it. `models_kept`'s crash branch
+(roll's own places after a crash, the pages record empty, not 18.6's): a heap-order UPDATE reaches row
+350's late version after the early pages, so its new version is `(317,24)`, and the rows it reaches
+last, its new versions at the end, are the multiples of 350.
+
+**Left:**
+- aggregate float-sum order over a small placed past-model table with workers on keeps roll's chunk
+  order, not 18.6's heap order. The serial heap-order stream costs x1.5-x4.9 on the m162 aggregate cell
+  (85.4 -> 419.2 M sum, 306.6 -> 469.7 M grouped); lands with 362's (A), which makes ordered
+  aggregation cheap. (With workers off the sum is 18.6's, as before.)
+- 18.6's cost decision for a parallel scan isn't taken: a table a little over
+  `min_parallel_table_scan_size` that 18.6 still scans serially keeps the workers' chunk order in a
+  filtered scan here.
+
+**Lines replaced** (for the push guard): in `exec/scan.rs`, `heap_mode`'s `with_key` line and comment
+and `start_parallel`'s past-the-model condition and comment: nine lines from `3028e9f42f`
+(2026-11-15) and three from `d456b93c0a` (agents 352 and 362, 2026-12-06; cleared with 362);
+`models_kept`'s crash-branch expectation (mine, cand/a351-41b).
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
@@ -27187,6 +27258,91 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## References found wherever they stand: a WITH query's reference count, a trigger WHEN's OLD and NEW (agent 361)
+
+Two of the Left items of the section below ("the other callers of pg_query's `nodes()`"), and the test the
+generated walk was owed: cand/a361-28.
+
+**What it was.** Two more checks walked a parse tree with pg_query's `nodes()`, which follows an
+expression's operators, function arguments, CASE branches, casts, rows and sub-selects and nothing else:
+
+- `binder/select.rs` `count_cte_refs` counts how often a statement names each of its WITH queries
+  (PostgreSQL's cterefcount): read once, a query is put in place of its reference (inline_cte); read by
+  nothing, it isn't planned. A reference inside `ARRAY[(SELECT ...)]`, a CASE's argument, a sub-select in
+  LIMIT or OFFSET, an aggregate's FILTER, GROUPING SETS, a SQL/JSON constructor, `ARRAY(SELECT ...)`, a
+  VALUES row or a subscript wasn't counted. A query read twice, once of them there, was put in place of both
+  references where PostgreSQL scans the CTE twice (`CTE Scan on w`, `CTE Scan on w w_1`); one read only
+  there was kept as `CTE w` where PostgreSQL puts it in place. Fourteen statements of the golden planned the
+  other way round. And the table a statement writes to counted as a reference: `WITH w AS (...) INSERT INTO
+  w SELECT id FROM w` kept its CTE (read "twice") where PostgreSQL puts it in place.
+- `session/ddl/trigger.rs` `check_when_refs` (CreateTrigger's checks of a WHEN condition's OLD and NEW)
+  didn't see a reference in those places either: `CREATE TRIGGER ... BEFORE INSERT ... WHEN (ARRAY[OLD.id] IS
+  NOT NULL)` was created, as were NEW on a DELETE trigger, a column on a statement trigger and NEW's
+  generated column on a BEFORE trigger, inside `ARRAY[...]`, a CASE's argument, a subscript, COLLATE or
+  JSON_ARRAY. PostgreSQL refuses each (42P17, "INSERT trigger's WHEN condition cannot reference OLD values"
+  and its kin). Of the golden's thirteen forms roll created ten, and reported two at a later reference than
+  PostgreSQL's (the first offender stood in such a child).
+
+**What changed.** Both walk with `nodewalk::any` (the generated search of every node, cand/a361-27), under
+the tree's stack headroom, collecting what they collected before. `count_cte_refs` counts every RangeVar
+node without a schema; a statement's target relation is no node of its own in the tree (a field of the
+statement), so it is no longer counted. `check_when_refs` reports the first offending reference in the
+condition's order, as before. +47 -17.
+
+`sql/mod.rs` `generated::nodewalk_is_its_generators_output` (the coordinator's follow-up to cand/a361-27):
+a unit test that finds the pg_query the crate builds with (`cargo metadata --offline`), runs
+`tools/gen_nodewalk.py` on its `protobuf.rs` and compares the output with `sql/nodewalk.rs` byte for byte.
+A hand edit of the generated file, or a pg_query bump without the generator, fails it with the command to
+run; a missing python3 or package fails it with that reason.
+
+**Measured.** BENCH "A WITH query's reference count: what looking at every node costs a statement".
+`count_cte_refs` runs once for a statement with a WITH, the trigger check at CREATE TRIGGER only. Verify
+builds (the coordinator's call for these walks), v15 the old `count_cte_refs` and v16 the candidate, lane a,
+user instructions a statement: a point select by primary key through a WITH query (`WITH w AS (SELECT
+abalance ... WHERE aid = N) SELECT abalance FROM w`), the value in the text, fifty a Query message: 648,351
+to 649,276 -> 647,193 to 648,221 (two server starts each; one reading a start is 653,000 to 654,200 in
+both). Level, 0.15% under.
+
+**Tests.** `tests/sql/a361_walked_refs.sql`, recorded from PostgreSQL 18.6, 64 statements: ten plans of a
+query read twice with one read in a child the old walk skipped, four of one read once there, their rows; a
+volatile query (nextval, random) read twice and once, run once either way and never put in place; a
+data-modifying query's rows read inside `ARRAY[...]`; the written table of the WITH query's name; thirteen
+trigger WHEN forms PostgreSQL refuses, two with several offenders (the first in the condition's order is the
+one reported), three it creates with OLD and NEW inside such children, and what they fire for. On origin's
+code the fourteen plans, the INSERT's and twelve of the CREATE TRIGGERs differ. Two mutants, each failing
+the golden: the old `count_cte_refs` (48 lines) and the old `check_when_refs` (24). The drift test passes on the tree, and fails with the
+generator made to emit one more line (no recompile: it reads the generator when it runs).
+
+**Gates.** Quick-check on e84927035c (the code commit, on origin 238347b13c): all ok. Clippy: none new in
+the changed files; tests: 389 passed in 4 binaries (golden, wire, wire_waits and the lib's unit tests, the
+drift test among them), and on the checked build; regress: 51148/51150 units match, 0 newly differing;
+isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to the train (no
+dist build was made for this candidate). On the same code before its commits were made one (5c6cd27606 on
+a53fbac8ba): the golden recorded from PostgreSQL 18.6 and equal on the first run; the whole golden suite (3
+passed, 0 failed); the two mutants; the pair. The drift test and its mutant ran on 6b05aba447 (chain135).
+
+**Left.**
+
+- System columns of OLD and NEW in a trigger's WHEN condition (unowned, on the coordinator's list). roll
+  refuses every form, the plain ones too: `WHEN (OLD.ctid IS NOT NULL)`, `WHEN (OLD.ctid = '(0,1)')`, `WHEN
+  (NEW.ctid IS NOT NULL AND OLD.xmin IS NOT NULL)` on an AFTER trigger, `CASE OLD.ctid WHEN ...`,
+  `ARRAY[OLD.ctid] <> ARRAY[NEW.ctid]` answer `column old.ctid does not exist` (42703, "There is a column
+  named "ctid" in table "old", but it cannot be referenced from this part of the query"). PostgreSQL 18.6
+  creates them and fires by them: OLD's ctid and xmin are the stored row's; in a BEFORE UPDATE trigger
+  OLD.xmax is the updating transaction (the row is locked before the triggers run), so `OLD.xmax::text =
+  '0'` is false there; NEW's system columns are refused on a BEFORE trigger, tableoid too (0A000, "BEFORE
+  trigger's WHEN condition cannot reference NEW system columns"), where roll gives the 42703 text for all
+  but tableoid; OLD.tableoid works in both. Not a walk: the binder's OLD and NEW rows
+  (`binder/dml.rs` `bind_trigger_when_as`) have no system columns, and `exec/trigger.rs` `when_ok` is given
+  rows without their keys or xmin by about fifteen call sites of the DML executor. Probe:
+  `~/.cache/a361/t1.sql` (`t1.pg`, `t1.n50`).
+- `session/ddl/objects.rs` `mentions_system_column`, `session/ddl/stats.rs` and a generated column's
+  expression still walk with `nodes()`: `CREATE INDEX ... ((ARRAY[ctid]))`, `CREATE STATISTICS ... ON
+  (ARRAY[ctid]), id`, `GENERATED ALWAYS AS ((ARRAY[ctid::text])[1])` answer `column "ctid" does not exist`
+  for PostgreSQL's own refusals (the section below). Error texts only.
+- `count_cte_refs` counts by name over the whole statement: a WITH query of the same name in a sub-select
+  hides the outer one in PostgreSQL and its references count for the inner. As before.
+
 ## A system column anywhere in a statement: the walk that looks for one sees every node (agent 361)
 
 Agent 351's find (`count(*) FILTER (WHERE (ctid::text::point)[0] >= 88)` fails with `column "ctid" does not
@@ -31268,6 +31424,62 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## A projection moves distinct columns in place in any order (agent 360)
+
+BENCH "A projection moves distinct columns in place in any order" has the tables. Measured on origin `fe60677f35`
+(stage 2C and agent 352's lever 1 landed), handed in as `cand/a360-21` on `238347b13c`. Between them landed agent
+361's system columns anywhere in a statement (the binder, `nodewalk.rs`), agent 356's format 5 bare count
+(`storage/`, `parscan.rs`) and agent 362's string min / max (`agg.rs`); none of them changes `exec/nodes.rs`. The
+coordinator's item, from agent 361's measurement: his window-junk candidate is held until it lands.
+
+**The cost.** `project_moving` took a projection's columns out of its input's row in place only when their sources
+increased (`moves[i - 1] < m`); otherwise it made a new row for each input row and dropped the old one. A window
+function's result between two columns (`SELECT id, row_number() OVER (...) r, k`: `#0, #4, #1` over the WindowAgg's
+`id, k, ..., r`) is such a projection, and so is every `SELECT a, wf, b`: agent 361 measured +7% on 1M rows (6,185
+against 5,788 M, a verify build) against `id, k, r`.
+
+**The change** (`exec/nodes.rs`, `project_moving`). Any outputs that are all columns of the row move in place, in any
+order: each is swapped into its place, a permutation applied cycle by cycle; an output whose column an earlier swap
+moved (its source below its place) follows the earlier outputs' sources to where it went, which takes as many steps as
+outputs before it at most. The sources are distinct because `project_moves` moves a column only when one output reads
+it (a `debug_assert` says so). A computed or repeated output, or a row more than three times as wide as the output
+(the bound on retained storage, unchanged), still makes a new row. Increasing sources take the same swaps as before.
+
+**Measured** (plain dist builds, base / new / new / base; outputs hashed, equal in every pass), agent 361's window
+probes over his `a361g_t` (1M rows, 40 partitions), M user instructions a statement:
+
+- `id, r, k` in memory (256MB) 5,490.2 -> 5,235.8 (-4.63%), level with `id, k, r` (5,235.9 -> 5,232.6);
+- `id, r, k` on tape (4MB) 8,428.3 -> 8,171.7 (-3.04%); `id, k, r` on tape 7,123.8 -> 7,120.8;
+- `id, r` (already increasing) level in memory and on tape; 361's join chains level; the 22 level (65.081 -> 65.080 G,
+  both orders; q10 -0.53%, its select list in another order than its GROUP BY; q13 +0.30%, inside its spread); TPC-B level (388,255 against 387,237 / 386,994 in the plan
+  mix's usual mode).
+
+**What is left on tape.** `id, r, k` still costs 1,051 M a statement more than `id, k, r` on tape (+14.8%); none of
+it is the projection. In a profile of the two (`perf record`, c32n) the difference is the top Sort's external sort:
+`Merge::next_entry` +141 samples, `Merge::pack` +103, `decode_spilled` +85, `encode_value` +71, `put_row` +49, and
+`ExtSort::finish` (70) and the tape simulation's `read_tuple` (40) only in `id, r, k`'s, that is a merge pass more.
+The likely reason (not checked against 18.6): the sort's tuple `(int4, int8, int4)` is aligned with 4 bytes of padding
+before the `int8`, `(int4, int4, int8)` with none, so the wider tuples make more runs at 4MB; PostgreSQL 18.6 would
+then pay the same.
+
+**Correctness.**
+
+- *Unit test* `distinct_columns_in_any_order_move_in_place`: every choice of up to 4 of a row's up to 6 values in every
+  order, each output its column; the row's storage reused in all 790 cases where the bound allows.
+- *Golden* `a360_project_perm`, recorded from PostgreSQL 18.6: window functions' results between columns, the columns
+  reversed, a cycle of five with text, over a wide table (rows of 13: its three-column outputs fall back to a new row)
+  and a narrow one (in memory and on tape); a column read twice, a computed output, a sort's rows reordered above it;
+  each as ordered rows and a hash of all.
+- *Mutant*: each output swapped with its source, no cycle followed. It fails the unit test (`[1, 0]` gives `c0, c1`)
+  and the existing `fallback_preserves_duplicates_reordering_expressions_and_missing_columns` (its `col(2), col(0)`
+  now in place), and the golden on the cycle of five. The narrow table's queries didn't differ under it: their outputs
+  are right on the mutant too, and why (another path for a top-N Sort's or a hashed subquery's rows, or an order the
+  mutant's swaps happen to get right) isn't established; the unit test covers every order.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.** Agent 361's window-junk candidate (held until this lands). The tape difference above, if 18.6 shows it too,
+is PostgreSQL's.
 
 ## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (agent 360)
 
