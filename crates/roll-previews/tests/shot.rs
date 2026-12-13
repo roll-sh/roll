@@ -606,7 +606,7 @@ async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     let lines = |states: &str| [("src/main.ts".to_string(), format!("{}:{states}", roll_previews::coverage::digest(main_ts.as_bytes())))].into();
     assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], lines: lines("2m1.2m1.1r"), ..Default::default() });
     // src/lazy.ts's map carries no content: its lines aren't said.
-    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()], lines: lines("2r1.2m1.1r") });
+    assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()], lines: lines("2r1.2m1.1r"), off: None });
 }
 
 /// src/worker.ts as the merge base has it: `answer` runs when the page asks, `never` never does.
