@@ -4791,6 +4791,39 @@ impl AggNode {
     }
 }
 
+impl AggNode {
+    /// A plain DISTINCT over its input in its keys' order (`nodes::UniqueNode`) read through the
+    /// parts path, as a grouping on every column with no aggregates (`SELECT m FROM t GROUP BY m`'s
+    /// Group): its groups streamed in the input's order, so its rows are the Unique's, each once.
+    /// Refused (`partial_run`: no parts), the input comes back unread for the Unique's own path.
+    pub(super) fn parts_for_distinct(input: BoxNode, types: &[crate::types::DataType], ctx: &ExecCtx) -> Result<std::result::Result<BoxNode, BoxNode>> {
+        let groups: Vec<crate::sql::expr::Expr> = types.iter().enumerate().map(|(c, t)| crate::sql::expr::Expr::Col(c, t.clone())).collect();
+        let colls = nondeterministic_keys(&groups, ctx);
+        let mut node = AggNode::new(input, groups, None, Vec::new());
+        let mut input = node.input.take().unwrap();
+        // (A key compared under a normalisation, a nondeterministic collation's or a trimmed
+        // bpchar's: the parts would group on the normalised value, not as the Unique does.)
+        if colls.iter().any(Option::is_some) {
+            return Ok(Err(input));
+        }
+        if !node.partial_run(&mut input, &colls, false, true, ctx)? {
+            return Ok(Err(input));
+        }
+        node.stream = Some(Box::new(Stream {
+            input,
+            parts: true,
+            share: shared_states(&[], None),
+            presorted: Vec::new(),
+            key: Vec::new(),
+            open: None,
+            pending: None,
+            ready: Default::default(),
+            done: false,
+        }));
+        Ok(Ok(Box::new(node)))
+    }
+}
+
 /// The key a sort below a grouping sorts grouping expression `g` on: `g` without the
 /// binder's mark of its collation (`Binder::nondeterministic_key`: the sort's tuple holds
 /// the column itself, as PostgreSQL's does; left on, the key was a value computed and put

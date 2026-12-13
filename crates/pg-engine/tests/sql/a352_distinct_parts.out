@@ -1,0 +1,107 @@
+> CREATE COLLATION a352d_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a352d_t (id int, b bpchar, c text COLLATE a352d_ci, n int)
+-- CREATE TABLE
+
+> INSERT INTO a352d_t SELECT g, CASE g % 2 WHEN 0 THEN 'ab' ELSE 'ab  ' END, CASE g % 3 WHEN 0 THEN 'abc' WHEN 1 THEN 'ABC' ELSE 'abd' END, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 40 END FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX a352d_b ON a352d_t (b)
+-- CREATE INDEX
+
+> CREATE INDEX a352d_c ON a352d_t (c)
+-- CREATE INDEX
+
+> CREATE INDEX a352d_n ON a352d_t (n)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352d_t
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_hashagg = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT n FROM a352d_t
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using a352d_n on a352d_t
+-- EXPLAIN
+
+> SELECT DISTINCT n FROM a352d_t
+n:int4
+0
+1
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+2
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+3
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+4
+5
+6
+7
+8
+9
+NULL
+-- SELECT 41
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT b FROM a352d_t
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using a352d_b on a352d_t
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT DISTINCT b FROM a352d_t) s
+count:int8
+1
+-- SELECT 1
+
+> SELECT c FROM (SELECT DISTINCT c FROM a352d_t) s
+c:text
+ABC
+abd
+-- SELECT 2
+
+> DROP TABLE a352d_t
+-- DROP TABLE
+
+> DROP COLLATION a352d_ci
+-- DROP COLLATION
+
