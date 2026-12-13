@@ -10,6 +10,10 @@
 //! itself before it ends and after a 401 (`Relogin`). What a preview's or sandbox's identity may
 //! read is roll's to decide: the agent asks for nothing more.
 //!
+//! With `--write FILE` (opt-in) it writes its own folder to a file, dotenv or JSON, for an app
+//! that reads only a file (as Vault Agent's templates are mostly used), and writes it again when
+//! the folder's digest moves; a Kubernetes injector's sidecar puts it in a memory volume.
+//!
 //! With `--fallback FILE` (opt-in) it also keeps each folder's last good read in `FILE`, encrypted
 //! as `roll run --fallback` keeps its (`crate::fallback`), and answers from it when roll can't be
 //! reached, started in an outage too. A folder roll refuses leaves the file at once.
@@ -67,6 +71,23 @@ pub struct LocalAgent {
     /// How old a folder in the fallback may be and still be answered: 72h, 30m, 7d.
     #[arg(long, default_value = "7d")]
     fallback_max_age: String,
+    /// Also write the agent's own folder (`-e`, `--path`) to this file whole, for an app that reads
+    /// only a file, and write it again (a new file renamed over it, 0600) each time the folder
+    /// changes. Only a read in which every key resolves is written; roll's refusal removes the
+    /// file. Put it in memory (a Kubernetes `emptyDir` with `medium: Memory`, a tmpfs): it holds the
+    /// values in the clear.
+    #[arg(long, env = "ROLL_AGENT_WRITE", value_name = "FILE", conflicts_with = "install_service")]
+    write: Option<std::path::PathBuf>,
+    /// `--write`'s format: dotenv (quoted as every `.env` roll writes; names that steer programs,
+    /// `NODE_OPTIONS`, `LD_PRELOAD`…, are left out) or json. Default: json for a `.json` file,
+    /// else dotenv.
+    #[arg(long, value_enum, requires = "write")]
+    write_format: Option<super::mount::Format>,
+    /// Ask the agent running on `--port` whether it's ready (its `/health`) and exit 0 when it
+    /// answers 200, else 1: an exec probe, such as a Kubernetes sidecar's startup probe (the
+    /// kubelet's own probes can't reach the pod's 127.0.0.1). It never logs in; nothing else runs.
+    #[arg(long, conflicts_with_all = ["install_service", "uninstall_service"])]
+    pub health: bool,
     /// Windows: install the agent as a service that starts with the machine, with these flags, as
     /// its own account (`NT SERVICE\<name>`), logged in with this command's `ROLL_TOKEN` or
     /// `ROLL_IDENTITY`, its files under `%ProgramData%\roll\agent`. Run it as an administrator.
@@ -100,6 +121,9 @@ const RETRY: Duration = Duration::from_secs(5);
 const FALLBACK_WAIT: Duration = Duration::from_secs(10);
 
 pub async fn run(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Result<()> {
+    if a.health {
+        return probe(a.port).await;
+    }
     if a.install_service || a.uninstall_service || a.windows_service.is_some() {
         return service(api, args, a).await;
     }
@@ -139,6 +163,16 @@ async fn service(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Resu
         token_file: a.token_file.as_deref(),
         readers: &a.token_reader,
     })
+}
+
+/// `--health`: the agent on `port` answers `/health` with a 200 (needs no token, no login here).
+async fn probe(port: u16) -> anyhow::Result<()> {
+    let http = crate::http().timeout(Duration::from_secs(5)).build()?;
+    let res = http.get(format!("http://127.0.0.1:{port}/health")).send().await.with_context(|| format!("no agent answers on 127.0.0.1:{port}"))?;
+    let status = res.status();
+    let body: Value = res.json().await.unwrap_or_default();
+    anyhow::ensure!(status.is_success(), "the agent on 127.0.0.1:{port} isn't ready: {} ({status})", body["error"].as_str().unwrap_or("no reason given"));
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -205,7 +239,22 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
         });
         futures::future::join_all(reads).await;
     }
-    let agent = Arc::new(Agent { store, token, defaults: defaults(&at) });
+    let defaults = defaults(&at);
+    // `--write`: the agent's own folder, written before the agent says it's ready.
+    let written = match a.write.clone() {
+        None => None,
+        Some(file) => {
+            let env = defaults.0.clone().context("--write writes the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
+            let f = Folder { env, path: defaults.1.clone() };
+            let format = a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv });
+            let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut w = Writer { store: store.clone(), folder: f, file, format, written: written.clone(), last: None, told: Default::default() };
+            w.pass().await;
+            tokio::spawn(async move { w.run().await });
+            Some(written)
+        }
+    };
+    let agent = Arc::new(Agent { store, token, defaults, written });
     let router = axum::Router::new()
         .route("/secrets", axum::routing::get(folder_values))
         .route("/secrets/{key}", axum::routing::get(key_value))
@@ -354,6 +403,9 @@ pub(super) struct Store {
     refusals: tokio::sync::watch::Sender<Option<String>>,
     /// What its log lines start with: `roll secrets agent`, `roll secrets mount`.
     name: &'static str,
+    /// Moved each time a kept folder is read again after its digest moved, or dropped while
+    /// followed (`--write` writes its file again).
+    changes: tokio::sync::watch::Sender<u64>,
     /// `roll secrets agent --fallback`'s file.
     fallback: Option<Fallback>,
 }
@@ -440,7 +492,7 @@ struct Slot {
 
 impl Store {
     pub(super) fn new(name: &'static str, api: Api, project: &str, ttl: Duration, size: usize) -> Store {
-        Store { api, project: format!("/v1/secrets/projects/{}", enc(project)), ttl, size, slots: Default::default(), refusals: tokio::sync::watch::Sender::new(None), name, fallback: None }
+        Store { api, project: format!("/v1/secrets/projects/{}", enc(project)), ttl, size, slots: Default::default(), refusals: tokio::sync::watch::Sender::new(None), name, changes: tokio::sync::watch::Sender::new(0), fallback: None }
     }
 
     /// Told each time roll refuses a kept folder while it's followed (`roll secrets mount`'s).
@@ -451,9 +503,14 @@ impl Store {
 
     fn refused_following(&self, f: &Folder, e: &anyhow::Error) {
         self.refusals.send_replace(Some(format!("roll refused {f}: {e:#}")));
+        self.changed();
         if let Some(fb) = &self.fallback {
             fb.forget(f);
         }
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// `f` from `--fallback`'s file, when roll gave no answer (`e`: never a refusal), saying so.
@@ -648,6 +705,7 @@ impl Store {
                             let next = self.keep(&read).await;
                             let stop = next.is_none();
                             *slot.kept.lock().await = next;
+                            self.changed();
                             eprintln!("{}: {f} changed; {}", self.name, if stop { "not kept (read again on its next request)" } else { "read again" });
                             if stop {
                                 return;
@@ -703,6 +761,87 @@ struct Agent {
     token: String,
     /// The environment and folder a request that names none reads.
     defaults: (Option<String>, String),
+    /// With `--write`: whether the file holds the folder (`/health` waits on it).
+    written: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// `--write`: the agent's own folder as a file, written again whenever it changes.
+struct Writer {
+    store: Arc<Store>,
+    folder: Folder,
+    file: std::path::PathBuf,
+    format: super::mount::Format,
+    written: Arc<std::sync::atomic::AtomicBool>,
+    /// What the file holds now (the agent holds the values in memory anyway).
+    last: Option<zeroize::Zeroizing<String>>,
+    /// Steering names left out were named once.
+    told: std::sync::atomic::AtomicBool,
+}
+
+impl Writer {
+    /// Reads the folder (from memory while it's fresh) and writes the file when it differs from
+    /// what's there; removes the file when roll refuses the folder.
+    async fn pass(&mut self) {
+        let (f, file) = (&self.folder, self.file.display());
+        match tokio::time::timeout(READ_TIMEOUT, self.store.read(f)).await {
+            Ok(Ok(r)) if r.problems.is_empty() => {
+                let text = zeroize::Zeroizing::new(super::mount::render(&r.values, self.format, &[], &self.told));
+                if self.last.as_ref().is_some_and(|l| **l == *text) {
+                    return;
+                }
+                match write_atomic(&self.file, &text) {
+                    Ok(()) => {
+                        eprintln!("roll secrets agent: wrote {file} ({f}, {} keys)", r.values.len());
+                        self.last = Some(text);
+                        self.written.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(e) => eprintln!("roll secrets agent: --write {file}: {e:#}"),
+                }
+            }
+            Ok(Ok(r)) => eprintln!("roll secrets agent: --write {file}: {}; the file keeps what it had", unresolved(f, &r)),
+            Ok(Err(e)) if refused(&e) => {
+                match std::fs::remove_file(&self.file) {
+                    Ok(()) => eprintln!("roll secrets agent: roll refused {f} ({e:#}); removed {file}"),
+                    Err(x) if x.kind() == std::io::ErrorKind::NotFound => eprintln!("roll secrets agent: --write {file}: roll refused {f} ({e:#})"),
+                    Err(x) => eprintln!("roll secrets agent: roll refused {f} ({e:#}), and removing {file} failed: {x}"),
+                }
+                self.last = None;
+                self.written.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(Err(e)) => eprintln!("roll secrets agent: --write {file}: {e:#}; the file keeps what it had"),
+            Err(_) => eprintln!("roll secrets agent: --write {file}: no answer from roll in {} s; the file keeps what it had", READ_TIMEOUT.as_secs()),
+        }
+    }
+
+    /// A pass each time a kept folder changes, and every 30 s (a folder roll stopped confirming is
+    /// read again, and one that failed is tried again).
+    async fn run(mut self) {
+        let mut changes = self.store.changes.subscribe();
+        loop {
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            self.pass().await;
+        }
+    }
+}
+
+/// `text` in `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one,
+/// so a reader sees the old file or the new one, never part of one.
+fn write_atomic(file: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing next to {}", file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+    tmp.persist(file).with_context(|| format!("writing {}", file.display()))?;
+    Ok(())
 }
 
 /// Equal, in time that doesn't depend on where they differ.
@@ -818,9 +957,13 @@ async fn key_value(State(a): State<Arc<Agent>>, Path(key): Path<String>, Query(q
     }
 }
 
-/// `GET /health`: 200 while the agent's login works (logging in again if it has ended), else 503.
-/// It needs no token (a probe can't read the file) and says nothing more.
+/// `GET /health`: 200 while the agent's login works (logging in again if it has ended), and with
+/// `--write` once its file holds the folder; else 503. It needs no token (a probe can't read the
+/// file) and says nothing more.
 async fn health(State(a): State<Arc<Agent>>) -> Response {
+    if a.written.as_ref().is_some_and(|w| !w.load(std::sync::atomic::Ordering::SeqCst)) {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "writing", "--write's file isn't written yet");
+    }
     match a.store.api.bearer().await {
         Ok(_) => axum::Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })).into_response(),
         Err(_) => refuse(StatusCode::SERVICE_UNAVAILABLE, "login", "not logged in to roll"),

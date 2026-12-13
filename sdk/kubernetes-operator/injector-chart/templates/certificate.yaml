@@ -1,0 +1,32 @@
+{{- if .Values.certManager.enabled }}
+{{- if not .Values.certManager.issuerRef }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "roll-secrets-injector.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "roll-secrets-injector.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "roll-secrets-injector.name" . }}-tls
+  dnsNames:
+    - {{ include "roll-secrets-injector.name" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "roll-secrets-injector.name" . }}.{{ .Release.Namespace }}.svc.cluster.local
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef:
+    {{- if .Values.certManager.issuerRef }}
+    {{- toYaml .Values.certManager.issuerRef | nindent 4 }}
+    {{- else }}
+    name: {{ include "roll-secrets-injector.name" . }}
+    kind: Issuer
+    {{- end }}
+{{- end }}

@@ -1,0 +1,65 @@
+{{- if and (not .Values.certManager.enabled) (gt (int .Values.replicas) 1) }}
+{{- fail "replicas > 1 needs certManager.enabled: without it each replica makes its own CA at start, and only the last one's is in the caBundle" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "roll-secrets-injector.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels: {{- include "roll-secrets-injector.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "roll-secrets-injector.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: injector
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [inject]
+          ports:
+            - { name: https, containerPort: 8443 }
+          env:
+            - { name: ROLL_API_URL, value: {{ .Values.roll.apiUrl | quote }} }
+            - { name: ROLL_INJECTOR_AUDIENCE, value: {{ .Values.roll.audience | default .Values.roll.apiUrl | quote }} }
+            - { name: ROLL_INJECTOR_IMAGE, value: {{ .Values.agent.image | quote }} }
+            {{- with .Values.agent.resources }}
+            - { name: ROLL_INJECTOR_CPU_REQUEST, value: {{ .cpuRequest | quote }} }
+            - { name: ROLL_INJECTOR_CPU_LIMIT, value: {{ .cpuLimit | quote }} }
+            - { name: ROLL_INJECTOR_MEMORY_REQUEST, value: {{ .memoryRequest | quote }} }
+            - { name: ROLL_INJECTOR_MEMORY_LIMIT, value: {{ .memoryLimit | quote }} }
+            {{- end }}
+            {{- if .Values.certManager.enabled }}
+            - { name: ROLL_INJECTOR_TLS_DIR, value: /tls }
+            {{- else }}
+            - { name: ROLL_INJECTOR_WEBHOOK, value: {{ include "roll-secrets-injector.name" . }} }
+            - { name: ROLL_INJECTOR_SERVICE, value: {{ include "roll-secrets-injector.name" . }} }
+            - { name: ROLL_INJECTOR_NAMESPACE, value: {{ .Release.Namespace }} }
+            {{- end }}
+          readinessProbe:
+            httpGet: { path: /healthz, port: https, scheme: HTTPS }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.certManager.enabled }}
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+          {{- end }}
+      {{- if .Values.certManager.enabled }}
+      volumes:
+        - name: tls
+          secret: { secretName: {{ include "roll-secrets-injector.name" . }}-tls }
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
