@@ -114,7 +114,19 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     SHA-1 only through `roll_crypto::legacy`, naming the use (a test fails on any other; a FIPS
     build refuses the uses that protect something).
   - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
-  - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
+  - Use one `target/` per checkout. A separate target per agent or test recompiles the
+    dependency tree. Wait for Cargo's lock. For iteration use `cargo check -p <crate>`.
+    `pnpm dev:test <crate or prefix>` runs just unit tests (e.g. `pg` or `redis-engine`).
+    For one live Postgres test use `pnpm test:pg --e2e-only <filter>`. To run a daemon,
+    `pnpm dev:rolld <products>` automatically shares compiled libraries across worktrees
+    with an installed nightly, otherwise it reuses a matching finished daemon.
+    `pnpm dev:rolld --warm` builds without starting services. Use `ROLL_DEV_COMPACT=0`
+    for the checkout's toolchain and target.
+    Run `cargo build`, `cargo test` and `cargo clippy` for the affected packages before finishing.
+    Keep the product gates below. For web-only iteration `pnpm test:web` runs the shared web
+    checks without a Rust build. `pnpm dev:space` reports builds across worktrees, add
+    `--target-dir <path>` for external caches. On APFS, `--compress` keeps libraries usable.
+    Mixing toolchains in the same target duplicates artifacts.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
     `Product::prefixes`: off products' 404s and the metrics read it. Access lines and EMF metrics

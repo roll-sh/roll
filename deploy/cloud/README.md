@@ -450,6 +450,27 @@ finish first; mail itself turns on with `MailFrom`.
 
 ## Deploys
 
+The build job checks ECR before installing the Rust build tools. A matching image
+can take another commit tag. When only the web side changed, `deploy.sh plan`
+looks up the `rust-<key>` and `fetch-rust-<key>` tags on two existing images.
+The key covers the Rust workspace, Cargo configuration, vendored code, compiler,
+build flags, deploy script and workflow. Both immutable digests must resolve.
+Otherwise the job builds with the fleet profile and sccache, then tags the images
+for reuse. The tags expire with their images. A manual push never seeds this cache.
+
+The dashboard's production dependencies are packaged in parallel with Vite.
+They stay in their own image layer, so a route edit reuses them. The image
+stores each client chunk once, alongside the chunks older tabs still need.
+An alias for an existing image uses the original build's asset list and freshness date.
+After the fleet image is pushed, the fetch image, swap release and dashboard assets
+can be prepared in parallel. The deploy still requires the assets and retries a
+missing release. Preflight checks up to four supplied secrets at once. It stops
+if a required version is missing or unreadable. It uses the build IDs already
+resolved from immutable images to find their release manifests. Supervisor reports
+are read in parallel, up to eight at once.
+Only one node switches at a time. Run `bash deploy/cloud/test-deploy.sh` for the
+offline checks of build reuse, upload failures and swap ordering.
+
 Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at a time; a newer
 merge waits. Once the image is pushed, a deploy is a swap when it can be (below: under a minute,
 then five minutes of watching), and otherwise replaces the tasks. The job:
