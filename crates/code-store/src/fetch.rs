@@ -245,6 +245,9 @@ impl Store {
             }
         }
         drop(graph);
+        // Carry only a hash of the directory, so unrelated files named
+        // e.g. lib.rs don't displace each other's previous version.
+        let mut directories = vec![0u64; roots.len()];
         let mut files = Vec::new();
         let mut start = 0;
         while start < roots.len() {
@@ -257,15 +260,20 @@ impl Store {
                 }
                 let data = page.remove(&id).ok_or_else(|| anyhow::anyhow!("missing tree {id}"))?;
                 for entry in git::parse_tree(&Bytes::from(data))? {
-                    if entry.is_tree() {
-                        if seen.insert(entry.oid) {
-                            roots.push(entry.oid);
-                        }
-                    } else if blobs && entry.file_mode() != Some(Mode::Gitlink) && seen.insert(entry.oid) {
+                    if !entry.is_tree() && (!blobs || entry.file_mode() == Some(Mode::Gitlink)) {
+                        continue;
+                    }
+                    if seen.insert(entry.oid) {
                         use std::hash::{DefaultHasher, Hash, Hasher};
                         let mut name = DefaultHasher::new();
+                        directories[i].hash(&mut name);
                         entry.name.hash(&mut name);
-                        files.push((name.finish(), entry.oid));
+                        if entry.is_tree() {
+                            roots.push(entry.oid);
+                            directories.push(name.finish());
+                        } else {
+                            files.push((name.finish(), entry.oid));
+                        }
                     }
                 }
             }

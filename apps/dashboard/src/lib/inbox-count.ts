@@ -9,14 +9,18 @@ import { callQuiet } from "./roll-api";
  */
 const EVERY_MS = 60_000;
 let count = 0;
+// When the newest row that isn't done changed (unix ms): it moves for a new reply on a row that
+// was unread already, which the count doesn't show.
+let latest = 0;
 let readers = 0;
 const listeners = new Set<() => void>();
 
 export function refreshInboxCount() {
-  void callQuiet<{ unread: number }>("/v1/code/inbox/count").then(
+  void callQuiet<{ unread: number; latest?: number }>("/v1/code/inbox/count").then(
     (c) => {
-      if (c.unread === count) return;
+      if (c.unread === count && (c.latest ?? 0) === latest) return;
       count = c.unread;
+      latest = c.latest ?? 0;
       for (const l of listeners) l();
     },
     () => {},
@@ -41,4 +45,10 @@ export function useInboxCount(): number {
     };
   }, []);
   return useSyncExternalStore(subscribe, () => count, () => 0);
+}
+
+/** When the newest row that isn't done changed, kept with the count (read as `useInboxCount`). */
+export function useInboxLatest(): number {
+  useInboxCount();
+  return useSyncExternalStore(subscribe, () => latest, () => 0);
 }

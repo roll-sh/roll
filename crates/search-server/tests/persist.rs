@@ -555,10 +555,10 @@ async fn a_throttled_shard_reports_its_indexing_throttle() {
     assert_eq!((times(true).len(), times(false)), (1, vec![0]), "one shard throttled, the one nobody wrote to not: {by_shard:?}");
     let t1 = times(true)[0];
     assert!(t1 >= 30, "throttled for 30 ms at least: {by_shard:?}");
-    // Totals: throttled when any shard is, with its time (each block reads the clock itself).
+    // Totals: throttled when any shard is, and the sum of their shards' times also while the
+    // clock runs (one reading of it a response).
     for block in [&v["indices"]["logs"]["primaries"], &v["indices"]["logs"]["total"], &v["_all"]["primaries"], &v["_all"]["total"]] {
-        let (throttled, time) = throttle(block);
-        assert!(throttled && time >= 30, "{block}");
+        assert_eq!(throttle(block), (true, t1), "{v}");
     }
     assert_eq!(throttle(&v["indices"]["quiet"]["total"]), (false, 0));
     let nodes = stats("/_nodes/stats/indices/indexing?level=indices").await;

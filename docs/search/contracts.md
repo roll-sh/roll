@@ -1530,7 +1530,8 @@ impl Cluster { async fn open(ClusterConfig, Arc<dyn MetaStore>) -> Result<Cluste
 // engine::{VectorStats, VectorSizes}, ShardEngine::vector_stats(&table) (dense_vector / sparse_vector stats);
 //   api::disk_usage::disk_usage (_disk_usage from segment sections); api::rank_eval::rank_eval;
 //   api::document::check_active_shards_for(ctx, idx, shard, request description)
-// api::indices::add_index_stats(cluster, idx, &mut block, shard: Option<u32>) (engine figures into a stats_block_in block;
+// api::indices::add_index_stats(cluster, idx, &mut block, shard: Option<u32>, &engine::ThrottleReadings) (engine figures into a stats_block_in block;
+//   one ThrottleReadings a response, so every block of it gets the same reading of a shard's indexing throttle;
 //   used by _stats-shaped node stats and _cat/indices: api::cat::stats::of_block(block, column));
 //   search::{max_slices_per_scroll(idx), check_slice_count(idx, max)} (sliced scrolls and every by-query slice);
 //   search::suggest::check(&XParser) (SuggestBuilder.fromXContent checks); sort::parse_after(v, key, format, now, pos, field)

@@ -147,6 +147,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/transfer"), post(transfer_repo))
         .route(&repo("/refs"), get(refs))
         .route(&repo("/clone-snapshot"), get(clone_snapshot))
+        .route("/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", get(clone_file))
         .route(&repo("/landings"), get(landings))
         .route(&repo("/tree/{rev}"), get(tree_root))
         .route(&repo("/tree/{rev}/"), get(tree_root))
@@ -581,19 +582,33 @@ async fn landings(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
     Ok(Json(json!({ "events": events, "next": next })))
 }
 
-async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, String)>, mut parts: Parts) -> Result<Response> {
+async fn clone_reader(code: &Arc<Code>, owner: &str, repo: &str, parts: &mut Parts) -> Result<RepoRow> {
     // The same live, single-repo machine grant as git fetch. It opens no other API.
-    let r = if let Some(t) = token(&parts).filter(|t| t.starts_with(crate::agents::GRANT_PREFIX)) {
-        let grant = crate::agents::grant(&code, &t)?.ok_or(Error::Unauthorized)?;
+    if let Some(t) = token(parts).filter(|t| t.starts_with(crate::agents::GRANT_PREFIX)) {
+        let grant = crate::agents::grant(code, &t)?.ok_or(Error::Unauthorized)?;
         let r = code.repo_by_id(&grant.repo_id)?;
         if !r.full_name().eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
             return Err(Error::NotFound(format!("repository {owner}/{repo}")));
         }
-        r
+        Ok(r)
     } else {
-        let caller = Caller::from_request_parts(&mut parts, &code).await?;
-        code.readable(&caller, &owner, &repo)?
-    };
+        let caller = Caller::from_request_parts(parts, code).await?;
+        code.readable(&caller, owner, repo)
+    }
+}
+
+async fn clone_file(
+    State(code): S,
+    Path((owner, repo, generation, file)): Path<(String, String, String, String)>,
+    mut parts: Parts,
+) -> Result<Response> {
+    let r = clone_reader(&code, &owner, &repo, &mut parts).await?;
+    code_git::server::offload(async move { code.clone_file(&r, &generation, &file, parts).await })
+        .await.map_err(anyhow::Error::from)?
+}
+
+async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, String)>, mut parts: Parts) -> Result<Response> {
+    let r = clone_reader(&code, &owner, &repo, &mut parts).await?;
     let snapshot = code_git::server::offload(async move { code.clone_snapshot(&r).await }).await
         .map_err(anyhow::Error::from)??;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)).into_response())
