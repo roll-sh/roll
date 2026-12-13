@@ -2574,6 +2574,77 @@ fn serial_index_only_inline_inner() {
 }
 
 #[test]
+fn serial_distinct_over_index_only_reads_inline() {
+    on_session_thread(serial_distinct_inline_inner);
+}
+
+/// A plain DISTINCT over a modelled heap's index-only scan in its keys' order (a Unique, no Sort)
+/// reads through the parts path as a grouping (`AggNode::parts_for_distinct`), inline with workers
+/// off: its rows, NULL's group among them, are the Unique's read a row at a time (below an OFFSET),
+/// in the same order. Refused, as before: over a join, on a table past the model, and on a key
+/// under a nondeterministic collation (the parts would group its bytes).
+fn serial_distinct_inline_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+    s.query(
+        "CREATE TABLE d (id int, n int, c text COLLATE ci, t text); \
+         INSERT INTO d SELECT g, CASE WHEN g % 997 = 0 THEN NULL ELSE (g * 7919) % 5000 END, \
+           CASE g % 2 WHEN 0 THEN 'abc' ELSE 'ABC' END, 'v' || ((g * 7919) % 5001) FROM generate_series(1, 100000) g; \
+         CREATE INDEX d_n ON d (n); CREATE INDEX d_c ON d (c); CREATE INDEX d_t ON d (t); CREATE TABLE j (n int PRIMARY KEY); \
+         INSERT INTO j SELECT g FROM generate_series(0, 4999) g",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) d").unwrap();
+    s.query("VACUUM (ANALYZE) j").unwrap();
+    s.query(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashagg = off; \
+         SET max_parallel_workers_per_gather = 0; SET min_parallel_index_scan_size = 0",
+    )
+    .unwrap();
+    let inline = || pg_engine::exec::parscan::inline_started();
+    let distinct = "SELECT DISTINCT n FROM d";
+    let plan = out(&mut s, &format!("EXPLAIN {distinct}"));
+    assert!(plan.iter().any(|l| l.contains("Unique")) && plan.iter().any(|l| l.contains("Index Only Scan using d_n")), "{plan:?}");
+    let i = inline();
+    let fast = out(&mut s, distinct);
+    assert!(inline() > i, "read inline");
+    assert_eq!(fast.len(), 5001, "5,000 values and NULL's group");
+    assert_eq!(fast, out(&mut s, "SELECT DISTINCT n FROM (SELECT n FROM d ORDER BY n OFFSET 0) s"));
+    // A text key (its groups' order the index's, not the hash table's), inline too.
+    let i = inline();
+    let t = out(&mut s, "SELECT DISTINCT t FROM d");
+    assert!(inline() > i, "read inline");
+    assert_eq!(t.len(), 5001);
+    assert_eq!(t, out(&mut s, "SELECT DISTINCT t FROM (SELECT t FROM d ORDER BY t OFFSET 0) s"));
+    // A DISTINCT whose input isn't in its keys' order (a Sort below the Unique) keeps the Unique's
+    // own path: its rows as the sorted rows give them.
+    let i = inline();
+    let sorted = out(&mut s, "SELECT DISTINCT n % 7 FROM d");
+    let after = inline();
+    assert_eq!(sorted, out(&mut s, "SELECT DISTINCT x FROM (SELECT n % 7 AS x FROM d ORDER BY 1 OFFSET 0) s"));
+    assert_eq!(after, i, "refused");
+    // Refused: over a join, and on a key under a nondeterministic collation.
+    let i = inline();
+    let joined = out(&mut s, "SELECT DISTINCT d.n FROM d JOIN j ON j.n = d.n");
+    assert_eq!(joined.len(), 5000);
+    let ci = out(&mut s, "SELECT DISTINCT c FROM d");
+    assert_eq!(ci.len(), 1, "{ci:?}");
+    assert_eq!(inline(), i, "refused");
+    // Refused: a table past the model.
+    pg_engine::exec::sizing::with_max_versions(5000, || {
+        s.query("CREATE TABLE e (n int); INSERT INTO e SELECT g % 3000 FROM generate_series(1, 20000) g; CREATE INDEX e_n ON e (n)").unwrap();
+        s.query("VACUUM (ANALYZE) e").unwrap();
+        let i = inline();
+        let rows = out(&mut s, "SELECT DISTINCT n FROM e");
+        assert_eq!(inline(), i, "refused");
+        assert_eq!(rows.len(), 3000);
+        assert_eq!(rows, out(&mut s, "SELECT DISTINCT n FROM (SELECT n FROM e ORDER BY n OFFSET 0) s"));
+    });
+}
+
+#[test]
 fn an_index_only_count_tests_the_pages_at_each_fill() {
     on_session_thread(index_only_count_per_fill_inner);
 }

@@ -29416,6 +29416,61 @@ plain and checked, regress 51148/51150 with 0 newly differing, isolation 1647/16
 
 **Left**: DISTINCT over an index-only scan (dm, 787-934 M): its Unique would need to be a spec. To be sized next.
 
+## A plain DISTINCT over its keys' order reads through the parts path (agent 352)
+
+After cand/a352-29 (lever 1), `SELECT m FROM t GROUP BY m` over an index-only scan went through the parts path inline:
+375 M user instructions against 701 M. `SELECT DISTINCT m FROM t`, the same rows, still cost 784 M. Its `UniqueNode`
+read the key-ordered input a row at a time (`sorted.next()`) and never asked the scan for parts. cand/a352-30.
+
+**What changed** (`exec/nodes.rs`, `exec/agg.rs`).
+
+- `UniqueNode::next`: where the input already comes in its keys' order (no Sort below, `ordered == keys.len()`), the
+  input is offered to the parts path as a grouping on every column with no aggregates, as the Group plan above
+  takes it. For these types the rows and their order are the same: UniqueNode already requires
+  `equal_is_identical`, and the streamed spec keeps the input's order.
+- It is refused, and the Unique keeps its own row path as before:
+  - under a LIMIT (`early`) or EXPLAIN ANALYZE (`counted`);
+  - on a key under a nondeterministic collation (from `coll_lt`: the parts would group its bytes);
+  - for any input that refuses parts: a join, a table past the model, a Sort below.
+- `AggNode::parts_for_distinct` (agg.rs, its own `impl` block) builds the no-aggregate node, runs `partial_run` once
+  with a streamed spec, and hands the input back unread when refused. It refuses keys compared under a
+  normalisation (`nondeterministic_keys`) first, the guard `AggNode::streams` has (agent 362's condition).
+
+Agent 362 OK'd the agg.rs lines; the coordinator OK'd the UniqueNode change (326's code, 326 inactive).
+
+**Tests.**
+
+- `parallel_scan::serial_distinct_over_index_only_reads_inline`:
+  - DISTINCT over an int column with NULLs (100,000 rows, 5,000 values) is inline and equal row for row to the row
+    path (below an `OFFSET 0`): 5,001 rows, NULL's group among them;
+  - so is a text key (5,001 values inserted out of key order);
+  - refused, with the rows unchanged: a DISTINCT over a Sort (`n % 7`, its rows compared before its refusal), over a
+    join, under a nondeterministic ICU collation, and on a table past the model (`with_max_versions(5000)`).
+- Golden `a352_distinct_parts`, recorded from 18.6: the int-with-NULLs DISTINCT (Unique over an Index Only Scan, 41
+  rows), a bpchar DISTINCT's plan and group count, and an ICU DISTINCT's rows.
+- Mutants:
+  - the route taken on the Sort arm too (an input not in key order) fails the test on its rows: 15 rows
+    (`0 1 2 3 4 5 6 4 5 6 0 1 2 3 NULL`) where the sorted path gives 8;
+  - the parts' spec not streamed (`partial_run(…, false, false, …)`) is an equivalent mutant on the inline route.
+    `streamed` only feeds `Spec::unordered`, which decides how parscan merges workers' parts, and an inline scan has
+    one reader and one chunk. Single integer keys' groups come out by their numbers anyway. It survives with an int
+    key and with a text key.
+
+**Measured** (BENCH "A plain DISTINCT over its keys' order: the plain dist pair"): DISTINCT over an index -52.1%
+(784 → 376 M, at GROUP BY's level), its spread under 0.15%; every other cell, peak memory, TPC-B and the 22 level.
+
+**Checks** (on `cdf6be6144`, the change replayed onto origin `bdbdc94b59` with the same diff): the test, every `a352_`
+golden, quick-check with `QC_CHECKED=1` (parallel_scan, golden, big_tables, heap_order_scan: 479 tests plain and checked,
+regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609). The gate before the replay
+(`8908aa0baf` on `921700c821` with lever 1) also ran the mutants.
+
+**Left** (both on origin before this change too, not compared in the golden; the coordinator's list of unowned
+gaps):
+- `SELECT b, octet_length(b) FROM (SELECT DISTINCT b FROM t) s` over an unbounded bpchar holding 'ab' and 'ab  ':
+  18.6 gives 'ab  ' | 4 (the first row's value), roll 'ab' | 2.
+- `EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM t` over a column under a nondeterministic ICU collation: 18.6 shows
+  `Unique` over the Index Only Scan, roll `Group` / `Group Key: c`. The rows are the same.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
