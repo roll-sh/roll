@@ -201,6 +201,7 @@ fn mail_approvers(c: &Conn<'_>, env: &EnvRow, row: &RequestRow, author: &str, st
 /// Queue the mails of request `id`'s `round`, in the caller's transaction.
 fn queue_mails(c: &Conn<'_>, env: &EnvRow, id: &str, round: i64, to: &[String], now: i64) -> Result<()> {
     for u in to {
+        c.wake("roll_secrets_notifications");
         c.execute(
             "INSERT INTO request_mails (request_id, round, user_id, project_id, env_id, queued_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (request_id, round, user_id) DO NOTHING",
             params![id, round, u, env.project_id, env.id, now],

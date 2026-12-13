@@ -697,7 +697,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -794,58 +794,23 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     secrets.watch_workspace();
     // Two sweepers: work in roll (expired leases and environments, due rotations, old audit
     // rows), and deliveries outside it (notices, syncs, backups), so a slow platform holds up neither.
-    sweeper(secrets.clone(), "local", Secrets::sweep_local);
-    sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
-    // Audit sinks: a few tasks of their own, every 5 s, each sink claimed in a write: a slow SIEM
-    // holds up one of them, never notices, syncs, backups or another tenant's sinks.
-    for _ in 0..roll_secrets::sinks::SINK_WORKERS {
-        sweeper_every(secrets.clone(), "audit sinks", Secrets::sweep_sinks, 5);
-    }
-    // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
-    // minutes): tasks of their own, so neither of the others waits for them, and often, so a
-    // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
-    // put back by one that never waits on a product; leaks' rotations run on a few side by side,
-    // each project at most one at a time, so one slow project holds up no other.
-    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_lapsed_rotations, 5);
-    for _ in 0..LEAK_ROTATIONS_PER_NODE {
-        sweeper_every(secrets.clone(), "leak rotations", Secrets::sweep_leak_rotations, 5);
-    }
-    // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
-    // new one or a renewal asked for starts within seconds.
-    sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
-    // People's notifications (docs/secrets.md, "Being told"): one worker on each node, every 5 s;
-    // each subscription is claimed in a write, so two nodes never send one event.
-    let s = secrets.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let s = s.clone();
-            match tokio::task::spawn_blocking(move || s.sweep_notifications()).await {
-                Ok(Ok((_, failed))) if failed > 0 => tracing::info!(failed, "roll secrets: some notifications weren't sent yet"),
-                Ok(Ok(_)) | Ok(Err(Error::Unavailable(_))) => {}
-                Ok(Err(e)) => tracing::warn!("roll secrets: notifying failed: {e}"),
-                Err(e) => tracing::warn!("roll secrets: notifying panicked: {e}"),
-            }
+    sweeper(secrets.clone(), cluster.clone(), "local", Secrets::sweep_local);
+    sweeper(secrets.clone(), cluster.clone(), "outbound", Secrets::sweep_outbound);
+    sweeper(secrets.clone(), cluster.clone(), "rotations", Secrets::sweep_lapsed_rotations);
+    // Keep slow SIEMs and product redeploys independent. Each queue has one
+    // lease holder, with the same concurrent claims as before on that node.
+    use roll_secrets::Sweep;
+    for (queue, workers) in [
+        (Sweep::Sinks, roll_secrets::sinks::SINK_WORKERS),
+        (Sweep::Leaks, LEAK_ROTATIONS_PER_NODE),
+        (Sweep::Certificates, 1),
+        (Sweep::Notifications, 1),
+        (Sweep::Syncs, 1),
+    ] {
+        for _ in 0..workers {
+            queue_worker(secrets.clone(), cluster.clone(), queue);
         }
-    });
-    // Syncs a change marked due, within seconds rather than at the next 30 s sweep.
-    let s = secrets.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let s = s.clone();
-            match tokio::task::spawn_blocking(move || s.sweep_due_syncs()).await {
-                Ok(Ok((_, failed))) if failed > 0 => tracing::warn!(failed, "roll secrets: some syncs failed"),
-                Ok(Ok(_)) | Ok(Err(Error::Unavailable(_))) => {}
-                Ok(Err(e)) => tracing::warn!("roll secrets: syncing failed: {e}"),
-                Err(e) => tracing::warn!("roll secrets: syncing panicked: {e}"),
-            }
-        }
-    });
+    }
     Ok(secrets)
 }
 
@@ -934,16 +899,48 @@ fn issuer_url(args: &crate::Args) -> String {
 /// How many leaked live links' rotations one node runs at once (each waits on its product).
 const LEAK_ROTATIONS_PER_NODE: usize = 4;
 
-fn sweeper(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
-    sweeper_every(s, what, pass, 30)
+fn queue_worker(secrets: Arc<Secrets>, cluster: Arc<roll_cluster::Cluster>, queue: roll_secrets::Sweep) {
+    let mut work = secrets.worker(queue);
+    tokio::spawn(async move {
+        loop {
+            let mut delay = code_sql::Worker::SAFETY;
+            if cluster.singleton(queue.channel()) {
+                let s = secrets.clone();
+                let pass = tokio::task::spawn_blocking(move || {
+                    let swept = s.sweep_queue(queue)?;
+                    if swept.failed > 0 {
+                        tracing::warn!(?queue, ?swept, "roll secrets: some background work failed");
+                    }
+                    s.sweep_delay(queue)
+                }).await;
+                delay = match pass {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(Error::Unavailable(_))) => code_sql::Worker::SAFETY,
+                    Ok(Err(e)) => {
+                        tracing::warn!(?queue, "roll secrets: sweeping failed: {e}");
+                        std::time::Duration::from_secs(5)
+                    }
+                    Err(e) => {
+                        tracing::warn!(?queue, "roll secrets: sweeping panicked: {e}");
+                        std::time::Duration::from_secs(5)
+                    }
+                };
+            }
+            work.wait(delay).await;
+        }
+    });
 }
 
-fn sweeper_every(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>, seconds: u64) {
+fn sweeper(s: Arc<Secrets>, cluster: Arc<roll_cluster::Cluster>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(seconds));
+        let key = format!("secrets:{what}");
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            if !cluster.singleton(&key) {
+                continue;
+            }
             let s = s.clone();
             match tokio::task::spawn_blocking(move || pass(&s)).await {
                 Ok(Ok(w)) if w.failed > 0 => tracing::warn!(?w, what, "roll secrets: some background work failed"),

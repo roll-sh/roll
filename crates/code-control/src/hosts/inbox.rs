@@ -32,7 +32,7 @@ const MAX_ATTEMPTS: i64 = 8;
 /// First retry delay, then ×4 per attempt (at most an hour).
 const RETRY_BASE_MS: i64 = 2_000;
 /// How often an owner looks for due deliveries of its repos.
-const POLL: Duration = Duration::from_secs(5);
+const POLL: Duration = code_sql::Worker::SAFETY;
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string()))).collect()
@@ -41,8 +41,8 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
 /// How long a delivery given up on is kept (for the record), and its de-duplication row.
 const FAILED_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const DELIVERED_KEEP_S: i64 = 30 * 24 * 3600;
-/// How many polls between sweeps of what's past keeping.
-const SWEEP_EVERY: u32 = 120;
+/// How often to sweep what's past keeping.
+const SWEEP_EVERY: Duration = Duration::from_secs(600);
 
 /// `POST /v1/code/hosts/hooks/{repo}`.
 pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body: Bytes) -> Result<StatusCode> {
@@ -76,6 +76,7 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
             return Ok(None);
         }
         let id = new_id("hdi");
+        c.wake("roll_host_inbox");
         c.execute(
             "INSERT INTO host_inbox (id, repo_id, headers, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
             params![id, r.id, headers_json, payload, until, now],
@@ -86,7 +87,7 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
     let Some(id) = id else { return Ok(StatusCode::OK) };
     if !code.owns_repo(&r.id) {
         // Due now, for the owner.
-        code.db.sql().execute("UPDATE host_inbox SET next_at = 0 WHERE id = ? AND next_at = ?", params![id, until])?;
+        code.db.sql().execute_waking("roll_host_inbox", "UPDATE host_inbox SET next_at = 0 WHERE id = ? AND next_at = ?", params![id, until])?;
         code.kick_owner(&r.id);
         return Ok(StatusCode::ACCEPTED);
     }
@@ -99,7 +100,7 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
         Ok(Ok(Ok(true))) => Ok(StatusCode::OK),
         // The repo's import isn't done: kept, due, and handled once it is.
         Ok(Ok(Ok(false))) => {
-            code.db.sql().execute("UPDATE host_inbox SET next_at = 0 WHERE id = ? AND state = 'pending' AND next_at = ?", params![id, until])?;
+            code.db.sql().execute_waking("roll_host_inbox", "UPDATE host_inbox SET next_at = 0 WHERE id = ? AND state = 'pending' AND next_at = ?", params![id, until])?;
             Ok(StatusCode::ACCEPTED)
         }
         // Kept, and retried here with backoff: the host needn't send it again.
@@ -171,7 +172,7 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
             } else {
                 ("pending", now + RETRY_BASE_MS.saturating_mul(4i64.saturating_pow((attempts - 1).max(0) as u32)).min(3_600_000))
             };
-            code.db.sql().execute("UPDATE host_inbox SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?", params![state, next, msg, id, until])?;
+            code.db.sql().execute_waking("roll_host_inbox", "UPDATE host_inbox SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?", params![state, next, msg, id, until])?;
             Err(e)
         }
     }
@@ -211,22 +212,25 @@ pub(crate) async fn process_due(code: &Arc<Code>, repo_id: &str) {
     }
 }
 
-/// Every few seconds: the due deliveries of the repos this node owns (retries, a node that died
+/// On notification, at the next deadline, and periodically: the due deliveries of the repos this node owns (retries, a node that died
 /// holding a claim, deliveries another node received), and owners woken for host deliveries due
 /// on repos nobody here owns.
 pub(super) fn start_poll(code: &Arc<Code>) {
     let me = Arc::downgrade(code);
+    let mut work = code.db.sql().worker("roll_host_inbox");
     tokio::spawn(async move {
-        let mut polls = 0u32;
+        let mut delay = Duration::ZERO;
+        let mut swept = std::time::Instant::now();
         loop {
-            tokio::time::sleep(POLL).await;
+            work.wait(delay).await;
+            delay = Duration::from_secs(1);
             let Some(code) = me.upgrade() else { return };
             let Ok(now) = code.db.sql().now_ms() else { continue };
-            polls = polls.wrapping_add(1);
-            if polls.is_multiple_of(SWEEP_EVERY)
-                && let Err(e) = sweep(&code, now)
-            {
-                tracing::warn!(error = %e, "sweeping hosts' old deliveries");
+            if swept.elapsed() >= SWEEP_EVERY && code.singleton("host-inbox-cleanup") {
+                swept = std::time::Instant::now();
+                if let Err(e) = sweep(&code, now) {
+                    tracing::warn!(error = %e, "sweeping hosts' old deliveries");
+                }
             }
             let repos: Vec<String> =
                 match code.db.sql().query("SELECT DISTINCT repo_id FROM host_inbox WHERE state = 'pending' AND next_at <= ? LIMIT 1000", [now], |r| r.get(0)) {
@@ -236,13 +240,6 @@ pub(super) fn start_poll(code: &Arc<Code>) {
                         continue;
                     }
                 };
-            if code.cluster().is_some()
-                && let Ok(due) = super::outbox::due_repos(&code, now)
-            {
-                for repo in due.into_iter().filter(|r| !code.owns_repo(r) && !repos.contains(r)) {
-                    code.kick_owner(&repo);
-                }
-            }
             for repo in repos {
                 if code.owns_repo(&repo) {
                     process_due(&code, &repo).await;
@@ -250,6 +247,13 @@ pub(super) fn start_poll(code: &Arc<Code>) {
                     code.kick_owner(&repo);
                 }
             }
+            // A retry or a claim that outlived its node. Due rows still here may
+            // belong to another node, or to a repo whose import hasn't finished.
+            delay = match code.db.sql().query_row("SELECT MIN(next_at) FROM host_inbox WHERE state = 'pending'", (), |r| r.get::<_, Option<i64>>(0)) {
+                Ok(None) => POLL,
+                Ok(Some(at)) if at > now => code_sql::Worker::delay(Some(at), code.db.sql().now_ms().unwrap_or(now)),
+                _ => Duration::from_secs(1),
+            };
         }
     });
 }

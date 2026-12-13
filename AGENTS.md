@@ -743,9 +743,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `crates/search-yaml/baseline/`, and a pass count only goes up (`docs/search/compatibility.md`
     holds the minimums).
   - After touching anything search-related, run `pnpm test:search` (it skips itself when nothing
-    relevant changed; `--unit` skips Docker). Put new tests in the matching place: engine
-    behaviour as unit tests in its crate, REST behaviour as fixtures checked against Elasticsearch
-    (`search-es/tests/`), the node in `search-server/tests/`, `/v1/search` and the fleet in
+    relevant changed; `--unit` skips the Docker compatibility checks). `--docker` also runs
+    search-control's suites on a throwaway Postgres (`ROLL_CODE_TEST_DATABASE`, a fleet's
+    catalog): run it after touching search-control's SQL, `code-sql` or `roll-keyring`. Put new
+    tests in the matching place: engine behaviour as unit tests in its crate, REST behaviour as
+    fixtures checked against Elasticsearch (`search-es/tests/`), the node in
+    `search-server/tests/`, `/v1/search` and the fleet in
     `search-control/tests/{control,cluster}.rs`, the CLI in `roll-cli/tests/search.rs`.
 - **Local state:**
   - `.roll/` holds SQLite and branch data. Never commit it.

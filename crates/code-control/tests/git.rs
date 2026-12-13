@@ -243,6 +243,35 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "a new tip\n");
         git(home, &dir, &["fsck", "--strict"]);
     }
+
+    // Enable preparation on restart with a stale, multi-branch clone
+    // generation. The base must be exactly the default .pack/.idx, with
+    // the new commit in a second pair and no objects from the former side.
+    let repo = a.code.find_repo("acme", "web").unwrap();
+    assert!(a.code.store.checkout_root(&repo.id).unwrap().is_none());
+    let mut config = a.code.config.clone();
+    config.home = home.join("restarted");
+    config.checkout_roots = Some(|_| {});
+    let code = code_control::Code::open_on(config,
+        pg_storage::Objects::new(&pg_storage::StorageConfig::Local(a.dir.path().join("objects"))).unwrap(),
+        code_control::Databases { store: a.code.store.db().clone(), control: a.code.db.sql().clone(), cluster: None }
+    ).unwrap();
+    let reader = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            if let Some(reader) = code.prepared_checkout(None, &repo.id).await.unwrap() { return reader; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let db = home.join("prepared.git");
+    reader.git_dir(&db).await.unwrap();
+    assert_eq!(git(home, &db, &["rev-parse","HEAD"]), git(home, &source, &["rev-parse","HEAD"]));
+    assert!(!git_raw(home, &db, &["cat-file","-e",excluded.trim()]).status.success());
+    git(home, &db, &["fsck","--strict"]);
+    for ext in ["idx","pack"] {
+        let expected = std::fs::read(generation.join(format!("default.{ext}"))).unwrap();
+        assert!(std::fs::read_dir(db.join("objects/pack")).unwrap().flatten().any(|e| std::fs::read(e.path()).unwrap()==expected));
+    }
+
 }
 
 /// Repeatable real-client benchmark. Run with cargo test -p code-control --test git
@@ -252,7 +281,12 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
 #[ignore = "clone throughput benchmark"]
 async fn clone_benchmark() {
     use std::{io::Write, process::{Command, Stdio}, time::Instant};
-    let a = app(None);
+    let checkout = std::env::var_os("ROLL_CHECKOUT_BENCH").is_some();
+    let a = common::app_with(|c| {
+        if checkout {
+            c.checkout_roots = Some(|m| eprintln!("checkout {m:?}"));
+        }
+    });
     a.repo("acme", "web").await;
     let base = a.serve().await;
     let url = format!("{base}/git/acme/web.git");
@@ -329,6 +363,10 @@ async fn clone_benchmark() {
         git(home, &source, &["push", "-q", &url, "HEAD:refs/heads/main"]);
     }
     eprintln!("import {:?}", start.elapsed());
+    if checkout {
+        checkout_benchmark(&a).await;
+        return;
+    }
     let no_checkout = std::env::var_os("ROLL_CLONE_NO_CHECKOUT").is_some();
     for (name, flags) in [
         ("cold-single", vec!["--single-branch"]),
@@ -386,5 +424,57 @@ async fn clone_benchmark() {
         let deltas = blob_deltas(home, &dir);
         let mode = if no_checkout { "no-checkout" } else { "checkout" };
         eprintln!("{name} {mode} {elapsed:?}, {bytes} pack bytes, {deltas} blob deltas");
+    }
+}
+
+/// ROLL_CHECKOUT_BENCH=1 uses the same real-history import as clone_benchmark.
+/// Read from the signed root, then install the last head and verify it with Git.
+async fn checkout_benchmark(a: &common::App) {
+    use std::time::{Duration, Instant};
+    let repo = a.code.find_repo("acme", "web").unwrap();
+    let home = a.dir.path();
+    for n in 0..=5 {
+        if n > 0 {
+            use rand::{Rng, SeedableRng};
+            let mut rng = rand::rngs::StdRng::seed_from_u64(n);
+            let mut files = json!({});
+            for i in 0..10 {
+                let content = (0..8192).map(|_| rng.gen_range(b'a'..=b'z') as char).collect::<String>();
+                files[format!("bench/d{i}/src/file")] = json!({"content": content});
+            }
+            a.ok(
+                "POST",
+                "/v1/code/repos/acme/web/land",
+                Some(json!({"message":"benchmark","files":files})),
+            )
+            .await;
+        }
+        let cs = a.code.head(&repo).unwrap().unwrap();
+        let git = a.code.store.derive_git(&repo.id, &cs).unwrap();
+        tokio::time::timeout(Duration::from_secs(1800), async {
+            while a.code.prepared_checkout(None, &repo.id).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let start = Instant::now();
+        let reader = a.code.prepared_checkout(None, &repo.id).await.unwrap().unwrap();
+        assert_eq!(reader.head(), (cs, git.0, git.1));
+        let open = start.elapsed();
+        let root = reader.list("").await.unwrap();
+        eprintln!(
+            "head {n} {} open {open:?} through list {:?} entries {}",
+            git.0,
+            start.elapsed(),
+            root.len()
+        );
+        if n == 5 {
+            assert!(reader.resolve("bench/d0/src/file").await.unwrap().is_some());
+            assert_eq!(reader.read("bench/d0/src/file", 1024, 256).await.unwrap().len(), 256);
+            let path = home.join("checkout.git");
+            reader.git_dir(&path).await.unwrap();
+            common::git(home, &path, &["fsck", "--full"]);
+        }
     }
 }

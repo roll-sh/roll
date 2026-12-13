@@ -96,11 +96,10 @@ pub(super) fn sized(v: &Value) -> Value {
 }
 
 /// A new hook's signing secret: `whsec_` and the base64 of 32 random bytes (Standard Webhooks).
-pub(super) fn new_secret() -> Result<String, String> {
+pub(super) fn new_secret() -> String {
     use base64::Engine;
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|e| e.to_string())?;
-    Ok(format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode(key)))
+    let key = roll_crypto::random_array::<32>();
+    format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode(key))
 }
 
 /// `text` with every credential the detector finds written as `[redacted: <kind>]`.

@@ -104,7 +104,7 @@ fn md5_and_sha1_only_through_legacy() {
         }
         for path in sources(&dir.join("src")) {
             let text = std::fs::read_to_string(&path).unwrap();
-            for (n, line) in production(&text).lines().enumerate() {
+            for (n, line) in production(&text).0.lines().enumerate() {
                 let bytes = line.as_bytes();
                 for pat in NAMES {
                     for (at, _) in line.match_indices(pat) {
@@ -162,45 +162,63 @@ fn sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// A file's code before its test module (`#[cfg(test)]` on a `mod`); a `#[cfg(test)]` helper above it
-/// still counts as code.
-fn production(text: &str) -> &str {
+/// A file's code before its test module (`#[cfg(test)]` on a `mod`), and the module; a
+/// `#[cfg(test)]` helper above it still counts as code.
+fn production(text: &str) -> (&str, &str) {
     for (at, pat) in text.match_indices("#[cfg(test)]") {
         if text[at + pat.len()..].trim_start().starts_with("mod ") {
-            return &text[..at];
+            return text.split_at(at);
         }
     }
-    text
+    (text, "")
 }
 
 /// roll secrets' and roll apps' randomness comes from the module in a FIPS build
 /// (`roll_crypto::random`): keys, seeds, nonces, passwords and tokens alike, in every crate and
 /// file that is roll secrets', roll apps' control plane (its templates' passwords), roll's grant
-/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews and S3's
-/// session tokens. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
-/// Tests are out of scope.
+/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews, S3,
+/// roll Postgres's control plane, roll MCP, Redis, the queue, the CLI and the model gateway's
+/// sign-ins. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
+///
+/// Their tests (`tests/` and test modules) take `roll_crypto::random` too: most of these crates
+/// don't depend on `getrandom` or `rand`'s `OsRng` any more, so a test naming one breaks the
+/// build. Test keys for `rsa` may come from `rand`'s thread RNG (`thread_rng`, `rand::random`):
+/// `rsa` wants an `RngCore`, and a test's key protects nothing.
 #[test]
 fn secrets_randomness_through_roll_crypto() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    // Not roll-seal: its v1 (X25519) is compiled out of a FIPS build and v2 draws from aws-lc itself.
-    for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
-        files.extend(sources(&crates.join(dir)));
+    // Whole crates, their tests too. Not roll-seal: its v1 (X25519) is compiled out of a FIPS build
+    // and v2 draws from aws-lc itself. roll secrets'; roll apps, roll-access's grant secrets and
+    // device codes, and what the products below make credentials, keys and tokens with
+    // (docs/secrets.md, "A FIPS build"); Postgres role passwords and decoy salts, S3's (session
+    // tokens, access keys, SSE salts, the API and replication-target keys), roll MCP's hook secrets
+    // and bridge bearers, Redis's ACL GENPASS, the queue's password salts and SCRAM nonces, and the
+    // CLI's (the fallback file's salt, login's PKCE and state, generated values).
+    let whole = [
+        "roll-secrets", "roll-secrets-chain", "roll-secrets-wrap", "roll-keyshares",
+        "apps-control", "roll-access", "roll-accounts", "code-control", "packages-control", "roll-previews",
+        "pg-control", "s3-store", "roll-mcp", "redis-engine", "mq-core", "roll-cli",
+    ];
+    for c in whole {
+        files.extend(sources(&crates.join(c).join("src")).into_iter().map(|f| (f, false)));
+        files.extend(sources(&crates.join(c).join("tests")).into_iter().map(|f| (f, true)));
     }
-    // roll apps, roll-access's grant secrets and device codes, and what the products below make
-    // credentials, keys and tokens with (docs/secrets.md, "A FIPS build").
-    for dir in ["apps-control/src", "roll-access/src", "roll-accounts/src", "code-control/src", "packages-control/src", "roll-previews/src"] {
-        files.extend(sources(&crates.join(dir)));
-    }
-    let single = ["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs", "roll-auth/src/credentials.rs", "roll-auth/src/dpop.rs"];
-    files.extend(single.map(|f| crates.join(f)));
-    // S3's session tokens (AES-256-GCM: master keys and nonces), access keys and local SSE salts.
-    files.extend(["s3-store/src/sts.rs", "s3-store/src/ids.rs", "s3-store/src/backend/local_sse.rs"].map(|f| crates.join(f)));
+    let single = [
+        "rolld/src/secrets.rs", "roll-auth/src/totp.rs", "roll-auth/src/credentials.rs", "roll-auth/src/dpop.rs",
+        // The model gateway's subscription sign-ins: OAuth `state` values and PKCE verifiers.
+        "model-gateway/src/subscription/oauth.rs",
+    ];
+    files.extend(sources(&crates.join("rolld/src/secrets")).into_iter().chain(single.map(|f| crates.join(f))).map(|f| (f, false)));
+    const ANY: &[&str] = &["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"];
+    const IN_TESTS: &[&str] = &["getrandom::", "OsRng", "rand::rng"];
     let mut found = Vec::new();
-    for path in files {
+    for (path, test) in files {
         let text = std::fs::read_to_string(&path).unwrap();
-        for (n, line) in production(&text).lines().enumerate() {
-            if ["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"].iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
+        let (code, tests) = if test { ("", text.as_str()) } else { production(&text) };
+        let lines = code.lines().map(|l| (l, ANY)).chain(tests.lines().map(|l| (l, IN_TESTS)));
+        for (n, (line, banned)) in lines.enumerate() {
+            if banned.iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
                 found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
             }
         }

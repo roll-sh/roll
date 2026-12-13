@@ -338,6 +338,7 @@ impl Code {
             Err(e) => return tracing::warn!(repo = %repo_id, error = %e, "resuming a repo's work"),
         };
         self.schedule_pack(repo_id);
+        self.schedule_checkout(repo_id);
         match self.db.active_entries(repo_id) {
             Ok(e) if !e.is_empty() => self.kick(repo_id),
             Ok(_) => {}
@@ -354,6 +355,7 @@ impl Code {
             Err(e) => tracing::warn!(repo = %repo_id, error = %e, "requeueing reviews"),
         }
         self.ai.wake.notify_one();
+        self.kick_deliveries();
         crate::github::resume(self, &r);
         crate::hosts::resume(self, &r);
         if let Some(index) = &self.ai.index {

@@ -279,7 +279,7 @@ fn now_ms() -> i64 {
 
 fn random(n: usize) -> String {
     let mut b = vec![0u8; n];
-    getrandom::fill(&mut b).expect("the system's random source");
+    roll_crypto::random(&mut b);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 

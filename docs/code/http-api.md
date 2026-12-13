@@ -384,6 +384,9 @@ POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at
        (carried part to part when they came in order and one at a time; read once otherwise), and it's listed and
        served (whole, or a range across its parts). It's 'completing' meanwhile, so no part is stored once it's
        ready; a refusal puts it back to going up
+PATCH  /releases/{id}/assets/{asset} {name} → Asset (writers, never a bot): a file renamed (GitHub's asset name); its
+       bytes, digest and downloads stay, its link follows the name; 400 for a name a release can't hold, 409
+       `asset_exists` for one another of its files has
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
        cancelled: its name is free at once)
 
@@ -483,7 +486,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
-                   | "paths_unknown" /* too far from the default branch (5,000 of its own commits) to know its paths, while code owners or auto-approval are on: merge the default branch into it */ | "changes_requested"
+                   | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
