@@ -1162,7 +1162,21 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
   key) once a pass under it finished and every value opened; before that, how many were sealed
-  again, and `unopened`, how many no key opens:
+  again, and `unopened`, how many no key opens. Nodes still on the old key (a fleet restarted one
+  at a time, or a blue/green replacement whose old nodes keep serving, with or without the next
+  key, until they drain) seal new values with it, which a pass that already started never sees.
+  So every node, rotating or not and roll code's singleton or not, writes a heartbeat each minute
+  saying which key it seals with (`<product>:reseal:node:<random id>` in the product's cursor
+  table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five beats; it
+  may seal until then). The heartbeat is roll-keyring's (`roll_keyring::reseal::Heartbeat`, its
+  own thread): each product starts it unconditionally where it builds its sealer (roll apps'
+  store, roll accounts, roll code's open) and keeps it while it runs, and the sweep refuses to
+  page in a process where none runs, so a product can't leave it out. `"all"` needs a finished pass, every value opened, that started after
+  every node on another key stopped being live; a finished pass that started earlier waits while
+  such a node is live, then runs again. After the last old node stops, `"all"` comes a little
+  over 5 minutes later (the window, then a pass). Only nodes that write heartbeats are seen:
+  **deploy a build that has them on every node before rotating** (an older binary's writes are
+  invisible to it). Heartbeats a day old are deleted:
   - **roll apps** (`crates/apps-control/src/reseal.rs`, every node): variables, every kept
     deployment's copy of its variables (what a rollback restores), registry and Git logins,
     notification and drain targets, link credentials, branch and copy sources, tokens, provenance
@@ -1213,7 +1227,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
      `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
      which the nodes not yet moved open as their next key; they seal with the old one, which the
      moved nodes open as their previous key. Audit heads MACed on either side check on both.
-  3. Drop `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
+  3. Once the last node restarted, wait for roll apps', accounts' and code's `"resealed": "all"`
+     (about 5 minutes after the last node on the old key stopped, then a pass), then drop
+     `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
 
   With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
   takes no previous or next key: finish a rotation before starting sealed.
@@ -1487,9 +1503,25 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
     a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,
     nonces, tokens and names. That covers roll-secrets, the key shares, rolld's and the CLI's
-    secrets code, TOTP seeds and roll apps' SSH host key. The seal's v2 (P-256) draws from aws-lc
-    itself, and its v1 (X25519) isn't in a FIPS build. A roll-crypto test fails on any
-    other source of randomness there.
+    secrets code, TOTP seeds and roll apps' SSH host key. So does every `rlt_` grant secret
+    (roll-auth's `new_secret`: roll secrets' project tokens and workload logins, roll apps'
+    tokens, the model gateway's client keys) and the rest of roll-access (device codes), roll
+    accounts (sessions, codes, invites), roll code (`rlc_` and `rlm_` tokens, webhook and review
+    app secrets, chat and host connections' secrets, agents' grants), roll packages (registry
+    tokens), roll previews (access tokens, the signing key, the replay asset key) and S3's
+    session tokens (their master keys and the AES-256-GCM nonce in each token's header), access
+    keys and local SSE salts. The seal's v2 (P-256) draws from aws-lc itself, and its v1 (X25519)
+    isn't in a FIPS build. A roll-crypto test (`secrets_randomness_through_roll_crypto`) fails on
+    any other source of randomness in those crates and files.
+
+    What still takes the system's randomness outside the module: identifiers, which protect
+    nothing (S3's account ids and canonical user ids, the deployment's owner id, access point
+    aliases, local blob names and ETags; the model gateway's client ids and the device ids its
+    subscriptions present; roll search's async search, scroll and point-in-time ids), and two
+    crates whose own credentials don't take it yet: roll search's tokens, API key signing secrets
+    and password and secret salts (`rand::random` in `crates/search-es`), and the model gateway's
+    OAuth `state` values and PKCE verifiers for subscription sign-ins (`OsRng` in
+    `subscription/oauth.rs`).
   - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
     both prefer when they have it. A passkey's attestation chain is checked with the FIPS
     provider's algorithms.
@@ -6216,8 +6248,11 @@ has the commit before roll hears of it, so a value found is a leak.
     since as the branch's. A long branch that merged main ran out of candidates in main's own
     files ("Read 0 new commits and the branch since it left the default branch … past 20000
     candidates") and failed without having found anything.
-  - **No merge base.** A branch that shares no commit with the default branch close enough to
-    find (5,000 of its own commits) is named as unread, never read whole.
+  - **No merge base.** A branch whose walk back passes 5,000 of its own commits before it meets
+    the default branch is named as unread, never read whole: merge the default branch into it. A
+    branch that shares no history with the default branch at all (an orphan branch, `git
+    checkout --orphan`) has no "since": only the commits each push brings are read, the check
+    passes when they're clean, and its summary says only what this push brought was read.
 - **Bounds.** At most 1,000 commits, 256 MiB read, files up to 64 MiB, lines up to 8 MiB and
   20,000 candidates a push (one scan). What isn't read is named in the check run and the check
   fails ("Couldn't read all of this push"): never passed unread. Binary files aren't text and

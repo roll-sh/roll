@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS inbox_mutes (
 "#;
 
 /// The reasons a row is written for, the list's `reason` filter's words.
-const REASONS: [&str; 6] = ["mention", "reply", "assigned", "landed", "closed", "failed"];
+const REASONS: [&str; 8] = ["mention", "reply", "assigned", "review_requested", "reviewed", "landed", "closed", "failed"];
 
 /// Most people one comment tells besides those it mentions (a long conversation's people).
 const REPLY_MAX: usize = 100;
@@ -73,7 +73,7 @@ const IDS_MAX: usize = 200;
 
 /// A row's cause that a newer reply doesn't replace while it's unread: a mention, an issue given to
 /// them or a failed check stays what the row says until it's read (GitHub keeps the stronger reason).
-const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded.reason = 'reply' AND inbox.reason IN ('mention', 'assigned', 'failed')";
+const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded.reason = 'reply' AND inbox.reason IN ('mention', 'assigned', 'review_requested', 'failed')";
 
 /// Writes (or brings back as unread) `to`'s row for a subject, inside the write that caused it.
 #[allow(clippy::too_many_arguments)]
@@ -107,15 +107,22 @@ pub(crate) fn mentioned(code: &Code, r: &RepoRow, text: &str) -> Result<Vec<Stri
         if m.owner.is_some() || bot_by_handle(code.db.sql(), &r.owner_id, &m.handle)?.is_some() {
             continue;
         }
-        if let Some(o) = code.db.owner(&m.handle)?
-            && o.kind == OwnerKind::User
-            && !out.contains(&o.id)
-            && code.person_caller(&o.id)?.is_some_and(|c| Code::can_read(&c, r))
+        if let Some(id) = reader(code, r, &m.handle)?
+            && !out.contains(&id)
         {
-            out.push(o.id);
+            out.push(id);
         }
     }
     Ok(out)
+}
+
+/// The person `name` is, as their owner id, when they read the repo now: whom a mention or a review
+/// request tells (anyone else would get a row they can't open or clear).
+pub(crate) fn reader(code: &Code, r: &RepoRow, name: &str) -> Result<Option<String>> {
+    Ok(match code.db.owner(name)? {
+        Some(o) if o.kind == OwnerKind::User && code.person_caller(&o.id)?.is_some_and(|c| Code::can_read(&c, r)) => Some(o.id),
+        _ => None,
+    })
 }
 
 /// Who a new comment on a subject tells, in the comment's own write: the people it mentions, then

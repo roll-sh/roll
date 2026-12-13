@@ -9,10 +9,11 @@ publish.workspace = true
 [features]
 # The reseal sweep over a product's tables (`roll_keyring::reseal`), through the code-sql
 # connection a product hands it.
-reseal = ["dep:code-sql", "dep:serde", "dep:serde_json"]
+reseal = ["dep:code-sql", "dep:serde", "dep:serde_json", "dep:tracing"]
 
 [dependencies]
 zeroize.workspace = true
 code-sql = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
