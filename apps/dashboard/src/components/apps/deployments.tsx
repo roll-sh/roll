@@ -724,7 +724,7 @@ function WhyFailed({ service, env, d }: { service: string; env: string; d: Deplo
   );
 }
 
-function BuildLog({ service, env, d, explains = false }: { service: string; env: string; d: Deployment; explains?: boolean }) {
+export function BuildLog({ service, env, d, explains = false }: { service: string; env: string; d: Deployment; explains?: boolean }) {
   const { lines, error } = useBuildLog(service, env, d);
   const full = useFull(service, env, d);
   const steps = full ? stepDurations(full) : [];

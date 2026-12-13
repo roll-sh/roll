@@ -2455,6 +2455,10 @@ static ROWS: &[Row] = &[
     // A folder upload's files as deployed (never the environment a bundle carries, nor a file
     // named as a secret): source can hold credentials all the same, so it's revealed, not read.
     row("GET", "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/source", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A function from the dashboard's files (index.ts and the few beside it), for its editor: the
+    // service's own code as typed into roll, read as its settings are (its keys go in its
+    // variables, which the editor says); a folder upload's whole tree above stays reveal.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/function", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // Its image's layers can hold what its build had: reveal, as its source.
     row("GET", "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/image", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A static build's files as served (what anyone can fetch from its URL, unless it's gated).
