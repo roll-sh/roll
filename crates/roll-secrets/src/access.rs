@@ -747,7 +747,8 @@ pub struct Caller {
     /// which environments need that ([`Caller::need_fresh`]). `None` for everything that isn't a
     /// session (the operator's token, any roll-access token, a runtime, something roll runs for
     /// someone): step-up never asks them. Private, so only [`Caller::with_step_up`] sets it.
-    step_up: Option<StepUp>,
+    /// Behind an `Arc`: a caller is moved and cloned a lot, and is one pointer bigger for it.
+    step_up: Option<std::sync::Arc<StepUp>>,
 }
 
 /// Whether `project`'s environment `env` needs a recent proof from a session (docs/secrets.md,
@@ -851,7 +852,7 @@ impl Caller {
     /// This caller as a person's session that proved who it is until `fresh_until` (ms;
     /// `roll_auth::SignedIn::fresh_until`), with `needs` saying where that's asked.
     pub(crate) fn with_step_up(mut self, fresh_until: i64, needs: NeedsStepUp) -> Caller {
-        self.step_up = Some(StepUp { fresh_until, needs });
+        self.step_up = Some(std::sync::Arc::new(StepUp { fresh_until, needs }));
         self
     }
 
