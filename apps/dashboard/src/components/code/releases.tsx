@@ -67,14 +67,10 @@ export function ReleaseCard({
     if (names.length) setClash({ files, names });
     else void upload(files);
   };
-  /** One file in place of the release's of its name: it goes up under a name of its own while the
-   *  old one stays downloadable, then the old one goes and it takes the name. */
-  const replace = async (f: File, old: string, signal: AbortSignal, onProgress: (loaded: number, total: number) => void) => {
-    const staged = new File([f], `.${f.name}.${Date.now().toString(16)}`, { type: f.type });
-    const up = await releasesApi.uploadAsset(repo, r.id, staged, { signal, onProgress });
-    await releasesApi.removeAsset(repo, r.id, old);
-    await releasesApi.renameAsset(repo, r.id, up.id, f.name);
-  };
+  /** One file in place of the release's of its name: the old one stays downloadable while it goes
+   *  up, and the server swaps them in one write once it's in (nothing in between, nothing left). */
+  const replace = (f: File, old: string, signal: AbortSignal, onProgress: (loaded: number, total: number) => void) =>
+    releasesApi.uploadAsset(repo, r.id, f, { signal, onProgress, replaces: old });
   const upload = async (files: File[], replacing = false) => {
     const ctl = new AbortController();
     stop.current = ctl;
