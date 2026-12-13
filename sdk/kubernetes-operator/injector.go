@@ -176,11 +176,11 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 			w.identity = v
 		case "environment":
 			if !envName(v) {
-				return nil, bad("an environment's name: 1–48 characters, no control characters, commas or colons")
+				return nil, bad("an environment's name: 1–48 characters, no control characters, commas or colons, not starting with -")
 			}
 			w.environment = v
 		case "project":
-			if v == "" || len(v) > 128 || strings.TrimSpace(v) != v || strings.ContainsFunc(v, isControl) {
+			if v == "" || len(v) > 128 || strings.TrimSpace(v) != v || strings.HasPrefix(v, "-") || strings.ContainsFunc(v, isControl) {
 				return nil, bad("a project's prj_… id or its name")
 			}
 			w.project = v
@@ -259,10 +259,10 @@ func known() string {
 func isControl(r rune) bool { return r < 0x20 || r == 0x7f }
 
 // envName is roll secrets' environment name (names::env_name), minus what the agent's --prefetch
-// list separates on.
+// list separates on and a leading - (the agent's command line would read it as a flag).
 func envName(s string) bool {
 	n := len([]rune(s))
-	return n >= 1 && n <= 48 && strings.TrimSpace(s) == s && !strings.ContainsFunc(s, isControl) && !strings.ContainsAny(s, ",:")
+	return n >= 1 && n <= 48 && strings.TrimSpace(s) == s && !strings.HasPrefix(s, "-") && !strings.ContainsFunc(s, isControl) && !strings.ContainsAny(s, ",:")
 }
 
 // escape is a JSON pointer token (RFC 6901).

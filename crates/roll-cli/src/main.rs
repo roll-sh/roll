@@ -942,6 +942,9 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Search(cmd) => return search::run(&api, cli.json, cmd).await,
         Cmd::Storage(cmd) => return storage::run(&api, cli.json, cmd).await,
         Cmd::Packages(cmd) => return packages::run(&api, cli.json, cmd).await,
+        // `roll secrets agent --health` (a sidecar's exec probe, every second while it starts)
+        // only asks the running agent: it never logs in.
+        Cmd::Secrets { at, cmd: secrets::Secrets::Agent(a) } if a.health => return secrets::run(&api, cli.json, at, secrets::Secrets::Agent(a)).await,
         // `roll secrets agent --fallback` starts through an outage as `roll run --fallback` does.
         Cmd::Secrets { at, cmd: secrets::Secrets::Agent(a) } if a.fallback.is_some() => {
             let timed = Api { http: crate::http().connect_timeout(std::time::Duration::from_secs(5)).build()?, ..api };

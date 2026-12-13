@@ -1378,7 +1378,9 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
     let port = a.url.rsplit(':').next().unwrap().to_string();
-    ok(&s.api, &[], &["secrets", "agent", "--health", "--port", &port], None).await;
+    // The probe never logs in: an identity it can't log in with doesn't matter.
+    let probe_env = [("ROLL_IDENTITY", "idn_fakeprobe"), ("ROLL_OIDC_TOKEN_FILE", "/nonexistent/fake-token")];
+    ok(&s.api, &probe_env, &["secrets", "agent", "--health", "--port", &port], None).await;
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
     while !std::fs::read_to_string(&file).unwrap_or_default().contains("GREETING=fake-two") {
@@ -1392,7 +1394,7 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "the file outlived roll's refusal: {}", a.log.lock().unwrap());
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_ne!(roll(&s.api, &[], &["secrets", "agent", "--health", "--port", &port], None).await.code, Some(0), "not ready once the file is gone");
+    assert_ne!(roll(&s.api, &probe_env, &["secrets", "agent", "--health", "--port", &port], None).await.code, Some(0), "not ready once the file is gone");
     assert!(!a.log.lock().unwrap().contains("fake-"), "never a value: {}", a.log.lock().unwrap());
 }
 

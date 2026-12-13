@@ -85,9 +85,9 @@ pub struct LocalAgent {
     write_format: Option<super::mount::Format>,
     /// Ask the agent running on `--port` whether it's ready (its `/health`) and exit 0 when it
     /// answers 200, else 1: an exec probe, such as a Kubernetes sidecar's startup probe (the
-    /// kubelet's own probes can't reach the pod's 127.0.0.1). Nothing else runs.
+    /// kubelet's own probes can't reach the pod's 127.0.0.1). It never logs in; nothing else runs.
     #[arg(long, conflicts_with_all = ["install_service", "uninstall_service"])]
-    health: bool,
+    pub health: bool,
     /// Windows: install the agent as a service that starts with the machine, with these flags, as
     /// its own account (`NT SERVICE\<name>`), logged in with this command's `ROLL_TOKEN` or
     /// `ROLL_IDENTITY`, its files under `%ProgramData%\roll\agent`. Run it as an administrator.
