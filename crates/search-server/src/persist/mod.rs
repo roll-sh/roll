@@ -1249,7 +1249,7 @@ impl ClusterData {
         }
         let _turn = self.drain_turn.lock().await;
         // Claim what's queued in the same step that marks a drain running.
-        if self.wal_queue.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & QUEUED != 0).then_some((s & !QUEUED) | DRAINING)).is_err() {
+        if self.wal_queue.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & QUEUED != 0).then_some((s & !QUEUED) | DRAINING)).is_err() {
             return Ok(());
         }
         /// Ends the drain however it ends: dropped before it appended, it leaves the operations
