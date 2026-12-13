@@ -1,5 +1,5 @@
 //! Bootstrap a checkout in a private sibling directory. Git sees the files only
-//! after both digests pass. Only the API request and git fetch carry roll auth.
+//! after both digests pass. Only the original API and git fetch carry roll auth.
 use super::{Git, git};
 use anyhow::{Context, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -34,7 +34,29 @@ async fn bounded(mut response: reqwest::Response, limit: u64) -> anyhow::Result<
     Ok(data)
 }
 
-async fn download(client: &Client, file: &File, path: &Path, progress: Option<&watch::Sender<u8>>) -> anyhow::Result<()> {
+async fn download(
+    client: &Client,
+    api: &reqwest::Url,
+    auth: &Auth<'_>,
+    file: &File,
+    path: &Path,
+    progress: Option<&watch::Sender<u8>>,
+) -> anyhow::Result<()> {
+    // Older servers send absolute presigned storage URLs. Never give those
+    // credentials, even when storage happens to share the API's host.
+    let url = api.join(&file.url)?;
+    let local = file.url.starts_with("/v1/code/clone-files/") && url.origin() == api.origin() && url.path() == file.url;
+    ensure!(local || reqwest::Url::parse(&file.url).is_ok(), "unexpected snapshot path");
+    let request = || {
+        let req = client.get(url.clone());
+        if !local {
+            return req;
+        }
+        match auth {
+            Auth::Cli { authorize, .. } => authorize(req),
+            Auth::Machine(grant) => req.bearer_auth(&grant.token),
+        }
+    };
     // At most eight 4 MiB ranges in flight. Yield them in order so writing
     // and hashing share a single pass, even on a slow disk.
     const RANGE: u64 = 4 << 20;
@@ -42,11 +64,7 @@ async fn download(client: &Client, file: &File, path: &Path, progress: Option<&w
         .map(|i| async move {
             let start = i * RANGE;
             let end = (start + RANGE).min(file.bytes) - 1;
-            let response = client
-                .get(&file.url)
-                .header(header::RANGE, format!("bytes={start}-{end}"))
-                .send()
-                .await?;
+            let response = request().header(header::RANGE, format!("bytes={start}-{end}")).send().await?;
             ensure!(
                 response.status() == StatusCode::PARTIAL_CONTENT
                     && response
@@ -79,7 +97,10 @@ async fn download(client: &Client, file: &File, path: &Path, progress: Option<&w
 }
 
 pub enum Auth<'a> {
-    Cli(&'a [(String, OsString)]),
+    Cli {
+        env: &'a [(String, OsString)],
+        authorize: &'a (dyn Fn(RequestBuilder) -> RequestBuilder + Sync),
+    },
     Machine(&'a agent_proto::CodeGrant),
 }
 
@@ -104,6 +125,7 @@ async fn install(
     idle: Duration,
     progress: Option<&watch::Sender<u8>>,
 ) -> anyhow::Result<()> {
+    let api = request.try_clone().context("snapshot request")?.build()?.url().clone();
     let response = request.timeout(idle.min(Duration::from_secs(8))).send().await?.error_for_status()?;
     let s: Snapshot = serde_json::from_slice(&bounded(response, 4 << 20).await?)?;
     let oid = |h: &str| h.len() == 40 && h.bytes().all(|c| c.is_ascii_hexdigit());
@@ -141,12 +163,15 @@ async fn install(
         .build()?;
     let pack = base.with_extension("pack");
     let idx = base.with_extension("idx");
-    tokio::try_join!(download(&client, &s.pack, &pack, progress), download(&client, &s.idx, &idx, None))?;
+    tokio::try_join!(
+        download(&client, &api, &auth, &s.pack, &pack, progress),
+        download(&client, &api, &auth, &s.idx, &idx, None)
+    )?;
     let tracking = format!("refs/remotes/origin/{}", s.default_branch);
     local(&["update-ref", &tracking, &s.head]).run().await?;
     let fetch = local(&["-c", "protocol.version=2", "fetch", "--progress", "--no-write-fetch-head", "origin"]);
     let fetch = match auth {
-        Auth::Cli(env) => Git {
+        Auth::Cli { env, .. } => Git {
             env: env.to_vec(),
             ..fetch
         },

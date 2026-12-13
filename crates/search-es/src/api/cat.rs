@@ -528,6 +528,7 @@ pub fn indices(ctx: &Ctx) -> EsResult<Reply> {
     let names: Vec<String> = order.into_iter().map(|i| names[i].clone()).collect();
     let st = ctx.state();
     let mut t = table(ctx, columns!(ctx, INDICES));
+    let throttle = crate::engine::ThrottleReadings::default();
     for n in names {
         let idx = &st.metadata.indices[&n];
         let health = super::indices::index_health(ctx.cluster, &st, idx);
@@ -537,7 +538,7 @@ pub fn indices(ctx: &Ctx) -> EsResult<Reply> {
         let closed = idx.is_closed();
         // One node holds every started copy, so primaries and totals are the same figures.
         let mut block = crate::api::indices::stats_block_in(ctx.cluster.dialect, &[], idx.number_of_shards() as u64);
-        crate::api::indices::add_index_stats(ctx.cluster, idx, &mut block, None);
+        crate::api::indices::add_index_stats(ctx.cluster, idx, &mut block, None, &throttle);
         t.push_row(|c| match c {
             "health" => Cell::str(health),
             "status" => Cell::str(idx.state.as_str()),

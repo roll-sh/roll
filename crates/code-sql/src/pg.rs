@@ -176,7 +176,7 @@ struct PoolState {
 }
 
 impl Pool {
-    pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions) -> Result<Pool> {
+    pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
         config
             .connect_timeout(Duration::from_secs(10))
@@ -190,7 +190,10 @@ impl Pool {
         }
         // Which schema a connection serves shows in pg_stat_activity.
         config.application_name(format!("roll-code {schema}"));
-        let cap = cap_for(&config);
+        let mut cap = cap_for(&config);
+        if membership && let Some(shared) = &cap {
+            cap = Some(shared.membership()?);
+        }
         let listeners = Listeners::shared(&config);
         let pool = Pool {
             inner: Arc::new(PoolInner {
@@ -270,7 +273,26 @@ impl Pool {
         }
     }
 
-    pub(crate) fn read<T, E: From<Error>>(&self, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+    // A synchronous checkout or statement can take seconds. Hand the Tokio
+    // worker back while it waits, so unrelated work (in particular /healthz
+    // and the supervisor's readiness signals) can still be polled.
+    fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.inner.cap.is_some() && tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(f)
+        } else {
+            f()
+        }
+    }
+
+    pub(crate) fn read<T, E: From<Error>>(&self, f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+        self.blocking(|| self.read_sync(f))
+    }
+
+    pub(crate) fn write<T, E: From<Error>>(&self, iso: Isolation, f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+        self.blocking(|| self.write_sync(iso, f))
+    }
+
+    fn read_sync<T, E: From<Error>>(&self, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
         let mut attempt = 0;
         loop {
             let lease = match self.lease(&mut attempt) {
@@ -295,7 +317,7 @@ impl Pool {
         }
     }
 
-    pub(crate) fn write<T, E: From<Error>>(&self, iso: Isolation, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+    fn write_sync<T, E: From<Error>>(&self, iso: Isolation, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
         let begin = match iso {
             Isolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
             Isolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
@@ -682,21 +704,19 @@ impl PoolInner {
             let client = match tls {
                 Some(t) => {
                     let (client, conn) = config.connect(t).await?;
-                    tokio::spawn(watch(conn, url));
+                    tokio::spawn(watch(conn, url, slot));
                     client
                 }
                 None => {
                     let (client, conn) = config.connect(NoTls).await?;
-                    tokio::spawn(watch(conn, url));
+                    tokio::spawn(watch(conn, url, slot));
                     client
                 }
             };
             client.batch_execute(&setup).await?;
             Ok::<_, tokio_postgres::Error>(client)
         })?;
-        let mut conn = PgConn::new(client, generation, &self.schema);
-        conn._slot = slot;
-        Ok(conn)
+        Ok(PgConn::new(client, generation, &self.schema))
     }
 
     /// Close this pool's longest-idle connection, for another pool under the same cap. `false`
@@ -719,9 +739,14 @@ impl PoolInner {
 /// LISTEN connection to it, whichever product opened them: rolld's `ROLL_SYSTEM_DB_CONNECTIONS`.
 /// A connection that would go over it closes another pool's longest-idle connection first, or
 /// waits for one (up to the pool's `acquire_timeout`).
-struct Cap {
+struct Capacity {
+    membership: Option<Arc<Cap>>,
     limit: usize,
-    open: Mutex<usize>,
+    open: usize,
+}
+
+struct Cap {
+    state: Mutex<Capacity>,
     freed: Condvar,
     pools: Mutex<Vec<std::sync::Weak<PoolInner>>>,
 }
@@ -731,7 +756,7 @@ struct Slot(Arc<Cap>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        *self.0.open.lock() -= 1;
+        self.0.state.lock().open -= 1;
         self.0.freed.notify_all();
     }
 }
@@ -752,38 +777,85 @@ fn cap_for(config: &tokio_postgres::Config) -> Option<Arc<Cap>> {
 
 /// Cap the connections this process opens to the server and database of `url` at `limit`,
 /// across every pool (and LISTEN) to it. Takes effect for pools connected after the call.
-pub fn limit_connections(url: &str, limit: usize) -> Result<()> {
+pub fn limit_connections(url: &str, limit: usize) -> Result<ConnectionLimit> {
     let (config, _) = pg_config(url, None)?;
-    let cap = Arc::new(Cap { limit: limit.max(1), open: Mutex::new(0), freed: Condvar::new(), pools: Mutex::new(Vec::new()) });
-    caps().lock().insert(server_key(&config), cap);
-    Ok(())
+    let cap = Cap::new(limit);
+    caps().lock().insert(server_key(&config), cap.clone());
+    Ok(ConnectionLimit(cap))
+}
+
+/// Controls the same cap even for pools that are already open.
+pub struct ConnectionLimit(Arc<Cap>);
+
+impl ConnectionLimit {
+    /// Stop new opens above the new limit immediately. Wait for excess leases to
+    /// return and their sockets to close before another process can use the space.
+    pub fn resize(&self, limit: usize) {
+        let cap = &self.0;
+        let mut state = cap.state.lock();
+        state.limit = limit.saturating_sub(usize::from(state.membership.is_some())).max(1);
+        cap.trim(state);
+    }
 }
 
 impl Cap {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(Capacity { membership: None, limit: limit.max(1), open: 0 }), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
+    }
+
+    // Only the Postgres membership backend takes this slot. Register before
+    // opening the first client, while the other pools may already have idles.
+    fn membership(&self) -> Result<Arc<Self>> {
+        let mut state = self.state.lock();
+        if let Some(cap) = &state.membership {
+            return Ok(cap.clone());
+        }
+        if state.limit < 3 {
+            return Err(Error::Other("need three connections for cluster membership, LISTEN and SQL".into()));
+        }
+        let cap = Self::new(1);
+        state.membership = Some(cap.clone());
+        state.limit -= 1;
+        self.trim(state);
+        Ok(cap)
+    }
+
+    fn trim<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, Capacity>) {
+        self.freed.notify_all();
+        while state.open > state.limit {
+            drop(state);
+            self.close_idle();
+            state = self.state.lock();
+            if state.open > state.limit {
+                self.freed.wait_for(&mut state, Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn close_idle(&self) -> bool {
+        let pools: Vec<Arc<PoolInner>> = {
+            let mut pools = self.pools.lock();
+            pools.retain(|p| p.strong_count() > 0);
+            pools.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        pools.iter().any(|p| p.close_idle())
+    }
+
     fn slot(self: &Arc<Self>, timeout: Duration) -> Result<Slot> {
         let deadline = Instant::now() + timeout;
         loop {
             {
-                let mut open = self.open.lock();
-                if *open < self.limit {
-                    *open += 1;
+                let mut state = self.state.lock();
+                if state.open < state.limit {
+                    state.open += 1;
                     return Ok(Slot(self.clone()));
                 }
             }
             // Full: close another pool's idle connection. No lock held: closing one gives its
             // slot back, and a pool dropped here closes all of its own.
-            let pools: Vec<Arc<PoolInner>> = {
-                let mut pools = self.pools.lock();
-                pools.retain(|p| p.strong_count() > 0);
-                pools.iter().filter_map(std::sync::Weak::upgrade).collect()
-            };
-            let closed = pools.iter().any(|p| p.close_idle());
-            drop(pools);
-            if closed {
-                continue;
-            }
-            let mut open = self.open.lock();
-            if *open < self.limit {
+            let closed = self.close_idle();
+            let mut state = self.state.lock();
+            if state.open < state.limit {
                 continue;
             }
             let now = Instant::now();
@@ -792,12 +864,15 @@ impl Cap {
             }
             // Woken when a slot frees or a connection goes idle; and look again now and then,
             // in case one went idle while nothing was waiting.
-            self.freed.wait_until(&mut open, deadline.min(now + Duration::from_millis(100)));
+            let retry = if closed { 5 } else { 100 };
+            self.freed.wait_until(&mut state, deadline.min(now + Duration::from_millis(retry)));
         }
     }
 }
 
-async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String) {
+// Dropping the Client only queues a disconnect. Keep its slot until the driver
+// actually closes the socket, including on setup failure and during a handoff.
+async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String, _slot: Option<Slot>) {
     if let Err(e) = conn.await {
         tracing::warn!(db = %url, error = %describe(&e), "database connection lost");
     }
@@ -832,7 +907,10 @@ impl Drop for Lease<'_> {
         if c.broken.get() || c.client.is_closed() {
             st.open -= 1;
             st.generation = st.generation.max(c.generation + 1);
-        } else if c.in_tx.get() {
+        } else if c.in_tx.get() || self.pool.cap.as_ref().is_some_and(|cap| {
+            let state = cap.state.lock();
+            state.open > state.limit
+        }) {
             st.open -= 1;
         } else {
             st.idle.push(c);
@@ -869,8 +947,6 @@ pub(crate) struct PgConn {
     pub(crate) wakes: crate::Wakes,
     /// Session advisory locks this write holds (taken before its BEGIN).
     held: RefCell<Vec<i64>>,
-    /// Its place under the process's cap on connections to the server, if there is one.
-    _slot: Option<Slot>,
 }
 
 impl PgConn {
@@ -889,7 +965,6 @@ impl PgConn {
             worker_salt: schema_lock_key(schema) as u64,
             wakes: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
-            _slot: None,
         }
     }
 

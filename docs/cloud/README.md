@@ -84,6 +84,20 @@ written once in SQLite's dialect), as roll code's did.
 - Boot order: nodes join through DynamoDB → the `system:pg` owner starts the system database from
   S3 → products connect → tenant resources get owners on first use or from their leases.
 
+`ROLL_SYSTEM_DB_CONNECTIONS` caps direct sessions across the whole node. The supervised
+processes split it during [a swap](../../deploy/cloud/README.md#swaps). At seven, the serving
+process gets four and the incoming process three until the old one exits. Each needs one
+session for queues when enabled (including its notifications), one shared `code-sql` LISTEN
+session and at least one for SQL. The fleet uses DynamoDB for membership. Postgres membership
+reserves another session per process for leases and placement, so with queues it needs eight
+per supervised node. Health and the ready file use no SQL. Synchronous pool waits yield the
+Tokio worker so the health route can still run.
+
+`DbBudget` sets per-pool ceilings. Either code pool may borrow a second session for an
+independent request while a query is slow. All pools compete for the same remaining slots.
+Use the direct Postgres endpoint. LISTEN, session advisory locks on write retries, schema
+search paths and prepared statements all rely on session state.
+
 ## Ownership keys
 
 | product | key | notes |
@@ -549,7 +563,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CLUSTER_LISTEN` | set by the supervisor | a supervised rolld's own API port, what its `ROLL_ADVERTISE_URL` names |
 | `ROLL_API` | `0.0.0.0:7070` | internal HTTP: node-to-node hops and `GET /healthz`; never public |
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
-| `ROLL_SYSTEM_DB_CONNECTIONS` | 8 (the stack's `SystemDbConnections`) | connections a node opens to the system database across its products, split by `DbBudget` (code's two pools 3 each, nosql 2, redis, streams, search and apps 1, one each for queues, code's `LISTEN`, roll previews (with code), workspace projects and accounts); unset: each product's default, about 77 |
+| `ROLL_SYSTEM_DB_CONNECTIONS` | 7 (the stack's `SystemDbConnections`) | node-wide cap including both processes during a swap (see "Shared state"). Unset leaves each product's default in effect |
 | `ROLL_STREAM_ACK_LINGER_MS` | `50` | how long a stream's owner gathers appends before writing its write-ahead log object: `acks=all` latency against S3 PUTs (at most one per busy stream per round) |
 | `ROLL_PRODUCTS` | `redis,streams,tasks,storage,nosql,queues,code,search` | the products the node runs (see "Products"); Postgres is off until its engine runs in process |
 | `ROLL_S3_BUCKET`, `AWS_REGION` | `roll-cloud-data-<account>`, `us-east-1` | all product data, under per-product prefixes |

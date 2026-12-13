@@ -191,6 +191,20 @@ fn apply_leaf_sort(table: &FieldTable, shards: &[Arc<ShardEngine>]) {
     }
 }
 
+/// One response's readings of its shards' indexing throttles
+/// ([`ShardEngine::indexing_throttle`]). A shard's clock is read once, when the first block
+/// needs it, and every block of the response that covers the shard (its own, its index's
+/// `primaries` and `total`, `_all`, the node's) gets that reading. Totals are then exactly the
+/// sums of their shards', as in Elasticsearch, which collects a shard's stats once a request.
+#[derive(Default)]
+pub struct ThrottleReadings(std::cell::RefCell<std::collections::HashMap<u64, (bool, u64)>>);
+
+impl ThrottleReadings {
+    fn of(&self, shard: &ShardEngine) -> (bool, u64) {
+        *self.0.borrow_mut().entry(shard.instance).or_insert_with(|| shard.indexing_throttle())
+    }
+}
+
 /// Per-shard operation counters for `_stats`.
 #[derive(Default, Debug)]
 pub struct ShardCounters {
@@ -697,8 +711,9 @@ impl ShardEngine {
         self.shard.searcher()
     }
 
-    /// Adds this shard's figures to an `_stats` block (sections that are present).
-    pub fn stats_into(&self, block: &mut crate::json::Map) {
+    /// Adds this shard's figures to an `_stats` block (sections that are present). `throttle`:
+    /// the response's readings of the indexing throttle, one for all its blocks.
+    pub fn stats_into(&self, block: &mut crate::json::Map, throttle: &ThrottleReadings) {
         use crate::json::Value;
         let st = self.shard.stats();
         let c = &self.counters;
@@ -726,7 +741,7 @@ impl ShardEngine {
         add("indexing", "delete_total", ld(&c.delete_total));
         add("indexing", "delete_time_in_millis", ms(&c.delete_time_nanos));
         add("indexing", "noop_update_total", ld(&c.noop_update_total));
-        let (throttled, throttle_ms) = self.indexing_throttle();
+        let (throttled, throttle_ms) = throttle.of(self);
         add("indexing", "throttle_time_in_millis", throttle_ms as i64);
         add("get", "total", ld(&c.get_total));
         add("get", "time_in_millis", ms(&c.get_time_nanos));
@@ -1233,7 +1248,7 @@ impl Engine {
                             request_cache: request_cache::ShardCache::new(cluster.request_cache.clone()),
                             log: self.storage.log(&idx.uuid, i),
                             follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
-                            instance: rand::random(),
+                            instance: u64::from_be_bytes(roll_crypto::random_array()),
                             opened_seq: shard.max_seq_no(),
                             shard,
                         }));

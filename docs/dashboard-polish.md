@@ -1813,12 +1813,61 @@ an empty or short inbox, whatever was behind them.
   list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
   are never read, so no number of them hides the rest.
 
+## Picking a tag for a release (#2648)
+
+GitHub's release form picks an existing tag or makes a new one. roll's tag field was free text:
+nothing showed which tags there were, and "Made at, when new" asked where to make a tag that
+already existed (it stays where it is).
+
+- The tag field offers the repo's tags as you type, and still takes a new name.
+- "Made at, when new" shows only for a tag that doesn't exist yet.
+
+## The sixteenth review (#2655)
+
+A read-only review of the fifteenth review's fixes, the release clients, renaming and replacing,
+the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
+
+- Generated notes quoting a fork's title set the outside mark, but the MCP layer dropped it for
+  every tool but `read_file`: lockdown let the title reach the model. A route's mark now reaches
+  any tool's answer, and a test sees lockdown withhold the notes.
+- Replacing a file was three requests (a staged upload, a delete, a rename): one failing midway
+  left no file of the name and a public staged one, two at once left strays, and the staged file
+  needed a slot and room of its own (a full release, or a 2 GiB file in a repo at 9 GiB, couldn't
+  be replaced). An upload now takes `replaces`: hidden under its own id while it goes up, it counts
+  for neither the name nor the limits, and takes the old one's place in its finishing write.
+- A `complete` cut off midway (the tab closed, a proxy's 100 seconds during a re-hash) left the
+  file 'completing': retries were 404s and its name held, unseen, for an hour. It goes back to
+  going up whenever finishing doesn't end.
+- The sweep could delete the bytes of a file finished just after it was read. It claims the row
+  in a write first.
+- The live inbox read again only when the unread count rose: a new reply on a row already unread
+  didn't show. The count answers `latest` too, and the inbox follows that.
+- The inbox's repo pre-scan had no bound and the count's differed from it: both take the 1,000
+  repos with the newest rows now.
+- A release of a tag behind main from the form was refused (it sent the default branch as where
+  to make it), fixed in #2648 before it landed.
+
+## A file sent again after its answer was lost (#2661)
+
+The clients send a whole file again when roll didn't answer, or answered 504; when the first try
+had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
+error, and the dashboard said the upload failed.
+
+- A whole file's upload carries the client's own `key`, one for every try of it; the same request
+  with the same key answers the file it stored. The dashboard and `roll code release` both send one.
+  (Parts were safe to send again already: a part sent again replaces itself.)
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
-   - Completeness: a tag picker; cards for scripts Geist lacks.
+1. **The sixteenth review's rest**, most harmful first:
+   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
+     them as a writer's text.
+   - The tag picker offers tags that have a release already (picking one is a 409 on save).
+2. **The twelfth review's rest**, most harmful first:
+   - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
+     draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

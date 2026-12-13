@@ -454,6 +454,10 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
                 let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
                 return (axum::http::StatusCode::CREATED, [("x-echo", "1")], axum::Json(serde_json::json!({ "method": method, "query": query, "x_test": test, "body": String::from_utf8_lossy(&body) }))).into_response();
             }
+            // `/timed`: an app's own Server-Timing and Timing-Allow-Origin.
+            if req.uri().path() == "/timed" {
+                return ([("server-timing", "db;dur=3"), ("timing-allow-origin", "https://partner.example")], "timed").into_response();
+            }
             answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if missing.as_deref().is_some_and(|m| req.uri().path().starts_with(m)) {
                 return (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "path": req.uri().path() }))).into_response();
