@@ -1985,7 +1985,7 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   (the next card on the list; a release's own page asks for it after it shows). Three dots, so a
   release on a maintenance branch shows what it did since it left, not the main line's work.
 
-## A long file draws only what's near the screen (#WINDOW)
+## A long file draws only what's near the screen (#2692)
 
 A file showed every row it had (up to 50,000), and each selection step went over all of them.
 
