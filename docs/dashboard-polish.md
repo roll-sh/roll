@@ -1995,6 +1995,13 @@ A file showed every row it had (up to 50,000), and each selection step went over
   (`#L15000`), Go to line, End and the arrows reach lines far down; scrolling and focus wait for
   the line's block.
 
+## A folder says why a last change is missing; Go to line has a button (#TREEHONEST)
+
+- A folder of more than 200 entries showed no last changes, and entries changed before the
+  newest 5,000 changesets showed none, both without a word. The tree answer says which
+  (`last_change_limit`: `entries` or `history`), and a line under the listing says it.
+- Go to line has a button in the file's toolbar (`#`, "Go to line (l)"): a phone has no `l`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2003,11 +2010,9 @@ Ranked by what a person notices first. The top item is in progress.
    harmful first:
    - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
      to a "binary" page when the older file was.
-   - Go to line has no button (touch, discoverability).
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
 2. **The seventeenth review's rest**, most harmful first:
-   - A folder past 200 entries leaves its last-change column blank without saying so.
    - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
      drawn: a find of its own, as the diff has.
    - Raw and Download are plain links: a private repo read with a token can't follow them.

@@ -460,6 +460,8 @@ export interface Tree {
   changeset: string;
   path: string;
   entries: TreeEntry[];
+  /** Why some entries have no last change: a folder of more than 200, or older than the scan. */
+  last_change_limit?: "entries" | "history" | null;
 }
 
 export interface Readme {
