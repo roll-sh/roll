@@ -1962,6 +1962,7 @@ Every code-control test runs on SQLite, and on Postgres with `ROLL_CODE_TEST_DAT
 | MCP sessions in control.db: one started through a node works through another and after a restart, ends everywhere when ended on one, lapses when idle; `last_seen` written only when a few seconds old | `mcp.rs::sessions_work_through_any_node` |
 | text with a NUL character is a 400 on Postgres (which can't store it), leaving nothing half-written; SQLite keeps it | `api.rs::nul_in_text_is_a_400_on_postgres` |
 | one SQL dialect on both backends: types, byte-order text, upserts, serializable re-run writes, rollbacks, migrations, columns named like types | `code-sql/tests/backends.rs::writes_are_serializable_and_retried`, `code-sql/tests/backends.rs::failures_roll_back_and_are_never_reported_as_success`, `code-sql/tests/backends.rs::schema_migrations_and_columns`, `code-sql/tests/backends.rs::columns_named_like_types` |
+| SQL that only Postgres refuses fails the SQLite runs too: debug builds translate every statement SQLite runs for Postgres and panic on what can't be (`INSERT OR REPLACE`, a placeholder tested for NULL before anything typed it). The merge gate runs no Postgres, so bots answered 500 on Postgres from 12-07 to 12-13 (`(? IS NULL OR col = ?)`: 42P18, then `?2 IS NULL` first: 42P08) with every SQLite test green | `code-sql` unit `translate::tests::placeholders` (the rule), and every SQLite test (the check, `code-sql/src/sqlite.rs` `portable`) |
 
 ## Access and MCP (`roll-access`, `roll-mcp`, rolld's `auth.rs`; docs/permissions.md, docs/mcp.md)
 

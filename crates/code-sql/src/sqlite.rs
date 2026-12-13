@@ -167,16 +167,43 @@ impl rusqlite::ToSql for P<'_> {
     }
 }
 
+/// Debug builds check that every statement SQLite runs also translates for Postgres
+/// ([`crate::translate::pg_sql`]), so SQL that only works on SQLite fails the SQLite test runs
+/// too (CI runs no Postgres). Each distinct statement is checked once per thread.
+#[cfg(debug_assertions)]
+fn portable(sql: &str) {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    thread_local!(static SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new()));
+    SEEN.with_borrow_mut(|seen| {
+        if seen.contains(sql) {
+            return;
+        }
+        if let Err(e) = crate::translate::pg_sql(sql) {
+            panic!("this statement won't run on Postgres: {e}");
+        }
+        if seen.len() >= 4096 {
+            seen.clear();
+        }
+        seen.insert(sql.to_owned());
+    });
+}
+
+#[cfg(not(debug_assertions))]
+fn portable(_: &str) {}
+
 fn bind<'a>(values: &'a [ValueRef<'a>]) -> impl rusqlite::Params + 'a {
     rusqlite::params_from_iter(values.iter().map(|v| P(*v)))
 }
 
 pub(crate) fn execute(c: &Connection, sql: &str, values: &[ValueRef<'_>]) -> Result<usize> {
+    portable(sql);
     let mut st = c.prepare_cached(sql)?;
     Ok(st.execute(bind(values))?)
 }
 
 pub(crate) fn query_row<T>(c: &Connection, sql: &str, values: &[ValueRef<'_>], f: &mut dyn FnMut(&Row<'_>) -> Result<T>) -> Result<T> {
+    portable(sql);
     let mut st = c.prepare_cached(sql)?;
     let mut rows = st.query(bind(values))?;
     match rows.next()? {
@@ -186,6 +213,7 @@ pub(crate) fn query_row<T>(c: &Connection, sql: &str, values: &[ValueRef<'_>], f
 }
 
 pub(crate) fn query<T>(c: &Connection, sql: &str, values: &[ValueRef<'_>], f: &mut dyn FnMut(&Row<'_>) -> Result<T>) -> Result<Vec<T>> {
+    portable(sql);
     let mut st = c.prepare_cached(sql)?;
     let mut rows = st.query(bind(values))?;
     let mut out = Vec::new();
